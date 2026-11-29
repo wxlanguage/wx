@@ -1056,6 +1056,30 @@ fn hover_text(
 }
 
 #[test]
+fn hover_renders_a_constant_parameter_as_a_constant() {
+	let root = PathBuf::from("/test/main.wx");
+	let source = indoc::indoc! {"
+		memory heap: u32;
+		struct Buf<const N: u32>(data: heap::&[u8; N]);
+		func scaled<const K: u8, T>(x: u8) -> u8 { x * K }
+		func len<const N: u32>(b: Buf<N>) -> u32 { N }
+	"};
+	let (state, _) = analyzed(&root, source);
+	let uri = Uri::from_file_path(root).unwrap();
+	let hover = |needle, occurrence| {
+		hover_text(&state, &uri, source, needle, occurrence)
+			.unwrap_or_else(|| panic!("no hover on `{needle}` #{occurrence}"))
+	};
+	let wx = |signature: &str| format!("```wx\n{signature}\n```");
+	assert_eq!(hover("N]", 0), wx("const N: u32"));
+	assert_eq!(hover("K }", 0), wx("const K: u8"));
+	assert_eq!(hover("T>", 0), wx("type T"));
+	// Written bare as an argument, and as a value.
+	assert_eq!(hover("N>)", 0), wx("const N: u32"));
+	assert_eq!(hover("N }", 0), wx("const N: u32"));
+}
+
+#[test]
 fn hover_renders_a_jump_and_its_target_as_signatures() {
 	let root = PathBuf::from("/test/main.wx");
 	let source = indoc::indoc! {"

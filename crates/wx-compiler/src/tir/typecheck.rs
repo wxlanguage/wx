@@ -70,8 +70,8 @@ use super::signatures::{
 };
 use super::solver::{NormalizationDepth, RewriteFlags, SolverError};
 use super::types::{
-	GenericArgs, GenericFrameIdx, GenericFrameOwner, ImplKind, Substitution,
-	Type, TypeIndex,
+	GenericArgs, GenericFrameIdx, GenericFrameOwner, ImplKind, ParamKind,
+	Substitution, Type, TypeIndex,
 };
 use crate::ast::{
 	self, AST, ArgumentList, BinaryOp, Keyword, Ownership, Spanned,
@@ -1135,6 +1135,26 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			return self.body.push(ExprKind::Local(local), ty, span);
 		}
 		if let [segment] = segments
+			&& segment.type_args.is_empty()
+			&& let Some((frame, index)) = self
+				.sema
+				.generic_frames
+				.resolve(self.scope.generic_frame, segment.ident.inner)
+			&& let ParamKind::Const { ty } =
+				self.sema.generic_frames.param_kind(frame, index)
+		{
+			self.sema.resolutions.record(
+				Site::Value(SourceSpan::new(
+					self.scope.file_id,
+					segment.ident.span,
+				)),
+				Reference::GenericParam { frame, index },
+			);
+			let param =
+				self.sema.generic_frames.param_types(frame)[index as usize];
+			return self.body.push(ExprKind::ConstParam { param }, ty, span);
+		}
+		if let [segment] = segments
 			&& segment.ident.inner == Keyword::SelfPascal.symbol()
 		{
 			if self.impl_self_struct(segment).is_some() {
@@ -1287,7 +1307,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		{
 			let params =
 				self.sema.structs[usize::from(struct_index)].generic_params;
-			let count = self.sema.generic_frames.param_names(params).len();
+			let count = self.sema.generic_frames.params(params).len();
 			if count > 0 {
 				if stop + 1 != prefix.len() {
 					return Err(self.unsupported(
@@ -1605,7 +1625,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 	) -> Box<[TypeIndex]> {
 		let params_frame =
 			self.sema.structs[usize::from(struct_index)].generic_params;
-		let count = self.sema.generic_frames.param_names(params_frame).len();
+		let count = self.sema.generic_frames.params(params_frame).len();
 		let mut type_args = vec![TypeIndex::INFER; count].into_boxed_slice();
 		self.write_type_args(
 			segment,
@@ -1651,7 +1671,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			return;
 		}
 		let start = self.sema.generic_frames.parent_count(params_frame);
-		let len = self.sema.generic_frames.param_names(params_frame).len();
+		let len = self.sema.generic_frames.params(params_frame).len();
 		let slots = &mut type_args[start..start + len];
 		// Every written argument is resolved, extra ones too, for their own
 		// diagnostics.
@@ -1679,7 +1699,17 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			owner,
 		) {
 			slots.fill(TypeIndex::ERROR);
+			return;
 		}
+		self.sema.check_argument_kinds(
+			self.builder.strings,
+			&mut self.obligations.types,
+			self.scope,
+			self.builder.asts,
+			segment,
+			params_frame,
+			slots,
+		);
 	}
 
 	/// The flat `type_args` of a use of `target` through `segment`, each
@@ -1736,7 +1766,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		while frame != GenericFrameIdx::ROOT {
 			let start = self.sema.generic_frames.parent_count(frame);
 			if start >= proven {
-				let own = self.sema.generic_frames.param_names(frame).len();
+				let own = self.sema.generic_frames.params(frame).len();
 				self.sema.record_bounds_check(
 					&mut self.obligations.types,
 					self.scope.generic_frame,
@@ -1781,7 +1811,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 				})
 				.unwrap();
 			let index = at - self.sema.generic_frames.parent_count(frame);
-			let name = self.sema.generic_frames.param_names(frame)[index].inner;
+			let name = self.sema.generic_frames.params(frame)[index].name.inner;
 			let name = self.builder.strings.resolve(name).unwrap();
 			self.sema.diagnostics.push(
 				Diagnostic::error()
@@ -3428,6 +3458,10 @@ mod tests {
 				ExprKind::Char(value) => format!("{value:?}"),
 				ExprKind::String(contents) => {
 					format!("{:?}", self.strings.resolve(contents).unwrap())
+				}
+				ExprKind::ConstParam { param } => {
+					let formatter = self.sema.type_formatter(&self.strings);
+					format!("(param {})", formatter.display_type(param))
 				}
 				ExprKind::Array { elements } => {
 					list("array", body.args(elements))
@@ -5701,15 +5735,131 @@ mod tests {
 	}
 
 	#[test]
-	fn constant_parameters_and_arguments_are_not_checked_yet() {
+	fn a_constant_parameter_is_a_value_of_its_declared_type() {
 		let case = TestCase::new(indoc! {r#"
-				struct Buffer<const N: u32>(a: u8);
-				func f(b: Buffer<4>) {}
+				memory heap: u32;
+				struct Buffer<const N: u32>(data: heap::&[u8; N]);
+				func scaled<const N: u32>(x: u32) -> u32 { x * N }
+				func flag<const F: Bool>() -> Bool { F }
+				func letter<const C: Char>() -> Char { C }
+				func length<const N: u32>(b: Buffer<N>) -> u32 { N }
+				const BIG: u32 = 300;
+				func calls() {
+					_ = scaled::<4>(1);
+					_ = scaled::<const BIG>(1);
+					_ = flag::<const True>();
+					_ = letter::<'a'>();
+				}
+			"#});
+		case.diagnostics().assert_none();
+	}
+
+	#[test]
+	fn a_constant_parameter_is_an_integer_bool_or_char() {
+		for (source, code) in [
+			(
+				"func f<const N: f32>() {}",
+				DiagnosticCode::InvalidConstParamType,
+			),
+			(
+				"func f<const N: (u8, u8)>() {}",
+				DiagnosticCode::InvalidConstParamType,
+			),
+			(
+				"func f<const N: const_int>() {}",
+				DiagnosticCode::UnsupportedExpression,
+			),
+			(
+				"func f<T, const N: T>() {}",
+				DiagnosticCode::UnsupportedExpression,
+			),
+		] {
+			TestCase::new(source).diagnostics().assert_codes(&[code]);
+		}
+	}
+
+	#[test]
+	fn a_constant_parameter_is_no_type() {
+		let case = TestCase::new("func f<const N: u32>(x: N) {}");
+		case.diagnostics().assert_codes(&[DiagnosticCode::NotAType]);
+	}
+
+	#[test]
+	fn an_argument_is_of_its_parameters_kind() {
+		let case = TestCase::new(indoc! {r#"
+				func constant<const N: u32>() {}
+				func ty<T>() {}
+				func bare<const N: u32>() { ty::<N>(); }
+				func calls() { constant::<u32>(); ty::<4>(); }
 			"#});
 		case.diagnostics().assert_codes(&[
-			DiagnosticCode::UnsupportedExpression,
-			DiagnosticCode::UnsupportedExpression,
+			DiagnosticCode::GenericArgumentKind,
+			DiagnosticCode::GenericArgumentKind,
+			DiagnosticCode::GenericArgumentKind,
 		]);
+		case.diagnostics()
+			.assert_error_saying("`N` takes a constant, but this is a type");
+		case.diagnostics()
+			.assert_error_saying("`T` takes a type, but this is a constant");
+	}
+
+	#[test]
+	fn a_constant_argument_is_representable_as_its_parameter() {
+		for (source, code) in [
+			(
+				"func f<const N: u8>() {} func g() { f::<256>(); }",
+				DiagnosticCode::IntegerLiteralOutOfRange,
+			),
+			(
+				"func f<const N: u8>() {} func g() { f::<-1>(); }",
+				DiagnosticCode::IntegerLiteralOutOfRange,
+			),
+			(
+				"func f<const N: i8>() {} func g() { f::<-129>(); }",
+				DiagnosticCode::IntegerLiteralOutOfRange,
+			),
+			(
+				"func f<const N: u8>() {} func g() { f::<1.5>(); }",
+				DiagnosticCode::TypeMistmatch,
+			),
+			(
+				"func f<const N: Bool>() {} func g() { f::<1>(); }",
+				DiagnosticCode::TypeMistmatch,
+			),
+			(
+				"const W: u32 = 1; func f<const N: u8>() {} func g() { f::<const W>(); }",
+				DiagnosticCode::TypeMistmatch,
+			),
+			(
+				"const W: const_int = 300; func f<const N: u8>() {} func g() { f::<const W>(); }",
+				DiagnosticCode::IntegerLiteralOutOfRange,
+			),
+		] {
+			TestCase::new(source).diagnostics().assert_codes(&[code]);
+		}
+		let case = TestCase::new(indoc! {r#"
+				const W: const_int = 200;
+				func f<const N: u8>() {}
+				func g() { f::<255>(); f::<'a'>(); f::<const W>(); }
+				func h<const N: i8>() {}
+				func k() { h::<-128>(); }
+			"#});
+		case.diagnostics().assert_none();
+	}
+
+	#[test]
+	fn a_constant_parameter_as_a_length_is_of_its_memorys_size() {
+		let case = TestCase::new(indoc! {r#"
+				memory wide: u64;
+				memory narrow: u32;
+				func fits<const N: u32>(p: narrow::&[u8; N]) {}
+				func mismatch<const N: u32>(p: wide::&[u8; N]) {}
+			"#});
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::TypeMistmatch]);
+		case.diagnostics().assert_error_saying(
+			"an array's length is a `u64`, but `N` is a `u32`",
+		);
 	}
 
 	#[test]

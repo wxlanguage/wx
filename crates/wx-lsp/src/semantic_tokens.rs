@@ -23,7 +23,8 @@ use tower_lsp_server::ls_types::{
 use wx_compiler::diagnostics::TextSpan;
 use wx_compiler::symbols::Keyword;
 use wx_compiler::tir::{
-	BodyOwner, DeclKind, Definition, FunctionIdx, MemberKind, Reference,
+	BodyOwner, DeclKind, Definition, FunctionIdx, MemberKind, ParamKind,
+	Reference,
 };
 use wx_compiler::vfs::{FileId, Files};
 
@@ -320,7 +321,12 @@ fn classify(
 			(TokenType::Property, mutable)
 		}
 		Definition::Parameter { .. } => (TokenType::Parameter, 0),
-		Definition::TypeParam { .. } => (TokenType::TypeParameter, 0),
+		Definition::GenericParam { frame, index } => {
+			match sema.generic_frames.param_kind(frame, index) {
+				ParamKind::Type => (TokenType::TypeParameter, 0),
+				ParamKind::Const { .. } => (TokenType::Variable, READONLY),
+			}
+		}
 		// Only `Self` names an impl's target, and it is a keyword.
 		Definition::InherentImplTarget(_) | Definition::TraitImplTarget(_) => {
 			(TokenType::Keyword, 0)

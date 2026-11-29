@@ -150,7 +150,7 @@ pub enum Reference {
 	},
 	/// A generic parameter, or a trait's own `Self`: its frame and position
 	/// in it.
-	TypeParam { frame: GenericFrameIdx, index: u32 },
+	GenericParam { frame: GenericFrameIdx, index: u32 },
 	/// A member selected through a type: `T::A`, `<X as Tr>::A`.
 	Member(MemberKind),
 	/// The label of a jump target of the body `owner`, named by a `break`
@@ -203,7 +203,7 @@ pub enum Definition {
 		function: FunctionIdx,
 		parameter: ParamIdx,
 	},
-	TypeParam {
+	GenericParam {
 		frame: GenericFrameIdx,
 		index: u32,
 	},
@@ -259,8 +259,8 @@ impl Reference {
 				function,
 				parameter,
 			},
-			Reference::TypeParam { frame, index } => {
-				Definition::TypeParam { frame, index }
+			Reference::GenericParam { frame, index } => {
+				Definition::GenericParam { frame, index }
 			}
 			Reference::Member(kind) => Definition::Member(kind),
 			Reference::Label { owner, target } => {
@@ -308,11 +308,9 @@ impl Semantics {
 		let decls = &self.decls;
 		match definition {
 			Definition::Item(key) => Some(decls.declaration_span(key)),
-			Definition::TypeParam { frame, index } => {
-				let name = self
-					.generic_frames
-					.param_names(frame)
-					.get(index as usize)?;
+			Definition::GenericParam { frame, index } => {
+				let name =
+					self.generic_frames.params(frame).get(index as usize)?.name;
 				let file =
 					self.env_owner_file(self.generic_frames.owner(frame));
 				Some(SourceSpan::new(file, name.span))
@@ -516,19 +514,17 @@ impl Semantics {
 				self.generic_frames.parent(frame)
 			});
 			for declaring in chain {
-				for (index, name) in self
-					.generic_frames
-					.param_names(declaring)
-					.iter()
-					.enumerate()
+				for (index, param) in
+					self.generic_frames.params(declaring).iter().enumerate()
 				{
+					let name = param.name;
 					let index = index as u32;
 					if self.generic_frames.resolve(frame, name.inner)
 						== Some((declaring, index))
 					{
 						found.push((
 							name.inner,
-							Definition::TypeParam {
+							Definition::GenericParam {
 								frame: declaring,
 								index,
 							},
@@ -1008,7 +1004,7 @@ mod tests {
 					let name = self.strings.resolve(name).unwrap();
 					match definition {
 						Definition::Local { .. } => format!("{name} (local)"),
-						Definition::TypeParam { .. } => {
+						Definition::GenericParam { .. } => {
 							format!("{name} (param)")
 						}
 						_ => name.to_string(),
@@ -1218,7 +1214,7 @@ mod tests {
 		"});
 		assert!(matches!(
 			a.at("x: T", "T", Tier::Type),
-			Some(Reference::TypeParam { .. })
+			Some(Reference::GenericParam { .. })
 		));
 		assert_eq!(
 			a.at("x: T", "T", Tier::Type),
@@ -1618,7 +1614,7 @@ mod tests {
 				<T as Tr>::make(value)
 			}
 		"});
-		let parameter = Reference::TypeParam {
+		let parameter = Reference::GenericParam {
 			frame: a.sema.functions[usize::from(a.function_index("f"))]
 				.generic_params,
 			index: 0,
@@ -1680,7 +1676,7 @@ mod tests {
 		};
 		assert_eq!(
 			a.at("self: Self", "Self", Tier::Type),
-			Some(Reference::TypeParam {
+			Some(Reference::GenericParam {
 				frame: a.sema.traits[usize::from(trait_index)].generic_params,
 				index: 0,
 			})
@@ -2399,7 +2395,9 @@ mod tests {
 			.map(|(name, definition)| {
 				let name = analysis.strings.resolve(name).unwrap();
 				match definition {
-					Definition::TypeParam { .. } => format!("{name} (param)"),
+					Definition::GenericParam { .. } => {
+						format!("{name} (param)")
+					}
 					_ => name.to_string(),
 				}
 			})

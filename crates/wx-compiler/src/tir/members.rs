@@ -1037,7 +1037,7 @@ impl Semantics {
 	) -> MemberLookup {
 		if matches!(
 			self.types.resolve(receiver),
-			Type::TypeParam { .. } | Type::TypeProjection { .. }
+			Type::GenericParam { .. } | Type::TypeProjection { .. }
 		) {
 			match self.resolve_bound_member(
 				strings,
@@ -1346,7 +1346,7 @@ impl Semantics {
 				DeclKind::Struct(index) => {
 					let params =
 						self.structs[usize::from(index)].generic_params;
-					let count = self.generic_frames.param_names(params).len();
+					let count = self.generic_frames.params(params).len();
 					self.types
 						.intern_struct(index, &vec![TypeIndex::INFER; count])
 				}
@@ -1360,7 +1360,7 @@ impl Semantics {
 							let alias = &self.type_aliases[usize::from(index)];
 							if !self
 								.generic_frames
-								.param_names(alias.generic_params)
+								.params(alias.generic_params)
 								.is_empty()
 							{
 								return None;
@@ -1371,7 +1371,7 @@ impl Semantics {
 				}
 				_ => return None,
 			},
-			Definition::TypeParam { frame, index } => {
+			Definition::GenericParam { frame, index } => {
 				self.generic_frames.param_types(frame)[index as usize]
 			}
 			Definition::InherentImplTarget(index) => {
@@ -1599,7 +1599,7 @@ impl Semantics {
 	) -> MemberLookup {
 		if !matches!(
 			self.types.resolve(receiver),
-			Type::TypeParam { .. } | Type::TypeProjection { .. }
+			Type::GenericParam { .. } | Type::TypeProjection { .. }
 		) {
 			return MemberLookup::NotFound;
 		}

@@ -1009,7 +1009,7 @@ impl<'a> ClauseTables<'a> {
 		recursion_budget: usize,
 	) -> DeclarationSources<'a, 't> {
 		let reflexive_trait = match *types.resolve(receiver) {
-			Type::TypeParam { frame, .. } => {
+			Type::GenericParam { frame, .. } => {
 				match self.generic_frames.owner(frame) {
 					GenericFrameOwner::Trait(index) => Some(index),
 					_ => None,
@@ -1155,7 +1155,7 @@ impl Iterator for DeclarationSources<'_, '_> {
 			return None;
 		}
 		match *self.types.resolve(current) {
-			Type::TypeParam { .. } => {
+			Type::GenericParam { .. } => {
 				self.scope = Some(self.context);
 				self.next()
 			}
@@ -1304,7 +1304,7 @@ pub(super) fn known_distinct(
 			| Type::ConstInt
 			| Type::ConstFloat
 			| Type::ConstChar
-			| Type::TypeParam { .. }
+			| Type::GenericParam { .. }
 			| Type::TypeProjection { .. },
 			_,
 		)
@@ -1315,7 +1315,7 @@ pub(super) fn known_distinct(
 			| Type::ConstInt
 			| Type::ConstFloat
 			| Type::ConstChar
-			| Type::TypeParam { .. }
+			| Type::GenericParam { .. }
 			| Type::TypeProjection { .. },
 		) => false,
 		// A nominal type is its declaration: two declarations never meet,

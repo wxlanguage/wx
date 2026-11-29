@@ -130,7 +130,7 @@ impl ImplTarget {
 			| Type::ConstChar
 			| Type::Tuple { .. }
 			| Type::Pointer { .. }
-			| Type::TypeParam { .. }
+			| Type::GenericParam { .. }
 			| Type::TypeProjection { .. }
 			| Type::Value { .. }
 			| Type::ConstRef { .. } => return None,

@@ -237,6 +237,8 @@ define_diagnostic_codes! {
 		UnknownAttribute => "W2115",
 		DuplicateAttribute => "W2116",
 		IntrinsicOutsideCore => "E2117",
+		InvalidConstParamType => "E2118",
+		GenericArgumentKind => "E2119",
 	}
 }
 

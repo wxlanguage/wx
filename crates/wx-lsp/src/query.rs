@@ -286,8 +286,8 @@ pub(crate) fn definitions(
 		}
 	}
 	for frame in sema.generic_frames.frames() {
-		for index in 0..sema.generic_frames.param_names(frame).len() {
-			add(Definition::TypeParam {
+		for index in 0..sema.generic_frames.params(frame).len() {
+			add(Definition::GenericParam {
 				frame,
 				index: index as u32,
 			});

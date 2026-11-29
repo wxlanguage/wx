@@ -1350,6 +1350,9 @@ impl<'a> Lowerer<'a> {
 				constant,
 				type_args,
 			} => self.lower_constant(body, state, expr, constant, type_args, ty),
+			ExprKind::ConstParam { param } => {
+				self.lower_const_param(body, state, expr, param, ty)
+			}
 			ExprKind::String(_)
 			| ExprKind::Array { .. }
 			| ExprKind::ArrayRepeat { .. } => self.lower_static(body, state, expr, ty),
@@ -8708,6 +8711,105 @@ mod tests {
 			assert_eq!(call(store, "called"), 42);
 			assert_eq!(call(store, "bumped"), 12);
 			assert_eq!(call(store, "sized"), 2);
+		});
+	}
+
+	/// A constant parameter's value is its instance's argument.
+	#[test]
+	fn a_constant_parameter_is_its_arguments_value() {
+		let source = r#"
+			const NEG: i32 = -1;
+			func add<const N: u32>(x: u32) -> u32 { x + N }
+			func neg<const N: i64>() -> i64 { N }
+			func pick<const F: Bool>(a: i32, b: i32) -> i32 { if (F) { a } else { b } }
+			func letter<const C: Char>() -> Char { C }
+			func narrow<const N: i32>() -> i32 { N }
+			func sum() -> u32 { add::<3>(4) * 100 + add::<10>(0) }
+			func wide() -> i64 { neg::<-5>() }
+			func picked() -> i32 { pick::<const True>(1, 2) * 10 + pick::<const False>(1, 2) }
+			func code() -> u32 { transmute(letter::<'a'>()) }
+			func named() -> i32 { narrow::<-1>() * 10 + narrow::<const NEG>() }
+			export { sum, wide, picked, code, named }
+		"#;
+		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+			let (mut store, instance) = instantiate_with_policy(source, policy);
+			let call_i32 = |store: &mut wasmtime::Store<()>, name| {
+				instance
+					.get_typed_func::<(), i32>(&mut *store, name)
+					.unwrap()
+					.call(&mut *store, ())
+					.unwrap()
+			};
+			assert_eq!(call_i32(&mut store, "sum"), 710);
+			assert_eq!(call_i32(&mut store, "picked"), 12);
+			assert_eq!(call_i32(&mut store, "code"), 97);
+			assert_eq!(call_i32(&mut store, "named"), -11);
+			let wide = instance
+				.get_typed_func::<(), i64>(&mut store, "wide")
+				.unwrap();
+			assert_eq!(wide.call(&mut store, ()).unwrap(), -5);
+		}
+	}
+
+	/// A literal argument and a named constant of the same value give one
+	/// instance: a literal's bits are its value's in the parameter's type.
+	#[test]
+	fn equal_constant_arguments_are_one_instance() {
+		let source = r#"
+			const NEG: i32 = -1;
+			func narrow<const N: i32>() -> i32 { N }
+			func both() -> i32 { narrow::<-1>() + narrow::<const NEG>() }
+			export { both }
+		"#;
+		let mut strings = crate::symbols::Keyword::create_interner();
+		let graph =
+			crate::tir::signatures::tests::source_graph(source, &mut strings);
+		let mir = crate::tir::lower(
+			&mut crate::tir::check(&graph, &mut strings),
+			&strings,
+		)
+		.expect("the instances lower");
+		// `both` and one instance of `narrow`.
+		assert_eq!(mir.functions.len(), 2);
+	}
+
+	/// A constant parameter as an array's length, inferred from an argument,
+	/// and in a struct and the impls over it.
+	#[test]
+	fn a_constant_parameter_is_an_arrays_length() {
+		let source = r#"
+			#[memory_limits{ min_pages: 1 }]
+			memory heap: u32;
+			struct Buf<const N: u32>(data: heap::&[u8; N]);
+			trait Count: StackValue { func count(self: Self) -> u32; }
+			impl<const N: u32> Count for Buf<N> {
+				func count(self: Self) -> u32 { N * 2 }
+			}
+			impl<const N: u32> Buf<N> {
+				func capacity(self: Self) -> u32 { N + 100 }
+			}
+			func len_of<const N: u32>(p: heap::&[u8; N]) -> u32 { N }
+			func inferred() -> u32 {
+				local p: heap::&[u8; 5] = transmute::<u32, _>(16);
+				local b = Buf(p);
+				len_of(p) * 100000 + b.count() * 1000 + b.capacity()
+			}
+			func explicit() -> u32 {
+				local p: heap::&[u8; 3] = transmute::<u32, _>(16);
+				len_of::<3>(p)
+			}
+			export { inferred, explicit, heap as "heap" }
+		"#;
+		each_policy(source, |store, instance, _| {
+			let call = |store: &mut wasmtime::Store<()>, name| {
+				instance
+					.get_typed_func::<(), u32>(&mut *store, name)
+					.unwrap()
+					.call(&mut *store, ())
+					.unwrap()
+			};
+			assert_eq!(call(store, "inferred"), 510105);
+			assert_eq!(call(store, "explicit"), 3);
 		});
 	}
 

@@ -94,7 +94,7 @@ impl Semantics {
 		definition: Definition,
 	) -> Vec<SourceClauseId> {
 		match definition {
-			Definition::TypeParam { frame, index } => {
+			Definition::GenericParam { frame, index } => {
 				let subject =
 					self.generic_frames.param_types(frame)[index as usize];
 				self.bounds_written_on(frame, subject)
@@ -361,11 +361,12 @@ impl TypeFormatter<'_> {
 				);
 				self.write_type_args(f, limit, type_args);
 			}
-			Type::TypeParam {
+			Type::GenericParam {
 				frame, param_index, ..
 			} => {
-				let symbol = self.generic_frames.param_names(*frame)
+				let symbol = self.generic_frames.params(*frame)
 					[*param_index as usize]
+					.name
 					.inner;
 				f.push_str(self.strings.resolve(symbol).unwrap());
 			}
@@ -600,10 +601,10 @@ mod tests {
 			let index = self
 				.sema
 				.generic_frames
-				.param_names(frame)
+				.params(frame)
 				.iter()
 				.position(|param| {
-					self.strings.resolve(param.inner) == Some(name)
+					self.strings.resolve(param.name.inner) == Some(name)
 				})
 				.unwrap_or_else(|| {
 					panic!(
@@ -630,12 +631,12 @@ mod tests {
 			param: &str,
 		) -> Vec<SourceClauseId> {
 			let (env, index) = self.parameter(function, param);
-			let names = self.sema.generic_frames.param_names(env);
-			let after = names[index].span.end;
-			let before = names
+			let params = self.sema.generic_frames.params(env);
+			let after = params[index].name.span.end;
+			let before = params
 				.get(index + 1)
 				.map_or(crate::diagnostics::TextOffset::from(u32::MAX), |n| {
-					n.span.start
+					n.name.span.start
 				});
 			let file_id = self.sema.decls.file_id(
 				self.sema.decls.functions[usize::from(self.function(function))]

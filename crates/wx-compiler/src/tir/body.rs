@@ -291,6 +291,11 @@ pub enum ExprKind {
 		constant: ConstIdx,
 		type_args: GenericArgs,
 	},
+	/// A constant parameter's value: `param` is its `Type::GenericParam`, which
+	/// an instance's arguments replace with the constant they give.
+	ConstParam {
+		param: TypeIndex,
+	},
 	/// An enum variant written without a value: the value of the variant
 	/// before it, plus one, in the enum's repr.
 	NextDiscriminant(ConstIdx),

@@ -1787,7 +1787,7 @@ impl Semantics {
 			| Type::Enum { .. }
 			| Type::Memory { .. }
 			| Type::Global { .. }
-			| Type::TypeParam { .. }
+			| Type::GenericParam { .. }
 			| Type::Value { .. } => return Ok(ty),
 		};
 		Ok(self.types.intern(rebuilt))
@@ -2006,7 +2006,7 @@ impl Semantics {
 			Type::Slice { .. } | Type::Array { .. } => {
 				return Ok(Some(ty.ty()));
 			}
-			Type::TypeParam { .. } | Type::TypeProjection { .. } => {
+			Type::GenericParam { .. } | Type::TypeProjection { .. } => {
 				let stack_value = self
 					.decls
 					.intrinsics
@@ -2222,7 +2222,7 @@ impl Semantics {
 				}
 				Ok(true)
 			}
-			Type::TypeParam { .. } | Type::TypeProjection { .. } => {
+			Type::GenericParam { .. } | Type::TypeProjection { .. } => {
 				let stack_value = self
 					.decls
 					.intrinsics
@@ -2390,7 +2390,7 @@ impl Semantics {
 					self.types.intern_tuple(&[size, element])
 				}))
 			}
-			Type::TypeParam { .. } | Type::TypeProjection { .. } => {
+			Type::GenericParam { .. } | Type::TypeProjection { .. } => {
 				let intrinsics = &self.decls.intrinsics;
 				let (Some(stack_value), Some(array)) =
 					(intrinsics.stack_value, intrinsics.array)

@@ -239,7 +239,7 @@ impl Semantics {
 	fn root_frame(&self, mut ty: TypeIndex) -> Option<GenericFrameIdx> {
 		loop {
 			match *self.types.resolve(ty) {
-				Type::TypeParam { frame, .. } => return Some(frame),
+				Type::GenericParam { frame, .. } => return Some(frame),
 				Type::TypeProjection { base, .. } => ty = base,
 				_ => return None,
 			}

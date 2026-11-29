@@ -424,7 +424,7 @@ impl Semantics {
 			Type::Array { of, .. } | Type::Slice { of } => {
 				self.walk_direct(strings, env, of, deps, start)
 			}
-			Type::TypeParam { .. } => {
+			Type::GenericParam { .. } => {
 				deps.params.push(ty);
 				Ok(true)
 			}

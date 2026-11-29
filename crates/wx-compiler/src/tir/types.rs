@@ -291,11 +291,9 @@ impl GenericArgArena {
 
 #[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-// `TypeParam`/`TypeProjection` echo the enum's own
-// name because "type" is the domain term (a type parameter, an associated
-// type), not accidental repetition — renaming to `Param`/`Associated` would
-// read worse at every call site (`Type::Param` loses the "type" a reader
-// needs to parse `owner`/`param_index` at a glance).
+// `TypeProjection` echoes the enum's own name because "type" is the domain
+// term (an associated type), not accidental repetition. A parameter is a
+// `GenericParam`: its slot holds a type or a constant (`ParamKind`).
 #[allow(clippy::enum_variant_names)]
 pub enum Type {
 	Error,
@@ -401,8 +399,9 @@ pub enum Type {
 	/// index within that frame. Every use shares one interned instance.
 	/// A method's own parameter zero and its parent impl's parameter zero
 	/// have different frames; lookup and substitution must respect both
-	/// parts of the identity. The frame itself records its declaration owner.
-	TypeParam {
+	/// parts of the identity. The frame itself records its declaration owner
+	/// and the parameter's kind: a type, or a constant (`ParamKind`).
+	GenericParam {
 		frame: GenericFrameIdx,
 		param_index: u32,
 	},
@@ -447,7 +446,7 @@ impl TypeFlags {
 	/// A const kind (`ConstInt`, `ConstFloat`, `ConstChar`) is in it,
 	/// which context has not replaced with a concrete type yet.
 	pub(super) const HAS_CONST_KIND: Self = Self(1 << 2);
-	/// A `TypeParam` is in it: substitution can change the type.
+	/// A `GenericParam` is in it: substitution can change the type.
 	pub(super) const HAS_PARAM: Self = Self(1 << 3);
 	/// A `TypeProjection` or a `ConstRef` is in it: normalization can
 	/// change the type.
@@ -590,7 +589,7 @@ impl TypeInterner {
 		}
 		match (expected, found) {
 			(
-				Type::TypeParam {
+				Type::GenericParam {
 					frame: owner,
 					param_index,
 				},
@@ -991,7 +990,7 @@ impl TypeInterner {
 				.union(TypeFlags::HAS_CONST_REF)
 				.union(self.flags_of_list(type_args))
 				.without(TypeFlags::HAS_UNPLACED),
-			Type::TypeParam { .. } => TypeFlags::HAS_PARAM,
+			Type::GenericParam { .. } => TypeFlags::HAS_PARAM,
 			Type::Never
 			| Type::U8
 			| Type::I8
@@ -1063,7 +1062,7 @@ impl TypeInterner {
 	pub(super) fn is_param_or_projection(&self, ty: TypeIndex) -> bool {
 		matches!(
 			self.resolve(ty),
-			Type::TypeParam { .. } | Type::TypeProjection { .. }
+			Type::GenericParam { .. } | Type::TypeProjection { .. }
 		)
 	}
 
@@ -1075,7 +1074,7 @@ impl TypeInterner {
 	/// says, unreduced or not).
 	pub(super) fn is_abstract(&self, ty: TypeIndex) -> bool {
 		match *self.resolve(ty) {
-			Type::TypeParam { .. } => true,
+			Type::GenericParam { .. } => true,
 			Type::TypeProjection { base, .. } => self.is_abstract(base),
 			_ => false,
 		}
@@ -1256,7 +1255,7 @@ impl TypeInterner {
 		}
 		match (*self.resolve(declared), *self.resolve(actual)) {
 			(
-				Type::TypeParam {
+				Type::GenericParam {
 					frame: owner,
 					param_index,
 				},
@@ -1422,7 +1421,7 @@ impl TypeInterner {
 			return ty;
 		}
 		match *self.resolve(ty) {
-			Type::TypeParam { frame, param_index } => match substitution
+			Type::GenericParam { frame, param_index } => match substitution
 				.frames
 				.flat_slot(substitution.frame, frame, param_index)
 			{
@@ -1571,7 +1570,7 @@ impl TypeInterner {
 index_newtype!(GenericFrameIdx);
 
 /// Replacements for every parameter on `frame`'s chain: `args` is the chain's
-/// flat argument list, outer frames first, so `TypeParam { frame: e, i }` is
+/// flat argument list, outer frames first, so `GenericParam { frame: e, i }` is
 /// replaced by `args[parent_count(e) + i]` for each frame `e` on the chain
 /// (`GenericFrameArena::flat_slot`). Parameters of any other frame, including a
 /// frame nested inside `frame`, are untouched, so instantiating an outer frame
@@ -1676,7 +1675,7 @@ impl GenericFrameOwner {
 /// own explicit `<T>`. Every frame declares parameters, and nothing else.
 ///
 /// A parameter is a `T` from `<T: Bound>`, or a trait's or typeset's own
-/// `Self`, interned as `Type::TypeParam { frame, param_index }` the moment its
+/// `Self`, interned as `Type::GenericParam { frame, param_index }` the moment its
 /// frame is built. An impl's `Self` is not a parameter: it names the impl's
 /// target, found through the impl's frame (`GenericFrameArena::enclosing_impl`).
 /// No bounds here: those are a resolved-signature fact (see `signatures.rs`'s
@@ -1685,8 +1684,8 @@ impl GenericFrameOwner {
 /// `parent_count` is how many parameters the frames above this one declare
 /// (rustc's `Generics::parent_count`): a parameter's position in its chain's
 /// flat argument list is `parent_count + param_index`. A frame's parameters
-/// live in the arena's tables: `len` names from `names_start`, and from
-/// `types_start` its identity arguments, `parent_count + len` of them.
+/// live in the arena's tables: `len` declarations from `params_start`, and
+/// from `types_start` its identity arguments, `parent_count + len` of them.
 enum GenericFrame {
 	Root,
 	Item {
@@ -1694,7 +1693,7 @@ enum GenericFrame {
 		parent: GenericFrameIdx,
 		parent_count: u32,
 		len: u32,
-		names_start: u32,
+		params_start: u32,
 		types_start: u32,
 	},
 }
@@ -1719,12 +1718,37 @@ enum GenericFrame {
 /// `TypeIndex`.
 pub struct GenericFrameArena {
 	frames: Vec<GenericFrame>,
-	/// Each frame's own parameter names.
-	names: Vec<Spanned<SymbolU32>>,
+	/// Every frame's own parameters, each frame's a run.
+	params: Vec<GenericParamDecl>,
 	/// Each frame's identity arguments: the parameters of its whole chain,
 	/// outer frames first, so an instantiation of a frame with its own
 	/// parameters is a slice of this.
 	types: Vec<TypeIndex>,
+}
+
+/// One declared generic parameter.
+#[derive(Clone, Copy)]
+pub struct GenericParamDecl {
+	pub name: Spanned<SymbolU32>,
+	pub kind: ParamKind,
+}
+
+/// What a generic parameter holds: a type, or a constant of a type
+/// (`const N: u32`). This is the parameter itself, not an assumption about
+/// it: a type parameter's bounds, and a constant's refinements, are clauses
+/// in its frame's assumption env. A constant parameter keeps a `GenericParam`
+/// slot like a type's, and its argument is a constant in a type
+/// (`Type::Value`, `Type::ConstRef`, or another constant parameter), as an
+/// array's length is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(any(debug_assertions, test), derive(Debug))]
+pub enum ParamKind {
+	Type,
+	/// `ty` is resolved in the frame right after it is pushed
+	/// (`resolve_const_kind`); until then, and when it is reported, `ERROR`.
+	Const {
+		ty: TypeIndex,
+	},
 }
 
 impl GenericFrameIdx {
@@ -1740,12 +1764,12 @@ impl GenericFrameArena {
 	pub(super) fn new() -> Self {
 		Self {
 			frames: vec![GenericFrame::Root],
-			names: Vec::new(),
+			params: Vec::new(),
 			types: Vec::new(),
 		}
 	}
 
-	/// Builds a new frame out of `owner`'s own declared parameter names —
+	/// Builds a new frame out of `owner`'s own declared parameters —
 	/// the "insert the identities" step, and *only* that: no bounds (a
 	/// bound can reference a sibling param, so it can only resolve once the
 	/// frame this returns already exists — the caller's job, strictly
@@ -1755,7 +1779,7 @@ impl GenericFrameArena {
 	/// fresh `<T, U>` list and a single-entry abstract `Self` frame (trait,
 	/// typeset); it is the only way a frame is made.
 	///
-	/// Interns each name's own `Type::TypeParam` against the frame's id
+	/// Interns each name's own `Type::GenericParam` against the frame's id
 	/// before the frame exists, predicted from the arena's length.
 	#[inline]
 	pub(super) fn push_param_frame(
@@ -1763,18 +1787,18 @@ impl GenericFrameArena {
 		types: &mut TypeInterner,
 		owner: GenericFrameOwner,
 		parent: GenericFrameIdx,
-		names: impl IntoIterator<Item = Spanned<SymbolU32>>,
+		params: impl IntoIterator<Item = GenericParamDecl>,
 	) -> GenericFrameIdx {
 		let frame =
 			GenericFrameIdx::new(u32::try_from(self.frames.len()).unwrap());
 		let parent_count = self.generic_count(parent);
-		let names_start = self.names.len();
-		self.names.extend(names);
-		let len = self.names.len() - names_start;
+		let params_start = self.params.len();
+		self.params.extend(params);
+		let len = self.params.len() - params_start;
 		let types_start = self.types.len();
 		self.types.extend_from_within(self.identity_range(parent));
 		self.types.extend((0..len).map(|index| {
-			types.intern(Type::TypeParam {
+			types.intern(Type::GenericParam {
 				frame,
 				param_index: u32::try_from(index).unwrap(),
 			})
@@ -1784,7 +1808,7 @@ impl GenericFrameArena {
 			parent,
 			parent_count: u32::try_from(parent_count).unwrap(),
 			len: u32::try_from(len).unwrap(),
-			names_start: u32::try_from(names_start).unwrap(),
+			params_start: u32::try_from(params_start).unwrap(),
 			types_start: u32::try_from(types_start).unwrap(),
 		});
 		frame
@@ -1794,19 +1818,59 @@ impl GenericFrameArena {
 	pub fn frames(&self) -> impl Iterator<Item = GenericFrameIdx> + '_ {
 		(0..self.frames.len())
 			.map(|index| GenericFrameIdx::new(index as u32))
-			.filter(|&frame| !self.param_names(frame).is_empty())
+			.filter(|&frame| !self.params(frame).is_empty())
 	}
 
-	/// The names of `frame`'s own parameters. A declaration without
-	/// generics has no frame of its own and stores `ROOT`, which declares
-	/// none.
+	/// `frame`'s own parameters. A declaration without generics has no frame
+	/// of its own and stores `ROOT`, which declares none.
 	#[inline]
-	pub fn param_names(&self, frame: GenericFrameIdx) -> &[Spanned<SymbolU32>] {
+	pub fn params(&self, frame: GenericFrameIdx) -> &[GenericParamDecl] {
 		match self.frames[usize::from(frame)] {
 			GenericFrame::Item {
-				len, names_start, ..
-			} => &self.names[names_start as usize..][..len as usize],
+				len, params_start, ..
+			} => &self.params[params_start as usize..][..len as usize],
 			GenericFrame::Root => &[],
+		}
+	}
+
+	/// The kind of `frame`'s own parameter `index`.
+	#[inline]
+	pub fn param_kind(&self, frame: GenericFrameIdx, index: u32) -> ParamKind {
+		self.params(frame)[index as usize].kind
+	}
+
+	/// Gives `frame`'s own constant parameter `index` its declared type, once
+	/// it is resolved in the frame, right after the frame is pushed.
+	pub(super) fn resolve_const_kind(
+		&mut self,
+		frame: GenericFrameIdx,
+		index: u32,
+		ty: TypeIndex,
+	) {
+		let GenericFrame::Item { params_start, .. } =
+			self.frames[usize::from(frame)]
+		else {
+			unreachable!("the root frame declares none")
+		};
+		let param = &mut self.params[params_start as usize + index as usize];
+		debug_assert!(matches!(param.kind, ParamKind::Const { .. }));
+		param.kind = ParamKind::Const { ty };
+	}
+
+	/// The declared type of the constant parameter `ty` names, or `None`
+	/// when `ty` is no constant parameter.
+	pub(super) fn const_param_type(
+		&self,
+		types: &TypeInterner,
+		ty: TypeIndex,
+	) -> Option<TypeIndex> {
+		let Type::GenericParam { frame, param_index } = *types.resolve(ty)
+		else {
+			return None;
+		};
+		match self.param_kind(frame, param_index) {
+			ParamKind::Const { ty } => Some(ty),
+			ParamKind::Type => None,
 		}
 	}
 
@@ -1882,7 +1946,7 @@ impl GenericFrameArena {
 			.take_while(|&frame| frame != GenericFrameIdx::ROOT)
 	}
 
-	/// The position of `TypeParam { frame: owner, param_index }` in the
+	/// The position of `GenericParam { frame: owner, param_index }` in the
 	/// flat argument list of `frame`'s chain, or `None` when `owner` is not
 	/// on it.
 	pub(super) fn flat_slot(
@@ -1931,9 +1995,9 @@ impl GenericFrameArena {
 				GenericFrame::Root => return None,
 				GenericFrame::Item { parent, .. } => {
 					if let Some(index) = self
-						.param_names(current)
+						.params(current)
 						.iter()
-						.position(|param| param.inner == name)
+						.position(|param| param.name.inner == name)
 					{
 						return Some((current, u32::try_from(index).unwrap()));
 					}
@@ -2106,7 +2170,13 @@ mod tests {
 				types,
 				GenericFrameOwner::Function(FunctionIdx::new(0)),
 				GenericFrameIdx::ROOT,
-				vec![name; count],
+				vec![
+					GenericParamDecl {
+						name,
+						kind: ParamKind::Type,
+					};
+					count
+				],
 			);
 		}
 		envs
@@ -2117,7 +2187,7 @@ mod tests {
 		frame: GenericFrameIdx,
 		param_index: u32,
 	) -> TypeIndex {
-		types.intern(Type::TypeParam { frame, param_index })
+		types.intern(Type::GenericParam { frame, param_index })
 	}
 
 	#[test]

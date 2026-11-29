@@ -18,14 +18,17 @@ use super::clauses::{AssumptionEnvIdx, PublishedClauses, SourceClauseId};
 use string_interner::symbol::SymbolU32;
 
 use super::decls::{BindingKey, DeclKind, Declarations, Tier, TraitIdx};
+use super::eval::const_param_bits;
 use super::impls::ImplTarget;
 use super::members::{MemberLookup, report_no_such_type_member};
-use super::obligations::{BoundRequirements, TypeObligation};
+use super::obligations::{BoundRequirements, ConstantPosition, TypeObligation};
 use super::signatures::{LexicalScope, Semantics};
 use super::solver::{
 	NormalizationDepth, RewriteFlags, SolverError, Subjects, UnsatisfiedClause,
 };
-use super::types::{GenericArgs, GenericFrameIdx, Type, TypeIndex};
+use super::types::{
+	GenericArgs, GenericFrameIdx, GenericParamDecl, ParamKind, Type, TypeIndex,
+};
 use crate::ast::{self, Keyword, Spanned, StringInterner};
 use crate::diagnostics::{DiagnosticCode, SourceSpan, TextSpan};
 use crate::tir::clauses::{BindingRef, BindingRequirement};
@@ -83,12 +86,22 @@ impl Semantics {
 			params_frame,
 			owner,
 		) {
-			let expected = self.generic_frames.param_names(params_frame).len();
+			let expected = self.generic_frames.params(params_frame).len();
 			return vec![TypeIndex::ERROR; expected].into_boxed_slice();
 		}
 		if params_frame == GenericFrameIdx::ROOT {
 			return Box::new([]);
 		}
+		let mut args: Box<[TypeIndex]> = args.into();
+		self.check_argument_kinds(
+			strings,
+			obligations,
+			scope,
+			asts,
+			segment,
+			params_frame,
+			&mut args,
+		);
 		debug_assert_eq!(
 			parent_args.len(),
 			self.generic_frames.parent_count(params_frame),
@@ -113,7 +126,238 @@ impl Semantics {
 			SourceSpan::new(scope.file_id, segment.ident.span),
 			owner,
 		);
-		args.into()
+		args
+	}
+
+	/// Whether each of `args`, written in `segment` for `params_frame`'s own
+	/// parameters, is of its parameter's kind: a type for a type parameter, a
+	/// constant for a constant one. A literal is checked against the declared
+	/// type here, where its sign is still written; a named constant records
+	/// that its type is the declared one (`TypeObligation::ConstantType`).
+	/// An argument that does not fit is reported and made `ERROR`.
+	pub(super) fn check_argument_kinds(
+		&mut self,
+		strings: &StringInterner,
+		obligations: &mut Vec<TypeObligation>,
+		scope: LexicalScope,
+		asts: &[ast::AST],
+		segment: &ast::PathSegment,
+		params_frame: GenericFrameIdx,
+		args: &mut [TypeIndex],
+	) {
+		let ast = &asts[scope.file_id.as_usize()];
+		for (index, (arg, &written)) in
+			args.iter_mut().zip(ast.list(segment.type_args)).enumerate()
+		{
+			let index = u32::try_from(index).unwrap();
+			let site =
+				SourceSpan::new(scope.file_id, ast.type_argument_span(written));
+			let param = self.generic_frames.params(params_frame)
+				[index as usize]
+				.name
+				.inner;
+			let fits = match (
+				self.generic_frames.param_kind(params_frame, index),
+				written,
+			) {
+				// A bare constant parameter (`Buf<N>`) is written as a type.
+				(ParamKind::Type, ast::TypeArgument::Type(_))
+					if self
+						.generic_frames
+						.const_param_type(&self.types, *arg)
+						.is_some() =>
+				{
+					self.diagnostics.push(report_argument_kind(
+						strings,
+						site,
+						param,
+						"a type",
+						"a constant",
+					));
+					false
+				}
+				(ParamKind::Type, ast::TypeArgument::Type(_)) => true,
+				(ParamKind::Const { ty }, ast::TypeArgument::Type(_))
+					if self
+						.generic_frames
+						.const_param_type(&self.types, *arg)
+						.is_some() =>
+				{
+					if ty != TypeIndex::ERROR {
+						obligations.push(TypeObligation::ConstantType {
+							frame: scope.generic_frame,
+							length: *arg,
+							expected: ty,
+							position: ConstantPosition::Argument { param },
+							reference: site,
+						});
+					}
+					true
+				}
+				// `_` leaves either kind to be inferred.
+				(ParamKind::Const { .. }, ast::TypeArgument::Type(ty))
+					if matches!(ast.ty(ty), ast::TypeExpression::Infer) =>
+				{
+					true
+				}
+				(ParamKind::Type, ast::TypeArgument::Const(_)) => {
+					self.diagnostics.push(report_argument_kind(
+						strings,
+						site,
+						param,
+						"a type",
+						"a constant",
+					));
+					false
+				}
+				(ParamKind::Const { .. }, ast::TypeArgument::Type(_)) => {
+					self.diagnostics.push(
+						report_argument_kind(
+							strings,
+							site,
+							param,
+							"a constant",
+							"a type",
+						)
+						.with_note(
+							"a constant named by a path is written `const NAME`",
+						),
+					);
+					false
+				}
+				(
+					ParamKind::Const { ty },
+					ast::TypeArgument::Const(constant),
+				) => {
+					ty == TypeIndex::ERROR
+						|| self.check_constant_argument(
+							strings,
+							obligations,
+							scope,
+							site,
+							param,
+							ty,
+							ast.constant(constant),
+							arg,
+						)
+				}
+			};
+			if !fits {
+				*arg = TypeIndex::ERROR;
+			}
+		}
+	}
+
+	/// Whether the constant argument `written`, resolved as `arg`, can be the
+	/// constant parameter `param` of type `ty`. A literal's `arg` becomes its
+	/// value's bits in `ty` (`const_param_bits`), which a negative one could
+	/// not be before its type was known.
+	#[allow(clippy::too_many_arguments)]
+	fn check_constant_argument(
+		&mut self,
+		strings: &StringInterner,
+		obligations: &mut Vec<TypeObligation>,
+		scope: LexicalScope,
+		site: SourceSpan,
+		param: SymbolU32,
+		ty: TypeIndex,
+		written: ast::ConstArgument,
+		arg: &mut TypeIndex,
+	) -> bool {
+		let value =
+			match written {
+				ast::ConstArgument::Literal(ast::Literal::Int(magnitude)) => {
+					i128::from(magnitude)
+				}
+				ast::ConstArgument::Literal(ast::Literal::NegInt(
+					magnitude,
+				)) => -i128::from(magnitude),
+				ast::ConstArgument::Literal(ast::Literal::Char) => {
+					// An invalid character was reported where it was resolved.
+					let Type::Value { bits } = *self.types.resolve(*arg) else {
+						return true;
+					};
+					if ty == TypeIndex::CHAR {
+						return true;
+					}
+					i128::from(bits)
+				}
+				ast::ConstArgument::Literal(
+					ast::Literal::Float | ast::Literal::String,
+				) => {
+					let found = match written {
+						ast::ConstArgument::Literal(ast::Literal::Float) => {
+							"a float"
+						}
+						_ => "a string",
+					};
+					self.diagnostics.push(self.report_constant_mismatch(
+						strings, site, param, ty, found,
+					));
+					return false;
+				}
+				// Reported where it was resolved, or left to inference.
+				_ if *arg == TypeIndex::ERROR || *arg == TypeIndex::INFER => {
+					return true;
+				}
+				// A named constant: its type is checked once types are known.
+				_ => {
+					obligations.push(TypeObligation::ConstantType {
+						frame: scope.generic_frame,
+						length: *arg,
+						expected: ty,
+						position: ConstantPosition::Argument { param },
+						reference: site,
+					});
+					return true;
+				}
+			};
+		if !ty.is_integer() {
+			let found = match written {
+				ast::ConstArgument::Literal(ast::Literal::Char) => {
+					"a character"
+				}
+				_ => "an integer",
+			};
+			self.diagnostics.push(
+				self.report_constant_mismatch(strings, site, param, ty, found),
+			);
+			return false;
+		}
+		if self.value_representable(AssumptionEnvIdx::ROOT, ty, value) {
+			*arg = self.types.intern(Type::Value {
+				bits: const_param_bits(value, ty),
+			});
+			return true;
+		}
+		self.diagnostics.push(self.report_out_of_range(
+			strings,
+			format_args!("`{value}`"),
+			ty,
+			site,
+		));
+		false
+	}
+
+	/// The constant parameter `param` of type `ty` is given `found`, a literal
+	/// of another kind.
+	fn report_constant_mismatch(
+		&self,
+		strings: &StringInterner,
+		site: SourceSpan,
+		param: SymbolU32,
+		ty: TypeIndex,
+		found: &str,
+	) -> Diagnostic<FileId> {
+		let param = strings.resolve(param).unwrap();
+		let ty = self.type_formatter(strings).display_type(ty);
+		Diagnostic::error()
+			.with_code(DiagnosticCode::TypeMistmatch.code())
+			.with_message(format!("`{param}` is a `{ty}`, but this is {found}"))
+			.with_label(
+				site.primary_label()
+					.with_message(format!("expected `{ty}`, found {found}")),
+			)
 	}
 
 	/// Whether `segment` writes as many type arguments as `params_frame`
@@ -127,7 +371,7 @@ impl Semantics {
 		params_frame: GenericFrameIdx,
 		owner: GenericFrameOwner,
 	) -> bool {
-		let expected = self.generic_frames.param_names(params_frame).len();
+		let expected = self.generic_frames.params(params_frame).len();
 		if segment.type_args.len() == expected {
 			return true;
 		}
@@ -138,10 +382,31 @@ impl Semantics {
 			&asts[scope.file_id.as_usize()],
 			segment,
 			owner,
-			self.generic_frames.param_names(params_frame),
+			self.generic_frames.params(params_frame),
 		));
 		false
 	}
+}
+
+/// The parameter `param` takes `expected`, a type or a constant, and is
+/// given `found`, the other.
+fn report_argument_kind(
+	strings: &StringInterner,
+	site: SourceSpan,
+	param: SymbolU32,
+	expected: &str,
+	found: &str,
+) -> Diagnostic<FileId> {
+	let param = strings.resolve(param).unwrap();
+	Diagnostic::error()
+		.with_code(DiagnosticCode::GenericArgumentKind.code())
+		.with_message(format!(
+			"`{param}` takes {expected}, but this is {found}"
+		))
+		.with_label(
+			site.primary_label()
+				.with_message(format!("expected {expected}, found {found}")),
+		)
 }
 
 /// The checks bound satisfaction owns, run by the declaration check.
@@ -455,7 +720,7 @@ impl Semantics {
 	) -> Option<TextSpan> {
 		let (frame, param_index) = loop {
 			match *self.types.resolve(written) {
-				Type::TypeParam { frame, param_index } => {
+				Type::GenericParam { frame, param_index } => {
 					break (frame, param_index);
 				}
 				Type::TypeProjection { base, .. } => written = base,
@@ -547,7 +812,7 @@ impl Semantics {
 			// Every signature exists, so the bounds are ready to read.
 			None if matches!(
 				self.types.resolve(normalized),
-				Type::TypeParam { .. } | Type::TypeProjection { .. }
+				Type::GenericParam { .. } | Type::TypeProjection { .. }
 			) =>
 			{
 				let declared = self.clause_tables().declared_traits(
@@ -726,7 +991,7 @@ pub(super) enum TypeArgsNotAllowedOn<'a> {
 	Declaration(DeclKind),
 	/// A generic parameter or a trait's `Self`, and the declaration whose
 	/// frame declares it.
-	TypeParam {
+	GenericParam {
 		owner: GenericFrameOwner,
 		name: &'a Spanned<SymbolU32>,
 	},
@@ -746,7 +1011,7 @@ pub(super) fn report_type_args_not_allowed(
 		TypeArgsNotAllowedOn::Declaration(kind) => {
 			(kind.noun(), kind.declared_at(decls))
 		}
-		TypeArgsNotAllowedOn::TypeParam { owner, name } => (
+		TypeArgsNotAllowedOn::GenericParam { owner, name } => (
 			if name.inner == Keyword::SelfPascal.symbol() {
 				"self type"
 			} else {
@@ -798,7 +1063,7 @@ fn report_type_arg_count_mismatch(
 	ast: &ast::AST,
 	segment: &ast::PathSegment,
 	owner: GenericFrameOwner,
-	params: &[Spanned<SymbolU32>],
+	params: &[GenericParamDecl],
 ) -> Diagnostic<FileId> {
 	let (noun, name) = (owner.noun(), segment.ident.inner);
 	let declaration = owner.name(decls).map(|declared| {
@@ -842,7 +1107,7 @@ fn report_type_arg_count_mismatch(
 		)));
 		for param in params {
 			labels.push(
-				SourceSpan::new(declared_at.file_id, param.span)
+				SourceSpan::new(declared_at.file_id, param.name.span)
 					.secondary_label(),
 			);
 		}
@@ -985,7 +1250,7 @@ mod tests {
 			let param = self
 				.sema
 				.types
-				.intern(Type::TypeParam { frame, param_index });
+				.intern(Type::GenericParam { frame, param_index });
 			(param, self.sema.assumption_envs.normalized(frame))
 		}
 

@@ -216,6 +216,39 @@ pub(super) fn value_bits(value: &[ConstScalar]) -> Option<u64> {
 	}
 }
 
+/// The primitive a constant parameter's value is held as: an integer as
+/// itself, `Bool` and `Char` as their fields.
+fn const_param_primitive(ty: TypeIndex) -> Primitive {
+	match ty {
+		TypeIndex::BOOL => Primitive::U8,
+		TypeIndex::CHAR => Primitive::U32,
+		_ => Primitive::of(ty)
+			.expect("a constant parameter is an integer, `Bool` or `Char`"),
+	}
+}
+
+/// `value`, representable as the constant parameter type `ty`, as the bits
+/// of the argument that gives it (`Type::Value`): its scalar's, as a named
+/// constant normalizes to, so each value has one argument.
+pub(super) fn const_param_bits(value: i128, ty: TypeIndex) -> u64 {
+	let scalar = exact_scalar(value, ty)
+		.expect("a constant argument is representable as its parameter");
+	value_bits(&[scalar]).expect("a constant parameter is one scalar")
+}
+
+/// The scalar of the constant parameter type `ty` an argument's `bits`
+/// give (`const_param_bits`).
+pub(super) fn const_param_scalar(bits: u64, ty: TypeIndex) -> ConstScalar {
+	let scalar = const_param_primitive(ty);
+	let val = match scalar {
+		Primitive::I64 | Primitive::U64 => Val::I64(bits),
+		_ => Val::I32(
+			u32::try_from(bits).expect("a narrow scalar's bits fit 32 bits"),
+		),
+	};
+	ConstScalar { val, scalar }
+}
+
 /// Why `const_value` has no value for its caller.
 pub(super) enum Unevaluable {
 	/// The constant has no compile-time value; reading it is the reader's
@@ -1172,6 +1205,19 @@ impl Semantics {
 					Some(Primitive::F64) => ConstScalar::f64(value),
 					_ => return Err(own(EvalErrorKind::NotConst)),
 				});
+			}
+			// The instance's argument; in a body not instantiated here, the
+			// parameter has no value.
+			// Its node's type is the parameter's declared one.
+			ExprKind::ConstParam { param } => {
+				let arg = self.instance_type(strings, owner, param);
+				match *self.types.resolve(arg) {
+					Type::Value { bits } => {
+						stack.push(const_param_scalar(bits, ty));
+					}
+					Type::Error => return Err(Halt::Silent),
+					_ => return Err(own(EvalErrorKind::NotConst)),
+				}
 			}
 			// A function item and a global's or a memory's handle are
 			// zero-sized: the type says everything.

@@ -12,9 +12,9 @@ use crate::ast::{Keyword, Spanned, StringInterner};
 use crate::tir::{
 	AssocTypeIdx, Body, BodyOwner, ConstIdx, ConstScalar, DeclKind, Definition,
 	EnumIdx, FieldIdx, FieldOwner, FunctionIdx, GenericFrameIdx,
-	GenericFrameOwner, ItemPath, MemberKind, MemberOwner, Reference, ScopeIdx,
-	Semantics, StructIdx, TargetIdx, Type, TypeIndex, TypesetIdx, Val,
-	Visibility,
+	GenericFrameOwner, ItemPath, MemberKind, MemberOwner, ParamKind, Reference,
+	ScopeIdx, Semantics, StructIdx, TargetIdx, Type, TypeIndex, TypesetIdx,
+	Val, Visibility,
 };
 
 pub struct DefinitionFormatter<'a> {
@@ -134,11 +134,18 @@ impl DefinitionFormatter<'_> {
 					))
 				}
 			},
-			Definition::TypeParam { frame, index } => {
-				let names = sema.generic_frames.param_names(frame);
-				let name = names.get(index as usize)?;
-				let head = format!("type {}", self.name(*name));
-				Some(self.bounded(head, definition))
+			Definition::GenericParam { frame, index } => {
+				let param =
+					sema.generic_frames.params(frame).get(index as usize)?;
+				match param.kind {
+					ParamKind::Type => {
+						let head = format!("type {}", self.name(param.name));
+						Some(self.bounded(head, definition))
+					}
+					ParamKind::Const { ty } => {
+						Some(self.const_param(param.name, ty))
+					}
+				}
 			}
 			Definition::Member(MemberKind::Function(function))
 			| Definition::Member(MemberKind::Method(function)) => {
@@ -409,36 +416,47 @@ impl DefinitionFormatter<'_> {
 	/// `<T, U>`: the type parameters of `frame` by name, without their
 	/// bounds; nothing when it has none.
 	fn generic_param_names(&self, frame: GenericFrameIdx) -> String {
-		let names = self.sema.generic_frames.param_names(frame);
-		if names.is_empty() {
+		let params = self.sema.generic_frames.params(frame);
+		if params.is_empty() {
 			return String::new();
 		}
-		let names: Vec<_> = names
+		let names: Vec<_> = params
 			.iter()
-			.map(|&name| self.name(name).to_string())
+			.map(|param| self.name(param.name).to_string())
 			.collect();
 		format!("<{}>", names.join(", "))
 	}
 
 	fn generic_params(&self, frame: GenericFrameIdx) -> String {
-		let names = self.sema.generic_frames.param_names(frame);
-		if names.is_empty() {
+		let params = self.sema.generic_frames.params(frame);
+		if params.is_empty() {
 			return String::new();
 		}
-		let params: Vec<_> = (names.iter().enumerate())
-			.map(|(index, name)| {
-				let index = index as u32;
-				let head = self.name(*name).to_string();
-				self.bounded(head, Definition::TypeParam { frame, index })
+		let params: Vec<_> = (params.iter().enumerate())
+			.map(|(index, param)| match param.kind {
+				ParamKind::Type => {
+					let index = index as u32;
+					let head = self.name(param.name).to_string();
+					self.bounded(
+						head,
+						Definition::GenericParam { frame, index },
+					)
+				}
+				ParamKind::Const { ty } => self.const_param(param.name, ty),
 			})
 			.collect();
 		format!("<{}>", params.join(", "))
 	}
 
+	/// `const N: u32`.
+	fn const_param(&self, name: Spanned<SymbolU32>, ty: TypeIndex) -> String {
+		format!("const {}: {}", self.name(name), self.ty(ty))
+	}
+
 	/// `head`, followed by the bounds written on `definition`, if any. A
 	/// trait's own `Self` is bounded by the trait itself.
 	fn bounded(&self, head: String, definition: Definition) -> String {
-		if let Definition::TypeParam { frame, index: 0 } = definition
+		if let Definition::GenericParam { frame, index: 0 } = definition
 			&& let GenericFrameOwner::Trait(trait_index) =
 				self.sema.generic_frames.owner(frame)
 		{

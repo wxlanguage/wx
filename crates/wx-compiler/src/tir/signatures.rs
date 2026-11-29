@@ -53,12 +53,13 @@ use super::decls::{
 use super::impls::{ImplDispatch, ImplTarget};
 use super::imports::report_private_identifier;
 use super::intrinsics::Intrinsic;
+use super::literals::{CharLiteralError, parse_char_literal};
 use super::members::{
 	ApplicableMember, ConstantTarget, MemberLookup, TraitMemberSelection,
 	TypeProjectionTarget, report_ambiguous_type_member,
 };
 use super::numbers::NumberStorage;
-use super::obligations::{BoundRequirements, TypeObligation};
+use super::obligations::{BoundRequirements, ConstantPosition, TypeObligation};
 use super::operators::OperatorTraits;
 use super::paths::PathResolver;
 use super::resolutions::{NameResolutions, Reference, Site};
@@ -68,8 +69,9 @@ use super::solver::{
 };
 use super::typecheck::{BodyBuilder, BodyContext};
 use super::types::{
-	GenericArgArena, GenericFrameArena, GenericFrameIdx, ImplArgs, ImplKind,
-	Substitution, Type, TypeIndex, TypeInterner, TypeList,
+	GenericArgArena, GenericFrameArena, GenericFrameIdx, GenericParamDecl,
+	ImplArgs, ImplKind, ParamKind, Substitution, Type, TypeIndex, TypeInterner,
+	TypeList,
 };
 
 /// One accepted bound occurrence, decided once by
@@ -1439,6 +1441,21 @@ impl Semantics {
 					frame: scope.generic_frame,
 					length,
 					expected: size,
+					position: ConstantPosition::Length,
+					reference: site,
+				});
+			}
+			Type::GenericParam { .. }
+				if self
+					.generic_frames
+					.const_param_type(&self.types, length)
+					.is_some() =>
+			{
+				obligations.push(TypeObligation::ConstantType {
+					frame: scope.generic_frame,
+					length,
+					expected: size,
+					position: ConstantPosition::Length,
 					reference: site,
 				});
 			}
@@ -1460,22 +1477,6 @@ impl Semantics {
 			assoc_type_index,
 			base: memory,
 		}))
-	}
-
-	fn report_const_argument(
-		&mut self,
-		scope: LexicalScope,
-		span: TextSpan,
-	) -> TypeIndex {
-		self.diagnostics.push(
-			Diagnostic::bug()
-				.with_code(DiagnosticCode::UnsupportedExpression.code())
-				.with_message("constant arguments are not supported yet")
-				.with_label(
-					SourceSpan::new(scope.file_id, span).primary_label(),
-				),
-		);
-		TypeIndex::ERROR
 	}
 
 	/// Records that `ty`, written or made at `span`, is held by value.
@@ -1583,6 +1584,40 @@ fn report_infer_in_signature(
 			SourceSpan::new(file_id, span)
 				.primary_label()
 				.with_message("the type must be written"),
+		)
+}
+
+fn report_invalid_char_literal(
+	site: SourceSpan,
+	error: CharLiteralError,
+) -> Diagnostic<FileId> {
+	let message = match error {
+		CharLiteralError::Empty => "empty character literal",
+		CharLiteralError::TooLong => {
+			"character literal may only contain one codepoint"
+		}
+	};
+	Diagnostic::error()
+		.with_code(DiagnosticCode::InvalidCharacterLiteral.code())
+		.with_message(message)
+		.with_label(site.primary_label())
+}
+
+fn report_const_param_as_type(
+	file_id: FileId,
+	strings: &StringInterner,
+	name: Spanned<SymbolU32>,
+) -> Diagnostic<FileId> {
+	let name_str = strings.resolve(name.inner).unwrap();
+	Diagnostic::error()
+		.with_code(DiagnosticCode::NotAType.code())
+		.with_message(format!(
+			"expected type, found constant parameter `{name_str}`"
+		))
+		.with_label(
+			SourceSpan::new(file_id, name.span)
+				.primary_label()
+				.with_message("not a type"),
 		)
 }
 
@@ -2036,6 +2071,50 @@ impl<'ast> SemanticsBuilder<'ast> {
 		location
 	}
 
+	/// A constant parameter's declared type, resolved in its own frame:
+	/// an integer primitive, `Bool` or `Char`. Any other is reported and is
+	/// `ERROR`; an untyped or parameter-typed constant is not supported yet
+	/// (`notes/constant-parameters.md`).
+	fn resolve_const_param_type(
+		&mut self,
+		sema: &mut Semantics,
+		obligations: &mut Vec<TypeObligation>,
+		scope: LexicalScope,
+		type_expr: ast::TypeId,
+	) -> TypeIndex {
+		let ty =
+			self.resolve_constant_type(sema, obligations, scope, type_expr);
+		if ty == TypeIndex::ERROR
+			|| ty.is_integer()
+			|| ty == TypeIndex::BOOL
+			|| ty == TypeIndex::CHAR
+		{
+			return ty;
+		}
+		let site = self.type_site(scope.file_id, type_expr);
+		let diagnostic = if ty.is_const_kind() || sema.types.has_param(ty) {
+			Diagnostic::bug()
+				.with_code(DiagnosticCode::UnsupportedExpression.code())
+				.with_message(
+					"a constant parameter whose type is not fixed by its \
+					 declaration is not supported yet",
+				)
+				.with_label(site.primary_label())
+				.with_note("declare it as an integer, `Bool` or `Char`")
+		} else {
+			let found = sema.type_formatter(self.strings).display_type(ty);
+			Diagnostic::error()
+				.with_code(DiagnosticCode::InvalidConstParamType.code())
+				.with_message(format!(
+					"a constant parameter cannot be of type `{found}`"
+				))
+				.with_label(site.primary_label())
+				.with_note("its type is an integer, `Bool` or `Char`")
+		};
+		sema.diagnostics.push(diagnostic);
+		TypeIndex::ERROR
+	}
+
 	/// Resolves one item's whole `<...>` parameter list: the duplicate-name
 	/// check moved here from `decls.rs`'s prescan (see the module doc
 	/// comment), plus each parameter's own bounds — which may name a
@@ -2095,8 +2174,35 @@ impl<'ast> SemanticsBuilder<'ast> {
 			&mut sema.types,
 			owner,
 			parent,
-			declared().map(|p| p.name()),
+			declared().map(|param| GenericParamDecl {
+				name: param.name(),
+				kind: match param {
+					ast::GenericParam::Type { .. } => ParamKind::Type,
+					ast::GenericParam::Const { .. } => ParamKind::Const {
+						ty: TypeIndex::ERROR,
+					},
+				},
+			}),
 		);
+		for (index, param) in declared().enumerate() {
+			if let ast::GenericParam::Const { ty, .. } = *param {
+				let ty = self.resolve_const_param_type(
+					sema,
+					obligations,
+					LexicalScope {
+						file_id,
+						namespace,
+						generic_frame,
+					},
+					ty,
+				);
+				sema.generic_frames.resolve_const_kind(
+					generic_frame,
+					u32::try_from(index).unwrap(),
+					ty,
+				);
+			}
+		}
 		// What the bounds are written on: the `Self` entry's subject, else
 		// each parameter, in order.
 		let self_entry = self_subject.map(|_| &params[0]);
@@ -2175,27 +2281,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 					*bound,
 					&mut occurrences,
 				),
-				ast::GenericParam::Type { bounds: None, .. } => {}
-				// Kept as a type parameter with no bounds, so the arguments
-				// still line up, until constants are checked.
-				ast::GenericParam::Const { const_at, name, .. } => {
-					sema.diagnostics.push(
-						Diagnostic::bug()
-							.with_code(
-								DiagnosticCode::UnsupportedExpression.code(),
-							)
-							.with_message(
-								"constant parameters are not supported yet",
-							)
-							.with_label(
-								SourceSpan::new(
-									file_id,
-									TextSpan::new(*const_at, name.span.end),
-								)
-								.primary_label(),
-							),
-					)
-				}
+				ast::GenericParam::Type { bounds: None, .. }
+				| ast::GenericParam::Const { .. } => {}
 			}
 			bounded.push((subject, ast_param.name().inner, occurrences));
 		}
@@ -3084,9 +3171,12 @@ impl<'ast> SemanticsBuilder<'ast> {
 					&mut sema.types,
 					GenericFrameOwner::Trait(trait_index),
 					GenericFrameIdx::ROOT,
-					[Spanned {
-						inner: ast::Keyword::SelfPascal.symbol(),
-						span: name.span,
+					[GenericParamDecl {
+						name: Spanned {
+							inner: ast::Keyword::SelfPascal.symbol(),
+							span: name.span,
+						},
+						kind: ParamKind::Type,
 					}],
 				);
 				let self_type = sema.generic_frames.param_types(self_frame)[0];
@@ -4002,9 +4092,12 @@ impl<'ast> SemanticsBuilder<'ast> {
 					&mut sema.types,
 					GenericFrameOwner::Trait(trait_index),
 					GenericFrameIdx::ROOT,
-					[Spanned {
-						inner: ast::Keyword::SelfPascal.symbol(),
-						span: name.span,
+					[GenericParamDecl {
+						name: Spanned {
+							inner: ast::Keyword::SelfPascal.symbol(),
+							span: name.span,
+						},
+						kind: ParamKind::Type,
 					}],
 				);
 				let self_type = sema.generic_frames.param_types(self_frame)[0];
@@ -4158,8 +4251,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 	/// policy; nominal types retain their structure. The type is stored as
 	/// written, with projections unreduced; the declaration check normalizes it once
 	/// to find cycles, and readers normalize under their own assumptions.
-	/// A written type argument as `resolve_type` lowers a type. A constant
-	/// argument is not supported yet: it is reported, and is `ERROR`.
+	/// A written type argument as `resolve_type` lowers a type, and a
+	/// constant one as `constant_argument` does.
 	pub(super) fn resolve_type_argument(
 		&mut self,
 		sema: &mut Semantics,
@@ -4170,11 +4263,23 @@ impl<'ast> SemanticsBuilder<'ast> {
 	) -> TypeIndex {
 		match arg {
 			ast::TypeArgument::Type(ty) => {
-				self.resolve_type(sema, obligations, scope, ty, infer_policy)
+				match self.bare_const_param(sema, scope, ty) {
+					Some(param) => param,
+					None => self.resolve_type(
+						sema,
+						obligations,
+						scope,
+						ty,
+						infer_policy,
+					),
+				}
 			}
-			ast::TypeArgument::Const(constant) => sema.report_const_argument(
+			ast::TypeArgument::Const(constant) => self.constant_argument(
+				sema,
+				obligations,
 				scope,
-				self.ast(scope.file_id).const_span(constant),
+				constant,
+				infer_policy,
 			),
 		}
 	}
@@ -4189,18 +4294,109 @@ impl<'ast> SemanticsBuilder<'ast> {
 		infer_policy: InferPolicy,
 	) -> TypeIndex {
 		match arg {
-			ast::TypeArgument::Type(ty) => self.resolve_type_expression(
+			ast::TypeArgument::Type(ty) => {
+				match self.bare_const_param(sema, scope, ty) {
+					Some(param) => param,
+					None => self.resolve_type_expression(
+						sema,
+						obligations,
+						scope,
+						ty,
+						infer_policy,
+					),
+				}
+			}
+			ast::TypeArgument::Const(constant) => self.constant_argument(
 				sema,
 				obligations,
 				scope,
-				ty,
+				constant,
 				infer_policy,
 			),
-			ast::TypeArgument::Const(constant) => sema.report_const_argument(
-				scope,
-				self.ast(scope.file_id).const_span(constant),
-			),
 		}
+	}
+
+	/// A constant parameter written as a bare argument (`Buf<N>`): its
+	/// `Type::GenericParam`. The parser reads it as a type, but the checker knows
+	/// the name is a constant, so it needs no `const` as a named constant
+	/// does (`Buf<const SIZE>`). Whether its slot takes a constant is checked
+	/// with the other arguments (`Semantics::check_argument_kinds`).
+	fn bare_const_param(
+		&self,
+		sema: &mut Semantics,
+		scope: LexicalScope,
+		ty: ast::TypeId,
+	) -> Option<TypeIndex> {
+		let ast = self.ast(scope.file_id);
+		let ast::TypeExpression::Path(segments) = ast.ty(ty) else {
+			return None;
+		};
+		let [segment] = ast.list(segments) else {
+			return None;
+		};
+		if !segment.type_args.is_empty() {
+			return None;
+		}
+		let (frame, index) = sema
+			.generic_frames
+			.resolve(scope.generic_frame, segment.ident.inner)?;
+		let ParamKind::Const { .. } =
+			sema.generic_frames.param_kind(frame, index)
+		else {
+			return None;
+		};
+		sema.resolutions.record(
+			Site::Value(SourceSpan::new(scope.file_id, segment.ident.span)),
+			Reference::GenericParam { frame, index },
+		);
+		Some(sema.generic_frames.param_types(frame)[index as usize])
+	}
+
+	/// A written constant argument as a constant in a type: a literal is its
+	/// `Value` (a negative one sign-extended, a character its codepoint), and
+	/// anything else is read as an array's length is. Whether it suits its
+	/// parameter is checked where the arguments meet the parameters
+	/// (`Semantics::check_argument_kinds`).
+	fn constant_argument(
+		&mut self,
+		sema: &mut Semantics,
+		obligations: &mut Vec<TypeObligation>,
+		scope: LexicalScope,
+		constant: ast::ConstId,
+		infer_policy: InferPolicy,
+	) -> TypeIndex {
+		let ast = self.ast(scope.file_id);
+		let ast::ConstArgument::Literal(literal) = ast.constant(constant)
+		else {
+			return self.array_length(
+				sema,
+				obligations,
+				scope,
+				constant,
+				infer_policy,
+			);
+		};
+		let bits = match literal {
+			ast::Literal::Int(magnitude) => magnitude,
+			ast::Literal::NegInt(magnitude) => 0u64.wrapping_sub(magnitude),
+			ast::Literal::Char => {
+				let span = ast.const_span(constant);
+				let source = &self.files.get(scope.file_id).unwrap().source;
+				match parse_char_literal(span.extract_str(source)) {
+					Ok(value) => u64::from(u32::from(value)),
+					Err(error) => {
+						sema.diagnostics.push(report_invalid_char_literal(
+							SourceSpan::new(scope.file_id, span),
+							error,
+						));
+						return TypeIndex::ERROR;
+					}
+				}
+			}
+			// Reported where it meets its parameter.
+			_ => return TypeIndex::ERROR,
+		};
+		sema.types.intern(Type::Value { bits })
 	}
 
 	/// An array's length, as written: a count, which is a `Value`, a constant
@@ -4342,11 +4538,20 @@ impl<'ast> SemanticsBuilder<'ast> {
 		infer_policy: InferPolicy,
 	) -> TypeIndex {
 		let first = segments[0].ident.inner;
-		let through_type = sema
-			.generic_frames
-			.resolve(scope.generic_frame, first)
-			.is_some()
-			|| first == Keyword::SelfPascal.symbol();
+		let param = sema.generic_frames.resolve(scope.generic_frame, first);
+		// A constant parameter is itself a constant in a type.
+		if let ([only], Some((frame, index))) = (segments, param)
+			&& let ParamKind::Const { .. } =
+				sema.generic_frames.param_kind(frame, index)
+		{
+			sema.resolutions.record(
+				Site::Value(SourceSpan::new(scope.file_id, only.ident.span)),
+				Reference::GenericParam { frame, index },
+			);
+			return sema.generic_frames.param_types(frame)[index as usize];
+		}
+		let through_type =
+			param.is_some() || first == Keyword::SelfPascal.symbol();
 		let walk = (!through_type).then(|| {
 			PathResolver::new(
 				&mut sema.diagnostics,
@@ -4560,7 +4765,17 @@ impl<'ast> SemanticsBuilder<'ast> {
 			.resolve(scope.generic_frame, first.ident.inner)
 		{
 			sema.resolutions
-				.record(site, Reference::TypeParam { frame, index });
+				.record(site, Reference::GenericParam { frame, index });
+			if let ParamKind::Const { .. } =
+				sema.generic_frames.param_kind(frame, index)
+			{
+				sema.diagnostics.push(report_const_param_as_type(
+					scope.file_id,
+					self.strings,
+					first.ident,
+				));
+				return TypeIndex::ERROR;
+			}
 			if !first.type_args.is_empty() {
 				// Resolved only to report what is wrong inside them.
 				for &arg in self.ast(scope.file_id).list(first.type_args) {
@@ -4578,10 +4793,11 @@ impl<'ast> SemanticsBuilder<'ast> {
 					self.ast(scope.file_id),
 					scope.file_id,
 					first,
-					TypeArgsNotAllowedOn::TypeParam {
+					TypeArgsNotAllowedOn::GenericParam {
 						owner: sema.generic_frames.owner(frame),
-						name: &sema.generic_frames.param_names(frame)
-							[index as usize],
+						name: &sema.generic_frames.params(frame)
+							[index as usize]
+							.name,
 					},
 				));
 			}
@@ -6247,7 +6463,7 @@ pub(super) mod tests {
 		let struct_s = DeclKind::Struct(case.struct_index("m::S"));
 		let struct_g = DeclKind::Struct(case.struct_index("g::G"));
 		let tr = DeclKind::Trait(case.trait_index("m::Tr"));
-		let param_t = Reference::TypeParam {
+		let param_t = Reference::GenericParam {
 			frame: case.function_signature("f").generic_params,
 			index: 0,
 		};
@@ -8741,7 +8957,7 @@ pub(super) mod tests {
 		}
 
 		fn param_count(&self, frame: GenericFrameIdx) -> usize {
-			self.sema.generic_frames.param_names(frame).len()
+			self.sema.generic_frames.params(frame).len()
 		}
 	}
 
@@ -8895,7 +9111,7 @@ pub(super) mod tests {
 		};
 		assert_eq!(
 			case.sema.types.resolve(*param),
-			&Type::TypeParam {
+			&Type::GenericParam {
 				frame: alias.generic_params,
 				param_index: 0,
 			}
@@ -9892,7 +10108,7 @@ pub(super) mod tests {
 		let param = case.param_types("f")[0];
 		assert!(matches!(
 			case.sema.types.resolve(param),
-			Type::TypeParam { .. }
+			Type::GenericParam { .. }
 		));
 	}
 
@@ -12246,7 +12462,7 @@ pub(super) mod tests {
 			.list(case.function_signature("unbounded").param_types);
 		assert!(matches!(
 			case.sema.types.resolve(params[0]),
-			Type::TypeParam { .. }
+			Type::GenericParam { .. }
 		));
 		// `M` is not a memory: diagnosed, and the written tag is kept.
 		assert_eq!(
@@ -12458,7 +12674,7 @@ pub(super) mod tests {
 			.list(case.function_signature("test").param_types);
 		assert!(matches!(
 			case.sema.types.resolve(params[0]),
-			Type::TypeParam { .. }
+			Type::GenericParam { .. }
 		));
 		// The parameter `M` shadows the memory `M`, so it must itself be a
 		// memory: diagnosed, and the written tag (the parameter) is kept.
@@ -12619,7 +12835,7 @@ pub(super) mod tests {
 			.list(case.function_signature("test").param_types);
 		assert!(matches!(
 			case.sema.types.resolve(params[0]),
-			Type::TypeParam { .. }
+			Type::GenericParam { .. }
 		));
 		// `<U as Project>::Output` needs `U: Project`, diagnosed at that path.
 		// The tag is kept as written. Its own `Memory` membership holds through
@@ -12660,7 +12876,7 @@ pub(super) mod tests {
 			.list(case.function_signature("test").param_types);
 		assert!(matches!(
 			case.sema.types.resolve(params[0]),
-			Type::TypeParam { .. }
+			Type::GenericParam { .. }
 		));
 		// `ptr` is written as `T::Item`: a pointer tagged with `V::Item`, which
 		// is `<U as Project>::Output`. `U: Project` is unsatisfied and reported
@@ -12726,7 +12942,7 @@ pub(super) mod tests {
 			case.sema.types.list(sig.param_types)[0],
 			sig.return_type,
 			"`self`'s type and a written `Self` return type should be the \
-			 exact same TypeParam"
+			 exact same GenericParam"
 		);
 	}
 
@@ -12758,7 +12974,7 @@ pub(super) mod tests {
 				Type::Struct { .. }
 			),
 			"an inherent impl's `self` is a concrete type, not an abstract \
-			 TypeParam"
+			 GenericParam"
 		);
 	}
 
@@ -13191,7 +13407,7 @@ pub(super) mod tests {
 		assert_eq!(
 			case.sema.types.list(sig.param_types)[1],
 			sig.return_type,
-			"the param `x: T` and the `-> T` return type should share one TypeParam"
+			"the param `x: T` and the `-> T` return type should share one GenericParam"
 		);
 		assert_ne!(
 			case.sema.types.list(sig.param_types)[0],
@@ -13302,7 +13518,7 @@ pub(super) mod tests {
 			case.trait_const_signature("Foo", "X").ty,
 			case.trait_function_signature("Foo", "get").return_type,
 			"`const X: Self` and `func get(self: Self) -> Self` should resolve to \
-			 the same TypeParam"
+			 the same GenericParam"
 		);
 	}
 
@@ -13818,7 +14034,7 @@ pub(super) mod tests {
 		};
 		assert!(matches!(
 			case.sema.types.resolve(ty.inner),
-			Type::TypeParam { param_index: 1, .. }
+			Type::GenericParam { param_index: 1, .. }
 		));
 	}
 
@@ -14674,7 +14890,7 @@ pub(super) mod tests {
 					_ => unreachable!(),
 				};
 				for base in [
-					sema.types.intern(Type::TypeParam {
+					sema.types.intern(Type::GenericParam {
 						frame,
 						param_index: 0,
 					}),
@@ -15002,7 +15218,7 @@ pub(super) mod tests {
 					_ => unreachable!(),
 				};
 				sema.solver.set_limit_for_test(6);
-				let mut nested = sema.types.intern(Type::TypeParam {
+				let mut nested = sema.types.intern(Type::GenericParam {
 					frame,
 					param_index: 0,
 				});
@@ -15576,7 +15792,7 @@ pub(super) mod tests {
 			} => {
 				assert_eq!(*trait_index, container_index);
 				match case.sema.types.resolve(*base) {
-					Type::TypeParam { frame, param_index } => {
+					Type::GenericParam { frame, param_index } => {
 						assert_eq!(
 							*frame,
 							case.sema.traits[usize::from(container_index)]
@@ -15589,7 +15805,7 @@ pub(super) mod tests {
 					}
 					other => {
 						panic!(
-							"expected base to be Self (a TypeParam), got {other:?}"
+							"expected base to be Self (a GenericParam), got {other:?}"
 						)
 					}
 				}
@@ -16036,7 +16252,7 @@ pub(super) mod tests {
 			let frame = case.function_signature(name).generic_params;
 			let ty = case.normalized_param(name, 0);
 			assert!(
-				matches!(case.sema.types.resolve(ty), Type::TypeParam { frame: of, param_index: 0 } if *of == frame)
+				matches!(case.sema.types.resolve(ty), Type::GenericParam { frame: of, param_index: 0 } if *of == frame)
 			);
 		}
 	}
@@ -16091,7 +16307,7 @@ pub(super) mod tests {
 		let frame = case.function_signature("f").generic_params;
 		let ty = case.normalized_param("f", 0);
 		assert!(
-			matches!(case.sema.types.resolve(ty), Type::TypeParam { frame: of, param_index: 0 } if *of == frame)
+			matches!(case.sema.types.resolve(ty), Type::GenericParam { frame: of, param_index: 0 } if *of == frame)
 		);
 	}
 
@@ -16110,7 +16326,7 @@ pub(super) mod tests {
 		let frame = case.function_signature("f").generic_params;
 		let ty = case.normalized_param("f", 0);
 		assert!(
-			matches!(case.sema.types.resolve(ty), Type::TypeParam { frame: of, param_index: 0 } if *of == frame)
+			matches!(case.sema.types.resolve(ty), Type::GenericParam { frame: of, param_index: 0 } if *of == frame)
 		);
 	}
 
@@ -16172,7 +16388,7 @@ pub(super) mod tests {
 			let frame = case.function_signature(name).generic_params;
 			let ty = case.normalized_param(name, 0);
 			assert!(
-				matches!(case.sema.types.resolve(ty), Type::TypeParam { frame: of, param_index: 0 } if *of == frame)
+				matches!(case.sema.types.resolve(ty), Type::GenericParam { frame: of, param_index: 0 } if *of == frame)
 			);
 		}
 		assert_eq!(case.normalized_param("concrete", 0), TypeIndex::U8);
@@ -16301,7 +16517,7 @@ pub(super) mod tests {
 		let frame = case.function_signature("f").generic_params;
 		let ty = case.normalized_param("f", 0);
 		assert!(
-			matches!(case.sema.types.resolve(ty), Type::TypeParam { frame: of, param_index: 0 } if *of == frame)
+			matches!(case.sema.types.resolve(ty), Type::GenericParam { frame: of, param_index: 0 } if *of == frame)
 		);
 	}
 
@@ -16418,7 +16634,7 @@ pub(super) mod tests {
 				panic!("source must retain U::Item");
 			};
 			assert!(
-				matches!(types.resolve(*base), Type::TypeParam { frame, param_index } if *frame == signature.generic_params && *param_index == u_index)
+				matches!(types.resolve(*base), Type::GenericParam { frame, param_index } if *frame == signature.generic_params && *param_index == u_index)
 			);
 			let (frame, written) = (
 				signature.generic_params,
@@ -16483,7 +16699,7 @@ pub(super) mod tests {
 		};
 		assert_eq!(*struct_index, case.struct_index("Later"));
 		assert!(
-			matches!(case.sema.types.resolve(case.sema.types.list(*type_args)[0]), Type::TypeParam { frame: of, param_index: 1 } if *of == frame)
+			matches!(case.sema.types.resolve(case.sema.types.list(*type_args)[0]), Type::GenericParam { frame: of, param_index: 1 } if *of == frame)
 		);
 	}
 
@@ -19627,7 +19843,7 @@ pub(super) mod tests {
 					.map(|(_, reference)| reference)
 			})
 			.collect();
-		assert!(matches!(referents[0], Some(Reference::TypeParam { .. })));
+		assert!(matches!(referents[0], Some(Reference::GenericParam { .. })));
 		assert_eq!(
 			referents[1..],
 			[

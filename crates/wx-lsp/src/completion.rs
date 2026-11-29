@@ -32,7 +32,8 @@ use wx_compiler::ast::{
 };
 use wx_compiler::diagnostics::{SourceSpan, TextOffset, TextSpan};
 use wx_compiler::tir::{
-	DeclKind, Definition, MemberKind, NameUse, Scope, Tier, TraitIdx, TypeIndex,
+	DeclKind, Definition, MemberKind, NameUse, ParamKind, Scope, Tier,
+	TraitIdx, TypeIndex,
 };
 use wx_compiler::vfs::FileId;
 
@@ -209,7 +210,12 @@ fn candidate(
 		.to_string();
 	let (kind, rank) = match definition {
 		Definition::Local { .. } => (CompletionItemKind::VARIABLE, 0),
-		Definition::TypeParam { .. } => (CompletionItemKind::TYPE_PARAMETER, 0),
+		Definition::GenericParam { frame, index } => {
+			match snapshot.sema.generic_frames.param_kind(frame, index) {
+				ParamKind::Type => (CompletionItemKind::TYPE_PARAMETER, 0),
+				ParamKind::Const { .. } => (CompletionItemKind::CONSTANT, 0),
+			}
+		}
 		Definition::InherentImplTarget(_) | Definition::TraitImplTarget(_) => {
 			(CompletionItemKind::STRUCT, 0)
 		}

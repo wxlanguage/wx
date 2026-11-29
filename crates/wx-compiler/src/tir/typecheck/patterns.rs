@@ -1123,7 +1123,7 @@ impl BodyBuilder<'_, '_> {
 			}
 			let params =
 				self.sema.structs[usize::from(struct_index)].generic_params;
-			let count = self.sema.generic_frames.param_names(params).len();
+			let count = self.sema.generic_frames.params(params).len();
 			let mut written = vec![TypeIndex::INFER; count].into_boxed_slice();
 			self.write_type_args(
 				segment,

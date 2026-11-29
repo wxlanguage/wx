@@ -15,9 +15,10 @@
 //! phase that follows this pass (`Semantics::check_bodies`).
 
 use codespan_reporting::diagnostic::Diagnostic;
+use string_interner::symbol::SymbolU32;
 
 use super::clauses::AssumptionEnvIdx;
-use super::decls::{AssocTypeIdx, BindingKey, TraitIdx};
+use super::decls::{AssocTypeIdx, BindingKey, ConstIdx, TraitIdx};
 use super::literals::ConcreteType;
 use super::members::report_type_does_not_implement_trait;
 use super::signatures::Semantics;
@@ -26,8 +27,8 @@ use super::solver::{
 	SolverError, Verdict,
 };
 use super::types::{
-	GenericArgs, GenericFrameIdx, GenericFrameOwner, ImplKind, Substitution,
-	Type, TypeIndex,
+	GenericArgs, GenericFrameIdx, GenericFrameOwner, ImplKind, ParamKind,
+	Substitution, Type, TypeIndex,
 };
 use crate::ast::StringInterner;
 use crate::diagnostics::{DiagnosticCode, SourceSpan};
@@ -54,6 +55,15 @@ pub(super) enum BoundRequirements {
 		/// The value checked against them.
 		value: TypeIndex,
 	},
+}
+
+/// Where a constant named in a type is, for what its mismatch says.
+#[derive(Clone, Copy)]
+pub(super) enum ConstantPosition {
+	/// An array's length, of its memory's `Size`.
+	Length,
+	/// The argument of the constant parameter named `param`.
+	Argument { param: SymbolU32 },
 }
 
 #[derive(Clone, Copy)]
@@ -118,16 +128,18 @@ pub(super) enum TypeObligation {
 		bits: u64,
 		reference: SourceSpan,
 	},
-	/// A constant named in a type (an array's length) has exactly the type its
-	/// position needs, `expected` as written: a constant of another type is a
-	/// mismatch, even one whose value would be representable. Both types are
-	/// compared normalized with every fact, so a constant either names is read;
-	/// a constant's body therefore records it for after the values exist.
+	/// A constant named in a type (an array's length, a constant parameter's
+	/// argument) has exactly the type its position needs, `expected` as
+	/// written: a constant of another type is a mismatch, even one whose value
+	/// would be representable. Both types are compared normalized with every
+	/// fact, so a constant either names is read; a constant's body therefore
+	/// records it for after the values exist.
 	ConstantType {
 		frame: GenericFrameIdx,
-		/// The `Type::ConstRef` the length names.
+		/// The `Type::ConstRef` or constant parameter named.
 		length: TypeIndex,
 		expected: TypeIndex,
+		position: ConstantPosition,
 		reference: SourceSpan,
 	},
 	/// A type held by value (a parameter's, a result's, a function type's
@@ -465,11 +477,12 @@ impl Semantics {
 				frame,
 				length,
 				expected,
+				position,
 				reference,
 			} => {
 				let env = self.normalize_env(strings, frame);
 				match self.check_constant_type(
-					strings, env, length, expected, reference,
+					strings, env, length, expected, position, reference,
 				) {
 					Ok(_) => Ok(()),
 					Err(SolverError::Cycle(cycle)) => {
@@ -661,38 +674,55 @@ impl Semantics {
 	}
 
 	/// The constant's type, in its own scope, is `expected`, in the scope
-	/// the constant is named in.
+	/// the constant is named in. `length` names a constant (`ConstRef`) or is
+	/// a constant parameter, whose type is its declared one.
 	fn check_constant_type(
 		&mut self,
 		strings: &StringInterner,
 		assumption_context: AssumptionEnvIdx,
 		length: TypeIndex,
 		expected: TypeIndex,
+		position: ConstantPosition,
 		reference: SourceSpan,
 	) -> Result<(), SolverError> {
-		let Type::ConstRef {
-			constant,
-			type_args,
-		} = *self.types.resolve(length)
-		else {
-			unreachable!("a length checked for its type names a constant")
+		let (ty, env, named) = match *self.types.resolve(length) {
+			Type::ConstRef {
+				constant,
+				type_args,
+			} => {
+				let signature = &self.constants[usize::from(constant)];
+				let (mut ty, frame) = (signature.ty, signature.generic_params);
+				let mut env = self.normalize_env(strings, frame);
+				// With its arguments, the declared type is read where it is
+				// named.
+				if !type_args.is_empty() {
+					let args: Box<[TypeIndex]> =
+						self.types.list(type_args).into();
+					ty = self.types.substitute(
+						ty,
+						Substitution {
+							frames: &self.generic_frames,
+							frame,
+							args: &args,
+						},
+					);
+					env = assumption_context;
+				}
+				(ty, env, NamedConstant::Item(constant))
+			}
+			Type::GenericParam { frame, param_index } => {
+				let ParamKind::Const { ty } =
+					self.generic_frames.param_kind(frame, param_index)
+				else {
+					unreachable!("a type parameter is no constant")
+				};
+				let name = self.generic_frames.params(frame)
+					[param_index as usize]
+					.name;
+				(ty, assumption_context, NamedConstant::Param(name.inner))
+			}
+			_ => unreachable!("a constant checked for its type is named"),
 		};
-		let signature = &self.constants[usize::from(constant)];
-		let (mut ty, frame) = (signature.ty, signature.generic_params);
-		let mut env = self.normalize_env(strings, frame);
-		// With its arguments, the declared type is read where it is named.
-		if !type_args.is_empty() {
-			let args: Box<[TypeIndex]> = self.types.list(type_args).into();
-			ty = self.types.substitute(
-				ty,
-				Substitution {
-					frames: &self.generic_frames,
-					frame,
-					args: &args,
-				},
-			);
-			env = assumption_context;
-		}
 		let found = self.normalize(
 			strings,
 			env,
@@ -713,60 +743,98 @@ impl Semantics {
 		{
 			return Ok(());
 		}
-		// An untyped integer constant is a count: its value is representable as
-		// the length's type, as a literal length's does.
-		if found == TypeIndex::CONST_INT {
+		let name = strings
+			.resolve(match named {
+				NamedConstant::Item(constant) => {
+					self.decls.name(constant).inner
+				}
+				NamedConstant::Param(name) => name,
+			})
+			.unwrap();
+		// An untyped integer constant takes the type of its position, if its
+		// value is representable as it; a length's is a count.
+		if found == TypeIndex::CONST_INT
+			&& let NamedConstant::Item(constant) = named
+		{
 			let Ok(value) = self.exact_value(strings, constant) else {
 				return Ok(());
 			};
-			return match u64::try_from(value) {
-				Ok(bits) => self.check_constant_representable(
-					strings,
+			let representable = match position {
+				ConstantPosition::Length => match u64::try_from(value) {
+					Ok(bits) => {
+						return self.check_constant_representable(
+							strings,
+							assumption_context,
+							expected,
+							bits,
+							reference,
+						);
+					}
+					Err(_) => false,
+				},
+				ConstantPosition::Argument { .. } => self.value_representable(
 					assumption_context,
 					expected,
-					bits,
-					reference,
+					value,
 				),
-				Err(_) => {
-					let message = format!(
-						"an array's length is a count, but `{}` is `{value}`",
-						strings
-							.resolve(self.decls.name(constant).inner)
-							.unwrap()
-					);
-					self.diagnostics.push(
-						Diagnostic::error()
-							.with_code(
-								DiagnosticCode::IntegerLiteralOutOfRange.code(),
-							)
-							.with_message(message)
-							.with_label(reference.primary_label()),
-					);
-					Err(SolverError::Poisoned)
+			};
+			if representable {
+				return Ok(());
+			}
+			let message = match position {
+				ConstantPosition::Length => format!(
+					"an array's length is a count, but `{name}` is `{value}`"
+				),
+				ConstantPosition::Argument { .. } => {
+					let expected =
+						self.type_formatter(strings).display_type(expected);
+					format!(
+						"`{name}` is `{value}`, which `{expected}` cannot hold"
+					)
 				}
 			};
+			self.diagnostics.push(
+				Diagnostic::error()
+					.with_code(DiagnosticCode::IntegerLiteralOutOfRange.code())
+					.with_message(message)
+					.with_label(reference.primary_label()),
+			);
+			return Err(SolverError::Poisoned);
 		}
 		let formatter = self.type_formatter(strings);
 		let (expected, found) = (
 			formatter.display_type(expected),
 			formatter.display_type(found),
 		);
-		let name = self.decls.name(constant).inner;
-		let name = strings.resolve(name).unwrap();
-		self.diagnostics.push(
-			Diagnostic::error()
-				.with_code(DiagnosticCode::TypeMistmatch.code())
+		let diagnostic = Diagnostic::error()
+			.with_code(DiagnosticCode::TypeMistmatch.code())
+			.with_label(reference.primary_label().with_message(format!(
+				"expected `{expected}`, found `{found}`"
+			)));
+		self.diagnostics.push(match position {
+			ConstantPosition::Length => diagnostic
 				.with_message(format!(
 					"an array's length is a `{expected}`, but `{name}` is a \
 					 `{found}`"
 				))
-				.with_label(reference.primary_label().with_message(format!(
-					"expected `{expected}`, found `{found}`"
-				)))
 				.with_note("an array's length is of its memory's `Size`"),
-		);
+			ConstantPosition::Argument { param } => {
+				let param = strings.resolve(param).unwrap();
+				diagnostic.with_message(format!(
+					"`{param}` is a `{expected}`, but `{name}` is a `{found}`"
+				))
+			}
+		});
 		Err(SolverError::Poisoned)
 	}
+}
+
+/// What a constant named in a type names.
+#[derive(Clone, Copy)]
+enum NamedConstant {
+	Item(ConstIdx),
+	/// A constant parameter, by its name.
+	Param(SymbolU32),
 }
 #[cfg(test)]
 mod tests {

@@ -11,7 +11,9 @@
 use super::{Body, ExprIdx, FunctionState, Lowerer, mir};
 use crate::diagnostics::{SourceSpan, TextSpan};
 use crate::tir::decls::ConstIdx;
-use crate::tir::eval::{ConstScalar, ResolvedConstant, Unevaluable, Val};
+use crate::tir::eval::{
+	ConstScalar, ResolvedConstant, Unevaluable, Val, const_param_scalar,
+};
 use crate::tir::literals::ConcreteType;
 use crate::tir::types::{GenericArgs, Type, TypeIndex};
 use crate::vfs::FileId;
@@ -121,6 +123,28 @@ impl Lowerer<'_> {
 			Err(Unevaluable::Silent) => return Err(()),
 		};
 		self.materialize_constant(state, file_id, span, ty, &scalars)
+	}
+
+	/// A constant parameter's value: the instance's argument, a `Value` once
+	/// substituted and normalized, as the scalar of the node's type, the
+	/// parameter's declared one.
+	pub(super) fn lower_const_param(
+		&mut self,
+		body: &Body,
+		state: &mut FunctionState,
+		expr: ExprIdx,
+		param: TypeIndex,
+		ty: mir::ValueType,
+	) -> Result<mir::ExprId, ()> {
+		let span = body.span(expr);
+		let declared = self.expr_ty(body, state, expr);
+		let arg = self.substitute(param, state.frame, &state.args);
+		let arg = self.normalize_type(arg, state.file_id, span)?;
+		let Type::Value { bits } = *self.sema.types.resolve(arg) else {
+			unreachable!("an instance's constant argument is a value")
+		};
+		let scalar = const_param_scalar(bits, declared);
+		self.materialize_constant(state, state.file_id, span, ty, &[scalar])
 	}
 
 	/// Write a constant's flat scalars as the MIR value of `ty`, which is the

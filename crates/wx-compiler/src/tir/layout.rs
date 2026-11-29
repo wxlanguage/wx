@@ -444,7 +444,7 @@ impl Semantics {
 			},
 			Type::Funcref
 			| Type::TypedFuncref { .. }
-			| Type::TypeParam { .. }
+			| Type::GenericParam { .. }
 			| Type::TypeProjection { .. } => return Ok(None),
 			Type::Enum { .. } => {
 				let [repr] = self.parts(ty)[..] else {

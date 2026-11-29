@@ -33,10 +33,10 @@ bounded by its resource trait.
 ## Declaring parameters
 
 ```wx
-pub package type M: Memory<Size = u32>;
+pub package type M: Memory where { Size = u32 };
 package type Key: Ord;
 pub package const CAPACITY: u32;
-package const Y: Key;
+package const CHECKED: Bool;
 ```
 
 - Members keep the `package type` / `package const` syntax and can still be
@@ -47,8 +47,10 @@ package const Y: Key;
 - `package type` takes no generic parameters. `package type F<T>;` would be
   a higher-kinded parameter, which generics do not have either
   (`func x<T<U>>` is not supported). Reject it.
-- A `package const`'s type may name a `package type`; the argument is
-  checked after substitution.
+- A `package const` is a constant parameter of the package frame
+  (`notes/constant-parameters.md`): typed by an integer primitive, `Bool`
+  or `Char`. One typed by a `package type` (`package const Y: Key`) waits
+  for that note's open question on constants whose type is not fixed.
 - No defaults: a member still cannot have a body (E1017).
 - `pub` controls only whether dependents can name the parameter
   (`foo::CAPACITY`, which reads the instance's argument). Every parameter
@@ -59,7 +61,7 @@ package const Y: Key;
 
 ```wx
 package "alloc" as alloc {
-    type M = heap,
+    M = heap,
     const CAPACITY = 64,
 }
 ```
@@ -69,14 +71,15 @@ package "alloc" as alloc {
   (for example in declaration-index order); the written order is irrelevant.
 - The form without a block, `package "dep" as dep;`, instantiates a package
   without parameters. With a block, the item ends at `}` without `;`.
-- Each argument's kind is written (`type`/`const`), so a kind mismatch is
-  reported directly.
+- The block is a named group (below): a type argument is `Name = Type`, a
+  constant one `const NAME = value`, as in a `where` block. A kind mismatch
+  is reported directly.
 - Errors at the site: a missing argument, an unknown name, a duplicate, the
   wrong kind, an unproven bound, a constant of the wrong type. A missing
   argument is what fixes the silent-ERROR bug above.
 - Argument expressions resolve and evaluate in the instantiator's scope and
   environment. They may name the instantiator's own rigid parameters
-  (`type T = package::X`), so instances nest by substitution. Bounds are
+  (`T = package::X`), so instances nest by substitution. Bounds are
   proven in the instantiator's environment.
 - An untyped constant (`const Y = 8`) takes its type from the parameter's
   declaration.
@@ -84,18 +87,53 @@ package "alloc" as alloc {
   Constant arguments for the root from `wx.json` (build configuration) are a
   possible later extension.
 
+### Named argument groups
+
+Decided 2026-11-29, for package sites now and for named generic arguments
+of ordinary items later.
+
+```text
+named-group := "{" entry ("," entry)* "}"
+entry       := Name "=" type                     // a type parameter
+             | "const" NAME "=" const-argument   // a constant parameter
+```
+
+- The entries are a `where` block's equalities (`AssocBinding`), without
+  its `:` bound entries: braces of `Name = ...` bind names at the type
+  level. Value-level named lists bind with `:`.
+- `const` marks the name, as in `where`, so the value is read as a constant
+  without a second marker. Positional arguments keep their own rule (a
+  literal, or `const PATH`).
+- Positional and named arguments never mix in one list, as with calls.
+- **A named group directly follows what it applies to:** a named call
+  `f{ x: a }`, `continue { .. }`, `where { .. }`, a package site's block.
+  In type positions a brace after a type is already taken (`-> T { body }`,
+  `impl T { .. }`), so there the group goes inside the generic brackets:
+  `Vec<{ T = u32 }>`, `size_of::<{ T = Pair, Mem = heap }>()`.
+- Named calls stay `f{ .. }`, not `f({ .. })`. A call is a callee followed
+  by a list value, the tuple `( .. )` or the named list `{ .. }`; `<..>`
+  is not a list value but the marker that type arguments follow, and the
+  named group sits inside it only because types have no free delimiter.
+  `f({ .. })` would make record construction (`Roll{ count: 1 }`, most
+  named calls) and `#[memory_limits{ .. }]` heavier everywhere to remove an
+  exception that only types need.
+- Packages are named-only, like record constructors: their parameters have
+  no declared order. Ordinary generic items can later accept a named group
+  where today only a positional list is accepted; their parameter names
+  then become part of their API.
+
 ### Cycles between argument lists
 
 The package graph is a DAG, but two instances in one package can still
 depend on each other through their arguments:
 
 ```wx
-package "a" as a { type T = b::X }
-package "b" as b { type U = a::Y }
+package "a" as a { T = b::X }
+package "b" as b { U = a::Y }
 ```
 
-Resolving either instance needs the other's key. `package "a" as a { type T
-= a::Foo }` is the same cycle on one site (an infinite type). Resolving
+Resolving either instance needs the other's key. `package "a" as a { T = a::Foo }`
+is the same cycle on one site (an infinite type). Resolving
 instance arguments needs cycle detection, reported at the sites.
 
 ## Identity: applicative instances
@@ -143,7 +181,7 @@ a rigid instance, like `Self` in a trait.
   of binding: a namespace plus an instance.
 - `pub use package as me;` re-exports the current instance. Reached through
   an alias it substitutes that alias's instance like any item: given
-  `package "foo" as foo { type X = u32 }`, `foo::me::Vec` is `foo::Vec`.
+  `package "foo" as foo { X = u32 }`, `foo::me::Vec` is `foo::Vec`.
 
 ## Checking model
 
