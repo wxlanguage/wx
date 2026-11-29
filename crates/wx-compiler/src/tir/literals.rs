@@ -503,6 +503,9 @@ impl Semantics {
 			ResolvedConstant::DataEnd(_) => {
 				unreachable!("`Memory::DATA_END` is a pointer, not untyped")
 			}
+			ResolvedConstant::Item => {
+				unreachable!("an item's `SELF` is the item, not untyped")
+			}
 		})
 	}
 

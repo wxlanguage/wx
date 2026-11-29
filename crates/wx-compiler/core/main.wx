@@ -1972,6 +1972,10 @@ pub func address<P: Pointer>(pointer: P) -> P::Memory::Size {
 pub trait Global: StackValue {
     type Value: StackValue where { Repr: StackScalar };
 
+    /// This global, as a value: a body generic over `G: Global` reaches it
+    /// with `G::SELF`.
+    const SELF: Self;
+
     func get(self: Self) -> Self::Value {
         global_get(self)
     }
@@ -1985,6 +1989,10 @@ pub trait GlobalMut: Global {
 
 pub trait Memory: StackValue {
     type Size: PointerSize;
+
+    /// This memory, as a value: a body generic over `M: Memory` reaches it
+    /// with `M::SELF`.
+    const SELF: Self;
 
     /// The address right after the compiler's statically-placed data (string and array literals) in this memory.
     /// This can be used as a safe starting point for making dynamic allocations.
@@ -2020,7 +2028,11 @@ pub trait Call: StackValue {
     func call(self: Self, args: Self::Args) -> Self::Result;
 }
 
-pub trait Function: Call {}
+pub trait Function: Call {
+    /// This function, as a value: a body generic over `F: Function` calls
+    /// it with `F::SELF.call(args)`.
+    const SELF: Self;
+}
 
 pub struct Layout<Mem: Memory>(size: Mem::Size, align: Mem::Size);
 

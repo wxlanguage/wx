@@ -12325,7 +12325,7 @@ pub(super) mod tests {
 	fn memory_tag_accepts_struct_impls_and_concrete_associated_types() {
 		let mut case = TestCase::new(indoc! {"
             struct Heap();
-            impl Memory for Heap { type Size = u32; const DATA_END: Self::*u8 = transmute::<u32, Self::*u8>(0); }
+            impl Memory for Heap { type Size = u32; const SELF: Self = Heap(); const DATA_END: Self::*u8 = transmute::<u32, Self::*u8>(0); }
 
             trait Container {
                 type Mem: Memory;
@@ -12363,7 +12363,7 @@ pub(super) mod tests {
 	fn memory_tag_resolves_generic_arguments_and_checks_impl_requirements() {
 		let case = TestCase::new(indoc! {"
             struct Heap<M>();
-            impl<M: Memory> Memory for Heap<M> { type Size = u32; const DATA_END: Self::*u8 = transmute::<u32, Self::*u8>(0); }
+            impl<M: Memory> Memory for Heap<M> { type Size = u32; const SELF: Self = Heap(); const DATA_END: Self::*u8 = transmute::<u32, Self::*u8>(0); }
 
             func bounded<M: Memory>(value: Heap<M>, ptr: Heap<M>::*u8) {}
 
@@ -12539,7 +12539,7 @@ pub(super) mod tests {
 	#[test]
 	fn memory_tag_membership_waits_for_associated_equalities() {
 		let mut case = TestCase::new(indoc! {"
-            impl Memory for u32 { type Size = u32; const DATA_END: Self::*u8 = transmute::<u32, Self::*u8>(0); }
+            impl Memory for u32 { type Size = u32; const SELF: Self = 0; const DATA_END: Self::*u8 = transmute::<u32, Self::*u8>(0); }
 
             trait Container {
                 type Item;

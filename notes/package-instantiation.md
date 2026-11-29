@@ -1,6 +1,6 @@
 # Package instantiation
 
-Status: designed 2026-11-29. Stages 1 and 2 implemented; the rest open.
+Status: designed 2026-11-29. Stages 1–3 implemented; the rest open.
 
 Packages take type and constant parameters and are instantiated like generic
 code: the body is checked once against the parameters' bounds, and each

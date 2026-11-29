@@ -1347,6 +1347,11 @@ pub struct IntrinsicDefs {
 	/// `Memory`'s declaration of `DATA_END`: where a memory's static data
 	/// ends, known once the program's data is laid out.
 	pub memory_data_end: Option<ConstIdx>,
+	/// The `SELF` declarations of `Memory`, `Global` and `Function`: an
+	/// item's own value, which its synthesized impl leaves to the compiler.
+	pub memory_self: Option<ConstIdx>,
+	pub global_self: Option<ConstIdx>,
+	pub function_self: Option<ConstIdx>,
 	/// `Pointer`, which the compiler implements for every pointer type, and
 	/// its declarations of `Memory`, `Pointee` and `Metadata`.
 	pub pointer: Option<TraitIdx>,
@@ -4558,6 +4563,11 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					Some(MemberKind::AssociatedType(assoc)) => Some(assoc),
 					_ => None,
 				};
+				let constant =
+					|name: &str| match member(BindingKey::value, name) {
+						Some(MemberKind::Constant(constant)) => Some(constant),
+						_ => None,
+					};
 				let this = Some(trait_index);
 				if self.intrinsics.call == this {
 					self.intrinsics.call_args = declared("Args");
@@ -4566,13 +4576,12 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					self.intrinsics.stack_value_repr = declared("Repr");
 				} else if self.intrinsics.memory == this {
 					self.intrinsics.memory_size = declared("Size");
-					self.intrinsics.memory_data_end =
-						match member(BindingKey::value, "DATA_END") {
-							Some(MemberKind::Constant(constant)) => {
-								Some(constant)
-							}
-							_ => None,
-						};
+					self.intrinsics.memory_data_end = constant("DATA_END");
+					self.intrinsics.memory_self = constant("SELF");
+				} else if self.intrinsics.global == this {
+					self.intrinsics.global_self = constant("SELF");
+				} else if self.intrinsics.function == this {
+					self.intrinsics.function_self = constant("SELF");
 				} else if self.intrinsics.slice == this {
 					self.intrinsics.slice_value = declared("Value");
 					let function =
@@ -4590,13 +4599,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					self.intrinsics.pointer_pointee = declared("Pointee");
 					self.intrinsics.pointer_metadata = declared("Metadata");
 				} else if self.intrinsics.array == this {
-					self.intrinsics.array_len =
-						match member(BindingKey::value, "LEN") {
-							Some(MemberKind::Constant(constant)) => {
-								Some(constant)
-							}
-							_ => None,
-						};
+					self.intrinsics.array_len = constant("LEN");
 				}
 				let actual_index = self.push_trait(TraitDecl {
 					loc,

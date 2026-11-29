@@ -3917,6 +3917,18 @@ mod tests {
 	}
 
 	#[test]
+	fn self_names_only_an_item() {
+		let case = TestCase::new(indoc! {"
+			func scalar() -> i32 { i32::SELF }
+			func callable<C: Call>() -> C { C::SELF }
+		"});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::MethodNotFound,
+			DiagnosticCode::MethodNotFound,
+		]);
+	}
+
+	#[test]
 	fn a_block_without_a_result_does_not_give_a_value() {
 		let case = TestCase::new("func f() -> u32 { local x: u32 = 1; }");
 		case.diagnostics()

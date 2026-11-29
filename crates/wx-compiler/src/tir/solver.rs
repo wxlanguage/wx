@@ -1313,9 +1313,9 @@ impl Semantics {
 			ResolvedConstant::Abstract => {
 				return Ok(self.types.intern_const_ref(constant, &args));
 			}
-			// An address, never a count: a length of its type is reported
+			// An address or an item, never a count: a length of its type is reported
 			// where it is written (`TypeObligation::ConstantType`).
-			ResolvedConstant::DataEnd(_) => None,
+			ResolvedConstant::DataEnd(_) | ResolvedConstant::Item => None,
 		};
 		match value {
 			Some(bits) => Ok(self.types.intern(Type::Value { bits })),

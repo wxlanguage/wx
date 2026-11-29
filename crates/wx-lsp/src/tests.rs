@@ -3556,7 +3556,7 @@ fn completion_of_a_where_entry_offers_associated_types_and_constants() {
 	);
 	assert_eq!(
 		binding_completions("func f<M: Memory where { $0 }>() {}").unwrap(),
-		["DATA_END", "PAGE_SIZE", "Repr", "Size"]
+		["DATA_END", "PAGE_SIZE", "Repr", "SELF", "Size"]
 	);
 	assert_eq!(
 		binding_completions("func f<T: Array where { $0 }>() {}").unwrap(),
@@ -3597,6 +3597,7 @@ fn completion_of_a_where_entry_lists_the_nearest_trait_first() {
 		entries("func f<M: Memory where { $0 }>() {}"),
 		[
 			own("Size"),
+			own("SELF"),
 			own("DATA_END"),
 			own("PAGE_SIZE"),
 			from("Repr", "StackValue"),

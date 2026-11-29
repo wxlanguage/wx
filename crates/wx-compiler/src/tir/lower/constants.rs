@@ -55,6 +55,15 @@ impl Lowerer<'_> {
 						state.push(mir::ExprKind::DataEnd { memory }, ty)
 					);
 				}
+				Ok(ResolvedConstant::Item) => {
+					return self.materialize_constant(
+						state,
+						file_id,
+						span,
+						ty,
+						&[],
+					);
+				}
 				Ok(ResolvedConstant::Abstract) => {
 					unreachable!("an instance's arguments are concrete")
 				}

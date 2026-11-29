@@ -8671,6 +8671,68 @@ mod tests {
 		}
 	}
 
+	/// A body generic over a function, a global or a memory reaches the item
+	/// through its trait's `SELF`, with no value passed in.
+	#[test]
+	fn an_item_type_parameter_reaches_its_item_through_self() {
+		let source = r#"
+			#[memory_limits{ min_pages: 2 }]
+			memory heap: u32;
+			global mut counter: i32 = 0;
+			func double(x: i32) -> i32 { x * 2 }
+			func apply<F: Function where { Args = (i32,), Result = i32 }>(
+				x: i32,
+			) -> i32 {
+				F::SELF.call((x,))
+			}
+			func bump<G: GlobalMut where { Value = i32 }>() -> i32 {
+				G::SELF.set(G::SELF.get() + 1);
+				G::SELF.get()
+			}
+			func pages<M: Memory where { Size = u32 }>() -> u32 {
+				M::SELF.size_pages()
+			}
+			func called() -> i32 { apply::<double>(21) }
+			func bumped() -> i32 { bump::<counter>() * 10 + bump::<counter>() }
+			func sized() -> u32 { pages::<heap>() }
+			export { called, bumped, sized, heap as "heap" }
+		"#;
+		each_policy(source, |store, instance, _| {
+			let call = |store: &mut wasmtime::Store<()>, name| {
+				instance
+					.get_typed_func::<(), i32>(&mut *store, name)
+					.unwrap()
+					.call(&mut *store, ())
+					.unwrap()
+			};
+			assert_eq!(call(store, "called"), 42);
+			assert_eq!(call(store, "bumped"), 12);
+			assert_eq!(call(store, "sized"), 2);
+		});
+	}
+
+	/// `SELF` named on a concrete item, and through a constant holding it.
+	#[test]
+	fn a_concrete_item_self_is_the_item() {
+		let source = r#"
+			func double(x: i32) -> i32 { x * 2 }
+			const D: double = double::SELF;
+			func direct() -> i32 {
+				double::SELF.call((4,)) * 100
+					+ <double as Function>::SELF.call((3,)) * 10
+					+ D.call((1,))
+			}
+			export { direct }
+		"#;
+		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+			let (mut store, instance) = instantiate_with_policy(source, policy);
+			let direct = instance
+				.get_typed_func::<(), i32>(&mut store, "direct")
+				.unwrap();
+			assert_eq!(direct.call(&mut store, ()).unwrap(), 862);
+		}
+	}
+
 	#[test]
 	fn a_value_stored_through_a_pointer_is_read_back() {
 		let source = r#"

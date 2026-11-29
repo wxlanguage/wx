@@ -291,6 +291,9 @@ pub(super) enum ResolvedConstant {
 	/// `Memory::DATA_END` of a declared memory, which its synthetic impl
 	/// does not hold: it is known once the program's data is laid out.
 	DataEnd(MemoryIdx),
+	/// The `SELF` of a function, global or memory: the item's own value,
+	/// which is zero-sized.
+	Item,
 	/// A trait's declaration whose `Self` is not known here.
 	Abstract,
 }
@@ -1791,6 +1794,19 @@ impl Semantics {
 	/// declaration, the member of the impl its `Self` selects, the trait's
 	/// default when the impl inherits it, or the compiler's answer for a
 	/// trait it implements (`Array::LEN`).
+	/// Whether `constant` is the `SELF` of the item `receiver` is the type
+	/// of, which its synthesized impl leaves to the compiler.
+	fn is_item_self(&self, constant: ConstIdx, receiver: TypeIndex) -> bool {
+		let intrinsics = &self.decls.intrinsics;
+		let declaration = match *self.types.resolve(receiver) {
+			Type::Function { .. } => intrinsics.function_self,
+			Type::Global { .. } => intrinsics.global_self,
+			Type::Memory { .. } => intrinsics.memory_self,
+			_ => return false,
+		};
+		declaration == Some(constant)
+	}
+
 	pub(super) fn resolve_constant(
 		&mut self,
 		strings: &StringInterner,
@@ -1834,6 +1850,9 @@ impl Semantics {
 								*self.types.resolve(receiver) =>
 						{
 							ResolvedConstant::DataEnd(memory_index)
+						}
+						_ if self.is_item_self(constant, receiver) => {
+							ResolvedConstant::Item
 						}
 						_ => ResolvedConstant::Instance(
 							self.instance(constant, args),
@@ -1954,6 +1973,8 @@ impl Semantics {
 				});
 				Ok(())
 			}
+			// Zero-sized: no scalars.
+			Ok(ResolvedConstant::Item) => Ok(()),
 			Ok(ResolvedConstant::Abstract) => Err(Halt::Own(EvalError {
 				span,
 				kind: EvalErrorKind::NotConst,
