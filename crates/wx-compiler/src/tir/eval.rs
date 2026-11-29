@@ -3554,19 +3554,19 @@ mod tests {
 	#[test]
 	fn an_untyped_float_is_checked_at_each_use() {
 		for (literal, target, code) in [
-			("1e39", "f32", DiagnosticCode::FloatLiteralOverflow),
-			("1e-50", "f32", DiagnosticCode::FloatLiteralUnderflow),
-			("1e400", "f64", DiagnosticCode::FloatLiteralOverflow),
-			("1e-400", "f64", DiagnosticCode::FloatLiteralUnderflow),
+			("1e39", "f32", DiagnosticCode::ConstantTooLarge),
+			("1e-50", "f32", DiagnosticCode::ConstantTooSmall),
+			("1e400", "f64", DiagnosticCode::ConstantTooLarge),
+			("1e-400", "f64", DiagnosticCode::ConstantTooSmall),
 			(
 				"1e999999999999999999999999999999999999999999",
 				"f64",
-				DiagnosticCode::FloatLiteralOverflow,
+				DiagnosticCode::ConstantTooLarge,
 			),
 			(
 				"1e-999999999999999999999999999999999999999999",
 				"f64",
-				DiagnosticCode::FloatLiteralUnderflow,
+				DiagnosticCode::ConstantTooSmall,
 			),
 		] {
 			let case = TestCase::new(&format!(
@@ -3599,7 +3599,7 @@ mod tests {
 			("const F: const_float = 1;", DiagnosticCode::TypeMistmatch),
 			(
 				"const F: const_float = 1.25; const BAD: u32 = F;",
-				DiagnosticCode::UnableToCoerce,
+				DiagnosticCode::TypeMistmatch,
 			),
 			(
 				"func f() -> f64 { 1.25 } const F: f64 = f();",
@@ -3655,11 +3655,11 @@ mod tests {
 				const TOO_BIG: const_int = 1 << 127;
 			"#});
 		case.diagnostics().assert_codes(&[
-			DiagnosticCode::IntegerLiteralOutOfRange,
+			DiagnosticCode::ConstantOutOfRange,
 			DiagnosticCode::ConstEvaluationFailed,
 		]);
 		case.diagnostics().assert_error_saying(
-			"constant `BIG` cannot be represented as `u8`",
+			"constant `BIG = 1180591620717411303424` cannot be represented as `u8`",
 		);
 		case.diagnostics()
 			.assert_error_saying("evaluation of constant `TOO_BIG` failed");
@@ -3678,13 +3678,14 @@ mod tests {
 				func f() -> u32 { MINUS }
 			"#});
 		case.diagnostics().assert_codes(&[
-			DiagnosticCode::IntegerLiteralOutOfRange,
-			DiagnosticCode::IntegerLiteralOutOfRange,
+			DiagnosticCode::ConstantOutOfRange,
+			DiagnosticCode::ConstantOutOfRange,
 		]);
-		case.diagnostics()
-			.assert_error_saying("constant `X` cannot be represented as `u8`");
 		case.diagnostics().assert_error_saying(
-			"constant `MINUS` cannot be represented as `u32`",
+			"constant `X = 300` cannot be represented as `u8`",
+		);
+		case.diagnostics().assert_error_saying(
+			"constant `MINUS = -1` cannot be represented as `u32`",
 		);
 		assert_eq!(case.value("B"), [ConstScalar::u16(300)]);
 	}
@@ -3730,11 +3731,11 @@ mod tests {
 				func g(p: heap::&[u8; HUGE]) {}
 			"#});
 		case.diagnostics().assert_codes(&[
-			DiagnosticCode::IntegerLiteralOutOfRange,
-			DiagnosticCode::IntegerLiteralOutOfRange,
+			DiagnosticCode::ConstantOutOfRange,
+			DiagnosticCode::ConstantOutOfRange,
 		]);
 		case.diagnostics().assert_error_saying(
-			"`NEGATIVE` (`-4`) cannot be represented as `u32`",
+			"constant `NEGATIVE = -4` cannot be represented as `u32`",
 		);
 		let [address, ..] = case.value("S") else {
 			panic!("expected an address");

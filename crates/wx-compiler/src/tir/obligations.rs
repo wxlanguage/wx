@@ -20,7 +20,7 @@ use string_interner::symbol::SymbolU32;
 use super::clauses::AssumptionEnvIdx;
 use super::decls::{AssocTypeIdx, BindingKey, ConstIdx, TraitIdx};
 use super::eval::ResolvedConstant;
-use super::literals::{ConcreteType, UntypedValue};
+use super::literals::{ExactValue, RepresentMiss, Represented, UntypedValue};
 use super::members::report_type_does_not_implement_trait;
 use super::signatures::Semantics;
 use super::solver::{
@@ -123,9 +123,8 @@ pub(super) enum TypeObligation {
 		size: TypeIndex,
 		reference: SourceSpan,
 	},
-	/// A named constant given for the constant parameter `param` (a
-	/// `ConstRef`, or another constant parameter) has exactly its type
-	/// `expected`: a constant of another type is a mismatch, even one whose
+	/// A named constant given for a constant parameter (a `ConstRef`, or
+	/// another constant parameter) has exactly its type `expected`: a constant of another type is a mismatch, even one whose
 	/// value would be representable; an untyped one is representable as it.
 	/// Both types are compared normalized with every fact, so a constant
 	/// either names is read; a constant's body therefore records it for after
@@ -134,7 +133,6 @@ pub(super) enum TypeObligation {
 		frame: GenericFrameIdx,
 		constant: TypeIndex,
 		expected: TypeIndex,
-		param: SymbolU32,
 		reference: SourceSpan,
 	},
 	/// A type held by value (a parameter's, a result's, a function type's
@@ -472,12 +470,11 @@ impl Semantics {
 				frame,
 				constant,
 				expected,
-				param,
 				reference,
 			} => {
 				let env = self.normalize_env(strings, frame);
 				match self.check_constant_type(
-					strings, env, constant, expected, param, reference,
+					strings, env, constant, expected, reference,
 				) {
 					Ok(_) => Ok(()),
 					Err(SolverError::Cycle(cycle)) => {
@@ -549,43 +546,34 @@ impl Semantics {
 }
 
 impl Semantics {
-	/// `bits` is representable as `ty`: an integer type, or every member of
-	/// every typeset an abstract one is bounded by.
-	fn check_constant_representable(
+	/// The length `value`, named as `what` says, is representable as `size`
+	/// (`Semantics::check_representable`).
+	fn check_length_value(
 		&mut self,
 		strings: &StringInterner,
 		assumption_context: AssumptionEnvIdx,
-		ty: TypeIndex,
+		size: TypeIndex,
 		value: i128,
-		what: &str,
+		what: Represented<'_>,
 		reference: SourceSpan,
 	) -> Result<(), SolverError> {
-		let ty = self.normalize(
+		match self.check_representable(
 			strings,
 			assumption_context,
-			ty,
-			NormalizationDepth::Deep,
-			RewriteFlags::ALL,
-		)?;
-		for concrete in self.concrete_types(assumption_context, ty) {
-			if concrete.holds_integer(value).is_ok() {
-				continue;
+			size,
+			ExactValue::Integer(value),
+			what,
+			reference,
+		) {
+			Ok(()) => Ok(()),
+			Err(RepresentMiss::Report(diagnostic)) => {
+				self.diagnostics.push(diagnostic);
+				Err(SolverError::Poisoned)
 			}
-			// A length's type is a memory's `Size`: an integer type, or the
-			// members of `PointerSize`.
-			let diagnostic = match concrete {
-				ConcreteType::Member(typeset, member) => self
-					.report_typeset_member(
-						strings, what, typeset, member, reference,
-					),
-				ConcreteType::Target(_) => {
-					self.report_out_of_range(strings, what, ty, reference)
-				}
-			};
-			self.diagnostics.push(diagnostic);
-			return Err(SolverError::Poisoned);
+			Err(RepresentMiss::WrongKind) => {
+				unreachable!("a length's size is an integer type")
+			}
 		}
-		Ok(())
 	}
 
 	/// `ty` may be held by value: it is a `StackValue`.
@@ -687,13 +675,12 @@ impl Semantics {
 		}
 		let (known, named) = match *self.types.resolve(length) {
 			Type::Value { bits } => {
-				let what = format!("`{bits}`");
-				return self.check_constant_representable(
+				return self.check_length_value(
 					strings,
 					assumption_context,
 					size,
 					i128::from(bits),
-					&what,
+					Represented::Unnamed,
 					reference,
 				);
 			}
@@ -711,17 +698,14 @@ impl Semantics {
 		};
 		let name = self.named_constant_name(strings, named);
 		match known {
-			NamedLength::Known(value) => {
-				let what = format!("`{name}` (`{value}`)");
-				self.check_constant_representable(
-					strings,
-					assumption_context,
-					size,
-					value,
-					&what,
-					reference,
-				)
-			}
+			NamedLength::Known(value) => self.check_length_value(
+				strings,
+				assumption_context,
+				size,
+				value,
+				Represented::Named(name),
+				reference,
+			),
 			NamedLength::Range(ty) => {
 				if self.representable_implies(assumption_context, ty, size) {
 					return Ok(());
@@ -731,11 +715,10 @@ impl Semantics {
 					(formatter.display_type(ty), formatter.display_type(size));
 				self.diagnostics.push(
 					Diagnostic::error()
-						.with_code(
-							DiagnosticCode::IntegerLiteralOutOfRange.code(),
-						)
+						.with_code(DiagnosticCode::ConstantOutOfRange.code())
 						.with_message(format!(
-							"`{name}` is a `{ty}`, which `{size}` cannot always hold"
+							"{} is a `{ty}`, which `{size}` cannot always hold",
+							self.described_constant(strings, named)
 						))
 						.with_label(reference.primary_label())
 						.with_note(
@@ -757,11 +740,10 @@ impl Semantics {
 				let size = self.type_formatter(strings).display_type(size);
 				self.diagnostics.push(
 					Diagnostic::error()
-						.with_code(
-							DiagnosticCode::IntegerLiteralOutOfRange.code(),
-						)
+						.with_code(DiagnosticCode::ConstantOutOfRange.code())
 						.with_message(format!(
-							"`{name}` is not known to be representable as `{size}`"
+							"{} is not known to be representable as `{size}`",
+							self.described_constant(strings, named)
 						))
 						.with_label(reference.primary_label())
 						.with_note(format!(
@@ -776,7 +758,8 @@ impl Semantics {
 					Diagnostic::error()
 						.with_code(DiagnosticCode::TypeMistmatch.code())
 						.with_message(format!(
-							"an array's length is a non-negative integer, but `{name}` is a `{ty}`"
+							"an array's length is a non-negative integer, but {} is a `{ty}`",
+							self.described_constant(strings, named)
 						))
 						.with_label(reference.primary_label()),
 				);
@@ -986,6 +969,20 @@ impl Semantics {
 		}
 	}
 
+	/// How a message names `named`: "constant `X`", or "constant parameter
+	/// `N`".
+	fn described_constant(
+		&self,
+		strings: &StringInterner,
+		named: NamedConstant,
+	) -> String {
+		let name = self.named_constant_name(strings, named);
+		match named {
+			NamedConstant::Item(_) => format!("constant `{name}`"),
+			NamedConstant::Param(_) => format!("constant parameter `{name}`"),
+		}
+	}
+
 	fn named_constant_name<'s>(
 		&self,
 		strings: &'s StringInterner,
@@ -1001,16 +998,15 @@ impl Semantics {
 			.unwrap()
 	}
 
-	/// The named constant `constant`, given for the constant parameter
-	/// `param`, has exactly its type `expected`, or is untyped and
-	/// representable as it (`TypeObligation::ConstantType`).
+	/// The named constant `constant`, given for a constant parameter, has
+	/// exactly its type `expected`, or is untyped and representable as it
+	/// (`TypeObligation::ConstantType`).
 	fn check_constant_type(
 		&mut self,
 		strings: &StringInterner,
 		assumption_context: AssumptionEnvIdx,
 		constant: TypeIndex,
 		expected: TypeIndex,
-		param: SymbolU32,
 		reference: SourceSpan,
 	) -> Result<(), SolverError> {
 		let Some(named) = self.named_constant(constant) else {
@@ -1048,7 +1044,6 @@ impl Semantics {
 			return Ok(());
 		}
 		let name = self.named_constant_name(strings, named);
-		let param = strings.resolve(param).unwrap();
 		// An untyped integer constant takes the parameter's type, if its value
 		// is representable as it.
 		if found == TypeIndex::CONST_INT
@@ -1057,35 +1052,26 @@ impl Semantics {
 			let Ok(value) = self.exact_value(strings, constant) else {
 				return Ok(());
 			};
-			if self.value_representable(assumption_context, expected, value) {
-				return Ok(());
-			}
-			let expected = self.type_formatter(strings).display_type(expected);
-			self.diagnostics.push(
-				Diagnostic::error()
-					.with_code(DiagnosticCode::IntegerLiteralOutOfRange.code())
-					.with_message(format!(
-						"`{name}` is `{value}`, which `{expected}` cannot hold"
-					))
-					.with_label(reference.primary_label()),
-			);
-			return Err(SolverError::Poisoned);
+			return match self.check_representable(
+				strings,
+				assumption_context,
+				expected,
+				ExactValue::Integer(value),
+				Represented::Named(name),
+				reference,
+			) {
+				Ok(()) => Ok(()),
+				Err(RepresentMiss::Report(diagnostic)) => {
+					self.diagnostics.push(diagnostic);
+					Err(SolverError::Poisoned)
+				}
+				Err(RepresentMiss::WrongKind) => {
+					unreachable!("a constant parameter's type is an integer")
+				}
+			};
 		}
-		let formatter = self.type_formatter(strings);
-		let (expected, found) = (
-			formatter.display_type(expected),
-			formatter.display_type(found),
-		);
-		self.diagnostics.push(
-			Diagnostic::error()
-				.with_code(DiagnosticCode::TypeMistmatch.code())
-				.with_message(format!(
-					"`{param}` is a `{expected}`, but `{name}` is a `{found}`"
-				))
-				.with_label(reference.primary_label().with_message(format!(
-					"expected `{expected}`, found `{found}`"
-				))),
-		);
+		self.diagnostics
+			.push(self.report_mismatch(strings, reference, expected, found));
 		Err(SolverError::Poisoned)
 	}
 }

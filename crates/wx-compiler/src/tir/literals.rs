@@ -340,6 +340,50 @@ pub(super) enum ConcreteType {
 	Member(TypesetIdx, Spanned<TypeIndex>),
 }
 
+/// An exact compile-time value, checked against a type
+/// (`Semantics::check_representable`).
+#[derive(Clone, Copy)]
+pub(super) enum ExactValue {
+	Integer(i128),
+	Char(char),
+	Float(DecimalFloat),
+}
+
+/// How a report names a value checked against a type.
+#[derive(Clone, Copy)]
+pub(super) enum Represented<'a> {
+	/// A constant written as its value (`300`, `'a'`), named by it:
+	/// "constant `300`".
+	Unnamed,
+	/// A named untyped constant, named with its value: "constant
+	/// `BIG = 300`".
+	Named(&'a str),
+}
+
+/// A value a type does not hold (`Semantics::check_representable`).
+pub(super) enum RepresentMiss {
+	/// Reported as a value that type cannot represent.
+	Report(Diagnostic<FileId>),
+	/// The type is of another kind (a `Bool` for an integer): the caller's
+	/// mismatch to report, which knows what was expected.
+	WrongKind,
+}
+
+/// Why a concrete type does not hold a value of any kind.
+#[derive(Clone, Copy)]
+enum ValueMiss {
+	/// Outside an integer type's range.
+	OutOfRange,
+	/// Not exactly a value of a float type.
+	Inexact,
+	/// It reads as infinity at a float type's width.
+	TooLarge,
+	/// It is nonzero but rounds to zero at a float type's width.
+	TooSmall,
+	/// The type holds no value of its kind.
+	WrongKind,
+}
+
 /// Why a concrete type does not hold an integer.
 #[derive(Clone, Copy)]
 pub(super) enum IntegerMiss {
@@ -687,22 +731,132 @@ impl Semantics {
 		Ok(false)
 	}
 
-	/// E2005: `what` ("literal `300`") is outside the range of the integer
-	/// type `ty`.
-	pub(super) fn report_out_of_range(
+	/// Whether `value` is representable as `target`: as `target`, or as every
+	/// member of the typesets an abstract `target` is bounded by. The first
+	/// miss is reported, `value` named as `what` says, the same wherever a
+	/// constant meets a type, written as its value or by its name: in a body,
+	/// as an array's length, as a constant argument, as a pattern. A concrete type of another
+	/// kind (a `Bool` for an integer) is `WrongKind`, for the caller to report
+	/// as its own mismatch.
+	pub(super) fn check_representable(
 		&self,
 		strings: &StringInterner,
-		what: impl fmt::Display,
-		ty: TypeIndex,
+		env: AssumptionEnvIdx,
+		target: TypeIndex,
+		value: ExactValue,
+		what: Represented<'_>,
 		at: SourceSpan,
+	) -> Result<(), RepresentMiss> {
+		for concrete in self.concrete_types(env, target) {
+			let Err(miss) = self.holds(concrete, value) else {
+				continue;
+			};
+			let value_text = match value {
+				ExactValue::Integer(value) => value.to_string(),
+				ExactValue::Char(value) => format!("{value:?}"),
+				ExactValue::Float(value) => self.numbers.decimal_text(value),
+			};
+			let named = match what {
+				Represented::Unnamed => format!("constant `{value_text}`"),
+				Represented::Named(name) => {
+					format!("constant `{name} = {value_text}`")
+				}
+			};
+			let ty = self.type_formatter(strings).display_type(concrete.ty());
+			let (code, message, label) = match (concrete, miss) {
+				(ConcreteType::Member(typeset, member), _) => {
+					return Err(RepresentMiss::Report(
+						self.report_typeset_member(
+							strings, &named, typeset, member, at,
+						),
+					));
+				}
+				(ConcreteType::Target(_), ValueMiss::WrongKind) => {
+					return Err(RepresentMiss::WrongKind);
+				}
+				(ConcreteType::Target(_), ValueMiss::OutOfRange) => (
+					DiagnosticCode::ConstantOutOfRange,
+					format!("{named} cannot be represented as `{ty}`"),
+					Some(format!("out of range for `{ty}`")),
+				),
+				(ConcreteType::Target(_), ValueMiss::Inexact) => (
+					DiagnosticCode::ConstantNotExact,
+					format!("{named} cannot be represented exactly as `{ty}`"),
+					None,
+				),
+				(ConcreteType::Target(_), ValueMiss::TooLarge) => (
+					DiagnosticCode::ConstantTooLarge,
+					format!("{named} is too large for `{ty}`"),
+					None,
+				),
+				(ConcreteType::Target(_), ValueMiss::TooSmall) => (
+					DiagnosticCode::ConstantTooSmall,
+					format!("{named} is too small to represent in `{ty}`"),
+					None,
+				),
+			};
+			let label = match label {
+				Some(message) => at.primary_label().with_message(message),
+				None => at.primary_label(),
+			};
+			return Err(RepresentMiss::Report(
+				Diagnostic::error()
+					.with_code(code.code())
+					.with_message(message)
+					.with_label(label),
+			));
+		}
+		Ok(())
+	}
+
+	/// Why `concrete` does not hold `value`, of whichever kind it is.
+	fn holds(
+		&self,
+		concrete: ConcreteType,
+		value: ExactValue,
+	) -> Result<(), ValueMiss> {
+		match value {
+			ExactValue::Integer(value) => {
+				concrete.holds_integer(value).map_err(|miss| match miss {
+					IntegerMiss::OutOfRange => ValueMiss::OutOfRange,
+					IntegerMiss::Inexact => ValueMiss::Inexact,
+					IntegerMiss::WrongKind => ValueMiss::WrongKind,
+				})
+			}
+			ExactValue::Char(value) => concrete
+				.holds_char(u32::from(value))
+				.map_err(|miss| match miss {
+					CharMiss::OutOfRange => ValueMiss::OutOfRange,
+					CharMiss::WrongKind => ValueMiss::WrongKind,
+				}),
+			ExactValue::Float(value) => self
+				.read_float_literal(value, concrete)
+				.map(|_| ())
+				.map_err(|miss| match miss {
+					FloatMiss::TooLarge => ValueMiss::TooLarge,
+					FloatMiss::TooSmall => ValueMiss::TooSmall,
+					FloatMiss::WrongKind => ValueMiss::WrongKind,
+				}),
+		}
+	}
+
+	/// E2002: a value of type `found` is given at `at`, where `expected` is.
+	pub(super) fn report_mismatch(
+		&self,
+		strings: &StringInterner,
+		at: SourceSpan,
+		expected: TypeIndex,
+		found: TypeIndex,
 	) -> Diagnostic<FileId> {
+		let formatter = self.type_formatter(strings);
 		Diagnostic::error()
-			.with_code(DiagnosticCode::IntegerLiteralOutOfRange.code())
-			.with_message(format!(
-				"{what} cannot be represented as `{}`",
-				self.type_formatter(strings).display_type(ty)
-			))
-			.with_label(at.primary_label())
+			.with_code(DiagnosticCode::TypeMistmatch.code())
+			.with_message("type mismatch")
+			.with_label(at.primary_label().with_message(format!(
+				"expected `{}`, found `{}`",
+				formatter.display_type(expected),
+				formatter.display_type(found)
+			)))
 	}
 
 	/// E2033: `what` is not representable as `member`, one of the members of

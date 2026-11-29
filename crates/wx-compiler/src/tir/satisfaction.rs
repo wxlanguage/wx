@@ -20,6 +20,7 @@ use string_interner::symbol::SymbolU32;
 use super::decls::{BindingKey, DeclKind, Declarations, Tier, TraitIdx};
 use super::eval::const_param_bits;
 use super::impls::ImplTarget;
+use super::literals::{ExactValue, RepresentMiss, Represented};
 use super::members::{MemberLookup, report_no_such_type_member};
 use super::obligations::{BoundRequirements, TypeObligation};
 use super::signatures::{LexicalScope, Semantics};
@@ -188,7 +189,6 @@ impl Semantics {
 							frame: scope.generic_frame,
 							constant: *arg,
 							expected: ty,
-							param,
 							reference: site,
 						});
 					}
@@ -235,7 +235,6 @@ impl Semantics {
 							obligations,
 							scope,
 							site,
-							param,
 							ty,
 							ast.constant(constant),
 							arg,
@@ -248,8 +247,8 @@ impl Semantics {
 		}
 	}
 
-	/// Whether the constant argument `written`, resolved as `arg`, can be the
-	/// constant parameter `param` of type `ty`. A literal's `arg` becomes its
+	/// Whether the constant argument `written`, resolved as `arg`, can be a
+	/// constant parameter of type `ty`. A literal's `arg` becomes its
 	/// value's bits in `ty` (`const_param_bits`), which a negative one could
 	/// not be before its type was known.
 	#[allow(clippy::too_many_arguments)]
@@ -259,105 +258,106 @@ impl Semantics {
 		obligations: &mut Vec<TypeObligation>,
 		scope: LexicalScope,
 		site: SourceSpan,
-		param: SymbolU32,
 		ty: TypeIndex,
 		written: ast::ConstArgument,
 		arg: &mut TypeIndex,
 	) -> bool {
-		let value =
-			match written {
-				ast::ConstArgument::Literal(ast::Literal::Int(magnitude)) => {
-					i128::from(magnitude)
-				}
-				ast::ConstArgument::Literal(ast::Literal::NegInt(
-					magnitude,
-				)) => -i128::from(magnitude),
-				ast::ConstArgument::Literal(ast::Literal::Char) => {
-					// An invalid character was reported where it was resolved.
-					let Type::Value { bits } = *self.types.resolve(*arg) else {
-						return true;
-					};
-					if ty == TypeIndex::CHAR {
-						return true;
+		// What a literal of another kind is, for the mismatch: its kind, or a
+		// string's bytes.
+		let (value, found) = match written {
+			ast::ConstArgument::Literal(ast::Literal::Int(magnitude)) => (
+				ExactValue::Integer(i128::from(magnitude)),
+				TypeIndex::CONST_INT,
+			),
+			ast::ConstArgument::Literal(ast::Literal::NegInt(magnitude)) => (
+				ExactValue::Integer(-i128::from(magnitude)),
+				TypeIndex::CONST_INT,
+			),
+			ast::ConstArgument::Literal(ast::Literal::Char) => {
+				// An invalid character was reported where it was resolved.
+				let Type::Value { bits } = *self.types.resolve(*arg) else {
+					return true;
+				};
+				let code_point = u32::try_from(bits)
+					.ok()
+					.and_then(char::from_u32)
+					.expect("a character argument is its code point");
+				(ExactValue::Char(code_point), TypeIndex::CONST_CHAR)
+			}
+			ast::ConstArgument::Literal(
+				ast::Literal::Float | ast::Literal::String,
+			) => {
+				let found = match written {
+					ast::ConstArgument::Literal(ast::Literal::Float) => {
+						TypeIndex::CONST_FLOAT
 					}
-					i128::from(bits)
+					// Its bytes' array, or `ERROR` when it was reported.
+					_ => *arg,
+				};
+				if found != TypeIndex::ERROR {
+					self.diagnostics
+						.push(self.report_mismatch(strings, site, ty, found));
 				}
-				ast::ConstArgument::Literal(
-					ast::Literal::Float | ast::Literal::String,
-				) => {
-					let found = match written {
-						ast::ConstArgument::Literal(ast::Literal::Float) => {
-							"a float"
-						}
-						_ => "a string",
-					};
-					self.diagnostics.push(self.report_constant_mismatch(
-						strings, site, param, ty, found,
-					));
-					return false;
-				}
-				// Reported where it was resolved, or left to inference.
-				_ if *arg == TypeIndex::ERROR || *arg == TypeIndex::INFER => {
-					return true;
-				}
-				// A named constant: its type is checked once types are known.
-				_ => {
-					obligations.push(TypeObligation::ConstantType {
-						frame: scope.generic_frame,
-						constant: *arg,
-						expected: ty,
-						param,
-						reference: site,
-					});
-					return true;
-				}
-			};
-		if !ty.is_integer() {
-			let found = match written {
-				ast::ConstArgument::Literal(ast::Literal::Char) => {
-					"a character"
-				}
-				_ => "an integer",
-			};
-			self.diagnostics.push(
-				self.report_constant_mismatch(strings, site, param, ty, found),
-			);
-			return false;
+				return false;
+			}
+			// Reported where it was resolved, or left to inference.
+			_ if *arg == TypeIndex::ERROR || *arg == TypeIndex::INFER => {
+				return true;
+			}
+			// A named constant: its type is checked once types are known.
+			_ => {
+				obligations.push(TypeObligation::ConstantType {
+					frame: scope.generic_frame,
+					constant: *arg,
+					expected: ty,
+					reference: site,
+				});
+				return true;
+			}
+		};
+		// An integer is an integer type's; a character a `Char`'s or an
+		// integer type's. `Bool` has no literal: it is `const True`.
+		let kind_fits = match value {
+			ExactValue::Integer(_) => ty.is_integer(),
+			ExactValue::Char(_) => ty.is_integer() || ty == TypeIndex::CHAR,
+			ExactValue::Float(_) => false,
+		};
+		let checked = match kind_fits {
+			false => Err(RepresentMiss::WrongKind),
+			true => self.check_representable(
+				strings,
+				AssumptionEnvIdx::ROOT,
+				ty,
+				value,
+				Represented::Unnamed,
+				site,
+			),
+		};
+		match checked {
+			Ok(()) => {}
+			Err(RepresentMiss::Report(diagnostic)) => {
+				self.diagnostics.push(diagnostic);
+				return false;
+			}
+			Err(RepresentMiss::WrongKind) => {
+				self.diagnostics
+					.push(self.report_mismatch(strings, site, ty, found));
+				return false;
+			}
 		}
-		if self.value_representable(AssumptionEnvIdx::ROOT, ty, value) {
-			*arg = self.types.intern(Type::Value {
-				bits: const_param_bits(value, ty),
-			});
-			return true;
-		}
-		self.diagnostics.push(self.report_out_of_range(
-			strings,
-			format_args!("`{value}`"),
-			ty,
-			site,
-		));
-		false
-	}
-
-	/// The constant parameter `param` of type `ty` is given `found`, a literal
-	/// of another kind.
-	fn report_constant_mismatch(
-		&self,
-		strings: &StringInterner,
-		site: SourceSpan,
-		param: SymbolU32,
-		ty: TypeIndex,
-		found: &str,
-	) -> Diagnostic<FileId> {
-		let param = strings.resolve(param).unwrap();
-		let ty = self.type_formatter(strings).display_type(ty);
-		Diagnostic::error()
-			.with_code(DiagnosticCode::TypeMistmatch.code())
-			.with_message(format!("`{param}` is a `{ty}`, but this is {found}"))
-			.with_label(
-				site.primary_label()
-					.with_message(format!("expected `{ty}`, found {found}")),
-			)
+		// A character stays its code point for a `Char`; an integer becomes
+		// its value's bits in its type.
+		let value = match value {
+			ExactValue::Integer(value) => value,
+			ExactValue::Char(value) if ty.is_integer() => {
+				i128::from(u32::from(value))
+			}
+			ExactValue::Char(_) | ExactValue::Float(_) => return true,
+		};
+		*arg = self.types.intern(Type::Value {
+			bits: const_param_bits(value, ty),
+		});
+		true
 	}
 
 	/// Whether `segment` writes as many type arguments as `params_frame`

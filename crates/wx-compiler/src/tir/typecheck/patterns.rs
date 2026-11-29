@@ -30,11 +30,15 @@ use super::{BodyBuilder, Integer, ValuePath};
 use crate::ast::{self, Keyword, Spanned};
 use crate::diagnostics::{DiagnosticCode, SourceSpan, TextSpan};
 use crate::tir::body::{ExprKind, LocalIdx, PatIdx, PatternKind};
+use crate::tir::clauses::AssumptionEnvIdx;
 use crate::tir::decls::{
 	BindingTarget, DeclKind, EnumIdx, FieldIdx, FieldOwner, TraitIdx,
 };
 use crate::tir::imports::report_private_identifier;
-use crate::tir::literals::{CharLiteralError, parse_char_literal};
+use crate::tir::literals::{
+	CharLiteralError, ExactValue, RepresentMiss, Represented,
+	parse_char_literal,
+};
 use crate::tir::resolutions::{Definition, Reference, Site};
 use crate::tir::signatures::Semantics;
 use crate::tir::solver::SolverError;
@@ -1281,12 +1285,20 @@ impl BodyBuilder<'_, '_> {
 							)
 						}
 						Some(_) => {
-							let diagnostic = self.sema.report_out_of_range(
-								self.builder.strings,
-								format_args!("literal {value:?}"),
-								expected,
-								SourceSpan::new(self.scope.file_id, span),
-							);
+							let Err(RepresentMiss::Report(diagnostic)) =
+								self.sema.check_representable(
+									self.builder.strings,
+									AssumptionEnvIdx::ROOT,
+									expected,
+									ExactValue::Char(value),
+									Represented::Unnamed,
+									SourceSpan::new(self.scope.file_id, span),
+								)
+							else {
+								unreachable!(
+									"an integer type holds a character or reports it"
+								)
+							};
 							self.sema.diagnostics.push(diagnostic);
 							self.error_pattern(span, expected)
 						}
@@ -1357,13 +1369,15 @@ impl BodyBuilder<'_, '_> {
 		} else {
 			i128::from(magnitude)
 		};
-		if !integer.contains(value) {
-			let diagnostic = self.sema.report_out_of_range(
+		if let Err(RepresentMiss::Report(diagnostic)) =
+			self.sema.check_representable(
 				self.builder.strings,
-				format_args!("literal `{value}`"),
+				AssumptionEnvIdx::ROOT,
 				expected,
+				ExactValue::Integer(value),
+				Represented::Unnamed,
 				SourceSpan::new(self.scope.file_id, span),
-			);
+			) {
 			self.sema.diagnostics.push(diagnostic);
 			return self.error_pattern(span, expected);
 		}

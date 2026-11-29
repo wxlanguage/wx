@@ -54,8 +54,8 @@ use super::decls::{
 };
 use super::imports::report_private_identifier;
 use super::literals::{
-	CharLiteralError, CharMiss, ConcreteType, FloatMiss, Integer, IntegerMiss,
-	parse_char_literal, unescape_string_literal,
+	CharLiteralError, ConcreteType, ExactValue, Integer, RepresentMiss,
+	Represented, parse_char_literal, unescape_string_literal,
 };
 use super::members::{TraitImplLookup, TraitMemberSelection};
 use super::numbers::NumberError;
@@ -387,18 +387,14 @@ impl<'a> BodyContext<'a> {
 		self.mismatch_at(expected, actual, self.body.span(expr))
 	}
 
-	fn report_unable_to_coerce(
+	/// `expr`, of the type it has so far (an untyped constant's kind, a
+	/// literal's array), given where `target` is expected.
+	fn report_found_mismatch(
 		&self,
 		expr: ExprIdx,
 		target: TypeIndex,
 	) -> Diagnostic<FileId> {
-		Diagnostic::error()
-			.with_code(DiagnosticCode::UnableToCoerce.code())
-			.with_message(format!(
-				"unable to coerce to type `{}`",
-				self.sema.type_formatter(self.strings).display_type(target)
-			))
-			.with_label(self.source_span(expr).primary_label())
+		self.report_type_mismatch(target, self.body.ty(expr), expr)
 	}
 
 	fn mismatch_at(
@@ -407,17 +403,12 @@ impl<'a> BodyContext<'a> {
 		actual: TypeIndex,
 		span: TextSpan,
 	) -> Diagnostic<FileId> {
-		let formatter = self.sema.type_formatter(self.strings);
-		Diagnostic::error()
-			.with_code(DiagnosticCode::TypeMistmatch.code())
-			.with_message("type mismatch")
-			.with_label(Label::primary(self.scope.file_id, span).with_message(
-				format!(
-					"expected `{}`, found `{}`",
-					formatter.display_type(expected),
-					formatter.display_type(actual)
-				),
-			))
+		self.sema.report_mismatch(
+			self.strings,
+			SourceSpan::new(self.scope.file_id, span),
+			expected,
+			actual,
+		)
 	}
 }
 
@@ -1030,7 +1021,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			_ => {
 				self.context().push_error(
 					DiagnosticCode::ArrayRepeatCountNotConst,
-					"an array's length is a literal or a constant".to_string(),
+					"an array's length is a constant".to_string(),
 					count,
 				);
 				TypeIndex::ERROR
@@ -2281,7 +2272,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 					DiagnosticCode::ComparisonTypeAnnotationRequired.code(),
 				)
 				.with_message(
-					"type annotation required to compare untyped literals",
+					"type annotation required to compare untyped constants",
 				)
 				.with_label(Label::primary(self.scope.file_id, span)),
 		);
@@ -2603,8 +2594,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		let concrete_types =
 			self.sema.concrete_types(self.assumption_env, target);
 		if concrete_types.is_empty() {
-			let diagnostic =
-				self.context().report_unable_to_coerce(expr, target);
+			let diagnostic = self.context().report_found_mismatch(expr, target);
 			self.sema.diagnostics.push(diagnostic);
 			return self.body.set_ty(expr, TypeIndex::ERROR);
 		}
@@ -2620,8 +2610,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			.concrete_types(self.assumption_env, target)
 			.is_empty()
 		{
-			let diagnostic =
-				self.context().report_unable_to_coerce(expr, target);
+			let diagnostic = self.context().report_found_mismatch(expr, target);
 			self.sema.diagnostics.push(diagnostic);
 			return self.body.set_ty(expr, TypeIndex::ERROR);
 		}
@@ -2641,20 +2630,20 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 	) {
 		match self.body.kind(expr) {
 			ExprKind::Int(value) => {
-				self.coerce_int(
-					expr,
-					expr,
-					target,
-					concrete_types,
-					value,
-					false,
-				);
+				self.coerce_int(expr, expr, target, value, false);
 			}
-			ExprKind::Float(_) => {
-				self.coerce_float(expr, target, concrete_types)
-			}
-			ExprKind::Char(value) => {
-				self.coerce_char(expr, target, concrete_types, value)
+			ExprKind::Float(_) => self.coerce_float(expr, target),
+			ExprKind::Char(value) => self.coerce_char(expr, target, value),
+			// `-128` is in range for `i8` though `128` is not: a negated
+			// literal is checked as the negative value, which an unsigned
+			// type cannot represent, whether or not it negates.
+			ExprKind::PrimitiveUnary {
+				op: UnaryOp::InvertSign,
+				operand,
+			} if let ExprKind::Int(value) = self.body.kind(operand) => {
+				if self.coerce_int(expr, operand, target, value, true) {
+					self.body.set_ty(expr, target);
+				}
 			}
 			ExprKind::PrimitiveUnary { op, operand } => {
 				for &concrete in concrete_types {
@@ -2666,38 +2655,20 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 							let at = self.context().source_span(expr);
 							self.sema.report_typeset_member(
 								self.builder.strings,
-								"literal",
+								"constant",
 								typeset,
 								member,
 								at,
 							)
 						}
 						ConcreteType::Target(_) => {
-							self.context().report_unable_to_coerce(expr, target)
+							self.context().report_found_mismatch(expr, target)
 						}
 					};
 					return self.context().reject(expr, diagnostic);
 				}
-				let coerced = match (op, self.body.kind(operand)) {
-					// `-128` is in range for `i8` though `128` is not: a
-					// negated literal is checked as the negative value.
-					(UnaryOp::InvertSign, ExprKind::Int(value)) => self
-						.coerce_int(
-							expr,
-							operand,
-							target,
-							concrete_types,
-							value,
-							true,
-						),
-					_ => {
-						self.coerce(operand, target);
-						true
-					}
-				};
-				if coerced {
-					self.body.set_ty(expr, target);
-				}
+				self.coerce(operand, target);
+				self.body.set_ty(expr, target);
 			}
 			ExprKind::PrimitiveBinary { op, lhs, rhs } => {
 				debug_assert!(
@@ -2722,17 +2693,16 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		}
 	}
 
-	/// Checks an integer literal (`value`, optionally negated) against every
-	/// concrete type of `target`, then gives `literal` the type `target` and
-	/// returns `true`. When one cannot represent it, it draws the report,
-	/// leaves the node at `ERROR`, and returns `false`. `report` is the node a
-	/// diagnostic points at — the unary itself, for a negated literal.
+	/// Checks an integer literal (`magnitude`, optionally negated) against
+	/// `target`, then gives `literal` the type `target` and returns `true`.
+	/// When `target` cannot represent it, it draws the report, leaves the node
+	/// at `ERROR`, and returns `false`. `report` is the node a diagnostic
+	/// points at — the unary itself, for a negated literal.
 	fn coerce_int(
 		&mut self,
 		report: ExprIdx,
 		literal: ExprIdx,
 		target: TypeIndex,
-		concrete_types: &[ConcreteType],
 		magnitude: u64,
 		negated: bool,
 	) -> bool {
@@ -2741,54 +2711,39 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		} else {
 			i128::from(magnitude)
 		};
-		let at = self.context().source_span(report);
-		for &concrete in concrete_types {
-			let Err(miss) = concrete.holds_integer(value) else {
-				continue;
-			};
-			let diagnostic = match (concrete, miss) {
-				(ConcreteType::Member(typeset, member), _) => {
-					self.sema.report_typeset_member(
-						self.builder.strings,
-						format_args!("literal `{value}`"),
-						typeset,
-						member,
-						at,
-					)
-				}
-				(ConcreteType::Target(_), IntegerMiss::OutOfRange) => {
-					self.sema.report_out_of_range(
-						self.builder.strings,
-						format_args!("literal `{value}`"),
-						target,
-						at,
-					)
-				}
-				(ConcreteType::Target(_), IntegerMiss::Inexact) => {
-					Diagnostic::error()
-						.with_code(
-							DiagnosticCode::IntegerLiteralNotRepresentable
-								.code(),
-						)
-						.with_message(format!(
-							"literal `{value}` cannot be represented exactly \
-							 as `{}`",
-							self.sema
-								.type_formatter(self.builder.strings)
-								.display_type(target)
-						))
-						.with_label(at.primary_label())
-				}
-				(ConcreteType::Target(_), IntegerMiss::WrongKind) => {
-					self.context().report_unable_to_coerce(report, target)
-				}
-			};
-			self.context().reject(report, diagnostic);
+		let value = ExactValue::Integer(value);
+		if !self.check_literal_value(report, target, value) {
 			return false;
 		}
-
 		self.body.set_ty(literal, target);
 		true
+	}
+
+	/// Whether the literal `expr` holds, `value`, is representable as
+	/// `target`; when not, reports it and leaves `expr` at `ERROR`.
+	fn check_literal_value(
+		&mut self,
+		expr: ExprIdx,
+		target: TypeIndex,
+		value: ExactValue,
+	) -> bool {
+		let at = self.context().source_span(expr);
+		let diagnostic = match self.sema.check_representable(
+			self.builder.strings,
+			self.assumption_env,
+			target,
+			value,
+			Represented::Unnamed,
+			at,
+		) {
+			Ok(()) => return true,
+			Err(RepresentMiss::Report(diagnostic)) => diagnostic,
+			Err(RepresentMiss::WrongKind) => {
+				self.context().report_found_mismatch(expr, target)
+			}
+		};
+		self.context().reject(expr, diagnostic);
+		false
 	}
 
 	/// Gives an untyped tuple the type `target`: each element is held to the
@@ -2829,100 +2784,20 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 	}
 
 	/// Rounds an exact float literal at each concrete type's width.
-	fn coerce_float(
-		&mut self,
-		expr: ExprIdx,
-		target: TypeIndex,
-		concrete_types: &[ConcreteType],
-	) {
+	fn coerce_float(&mut self, expr: ExprIdx, target: TypeIndex) {
 		let ExprKind::Float(value) = self.body.kind(expr) else {
 			unreachable!("coerce_float reads a floating literal")
 		};
-		for &concrete in concrete_types {
-			match self.sema.read_float_literal(value, concrete) {
-				Ok(_) => {}
-				Err(miss) => {
-					let at = self.context().source_span(expr);
-					let ty = self
-						.sema
-						.type_formatter(self.builder.strings)
-						.display_type(concrete.ty());
-					let diagnostic = match (concrete, miss) {
-						(_, FloatMiss::TooLarge) => Diagnostic::error()
-							.with_code(
-								DiagnosticCode::FloatLiteralOverflow.code(),
-							)
-							.with_message(format!(
-								"float literal is too large for `{ty}`"
-							))
-							.with_label(at.primary_label()),
-						(_, FloatMiss::TooSmall) => Diagnostic::error()
-							.with_code(
-								DiagnosticCode::FloatLiteralUnderflow.code(),
-							)
-							.with_message(format!(
-								"float literal is too small to represent in \
-								 `{ty}`"
-							))
-							.with_label(at.primary_label()),
-						(
-							ConcreteType::Member(typeset, member),
-							FloatMiss::WrongKind,
-						) => self.sema.report_typeset_member(
-							self.builder.strings,
-							"float literal",
-							typeset,
-							member,
-							at,
-						),
-						(ConcreteType::Target(_), FloatMiss::WrongKind) => {
-							self.context().report_unable_to_coerce(expr, target)
-						}
-					};
-					return self.context().reject(expr, diagnostic);
-				}
-			}
+		if self.check_literal_value(expr, target, ExactValue::Float(value)) {
+			self.body.set_ty(expr, target);
 		}
-		self.body.set_ty(expr, target);
 	}
 
 	/// A character literal is a `Char`, or an integer that can represent its
 	/// code point, which it then is.
-	fn coerce_char(
-		&mut self,
-		expr: ExprIdx,
-		target: TypeIndex,
-		concrete_types: &[ConcreteType],
-		value: char,
-	) {
-		let at = self.context().source_span(expr);
-		for &concrete in concrete_types {
-			let Err(miss) = concrete.holds_char(u32::from(value)) else {
-				continue;
-			};
-			let diagnostic = match (concrete, miss) {
-				(ConcreteType::Member(typeset, member), _) => {
-					self.sema.report_typeset_member(
-						self.builder.strings,
-						format_args!("literal {value:?}"),
-						typeset,
-						member,
-						at,
-					)
-				}
-				(ConcreteType::Target(_), CharMiss::OutOfRange) => {
-					self.sema.report_out_of_range(
-						self.builder.strings,
-						format_args!("literal {value:?}"),
-						target,
-						at,
-					)
-				}
-				(ConcreteType::Target(_), CharMiss::WrongKind) => {
-					self.context().report_unable_to_coerce(expr, target)
-				}
-			};
-			return self.context().reject(expr, diagnostic);
+	fn coerce_char(&mut self, expr: ExprIdx, target: TypeIndex, value: char) {
+		if !self.check_literal_value(expr, target, ExactValue::Char(value)) {
+			return;
 		}
 		if target != TypeIndex::CHAR {
 			self.body.set_kind(expr, ExprKind::Int(u64::from(value)));
@@ -2967,7 +2842,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			};
 			let diagnostic = self
 				.context()
-				.report_unable_to_coerce(expr, target)
+				.report_found_mismatch(expr, target)
 				.with_note(note);
 			self.sema.diagnostics.push(diagnostic);
 			return self.body.set_ty(expr, TypeIndex::ERROR);
@@ -3042,15 +2917,14 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		let Type::Array { of: actual, length } =
 			*self.sema.types.resolve(self.body.ty(expr))
 		else {
-			let diagnostic =
-				self.context().report_unable_to_coerce(expr, target);
+			let diagnostic = self.context().report_found_mismatch(expr, target);
 			self.sema.diagnostics.push(diagnostic);
 			return self.body.set_ty(expr, TypeIndex::ERROR);
 		};
 		let Some(parts) = self.context().static_target(target) else {
 			let diagnostic = self
 				.context()
-				.report_unable_to_coerce(expr, target)
+				.report_found_mismatch(expr, target)
 				.with_note(ARRAY_TARGETS_NOTE);
 			self.sema.diagnostics.push(diagnostic);
 			return self.body.set_ty(expr, TypeIndex::ERROR);
@@ -4051,9 +3925,10 @@ mod tests {
 	fn a_character_literal_must_be_representable_as_its_integer() {
 		let case = TestCase::new("func f() -> u8 { '€' }");
 		case.diagnostics()
-			.assert_codes(&[DiagnosticCode::IntegerLiteralOutOfRange]);
-		case.diagnostics()
-			.assert_error_saying("literal '€' cannot be represented as `u8`");
+			.assert_codes(&[DiagnosticCode::ConstantOutOfRange]);
+		case.diagnostics().assert_error_saying(
+			"constant `'€'` cannot be represented as `u8`",
+		);
 		let case = TestCase::new("func f<T: Integer>() -> T { '€' }");
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::TypesetBoundViolation]);
@@ -4063,13 +3938,13 @@ mod tests {
 	fn a_character_literal_is_no_float_and_has_no_default() {
 		let case = TestCase::new("func f() -> f32 { 'a' }");
 		case.diagnostics()
-			.assert_codes(&[DiagnosticCode::UnableToCoerce]);
+			.assert_codes(&[DiagnosticCode::TypeMistmatch]);
 		let case = TestCase::new("func f() { local c = 'a'; }");
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::TypeAnnotationRequired]);
 		let case = TestCase::new("func f() -> Char { 'a' + 1 }");
 		case.diagnostics().assert_codes(&[
-			DiagnosticCode::UnableToCoerce,
+			DiagnosticCode::TypeMistmatch,
 			DiagnosticCode::TraitBoundViolation,
 		]);
 	}
@@ -4085,9 +3960,10 @@ mod tests {
 			"func f(b: u8) -> u32 { match (b) { '€' => { 1 }, _ => { 0 } } }",
 		);
 		case.diagnostics()
-			.assert_codes(&[DiagnosticCode::IntegerLiteralOutOfRange]);
-		case.diagnostics()
-			.assert_error_saying("literal '€' cannot be represented as `u8`");
+			.assert_codes(&[DiagnosticCode::ConstantOutOfRange]);
+		case.diagnostics().assert_error_saying(
+			"constant `'€'` cannot be represented as `u8`",
+		);
 	}
 
 	#[test]
@@ -4623,7 +4499,7 @@ mod tests {
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::TypeMistmatch,
 			DiagnosticCode::TypeMistmatch,
-			DiagnosticCode::IntegerLiteralOutOfRange,
+			DiagnosticCode::ConstantOutOfRange,
 		]);
 	}
 
@@ -4892,7 +4768,7 @@ mod tests {
 			"func stop() -> ! { loop {} } func f() -> u8 { stop() + 256 }",
 		);
 		case.diagnostics()
-			.assert_codes(&[DiagnosticCode::IntegerLiteralOutOfRange]);
+			.assert_codes(&[DiagnosticCode::ConstantOutOfRange]);
 	}
 
 	#[test]
@@ -5603,12 +5479,12 @@ mod tests {
 				func operator() -> heap::&[u8] { [1] + [2] }
 			"#});
 		case.diagnostics().assert_codes(&[
-			DiagnosticCode::UnableToCoerce,
-			DiagnosticCode::UnableToCoerce,
+			DiagnosticCode::TypeMistmatch,
+			DiagnosticCode::TypeMistmatch,
 			DiagnosticCode::ArraySizeMismatch,
 			DiagnosticCode::ArraySizeMismatch,
 			DiagnosticCode::TypeMistmatch,
-			DiagnosticCode::IntegerLiteralOutOfRange,
+			DiagnosticCode::ConstantOutOfRange,
 			DiagnosticCode::ArrayRepeatCountNotConst,
 			DiagnosticCode::ArrayRepeatCountNotConst,
 			DiagnosticCode::TypeAnnotationRequired,
@@ -5707,12 +5583,12 @@ mod tests {
 			"#});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::ArraySizeMismatch,
-			DiagnosticCode::UnableToCoerce,
-			DiagnosticCode::UnableToCoerce,
+			DiagnosticCode::TypeMistmatch,
+			DiagnosticCode::TypeMistmatch,
 			DiagnosticCode::TypeAnnotationRequired,
 			DiagnosticCode::TraitBoundViolation,
 			DiagnosticCode::TraitBoundViolation,
-			DiagnosticCode::UnableToCoerce,
+			DiagnosticCode::TypeMistmatch,
 			DiagnosticCode::TypeMistmatch,
 			DiagnosticCode::UnknownCharacterEscape,
 		]);
@@ -5732,8 +5608,8 @@ mod tests {
 				func length() -> heap::&[u8; 2] { ("abc": heap::&[u8; 2]) }
 			"#});
 		case.diagnostics().assert_codes(&[
-			DiagnosticCode::UnableToCoerce,
-			DiagnosticCode::UnableToCoerce,
+			DiagnosticCode::TypeMistmatch,
+			DiagnosticCode::TypeMistmatch,
 			DiagnosticCode::ArraySizeMismatch,
 		]);
 		assert_eq!(case.shape("array"), r#"(block => "abc")"#);
@@ -5754,9 +5630,9 @@ mod tests {
 				func element() -> heap::&[u8] { ([True]: heap::&[u8]) }
 			"#});
 		case.diagnostics().assert_codes(&[
-			DiagnosticCode::UnableToCoerce,
-			DiagnosticCode::UnableToCoerce,
-			DiagnosticCode::UnableToCoerce,
+			DiagnosticCode::TypeMistmatch,
+			DiagnosticCode::TypeMistmatch,
+			DiagnosticCode::TypeMistmatch,
 			DiagnosticCode::ArraySizeMismatch,
 			DiagnosticCode::TypeMistmatch,
 		]);
@@ -5841,15 +5717,15 @@ mod tests {
 		for (source, code) in [
 			(
 				"func f<const N: u8>() {} func g() { f::<256>(); }",
-				DiagnosticCode::IntegerLiteralOutOfRange,
+				DiagnosticCode::ConstantOutOfRange,
 			),
 			(
 				"func f<const N: u8>() {} func g() { f::<-1>(); }",
-				DiagnosticCode::IntegerLiteralOutOfRange,
+				DiagnosticCode::ConstantOutOfRange,
 			),
 			(
 				"func f<const N: i8>() {} func g() { f::<-129>(); }",
-				DiagnosticCode::IntegerLiteralOutOfRange,
+				DiagnosticCode::ConstantOutOfRange,
 			),
 			(
 				"func f<const N: u8>() {} func g() { f::<1.5>(); }",
@@ -5865,7 +5741,7 @@ mod tests {
 			),
 			(
 				"const W: const_int = 300; func f<const N: u8>() {} func g() { f::<const W>(); }",
-				DiagnosticCode::IntegerLiteralOutOfRange,
+				DiagnosticCode::ConstantOutOfRange,
 			),
 		] {
 			TestCase::new(source).diagnostics().assert_codes(&[code]);
@@ -5894,14 +5770,14 @@ mod tests {
 				func signed<const N: i32>(p: wide::&[u8; N]) {}
 			"#});
 		case.diagnostics().assert_codes(&[
-			DiagnosticCode::IntegerLiteralOutOfRange,
-			DiagnosticCode::IntegerLiteralOutOfRange,
+			DiagnosticCode::ConstantOutOfRange,
+			DiagnosticCode::ConstantOutOfRange,
 		]);
 		case.diagnostics().assert_error_saying(
-			"`N` is a `u64`, which `u32` cannot always hold",
+			"constant parameter `N` is a `u64`, which `u32` cannot always hold",
 		);
 		case.diagnostics().assert_error_saying(
-			"`N` is a `i32`, which `u64` cannot always hold",
+			"constant parameter `N` is a `i32`, which `u64` cannot always hold",
 		);
 	}
 
@@ -6363,7 +6239,7 @@ mod tests {
 			"#});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::TypeMistmatch,
-			DiagnosticCode::IntegerLiteralOutOfRange,
+			DiagnosticCode::ConstantOutOfRange,
 		]);
 	}
 
@@ -6404,19 +6280,123 @@ mod tests {
 				func signed(a: wide::&[u8; SIGNED]) {}
 			"#});
 		case.diagnostics().assert_codes(&[
-			DiagnosticCode::IntegerLiteralOutOfRange,
+			DiagnosticCode::ConstantOutOfRange,
 			DiagnosticCode::TypeMistmatch,
-			DiagnosticCode::IntegerLiteralOutOfRange,
+			DiagnosticCode::ConstantOutOfRange,
 		]);
 		case.diagnostics().assert_error_saying(
-			"`SMALL` is a `u64`, which `u32` cannot always hold",
+			"constant `SMALL` is a `u64`, which `u32` cannot always hold",
 		);
 		case.diagnostics().assert_error_saying(
-			"an array's length is a non-negative integer, but `FLAG` is a `Bool`",
+			"an array's length is a non-negative integer, but constant `FLAG` is a `Bool`",
 		);
 		case.diagnostics().assert_error_saying(
-			"`SIGNED` is a `i32`, which `u64` cannot always hold",
+			"constant `SIGNED` is a `i32`, which `u64` cannot always hold",
 		);
+	}
+
+	/// A value a type cannot represent is reported the same wherever it meets
+	/// the type: in a body, as an array's length, as a constant argument, as a
+	/// pattern; a negated literal as its negative value.
+	#[test]
+	fn representability_reads_the_same_everywhere() {
+		let case = TestCase::new(indoc! {r#"
+				memory heap: u32;
+				const BIG: const_int = 300;
+				const HUGE: const_int = 5000000000;
+				func value() { local x: u8 = 300; }
+				func negated() { local x: u8 = -1; }
+				func constant() { local x: u8 = BIG; }
+				func length(p: heap::&[u8; 5000000000]) {}
+				func named_length(p: heap::&[u8; HUGE]) {}
+				func param<const N: u8>() {}
+				func argument() { param::<300>(); }
+				func named_argument() { param::<const BIG>(); }
+				func pattern(x: u8) { match (x) { 300 => {}, _ => {} } }
+				func flag<const F: Bool>() {}
+				func no_literal() { flag::<1>(); }
+			"#});
+		let codes = case.diagnostics().codes();
+		let out_of_range = DiagnosticCode::ConstantOutOfRange.code();
+		assert_eq!(
+			codes.iter().filter(|&&code| code == out_of_range).count(),
+			8
+		);
+		for expected in [
+			"constant `300` cannot be represented as `u8`",
+			"constant `-1` cannot be represented as `u8`",
+			"constant `BIG = 300` cannot be represented as `u8`",
+			"constant `5000000000` cannot be represented as `u32`",
+			"constant `HUGE = 5000000000` cannot be represented as `u32`",
+			"type mismatch",
+		] {
+			case.diagnostics().assert_error_saying(expected);
+		}
+		// Each value in a body, an argument and a pattern names it alike.
+		let named_300 = case
+			.diagnostics()
+			.all()
+			.iter()
+			.filter(|diagnostic| {
+				diagnostic.message
+					== "constant `300` cannot be represented as `u8`"
+			})
+			.count();
+		assert_eq!(named_300, 3);
+	}
+
+	/// A constant of another type is a type mismatch wherever it is given,
+	/// naming its type: an untyped constant's kind, a literal's array, a
+	/// typed constant's type.
+	#[test]
+	fn a_constant_of_another_type_is_a_type_mismatch() {
+		let case = TestCase::new(indoc! {r#"
+				const W: u32 = 1;
+				const F: const_float = 1.5;
+				func values() {
+					local a: Bool = 1;
+					local b: u8 = 1.5;
+					local c: u8 = F;
+					local d: u8 = W;
+					local e: u32 = [1];
+					local f: u32 = "hi";
+				}
+				func flag<const B: Bool>() {}
+				func byte<const N: u8>() {}
+				func arguments() {
+					flag::<1>();
+					flag::<'a'>();
+					byte::<1.5>();
+					byte::<const W>();
+					byte::<"hi">();
+				}
+			"#});
+		let labels: Vec<_> = case
+			.diagnostics()
+			.all()
+			.iter()
+			.inspect(|diagnostic| {
+				assert_eq!(diagnostic.message, "type mismatch")
+			})
+			.map(|diagnostic| diagnostic.labels[0].message.as_str())
+			.collect();
+		let mut labels = labels;
+		labels.sort_unstable();
+		let mut expected = vec![
+			"expected `Bool`, found `const_int`",
+			"expected `u8`, found `const_float`",
+			"expected `u8`, found `const_float`",
+			"expected `u8`, found `u32`",
+			"expected `u32`, found `[const_int; 1]`",
+			"expected `u32`, found `[u8; 2]`",
+			"expected `Bool`, found `const_int`",
+			"expected `Bool`, found `const_char`",
+			"expected `u8`, found `const_float`",
+			"expected `u8`, found `u32`",
+			"expected `u8`, found `[u8; 2]`",
+		];
+		expected.sort_unstable();
+		assert_eq!(labels, expected);
 	}
 
 	#[test]
@@ -6432,11 +6412,11 @@ mod tests {
 				func flag() { local a: heap::&[u8; _] = [0; FLAG]; }
 			"#});
 		case.diagnostics().assert_codes(&[
-			DiagnosticCode::IntegerLiteralOutOfRange,
+			DiagnosticCode::ConstantOutOfRange,
 			DiagnosticCode::TypeMistmatch,
 		]);
 		case.diagnostics().assert_error_saying(
-			"`BIG` is a `u64`, which `u32` cannot always hold",
+			"constant `BIG` is a `u64`, which `u32` cannot always hold",
 		);
 	}
 
@@ -6459,17 +6439,18 @@ mod tests {
 				func literal(p: wide::&[u8; -2]) {}
 			"#});
 		case.diagnostics().assert_codes(&[
-			DiagnosticCode::IntegerLiteralOutOfRange,
+			DiagnosticCode::ConstantOutOfRange,
 			DiagnosticCode::TypeMistmatch,
-			DiagnosticCode::IntegerLiteralOutOfRange,
-			DiagnosticCode::IntegerLiteralOutOfRange,
+			DiagnosticCode::ConstantOutOfRange,
+			DiagnosticCode::ConstantOutOfRange,
 			DiagnosticCode::TypeMistmatch,
 		]);
 		case.diagnostics().assert_error_saying(
-			"`NEG` is a `i32`, which `u64` cannot always hold",
+			"constant `NEG` is a `i32`, which `u64` cannot always hold",
 		);
-		case.diagnostics()
-			.assert_error_saying("`X` (`-2`) cannot be represented as `u64`");
+		case.diagnostics().assert_error_saying(
+			"constant `X = -2` cannot be represented as `u64`",
+		);
 		case.diagnostics()
 			.assert_error_saying("an array's length is never negative");
 	}
@@ -6539,14 +6520,14 @@ mod tests {
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::NotATraitMember,
 			DiagnosticCode::NotATraitMember,
-			DiagnosticCode::IntegerLiteralOutOfRange,
+			DiagnosticCode::ConstantOutOfRange,
 			DiagnosticCode::TypeMistmatch,
 		]);
 		case.diagnostics().assert_error_saying(
 			"no associated constant named `SIZE` found for this type",
 		);
 		case.diagnostics().assert_error_saying(
-			"`N` is a `u64`, which `u32` cannot always hold",
+			"constant `N` is a `u64`, which `u32` cannot always hold",
 		);
 	}
 
@@ -6890,7 +6871,7 @@ mod tests {
 	fn a_global_initializer_is_checked_against_its_type() {
 		let case = TestCase::new("global small: u8 = 300;");
 		case.diagnostics()
-			.assert_codes(&[DiagnosticCode::IntegerLiteralOutOfRange]);
+			.assert_codes(&[DiagnosticCode::ConstantOutOfRange]);
 	}
 
 	#[test]
@@ -8388,8 +8369,8 @@ mod tests {
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::UndeclaredIdentifier,
 			DiagnosticCode::InvalidMatchPattern,
-			DiagnosticCode::IntegerLiteralOutOfRange,
-			DiagnosticCode::IntegerLiteralOutOfRange,
+			DiagnosticCode::ConstantOutOfRange,
+			DiagnosticCode::ConstantOutOfRange,
 			DiagnosticCode::TypeMistmatch,
 			DiagnosticCode::TypeMistmatch,
 			DiagnosticCode::NotBoundInAllAlternatives,
@@ -8431,7 +8412,7 @@ mod tests {
 				func h(x: u8) { local v = match (x) { 0 => { 1 }, _ => { True } }; }
 			"});
 		case.diagnostics()
-			.assert_codes(&[DiagnosticCode::UnableToCoerce]);
+			.assert_codes(&[DiagnosticCode::TypeMistmatch]);
 		assert_eq!(case.body_type("f"), "u64");
 		assert_eq!(case.body_type("g"), "u8");
 	}
@@ -8446,9 +8427,10 @@ mod tests {
 				func h(x: u32) -> u8 { local v = match (x) { 0 => 1, 1 => 300, _ => g() }; v }
 			"});
 		case.diagnostics()
-			.assert_codes(&[DiagnosticCode::IntegerLiteralOutOfRange]);
-		case.diagnostics()
-			.assert_error_saying("literal `300` cannot be represented as `u8`");
+			.assert_codes(&[DiagnosticCode::ConstantOutOfRange]);
+		case.diagnostics().assert_error_saying(
+			"constant `300` cannot be represented as `u8`",
+		);
 		assert_eq!(case.body_type("f"), "u8");
 	}
 
@@ -8920,7 +8902,7 @@ mod tests {
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::ArraySizeMismatch,
 			DiagnosticCode::TypeMistmatch,
-			DiagnosticCode::UnableToCoerce,
+			DiagnosticCode::TypeMistmatch,
 			DiagnosticCode::TypeAnnotationRequired,
 			DiagnosticCode::TypeAnnotationRequired,
 			DiagnosticCode::TraitBoundViolation,
@@ -9359,7 +9341,7 @@ mod tests {
 			DiagnosticCode::MissingSemicolon,
 		]);
 		case.diagnostics().assert_codes(&[
-			DiagnosticCode::IntegerLiteralOutOfRange,
+			DiagnosticCode::ConstantOutOfRange,
 			DiagnosticCode::UndeclaredIdentifier,
 		]);
 	}

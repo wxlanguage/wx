@@ -2011,7 +2011,7 @@ mod tests {
 			case.sema.diagnostics(),
 			&case.graph.files,
 		)
-		.assert_codes(&[DiagnosticCode::IntegerLiteralOutOfRange]);
+		.assert_codes(&[DiagnosticCode::ConstantOutOfRange]);
 		assert_eq!(error_pattern_types(&case, "999"), ["u8"]);
 		let mut sema = case.sema;
 		assert!(crate::tir::lower(&mut sema, &case.strings).is_err());

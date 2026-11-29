@@ -53,7 +53,9 @@ use super::decls::{
 use super::impls::{ImplDispatch, ImplTarget};
 use super::imports::report_private_identifier;
 use super::intrinsics::Intrinsic;
-use super::literals::{CharLiteralError, parse_char_literal};
+use super::literals::{
+	CharLiteralError, parse_char_literal, unescape_string_literal,
+};
 use super::members::{
 	ApplicableMember, ConstantTarget, MemberLookup, TraitMemberSelection,
 	TypeProjectionTarget, report_ambiguous_type_member,
@@ -1406,7 +1408,7 @@ impl Semantics {
 					"expected a constant, found {noun} `{name}`"
 				))
 				.with_label(site.primary_label())
-				.with_note("an array's length is a literal or a constant"),
+				.with_note("an array's length is a constant"),
 		);
 	}
 
@@ -4361,8 +4363,34 @@ impl<'ast> SemanticsBuilder<'ast> {
 					}
 				}
 			}
-			// Reported where it meets its parameter.
-			_ => return TypeIndex::ERROR,
+			// A string is no constant argument, but its bytes' array is
+			// what the mismatch with its parameter names.
+			ast::Literal::String => {
+				let span = ast.const_span(constant);
+				let source = &self.files.get(scope.file_id).unwrap().source;
+				return match unescape_string_literal(span.extract_str(source)) {
+					Ok(contents) => {
+						let length = sema.types.intern(Type::Value {
+							bits: u64::try_from(contents.len()).unwrap(),
+						});
+						sema.types.intern(Type::Array {
+							of: TypeIndex::U8,
+							length,
+						})
+					}
+					Err(error) => {
+						sema.diagnostics.push(
+							error.diagnostic(SourceSpan::new(
+								scope.file_id,
+								span,
+							)),
+						);
+						TypeIndex::ERROR
+					}
+				};
+			}
+			// Reported where it meets its parameter, with its kind.
+			ast::Literal::Float => return TypeIndex::ERROR,
 		};
 		sema.types.intern(Type::Value { bits })
 	}
@@ -4420,7 +4448,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			},
 			ast::ConstArgument::Literal(ast::Literal::NegInt(_)) => {
 				Diagnostic::error()
-					.with_code(DiagnosticCode::IntegerLiteralOutOfRange.code())
+					.with_code(DiagnosticCode::ConstantOutOfRange.code())
 					.with_message("an array's length is never negative")
 					.with_label(site.primary_label())
 			}
@@ -6839,35 +6867,17 @@ pub(super) mod tests {
 		#[test]
 		fn literals_must_be_representable_as_their_type() {
 			for (initializer, code) in [
-				(
-					"const A: u8 = 256;",
-					DiagnosticCode::IntegerLiteralOutOfRange,
-				),
-				(
-					"const A: i8 = -129;",
-					DiagnosticCode::IntegerLiteralOutOfRange,
-				),
-				(
-					"const A: i8 = 128;",
-					DiagnosticCode::IntegerLiteralOutOfRange,
-				),
-				("const A: u32 = -1;", DiagnosticCode::UnableToCoerce),
-				(
-					"const A: u8 = 1 + 300;",
-					DiagnosticCode::IntegerLiteralOutOfRange,
-				),
-				(
-					"const A: f32 = 16777217;",
-					DiagnosticCode::IntegerLiteralNotRepresentable,
-				),
-				("const A: f32 = 1e39;", DiagnosticCode::FloatLiteralOverflow),
-				(
-					"const A: f64 = 1e-400;",
-					DiagnosticCode::FloatLiteralUnderflow,
-				),
-				("const A: Bool = 1;", DiagnosticCode::UnableToCoerce),
-				("const A: i32 = 1.5;", DiagnosticCode::UnableToCoerce),
-				("const A: u8 = ^1.5;", DiagnosticCode::UnableToCoerce),
+				("const A: u8 = 256;", DiagnosticCode::ConstantOutOfRange),
+				("const A: i8 = -129;", DiagnosticCode::ConstantOutOfRange),
+				("const A: i8 = 128;", DiagnosticCode::ConstantOutOfRange),
+				("const A: u32 = -1;", DiagnosticCode::ConstantOutOfRange),
+				("const A: u8 = 1 + 300;", DiagnosticCode::ConstantOutOfRange),
+				("const A: f32 = 16777217;", DiagnosticCode::ConstantNotExact),
+				("const A: f32 = 1e39;", DiagnosticCode::ConstantTooLarge),
+				("const A: f64 = 1e-400;", DiagnosticCode::ConstantTooSmall),
+				("const A: Bool = 1;", DiagnosticCode::TypeMistmatch),
+				("const A: i32 = 1.5;", DiagnosticCode::TypeMistmatch),
+				("const A: u8 = ^1.5;", DiagnosticCode::TypeMistmatch),
 				(
 					"const A: Char = '';",
 					DiagnosticCode::InvalidCharacterLiteral,
@@ -6905,7 +6915,7 @@ pub(super) mod tests {
 					"const A: u8 = 1; const B: u8 = -A;",
 					DiagnosticCode::TraitBoundViolation,
 				),
-				("const A: Bool = True && 1;", DiagnosticCode::UnableToCoerce),
+				("const A: Bool = True && 1;", DiagnosticCode::TypeMistmatch),
 			] {
 				let case = TestCase::new(initializer);
 				case.diagnostics().assert_codes(&[code]);
@@ -7325,7 +7335,7 @@ pub(super) mod tests {
 				// A field is checked against its substituted type.
 				(
 					"const W: Wrapper<u8> = Wrapper(300);",
-					&[IntegerLiteralOutOfRange][..],
+					&[ConstantOutOfRange][..],
 				),
 				// Written arguments make the type, which must be the expected.
 				(
@@ -7425,10 +7435,10 @@ pub(super) mod tests {
 				("const T: (u8, u16) = (1, 2, 3);", &[TypeMistmatch][..]),
 				(
 					"const T: (u8, u16) = (256, 2);",
-					&[IntegerLiteralOutOfRange],
+					&[ConstantOutOfRange],
 				),
 				// Each element is held to its own position's type.
-				("const T: (u8, Bool) = (1, 2);", &[UnableToCoerce]),
+				("const T: (u8, Bool) = (1, 2);", &[TypeMistmatch]),
 				(
 					"const C: Bool = (1, 2) == (3, 4);",
 					&[ComparisonTypeAnnotationRequired],
