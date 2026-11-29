@@ -618,20 +618,20 @@ impl Semantics {
 					receiver,
 					value,
 				} => {
-					let Some(signature) =
-						&self.assoc_types[usize::from(declaration)]
+					let Some(clauses) = self
+						.alias(declaration)
+						.map(|declared| declared.clauses)
 					else {
 						return Err(SolverError::Pending);
 					};
 					let frame =
 						self.traits[usize::from(trait_index)].generic_params;
-					let root = self.types.intern(Type::TypeProjection {
-						base: self.generic_frames.param_types(frame)[0],
-						trait_index,
-						assoc_type_index: declaration,
-					});
+					let root = self.types.intern_projection(
+						declaration,
+						self.generic_frames.param_types(frame)[0],
+					);
 					(
-						signature.clauses,
+						clauses,
 						Subjects::Rooted {
 							root,
 							subject: value,
@@ -730,7 +730,7 @@ impl Semantics {
 				Type::GenericParam { frame, param_index } => {
 					break (frame, param_index);
 				}
-				Type::TypeProjection { base, .. } => written = base,
+				Type::Alias { args, .. } => written = self.types.list(args)[0],
 				_ => return None,
 			}
 		};
@@ -819,7 +819,7 @@ impl Semantics {
 			// Every signature exists, so the bounds are ready to read.
 			None if matches!(
 				self.types.resolve(normalized),
-				Type::GenericParam { .. } | Type::TypeProjection { .. }
+				Type::GenericParam { .. } | Type::Alias { .. }
 			) =>
 			{
 				let declared = self.clause_tables().declared_traits(

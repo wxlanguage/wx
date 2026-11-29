@@ -12,7 +12,7 @@ use crate::ast::StringInterner;
 use crate::diagnostics::SourceSpan;
 use crate::tir::signatures::Semantics;
 use crate::tir::solver::{NormalizationDepth, RewriteFlags, SolverError};
-use crate::tir::types::{GenericFrameIdx, Type, TypeIndex};
+use crate::tir::types::{GenericFrameIdx, Projection, Type, TypeIndex};
 
 /// What one frame's clauses are rewritten against.
 #[derive(Clone, Copy)]
@@ -240,7 +240,7 @@ impl Semantics {
 		loop {
 			match *self.types.resolve(ty) {
 				Type::GenericParam { frame, .. } => return Some(frame),
-				Type::TypeProjection { base, .. } => ty = base,
+				Type::Alias { args, .. } => ty = self.types.list(args)[0],
 				_ => return None,
 			}
 		}
@@ -372,7 +372,7 @@ impl Semantics {
 				};
 				let still_projection = matches!(
 					self.types.resolve(projection),
-					Type::TypeProjection { .. }
+					Type::Alias { .. }
 				) && self.types.is_abstract(projection);
 				if !still_projection {
 					return Rewritten::Proved;
@@ -407,16 +407,16 @@ impl Semantics {
 			if !self.types.is_abstract(equality.value) {
 				continue;
 			}
-			let Type::TypeProjection {
+			let Some(Projection {
+				declaration: assoc_type_index,
 				base,
-				trait_index,
-				assoc_type_index,
-			} = *self.types.resolve(equality.projection)
+			}) = self.types.projection(equality.projection)
 			else {
 				continue;
 			};
-			let declared = self.assoc_types[usize::from(assoc_type_index)]
-				.as_ref()
+			let trait_index = self.decls.alias_trait(assoc_type_index);
+			let declared = self
+				.alias(assoc_type_index)
 				.expect("every signature exists")
 				.clauses;
 			if declared.is_empty() {

@@ -36,10 +36,10 @@ pub use self::body::{
 };
 use self::decls::Declarations;
 pub use self::decls::{
-	AssocTypeIdx, ConstIdx, DeclKind, Declared, EnumIdx, FieldIdx, FieldOwner,
+	AliasIdx, ConstIdx, DeclKind, Declared, EnumIdx, FieldIdx, FieldOwner,
 	FunctionIdx, GlobalIdx, InherentImplIdx, ItemLoc, MemberKind, MemberOwner,
 	MemoryIdx, NameUse, Scope, StructIdx, Tier, TraitIdx, TraitImplIdx,
-	TypeAliasIdx, TypeRole, TypesetIdx, UseItemIndex, Visibility,
+	TypeRole, TypesetIdx, UseItemIndex, Visibility,
 };
 pub use self::eval::{AllocIdx, ConstScalar, Val};
 pub use self::format::{BoundFormatter, DefinitionFormatter, TypeFormatter};
@@ -51,7 +51,7 @@ pub use self::resolutions::{
 	BindingName, Definition, NameResolutions, Reference, Route, Site,
 };
 use self::signatures::SemanticsBuilder;
-pub use self::signatures::{ItemPath, Semantics};
+pub use self::signatures::{AliasSignature, ItemPath, Semantics};
 pub use self::typecheck::{FieldListShape, positional_pattern_gap};
 pub use self::types::{
 	GenericArgs, GenericFrameIdx, GenericFrameOwner, ParamKind, Primitive,

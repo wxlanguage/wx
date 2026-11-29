@@ -333,7 +333,7 @@ impl BodyBuilder<'_, '_> {
 		match *self.sema.types.resolve(ty) {
 			Type::Slice { of } | Type::Array { of, .. } => Ok(Some(of)),
 			Type::Error => Err(()),
-			Type::GenericParam { .. } | Type::TypeProjection { .. } => {
+			Type::GenericParam { .. } | Type::Alias { .. } => {
 				let intrinsics = &self.sema.decls.intrinsics;
 				let slice = intrinsics.slice.expect("core declares `Slice`");
 				let value =
@@ -341,11 +341,7 @@ impl BodyBuilder<'_, '_> {
 				if !self.implements(ty, slice, span).ok_or(())? {
 					return Ok(None);
 				}
-				let element = self.sema.types.intern(Type::TypeProjection {
-					trait_index: slice,
-					assoc_type_index: value,
-					base: ty,
-				});
+				let element = self.sema.types.intern_projection(value, ty);
 				Ok(Some(self.context().normalized(element)))
 			}
 			_ => Ok(None),

@@ -528,7 +528,7 @@ impl BodyBuilder<'_, '_> {
 			// (`notes/member-selection-and-equalities.md`).
 			None if matches!(
 				self.sema.types.resolve(receiver),
-				Type::TypeProjection { .. }
+				Type::Alias { .. }
 			) =>
 			{
 				// Selection matches clauses as written.

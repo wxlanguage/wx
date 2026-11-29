@@ -2160,9 +2160,9 @@ impl Semantics {
 		};
 		let size = self.decls.memories[usize::from(memory_index)]
 			.size_assoc_type_index;
-		let size = self.assoc_types[usize::from(size)]
-			.as_ref()
-			.and_then(|signature| signature.value)
+		let size = self
+			.alias(size)
+			.and_then(|alias| alias.value)
 			.ok_or(ConstValueState::Poisoned)?;
 		let size = self
 			.normalize(

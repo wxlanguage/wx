@@ -10,7 +10,7 @@ use string_interner::symbol::SymbolU32;
 
 use crate::ast::{Keyword, Spanned, StringInterner};
 use crate::tir::{
-	AssocTypeIdx, Body, BodyOwner, ConstIdx, ConstScalar, DeclKind, Definition,
+	AliasIdx, Body, BodyOwner, ConstIdx, ConstScalar, DeclKind, Definition,
 	EnumIdx, FieldIdx, FieldOwner, FunctionIdx, GenericFrameIdx,
 	GenericFrameOwner, ItemPath, MemberKind, MemberOwner, ParamKind, Reference,
 	ScopeIdx, Semantics, StructIdx, TargetIdx, Type, TypeIndex, TypesetIdx,
@@ -53,10 +53,10 @@ impl DefinitionFormatter<'_> {
 					))
 				}
 				DeclKind::TypeAlias(index) => {
-					let alias = &sema.decls.type_aliases[usize::from(index)];
-					let signature = &sema.type_aliases[usize::from(index)];
+					let alias = &sema.decls.aliases[usize::from(index)];
+					let signature = sema.alias(index)?;
 					let name = self.name(sema.decls.item(alias.loc).name);
-					let target = self.ty(signature.target);
+					let target = self.ty(signature.value?);
 					// A primitive is declared without a body and names
 					// itself, which `type i32 = i32` would read as a loop.
 					if target == name {
@@ -84,10 +84,7 @@ impl DefinitionFormatter<'_> {
 				}
 				DeclKind::Memory(index) => {
 					let decl = &sema.decls.memories[usize::from(index)];
-					let size = sema.assoc_types
-						[usize::from(decl.size_assoc_type_index)]
-					.as_ref()?
-					.value?;
+					let size = sema.alias(decl.size_assoc_type_index)?.value?;
 					Some(format!(
 						"memory {}: {}",
 						self.name(sema.decls.item(decl.loc).name),
@@ -96,10 +93,8 @@ impl DefinitionFormatter<'_> {
 				}
 				DeclKind::Global(index) => {
 					let decl = &sema.decls.globals[usize::from(index)];
-					let value = sema.assoc_types
-						[usize::from(decl.value_assoc_type_index)]
-					.as_ref()?
-					.value?;
+					let value =
+						sema.alias(decl.value_assoc_type_index)?.value?;
 					let mutable = if decl.mut_trait_impl_index.is_some() {
 						"mut "
 					} else {
@@ -331,7 +326,7 @@ impl DefinitionFormatter<'_> {
 				decls.constants[usize::from(index)].owner
 			}
 			Definition::Member(MemberKind::AssociatedType(index)) => {
-				decls.assoc_types[usize::from(index)].owner
+				decls.aliases[usize::from(index)].owner
 			}
 			_ => return None,
 		};
@@ -613,16 +608,16 @@ impl DefinitionFormatter<'_> {
 
 	/// `type Name: Bounds = Value`: a declaration's bounds and default, or
 	/// an impl's value.
-	fn associated_type(&self, index: AssocTypeIdx) -> String {
-		let decl = &self.sema.decls.assoc_types[usize::from(index)];
+	fn associated_type(&self, index: AliasIdx) -> String {
+		let decl = &self.sema.decls.aliases[usize::from(index)];
 		let name = self.name(self.sema.decls.item(decl.loc).name);
 		let head = self.bounded(
 			format!("type {name}"),
 			Definition::Member(MemberKind::AssociatedType(index)),
 		);
-		match self.sema.assoc_types[usize::from(index)]
+		match self.sema.aliases[usize::from(index)]
 			.as_ref()
-			.and_then(|signature| signature.value)
+			.and_then(|alias| alias.value)
 		{
 			Some(value) => format!("{head} = {}", self.ty(value)),
 			None => head,

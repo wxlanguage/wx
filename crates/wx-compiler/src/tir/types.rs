@@ -27,18 +27,17 @@ use std::hash::BuildHasher;
 
 use hashbrown::HashTable;
 use rustc_hash::FxBuildHasher;
+use smallvec::SmallVec;
 
 use crate::ast::Spanned;
 use crate::diagnostics::TextSpan;
 use crate::index::index_newtype;
-use crate::tir::decls::{
-	Declarations, FunctionIdx, IntrinsicDefs, TypeAliasIdx,
-};
+use crate::tir::decls::{Declarations, FunctionIdx, IntrinsicDefs};
 use crate::vfs::FileId;
 use string_interner::symbol::SymbolU32;
 
 use super::decls::{
-	AssocTypeIdx, ConstIdx, EnumIdx, GlobalIdx, InherentImplIdx, MemoryIdx,
+	AliasIdx, ConstIdx, EnumIdx, GlobalIdx, InherentImplIdx, MemoryIdx,
 	StructIdx, TraitIdx, TraitImplIdx,
 };
 
@@ -291,9 +290,9 @@ impl GenericArgArena {
 
 #[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-// `TypeProjection` echoes the enum's own name because "type" is the domain
-// term (an associated type), not accidental repetition. A parameter is a
-// `GenericParam`: its slot holds a type or a constant (`ParamKind`).
+// `TypedFuncref` starts with the enum's own name because "typed" is the
+// domain term, not accidental repetition. A parameter is a `GenericParam`:
+// its slot holds a type or a constant (`ParamKind`).
 #[allow(clippy::enum_variant_names)]
 pub enum Type {
 	Error,
@@ -421,14 +420,14 @@ pub enum Type {
 		constant: ConstIdx,
 		type_args: TypeList,
 	},
-	/// `<Base as Trait>::Item`, pending normalization. The base can be
-	/// concrete or abstract. `assoc_type_index` always names the trait's
-	/// declaration, never an impl's value provider; substitution preserves
-	/// this identity and only transforms the base.
-	TypeProjection {
-		trait_index: TraitIdx,
-		assoc_type_index: AssocTypeIdx,
-		base: TypeIndex,
+	/// An alias applied to its arguments, pending normalization; its
+	/// declaration's owner says what replaces it. Only a trait's declaration
+	/// is interned so far: `<Base as Trait>::Item`, its one argument the
+	/// trait's `Self`, concrete or abstract (`TypeInterner::projection`).
+	/// Substitution keeps the alias and transforms the arguments.
+	Alias {
+		alias: AliasIdx,
+		args: TypeList,
 	},
 }
 
@@ -448,7 +447,7 @@ impl TypeFlags {
 	pub(super) const HAS_CONST_KIND: Self = Self(1 << 2);
 	/// A `GenericParam` is in it: substitution can change the type.
 	pub(super) const HAS_PARAM: Self = Self(1 << 3);
-	/// A `TypeProjection` or a `ConstRef` is in it: normalization can
+	/// An `Alias` or a `ConstRef` is in it: normalization can
 	/// change the type.
 	pub(super) const HAS_PROJECTION: Self = Self(1 << 4);
 	/// A `ConstRef` is in it: its value can replace it, once evaluated.
@@ -471,6 +470,15 @@ impl TypeFlags {
 	fn contains(self, other: Self) -> bool {
 		self.0 & other.0 == other.0
 	}
+}
+
+/// `<base as Trait>::Item`, read off an interned `Type::Alias`: `declaration`
+/// is the trait's `Item`, whose owner is the trait.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(any(debug_assertions, test), derive(Debug))]
+pub(super) struct Projection {
+	pub(super) declaration: AliasIdx,
+	pub(super) base: TypeIndex,
 }
 
 #[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
@@ -532,6 +540,13 @@ impl Type {
 					type_args: TypeList::EMPTY,
 				},
 				type_args,
+			),
+			Type::Alias { alias, args } => (
+				Type::Alias {
+					alias,
+					args: TypeList::EMPTY,
+				},
+				args,
 			),
 			ty => (ty, TypeList::EMPTY),
 		}
@@ -702,17 +717,15 @@ impl TypeInterner {
 				self.match_pattern(*x, *y, frames, frame, args)
 			}
 			(
-				Type::TypeProjection {
-					trait_index: at,
-					assoc_type_index: aa,
-					base: x,
-				},
-				Type::TypeProjection {
-					trait_index: bt,
-					assoc_type_index: ba,
-					base: y,
-				},
-			) if at == bt && aa == ba => self.match_pattern(*x, *y, frames, frame, args),
+				Type::Alias { alias: a, args: xs },
+				Type::Alias { alias: b, args: ys },
+			) if a == b => self.match_patterns(
+				self.list(*xs),
+				self.list(*ys),
+				frames,
+				frame,
+				args,
+			),
 			_ if pattern == actual => Some(()),
 			_ => None,
 		}
@@ -868,6 +881,44 @@ impl TypeInterner {
 		)
 	}
 
+	pub(super) fn intern_alias(
+		&mut self,
+		alias: AliasIdx,
+		args: &[TypeIndex],
+	) -> TypeIndex {
+		let shape = Type::Alias {
+			alias,
+			args: TypeList::EMPTY,
+		};
+		let hash = self.hasher.hash_one((shape, args));
+		if let Some(index) = self.find(hash, shape, args) {
+			return index;
+		}
+		let list = self.push_list(args);
+		self.insert(hash, Type::Alias { alias, args: list })
+	}
+
+	/// `<base as Trait>::Item`, `declaration` being the trait's `Item`.
+	pub(super) fn intern_projection(
+		&mut self,
+		declaration: AliasIdx,
+		base: TypeIndex,
+	) -> TypeIndex {
+		self.intern_alias(declaration, &[base])
+	}
+
+	/// The trait declaration and the `Self` a projection names; `None` for
+	/// any other type.
+	pub(super) fn projection(&self, ty: TypeIndex) -> Option<Projection> {
+		match *self.resolve(ty) {
+			Type::Alias { alias, args } => Some(Projection {
+				declaration: alias,
+				base: self.list(args)[0],
+			}),
+			_ => None,
+		}
+	}
+
 	pub(super) fn intern_const_ref(
 		&mut self,
 		constant: ConstIdx,
@@ -983,8 +1034,8 @@ impl TypeInterner {
 				[usize::from(param)]
 			.union(self.flags[usize::from(result)])
 			.without(TypeFlags::HAS_UNPLACED),
-			Type::TypeProjection { base, .. } => TypeFlags::HAS_PROJECTION
-				.union(self.flags[usize::from(base)])
+			Type::Alias { args, .. } => TypeFlags::HAS_PROJECTION
+				.union(self.flags_of_list(args))
 				.without(TypeFlags::HAS_UNPLACED),
 			Type::ConstRef { type_args, .. } => TypeFlags::HAS_PROJECTION
 				.union(TypeFlags::HAS_CONST_REF)
@@ -1062,7 +1113,7 @@ impl TypeInterner {
 	pub(super) fn is_param_or_projection(&self, ty: TypeIndex) -> bool {
 		matches!(
 			self.resolve(ty),
-			Type::GenericParam { .. } | Type::TypeProjection { .. }
+			Type::GenericParam { .. } | Type::Alias { .. }
 		)
 	}
 
@@ -1075,7 +1126,7 @@ impl TypeInterner {
 	pub(super) fn is_abstract(&self, ty: TypeIndex) -> bool {
 		match *self.resolve(ty) {
 			Type::GenericParam { .. } => true,
-			Type::TypeProjection { base, .. } => self.is_abstract(base),
+			Type::Alias { args, .. } => self.is_abstract(self.list(args)[0]),
 			_ => false,
 		}
 	}
@@ -1212,25 +1263,14 @@ impl TypeInterner {
 				Some(self.intern(Type::Slice { of }))
 			}
 			(
-				Type::TypeProjection {
-					trait_index,
-					assoc_type_index,
-					base,
+				Type::Alias { alias, args: a },
+				Type::Alias {
+					alias: other,
+					args: b,
 				},
-				Type::TypeProjection {
-					trait_index: other_trait,
-					assoc_type_index: other_assoc_type,
-					base: other_base,
-				},
-			) if trait_index == other_trait
-				&& assoc_type_index == other_assoc_type =>
-			{
-				let base = self.meet(base, other_base)?;
-				Some(self.intern(Type::TypeProjection {
-					trait_index,
-					assoc_type_index,
-					base,
-				}))
+			) if alias == other => {
+				let args = self.meet_lists(a, b)?;
+				Some(self.intern_alias(alias, &args))
 			}
 			_ => None,
 		}
@@ -1385,16 +1425,16 @@ impl TypeInterner {
 		&mut self,
 		a: TypeList,
 		b: TypeList,
-	) -> Option<Box<[TypeIndex]>> {
+	) -> Option<SmallVec<[TypeIndex; 4]>> {
 		if a.len() != b.len() {
 			return None;
 		}
-		let mut met = Vec::with_capacity(a.len());
+		let mut met = SmallVec::with_capacity(a.len());
 		for at in 0..a.len() {
 			let (left, right) = (self.list(a)[at], self.list(b)[at]);
 			met.push(self.meet(left, right)?);
 		}
-		Some(met.into_boxed_slice())
+		Some(met)
 	}
 
 	#[inline]
@@ -1506,20 +1546,10 @@ impl TypeInterner {
 					self.intern(Type::Slice { of: next_of })
 				}
 			}
-			Type::TypeProjection {
-				base,
-				trait_index,
-				assoc_type_index,
-			} => {
-				let next_base = self.substitute(base, substitution);
-				if next_base == base {
-					ty
-				} else {
-					self.intern(Type::TypeProjection {
-						base: next_base,
-						trait_index,
-						assoc_type_index,
-					})
+			Type::Alias { alias, args } => {
+				match self.substitute_list(args, substitution) {
+					Some(args) => self.intern_alias(alias, &args),
+					None => ty,
 				}
 			}
 			Type::Error
@@ -1552,14 +1582,15 @@ impl TypeInterner {
 		&mut self,
 		list: TypeList,
 		substitution: Substitution<'_>,
-	) -> Option<Vec<TypeIndex>> {
-		let mut substituted: Option<Vec<TypeIndex>> = None;
+	) -> Option<SmallVec<[TypeIndex; 4]>> {
+		let mut substituted: Option<SmallVec<[TypeIndex; 4]>> = None;
 		for index in 0..list.len as usize {
 			let original = self.list(list)[index];
 			let next = self.substitute(original, substitution);
 			if next != original {
-				substituted.get_or_insert_with(|| self.list(list).to_vec())
-					[index] = next;
+				substituted.get_or_insert_with(|| {
+					SmallVec::from_slice(self.list(list))
+				})[index] = next;
 			}
 		}
 		substituted
@@ -1595,7 +1626,7 @@ pub enum GenericFrameOwner {
 	Struct(StructIdx),
 	Function(FunctionIdx),
 	Trait(TraitIdx),
-	TypeAlias(TypeAliasIdx),
+	TypeAlias(AliasIdx),
 	/// An impl block's own `<T>` frame — has no written name (see `name`).
 	InherentImpl(InherentImplIdx),
 	TraitImpl(TraitImplIdx),
@@ -1656,8 +1687,9 @@ impl GenericFrameOwner {
 			Self::Trait(trait_index) => {
 				decls.file_id(decls.traits[usize::from(trait_index)].loc)
 			}
-			Self::TypeAlias(type_alias_index) => decls
-				.file_id(decls.type_aliases[usize::from(type_alias_index)].loc),
+			Self::TypeAlias(type_alias_index) => {
+				decls.file_id(decls.aliases[usize::from(type_alias_index)].loc)
+			}
 			Self::InherentImpl(index) => {
 				decls.inherent_impls[usize::from(index)].file_id
 			}
@@ -2015,7 +2047,7 @@ impl IntrinsicDefs {
 	/// prescan recognized as one of core's own `#[intrinsic]` type aliases.
 	/// Those are bodiless by design, so this pre-interned `TypeIndex` *is*
 	/// their identity — nothing else names what they resolve to.
-	pub(super) fn identity_of(&self, idx: TypeAliasIdx) -> Option<TypeIndex> {
+	pub(super) fn identity_of(&self, idx: AliasIdx) -> Option<TypeIndex> {
 		[
 			(self.u8, TypeIndex::U8),
 			(self.i8, TypeIndex::I8),
@@ -2132,11 +2164,7 @@ mod tests {
 		let t = parameter(&mut types, GenericFrameIdx::new(1), 0);
 		let wrapped = types.intern_struct(StructIdx::new(0), &[t]);
 		let projection = |types: &mut TypeInterner, base| {
-			types.intern(Type::TypeProjection {
-				trait_index: TraitIdx::new(0),
-				assoc_type_index: AssocTypeIdx::new(0),
-				base,
-			})
+			types.intern_projection(AliasIdx::new(0), base)
 		};
 		let abstract_item = projection(&mut types, t);
 		let concrete_item = projection(&mut types, TypeIndex::I32);
@@ -2229,16 +2257,8 @@ mod tests {
 		memory: TypeIndex,
 	) -> TypeIndex {
 		let wrapper = types.intern_struct(StructIdx::new(0), &[element]);
-		let item = types.intern(Type::TypeProjection {
-			trait_index: TraitIdx::new(0),
-			assoc_type_index: AssocTypeIdx::new(0),
-			base: wrapper,
-		});
-		let next = types.intern(Type::TypeProjection {
-			trait_index: TraitIdx::new(1),
-			assoc_type_index: AssocTypeIdx::new(1),
-			base: item,
-		});
+		let item = types.intern_projection(AliasIdx::new(0), wrapper);
+		let next = types.intern_projection(AliasIdx::new(1), item);
 		let pointer = types.intern(Type::Pointer {
 			to: next,
 			memory,
@@ -2445,11 +2465,7 @@ mod tests {
 		let envs = root_frames(&mut types);
 		let frame = GenericFrameIdx::new(1);
 		let subject = parameter(&mut types, frame, 0);
-		let projection = types.intern(Type::TypeProjection {
-			base: subject,
-			trait_index: TraitIdx::new(0),
-			assoc_type_index: AssocTypeIdx::new(0),
-		});
+		let projection = types.intern_projection(AliasIdx::new(0), subject);
 		let result = types.substitute(
 			projection,
 			Substitution {
@@ -2459,12 +2475,11 @@ mod tests {
 			},
 		);
 		assert_eq!(
-			types.resolve(result),
-			&Type::TypeProjection {
+			types.projection(result),
+			Some(Projection {
+				declaration: AliasIdx::new(0),
 				base: TypeIndex::ERROR,
-				trait_index: TraitIdx::new(0),
-				assoc_type_index: AssocTypeIdx::new(0),
-			}
+			})
 		);
 	}
 

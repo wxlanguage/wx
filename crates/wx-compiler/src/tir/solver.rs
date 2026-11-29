@@ -20,7 +20,7 @@ use super::clauses::{
 	SelfSubstitution, SourceClauseId, known_distinct,
 };
 use super::decls::{
-	AssocTypeIdx, ConstIdx, MemberKind, TraitIdx, TraitImplIdx,
+	AliasIdx, ConstIdx, Declarations, MemberKind, TraitIdx, TraitImplIdx,
 };
 use super::eval::{
 	Allocation, ConstValue, ConstValueState, Instance, ResolvedConstant,
@@ -33,8 +33,8 @@ use super::literals::UntypedValue;
 use super::members::{TraitImplLookup, TraitMemberSelection};
 use super::signatures::Semantics;
 use super::types::{
-	GenericFrameArena, GenericFrameIdx, ImplArgs, ImplKind, Substitution, Type,
-	TypeIndex, TypeInterner, TypeList,
+	GenericFrameArena, GenericFrameIdx, ImplArgs, ImplKind, Projection,
+	Substitution, Type, TypeIndex, TypeInterner, TypeList,
 };
 
 /// Why the solver (normalization and impl selection, which are one recursive
@@ -190,9 +190,9 @@ fn is_path_over(
 		if ty == root {
 			return true;
 		}
-		match *types.resolve(ty) {
-			Type::TypeProjection { base, .. } => ty = base,
-			_ => return false,
+		match types.projection(ty) {
+			Some(Projection { base, .. }) => ty = base,
+			None => return false,
 		}
 	}
 }
@@ -207,25 +207,21 @@ fn rebase(
 	if ty == root {
 		return onto;
 	}
-	let Type::TypeProjection {
+	let Some(Projection {
+		declaration: assoc_type_index,
 		base,
-		trait_index,
-		assoc_type_index,
-	} = *types.resolve(ty)
+	}) = types.projection(ty)
 	else {
 		unreachable!("a clause's subject is a projection path over its root")
 	};
 	let base = rebase(types, base, root, onto);
-	types.intern(Type::TypeProjection {
-		base,
-		trait_index,
-		assoc_type_index,
-	})
+	types.intern_projection(assoc_type_index, base)
 }
 
 /// Whether a projection anywhere in `ty` passes through a membership in
 /// `failed`, so whatever `ty` reduces to derives from that failure.
 fn reads_failed(
+	decls: &Declarations,
 	types: &TypeInterner,
 	ty: TypeIndex,
 	failed: &[(TypeIndex, TraitIdx)],
@@ -233,11 +229,12 @@ fn reads_failed(
 	if !types.has_projection(ty) {
 		return false;
 	}
-	let reads = |ty| reads_failed(types, ty, failed);
+	let reads = |ty| reads_failed(decls, types, ty, failed);
+	if let Some(Projection { declaration, base }) = types.projection(ty) {
+		return failed.contains(&(base, decls.alias_trait(declaration)))
+			|| reads(base);
+	}
 	match *types.resolve(ty) {
-		Type::TypeProjection {
-			base, trait_index, ..
-		} => failed.contains(&(base, trait_index)) || reads(base),
 		Type::Tuple { elements: list }
 		| Type::Struct {
 			type_args: list, ..
@@ -316,7 +313,7 @@ impl Definition {
 #[cfg_attr(any(debug_assertions, test), derive(Debug))]
 pub(super) struct ImplMember {
 	pub(super) impl_index: TraitImplIdx,
-	pub(super) declaration: AssocTypeIdx,
+	pub(super) declaration: AliasIdx,
 }
 
 impl ImplMember {
@@ -962,13 +959,12 @@ impl Semantics {
 	/// one is an unfinished fact (`Pending`), never something to construct here.
 	fn assoc_type_value(
 		&self,
-		provider: AssocTypeIdx,
+		provider: AliasIdx,
 	) -> Result<TypeIndex, SolverError> {
-		let Some(signature) = self.assoc_types[usize::from(provider)].as_ref()
-		else {
+		let Some(provider) = self.alias(provider) else {
 			return Err(SolverError::Pending);
 		};
-		match signature.value {
+		match provider.value {
 			Some(TypeIndex::ERROR) => Err(SolverError::Poisoned),
 			Some(value) => Ok(value),
 			None => unreachable!("an impl provider has a value"),
@@ -1025,14 +1021,12 @@ impl Semantics {
 	/// has no value; the later conformance pass owns the missing-member report.
 	fn assoc_type_default(
 		&self,
-		declaration: AssocTypeIdx,
+		declaration: AliasIdx,
 	) -> Result<TypeIndex, SolverError> {
-		let Some(signature) =
-			self.assoc_types[usize::from(declaration)].as_ref()
-		else {
+		let Some(declaration) = self.alias(declaration) else {
 			return Err(SolverError::Pending);
 		};
-		match signature.value {
+		match declaration.value {
 			Some(TypeIndex::ERROR) | None => Err(SolverError::Poisoned),
 			Some(value) => Ok(value),
 		}
@@ -1238,7 +1232,7 @@ impl Semantics {
 		}
 		self.solver.state.recursion_budget -= 1;
 		let result = match *self.types.resolve(ty) {
-			Type::TypeProjection { .. } => self.normalize_projection(
+			Type::Alias { .. } => self.normalize_projection(
 				strings,
 				assumption_context,
 				ty,
@@ -1374,11 +1368,10 @@ impl Semantics {
 		depth: NormalizationDepth,
 		facts: RewriteFlags,
 	) -> Result<TypeIndex, SolverError> {
-		let Type::TypeProjection {
+		let Some(Projection {
+			declaration: assoc_type_index,
 			base,
-			trait_index,
-			assoc_type_index,
-		} = *self.types.resolve(projection)
+		}) = self.types.projection(projection)
 		else {
 			unreachable!()
 		};
@@ -1388,7 +1381,6 @@ impl Semantics {
 			match self.projection_equality(
 				assumption_context,
 				base,
-				trait_index,
 				assoc_type_index,
 			)? {
 				EqualityLookup::Known(value) => {
@@ -1414,11 +1406,8 @@ impl Semantics {
 		let (projection, assumption_context) = if next_base == base {
 			(projection, assumption_context)
 		} else {
-			let next = self.types.intern(Type::TypeProjection {
-				base: next_base,
-				trait_index,
-				assoc_type_index,
-			});
+			let next =
+				self.types.intern_projection(assoc_type_index, next_base);
 			let normalization = Normalization::new(
 				&self.types,
 				assumption_context,
@@ -1441,7 +1430,6 @@ impl Semantics {
 			match self.projection_equality(
 				assumption_context,
 				next_base,
-				trait_index,
 				assoc_type_index,
 			)? {
 				EqualityLookup::Known(value) => {
@@ -1480,11 +1468,10 @@ impl Semantics {
 		strings: &StringInterner,
 		request: Normalization,
 	) -> Result<TypeIndex, SolverError> {
-		let Type::TypeProjection {
+		let Some(Projection {
+			declaration: assoc_type_index,
 			base,
-			assoc_type_index,
-			..
-		} = *self.types.resolve(request.ty)
+		}) = self.types.projection(request.ty)
 		else {
 			unreachable!(
 				"a projection's value is computed after receiver rewriting"
@@ -1558,14 +1545,14 @@ impl Semantics {
 		strings: &StringInterner,
 		request: Normalization,
 	) -> Result<TypeIndex, SolverError> {
-		let Type::TypeProjection {
+		let Some(Projection {
+			declaration: assoc_type_index,
 			base,
-			trait_index,
-			assoc_type_index,
-		} = *self.types.resolve(request.ty)
+		}) = self.types.projection(request.ty)
 		else {
 			unreachable!("the request names an associated type")
 		};
+		let trait_index = self.decls.alias_trait(assoc_type_index);
 		let Normalization {
 			env: assumption_context,
 			ty: projection,
@@ -1762,7 +1749,7 @@ impl Semantics {
 					facts,
 				)?,
 			},
-			Type::TypeProjection { .. } | Type::ConstRef { .. } => {
+			Type::Alias { .. } | Type::ConstRef { .. } => {
 				unreachable!(
 					"projections are handled before structural traversal"
 				)
@@ -1902,17 +1889,12 @@ impl Semantics {
 		assumption_context: AssumptionEnvIdx,
 		ty: TypeIndex,
 	) -> Result<TypeIndex, SolverError> {
-		let intrinsics = &self.decls.intrinsics;
-		let trait_index =
-			intrinsics.stack_value.expect("core declares `StackValue`");
-		let assoc_type_index = intrinsics
+		let assoc_type_index = self
+			.decls
+			.intrinsics
 			.stack_value_repr
 			.expect("`StackValue` declares `Repr`");
-		let projection = self.types.intern(Type::TypeProjection {
-			base: ty,
-			trait_index,
-			assoc_type_index,
-		});
+		let projection = self.types.intern_projection(assoc_type_index, ty);
 		self.normalize(
 			strings,
 			assumption_context,
@@ -2006,7 +1988,7 @@ impl Semantics {
 			Type::Slice { .. } | Type::Array { .. } => {
 				return Ok(Some(ty.ty()));
 			}
-			Type::GenericParam { .. } | Type::TypeProjection { .. } => {
+			Type::GenericParam { .. } | Type::Alias { .. } => {
 				let stack_value = self
 					.decls
 					.intrinsics
@@ -2042,14 +2024,14 @@ impl Semantics {
 		strings: &StringInterner,
 		request: Normalization,
 	) -> Result<TypeIndex, SolverError> {
-		let Type::TypeProjection {
+		let Some(Projection {
+			declaration: assoc_type_index,
 			base: ty,
-			trait_index,
-			assoc_type_index,
-		} = *self.types.resolve(request.ty)
+		}) = self.types.projection(request.ty)
 		else {
 			unreachable!("the request names StackValue::Repr")
 		};
+		let trait_index = self.decls.alias_trait(assoc_type_index);
 		let assumption_context = request.env;
 		if self.types.is_param_or_projection(ty) {
 			// A symbolic Repr is a finished answer only under evidence of the
@@ -2075,11 +2057,7 @@ impl Semantics {
 				continue;
 			}
 			// An equality in scope may say what the part is held as.
-			let repr = self.types.intern(Type::TypeProjection {
-				base: part,
-				trait_index,
-				assoc_type_index,
-			});
+			let repr = self.types.intern_projection(assoc_type_index, part);
 			let value = self.normalize(
 				strings,
 				assumption_context,
@@ -2097,11 +2075,7 @@ impl Semantics {
 		if elements.iter().copied().all(is_stack_scalar) {
 			return Ok(base);
 		}
-		Ok(self.types.intern(Type::TypeProjection {
-			base,
-			trait_index,
-			assoc_type_index,
-		}))
+		Ok(self.types.intern_projection(assoc_type_index, base))
 	}
 
 	/// Appends the elements of `value`, a part's normalized `Repr`; `false`
@@ -2119,14 +2093,10 @@ impl Semantics {
 					.iter()
 					.all(|&element| self.splice_repr(element, out))
 			}
-			Type::TypeProjection {
-				base,
-				trait_index,
-				assoc_type_index,
-			} if Some(trait_index) == self.decls.intrinsics.stack_value
-				&& Some(assoc_type_index)
-					== self.decls.intrinsics.stack_value_repr =>
+			Type::Alias { alias, args }
+				if Some(alias) == self.decls.intrinsics.stack_value_repr =>
 			{
+				let base = self.types.list(args)[0];
 				// A canonical self type is a flat tuple of elements or one
 				// abstract part; any other is left unreduced by a loop.
 				match *self.types.resolve(base) {
@@ -2222,7 +2192,7 @@ impl Semantics {
 				}
 				Ok(true)
 			}
-			Type::GenericParam { .. } | Type::TypeProjection { .. } => {
+			Type::GenericParam { .. } | Type::Alias { .. } => {
 				let stack_value = self
 					.decls
 					.intrinsics
@@ -2257,9 +2227,8 @@ impl Semantics {
 			Type::Memory { memory_index } => {
 				let size = self.decls.memories[usize::from(memory_index)]
 					.size_assoc_type_index;
-				self.assoc_types[usize::from(size)]
-					.as_ref()
-					.and_then(|signature| signature.value)
+				self.alias(size)
+					.and_then(|alias| alias.value)
 					.ok_or(SolverError::Pending)?
 			}
 			Type::Error | Type::Infer => return Err(SolverError::Poisoned),
@@ -2295,23 +2264,17 @@ impl Semantics {
 		to: TypeIndex,
 		memory: TypeIndex,
 	) -> TypeIndex {
-		let intrinsics = &self.decls.intrinsics;
-		let (trait_index, assoc_type_index) = (
-			intrinsics.pointer.expect("core declares `Pointer`"),
-			intrinsics
-				.pointer_metadata
-				.expect("`Pointer` declares `Metadata`"),
-		);
+		let assoc_type_index = self
+			.decls
+			.intrinsics
+			.pointer_metadata
+			.expect("`Pointer` declares `Metadata`");
 		let shared = self.types.intern(Type::Pointer {
 			to,
 			memory,
 			ownership: Ownership::Shared,
 		});
-		self.types.intern(Type::TypeProjection {
-			base: shared,
-			trait_index,
-			assoc_type_index,
-		})
+		self.types.intern_projection(assoc_type_index, shared)
 	}
 
 	/// The query's known shape, for layout and constant evaluation: `None`
@@ -2334,14 +2297,13 @@ impl Semantics {
 
 	fn known_pointer_metadata(&self, metadata: TypeIndex) -> Option<TypeIndex> {
 		match *self.types.resolve(metadata) {
-			Type::TypeProjection {
-				assoc_type_index, ..
-			} if assoc_type_index
-				== self
-					.decls
-					.intrinsics
-					.pointer_metadata
-					.expect("`Pointer` declares `Metadata`") =>
+			Type::Alias { alias, .. }
+				if alias
+					== self
+						.decls
+						.intrinsics
+						.pointer_metadata
+						.expect("`Pointer` declares `Metadata`") =>
 			{
 				None
 			}
@@ -2390,7 +2352,7 @@ impl Semantics {
 					self.types.intern_tuple(&[size, element])
 				}))
 			}
-			Type::GenericParam { .. } | Type::TypeProjection { .. } => {
+			Type::GenericParam { .. } | Type::Alias { .. } => {
 				let intrinsics = &self.decls.intrinsics;
 				let (Some(stack_value), Some(array)) =
 					(intrinsics.stack_value, intrinsics.array)
@@ -2742,8 +2704,12 @@ impl Semantics {
 			};
 			if !subjects.reads(&self.types, clause.subject)
 				|| !failed.is_empty()
-					&& reads_failed(&self.types, clause.subject, &failed)
-			{
+					&& reads_failed(
+						&self.decls,
+						&self.types,
+						clause.subject,
+						&failed,
+					) {
 				continue;
 			}
 			self.solver.record_proving(judgement, clause.origin);
@@ -2754,7 +2720,7 @@ impl Semantics {
 			);
 			let receiver = if matches!(
 				self.types.resolve(clause.subject),
-				Type::TypeProjection { .. }
+				Type::Alias { .. }
 			) {
 				self.normalize(
 					strings,
@@ -2808,10 +2774,12 @@ impl Semantics {
 						})
 						|| !failed.is_empty()
 							&& (reads_failed(
+								&self.decls,
 								&self.types,
 								clause.projection,
 								&failed,
 							) || reads_failed(
+								&self.decls,
 								&self.types,
 								clause.value,
 								&failed,
@@ -2872,10 +2840,12 @@ impl Semantics {
 								clause.subject,
 								clause.target.trait_index,
 							)) || reads_failed(
+								&self.decls,
 								&self.types,
 								clause.subject,
 								&failed,
 							) || reads_failed(
+								&self.decls,
 								&self.types,
 								clause.ty,
 								&failed,
@@ -2977,8 +2947,7 @@ impl Semantics {
 		&mut self,
 		assumption_context: AssumptionEnvIdx,
 		receiver: TypeIndex,
-		trait_index: TraitIdx,
-		assoc_type_index: AssocTypeIdx,
+		assoc_type_index: AliasIdx,
 	) -> Result<EqualityLookup, SolverError> {
 		let mut first = None;
 		// No allocation for the usual zero/one-equality lookup. Competing
@@ -3005,16 +2974,14 @@ impl Semantics {
 				.final_range()
 				.expect("a ready walk reached only final clauses");
 			for clause in tables.clauses.equalities(equalities) {
-				let Type::TypeProjection {
+				let Some(Projection {
+					declaration: clause_assoc,
 					base,
-					trait_index: clause_trait,
-					assoc_type_index: clause_assoc,
-				} = *types.resolve(clause.projection)
+				}) = types.projection(clause.projection)
 				else {
 					unreachable!("an equality is on a projection")
 				};
-				if clause_trait != trait_index
-					|| clause_assoc != assoc_type_index
+				if clause_assoc != assoc_type_index
 					|| !source.names(
 						types,
 						tables.generic_frames,

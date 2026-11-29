@@ -67,12 +67,12 @@ use crate::vfs::FileId;
 use super::decls::{DeclKind, Declarations, SignatureQuery, TraitIdx};
 use super::members::{ConstantTarget, TypeProjectionTarget};
 use super::signatures::{
-	AssocTypeSignature, QueryInfo, Semantics, SemanticsBuilder,
-	SignatureStatus, TraitSignature,
+	AliasSignature, QueryInfo, Semantics, SemanticsBuilder, SignatureStatus,
+	TraitSignature,
 };
 use super::types::{
-	GenericFrameArena, GenericFrameIdx, GenericFrameOwner, Substitution, Type,
-	TypeIndex, TypeInterner,
+	GenericFrameArena, GenericFrameIdx, GenericFrameOwner, Projection,
+	Substitution, Type, TypeIndex, TypeInterner,
 };
 
 mod normalization;
@@ -925,26 +925,29 @@ fn push_equality_clause(
 /// requirements.
 #[derive(Clone, Copy)]
 pub(super) struct ClauseTables<'a> {
+	pub(super) decls: &'a Declarations,
 	pub(super) generic_frames: &'a GenericFrameArena,
 	pub(super) assumption_envs: &'a AssumptionEnvArena,
 	pub(super) traits: &'a [TraitSignature],
-	pub(super) assoc_types: &'a [Option<AssocTypeSignature>],
+	pub(super) aliases: &'a [Option<AliasSignature>],
 	pub(super) clauses: &'a ClauseArena,
 }
 
 impl<'a> ClauseTables<'a> {
 	pub(super) fn new(
+		decls: &'a Declarations,
 		generic_frames: &'a GenericFrameArena,
 		assumption_envs: &'a AssumptionEnvArena,
 		traits: &'a [TraitSignature],
-		assoc_types: &'a [Option<AssocTypeSignature>],
+		aliases: &'a [Option<AliasSignature>],
 		clauses: &'a ClauseArena,
 	) -> Self {
 		Self {
+			decls,
 			generic_frames,
 			assumption_envs,
 			traits,
-			assoc_types,
+			aliases,
 			clauses,
 		}
 	}
@@ -1094,22 +1097,9 @@ impl DeclarationSource {
 			if subject == self_type {
 				return receiver == context.receiver;
 			}
-			match (types.resolve(subject), types.resolve(receiver)) {
-				(
-					Type::TypeProjection {
-						base: subject_base,
-						trait_index: subject_trait,
-						assoc_type_index: subject_assoc,
-					},
-					Type::TypeProjection {
-						base: receiver_base,
-						trait_index: receiver_trait,
-						assoc_type_index: receiver_assoc,
-					},
-				) if subject_trait == receiver_trait
-					&& subject_assoc == receiver_assoc =>
-				{
-					(subject, receiver) = (*subject_base, *receiver_base);
+			match (types.projection(subject), types.projection(receiver)) {
+				(Some(a), Some(b)) if a.declaration == b.declaration => {
+					(subject, receiver) = (a.base, b.base);
 				}
 				_ => return false,
 			}
@@ -1159,20 +1149,21 @@ impl Iterator for DeclarationSources<'_, '_> {
 				self.scope = Some(self.context);
 				self.next()
 			}
-			Type::TypeProjection {
-				base,
-				trait_index,
-				assoc_type_index,
-			} => {
+			Type::Alias { .. } => {
+				let Projection {
+					declaration: assoc_type_index,
+					base,
+				} = self.types.projection(current)?;
+				let trait_index =
+					self.tables.decls.alias_trait(assoc_type_index);
 				self.current = Some(base);
 				self.remaining -= 1;
 				Some(DeclarationSource {
-					clauses: self.tables.assoc_types
-						[usize::from(assoc_type_index)]
-					.as_ref()
-					.map_or(PublishedClauses::PENDING, |signature| {
-						signature.clauses
-					}),
+					clauses: self.tables.aliases[usize::from(assoc_type_index)]
+						.as_ref()
+						.map_or(PublishedClauses::PENDING, |signature| {
+							signature.clauses
+						}),
 					context: Some(SelfSubstitution {
 						frame: self.tables.traits[usize::from(trait_index)]
 							.generic_params,
@@ -1279,10 +1270,11 @@ impl From<PublishedClauses> for Readiness {
 impl Semantics {
 	pub(super) fn clause_tables(&self) -> ClauseTables<'_> {
 		ClauseTables::new(
+			&self.decls,
 			&self.generic_frames,
 			&self.assumption_envs,
 			&self.traits,
-			&self.assoc_types,
+			&self.aliases,
 			&self.clauses,
 		)
 	}
@@ -1305,7 +1297,7 @@ pub(super) fn known_distinct(
 			| Type::ConstFloat
 			| Type::ConstChar
 			| Type::GenericParam { .. }
-			| Type::TypeProjection { .. },
+			| Type::Alias { .. },
 			_,
 		)
 		| (
@@ -1316,7 +1308,7 @@ pub(super) fn known_distinct(
 			| Type::ConstFloat
 			| Type::ConstChar
 			| Type::GenericParam { .. }
-			| Type::TypeProjection { .. },
+			| Type::Alias { .. },
 		) => false,
 		// A nominal type is its declaration: two declarations never meet,
 		// whatever their arguments.
@@ -1546,13 +1538,12 @@ impl<'ast> SemanticsBuilder<'ast> {
 		mut receiver: TypeIndex,
 		reference: SourceSpan,
 	) -> Result<(), ()> {
-		while let Type::TypeProjection {
+		while let Some(Projection {
+			declaration: assoc_type_index,
 			base,
-			assoc_type_index,
-			..
-		} = *sema.types.resolve(receiver)
+		}) = sema.types.projection(receiver)
 		{
-			if sema.assoc_types[usize::from(assoc_type_index)].is_none() {
+			if sema.aliases[usize::from(assoc_type_index)].is_none() {
 				self.ensure_assoc_type_bounds(
 					sema,
 					assoc_type_index,

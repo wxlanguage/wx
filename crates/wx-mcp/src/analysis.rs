@@ -165,7 +165,7 @@ impl Analysis {
 				decls.constants[usize::from(index)].loc
 			}
 			Definition::Member(MemberKind::AssociatedType(index)) => {
-				decls.assoc_types[usize::from(index)].loc
+				decls.aliases[usize::from(index)].loc
 			}
 			_ => return None,
 		})

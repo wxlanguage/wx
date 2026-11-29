@@ -863,19 +863,19 @@ impl Semantics {
 					vec![(TypePathStep::Element, a_of, b_of)]
 				}
 				(
-					&Type::TypeProjection {
-						trait_index: a_trait,
-						assoc_type_index: a,
-						base: a_base,
+					&Type::Alias {
+						alias: a,
+						args: a_args,
 					},
-					&Type::TypeProjection {
-						trait_index: b_trait,
-						assoc_type_index: b,
-						base: b_base,
+					&Type::Alias {
+						alias: b,
+						args: b_args,
 					},
-				) if a_trait == b_trait && a == b => {
-					vec![(TypePathStep::ProjectionBase, a_base, b_base)]
-				}
+				) if a == b => vec![(
+					TypePathStep::ProjectionBase,
+					types.list(a_args)[0],
+					types.list(b_args)[0],
+				)],
 				_ => Vec::new(),
 			};
 		let mut differing = parts.into_iter().filter(|(_, a, b)| a != b);
@@ -1051,7 +1051,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 						provider,
 					)) => {
 						let entry =
-							self.ast_entry(SignatureQuery::AssocType(provider));
+							self.ast_entry(SignatureQuery::Alias(provider));
 						let AstNodeRef::TraitImplAssocType { item, .. } =
 							entry.node
 						else {
@@ -1200,10 +1200,9 @@ impl<'ast> SemanticsBuilder<'ast> {
 	/// Whether the trait's declaration supplies what an impl omits.
 	fn has_default(&self, sema: &Semantics, declaration: MemberKind) -> bool {
 		match declaration {
-			MemberKind::AssociatedType(index) => sema.assoc_types
-				[usize::from(index)]
-			.as_ref()
-			.is_some_and(|signature| signature.value.is_some()),
+			MemberKind::AssociatedType(index) => sema
+				.alias(index)
+				.is_some_and(|declaration| declaration.value.is_some()),
 			MemberKind::Function(index) | MemberKind::Method(index) => {
 				let entry = self.ast_entry(SignatureQuery::Function(index));
 				let AstNodeRef::TraitFunction { item, .. } = entry.node else {

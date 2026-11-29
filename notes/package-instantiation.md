@@ -342,3 +342,7 @@ pub func i32_add(a: i32, b: i32) -> i32;
 8. Formatter, LSP, MCP and lint support.
 
 Stages 1–3 are independent of instantiation and can land first.
+
+Before stage 4, type aliases and associated types become one declaration
+(`type-declarations.md`), so a package type's removal from the alias table
+lands on the unified one.

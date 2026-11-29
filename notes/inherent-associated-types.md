@@ -67,7 +67,9 @@ problem. Type-level functions over instances belong in traits.
    and returns the result. No `Type` variant: MIR and codegen never see it.
    A lazy variant would only help if the receiver could be unknown when the
    path is resolved, which unique names rule out.
-   Storage: the type alias declaration (`TypeAliasIdx`) with an impl owner
+   Superseded by `type-declarations.md`: the member is an `AliasDecl`
+   with `owner: InherentImpl`, beside trait and free ones. Originally:
+   the type alias declaration (`TypeAliasIdx`) with an impl owner
    and a `MemberKind` for it, not `AssocTypeIdx`: `AssocTypeSignature`'s
    `declared_bounds` and `clauses` have no meaning here, and an
    `AssocTypeIdx` inside a `TypeProjection` must name a trait declaration.

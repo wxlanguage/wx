@@ -462,7 +462,9 @@ impl Semantics {
 						self.structs[usize::from(index)].generic_params
 					}
 					DeclKind::TypeAlias(index) => {
-						self.type_aliases[usize::from(index)].generic_params
+						self.alias(index)
+							.expect("every alias is resolved")
+							.generic_params
 					}
 					DeclKind::Trait(index) => {
 						self.traits[usize::from(index)].generic_params
@@ -858,7 +860,7 @@ impl Semantics {
 				decls.file_id(decls.traits[usize::from(index)].loc)
 			}
 			GenericFrameOwner::TypeAlias(index) => {
-				decls.file_id(decls.type_aliases[usize::from(index)].loc)
+				decls.file_id(decls.aliases[usize::from(index)].loc)
 			}
 			GenericFrameOwner::InherentImpl(index) => {
 				decls.inherent_impls[usize::from(index)].file_id

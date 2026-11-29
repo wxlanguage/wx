@@ -17,9 +17,9 @@ use crate::{
 use super::{
 	clauses::report_not_a_trait_bound,
 	decls::{
-		AstEntry, AstNodeRef, BindingKey, DeclKind, Declarations,
+		AliasIdx, AstEntry, AstNodeRef, BindingKey, DeclKind, Declarations,
 		DuplicateDefinitionDiagnostic, InherentImplIdx, IntrinsicDefs, ItemLoc,
-		MemberIdx, Scope, Tier, TraitIdx, TraitImplIdx, TypeAliasIdx,
+		MemberIdx, Scope, Tier, TraitIdx, TraitImplIdx,
 	},
 	paths::PathResolver,
 	resolutions::NameResolutions,
@@ -80,10 +80,7 @@ impl ImplTarget {
 	/// The bucket of `alias`, if it's one of core's own `#[intrinsic]`
 	/// primitive aliases. The literal kinds have no bucket: nothing can be
 	/// implemented on them.
-	fn primitive(
-		intrinsics: &IntrinsicDefs,
-		alias: TypeAliasIdx,
-	) -> Option<Self> {
+	fn primitive(intrinsics: &IntrinsicDefs, alias: AliasIdx) -> Option<Self> {
 		[
 			(intrinsics.u8, Self::U8),
 			(intrinsics.i8, Self::I8),
@@ -131,7 +128,7 @@ impl ImplTarget {
 			| Type::Tuple { .. }
 			| Type::Pointer { .. }
 			| Type::GenericParam { .. }
-			| Type::TypeProjection { .. }
+			| Type::Alias { .. }
 			| Type::Value { .. }
 			| Type::ConstRef { .. } => return None,
 		})

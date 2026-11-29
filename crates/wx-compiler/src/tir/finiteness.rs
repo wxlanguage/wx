@@ -428,7 +428,7 @@ impl Semantics {
 				deps.params.push(ty);
 				Ok(true)
 			}
-			Type::TypeProjection { .. } => {
+			Type::Alias { .. } => {
 				match self.normalize_for_finiteness(strings, env, ty)? {
 					Some(normalized) => {
 						self.walk_direct(strings, env, normalized, deps, start)
@@ -820,7 +820,7 @@ impl Semantics {
 			Type::Array { of, .. } | Type::Slice { of } => {
 				self.find_direct(strings, env, of, goal, hops)
 			}
-			Type::TypeProjection { .. } => {
+			Type::Alias { .. } => {
 				match self.normalize_for_finiteness(strings, env, ty) {
 					Ok(Some(normalized)) => {
 						self.find_direct(strings, env, normalized, goal, hops)

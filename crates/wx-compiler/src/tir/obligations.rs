@@ -18,7 +18,7 @@ use codespan_reporting::diagnostic::Diagnostic;
 use string_interner::symbol::SymbolU32;
 
 use super::clauses::{AssumptionEnvIdx, PublishedClauses};
-use super::decls::{AssocTypeIdx, BindingKey, ConstIdx, TraitIdx};
+use super::decls::{AliasIdx, BindingKey, ConstIdx, TraitIdx};
 use super::eval::ResolvedConstant;
 use super::literals::{ExactValue, RepresentMiss, Represented, UntypedValue};
 use super::members::report_type_does_not_implement_trait;
@@ -57,7 +57,7 @@ pub(super) enum BoundRequirements {
 	/// The declared bounds of `declaration`, a member of `trait_index`, whose
 	/// `Self` is `receiver`.
 	AssociatedType {
-		declaration: AssocTypeIdx,
+		declaration: AliasIdx,
 		trait_index: TraitIdx,
 		receiver: TypeIndex,
 		/// The value checked against them.

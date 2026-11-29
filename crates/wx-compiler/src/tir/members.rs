@@ -21,7 +21,7 @@ use super::clauses::{
 	AssumptionEnvIdx, Readiness, report_not_a_binding_member,
 };
 use super::decls::{
-	AssocTypeIdx, AstNodeRef, BindingKey, ConstIdx, DeclKind, Declarations,
+	AliasIdx, AstNodeRef, BindingKey, ConstIdx, DeclKind, Declarations,
 	Declared, FieldIdx, FieldOwner, FunctionIdx, InherentImplIdx, MemberKind,
 	MemberOwner, NameUse, Scope, SignatureQuery, Tier, TraitIdx, TraitImplIdx,
 };
@@ -37,8 +37,8 @@ use super::solver::{
 	Assumption, NormalizationDepth, RewriteFlags, SolverError,
 };
 use super::types::{
-	GenericFrameIdx, GenericFrameOwner, ImplArgs, Substitution, Type,
-	TypeIndex, TypeInterner,
+	GenericFrameIdx, GenericFrameOwner, ImplArgs, Projection, Substitution,
+	Type, TypeIndex, TypeInterner,
 };
 
 /// What type-relative member applicability found.
@@ -85,7 +85,7 @@ pub(super) struct ConstantTarget {
 #[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
 pub(super) struct TypeProjectionTarget {
 	pub(super) trait_index: TraitIdx,
-	pub(super) assoc_type_index: AssocTypeIdx,
+	pub(super) assoc_type_index: AliasIdx,
 }
 
 impl TypeProjectionTarget {
@@ -94,11 +94,7 @@ impl TypeProjectionTarget {
 		types: &mut TypeInterner,
 		base: TypeIndex,
 	) -> TypeIndex {
-		types.intern(Type::TypeProjection {
-			trait_index: self.trait_index,
-			assoc_type_index: self.assoc_type_index,
-			base,
-		})
+		types.intern_projection(self.assoc_type_index, base)
 	}
 }
 
@@ -459,7 +455,7 @@ impl Semantics {
 			MemberLookup::NotFound
 				if matches!(
 					self.types.resolve(current),
-					Type::TypeProjection { .. }
+					Type::Alias { .. }
 				) =>
 			{
 				obligations.push(TypeObligation::ProjectionMember {
@@ -1037,7 +1033,7 @@ impl Semantics {
 	) -> MemberLookup {
 		if matches!(
 			self.types.resolve(receiver),
-			Type::GenericParam { .. } | Type::TypeProjection { .. }
+			Type::GenericParam { .. } | Type::Alias { .. }
 		) {
 			match self.resolve_bound_member(
 				strings,
@@ -1357,7 +1353,9 @@ impl Semantics {
 					match self.decls.intrinsics.identity_of(index) {
 						Some(primitive) => primitive,
 						None => {
-							let alias = &self.type_aliases[usize::from(index)];
+							let alias = self
+								.alias(index)
+								.expect("aliases resolve before bodies");
 							if !self
 								.generic_frames
 								.params(alias.generic_params)
@@ -1365,7 +1363,7 @@ impl Semantics {
 							{
 								return None;
 							}
-							alias.target
+							alias.value.expect("a free alias has a value")
 						}
 					}
 				}
@@ -1599,18 +1597,17 @@ impl Semantics {
 	) -> MemberLookup {
 		if !matches!(
 			self.types.resolve(receiver),
-			Type::GenericParam { .. } | Type::TypeProjection { .. }
+			Type::GenericParam { .. } | Type::Alias { .. }
 		) {
 			return MemberLookup::NotFound;
 		}
 		let mut path = receiver;
-		while let Type::TypeProjection {
+		while let Some(Projection {
+			declaration: assoc_type_index,
 			base,
-			assoc_type_index,
-			..
-		} = *self.types.resolve(path)
+		}) = self.types.projection(path)
 		{
-			if self.assoc_types[usize::from(assoc_type_index)].is_none() {
+			if self.aliases[usize::from(assoc_type_index)].is_none() {
 				return MemberLookup::Pending;
 			}
 			path = base;
@@ -2082,10 +2079,10 @@ impl<'ast> SemanticsBuilder<'ast> {
 	pub(super) fn ensure_assoc_type_bounds(
 		&mut self,
 		sema: &mut Semantics,
-		assoc_type_index: AssocTypeIdx,
+		assoc_type_index: AliasIdx,
 		requested_at: SourceSpan,
 	) -> Result<(), ()> {
-		let query = SignatureQuery::AssocType(assoc_type_index);
+		let query = SignatureQuery::Alias(assoc_type_index);
 		assert!(
 			matches!(
 				self.ast_entry(query).node,
@@ -2100,9 +2097,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				requested_at: Some(requested_at),
 			},
 		) {
-			SignatureStatus::Available(SignatureLocation::AssocType(..)) => {
-				Ok(())
-			}
+			SignatureStatus::Available(SignatureLocation::Alias(..)) => Ok(()),
 			SignatureStatus::Available(_) => unreachable!(
 				"a trait associated-type declaration has its own signature query"
 			),

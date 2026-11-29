@@ -445,7 +445,7 @@ impl Semantics {
 			Type::Funcref
 			| Type::TypedFuncref { .. }
 			| Type::GenericParam { .. }
-			| Type::TypeProjection { .. } => return Ok(None),
+			| Type::Alias { .. } => return Ok(None),
 			Type::Enum { .. } => {
 				let [repr] = self.parts(ty)[..] else {
 					unreachable!("an enum's one part is its repr")
@@ -575,10 +575,7 @@ impl Semantics {
 		};
 		let size = self.decls.memories[usize::from(memory_index)]
 			.size_assoc_type_index;
-		let Some(size) = self.assoc_types[usize::from(size)]
-			.as_ref()
-			.and_then(|signature| signature.value)
-		else {
+		let Some(size) = self.alias(size).and_then(|alias| alias.value) else {
 			return Err(SolverError::Pending);
 		};
 		let size = self.normalize(

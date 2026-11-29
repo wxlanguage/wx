@@ -100,18 +100,16 @@ impl Semantics {
 				self.bounds_written_on(frame, subject)
 			}
 			Definition::Member(MemberKind::AssociatedType(index)) => self
-				.assoc_types[usize::from(index)]
+				.aliases[usize::from(index)]
 			.as_ref()
-			.map_or_else(Vec::new, |signature| {
-				signature.declared_clauses.to_vec()
-			}),
+			.map_or_else(Vec::new, |alias| alias.bounds.to_vec()),
 			Definition::Item(loc) => match self.declaration_kind(loc) {
 				DeclKind::AssocType(index) => self.written_bounds(
 					Definition::Member(MemberKind::AssociatedType(index)),
 				),
-				DeclKind::TypeAlias(index) => {
-					self.type_aliases[usize::from(index)].claimed.to_vec()
-				}
+				DeclKind::TypeAlias(index) => self
+					.alias(index)
+					.map_or_else(Vec::new, |alias| alias.bounds.to_vec()),
 				DeclKind::Trait(index) => self.supertraits_written_on(index),
 				DeclKind::TypeSet(index) => self.supertraits_written_on(
 					self.decls.typesets[usize::from(index)].trait_index,
@@ -379,18 +377,15 @@ impl TypeFormatter<'_> {
 			// (walking every bound trait `base` carries, same as the legacy
 			// `assoc_type_bound_is_ambiguous`) has no second caller yet, so
 			// it isn't built. Always-qualified is longer but never wrong.
-			Type::TypeProjection {
-				trait_index,
-				assoc_type_index,
-				base,
-			} => {
+			Type::Alias { alias, args } => {
 				f.push('<');
-				self.write_part(f, limit, *base);
+				self.write_part(f, limit, self.types.list(*args)[0]);
 				f.push_str(" as ");
-				let symbol = self.decls.name(*trait_index).inner;
+				let symbol =
+					self.decls.name(self.decls.alias_trait(*alias)).inner;
 				f.push_str(self.strings.resolve(symbol).unwrap());
 				f.push_str(">::");
-				let assoc_symbol = self.decls.name(*assoc_type_index).inner;
+				let assoc_symbol = self.decls.name(*alias).inner;
 				f.push_str(self.strings.resolve(assoc_symbol).unwrap());
 			}
 		}
@@ -487,8 +482,8 @@ mod tests {
 	use super::*;
 	use crate::testing::DiagnosticView;
 	use crate::tir::decls::{
-		AssocTypeIdx, BindingKey, BindingTarget, DeclKind, FunctionIdx,
-		MemberKind, Namespace, Tier, TraitIdx,
+		AliasIdx, BindingKey, BindingTarget, DeclKind, FunctionIdx, MemberKind,
+		Namespace, Tier, TraitIdx,
 	};
 	use crate::tir::impls::ImplDispatch;
 	use crate::tir::resolutions::NameResolutions;
@@ -680,7 +675,7 @@ mod tests {
 			&self,
 			trait_index: TraitIdx,
 			name: &str,
-		) -> AssocTypeIdx {
+		) -> AliasIdx {
 			let symbol = self
 				.strings
 				.get(name)
@@ -769,11 +764,8 @@ mod tests {
 			panic!("expected Iterable to be a trait");
 		};
 		let assoc_type_index = case.assoc_type_index(trait_index, "Item");
-		let projection = case.sema.types.intern(Type::TypeProjection {
-			trait_index,
-			assoc_type_index,
-			base: param,
-		});
+		let projection =
+			case.sema.types.intern_projection(assoc_type_index, param);
 		let function = case
 			.sema
 			.types

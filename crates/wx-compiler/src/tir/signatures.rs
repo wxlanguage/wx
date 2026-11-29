@@ -30,7 +30,6 @@ use crate::ast::{self, Keyword, Spanned, StringInterner};
 use crate::diagnostics::{
 	DiagnosticCode, Diagnostics, SourceSpan, TextOffset, TextSpan,
 };
-use crate::tir::decls::TypeAliasIdx;
 use crate::tir::types::GenericFrameOwner;
 use crate::vfs::{FileId, Files, PackageId};
 
@@ -45,7 +44,7 @@ use super::clauses::{
 	report_not_a_trait_bound,
 };
 use super::decls::{
-	AssocTypeIdx, AstEntry, AstNodeRef, BindingKey, BindingTarget, ConstIdx,
+	AliasIdx, AstEntry, AstNodeRef, BindingKey, BindingTarget, ConstIdx,
 	DeclKind, Declarations, Declared, EnumIdx, FunctionIdx, GlobalIdx,
 	InherentImplIdx, ItemLoc, MemberKind, MemberOwner, MemoryIdx, Namespace,
 	Scope, SignatureQuery, StructIdx, Tier, TraitIdx, TraitImplIdx, TypesetIdx,
@@ -118,12 +117,40 @@ impl BindingOccurrenceKind {
 	}
 }
 
-pub struct TypeAliasSignature {
+/// An alias's resolved signature, `name: bounds = value`, each declaration
+/// writing the parts its owner leaves to it: a trait's declaration its
+/// bounds and maybe a default, an impl its value, a free alias both.
+pub struct AliasSignature {
+	/// The frame its bounds and value are read in: a free alias's own, its
+	/// trait's `Self` frame or its impl's for a member.
 	pub generic_params: GenericFrameIdx,
-	pub target: TypeIndex,
-	/// What its bounds claim about `target`, as written
-	/// (`type X: Ord = u32;`); proven where it is declared.
-	pub claimed: Box<[SourceClauseId]>,
+	/// As written. A trait declaration's are assumptions about
+	/// `<Self as Trait>::Name`, a free alias's a claim about its value,
+	/// proven where it is declared (`type X: Ord = u32;`); an impl's value
+	/// has none (E2120).
+	pub bounds: Box<[SourceClauseId]>,
+	/// A trait declaration's bounds, published for whoever assumes them; its
+	/// memberships can be read while equality values are still being
+	/// resolved. `NONE` for any other alias.
+	pub(super) clauses: PublishedClauses,
+	/// What it stands for: a trait declaration's default, which it may
+	/// lack; always present for any other alias.
+	pub value: Option<TypeIndex>,
+}
+
+impl AliasSignature {
+	/// An impl's value for an associated type, resolved in the impl's frame.
+	pub(super) fn impl_value(
+		generic_params: GenericFrameIdx,
+		value: TypeIndex,
+	) -> Self {
+		Self {
+			generic_params,
+			bounds: Box::new([]),
+			clauses: PublishedClauses::NONE,
+			value: Some(value),
+		}
+	}
 }
 
 /// A trait's own resolved header: `trait X: Y + Z { ... }`. Member
@@ -137,7 +164,7 @@ pub struct TraitSignature {
 /// `Item::Function` and `Item::FunctionDeclaration` (an `import` block's
 /// bodiless signature), which share one `FunctionSignature` shape in the
 /// AST and so share one resolved shape here too. No name/identity fields:
-/// unlike `TypeAliasSignature`, nothing needs to display a function's name
+/// unlike `AliasSignature`, nothing needs to display a function's name
 /// from just this struct — the one place that will (diagnostics, once
 /// bodies exist) already has the `SignatureQuery` to look the name up from `decls`.
 pub struct FunctionSignature {
@@ -157,7 +184,7 @@ pub struct FunctionSignature {
 /// `decls::StructDecl`, index-aligned with whichever `StructFields` variant
 /// that struct has, so record vs. tuple doesn't need re-deriving here.
 pub struct StructSignature {
-	/// See `TypeAliasSignature::generic_params`.
+	/// See `AliasSignature::generic_params`.
 	pub generic_params: GenericFrameIdx,
 	/// The field types as written, in declaration order: a run of the
 	/// interner's lists, like a function's `param_types`.
@@ -199,23 +226,6 @@ pub struct ConstantSignature {
 	pub generic_params: GenericFrameIdx,
 }
 
-/// One `AssocTypeIdx`'s resolved signature. `declared_clauses`/
-/// `clauses` (`type Name: Bound1 + Bound2;`, resolved against the
-/// trait's own `self_scope` — forced first, same as `TraitFunction`/
-/// `TraitConst` — so a bound may reference `Self`, e.g. `type Size: Memory
-/// where { X = Self::Size }`) only ever come from a trait's own declaration.
-/// `value` holds a trait default or an impl's provided type, when present.
-/// Each impl definition has a separate `AssocTypeIdx` from its declaration;
-/// only the declaration carries bounds and clauses.
-pub struct AssocTypeSignature {
-	pub declared_clauses: Box<[SourceClauseId]>,
-	/// What the declaration assumes about `<Self as Trait>::Name`
-	/// (`PublishedClauses`); its memberships can be read while equality values
-	/// are still being resolved.
-	pub(super) clauses: PublishedClauses,
-	pub value: Option<TypeIndex>,
-}
-
 /// How an item is reached from its package's root: the declarations passed
 /// through, outermost first, the item itself last ([`Semantics::item_path`]).
 /// Each step is a row with a name of its own (a module, an import block, an
@@ -232,14 +242,14 @@ pub struct ItemPath {
 /// The resolved header of `impl<...> Target { ... }`. Member signatures are
 /// separate queries; names and identities already live in `decls.rs`.
 pub struct InherentImplSignature {
-	/// See `TypeAliasSignature::generic_params`.
+	/// See `AliasSignature::generic_params`.
 	pub generic_params: GenericFrameIdx,
 	pub target: Spanned<TypeIndex>,
 }
 
 /// The resolved header of `impl<...> Trait for Target { ... }`.
 pub struct TraitImplSignature {
-	/// See `TypeAliasSignature::generic_params`.
+	/// See `AliasSignature::generic_params`.
 	pub generic_params: GenericFrameIdx,
 	pub target: Spanned<TypeIndex>,
 }
@@ -418,13 +428,9 @@ pub enum SignatureLocation {
 	Struct(StructIdx),
 	Enum(EnumIdx),
 	TypeSet(TypesetIdx),
-	TypeAlias(TypeAliasIdx),
+	Alias(AliasIdx),
 	Function(FunctionIdx),
 	Constant(ConstIdx),
-	/// One `AssocTypeIdx`'s slot — a trait's own declaration or an impl's
-	/// provided value; see `AssocTypeSignature`'s own doc comment for why
-	/// the two don't need distinct variants here.
-	AssocType(AssocTypeIdx),
 	Memory(MemoryIdx),
 	Global(GlobalIdx),
 }
@@ -542,7 +548,7 @@ pub(super) struct LexicalScope {
 enum BoundSubject {
 	/// A trait's or typeset's `Self`, whose frame's env holds its clauses.
 	Scope(GenericFrameIdx),
-	Assoc(AssocTypeIdx),
+	Assoc(AliasIdx),
 	/// A type a declaration gives and claims bounds of (a type alias's
 	/// target): proven, never assumed, so published nowhere.
 	Claim,
@@ -582,12 +588,13 @@ pub struct Semantics {
 	pub(super) assumption_envs: AssumptionEnvArena,
 	/// Every use's generic arguments, with where each is given.
 	pub generic_args: GenericArgArena,
-	pub type_aliases: Vec<TypeAliasSignature>,
+	/// Every alias's signature, `None` until its query fills it; a trait's
+	/// declaration publishes its clauses before its default is resolved.
+	pub aliases: Vec<Option<AliasSignature>>,
 	pub traits: Vec<TraitSignature>,
 	pub structs: Vec<StructSignature>,
 	pub enums: Vec<EnumSignature>,
 	pub(super) typesets: Vec<TypeSetSignature>,
-	pub assoc_types: Vec<Option<AssocTypeSignature>>,
 	pub functions: Vec<FunctionSignature>,
 	pub constants: Vec<ConstantSignature>,
 	/// Every checked body: function blocks, constant and global
@@ -711,7 +718,7 @@ impl Semantics {
 				decls.constants[usize::from(index)].owner
 			}
 			DeclKind::AssocType(index) => {
-				decls.assoc_types[usize::from(index)].owner
+				decls.aliases[usize::from(index)].owner
 			}
 			_ => MemberOwner::Free,
 		}
@@ -788,15 +795,7 @@ impl Semantics {
 			generic_frames: GenericFrameArena::new(),
 			assumption_envs: AssumptionEnvArena::new(),
 			generic_args: GenericArgArena::default(),
-			type_aliases: decls
-				.type_aliases
-				.iter()
-				.map(|_| TypeAliasSignature {
-					generic_params: GenericFrameIdx::ROOT,
-					target: TypeIndex::ERROR,
-					claimed: Box::new([]),
-				})
-				.collect(),
+			aliases: decls.aliases.iter().map(|_| None).collect(),
 			traits: decls
 				.traits
 				.iter()
@@ -827,7 +826,6 @@ impl Semantics {
 					members: Box::default(),
 				})
 				.collect(),
-			assoc_types: decls.assoc_types.iter().map(|_| None).collect(),
 			functions: decls
 				.functions
 				.iter()
@@ -1075,6 +1073,12 @@ impl Semantics {
 		self.enums[usize::from(enum_index)].repr
 	}
 
+	/// An alias's signature; `None` until its query fills it, or, for a
+	/// trait's declaration, publishes its clauses.
+	pub fn alias(&self, index: AliasIdx) -> Option<&AliasSignature> {
+		self.aliases[usize::from(index)].as_ref()
+	}
+
 	/// A global's value type, as written; `ERROR` when it is missing.
 	pub(super) fn global_value_type(
 		&self,
@@ -1082,9 +1086,8 @@ impl Semantics {
 	) -> TypeIndex {
 		let index = self.decls.globals[usize::from(global_index)]
 			.value_assoc_type_index;
-		self.assoc_types[usize::from(index)]
-			.as_ref()
-			.and_then(|signature| signature.value)
+		self.alias(index)
+			.and_then(|alias| alias.value)
 			.unwrap_or(TypeIndex::ERROR)
 	}
 
@@ -1159,18 +1162,10 @@ impl Semantics {
 				reference: SourceSpan::new(file_id, span.unwrap_or(name_span)),
 			});
 		}
-		self.assoc_types[usize::from(function_impls.args_assoc_type_index)] =
-			Some(AssocTypeSignature {
-				declared_clauses: Box::new([]),
-				clauses: PublishedClauses::NONE,
-				value: Some(args),
-			});
-		self.assoc_types[usize::from(function_impls.result_assoc_type_index)] =
-			Some(AssocTypeSignature {
-				declared_clauses: Box::new([]),
-				clauses: PublishedClauses::NONE,
-				value: Some(return_type),
-			});
+		self.aliases[usize::from(function_impls.args_assoc_type_index)] =
+			Some(AliasSignature::impl_value(generic_frame, args));
+		self.aliases[usize::from(function_impls.result_assoc_type_index)] =
+			Some(AliasSignature::impl_value(generic_frame, return_type));
 		for trait_impl_index in [
 			function_impls.call_impl_index,
 			function_impls.function_impl_index,
@@ -1343,12 +1338,9 @@ impl Semantics {
 			);
 		}
 
-		self.assoc_types[usize::from(value_assoc_type_index)] =
-			Some(AssocTypeSignature {
-				declared_clauses: Box::new([]),
-				clauses: PublishedClauses::NONE,
-				value: Some(value.inner),
-			});
+		self.aliases[usize::from(value_assoc_type_index)] = Some(
+			AliasSignature::impl_value(GenericFrameIdx::ROOT, value.inner),
+		);
 
 		self.trait_impls[usize::from(trait_impl_index)] =
 			Some(TraitImplSignature {
@@ -1446,14 +1438,8 @@ impl Semantics {
 		&mut self,
 		memory: TypeIndex,
 	) -> Option<TypeIndex> {
-		let intrinsics = &self.decls.intrinsics;
-		let (memory_trait, assoc_type_index) =
-			(intrinsics.memory?, intrinsics.memory_size?);
-		Some(self.types.intern(Type::TypeProjection {
-			trait_index: memory_trait,
-			assoc_type_index,
-			base: memory,
-		}))
+		let size = self.decls.intrinsics.memory_size?;
+		Some(self.types.intern_projection(size, memory))
 	}
 
 	/// Records that `ty`, written or made at `span`, is held by value.
@@ -2226,10 +2212,6 @@ impl<'ast> SemanticsBuilder<'ast> {
 				sema.functions[usize::from(index)].generic_params =
 					generic_frame
 			}
-			GenericFrameOwner::TypeAlias(index) => {
-				sema.type_aliases[usize::from(index)].generic_params =
-					generic_frame
-			}
 			_ => {}
 		}
 
@@ -2973,12 +2955,9 @@ impl<'ast> SemanticsBuilder<'ast> {
 			GenericFrameOwner::Trait(memory_trait),
 		);
 
-		sema.assoc_types[usize::from(size_assoc_type_index)] =
-			Some(AssocTypeSignature {
-				declared_clauses: Box::new([]),
-				clauses: PublishedClauses::NONE,
-				value: Some(resolved_size),
-			});
+		sema.aliases[usize::from(size_assoc_type_index)] = Some(
+			AliasSignature::impl_value(GenericFrameIdx::ROOT, resolved_size),
+		);
 		sema.check_memory_limits(file_id, memory_index, resolved_size);
 		sema.trait_impls[usize::from(trait_impl_index)] =
 			Some(TraitImplSignature {
@@ -3059,13 +3038,9 @@ impl<'ast> SemanticsBuilder<'ast> {
 				// `decls.intrinsics`, so there's nothing here to resolve.
 				// Checked first so a real, non-intrinsic alias only needs
 				// to handle a missing body as a diagnosed error below.
-				let signature =
+				let (frame, target) =
 					match sema.decls.intrinsics.identity_of(type_alias_index) {
-						Some(target) => TypeAliasSignature {
-							generic_params: GenericFrameIdx::ROOT,
-							target,
-							claimed: Box::new([]),
-						},
+						Some(target) => (GenericFrameIdx::ROOT, target),
 						None => {
 							let generic_frame = self.resolve_generic_params(
 								sema,
@@ -3101,17 +3076,11 @@ impl<'ast> SemanticsBuilder<'ast> {
 									TypeIndex::ERROR
 								}
 							};
-							TypeAliasSignature {
-								generic_params: generic_frame,
-								target,
-								claimed: Box::new([]),
-							}
+							(generic_frame, target)
 						}
 					};
 
-				let (frame, target) =
-					(signature.generic_params, signature.target);
-				sema.type_aliases[usize::from(type_alias_index)] = signature;
+				let mut bounds = Box::default();
 				// `type X: Ord = u32;` claims `u32: Ord`, proven here; `X`
 				// stays `u32` wherever it is named.
 				if let Some(bound) = claimed
@@ -3138,10 +3107,16 @@ impl<'ast> SemanticsBuilder<'ast> {
 						SourceSpan::new(file_id, ast.bound_span(bound)),
 						GenericFrameOwner::TypeAlias(type_alias_index),
 					);
-					sema.type_aliases[usize::from(type_alias_index)].claimed =
-						claimed;
+					bounds = claimed;
 				}
-				SignatureLocation::TypeAlias(type_alias_index)
+				sema.aliases[usize::from(type_alias_index)] =
+					Some(AliasSignature {
+						generic_params: frame,
+						bounds,
+						clauses: PublishedClauses::NONE,
+						value: Some(target),
+					});
+				SignatureLocation::Alias(type_alias_index)
 			}
 			AstNodeRef::Constant { const_index, item } => {
 				let item = &ast.item(item);
@@ -3329,11 +3304,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 					sema.traits[usize::from(trait_index)].generic_params;
 
 				let base = sema.generic_frames.param_types(self_frame)[0];
-				let subject = sema.types.intern(Type::TypeProjection {
-					base,
-					trait_index,
-					assoc_type_index,
-				});
+				let subject =
+					sema.types.intern_projection(assoc_type_index, base);
 				let (resolved_bounds, clauses) = self.resolve_subject_bounds(
 					sema,
 					obligations,
@@ -3360,13 +3332,14 @@ impl<'ast> SemanticsBuilder<'ast> {
 						InferPolicy::Reject(InferSignatureKind::AssocBinding),
 					)
 				});
-				sema.assoc_types[usize::from(assoc_type_index)] =
-					Some(AssocTypeSignature {
-						declared_clauses: resolved_bounds,
+				sema.aliases[usize::from(assoc_type_index)] =
+					Some(AliasSignature {
+						generic_params: self_frame,
+						bounds: resolved_bounds,
 						clauses,
 						value: resolved_value,
 					});
-				SignatureLocation::AssocType(assoc_type_index)
+				SignatureLocation::Alias(assoc_type_index)
 			}
 			AstNodeRef::TraitImplFunction {
 				item,
@@ -3476,17 +3449,9 @@ impl<'ast> SemanticsBuilder<'ast> {
 					*ty,
 				);
 
-				// An impl provides a value, it doesn't declare a
-				// requirement — `declared_clauses`/`clauses` stay
-				// empty; only a trait's own declaration (the
-				// `TraitAssocType` arm above) ever populates those.
-				sema.assoc_types[usize::from(assoc_type_index)] =
-					Some(AssocTypeSignature {
-						declared_clauses: Box::new([]),
-						clauses: PublishedClauses::NONE,
-						value: Some(resolved_ty),
-					});
-				SignatureLocation::AssocType(assoc_type_index)
+				sema.aliases[usize::from(assoc_type_index)] =
+					Some(AliasSignature::impl_value(frame, resolved_ty));
+				SignatureLocation::Alias(assoc_type_index)
 			}
 			AstNodeRef::Memory { memory_index, item } => {
 				let item = &ast.item(item);
@@ -4766,7 +4731,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		obligations: &mut Vec<TypeObligation>,
 		scope: LexicalScope,
 		impl_index: TraitImplIdx,
-		provider: AssocTypeIdx,
+		provider: AliasIdx,
 		type_expr: ast::TypeId,
 	) -> TypeIndex {
 		let infer_policy =
@@ -5005,7 +4970,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				sema.decls.intrinsics.identity_of(type_alias_index).unwrap()
 			}
 			DeclKind::TypeAlias(type_alias_index) => {
-				let query = SignatureQuery::TypeAlias(type_alias_index);
+				let query = SignatureQuery::Alias(type_alias_index);
 				let reference =
 					SourceSpan::new(scope.file_id, stopped.ident.span);
 				let status = self.ensure_signature(
@@ -5023,14 +4988,17 @@ impl<'ast> SemanticsBuilder<'ast> {
 						TypeIndex::ERROR
 					}
 					SignatureStatus::CycleReported => TypeIndex::ERROR,
-					SignatureStatus::Available(
-						SignatureLocation::TypeAlias(index),
-					) => {
-						let TypeAliasSignature {
+					SignatureStatus::Available(SignatureLocation::Alias(
+						index,
+					)) => {
+						let AliasSignature {
 							generic_params,
-							target,
+							value,
 							..
-						} = sema.type_aliases[usize::from(index)];
+						} = *sema
+							.alias(index)
+							.expect("a finished query filled its alias");
+						let target = value.expect("a free alias has a value");
 						let resolved_args: Box<[TypeIndex]> = self
 							.ast(scope.file_id)
 							.list(stopped.type_args)
@@ -5066,7 +5034,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 						)
 					}
 					SignatureStatus::Available(_) => unreachable!(
-						"a TypeAlias DefId always resolves to SignatureLocation::TypeAlias"
+						"a TypeAlias DefId always resolves to SignatureLocation::Alias"
 					),
 				}
 			}
@@ -5353,7 +5321,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		obligations: &mut Vec<TypeObligation>,
 		scope: LexicalScope,
 		segment: &ast::PathSegment,
-		assoc_type_index: AssocTypeIdx,
+		assoc_type_index: AliasIdx,
 		infer_policy: InferPolicy,
 	) {
 		for &arg in self.ast(scope.file_id).list(segment.type_args) {
@@ -5760,12 +5728,11 @@ impl<'ast> SemanticsBuilder<'ast> {
 			SignatureQuery::Enum(index) => index.loc(decls),
 			SignatureQuery::Trait(index) => index.loc(decls),
 			SignatureQuery::Typeset(index) => index.loc(decls),
-			SignatureQuery::TypeAlias(index) => index.loc(decls),
+			SignatureQuery::Alias(index) => index.loc(decls),
 			SignatureQuery::Function(index) => index.loc(decls),
 			SignatureQuery::Const(index) => index.loc(decls),
 			SignatureQuery::Memory(index) => index.loc(decls),
 			SignatureQuery::Global(index) => index.loc(decls),
-			SignatureQuery::AssocType(index) => index.loc(decls),
 			SignatureQuery::TraitImpl(_) | SignatureQuery::InherentImpl(_) => {
 				return None;
 			}
@@ -5846,7 +5813,12 @@ impl<'ast> SemanticsBuilder<'ast> {
 			.resolve(sema.decls.item(key).name.inner)
 			.unwrap();
 		match query {
-			SignatureQuery::TypeAlias(_) => {
+			SignatureQuery::Alias(index)
+				if matches!(
+					sema.decls.aliases[usize::from(index)].owner,
+					MemberOwner::Free
+				) =>
+			{
 				format!("expanding type alias `{name}`")
 			}
 			SignatureQuery::StructParams(_) => {
@@ -5983,12 +5955,12 @@ impl<'ast> SemanticsBuilder<'ast> {
 				sema.assumption_envs.publish(env, provisional);
 			}
 			BoundSubject::Assoc(index) => {
-				sema.assoc_types[usize::from(index)] =
-					Some(AssocTypeSignature {
-						declared_clauses: Box::new([]),
-						clauses: provisional,
-						value: None,
-					})
+				sema.aliases[usize::from(index)] = Some(AliasSignature {
+					generic_params: scope.generic_frame,
+					bounds: Box::new([]),
+					clauses: provisional,
+					value: None,
+				})
 			}
 			BoundSubject::Claim => {}
 		}
@@ -6465,6 +6437,7 @@ pub(super) mod tests {
 	use crate::tir::impls::ImplTarget;
 	use crate::tir::resolutions::{Reference, Route, Site};
 	use crate::tir::solver::{NormalizationDepth, RewriteFlags, Verdict};
+	use crate::tir::types::Projection;
 	use crate::vfs;
 
 	fn assert_graph_clean(graph: &vfs::CompilationUnit) {
@@ -7771,11 +7744,7 @@ pub(super) mod tests {
 				_ => None,
 			})
 			.unwrap();
-			case.sema.types.intern(Type::TypeProjection {
-				base,
-				trait_index,
-				assoc_type_index,
-			})
+			case.sema.types.intern_projection(assoc_type_index, base)
 		}
 
 		#[test]
@@ -8121,14 +8090,8 @@ pub(super) mod tests {
 						MemberKind::AssociatedType(index) => index,
 						_ => unreachable!(),
 					};
-					let item = sema.types.intern(Type::TypeProjection {
-						base,
-						trait_index: TraitIdx::new(1),
-						assoc_type_index: declaration,
-					});
-					assert!(
-						sema.assoc_types[usize::from(declaration)].is_none()
-					);
+					let item = sema.types.intern_projection(declaration, base);
+					assert!(sema.aliases[usize::from(declaration)].is_none());
 					{
 						let mut traits = sema.clause_tables().declared_traits(
 							&sema.types,
@@ -8139,9 +8102,7 @@ pub(super) mod tests {
 						assert_eq!(traits.readiness, Readiness::Pending);
 						assert!(traits.next().is_none());
 					}
-					assert!(
-						sema.assoc_types[usize::from(declaration)].is_none()
-					);
+					assert!(sema.aliases[usize::from(declaration)].is_none());
 					let reference = SourceSpan::new(
 						sema.decls.file_id(sema.decls.traits[1].loc),
 						TextSpan::from(0..1),
@@ -8160,16 +8121,11 @@ pub(super) mod tests {
 							.readiness,
 						Readiness::Ready
 					);
-					sema.assoc_types[usize::from(declaration)]
+					let declared = sema.aliases[usize::from(declaration)]
 						.as_mut()
-						.unwrap()
-						.clauses = PublishedClauses::Provisional(
-						sema.assoc_types[usize::from(declaration)]
-							.as_ref()
-							.unwrap()
-							.clauses
-							.range(),
-					);
+						.expect("published");
+					declared.clauses =
+						PublishedClauses::Provisional(declared.clauses.range());
 					let tables = sema.clause_tables();
 					let traits = tables.declared_traits(
 						&sema.types,
@@ -8311,7 +8267,7 @@ pub(super) mod tests {
 		builder: &mut SemanticsBuilder<'_>,
 		receiver: TypeIndex,
 		name: &str,
-	) -> (AssocTypeIdx, AssocTypeIdx, SourceSpan) {
+	) -> (AliasIdx, AliasIdx, SourceSpan) {
 		use crate::tir::members::{
 			MemberLookup, TraitImplLookup, TraitMemberSelection,
 		};
@@ -8347,7 +8303,7 @@ pub(super) mod tests {
 		};
 		let projection = sema.project_assoc_type(receiver, member);
 		assert!(
-			matches!(sema.types.resolve(projection), Type::TypeProjection { assoc_type_index, .. } if *assoc_type_index == declaration)
+			sema.types.projection(projection).is_some_and(|projection| projection.declaration == declaration)
 		);
 		let selection = sema.decls.select_trait_member(
 			impl_index,
@@ -8360,9 +8316,7 @@ pub(super) mod tests {
 		};
 		assert_ne!(declaration, provider);
 		assert!(matches!(
-			builder
-				.ast_entry(SignatureQuery::AssocType(declaration))
-				.node,
+			builder.ast_entry(SignatureQuery::Alias(declaration)).node,
 			AstNodeRef::TraitAssocType { .. }
 		));
 		(declaration, provider, reference)
@@ -8381,9 +8335,9 @@ pub(super) mod tests {
 			if ty == subject {
 				return true;
 			}
-			match *types.resolve(ty) {
-				Type::TypeProjection { base, .. } => ty = base,
-				_ => return false,
+			match types.projection(ty) {
+				Some(Projection { base, .. }) => ty = base,
+				None => return false,
 			}
 		};
 		let requirements = assumption_envs.requirements(frame);
@@ -8543,7 +8497,7 @@ pub(super) mod tests {
 		/// the same mechanism a written bound or type actually uses to mean
 		/// "this name" — `path` is `::`-separated, so a nested item (`mod
 		/// inner; ... inner::Foo`) can be named too, not just a root-level
-		/// one. A linear scan over `decls.traits`/`.type_aliases` would find
+		/// one. A linear scan over `decls.traits`/`.aliases` would find
 		/// *an* item with that spelling anywhere in the whole compilation,
 		/// not necessarily the one this namespace's rules would actually
 		/// pick, so path resolution is what decides the `DeclKind` here, same
@@ -8691,7 +8645,7 @@ pub(super) mod tests {
 			&self,
 			trait_path: &str,
 			name: &str,
-		) -> &AssocTypeSignature {
+		) -> &AliasSignature {
 			let trait_index = self.trait_index(trait_path);
 			let symbol = self
 				.strings
@@ -8710,8 +8664,8 @@ pub(super) mod tests {
 			let MemberKind::AssociatedType(index) = member.kind else {
 				panic!("expected `{name}` to be an associated type");
 			};
-			self.sema.assoc_types[usize::from(index)]
-				.as_ref()
+			self.sema
+				.alias(index)
 				.expect("trait associated type signature is resolved")
 		}
 
@@ -8891,12 +8845,27 @@ pub(super) mod tests {
 			&self.sema.constants[usize::from(index)]
 		}
 
-		fn type_alias(&self, path: &str) -> &TypeAliasSignature {
+		/// The trait and the projection `ty` is, if it is one.
+		fn projection(&self, ty: TypeIndex) -> Option<(TraitIdx, Projection)> {
+			let projection = self.sema.types.projection(ty)?;
+			Some((
+				self.sema.decls.alias_trait(projection.declaration),
+				projection,
+			))
+		}
+
+		fn type_alias(&self, path: &str) -> &AliasSignature {
 			let DeclKind::TypeAlias(index) = self.resolve(Tier::Type, path)
 			else {
 				panic!("expected `{path}` to be a type alias");
 			};
-			&self.sema.type_aliases[usize::from(index)]
+			self.sema.alias(index).expect("every alias is resolved")
+		}
+
+		fn alias_target(&self, path: &str) -> TypeIndex {
+			self.type_alias(path)
+				.value
+				.expect("a free alias has a value")
 		}
 
 		/// The field types of the struct at `path`, as written.
@@ -8985,7 +8954,7 @@ pub(super) mod tests {
 		fn is_projection_param(&self, path: &str, index: usize) -> bool {
 			matches!(
 				self.sema.types.resolve(self.param_types(path)[index]),
-				Type::TypeProjection { .. }
+				Type::Alias { .. }
 			)
 		}
 
@@ -9093,8 +9062,8 @@ pub(super) mod tests {
 		let source = "type B = A; type A = _;";
 		let case = TestCase::new(source);
 
-		assert_eq!(case.type_alias("A").target, TypeIndex::ERROR);
-		assert_eq!(case.type_alias("B").target, TypeIndex::ERROR);
+		assert_eq!(case.alias_target("A"), TypeIndex::ERROR);
+		assert_eq!(case.alias_target("B"), TypeIndex::ERROR);
 		assert_eq!(
 			case.sema.diagnostics.len(),
 			1,
@@ -9127,8 +9096,8 @@ pub(super) mod tests {
 			"{:?}",
 			case.sema.diagnostics
 		);
-		let named = case.type_alias("Named").target;
-		assert_eq!(named, case.type_alias("Unnamed").target);
+		let named = case.alias_target("Named");
+		assert_eq!(named, case.alias_target("Unnamed"));
 		assert!(matches!(
 			case.sema.types.resolve(named),
 			Type::TypedFuncref { param, result }
@@ -9153,7 +9122,7 @@ pub(super) mod tests {
 			type Empty = func();
 		"});
 		case.diagnostics().assert_none();
-		let target = |name| case.type_alias(name).target;
+		let target = |name| case.alias_target(name);
 		assert_eq!(target("List"), target("Tupled"));
 		assert_eq!(target("Single"), target("Grouped"));
 		assert_eq!(target("Single"), target("TrailingComma"));
@@ -9182,7 +9151,7 @@ pub(super) mod tests {
 		);
 		let alias = case.type_alias("Callback");
 		let Type::TypedFuncref { param, result } =
-			case.sema.types.resolve(alias.target)
+			case.sema.types.resolve(alias.value.unwrap())
 		else {
 			panic!("expected outer function type");
 		};
@@ -9224,7 +9193,7 @@ pub(super) mod tests {
 			last_start = range.end;
 		}
 		let Type::TypedFuncref { param, result } =
-			case.sema.types.resolve(case.type_alias("Callback").target)
+			case.sema.types.resolve(case.alias_target("Callback"))
 		else {
 			panic!("expected function type");
 		};
@@ -9711,9 +9680,9 @@ pub(super) mod tests {
 			"{:?}",
 			case.sema.diagnostics
 		);
-		assert_eq!(case.type_alias("A").target, TypeIndex::I32);
-		assert_eq!(case.type_alias("B").target, TypeIndex::BOOL);
-		assert_eq!(case.type_alias("C").target, TypeIndex::CHAR);
+		assert_eq!(case.alias_target("A"), TypeIndex::I32);
+		assert_eq!(case.alias_target("B"), TypeIndex::BOOL);
+		assert_eq!(case.alias_target("C"), TypeIndex::CHAR);
 	}
 
 	#[test]
@@ -9738,12 +9707,12 @@ pub(super) mod tests {
 			"cycle detected when expanding type alias `A`"
 		);
 		assert_eq!(
-			case.type_alias("A").target,
+			case.alias_target("A"),
 			TypeIndex::ERROR,
 			"A's own target degrades to Error since it's reached through the cycle"
 		);
 		assert_eq!(
-			case.type_alias("B").target,
+			case.alias_target("B"),
 			TypeIndex::ERROR,
 			"B must still finish, not get stuck, even though it's only reached transitively"
 		);
@@ -10611,7 +10580,7 @@ pub(super) mod tests {
 		};
 		assert_eq!(case.sema.constants[usize::from(index)].ty, TypeIndex::I32);
 		assert!(case.sema.const_body(index).is_none());
-		assert_eq!(case.type_alias("Native").target, TypeIndex::ERROR);
+		assert_eq!(case.alias_target("Native"), TypeIndex::ERROR);
 	}
 
 	#[test]
@@ -10628,7 +10597,7 @@ pub(super) mod tests {
 			case.sema.diagnostics[0].code.as_deref(),
 			Some(DiagnosticCode::MissingTypeAliasBody.code())
 		);
-		assert_eq!(case.type_alias("X").target, TypeIndex::ERROR);
+		assert_eq!(case.alias_target("X"), TypeIndex::ERROR);
 	}
 
 	/// A free function has no `Self`, so its `self` is reported once, where
@@ -10798,7 +10767,7 @@ pub(super) mod tests {
 		assert_eq!(signature.return_type, ty);
 		assert_eq!(case.constant_signature("FIRST").ty, ty);
 		assert_eq!(case.field_types("Paint"), [ty]);
-		assert_eq!(case.type_alias("Alias").target, ty);
+		assert_eq!(case.alias_target("Alias"), ty);
 		assert_eq!(case.enum_signature("colors::Color").repr, TypeIndex::I32);
 	}
 
@@ -11141,7 +11110,7 @@ pub(super) mod tests {
 		);
 		assert!(
 			case.assoc_type_signature("Container", "Item")
-				.declared_clauses
+				.bounds
 				.is_empty()
 		);
 	}
@@ -11197,7 +11166,7 @@ pub(super) mod tests {
 		let abstract_item = case.normalized_param("abstract_item", 0);
 		assert!(matches!(
 			case.sema.types.resolve(abstract_item),
-			Type::TypeProjection { .. }
+			Type::Alias { .. }
 		));
 	}
 
@@ -11266,7 +11235,7 @@ pub(super) mod tests {
 			);
 			assert!(matches!(
 				case.sema.types.resolve(written),
-				Type::TypeProjection { .. }
+				Type::Alias { .. }
 			));
 			assert!(matches!(
 				case.sema.normalize(
@@ -11386,8 +11355,7 @@ pub(super) mod tests {
 			");
 		case.diagnostics().assert_none();
 		let written = case.param_types("f")[0];
-		let Type::TypeProjection { base, .. } =
-			*case.sema.types.resolve(written)
+		let Some(Projection { base, .. }) = case.sema.types.projection(written)
 		else {
 			panic!("the parameter is a projection");
 		};
@@ -11502,11 +11470,12 @@ pub(super) mod tests {
 			panic!("expected `Item` to be an associated type");
 		};
 
-		let signature = case.sema.assoc_types[usize::from(assoc_type_index)]
-			.as_ref()
+		let signature = case
+			.sema
+			.alias(assoc_type_index)
 			.expect("impl's associated type value is resolved");
 		assert_eq!(signature.value, Some(TypeIndex::I32));
-		assert!(signature.declared_clauses.is_empty());
+		assert!(signature.bounds.is_empty());
 	}
 
 	#[test]
@@ -11686,7 +11655,7 @@ pub(super) mod tests {
 				);
 				assert!(matches!(
 					case.sema.types.resolve(written),
-					Type::TypeProjection { .. }
+					Type::Alias { .. }
 				));
 				assert_eq!(
 					case.sema.normalize(
@@ -11752,10 +11721,10 @@ pub(super) mod tests {
 		assert_eq!(candidates[0].0, memory_trait);
 
 		let memory_decl = &case.sema.decls.memories[usize::from(memory_index)];
-		let size_signature = case.sema.assoc_types
-			[usize::from(memory_decl.size_assoc_type_index)]
-		.as_ref()
-		.expect("memory's Size value is resolved");
+		let size_signature = case
+			.sema
+			.alias(memory_decl.size_assoc_type_index)
+			.expect("memory's Size value is resolved");
 		assert_eq!(size_signature.value, Some(TypeIndex::U32));
 	}
 
@@ -11788,10 +11757,10 @@ pub(super) mod tests {
 			panic!("expected `heap` to be a memory");
 		};
 		let memory_decl = &case.sema.decls.memories[usize::from(memory_index)];
-		let size_signature = case.sema.assoc_types
-			[usize::from(memory_decl.size_assoc_type_index)]
-		.as_ref()
-		.expect("memory's Size value is resolved");
+		let size_signature = case
+			.sema
+			.alias(memory_decl.size_assoc_type_index)
+			.expect("memory's Size value is resolved");
 		// The violation is diagnosed; the written `Bool` is kept.
 		assert_eq!(size_signature.value, Some(TypeIndex::BOOL));
 	}
@@ -11829,10 +11798,10 @@ pub(super) mod tests {
 
 		let global_decl = &case.sema.decls.globals[usize::from(global_index)];
 		assert!(global_decl.mut_trait_impl_index.is_none());
-		let value_signature = case.sema.assoc_types
-			[usize::from(global_decl.value_assoc_type_index)]
-		.as_ref()
-		.expect("global's Value is resolved");
+		let value_signature = case
+			.sema
+			.alias(global_decl.value_assoc_type_index)
+			.expect("global's Value is resolved");
 		assert_eq!(value_signature.value, Some(TypeIndex::U32));
 	}
 
@@ -11894,10 +11863,10 @@ pub(super) mod tests {
 			panic!("expected `counter` to be a global");
 		};
 		let global_decl = &case.sema.decls.globals[usize::from(global_index)];
-		let value_signature = case.sema.assoc_types
-			[usize::from(global_decl.value_assoc_type_index)]
-		.as_ref()
-		.expect("global's Value is resolved, even poisoned");
+		let value_signature = case
+			.sema
+			.alias(global_decl.value_assoc_type_index)
+			.expect("global's Value is resolved, even poisoned");
 		assert_eq!(value_signature.value, Some(TypeIndex::ERROR));
 	}
 
@@ -11932,10 +11901,10 @@ pub(super) mod tests {
 		assert_eq!(candidates.len(), 1);
 		assert_eq!(candidates[0].0, memory_trait);
 		let memory_decl = &case.sema.decls.memories[usize::from(memory_index)];
-		let size_signature = case.sema.assoc_types
-			[usize::from(memory_decl.size_assoc_type_index)]
-		.as_ref()
-		.expect("memory's Size value is resolved");
+		let size_signature = case
+			.sema
+			.alias(memory_decl.size_assoc_type_index)
+			.expect("memory's Size value is resolved");
 		assert_eq!(size_signature.value, Some(TypeIndex::U32));
 	}
 
@@ -12183,10 +12152,10 @@ pub(super) mod tests {
 		assert_eq!(candidates[0].0, global_trait);
 		let global_decl = &case.sema.decls.globals[usize::from(global_index)];
 		assert!(global_decl.mut_trait_impl_index.is_none());
-		let value_signature = case.sema.assoc_types
-			[usize::from(global_decl.value_assoc_type_index)]
-		.as_ref()
-		.expect("global's Value is resolved");
+		let value_signature = case
+			.sema
+			.alias(global_decl.value_assoc_type_index)
+			.expect("global's Value is resolved");
 		assert_eq!(value_signature.value, Some(TypeIndex::U32));
 	}
 
@@ -12580,7 +12549,7 @@ pub(super) mod tests {
 			.list(case.function_signature("test").param_types);
 		assert!(matches!(
 			case.sema.types.resolve(params[0]),
-			Type::TypeProjection { .. }
+			Type::Alias { .. }
 		));
 		assert_eq!(
 			case.sema.types.resolve(params[1]),
@@ -12816,7 +12785,7 @@ pub(super) mod tests {
 			.list(case.function_signature("test").param_types);
 		assert!(matches!(
 			case.sema.types.resolve(params[0]),
-			Type::TypeProjection { .. }
+			Type::Alias { .. }
 		));
 		// `T::Mem` is not a memory: diagnosed, and the written tag is kept.
 		assert_eq!(
@@ -12923,7 +12892,7 @@ pub(super) mod tests {
 		};
 		assert!(matches!(
 			case.sema.types.resolve(*memory),
-			Type::TypeProjection { .. }
+			Type::Alias { .. }
 		));
 	}
 
@@ -12961,7 +12930,7 @@ pub(super) mod tests {
 		// keeps its shape.
 		assert!(matches!(
 			case.sema.types.resolve(params[1]),
-			Type::TypeProjection { .. }
+			Type::Alias { .. }
 		));
 		let ptr = case.normalized_param("test", 1);
 		let Type::Pointer { to, memory, .. } = case.sema.types.resolve(ptr)
@@ -12971,7 +12940,7 @@ pub(super) mod tests {
 		assert_eq!(*to, TypeIndex::U8);
 		assert!(matches!(
 			case.sema.types.resolve(*memory),
-			Type::TypeProjection { .. }
+			Type::Alias { .. }
 		));
 	}
 
@@ -12988,9 +12957,7 @@ pub(super) mod tests {
 			"{:?}",
 			case.sema.diagnostics
 		);
-		let bounds = &case
-			.assoc_type_signature("Container", "Item")
-			.declared_clauses;
+		let bounds = &case.assoc_type_signature("Container", "Item").bounds;
 		assert_eq!(bounds.len(), 2);
 		assert_eq!(
 			case.sema.source_clauses.get(bounds[0]).trait_index,
@@ -13523,19 +13490,16 @@ pub(super) mod tests {
 			[("First", "Result"), ("Second", "Source")]
 		{
 			let signature = case.assoc_type_signature("Container", name);
-			assert_eq!(signature.declared_clauses.len(), 1);
+			assert_eq!(signature.bounds.len(), 1);
 			assert_eq!(
 				case.sema
 					.source_clauses
-					.get(signature.declared_clauses[0])
+					.get(signature.bounds[0])
 					.trait_index,
 				case.trait_index(expected_trait),
 			);
 		}
-		assert_eq!(
-			case.sema.assoc_types.len(),
-			case.sema.decls.assoc_types.len()
-		);
+		assert_eq!(case.sema.aliases.len(), case.sema.decls.aliases.len());
 		assert_eq!(case.sema.constants.len(), case.sema.decls.constants.len());
 		assert_eq!(
 			case.trait_const_signature("Result", "FLAG").ty,
@@ -13547,12 +13511,11 @@ pub(super) mod tests {
 		);
 		with_pending_core_signatures(source, |sema, builder| {
 			builder.build(sema);
-			for index in 0..sema.decls.assoc_types.len() {
-				let query =
-					SignatureQuery::AssocType(AssocTypeIdx::new(index as u32));
+			for index in 0..sema.decls.aliases.len() {
+				let query = SignatureQuery::Alias(AliasIdx::new(index as u32));
 				assert!(matches!(
 					builder.signature_location(query),
-					SignatureLocation::AssocType(found) if usize::from(found) == index
+					SignatureLocation::Alias(found) if usize::from(found) == index
 				));
 			}
 			for index in 0..sema.decls.constants.len() {
@@ -13618,7 +13581,7 @@ pub(super) mod tests {
 		);
 		assert!(
 			case.assoc_type_signature("Container", "Item")
-				.declared_clauses
+				.bounds
 				.is_empty()
 		);
 	}
@@ -14242,20 +14205,16 @@ pub(super) mod tests {
 		);
 		let sig = case.trait_function_signature("Global", "get");
 		let trait_index = case.trait_index("Global");
-		match case.sema.types.resolve(sig.return_type) {
-			Type::TypeProjection {
-				trait_index: found_trait,
-				base,
-				..
-			} => {
-				assert_eq!(*found_trait, trait_index);
+		match case.projection(sig.return_type) {
+			Some((found_trait, Projection { base, .. })) => {
+				assert_eq!(found_trait, trait_index);
 				assert_eq!(
-					*base,
+					base,
 					case.sema.types.list(sig.param_types)[0],
 					"base should be `self`'s own type — the trait's Self"
 				);
 			}
-			other => panic!("expected an TypeProjection, got {other:?}"),
+			other => panic!("expected a projection, got {other:?}"),
 		}
 	}
 
@@ -14275,16 +14234,12 @@ pub(super) mod tests {
 		);
 		let sig = case.trait_function_signature("Global", "get");
 		let trait_index = case.trait_index("Global");
-		match case.sema.types.resolve(sig.return_type) {
-			Type::TypeProjection {
-				trait_index: found_trait,
-				base,
-				..
-			} => {
-				assert_eq!(*found_trait, trait_index);
-				assert_eq!(*base, case.sema.types.list(sig.param_types)[0]);
+		match case.projection(sig.return_type) {
+			Some((found_trait, Projection { base, .. })) => {
+				assert_eq!(found_trait, trait_index);
+				assert_eq!(base, case.sema.types.list(sig.param_types)[0]);
 			}
-			other => panic!("expected an TypeProjection, got {other:?}"),
+			other => panic!("expected a projection, got {other:?}"),
 		}
 	}
 
@@ -14303,11 +14258,11 @@ pub(super) mod tests {
 			case.sema.diagnostics
 		);
 		let trait_a = case.trait_index("A");
-		match case.sema.types.resolve(case.param_types("f")[0]) {
-			Type::TypeProjection { trait_index, .. } => {
-				assert_eq!(*trait_index, trait_a);
+		match case.projection(case.param_types("f")[0]) {
+			Some((trait_index, _)) => {
+				assert_eq!(trait_index, trait_a);
 			}
-			other => panic!("expected an TypeProjection, got {other:?}"),
+			other => panic!("expected a projection, got {other:?}"),
 		}
 	}
 
@@ -14325,11 +14280,11 @@ pub(super) mod tests {
 			case.sema.diagnostics
 		);
 		let trait_b = case.trait_index("B");
-		match case.sema.types.resolve(case.param_types("f")[0]) {
-			Type::TypeProjection { trait_index, .. } => {
-				assert_eq!(*trait_index, trait_b);
+		match case.projection(case.param_types("f")[0]) {
+			Some((trait_index, _)) => {
+				assert_eq!(trait_index, trait_b);
 			}
-			other => panic!("expected an TypeProjection, got {other:?}"),
+			other => panic!("expected a projection, got {other:?}"),
 		}
 	}
 
@@ -14377,7 +14332,7 @@ pub(super) mod tests {
 		// the type is kept as written.
 		assert!(matches!(
 			case.sema.types.resolve(case.param_types("f")[0]),
-			Type::TypeProjection { .. }
+			Type::Alias { .. }
 		));
 	}
 
@@ -14831,8 +14786,8 @@ pub(super) mod tests {
 			.globals
 			.iter()
 			.map(|decl| {
-				case.sema.assoc_types[usize::from(decl.value_assoc_type_index)]
-					.as_ref()
+				case.sema
+					.alias(decl.value_assoc_type_index)
 					.unwrap()
 					.value
 					.unwrap()
@@ -14883,21 +14838,15 @@ pub(super) mod tests {
 				let receiver = sema.types.intern_struct(StructIdx::new(0), &[]);
 				let (declaration, provider, reference) =
 					selected_provider(sema, builder, receiver, "Item");
-				let projection = sema.types.intern(Type::TypeProjection {
-					base: receiver,
-					trait_index: TraitIdx::new(0),
-					assoc_type_index: declaration,
-				});
+				let projection =
+					sema.types.intern_projection(declaration, receiver);
 				let tuple =
 					sema.types.intern_tuple(&[projection, TypeIndex::I32]);
 				// A completed stored value can still contain an abstract projection
 				// that becomes reducible later. Here it models that result directly.
-				sema.assoc_types[usize::from(provider)] =
-					Some(AssocTypeSignature {
-						declared_clauses: Box::new([]),
-						clauses: PublishedClauses::NONE,
-						value: Some(tuple),
-					});
+				sema.aliases[usize::from(provider)] = Some(
+					AliasSignature::impl_value(GenericFrameIdx::ROOT, tuple),
+				);
 				assert_eq!(
 					sema.normalize_head(
 						builder.strings,
@@ -14973,11 +14922,8 @@ pub(super) mod tests {
 					}),
 					TypeIndex::INFER,
 				] {
-					let projection = sema.types.intern(Type::TypeProjection {
-						base,
-						trait_index: TraitIdx::new(0),
-						assoc_type_index: declaration,
-					});
+					let projection =
+						sema.types.intern_projection(declaration, base);
 					assert_eq!(
 						sema.normalize_head(
 							builder.strings,
@@ -14997,11 +14943,8 @@ pub(super) mod tests {
 						projection
 					);
 				}
-				let error = sema.types.intern(Type::TypeProjection {
-					base: TypeIndex::ERROR,
-					trait_index: TraitIdx::new(0),
-					assoc_type_index: declaration,
-				});
+				let error =
+					sema.types.intern_projection(declaration, TypeIndex::ERROR);
 				assert_eq!(
 					sema.normalize_type(
 						builder.strings,
@@ -15037,11 +14980,8 @@ pub(super) mod tests {
 				let receiver = sema.types.intern_struct(StructIdx::new(0), &[]);
 				let (declaration, _, reference) =
 					selected_provider(sema, builder, receiver, "Item");
-				let projection = sema.types.intern(Type::TypeProjection {
-					base: receiver,
-					trait_index: TraitIdx::new(0),
-					assoc_type_index: declaration,
-				});
+				let projection =
+					sema.types.intern_projection(declaration, receiver);
 				let seven = sema.types.intern(Type::Value { bits: 7 });
 				let cases = [
 					(
@@ -15146,11 +15086,8 @@ pub(super) mod tests {
 				let receiver = sema.types.intern_struct(StructIdx::new(0), &[]);
 				let (declaration, _, reference) =
 					selected_provider(sema, builder, receiver, "Item");
-				let projection = sema.types.intern(Type::TypeProjection {
-					base: receiver,
-					trait_index: TraitIdx::new(0),
-					assoc_type_index: declaration,
-				});
+				let projection =
+					sema.types.intern_projection(declaration, receiver);
 				let pair = sema.types.intern_tuple(&[projection, projection]);
 				let expected =
 					sema.types.intern_tuple(&[TypeIndex::I32, TypeIndex::I32]);
@@ -15237,11 +15174,9 @@ pub(super) mod tests {
 				sema.solver.set_limit_for_test(4);
 				// A projection at the bottom: a type without one is already normal
 				// and spends no budget.
-				let mut nested = sema.types.intern(Type::TypeProjection {
-					base: TypeIndex::I32,
-					trait_index: TraitIdx::new(0),
-					assoc_type_index: AssocTypeIdx::new(0),
-				});
+				let mut nested = sema
+					.types
+					.intern_projection(AliasIdx::new(0), TypeIndex::I32);
 				for _ in 0..5 {
 					nested = sema.types.intern_tuple(&[nested, TypeIndex::I32]);
 				}
@@ -15300,11 +15235,7 @@ pub(super) mod tests {
 					param_index: 0,
 				});
 				for _ in 0..8 {
-					nested = sema.types.intern(Type::TypeProjection {
-						base: nested,
-						trait_index: TraitIdx::new(0),
-						assoc_type_index: declaration,
-					});
+					nested = sema.types.intern_projection(declaration, nested);
 				}
 				assert_eq!(
 					sema.normalize_type(
@@ -15828,7 +15759,7 @@ pub(super) mod tests {
 		// the type is kept as written.
 		assert!(matches!(
 			case.sema.types.resolve(case.param_types("f")[0]),
-			Type::TypeProjection { .. }
+			Type::Alias { .. }
 		));
 	}
 
@@ -15853,7 +15784,7 @@ pub(super) mod tests {
 			case.sema.diagnostics
 		);
 		let sig = case.assoc_type_signature("Container", "Item");
-		let bound = case.sema.source_clauses.get(sig.declared_clauses[0]);
+		let bound = case.sema.source_clauses.get(sig.bounds[0]);
 		let SourceBinding {
 			kind: BindingRequirement::Equals(_, value),
 			..
@@ -15863,12 +15794,10 @@ pub(super) mod tests {
 		};
 
 		let container_index = case.trait_index("Container");
-		match case.sema.types.resolve(value.inner) {
-			Type::TypeProjection {
-				trait_index, base, ..
-			} => {
-				assert_eq!(*trait_index, container_index);
-				match case.sema.types.resolve(*base) {
+		match case.projection(value.inner) {
+			Some((trait_index, Projection { base, .. })) => {
+				assert_eq!(trait_index, container_index);
+				match case.sema.types.resolve(base) {
 					Type::GenericParam { frame, param_index } => {
 						assert_eq!(
 							*frame,
@@ -15887,7 +15816,7 @@ pub(super) mod tests {
 					}
 				}
 			}
-			other => panic!("expected an TypeProjection, got {other:?}"),
+			other => panic!("expected a projection, got {other:?}"),
 		}
 	}
 
@@ -15911,7 +15840,7 @@ pub(super) mod tests {
 		);
 		assert!(matches!(
 			case.sema.types.resolve(sig.return_type),
-			Type::TypeProjection { .. }
+			Type::Alias { .. }
 		));
 	}
 
@@ -15994,11 +15923,11 @@ pub(super) mod tests {
 		// Normalization cannot select either conflicting value, so the
 		// existing bound-conflict diagnostic remains the only error.
 		let param_ty = case.param_types("f")[0];
-		match case.sema.types.resolve(param_ty) {
-			Type::TypeProjection { trait_index, .. } => {
-				assert_eq!(*trait_index, case.trait_index("A"));
+		match case.projection(param_ty) {
+			Some((trait_index, _)) => {
+				assert_eq!(trait_index, case.trait_index("A"));
 			}
-			other => panic!("expected an TypeProjection, got {other:?}"),
+			other => panic!("expected a projection, got {other:?}"),
 		}
 	}
 
@@ -16493,7 +16422,7 @@ pub(super) mod tests {
 			{
 				assert!(matches!(
 					case.sema.types.resolve(ty),
-					Type::TypeProjection { .. }
+					Type::Alias { .. }
 				));
 			}
 		}
@@ -16518,7 +16447,7 @@ pub(super) mod tests {
 						.types
 						.list(case.function_signature(name).param_types)[0]
 				),
-				Type::TypeProjection { .. }
+				Type::Alias { .. }
 			));
 		}
 	}
@@ -16543,11 +16472,8 @@ pub(super) mod tests {
 						MemberKind::AssociatedType(index) => index,
 						_ => unreachable!(),
 					};
-				let projection = sema.types.intern(Type::TypeProjection {
-					base,
-					trait_index: TraitIdx::new(0),
-					assoc_type_index,
-				});
+				let projection =
+					sema.types.intern_projection(assoc_type_index, base);
 				let assumption_env = sema.assumption_envs.written(frame);
 				let clauses = sema.assumption_envs.get(assumption_env).clauses;
 				*sema.assumption_envs.clauses_mut(assumption_env) =
@@ -16631,7 +16557,7 @@ pub(super) mod tests {
 		);
 		assert!(matches!(
 			case.sema.types.resolve(case.param_types("f")[0]),
-			Type::TypeProjection { .. }
+			Type::Alias { .. }
 		));
 	}
 	#[test]
@@ -16705,13 +16631,13 @@ pub(super) mod tests {
 			else {
 				panic!("expected tuple");
 			};
-			let Type::TypeProjection { base, .. } =
-				types.resolve(types.list(*elements)[0])
+			let Some(Projection { base, .. }) =
+				types.projection(types.list(*elements)[0])
 			else {
 				panic!("source must retain U::Item");
 			};
 			assert!(
-				matches!(types.resolve(*base), Type::GenericParam { frame, param_index } if *frame == signature.generic_params && *param_index == u_index)
+				matches!(types.resolve(base), Type::GenericParam { frame, param_index } if *frame == signature.generic_params && *param_index == u_index)
 			);
 			let (frame, written) = (
 				signature.generic_params,
@@ -16898,22 +16824,19 @@ pub(super) mod tests {
 			// `U: Marker` in the normalized one.
 			assert!(matches!(
 				case.sema.types.resolve(written),
-				Type::TypeProjection { .. }
+				Type::Alias { .. }
 			));
 			assert_eq!(case.normalized(frame, written), u);
 			let stored = u;
-			let projection = case.sema.types.intern(Type::TypeProjection {
-				base: t,
-				trait_index: case.trait_index("Container"),
-				assoc_type_index: match case.sema.decls.traits
-					[usize::from(case.trait_index("Container"))]
-				.members[0]
-					.kind
-				{
-					MemberKind::AssociatedType(index) => index,
-					_ => unreachable!(),
-				},
-			});
+			let item = match case.sema.decls.traits
+				[usize::from(case.trait_index("Container"))]
+			.members[0]
+				.kind
+			{
+				MemberKind::AssociatedType(index) => index,
+				_ => unreachable!(),
+			};
+			let projection = case.sema.types.intern_projection(item, t);
 			assert!(
 				memberships(
 					&case.sema,
@@ -16985,7 +16908,7 @@ pub(super) mod tests {
 			};
 			assert!(matches!(
 				case.sema.types.resolve(case.sema.types.list(*type_args)[0]),
-				Type::TypeProjection { .. }
+				Type::Alias { .. }
 			));
 			let BindingRequirement::Equals(_, value) =
 				case.sema.source_clauses.binding(source).kind
@@ -17496,23 +17419,23 @@ pub(super) mod tests {
 				case.sema.types.list(signature.param_types)[0],
 				TypeIndex::ERROR
 			);
-			let Type::TypeProjection {
+			let Some((
 				trait_index,
-				assoc_type_index,
-				base,
-			} = case
-				.sema
-				.types
-				.resolve(case.sema.types.list(signature.param_types)[1])
+				Projection {
+					declaration: assoc_type_index,
+					base,
+				},
+			)) =
+				case.projection(case.sema.types.list(signature.param_types)[1])
 			else {
 				panic!("ordinary projection expected")
 			};
-			assert_eq!(*trait_index, case.trait_index("Project"));
+			assert_eq!(trait_index, case.trait_index("Project"));
 			assert!(
-				matches!(case.sema.decls.traits[usize::from(case.trait_index("Project"))].members[0].kind, MemberKind::AssociatedType(index) if index == *assoc_type_index)
+				matches!(case.sema.decls.traits[usize::from(case.trait_index("Project"))].members[0].kind, MemberKind::AssociatedType(index) if index == assoc_type_index)
 			);
 			assert_eq!(
-				*base,
+				base,
 				case.sema
 					.generic_frames
 					.param_types(signature.generic_params)[1]
@@ -17534,7 +17457,7 @@ pub(super) mod tests {
 			case.diagnostics()
 				.assert_codes(&[DiagnosticCode::NotATraitMember]);
 			assert!(
-				matches!(case.sema.types.resolve(case.sema.types.list(case.function_signature("g").param_types)[0]), Type::TypeProjection { trait_index, .. } if *trait_index == case.trait_index("Project"))
+				matches!(case.projection(case.sema.types.list(case.function_signature("g").param_types)[0]), Some((trait_index, _)) if trait_index == case.trait_index("Project"))
 			);
 		}
 
@@ -17835,8 +17758,13 @@ pub(super) mod tests {
 						panic!("provider member expected")
 					};
 					let member = member.type_declaration().unwrap();
+					let Some(MemberKind::AssociatedType(output)) =
+						sema.decls.declared_trait_member(TraitIdx::new(0), key)
+					else {
+						panic!("`Project` declares `Output`")
+					};
 					assert_eq!(member.trait_index, TraitIdx::new(0));
-					assert_eq!(member.assoc_type_index, AssocTypeIdx::new(0));
+					assert_eq!(member.assoc_type_index, output);
 					let ty = sema.project_assoc_type(TypeIndex::I32, member);
 					assert_eq!(
 						sema.normalize(
@@ -18010,16 +17938,10 @@ pub(super) mod tests {
 				case.sema.stack_value_repr(&case.strings, env, ty).unwrap();
 			assert!(case.sema.solver.state.frames.is_empty());
 			assert_eq!(case.sema.solver.state.recursion_budget, 3);
-			let projection = case.sema.types.intern(Type::TypeProjection {
-				base: ty,
-				trait_index: case.sema.decls.intrinsics.stack_value.unwrap(),
-				assoc_type_index: case
-					.sema
-					.decls
-					.intrinsics
-					.stack_value_repr
-					.unwrap(),
-			});
+			let projection = case.sema.types.intern_projection(
+				case.sema.decls.intrinsics.stack_value_repr.unwrap(),
+				ty,
+			);
 			case.sema.solver.set_limit_for_test(0);
 			assert_eq!(
 				case.sema.normalize(
@@ -18058,18 +17980,14 @@ pub(super) mod tests {
 			"});
 			let mut case = TestCase::checked_core(&source);
 			case.diagnostics().assert_none();
-			let trait_index = case.sema.decls.intrinsics.stack_value.unwrap();
 			let assoc_type_index =
 				case.sema.decls.intrinsics.stack_value_repr.unwrap();
 			for name in ["unknown", "bounded", "fixed"] {
 				let frame = case.function_signature(name).generic_params;
 				let env = case.sema.assumption_envs.normalized(frame);
 				let ty = case.sema.generic_frames.param_types(frame)[0];
-				let projection = case.sema.types.intern(Type::TypeProjection {
-					base: ty,
-					trait_index,
-					assoc_type_index,
-				});
+				let projection =
+					case.sema.types.intern_projection(assoc_type_index, ty);
 				// Equality-only normalization can leave even an unproven Repr
 				// rigid. That cache entry is not evidence of membership.
 				if name == "unknown" {
@@ -18547,7 +18465,7 @@ pub(super) mod tests {
 					// own context means `U`...
 					assert!(matches!(
 						sema.types.resolve(written),
-						Type::TypeProjection { .. }
+						Type::Alias { .. }
 					));
 					assert_eq!(
 						sema.normalize(
@@ -18862,7 +18780,7 @@ pub(super) mod tests {
 			};
 			assert!(matches!(
 				case.sema.types.resolve(case.sema.types.list(*type_args)[0]),
-				Type::TypeProjection { .. }
+				Type::Alias { .. }
 			));
 		}
 		#[test]

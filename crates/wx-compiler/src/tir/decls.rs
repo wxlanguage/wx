@@ -57,14 +57,13 @@ struct DeclarationsBuilder<'ast, 'ctx> {
 	structs: Vec<StructDecl>,
 	fields: FieldArena,
 	params: ParamArena,
-	type_aliases: Vec<TypeAliasDecl>,
+	aliases: Vec<AliasDecl>,
 	enums: Vec<EnumDecl>,
 	typesets: Vec<TypesetDecl>,
 	functions: Vec<FunctionDecl>,
 	memories: Vec<MemoryDecl>,
 	globals: Vec<GlobalDecl>,
 	constants: Vec<ConstDecl>,
-	assoc_types: Vec<AssocTypeDecl>,
 	use_items: Vec<UseItemDecl>,
 	use_paths: Vec<UsePathSegment>,
 	intrinsics: IntrinsicDefs,
@@ -830,12 +829,6 @@ pub struct EnumDecl {
 	pub fields: FieldRange,
 }
 
-#[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
-pub struct TypeAliasDecl {
-	/// Its row, in the table of the scope it is written in.
-	pub loc: ItemLoc,
-}
-
 /// `typeset X: A + B { m1, m2 }` — `trait_index` is a generated trait with
 /// no AST node of its own (`TraitDecl::typeset` names this typeset). Its
 /// data, the supertraits from `: A + B`, is written by this typeset's
@@ -873,8 +866,8 @@ pub struct FunctionDecl {
 	pub attributes: Attributes,
 }
 
-/// Where a function or a constant is declared: directly in a scope (a free
-/// or imported one), or as a member of a trait or impl. A trait's
+/// Where a function, a constant or an alias is declared: directly in a scope
+/// (a free or imported one), or as a member of a trait or impl. A trait's
 /// declaration is reached through the impl its `Self` selects.
 #[derive(Clone, Copy)]
 #[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
@@ -893,8 +886,8 @@ pub enum MemberOwner {
 #[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
 pub struct FunctionImpls {
 	pub call_impl_index: TraitImplIdx,
-	pub args_assoc_type_index: AssocTypeIdx,
-	pub result_assoc_type_index: AssocTypeIdx,
+	pub args_assoc_type_index: AliasIdx,
+	pub result_assoc_type_index: AliasIdx,
 	pub function_impl_index: TraitImplIdx,
 }
 
@@ -916,7 +909,7 @@ pub struct MemoryDecl {
 	/// Its row, in the table of the scope it is written in.
 	pub loc: ItemLoc,
 	pub trait_impl_index: TraitImplIdx,
-	pub size_assoc_type_index: AssocTypeIdx,
+	pub size_assoc_type_index: AliasIdx,
 	/// What its `#[memory_limits]` says; both bounds `None` without one, and
 	/// for an imported memory, which takes the host's memory of any size.
 	pub limits: MemoryLimits,
@@ -951,7 +944,7 @@ pub struct GlobalDecl {
 	/// Its row, in the table of the scope it is written in.
 	pub loc: ItemLoc,
 	pub trait_impl_index: TraitImplIdx,
-	pub value_assoc_type_index: AssocTypeIdx,
+	pub value_assoc_type_index: AliasIdx,
 	pub mut_trait_impl_index: Option<TraitImplIdx>,
 }
 
@@ -966,15 +959,18 @@ pub struct ConstDecl {
 	pub owner: MemberOwner,
 }
 
-/// Each trait declaration and each impl definition has its own identity.
-/// Declared bounds and impl target types remain in the AST for resolution.
+/// A declared type that stands for another: a free type alias, a trait's
+/// associated type, or an impl's value for one. A trait's declaration and
+/// each impl's value have identities of their own; declared bounds and impl
+/// target types remain in the AST for resolution.
 #[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
-pub struct AssocTypeDecl {
-	/// Its row, in the table of the scope its trait or impl is written
-	/// in (or its generator, for a function's, memory's or global's impl).
+pub struct AliasDecl {
+	/// Its row, in the table of the scope it, or its trait or impl, is
+	/// written in (or its generator, for a function's, memory's or global's
+	/// impl).
 	pub loc: ItemLoc,
-	/// The trait or trait impl it is a member of; an associated type is
-	/// never free, nor an inherent impl's.
+	/// `Free` for a type alias, a primitive included; never an inherent
+	/// impl's yet.
 	pub owner: MemberOwner,
 }
 
@@ -989,12 +985,11 @@ index_newtype!(StructIdx);
 index_newtype!(FieldIdx);
 index_newtype!(EnumIdx);
 index_newtype!(TypesetIdx);
-index_newtype!(TypeAliasIdx);
+index_newtype!(AliasIdx);
 index_newtype!(FunctionIdx);
 index_newtype!(MemoryIdx);
 index_newtype!(GlobalIdx);
 index_newtype!(ConstIdx);
-index_newtype!(AssocTypeIdx);
 
 #[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
 pub struct TraitMemberDecl {
@@ -1058,7 +1053,7 @@ pub(super) enum AstNodeRef {
 	},
 	TypeAlias {
 		item: ast::ItemId,
-		type_alias_index: TypeAliasIdx,
+		type_alias_index: AliasIdx,
 	},
 	Trait {
 		trait_index: TraitIdx,
@@ -1080,7 +1075,7 @@ pub(super) enum AstNodeRef {
 		variant: ast::EnumVariantId,
 	},
 	TraitAssocType {
-		assoc_type_index: AssocTypeIdx,
+		assoc_type_index: AliasIdx,
 		trait_index: TraitIdx,
 		item: ast::TraitItemId,
 	},
@@ -1099,7 +1094,7 @@ pub(super) enum AstNodeRef {
 		block_index: TraitImplIdx,
 	},
 	TraitImplAssocType {
-		assoc_type_index: AssocTypeIdx,
+		assoc_type_index: AliasIdx,
 		item: ast::ImplItemId,
 		block_index: TraitImplIdx,
 	},
@@ -1169,7 +1164,7 @@ impl AstNodeRef {
 			}
 			Self::TypeAlias {
 				type_alias_index, ..
-			} => SignatureQuery::TypeAlias(type_alias_index),
+			} => SignatureQuery::Alias(type_alias_index),
 			Self::Trait { trait_index, .. } => {
 				SignatureQuery::Trait(trait_index)
 			}
@@ -1178,7 +1173,7 @@ impl AstNodeRef {
 			}
 			| Self::TraitImplAssocType {
 				assoc_type_index, ..
-			} => SignatureQuery::AssocType(assoc_type_index),
+			} => SignatureQuery::Alias(assoc_type_index),
 			Self::TraitImplBlock { block_index, .. } => {
 				SignatureQuery::TraitImpl(block_index)
 			}
@@ -1244,8 +1239,7 @@ pub struct Declarations {
 	pub memories: Vec<MemoryDecl>,
 	pub globals: Vec<GlobalDecl>,
 	pub constants: Vec<ConstDecl>,
-	pub assoc_types: Vec<AssocTypeDecl>,
-	pub type_aliases: Vec<TypeAliasDecl>,
+	pub aliases: Vec<AliasDecl>,
 	pub use_items: Vec<UseItemDecl>,
 	/// Every `use` path's segments, by `UsePathIndex`, as import resolution
 	/// read them. Nothing reads them after declarations are built yet; only
@@ -1277,29 +1271,29 @@ pub struct Declarations {
 #[derive(Default)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
 pub struct IntrinsicDefs {
-	pub u8: Option<TypeAliasIdx>,
-	pub i8: Option<TypeAliasIdx>,
-	pub u16: Option<TypeAliasIdx>,
-	pub i16: Option<TypeAliasIdx>,
-	pub u32: Option<TypeAliasIdx>,
-	pub i32: Option<TypeAliasIdx>,
-	pub u64: Option<TypeAliasIdx>,
-	pub i64: Option<TypeAliasIdx>,
-	pub f32: Option<TypeAliasIdx>,
-	pub f64: Option<TypeAliasIdx>,
+	pub u8: Option<AliasIdx>,
+	pub i8: Option<AliasIdx>,
+	pub u16: Option<AliasIdx>,
+	pub i16: Option<AliasIdx>,
+	pub u32: Option<AliasIdx>,
+	pub i32: Option<AliasIdx>,
+	pub u64: Option<AliasIdx>,
+	pub i64: Option<AliasIdx>,
+	pub f32: Option<AliasIdx>,
+	pub f64: Option<AliasIdx>,
 	/// core's `Bool` and `Char`, which the compiler's conditions and literals
 	/// are typed with.
 	pub bool: Option<EnumIdx>,
 	pub char: Option<StructIdx>,
-	pub funcref: Option<TypeAliasIdx>,
+	pub funcref: Option<AliasIdx>,
 	/// core's `Integer` typeset, whose members are the integer primitives.
 	/// Enum representations are checked against it.
 	pub integer: Option<TypesetIdx>,
 	/// Literal kinds: the types of literals that have no concrete type yet,
 	/// also used to annotate untyped constants.
-	pub integer_kind: Option<TypeAliasIdx>,
-	pub float_kind: Option<TypeAliasIdx>,
-	pub char_kind: Option<TypeAliasIdx>,
+	pub integer_kind: Option<AliasIdx>,
+	pub float_kind: Option<AliasIdx>,
+	pub char_kind: Option<AliasIdx>,
 	pub add: Option<TraitIdx>,
 	pub sub: Option<TraitIdx>,
 	pub mul: Option<TraitIdx>,
@@ -1319,25 +1313,25 @@ pub struct IntrinsicDefs {
 	pub eq: Option<TraitIdx>,
 	pub memory: Option<TraitIdx>,
 	/// `Memory`'s declaration of `Size`.
-	pub memory_size: Option<AssocTypeIdx>,
+	pub memory_size: Option<AliasIdx>,
 	pub global: Option<TraitIdx>,
 	pub global_mut: Option<TraitIdx>,
 	pub call: Option<TraitIdx>,
 	/// `Call`'s declarations of `Args` and `Result`, which a function
 	/// reference's type answers by a compiler rule.
-	pub call_args: Option<AssocTypeIdx>,
-	pub call_result: Option<AssocTypeIdx>,
+	pub call_args: Option<AliasIdx>,
+	pub call_result: Option<AliasIdx>,
 	pub function: Option<TraitIdx>,
 	pub stack_value: Option<TraitIdx>,
 	/// `StackValue`'s declaration of `Repr`, which every type answers by a
 	/// compiler rule.
-	pub stack_value_repr: Option<AssocTypeIdx>,
+	pub stack_value_repr: Option<AliasIdx>,
 	/// `Slice` and `Array`, which the compiler implements for the slices and
 	/// arrays `[T]` and `[T; N]`.
 	pub slice: Option<TraitIdx>,
 	pub array: Option<TraitIdx>,
 	/// `Slice`'s declaration of `Value`: a slice's or an array's element.
-	pub slice_value: Option<AssocTypeIdx>,
+	pub slice_value: Option<AliasIdx>,
 	/// `Slice`'s bodiless `len` and `as_ref`, which lowering supplies from
 	/// the receiver's type. Its other functions, and `Array`'s, have bodies.
 	pub slice_len: Option<FunctionIdx>,
@@ -1355,9 +1349,9 @@ pub struct IntrinsicDefs {
 	/// `Pointer`, which the compiler implements for every pointer type, and
 	/// its declarations of `Memory`, `Pointee` and `Metadata`.
 	pub pointer: Option<TraitIdx>,
-	pub pointer_memory: Option<AssocTypeIdx>,
-	pub pointer_pointee: Option<AssocTypeIdx>,
-	pub pointer_metadata: Option<AssocTypeIdx>,
+	pub pointer_memory: Option<AliasIdx>,
+	pub pointer_pointee: Option<AliasIdx>,
+	pub pointer_metadata: Option<AliasIdx>,
 }
 
 impl IntrinsicDefs {
@@ -1376,7 +1370,7 @@ impl IntrinsicDefs {
 
 	/// Whether `alias` is a type the compiler provides, a primitive or a
 	/// literal kind: one of the bodiless types `type_slot_mut` recognizes.
-	pub fn is_builtin_type(&self, alias: TypeAliasIdx) -> bool {
+	pub fn is_builtin_type(&self, alias: AliasIdx) -> bool {
 		[
 			self.u8,
 			self.i8,
@@ -1398,10 +1392,7 @@ impl IntrinsicDefs {
 
 	/// The mutable slot for `name` if it's one of the recognized primitive
 	/// type names — the one place that list is written.
-	fn type_slot_mut(
-		&mut self,
-		name: &str,
-	) -> Option<&mut Option<TypeAliasIdx>> {
+	fn type_slot_mut(&mut self, name: &str) -> Option<&mut Option<AliasIdx>> {
 		Some(match name {
 			"u8" => &mut self.u8,
 			"i8" => &mut self.i8,
@@ -1512,12 +1503,11 @@ pub enum SignatureQuery {
 	Enum(EnumIdx),
 	Trait(TraitIdx),
 	Typeset(TypesetIdx),
-	TypeAlias(TypeAliasIdx),
+	Alias(AliasIdx),
 	Function(FunctionIdx),
 	Const(ConstIdx),
 	Memory(MemoryIdx),
 	Global(GlobalIdx),
-	AssocType(AssocTypeIdx),
 	TraitImpl(TraitImplIdx),
 	InherentImpl(InherentImplIdx),
 }
@@ -1541,8 +1531,8 @@ pub enum DeclKind {
 	Global(GlobalIdx),
 	Function(FunctionIdx),
 	Const(ConstIdx),
-	AssocType(AssocTypeIdx),
-	TypeAlias(TypeAliasIdx),
+	AssocType(AliasIdx),
+	TypeAlias(AliasIdx),
 }
 
 impl DeclKind {
@@ -2584,7 +2574,7 @@ pub enum MemberKind {
 	Function(FunctionIdx),
 	Method(FunctionIdx),
 	Constant(ConstIdx),
-	AssociatedType(AssocTypeIdx),
+	AssociatedType(AliasIdx),
 }
 
 impl MemberKind {
@@ -2633,12 +2623,11 @@ declared! {
 	EnumIdx => enums,
 	TraitIdx => traits,
 	TypesetIdx => typesets,
-	TypeAliasIdx => type_aliases,
+	AliasIdx => aliases,
 	FunctionIdx => functions,
 	ConstIdx => constants,
 	MemoryIdx => memories,
 	GlobalIdx => globals,
-	AssocTypeIdx => assoc_types,
 }
 
 impl Declared for PackageInstanceIdx {
@@ -2776,6 +2765,14 @@ impl Declarations {
 	}
 
 	/// The name `index`'s declaration is written with, from its row.
+	/// The trait an associated type declaration belongs to.
+	pub(super) fn alias_trait(&self, declaration: AliasIdx) -> TraitIdx {
+		match self.aliases[usize::from(declaration)].owner {
+			MemberOwner::Trait(trait_index) => trait_index,
+			_ => unreachable!("a projection names a trait's declaration"),
+		}
+	}
+
 	pub fn name(&self, index: impl Declared) -> Spanned<SymbolU32> {
 		self.item(index.loc(self)).name
 	}
@@ -2888,7 +2885,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 			traits: Vec::new(),
 			trait_impls: Vec::new(),
 			inherent_impls: Vec::new(),
-			type_aliases: Vec::new(),
+			aliases: Vec::new(),
 			structs: Vec::new(),
 			enums: Vec::new(),
 			fields: FieldArena::default(),
@@ -2898,7 +2895,6 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 			memories: Vec::new(),
 			globals: Vec::new(),
 			constants: Vec::new(),
-			assoc_types: Vec::new(),
 			use_items: Vec::new(),
 			use_paths: Vec::new(),
 			ast_nodes: Vec::new(),
@@ -2974,11 +2970,10 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 			memories: builder.memories,
 			globals: builder.globals,
 			constants: builder.constants,
-			assoc_types: builder.assoc_types,
 			use_items: builder.use_items,
 			use_paths: builder.use_paths,
 			intrinsics: builder.intrinsics,
-			type_aliases: builder.type_aliases,
+			aliases: builder.aliases,
 		};
 
 		(decls, builder.ast_nodes)
@@ -3118,9 +3113,8 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 		owner: TraitImplIdx,
 		name: SymbolU32,
 		generator: TextSpan,
-	) -> AssocTypeIdx {
-		let index =
-			AssocTypeIdx::new(u32::try_from(self.assoc_types.len()).unwrap());
+	) -> AliasIdx {
+		let index = AliasIdx::new(u32::try_from(self.aliases.len()).unwrap());
 		let name = Spanned {
 			inner: name,
 			span: TextSpan::new(generator.start, generator.start),
@@ -3133,7 +3127,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				Visibility::Private,
 			),
 		);
-		self.assoc_types.push(AssocTypeDecl {
+		self.aliases.push(AliasDecl {
 			loc,
 			owner: MemberOwner::TraitImpl(owner),
 		});
@@ -3148,7 +3142,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 		file_id: FileId,
 		namespace: Scope,
 		name_span: TextSpan,
-	) -> (TraitImplIdx, AssocTypeIdx) {
+	) -> (TraitImplIdx, AliasIdx) {
 		let size_symbol = self.strings.get_or_intern("Size");
 		let trait_impl_index = self.next_trait_impl_index();
 		let size_assoc_type_index = self.push_generated_assoc_type(
@@ -3181,7 +3175,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 		namespace: Scope,
 		name_span: TextSpan,
 		mutable: bool,
-	) -> (TraitImplIdx, AssocTypeIdx, Option<TraitImplIdx>) {
+	) -> (TraitImplIdx, AliasIdx, Option<TraitImplIdx>) {
 		let value_symbol = self.strings.get_or_intern("Value");
 		let trait_impl_index = self.next_trait_impl_index();
 		let value_assoc_type_index = self.push_generated_assoc_type(
@@ -4185,9 +4179,8 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					ast::Item::PackageType { .. } => true,
 					_ => unreachable!(),
 				};
-				let type_alias_index = TypeAliasIdx::new(
-					u32::try_from(self.type_aliases.len()).unwrap(),
-				);
+				let type_alias_index =
+					AliasIdx::new(u32::try_from(self.aliases.len()).unwrap());
 				let loc = self.push_decl(
 					Namespace::from(namespace),
 					ItemDecl::new(
@@ -4210,7 +4203,10 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				{
 					*slot = Some(type_alias_index);
 				}
-				self.type_aliases.push(TypeAliasDecl { loc });
+				self.aliases.push(AliasDecl {
+					loc,
+					owner: MemberOwner::Free,
+				});
 				if matches!(item, ast::Item::PackageType { .. }) {
 					self.record_crate_member(
 						file_id,
@@ -4482,8 +4478,8 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 							)
 						}
 						ast::TraitItem::AssociatedType { name, .. } => {
-							let assoc_type_index = AssocTypeIdx::new(
-								u32::try_from(self.assoc_types.len()).unwrap(),
+							let assoc_type_index = AliasIdx::new(
+								u32::try_from(self.aliases.len()).unwrap(),
 							);
 							let loc = self.push_decl(
 								Namespace::from(namespace),
@@ -4493,7 +4489,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 									Visibility::Private,
 								),
 							);
-							self.assoc_types.push(AssocTypeDecl {
+							self.aliases.push(AliasDecl {
 								loc,
 								owner: MemberOwner::Trait(trait_index),
 							});
@@ -5245,8 +5241,8 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 										),
 								);
 							}
-							let assoc_type_index = AssocTypeIdx::new(
-								u32::try_from(self.assoc_types.len()).unwrap(),
+							let assoc_type_index = AliasIdx::new(
+								u32::try_from(self.aliases.len()).unwrap(),
 							);
 							let loc = self.push_decl(
 								Namespace::from(namespace),
@@ -5256,7 +5252,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 									Visibility::Private,
 								),
 							);
-							self.assoc_types.push(AssocTypeDecl {
+							self.aliases.push(AliasDecl {
 								loc,
 								owner: MemberOwner::TraitImpl(block_index),
 							});
@@ -6151,7 +6147,7 @@ mod tests {
 			case.decls.intrinsics.u8.expect("u8 should still resolve");
 		assert_eq!(
 			case.decls
-				.scope(case.decls.type_aliases[usize::from(u8_index)].loc),
+				.scope(case.decls.aliases[usize::from(u8_index)].loc),
 			core_namespace,
 			"u8 must still point into the core package, not the binary one"
 		);
@@ -6444,8 +6440,12 @@ mod tests {
 			let kind = DeclKind::TypeSet(TypesetIdx::new(index as u32));
 			check(decl.loc, kind);
 		}
-		for (index, decl) in decls.type_aliases.iter().enumerate() {
-			let kind = DeclKind::TypeAlias(TypeAliasIdx::new(index as u32));
+		for (index, decl) in decls.aliases.iter().enumerate() {
+			let index = AliasIdx::new(index as u32);
+			let kind = match decl.owner {
+				MemberOwner::Free => DeclKind::TypeAlias(index),
+				_ => DeclKind::AssocType(index),
+			};
 			check(decl.loc, kind);
 		}
 		for (index, decl) in decls.functions.iter().enumerate() {
@@ -6458,10 +6458,6 @@ mod tests {
 		}
 		for (index, decl) in decls.globals.iter().enumerate() {
 			let kind = DeclKind::Global(GlobalIdx::new(index as u32));
-			check(decl.loc, kind);
-		}
-		for (index, decl) in decls.assoc_types.iter().enumerate() {
-			let kind = DeclKind::AssocType(AssocTypeIdx::new(index as u32));
 			check(decl.loc, kind);
 		}
 		for (index, decl) in decls.modules.iter().enumerate() {
@@ -6641,7 +6637,12 @@ mod tests {
 		for decl in &case.decls.constants {
 			assert_eq!(case.decls.scope(decl.loc), case.root_namespace());
 		}
-		for decl in &case.decls.assoc_types {
+		for decl in case
+			.decls
+			.aliases
+			.iter()
+			.filter(|decl| !matches!(decl.owner, MemberOwner::Free))
+		{
 			assert_eq!(case.decls.scope(decl.loc), case.root_namespace());
 		}
 	}

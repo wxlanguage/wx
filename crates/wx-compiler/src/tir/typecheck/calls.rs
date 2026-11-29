@@ -24,7 +24,7 @@ use crate::ast::{self, ArgumentList, StringInterner};
 use crate::diagnostics::{DiagnosticCode, SourceSpan, TextSpan};
 use crate::tir::body::{ElementOrder, ExprIdx, ExprKind, ParamIdx, ScopeIdx};
 use crate::tir::decls::{
-	AssocTypeIdx, DeclKind, Declarations, FieldIdx, FunctionIdx, MemberKind,
+	AliasIdx, DeclKind, Declarations, FieldIdx, FunctionIdx, MemberKind,
 	MemberOwner, StructIdx,
 };
 use crate::tir::members::{TraitImplLookup, TraitMemberSelection};
@@ -1210,18 +1210,13 @@ impl BodyBuilder<'_, '_> {
 	fn call_projection(
 		&mut self,
 		ty: TypeIndex,
-		assoc: Option<AssocTypeIdx>,
+		assoc: Option<AliasIdx>,
 	) -> TypeIndex {
-		let (Some(trait_index), Some(assoc_type_index)) =
-			(self.sema.decls.intrinsics.call, assoc)
-		else {
+		let Some(assoc_type_index) = assoc else {
 			return TypeIndex::ERROR;
 		};
-		let projection = self.sema.types.intern(Type::TypeProjection {
-			trait_index,
-			assoc_type_index,
-			base: ty,
-		});
+		let projection =
+			self.sema.types.intern_projection(assoc_type_index, ty);
 		let projection = self.context().normalized(projection);
 		self.sema.types.collapse_error(projection)
 	}
