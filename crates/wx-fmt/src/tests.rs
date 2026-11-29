@@ -111,7 +111,8 @@ fn test_format_crate_contract_items() {
 	let source = indoc! {"
         pub package type Word;
         package const LIMIT: Word;
-        pub package func choose<T>(value: T) -> T;
+        #[intrinsic]
+        pub func choose<T>(value: T) -> T;
         package \"math\" as math;
     "};
 	let case = TestCase::new(source);

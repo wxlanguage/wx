@@ -214,7 +214,6 @@ fn item_kind(item: &Item) -> &'static str {
 	match item {
 		Item::Function { .. } => "a function",
 		Item::FunctionDeclaration { .. } => "a function declaration",
-		Item::PackageFunction { .. } => "a package function",
 		Item::PackageConst { .. } => "a package constant",
 		Item::PackageType { .. } => "a package type",
 		Item::Global { .. } => "a global",
@@ -331,7 +330,8 @@ fn test_top_level_items() {
             a + b * 2
         }
         func declared(a: heap::&[u8]) -> !;
-        pub package func clz(value: u32) -> u32;
+        #[intrinsic]
+        pub func clz(value: u32) -> u32;
         package const SIZE: u32;
         pub package type Pointer<M>;
         #[memory_limits{ min_pages: 1, max_pages: 10 }]
@@ -4359,7 +4359,6 @@ fn test_crate_contract_items_parse_and_keep_visibility() {
 	let case = TestCase::new(indoc! {"
         pub package type Word;
         package const LIMIT: Word;
-        pub package func choose<T>(value: T) -> T;
         package \"math\" as math;
     "});
 	case.diagnostics().assert_none();
@@ -4373,21 +4372,25 @@ fn test_crate_contract_items_parse_and_keep_visibility() {
 		Item::PackageConst { pub_at: None, name, .. }
 			if case.name(name.inner) == "LIMIT"
 	));
-	assert!(matches!(
-		case.item(2),
-		Item::PackageFunction { pub_at: Some(_), signature, .. }
-			if case.name(case.ast.signature(*signature).name.inner) == "choose"
-	));
-	assert!(matches!(case.item(3), Item::PackageInstance { .. }));
+	assert!(matches!(case.item(2), Item::PackageInstance { .. }));
+}
+
+#[test]
+fn test_package_func_is_not_an_item() {
+	let case = TestCase::new("package func f();");
+	assert!(
+		case.diagnostics.iter().any(|diagnostic| {
+			diagnostic.code.as_deref()
+				== Some(DiagnosticCode::InvalidItem.code())
+		}),
+		"{:?}",
+		case.diagnostics
+	);
 }
 
 #[test]
 fn test_crate_contract_items_reject_bodies() {
-	for source in [
-		"package func f() {}",
-		"package const N: i32 = 1;",
-		"package type T = i32;",
-	] {
+	for source in ["package const N: i32 = 1;", "package type T = i32;"] {
 		let case = TestCase::new(source);
 		assert!(
 			case.diagnostics.iter().any(|diagnostic| {

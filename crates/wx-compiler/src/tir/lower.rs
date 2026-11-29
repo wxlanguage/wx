@@ -42,7 +42,6 @@
 use std::collections::{HashMap, VecDeque};
 
 use codespan_reporting::diagnostic::{Diagnostic, Label};
-use rustc_hash::FxHashMap;
 use string_interner::symbol::{Symbol, SymbolU32};
 
 use super::body::{
@@ -51,8 +50,7 @@ use super::body::{
 };
 use super::clauses::AssumptionEnvIdx;
 use super::decls::{
-	Attributes, Declared, FieldIdx, FunctionIdx, GlobalIdx, MemoryIdx,
-	PackageMemberItem, Scope,
+	Attributes, Declared, FieldIdx, FunctionIdx, GlobalIdx, MemoryIdx, Scope,
 };
 use super::eval::Val;
 use super::intrinsics::Intrinsic;
@@ -248,9 +246,6 @@ struct Lowerer<'a> {
 	/// Backend identity, minted here per instance. Never a source or Wasm
 	/// index.
 	ids: HashMap<FunctionInstance, mir::FunctionId>,
-	/// The operation the compiler supplies for each of core's package
-	/// function parameters: the compiler is core's instantiator.
-	intrinsics: FxHashMap<FunctionIdx, Intrinsic>,
 	/// How each struct, tuple and fat pointer type lowered so far is held
 	/// on the stack.
 	shapes: StackShapes,
@@ -276,7 +271,6 @@ pub(super) fn build(
 ) -> Result<mir::MIR, ()> {
 	let global_count = sema.decls.globals.len();
 	let memory_count = sema.decls.memories.len();
-	let intrinsics = core_intrinsics(strings, sema);
 	Lowerer {
 		sema,
 		strings,
@@ -288,7 +282,6 @@ pub(super) fn build(
 		memories: Vec::new(),
 		memory_ids: vec![None; memory_count],
 		ids: HashMap::new(),
-		intrinsics,
 		shapes: StackShapes::default(),
 		signatures: mir::Signatures::default(),
 		statics: statics::StaticData::default(),
@@ -297,32 +290,6 @@ pub(super) fn build(
 		next_id: 0,
 	}
 	.run()
-}
-
-/// Each function in core's package contract is the operation of its name.
-/// Core is maintained with the compiler, so an unknown name is an invariant
-/// failure.
-fn core_intrinsics(
-	strings: &StringInterner,
-	sema: &Semantics,
-) -> FxHashMap<FunctionIdx, Intrinsic> {
-	let decls = &sema.decls;
-	decls.package_contracts[decls.namespaces.core_package().as_usize()]
-		.members
-		.values()
-		.filter_map(|member| match member.item {
-			PackageMemberItem::Function(function) => Some(function),
-			PackageMemberItem::Constant(_) | PackageMemberItem::Type(_) => None,
-		})
-		.map(|function| {
-			let name = strings.resolve(decls.name(function).inner).unwrap();
-			let intrinsic =
-				Intrinsic::from_core_name(name).unwrap_or_else(|| {
-					panic!("unknown core function parameter `{name}`")
-				});
-			(function, intrinsic)
-		})
-		.collect()
 }
 
 impl<'a> Lowerer<'a> {
@@ -556,15 +523,8 @@ impl<'a> Lowerer<'a> {
 			FunctionImplementation::Imported(import) => {
 				return self.lower_imported_function(instance, import);
 			}
-			FunctionImplementation::Parameter => {
-				if let Some(&intrinsic) = self.intrinsics.get(&function) {
-					return self.lower_intrinsic_function(instance, intrinsic);
-				}
-				self.unsupported(
-					file_id,
-					name_span,
-					"an unfulfilled package function parameter",
-				)?;
+			FunctionImplementation::Intrinsic(intrinsic) => {
+				return self.lower_intrinsic_function(instance, intrinsic);
 			}
 			FunctionImplementation::Declaration => {
 				self.unsupported(
@@ -1560,7 +1520,9 @@ impl<'a> Lowerer<'a> {
 			}
 			(None, _) => None,
 		};
-		if let Some(&intrinsic) = self.intrinsics.get(&callee.function) {
+		if let FunctionImplementation::Intrinsic(intrinsic) =
+			self.sema.function_implementations[usize::from(callee.function)]
+		{
 			debug_assert!(receiver.is_none(), "an intrinsic is no method");
 			let call = self.lower_intrinsic(
 				body, state, expr, callee, intrinsic, args, ty,
@@ -2718,7 +2680,7 @@ mod tests {
 
 	#[test]
 	#[should_panic(
-		expected = "unknown core function parameter `unknown_operation`"
+		expected = "core declares an unknown intrinsic `unknown_operation`"
 	)]
 	fn an_unknown_core_intrinsic_is_a_compiler_invariant_failure() {
 		let source = r#"
@@ -2729,7 +2691,8 @@ mod tests {
 			type u32;
 			enum Bool(value: u8) { False = 0, True = 1 }
 			struct Char(value: u32);
-			package func unknown_operation();
+			#[intrinsic]
+			pub func unknown_operation();
 		"#;
 		let mut strings = crate::symbols::Keyword::create_interner();
 		let graph = crate::tir::signatures::tests::core_source_graph(
@@ -2905,7 +2868,7 @@ mod tests {
 	#[test]
 	fn an_exported_intrinsic_is_its_expansion_over_its_parameters() {
 		let source = r#"
-			use core::{
+			use core::intrinsics::{
 				i32_add, u32_div, f64_sqrt, u64_extend_u32,
 				i32_reinterpret_f32, u32_lt, trap,
 			};
@@ -2972,7 +2935,7 @@ mod tests {
 	#[test]
 	fn exporting_an_intrinsic_leaves_its_calls_expanded_in_place() {
 		let source = r#"
-			use core::i32_add;
+			use core::intrinsics::i32_add;
 			func run(a: i32) -> i32 { i32_add(a, 1) }
 			export { run as "run", i32_add as "add" }
 		"#;
@@ -3007,13 +2970,13 @@ mod tests {
 	#[test]
 	fn scalar_intrinsics_expand_by_identity_and_preserve_operand_types() {
 		let source = r#"
-			use core::i32_add as sum;
+			use core::intrinsics::i32_add as sum;
 			func i32_add(a: i32, b: i32) -> i32 { a - b }
 			func run() -> i32 { sum(20, 22) + i32_add(10, 3) }
-			func unsigned(a: u32, b: u32) -> u32 { core::u32_div(a, b) }
-			func compare(a: u32, b: u32) -> Bool { core::u32_lt(a, b) }
-			func convert(x: u32) -> f64 { core::f64_sqrt(core::f64_convert_u32(x)) }
-			func bits(x: f32) -> i32 { core::i32_reinterpret_f32(x) }
+			func unsigned(a: u32, b: u32) -> u32 { core::intrinsics::u32_div(a, b) }
+			func compare(a: u32, b: u32) -> Bool { core::intrinsics::u32_lt(a, b) }
+			func convert(x: u32) -> f64 { core::intrinsics::f64_sqrt(core::intrinsics::f64_convert_u32(x)) }
+			func bits(x: f32) -> i32 { core::intrinsics::i32_reinterpret_f32(x) }
 			export { run as "run", unsigned as "unsigned", compare as "compare", convert as "convert", bits as "bits" }
 		"#;
 		let mut strings = crate::symbols::Keyword::create_interner();
@@ -3078,19 +3041,19 @@ mod tests {
 	fn split_scalar_intrinsics_preserve_width_and_signedness() {
 		let source = r#"
 			func signed32(a: i32, b: i32) -> (i32, i32, i32, Bool) {
-				(core::i32_div(a, b), core::i32_rem(a, b), core::i32_shr(a, 1), core::i32_lt(a, b))
+				(core::intrinsics::i32_div(a, b), core::intrinsics::i32_rem(a, b), core::intrinsics::i32_shr(a, 1), core::intrinsics::i32_lt(a, b))
 			}
 			func unsigned32(a: u32, b: u32) -> (u32, u32, u32, Bool) {
-				(core::u32_div(a, b), core::u32_rem(a, b), core::u32_shr(a, 1), core::u32_lt(a, b))
+				(core::intrinsics::u32_div(a, b), core::intrinsics::u32_rem(a, b), core::intrinsics::u32_shr(a, 1), core::intrinsics::u32_lt(a, b))
 			}
 			func signed64(a: i64, b: i64) -> (i64, i64, i64, Bool) {
-				(core::i64_div(a, b), core::i64_rem(a, b), core::i64_shr(a, 1), core::i64_lt(a, b))
+				(core::intrinsics::i64_div(a, b), core::intrinsics::i64_rem(a, b), core::intrinsics::i64_shr(a, 1), core::intrinsics::i64_lt(a, b))
 			}
 			func unsigned64(a: u64, b: u64) -> (u64, u64, u64, Bool) {
-				(core::u64_div(a, b), core::u64_rem(a, b), core::u64_shr(a, 1), core::u64_lt(a, b))
+				(core::intrinsics::u64_div(a, b), core::intrinsics::u64_rem(a, b), core::intrinsics::u64_shr(a, 1), core::intrinsics::u64_lt(a, b))
 			}
 			func multiply(a: i32, b: i64, c: f32, d: f64) -> (i32, i64, f32, f64) {
-				(core::i32_mul(a, 3), core::i64_mul(b, 3), core::f32_div(core::f32_mul(c, 3), 2), core::f64_div(core::f64_mul(d, 3), 2))
+				(core::intrinsics::i32_mul(a, 3), core::intrinsics::i64_mul(b, 3), core::intrinsics::f32_div(core::intrinsics::f32_mul(c, 3), 2), core::intrinsics::f64_div(core::intrinsics::f64_mul(d, 3), 2))
 			}
 			export { signed32 as "signed32", unsigned32 as "unsigned32", signed64 as "signed64", unsigned64 as "unsigned64", multiply as "multiply" }
 		"#;
@@ -3152,7 +3115,7 @@ mod tests {
 			func subtract(a: i32, b: i32) -> i32 { a - b }
 			func run() -> i32 {
 				local mut x: i32 = 0;
-				local a: i32 = core::i32_sub{
+				local a: i32 = core::intrinsics::i32_sub{
 					b: block { x = x + 1; x },
 					a: block { x = x + 1; x },
 				};
@@ -3245,8 +3208,8 @@ mod tests {
 	fn intrinsics_accept_computed_argument_tuples_and_diverging_arguments() {
 		let source = r#"
 			func pair(x: i32) -> (i32, i32) { (x, 2) }
-			func run(x: i32) -> i32 { core::i32_sub(pair(x)) }
-			func operand() -> i32 { core::i32_add(1, core::trap()) }
+			func run(x: i32) -> i32 { core::intrinsics::i32_sub(pair(x)) }
+			func operand() -> i32 { core::intrinsics::i32_add(1, core::trap()) }
 			export { run as "run", operand as "operand" }
 		"#;
 		let (mut store, instance) = instantiate(source);
@@ -3336,15 +3299,15 @@ mod tests {
 					r#"
 					global mut trace: i32 = 0;
 					func discarded(x: {from}) -> i32 {{
-						local _ = core::{to}_trunc_{from}(x);
+						local _ = core::intrinsics::{to}_trunc_{from}(x);
 						42
 					}}
 					func ordered(x: {from}) -> i32 {{
-						local result = core::{to}_trunc_{from}(x);
+						local result = core::intrinsics::{to}_trunc_{from}(x);
 						trace.set(9);
 						if (result == 0) {{ 0 }} else {{ 1 }}
 					}}
-					func converted(x: {from}) -> {to} {{ core::{to}_trunc_{from}(x) }}
+					func converted(x: {from}) -> {to} {{ core::intrinsics::{to}_trunc_{from}(x) }}
 					func read() -> i32 {{ trace.get() }}
 					export {{ discarded, ordered, converted, read }}
 					"#
@@ -3764,16 +3727,10 @@ mod tests {
 
 	#[test]
 	fn unavailable_function_implementations_are_explicit_diagnostics() {
-		for (source, message) in [
-			(
-				r#"package func trap() -> !; func run() -> ! { trap() } export { run as "run" }"#,
-				"unfulfilled package function",
-			),
-			(
-				r#"func trap() -> !; func run() -> ! { trap() } export { run as "run" }"#,
-				"without an implementation",
-			),
-		] {
+		for (source, message) in [(
+			r#"func trap() -> !; func run() -> ! { trap() } export { run as "run" }"#,
+			"without an implementation",
+		)] {
 			let mut strings = crate::symbols::Keyword::create_interner();
 			let graph = crate::tir::signatures::tests::source_graph(
 				source,
@@ -8270,7 +8227,7 @@ mod tests {
 		func run(x: f64) -> (f64, f64, f64, Bool, Bool) {
 			(x + 0.0, x * 0.0, x / x, x == x, x != x)
 		}
-		func bits(x: f64) -> i64 { core::i64_reinterpret_f64(-x) }
+		func bits(x: f64) -> i64 { core::intrinsics::i64_reinterpret_f64(-x) }
 		export { run, bits }
 	"#;
 		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {

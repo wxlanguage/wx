@@ -26,6 +26,7 @@ use super::decls::{
 	ConstIdx, FieldIdx, FieldOwner, FunctionIdx, GlobalIdx, ImportIdx,
 	MemoryIdx, StructIdx,
 };
+use super::intrinsics::Intrinsic;
 use super::numbers::DecimalFloat;
 use super::obligations::TypeObligation;
 use super::signatures::Semantics;
@@ -72,9 +73,8 @@ pub(super) enum FunctionImplementation {
 	/// Its checked block, in `Semantics::bodies`.
 	Defined(BodyIdx),
 	Imported(ImportIdx),
-	/// A package function parameter: whoever instantiates its package
-	/// supplies it (for core, the compiler, when lowering).
-	Parameter,
+	/// Implemented by the compiler: a core `#[intrinsic]`.
+	Intrinsic(Intrinsic),
 	Declaration,
 }
 
@@ -82,7 +82,7 @@ impl FunctionImplementation {
 	pub(super) fn body(self) -> Option<BodyIdx> {
 		match self {
 			Self::Defined(body) => Some(body),
-			Self::Imported(_) | Self::Parameter | Self::Declaration => None,
+			Self::Imported(_) | Self::Intrinsic(_) | Self::Declaration => None,
 		}
 	}
 }

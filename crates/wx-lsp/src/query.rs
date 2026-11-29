@@ -224,8 +224,8 @@ pub(crate) fn definition_target(
 }
 
 /// Whether the compiler provides `definition`, with no wx definition behind
-/// it: a function core leaves to the compiler (a package function of core's,
-/// as `transmute` or an intrinsic, and `Slice`'s bodiless `len` and
+/// it: a function core leaves to the compiler (an `#[intrinsic]`, as
+/// `transmute`, and `Slice`'s bodiless `len` and
 /// `as_ref`), a primitive type or a literal kind. A function core writes a
 /// body for is an ordinary function, even when that body calls one of these.
 pub(crate) fn is_compiler_provided(
@@ -246,7 +246,7 @@ pub(crate) fn is_compiler_provided(
 		) => function,
 		_ => return false,
 	};
-	decls.is_core_package_function(function)
+	decls.is_intrinsic(function)
 		|| [decls.intrinsics.slice_len, decls.intrinsics.slice_as_ref]
 			.contains(&Some(function))
 }
@@ -842,7 +842,7 @@ mod tests {
 			}))
 		};
 		let provided = |definition| is_compiler_provided(&a.sema, definition);
-		// A package function of core's is supplied by the compiler; a core
+		// An intrinsic is supplied by the compiler; a core
 		// function with a body, even one calling it, is an ordinary one.
 		assert!(provided(function("transmute")));
 		assert!(!provided(function("slice_from_parts")));

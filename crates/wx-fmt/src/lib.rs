@@ -807,18 +807,6 @@ impl<'a> Builder<'a> {
 				items.push(self.text(Text::Semi));
 				self.arena.concat(&items)
 			}
-			ast::Item::PackageFunction {
-				pub_at, signature, ..
-			} => {
-				let mut items = Vec::new();
-				if pub_at.is_some() {
-					items.push(self.text(Text::Pub));
-				}
-				items.push(self.text(Text::Package));
-				self.build_function_signature(&mut items, *signature);
-				items.push(self.text(Text::Semi));
-				self.arena.concat(&items)
-			}
 			ast::Item::PackageConst {
 				pub_at, name, ty, ..
 			} => {

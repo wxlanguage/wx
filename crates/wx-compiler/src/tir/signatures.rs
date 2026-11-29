@@ -52,6 +52,7 @@ use super::decls::{
 };
 use super::impls::{ImplDispatch, ImplTarget};
 use super::imports::report_private_identifier;
+use super::intrinsics::Intrinsic;
 use super::members::{
 	ApplicableMember, ConstantTarget, MemberLookup, TraitMemberSelection,
 	TypeProjectionTarget, report_ambiguous_type_member,
@@ -3593,15 +3594,24 @@ impl<'ast> SemanticsBuilder<'ast> {
 			} => {
 				let item = &ast.item(item);
 				let (ast::Item::Function { signature, .. }
-				| ast::Item::FunctionDeclaration { signature, .. }
-				| ast::Item::PackageFunction { signature, .. }) = item
+				| ast::Item::FunctionDeclaration { signature, .. }) = item
 				else {
 					unreachable!()
 				};
-				if matches!(item, ast::Item::PackageFunction { .. }) {
+				if sema.decls.is_intrinsic(function_index) {
+					let name = self
+						.strings
+						.resolve(sema.decls.name(function_index).inner)
+						.unwrap();
+					let intrinsic = Intrinsic::from_core_name(name)
+						.unwrap_or_else(|| {
+							panic!(
+								"core declares an unknown intrinsic `{name}`"
+							)
+						});
 					sema.function_implementations
 						[usize::from(function_index)] =
-						FunctionImplementation::Parameter;
+						FunctionImplementation::Intrinsic(intrinsic);
 				}
 				self.resolve_function_signature(
 					sema,
@@ -6161,11 +6171,11 @@ pub(super) mod tests {
 		.assert_no_errors();
 	}
 
-	/// The shipped `core/main.wx` is the largest real input the sweep sees; it
-	/// must stay free of diagnostics through every change to the solver.
+	/// The shipped core is the largest real input the sweep sees; it must
+	/// stay free of diagnostics through every change to the solver.
 	#[test]
 	fn the_embedded_core_sweeps_without_diagnostics() {
-		let case = TestCase::core(include_str!("../../core/main.wx"));
+		let case = TestCase::embedded_core();
 		case.diagnostics().assert_none();
 	}
 
@@ -6298,7 +6308,7 @@ pub(super) mod tests {
 		use crate::tir::operators::{is_primitive_binary, is_primitive_unary};
 		// The compiler builds `PrimitiveBinary`/`PrimitiveUnary` exactly where the core has a
 		// primitive impl, so the two must name the same pairs.
-		let case = TestCase::core(include_str!("../../core/main.wx"));
+		let case = TestCase::embedded_core();
 		let primitives = [
 			TypeIndex::U8,
 			TypeIndex::I8,
@@ -8191,6 +8201,15 @@ pub(super) mod tests {
 		fn core(source: &str) -> Self {
 			let mut strings = Keyword::create_interner();
 			let graph = core_source_graph(source, &mut strings);
+			Self::from_graph(graph, strings)
+		}
+
+		/// The shipped core, every file of it, as the compilation's root.
+		fn embedded_core() -> Self {
+			let mut strings = Keyword::create_interner();
+			let mut builder = vfs::CompilationUnitBuilder::new(&mut strings);
+			let core = builder.load_core();
+			let graph = builder.build(core);
 			Self::from_graph(graph, strings)
 		}
 
@@ -10187,7 +10206,6 @@ pub(super) mod tests {
 		let case = TestCase::new(indoc! {r#"
 			use core::trap as stop;
 			func trap() -> i32 { 42 }
-			package func i32_add(a: i32, b: i32) -> i32;
 			func missing();
 			import "env" as host { func trap() -> i32; }
 			trait Requirement: StackValue {
@@ -10209,15 +10227,11 @@ pub(super) mod tests {
 		));
 		assert!(matches!(
 			implementation("core::trap"),
-			FunctionImplementation::Parameter
+			FunctionImplementation::Intrinsic(Intrinsic::Trap)
 		));
 		assert!(std::ptr::eq(
 			implementation("stop"),
 			implementation("core::trap")
-		));
-		assert!(matches!(
-			implementation("i32_add"),
-			FunctionImplementation::Parameter
 		));
 		assert!(matches!(
 			implementation("missing"),
@@ -10256,7 +10270,7 @@ pub(super) mod tests {
 	}
 
 	#[test]
-	fn core_contract_binding_ignores_ordinary_function_names() {
+	fn only_marked_core_functions_are_intrinsics() {
 		let case = TestCase::core(indoc! {"
 			pub trait StackValue { type Repr; }
 			pub trait Call { type Args; type Result; }
@@ -10265,7 +10279,10 @@ pub(super) mod tests {
 			type u32;
 			enum Bool(value: u8) { False = 0, True = 1 }
 			struct Char(value: u32);
-			mod operations { pub package func trap() -> !; }
+			mod operations {
+				#[intrinsic]
+				pub func trap() -> !;
+			}
 			func f32_sqrt();
 		"});
 		case.diagnostics().assert_none();
@@ -10276,7 +10293,7 @@ pub(super) mod tests {
 		};
 		assert!(matches!(
 			case.sema.function_implementations[usize::from(trap)],
-			FunctionImplementation::Parameter
+			FunctionImplementation::Intrinsic(Intrinsic::Trap)
 		));
 		let DeclKind::Function(ordinary) =
 			case.resolve(Tier::Value, "f32_sqrt")
@@ -10292,17 +10309,10 @@ pub(super) mod tests {
 	#[test]
 	fn crate_contract_declarations_keep_signatures_without_bodies() {
 		let case = TestCase::new(indoc! {"
-			package func supplied(x: i32) -> i32;
 			package const LIMIT: i32;
 			package type Native;
 		"});
 		case.diagnostics().assert_no_errors();
-		let signature = case.function_signature("supplied");
-		assert_eq!(
-			case.sema.types.list(signature.param_types)[0],
-			TypeIndex::I32
-		);
-		assert_eq!(signature.return_type, TypeIndex::I32);
 		let DeclKind::Const(index) = case.resolve(Tier::Value, "LIMIT") else {
 			panic!("LIMIT should resolve as a constant")
 		};
@@ -18860,6 +18870,7 @@ pub(super) mod tests {
 			(
 				"dep.wx".to_string(),
 				r#"
+                pub use package as core;
                 pub trait Call { type Args; type Result; } pub trait Function: Call {}
                 pub func f() {}
                 export { missing as "run", f as "run" }

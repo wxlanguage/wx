@@ -854,6 +854,85 @@ mod tests {
 	}
 
 	#[test]
+	fn core_names_the_core_package_through_the_prelude() {
+		let mut case = TestCase::new(indoc! {"
+			type Root = core::i32;
+			mod inner { type Nested = core::i32; }
+		"});
+		case.diagnostics().assert_none();
+
+		let root = case.root_namespace();
+		let key = case.resolve(root, Tier::Type, "core::i32").expect_success();
+		let core = Namespace::Package(case.decls.namespaces.core_package());
+		assert_eq!(key.namespace, core);
+	}
+
+	#[test]
+	fn local_core_shadows_the_core_package() {
+		let mut case = TestCase::new(indoc! {"
+			type core = i32;
+			mod inner {
+			    mod core { pub struct S(); }
+			    type Local = core::S;
+			}
+		"});
+		case.diagnostics().assert_none();
+
+		let root = case.root_namespace();
+		let key = case.resolve(root, Tier::Type, "core").expect_success();
+		assert_eq!(key.namespace, root.into());
+		assert!(matches!(
+			key.symbol_kind(&case.decls),
+			DeclKind::TypeAlias(_)
+		));
+	}
+
+	#[test]
+	fn a_package_instance_reaches_a_shadowed_core() {
+		let mut case = TestCase::new(indoc! {"
+			type core = i32;
+			package \"core\" as kernel;
+			type Primitive = kernel::i32;
+		"});
+		case.diagnostics().assert_none();
+
+		let root = case.root_namespace();
+		let key = case
+			.resolve(root, Tier::Type, "kernel::i32")
+			.expect_success();
+		let core = Namespace::Package(case.decls.namespaces.core_package());
+		assert_eq!(key.namespace, core);
+	}
+
+	#[test]
+	fn only_reexported_intrinsics_are_in_the_prelude() {
+		let mut case = TestCase::new(indoc! {"
+			func f() -> i32 { core::intrinsics::i32_add(1, intrinsics::i32_sub(3, 2)) }
+		"});
+		case.diagnostics().assert_none();
+
+		let root = case.root_namespace();
+		let module = case
+			.resolve(root, Tier::Type, "core::intrinsics")
+			.expect_success();
+		let DeclKind::Module(module) = module.symbol_kind(&case.decls) else {
+			panic!("`core::intrinsics` is a module")
+		};
+		let intrinsics = Namespace::from(Scope::Module(module));
+		for path in ["intrinsics::i32_add", "core::intrinsics::i32_add"] {
+			let key = case.resolve(root, Tier::Value, path).expect_success();
+			assert_eq!(key.namespace, intrinsics, "{path}");
+		}
+		let unqualified = case.try_resolve(root, Tier::Value, "i32_add");
+		assert!(matches!(
+			unqualified.stopped_with,
+			BindingLookup::NotFound { .. }
+		));
+		let trap = case.resolve(root, Tier::Value, "trap").expect_success();
+		assert_eq!(trap.namespace, intrinsics);
+	}
+
+	#[test]
 	fn walk_path_returns_a_partial_target_while_resolve_path_requires_completion()
 	 {
 		let source = indoc! {"

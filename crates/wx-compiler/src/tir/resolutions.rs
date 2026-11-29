@@ -2309,11 +2309,10 @@ mod tests {
 		}
 		let shapes = analysis.declaration("shapes", Tier::Type);
 		let inside = first(analysis.sema.scope_entered_by(shapes).unwrap());
-		for name in ["inner", "super", "self", "package", "Bool"] {
+		for name in ["inner", "super", "self", "package", "core", "Bool"] {
 			assert!(inside.contains(&name.to_string()), "{name}: {inside:?}");
 		}
-		// `core` is bound in the package's root scope only.
-		for name in ["shapes", "core", "area"] {
+		for name in ["shapes", "area"] {
 			assert!(!inside.contains(&name.to_string()), "{name}: {inside:?}");
 		}
 	}

@@ -671,8 +671,9 @@ impl Cursor<'_> {
 			Item::Function {
 				signature, block, ..
 			} => self.function(*signature, Some(*block)),
-			Item::FunctionDeclaration { signature, .. }
-			| Item::PackageFunction { signature, .. } => self.function(*signature, None),
+			Item::FunctionDeclaration { signature, .. } => {
+				self.function(*signature, None)
+			}
 			Item::PackageConst { name, ty, .. }
 			| Item::Memory { name, size: ty, .. } => {
 				Within::Signature(Anchor::Name(name.span))

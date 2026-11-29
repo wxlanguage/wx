@@ -236,6 +236,7 @@ define_diagnostic_codes! {
 		UnreachableMatchArm => "W2114",
 		UnknownAttribute => "W2115",
 		DuplicateAttribute => "W2116",
+		IntrinsicOutsideCore => "E2117",
 	}
 }
 

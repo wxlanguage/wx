@@ -4449,7 +4449,6 @@ impl<'ctx> Parser<'ctx> {
 		match &mut item.inner {
 			Item::Function { pub_at: span, .. }
 			| Item::FunctionDeclaration { pub_at: span, .. }
-			| Item::PackageFunction { pub_at: span, .. }
 			| Item::PackageConst { pub_at: span, .. }
 			| Item::PackageType { pub_at: span, .. }
 			| Item::Global { pub_at: span, .. }
@@ -4878,33 +4877,13 @@ impl<'ctx> Parser<'ctx> {
 		})
 	}
 
-	/// `package func`, `package const`, `package type`, or a package instance.
+	/// `package const`, `package type`, or a package instance.
 	fn parse_crate_item(parser: &mut Parser) -> Result<Spanned<Item>, ()> {
 		let package_span = parser.lexer.next().span;
 		if parser.lexer.peek().inner == Token::String {
 			return Parser::parse_package_instance(parser, package_span);
 		}
 		let (item, end) = match parser.peek_keyword() {
-			Some(Keyword::Func) => {
-				let signature = parser.parse_function_signature()?;
-				let end = if parser.lexer.peek().inner == Token::OpenBrace {
-					let body = parser.parse_block()?;
-					let span = parser.ast.blocks.spans[usize::from(body)];
-					parser.report_crate_member_body(span);
-					span.end
-				} else {
-					signature.span.end
-				};
-				(
-					Item::PackageFunction {
-						pub_at: None,
-						package_at: package_span.start,
-						attributes: List::EMPTY,
-						signature: parser.ast.push_signature(signature.inner),
-					},
-					end,
-				)
-			}
 			Some(Keyword::Const) => {
 				parser.lexer.next();
 				let name = parser.expect_name(&[])?;

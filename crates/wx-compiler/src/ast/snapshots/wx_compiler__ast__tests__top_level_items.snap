@@ -38,7 +38,7 @@ expression: case.tree()
 
 (func declared (params (a heap::&[u8])) (result !))
 
-(package-func pub clz (params (value u32)) (result u32))
+(func pub clz (attr intrinsic) (params (value u32)) (result u32))
 
 (package-const SIZE (type u32))
 

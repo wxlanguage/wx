@@ -166,18 +166,6 @@ impl<'a> Printer<'a> {
 				self.ast.signature(signature),
 				None,
 			),
-			Item::PackageFunction {
-				pub_at,
-				attributes,
-				signature,
-				..
-			} => self.function(
-				"package-func",
-				pub_at,
-				attributes,
-				self.ast.signature(signature),
-				None,
-			),
 			Item::PackageConst {
 				pub_at,
 				attributes,

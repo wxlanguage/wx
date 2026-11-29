@@ -66,7 +66,7 @@ mod tests {
 					(
 						"main.wx".to_string(),
 						format!(
-							"pub func answer() -> i32 {{ core::i32_add(40, 2) }} {export}"
+							"pub func answer() -> i32 {{ core::intrinsics::i32_add(40, 2) }} {export}"
 						),
 					),
 				]),

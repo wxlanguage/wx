@@ -1131,13 +1131,6 @@ pub enum Item {
 		attributes: List<Attribute>,
 		signature: SignatureId,
 	},
-	/// A package contract member whose implementation is supplied externally.
-	PackageFunction {
-		pub_at: Option<TextOffset>,
-		package_at: TextOffset,
-		attributes: List<Attribute>,
-		signature: SignatureId,
-	},
 	PackageConst {
 		pub_at: Option<TextOffset>,
 		package_at: TextOffset,
@@ -1320,7 +1313,6 @@ impl Item {
 			Item::Global { .. }
 			| Item::Export { .. }
 			| Item::Const { .. }
-			| Item::PackageFunction { .. }
 			| Item::PackageConst { .. }
 			| Item::PackageType { .. }
 			| Item::Memory { .. }
@@ -1338,7 +1330,6 @@ impl Item {
 		match *self {
 			Item::Function { attributes, .. }
 			| Item::FunctionDeclaration { attributes, .. }
-			| Item::PackageFunction { attributes, .. }
 			| Item::PackageConst { attributes, .. }
 			| Item::PackageType { attributes, .. }
 			| Item::Trait { attributes, .. }
@@ -1367,7 +1358,6 @@ impl Item {
 		match self {
 			Item::Function { attributes, .. }
 			| Item::FunctionDeclaration { attributes, .. }
-			| Item::PackageFunction { attributes, .. }
 			| Item::PackageConst { attributes, .. }
 			| Item::PackageType { attributes, .. }
 			| Item::Trait { attributes, .. }

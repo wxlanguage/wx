@@ -2465,7 +2465,15 @@ fn use_completions(source: &str) -> Option<Vec<String>> {
 
 #[test]
 fn completion_of_a_use_path_starts_in_its_scope_and_the_prelude() {
-	let root = ["Bool", "Ordering", "core", "package", "self", "shapes"];
+	let root = [
+		"Bool",
+		"Ordering",
+		"core",
+		"intrinsics",
+		"package",
+		"self",
+		"shapes",
+	];
 	for source in [
 		"use $0;\n",
 		"use sha$0;\n",
@@ -2474,14 +2482,30 @@ fn completion_of_a_use_path_starts_in_its_scope_and_the_prelude() {
 	] {
 		assert_eq!(use_completions(source).unwrap(), root, "{source:?}");
 	}
-	// No enclosing module's names, and `core` is bound in the root only.
+	// No enclosing module's names; `core` comes from the prelude.
 	assert_eq!(
 		use_completions("mod m {\n    use $0;\n}\n").unwrap(),
-		["Bool", "Ordering", "package", "self", "super"]
+		[
+			"Bool",
+			"Ordering",
+			"core",
+			"intrinsics",
+			"package",
+			"self",
+			"super"
+		]
 	);
 	assert_eq!(
 		use_completions("import \"env\" as env {\n    use $0;\n}\n").unwrap(),
-		["Bool", "Ordering", "package", "self", "super"]
+		[
+			"Bool",
+			"Ordering",
+			"core",
+			"intrinsics",
+			"package",
+			"self",
+			"super"
+		]
 	);
 }
 

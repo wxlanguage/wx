@@ -48,7 +48,9 @@ struct DeclarationsBuilder<'ast, 'ctx> {
 	ast_nodes: Vec<AstEntry>,
 	exports: FxHashMap<SymbolU32, ExportEntrySource>,
 	import_entries: FxHashMap<ItemLoc, ImportEntry>,
-	package_contracts: Vec<PackageContract>,
+	/// Each package's `package type`/`package const` members by key,
+	/// indexed by `PackageId`, to report one key declared in two modules.
+	package_members: Vec<FxHashMap<BindingKey, PackageMember>>,
 	traits: Vec<TraitDecl>,
 	trait_impls: Vec<TraitImplDecl>,
 	inherent_impls: Vec<InherentImplDecl>,
@@ -397,8 +399,8 @@ pub enum FieldOrder {
 
 /// The attributes written on a declaration that the compiler acts on. The
 /// prescan admits only those that apply to the item they are written on,
-/// so a function's never holds `FIXED_ORDER`. An attribute is a hint to the
-/// compiler: none of them changes a type or an identity.
+/// so a function's never holds `FIXED_ORDER`. None of them changes a type or
+/// an identity.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
 pub struct Attributes(u8);
@@ -409,6 +411,9 @@ impl Attributes {
 	pub const INLINE: Self = Self(1 << 0);
 	/// `#[fixed_order]`: a struct's fields keep declaration order.
 	pub const FIXED_ORDER: Self = Self(1 << 1);
+	/// `#[intrinsic]`: a bodiless function of a core package that the
+	/// compiler implements, selected by its name. Never set outside core.
+	pub const INTRINSIC: Self = Self(1 << 2);
 
 	pub const fn empty() -> Self {
 		Self(0)
@@ -421,6 +426,10 @@ impl Attributes {
 	fn insert(&mut self, other: Self) {
 		self.0 |= other.0;
 	}
+
+	fn remove(&mut self, other: Self) {
+		self.0 &= !other.0;
+	}
 }
 
 /// An attribute the compiler knows. `#[memory_limits]` has arguments and
@@ -430,10 +439,16 @@ enum KnownAttribute {
 	Inline,
 	FixedOrder,
 	MemoryLimits,
+	Intrinsic,
 }
 
 impl KnownAttribute {
-	const ALL: [Self; 3] = [Self::Inline, Self::FixedOrder, Self::MemoryLimits];
+	const ALL: [Self; 4] = [
+		Self::Inline,
+		Self::FixedOrder,
+		Self::MemoryLimits,
+		Self::Intrinsic,
+	];
 
 	fn from_name(name: &str) -> Option<Self> {
 		Self::ALL.into_iter().find(|known| known.name() == name)
@@ -444,6 +459,7 @@ impl KnownAttribute {
 			Self::Inline => "inline",
 			Self::FixedOrder => "fixed_order",
 			Self::MemoryLimits => "memory_limits",
+			Self::Intrinsic => "intrinsic",
 		}
 	}
 
@@ -453,6 +469,7 @@ impl KnownAttribute {
 			Self::Inline => AttributeTarget::Function,
 			Self::FixedOrder => AttributeTarget::Struct,
 			Self::MemoryLimits => AttributeTarget::Memory,
+			Self::Intrinsic => AttributeTarget::FunctionDeclaration,
 		}
 	}
 
@@ -467,6 +484,7 @@ impl KnownAttribute {
 			Self::Inline => Attributes::INLINE,
 			Self::FixedOrder => Attributes::FIXED_ORDER,
 			Self::MemoryLimits => Attributes::empty(),
+			Self::Intrinsic => Attributes::INTRINSIC,
 		}
 	}
 }
@@ -476,9 +494,10 @@ impl KnownAttribute {
 enum AttributeTarget {
 	/// A function with a body: free, an impl's, or a trait's default.
 	Function,
-	/// A function declared without one: a trait's required function, a
-	/// bodiless declaration, a package contract's.
-	BodilessFunction,
+	/// A free function declared without one.
+	FunctionDeclaration,
+	/// A trait's function without a default body.
+	RequiredFunction,
 	Struct,
 	Memory,
 	Enum,
@@ -494,7 +513,8 @@ impl AttributeTarget {
 	fn description(self) -> &'static str {
 		match self {
 			Self::Function => "a function with a body",
-			Self::BodilessFunction => "a function without a body",
+			Self::FunctionDeclaration => "a function without a body",
+			Self::RequiredFunction => "a trait's required function",
 			Self::Struct => "a struct",
 			Self::Memory => "a memory",
 			Self::Enum => "an enum",
@@ -513,9 +533,8 @@ impl AttributeTarget {
 			ast::Item::Function { attributes, .. } => {
 				(Self::Function, *attributes)
 			}
-			ast::Item::FunctionDeclaration { attributes, .. }
-			| ast::Item::PackageFunction { attributes, .. } => {
-				(Self::BodilessFunction, *attributes)
+			ast::Item::FunctionDeclaration { attributes, .. } => {
+				(Self::FunctionDeclaration, *attributes)
 			}
 			ast::Item::Struct { attributes, .. } => (Self::Struct, *attributes),
 			ast::Item::Memory { attributes, .. } => (Self::Memory, *attributes),
@@ -558,7 +577,7 @@ impl AttributeTarget {
 				attributes,
 				body: None,
 				..
-			} => (Self::BodilessFunction, *attributes),
+			} => (Self::RequiredFunction, *attributes),
 			ast::TraitItem::Const { attributes, .. } => {
 				(Self::Constant, *attributes)
 			}
@@ -1189,26 +1208,12 @@ pub struct ExportEntrySource {
 	pub external_span: SourceSpan,
 }
 
-/// One package's externally supplied declarations, independent of the
-/// modules in which their names are visible. A free function claims both
-/// tiers, as it does in its module's ordinary symbol table.
-#[derive(Default)]
-pub(super) struct PackageContract {
-	pub(super) members: FxHashMap<BindingKey, PackageMember>,
-}
-
+/// Where a package member is declared. Members are one package-wide
+/// namespace, whichever module declares them.
 #[derive(Clone, Copy)]
-pub(super) struct PackageMember {
-	pub(super) item: PackageMemberItem,
-	pub(super) namespace: Scope,
-	pub(super) source: SourceSpan,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum PackageMemberItem {
-	Function(FunctionIdx),
-	Constant(ConstIdx),
-	Type(TypeAliasIdx),
+struct PackageMember {
+	namespace: Scope,
+	source: SourceSpan,
 }
 
 #[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
@@ -1225,9 +1230,6 @@ pub struct Declarations {
 	/// The entry each host-imported declaration is written in, by its row.
 	#[cfg_attr(any(debug_assertions, test), serde(skip))]
 	pub(super) import_entries: FxHashMap<ItemLoc, ImportEntry>,
-	/// Package-level contract keys, indexed by `PackageId`.
-	#[cfg_attr(any(debug_assertions, test), serde(skip))]
-	pub(super) package_contracts: Vec<PackageContract>,
 	pub traits: Vec<TraitDecl>,
 	pub trait_impls: Vec<TraitImplDecl>,
 	pub inherent_impls: Vec<InherentImplDecl>,
@@ -2773,18 +2775,11 @@ impl Declarations {
 		self.item(index.loc(self)).name
 	}
 
-	/// Whether `function` is one of core's package functions, which the
-	/// compiler fulfils as core's instantiator (`transmute`, the intrinsics).
-	pub fn is_core_package_function(&self, function: FunctionIdx) -> bool {
-		// Only a package function enters a contract, so core's entry under
-		// this function's name being this function makes it one.
-		let name = BindingKey::value(self.name(function).inner);
-		self.package_contracts[self.namespaces.core_package().as_usize()]
-			.members
-			.get(&name)
-			.is_some_and(|member| {
-				member.item == PackageMemberItem::Function(function)
-			})
+	/// Whether the compiler implements `function` (`#[intrinsic]`).
+	pub fn is_intrinsic(&self, function: FunctionIdx) -> bool {
+		self.functions[usize::from(function)]
+			.attributes
+			.contains(Attributes::INTRINSIC)
 	}
 
 	/// Returns the registry alongside `ast_nodes` — every top-level item in
@@ -2867,23 +2862,6 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				);
 			}
 
-			// The core is implicit in every package but its own provider.
-			// Every other dependency is named by a package instance, bound when
-			// that item is scanned.
-			if package.id != core_package {
-				let core = strings.get_or_intern("core");
-				symbols.bindings.insert(
-					BindingKey::ty(core),
-					Binding::definition(
-						ItemLoc::new(
-							Namespace::Package(core_package),
-							DeclIdx::SELF,
-						),
-						Visibility::Public,
-					),
-				);
-			}
-
 			namespaces.packages.push(ScopeTable {
 				symbols,
 				parent: None,
@@ -2921,9 +2899,9 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 			ast_nodes: Vec::new(),
 			exports: FxHashMap::default(),
 			import_entries: FxHashMap::default(),
-			package_contracts: packages
+			package_members: packages
 				.iter()
-				.map(|_| PackageContract::default())
+				.map(|_| FxHashMap::default())
 				.collect(),
 			intrinsics: IntrinsicDefs::default(),
 			pending_named_imports: FxHashMap::default(),
@@ -2979,7 +2957,6 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 			imports: builder.imports,
 			exports: builder.exports,
 			import_entries: builder.import_entries,
-			package_contracts: builder.package_contracts,
 			traits: builder.traits,
 			trait_impls: builder.trait_impls,
 			inherent_impls: builder.inherent_impls,
@@ -3351,6 +3328,33 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 		flags
 	}
 
+	fn report_intrinsic_outside_core(
+		&mut self,
+		file_id: FileId,
+		attributes: ast::List<ast::Attribute>,
+	) {
+		let span = self
+			.ast(file_id)
+			.list(attributes)
+			.iter()
+			.find(|attribute| {
+				self.strings.resolve(attribute.name.inner)
+					== Some(KnownAttribute::Intrinsic.name())
+			})
+			.expect("the flag comes from a written `#[intrinsic]`")
+			.name
+			.span;
+		self.diagnostics.push(
+			Diagnostic::error()
+				.with_code(DiagnosticCode::IntrinsicOutsideCore.code())
+				.with_message(
+					"`#[intrinsic]` can only be written in a core package",
+				)
+				.with_label(SourceSpan::new(file_id, span).primary_label())
+				.with_note("the compiler implements only core's intrinsics"),
+		);
+	}
+
 	/// What a memory's `#[memory_limits]` says: the first one with an
 	/// argument list (`scan_attributes` reports any other). An argument
 	/// that says nothing (an unknown name, a name written twice, a value
@@ -3614,29 +3618,15 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 		file_id: FileId,
 		namespace: Scope,
 		name: Spanned<SymbolU32>,
-		item: PackageMemberItem,
-		keys: &[BindingKey],
+		key: BindingKey,
 	) {
 		let package = self.namespaces.scope(namespace).package_id;
 		let source = SourceSpan::new(file_id, name.span);
-		let member = PackageMember {
-			item,
-			namespace,
-			source,
-		};
-		let mut reported = Vec::new();
-		for &key in keys {
-			let previous = self.package_contracts[package.as_usize()]
-				.members
-				.get(&key)
-				.copied();
-			if let Some(previous) = previous {
-				// The ordinary namespace already reports same-module collisions.
-				// A function claims two keys, but one conflicting declaration
-				// should receive only one package-level diagnostic.
-				if previous.namespace != namespace
-					&& !reported.contains(&previous.source)
-				{
+		let members = &mut self.package_members[package.as_usize()];
+		match members.get(&key) {
+			// The ordinary namespace already reports same-module collisions.
+			Some(previous) => {
+				if previous.namespace != namespace {
 					self.diagnostics.push(
 						DuplicateDefinitionDiagnostic {
 							strings: self.strings,
@@ -3645,12 +3635,10 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 						}
 						.report(),
 					);
-					reported.push(previous.source);
 				}
-			} else {
-				self.package_contracts[package.as_usize()]
-					.members
-					.insert(key, member);
+			}
+			None => {
+				members.insert(key, PackageMember { namespace, source });
 			}
 		}
 	}
@@ -3893,8 +3881,17 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 		let ast = self.ast(file_id);
 		let item = &ast.item(id);
 		let attributes = match AttributeTarget::of_item(item) {
-			Some((target, attributes)) => {
-				self.scan_attributes(file_id, target, attributes)
+			Some((target, written)) => {
+				let mut attributes =
+					self.scan_attributes(file_id, target, written);
+				if attributes.contains(Attributes::INTRINSIC)
+					&& self.namespaces.scope(namespace).package_id
+						!= self.namespaces.core_package()
+				{
+					self.report_intrinsic_outside_core(file_id, written);
+					attributes.remove(Attributes::INTRINSIC);
+				}
+				attributes
 			}
 			None => Attributes::empty(),
 		};
@@ -3903,9 +3900,6 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				signature, pub_at, ..
 			}
 			| ast::Item::FunctionDeclaration {
-				signature, pub_at, ..
-			}
-			| ast::Item::PackageFunction {
 				signature, pub_at, ..
 			} => {
 				let signature = ast.signature(*signature);
@@ -3947,18 +3941,6 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					function_impls,
 					attributes,
 				});
-				if matches!(item, ast::Item::PackageFunction { .. }) {
-					self.record_crate_member(
-						file_id,
-						namespace,
-						signature.name,
-						PackageMemberItem::Function(func_index),
-						&[
-							BindingKey::ty(signature.name.inner),
-							BindingKey::value(signature.name.inner),
-						],
-					);
-				}
 				self.ast_nodes.push(AstEntry {
 					file_id,
 					namespace,
@@ -4229,8 +4211,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 						file_id,
 						namespace,
 						*name,
-						PackageMemberItem::Type(type_alias_index),
-						&[BindingKey::ty(name.inner)],
+						BindingKey::ty(name.inner),
 					);
 				}
 				self.ast_nodes.push(AstEntry {
@@ -4312,8 +4293,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 						file_id,
 						namespace,
 						*name,
-						PackageMemberItem::Constant(const_index),
-						&[BindingKey::value(name.inner)],
+						BindingKey::value(name.inner),
 					);
 				}
 				self.ast_nodes.push(AstEntry {
@@ -5667,33 +5647,12 @@ mod tests {
 	use crate::vfs;
 
 	#[test]
-	fn crate_contract_records_binding_tiers_across_modules() {
+	fn package_members_of_different_tiers_share_a_name_across_modules() {
 		let case = TestCase::new(indoc! {"
-			mod first {
-				pub package type Shared;
-				pub package func compute(x: i32) -> i32;
-			}
-			mod second {
-				package const Shared: i32;
-			}
+			mod first { pub package type Shared; }
+			mod second { package const Shared: i32; }
 		"});
 		case.diagnostics().assert_none();
-		let contract =
-			&case.decls.package_contracts[case.graph.root_package.as_usize()];
-		let shared = case.strings.get("Shared").unwrap();
-		let compute = case.strings.get("compute").unwrap();
-		assert!(matches!(
-			contract.members[&BindingKey::ty(shared)].item,
-			PackageMemberItem::Type(_)
-		));
-		assert!(matches!(
-			contract.members[&BindingKey::value(shared)].item,
-			PackageMemberItem::Constant(_)
-		));
-		let ty = contract.members[&BindingKey::ty(compute)];
-		let value = contract.members[&BindingKey::value(compute)];
-		assert!(matches!(ty.item, PackageMemberItem::Function(_)));
-		assert_eq!(ty.source, value.source);
 	}
 
 	#[test]
@@ -8350,12 +8309,48 @@ mod inner {
 			DiagnosticCode::MisplacedAttribute,
 		]);
 		case.diagnostics().assert_error_saying(
-			"`#[inline]` cannot be written on a function without a body",
+			"`#[inline]` cannot be written on a trait's required function",
 		);
 		case.diagnostics()
 			.assert_error_saying("`#[fixed_order]` applies only to a struct");
 		assert_eq!(function_attributes(&case, "f"), Attributes::empty());
 		assert_eq!(function_attributes(&case, "required"), Attributes::empty());
+	}
+
+	#[test]
+	fn intrinsic_is_rejected_outside_a_core_package() {
+		let case = TestCase::new(indoc! {"
+			#[intrinsic]
+			pub func add_words(a: i32, b: i32) -> i32;
+		"});
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::IntrinsicOutsideCore]);
+		assert_eq!(
+			function_attributes(&case, "add_words"),
+			Attributes::empty()
+		);
+	}
+
+	#[test]
+	fn intrinsic_applies_only_to_a_function_without_a_body() {
+		let case = TestCase::new(indoc! {"
+			#[intrinsic]
+			func defined() {}
+			trait T {
+				#[intrinsic]
+				func required(self: Self);
+			}
+		"});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::MisplacedAttribute,
+			DiagnosticCode::MisplacedAttribute,
+		]);
+		case.diagnostics().assert_error_saying(
+			"`#[intrinsic]` cannot be written on a function with a body",
+		);
+		case.diagnostics().assert_error_saying(
+			"`#[intrinsic]` cannot be written on a trait's required function",
+		);
 	}
 
 	#[test]
