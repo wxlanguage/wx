@@ -21,7 +21,7 @@ use super::decls::{BindingKey, DeclKind, Declarations, Tier, TraitIdx};
 use super::eval::const_param_bits;
 use super::impls::ImplTarget;
 use super::members::{MemberLookup, report_no_such_type_member};
-use super::obligations::{BoundRequirements, ConstantPosition, TypeObligation};
+use super::obligations::{BoundRequirements, TypeObligation};
 use super::signatures::{LexicalScope, Semantics};
 use super::solver::{
 	NormalizationDepth, RewriteFlags, SolverError, Subjects, UnsatisfiedClause,
@@ -186,9 +186,9 @@ impl Semantics {
 					if ty != TypeIndex::ERROR {
 						obligations.push(TypeObligation::ConstantType {
 							frame: scope.generic_frame,
-							length: *arg,
+							constant: *arg,
 							expected: ty,
-							position: ConstantPosition::Argument { param },
+							param,
 							reference: site,
 						});
 					}
@@ -304,9 +304,9 @@ impl Semantics {
 				_ => {
 					obligations.push(TypeObligation::ConstantType {
 						frame: scope.generic_frame,
-						length: *arg,
+						constant: *arg,
 						expected: ty,
-						position: ConstantPosition::Argument { param },
+						param,
 						reference: site,
 					});
 					return true;

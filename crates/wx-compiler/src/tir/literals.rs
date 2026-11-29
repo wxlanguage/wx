@@ -589,7 +589,7 @@ impl Semantics {
 
 	/// Whether being representable as `assumed` implies being representable as
 	/// `target`.
-	fn representable_implies(
+	pub(super) fn representable_implies(
 		&self,
 		env: AssumptionEnvIdx,
 		assumed: TypeIndex,

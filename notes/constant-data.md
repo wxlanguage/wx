@@ -114,8 +114,8 @@ Value { bits: u64 },                        // one scalar, inline
 Aggregate { ty: TypeIndex, data: ConstDataIdx },
 ```
 
-- One scalar is always `Value`, read by the position it fills: a count, or a
-  scalar constant argument. Counts and scalar arguments, the common case,
+- One scalar is always `Value`, read by the position it fills: an array
+  length, or a scalar constant argument. Lengths and scalar arguments, the common case,
   never touch the store.
 - Zero or several scalars are `Aggregate`, a value of `ty`; a zero-sized one
   is `Aggregate { ty, EMPTY }`. `ty` makes it self-describing: `A(1, 0)` and
@@ -157,8 +157,8 @@ Aggregate { ty: TypeIndex, data: ConstDataIdx },
 
 ## Order
 
-1. Counts: `ConstantFits` and the structural length checks
-   (`notes/constant-parameters.md`, "Counts").
+1. Lengths: `LengthFits` and the length checks on every array type (done,
+   `notes/constant-parameters.md`, "Lengths").
 2. The store: canonical encoding, blobs with relocations; move evaluator
    allocations and `StaticData` onto it.
 3. `Type::Aggregate`, and aggregate and pointer constant parameters.

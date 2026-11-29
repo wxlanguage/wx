@@ -1,7 +1,7 @@
 # Constant parameters
 
 Status: designed 2026-11-29. Scalar parameters (integers, `Bool`, `Char`)
-implemented; counts, aggregates and floats planned below.
+and array lengths implemented; aggregates and floats planned below.
 
 `func f<const N: u32>(..)`, `struct Buf<const N: u32>(..)`: a generic
 parameter that is a value. Packages reuse them for `package const`
@@ -14,10 +14,9 @@ type, except that its value comes from the argument. Everything else follows
 from existing behaviour of named constants:
 
 - In a body, `N` is a value of its declared type (`x * N`, `if (FLAG)`).
-- As an array length it must match the memory's `Size`, like a typed named
-  constant: `const N: u32` is a length in a `u32` memory, an E2002 mismatch
-  in a `u64` one. This is the current rule for every typed constant; "Counts"
-  below plans to replace it.
+- As an array length it is checked through its type ("Lengths"): every value
+  of its type must fit the length's range, so `const N: u32` is a length in
+  any memory, `const N: u64` only in a `u64` one, and `const N: i32` in none.
 - An argument is checked at the instantiation site, as a literal is against
   the declared type.
 
@@ -57,13 +56,14 @@ from existing behaviour of named constants:
 The integer primitives, `Bool` and `Char`. Planned: every type whose values
 have one canonical encoding (see "Aggregates").
 
-## Planned: counts
+## Lengths
 
-Found while implementing (2026-11-29): only the written form `M::&[T; N]`
-checks its length. An unplaced length is never checked, and neither is one
-reached through an alias, a nested array or a generic argument:
+Implemented 2026-11-29. Found while implementing constant parameters: only
+the written form `M::&[T; N]` checked its length. An unplaced length was never
+checked, and neither was one reached through an alias, a nested array or a
+generic argument:
 
-| Written | Today |
+| Written | Before |
 |---|---|
 | `const A: [u8; FLAG] = [1]`, `FLAG: Bool = True` | accepted, `True` read as 1 |
 | `[u8; C]`, `C: Char = 'a'` | length 97 |
@@ -73,42 +73,72 @@ reached through an alias, a nested array or a generic argument:
 | `wide::&[[u8; FLAG]; 2]`, `Wrap<[u8; TYPED]>` with `Wrap<T>(p: wide::&T)` | accepted |
 | `heap::&[u8; -2]` | E2002 "an array's length is an integer" (wrong wording) |
 
-The model: an array length is a count. In a count position an integer
-constant's type is erased and what is known about its value is kept as a
-refinement: the exact value when it is known (a literal, an evaluated
-constant), else its type's range (a `const N: u32` parameter, a `T::LEN`
-under `where { const LEN: u8 }`). `Bool` and `Char` are never counts. Each
-count position needs a range:
+The model: an array's length is a non-negative integer with no type of its
+own, held by a range:
 
 - an unplaced `[T; N]`: representable as `u64`, the largest `Size`;
 - a placed `M::&[T; N]`: representable as `M::Size`, every `PointerSize`
   member when `M` is abstract.
 
-The check is containment: a known value is in the range, an unknown one's
-type range is inside it (`representable_implies`). So `const N: u32` is a
-length in any memory, `const N: u64` only in a `u64` one, and `const N: i32`
-nowhere, all decided in the generic body. Value positions keep exact typing:
-`local x: u64 = TYPED` and a `u32` constant given to `const N: u64` stay
-mismatches; only untyped constants coerce there.
+What is checked against that range depends on what the constant promises:
+
+| Length | Checked | Its contract |
+|---|---|---|
+| literal | its value | the value |
+| untyped constant (`const X: const_int`) | its value | the value |
+| typed constant (`const N: u32 = 4`) | every value of its type | the type |
+| constant parameter (`const N: u32`) | every value of its type | the type |
+| typed trait constant (`T::SIZE: u32`) | every value of its type | the type |
+| untyped trait constant over an abstract `Self` | its representability clause (`T: Array where { const LEN: u32 }`) | the clause |
+| `Bool`, `Char` | never a length | |
+
+A typed constant's type is its contract. Checking its value instead would
+let a use depend on it: with `pub const LIMIT: u64 = 2` in a package and
+`narrow::&[u8; LIMIT]` in a dependent, raising `LIMIT` within `u64` would
+break the dependent far from the edit. Checked through its type, a constant's
+value can change freely within its type; changing the type is the breaking
+change, reported at each use, and a value that outgrows the type is reported
+at the definition only. An untyped constant is the opposite choice: its value
+is its interface, inlined like a literal.
+
+So `TYPED: u32` is a length in a `u64` memory (widening holds for every
+value), while `SMALL: u64 = 2` is not one in a `u32` memory, whatever its
+value. Value positions keep exact typing: `local x: u64 = TYPED` and a `u32`
+constant given to `const N: u64` stay mismatches; only untyped constants
+coerce there.
 
 Implementation:
 
-- One obligation, `ConstantFits { frame, constant, expected, reference }`,
-  replaces `ConstantRepresentable`, `ConstantType` and `ConstantPosition`,
-  with one message ("expected `u64`, but `N` is a `u32`").
-- It reads a named constant before normalization, from its own
-  representation: an untyped one's `Exact(i128)`, a typed one's scalar
-  decoded through its `Primitive`. A constant normalizes to its scalar's raw
-  bits (`Type::Value` has no sign), which is how `[u8; NEG]` becomes
-  4294967295 today.
-- The checks run on resolved types, at every `Type::Array` and every pointer
-  to an array, so aliases, nested arrays and substituted arguments are
-  covered, not on the written syntax (`length_representable`).
+- A length and an argument are two operations: a length is checked against
+  a range, an argument keeps exact typing. So two obligations, each with one
+  meaning, replace `ConstantRepresentable`, the old `ConstantType` and
+  `ConstantPosition`:
+  - `LengthFits { length, size }`: a `Value`, a `ConstRef` or a constant
+    parameter fits `size` (`u64`, or a memory's `Size`), by the table above;
+  - `ConstantType { constant, expected, param }`: a named constant given for
+    a constant parameter has exactly its type, or is untyped and fits it.
+- An untyped constant is read from its own value, `Exact(i128)`, never from
+  a type's bits: a constant normalizes to its scalar's raw bits (`Type::Value`
+  has no sign), which is how `[u8; NEG]` became 4294967295.
+- Every array type records its length: `u64` for one in no memory, the
+  memory's `Size` for one a pointer holds, written there or through an alias
+  (`resolve_array_type`, `record_length`). A placed repeat's typed count is
+  checked the same way (`settle_repeat_length`); an untyped one takes `Size`
+  as its type.
+- An array literal's length is compared with the array's value through
+  `known_length`, which reads a typed constant's scalar through its
+  `Primitive` (`ConstScalar::exact_integer`), so a length already reported
+  gives no second error.
 - A literal constant argument stays an immediate check where it meets its
   parameter: only there are its sign and its parameter's type both known.
 
-A typed parameter is an untyped count with a built-in refinement, so the open
-question below reduces to how an untyped parameter states its refinement.
+Open: a pointer type made by substitution is not checked again. With
+`struct Wrap<T>(p: narrow::&T)`, `Wrap<[u8; BIG]>` checks `BIG` only in no
+memory (`u64`), not against `narrow`'s `Size`. Checking it needs the field
+types of a use, substituted, or a check where the instance is laid out.
+
+A typed parameter is an untyped length with a built-in range, so the open
+question below reduces to how an untyped parameter states its range.
 
 ## Planned: aggregates
 

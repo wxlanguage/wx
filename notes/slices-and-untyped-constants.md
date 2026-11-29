@@ -491,21 +491,22 @@ What the trait does not change yet:
 A length (`Type::Value { bits }`) is a natural number. It has no type of its
 own:
 
-- `[T; N]` is well-formed for any `N`.
-- `M::&[T; N]` is well-formed only when `N` fits `M::Size`: `CheckConstantRepresentable`
-  is recorded by the pointer, not the array (`length_representable`), a concrete
-  `Size`'s range (E2005), or every member of the typesets an abstract `Size`
-  is bounded by (`PointerSize`, so `u32`; E2033). It may later tighten to
-  `<[T; N] as Sized>::SIZE`, the real addressing limit. A pointer type made by
-  substitution (`M::&S` with `S = [u8; N]`) is not checked again: see the
+- A length is a non-negative integer with no type of its own, checked
+  against a range wherever it is written (`TypeObligation::LengthFits`,
+  `notes/constant-parameters.md`, "Lengths"): a literal's or an untyped
+  constant's value, a typed constant's or a constant parameter's type.
+- `[T; N]` in no memory: `N` is representable as `u64`. `Bool`, `Char` and
+  negative values are no lengths.
+- `M::&[T; N]`: `N` is representable as `M::Size`, a concrete `Size`'s range
+  (E2005) or every member of the typesets an abstract `Size` is bounded by
+  (`PointerSize`, so `u32`; E2033). Checked for the array a pointer holds
+  written there or through an alias. It may later tighten to
+  `<[T; N] as Sized>::SIZE`, the real addressing limit. A pointer type made
+  by substitution (`M::&S` with `S = [u8; N]`) is not checked again: see the
   open point under "Representability clauses".
 - At runtime a count is only ever read through a pointer, where it has the
   type `M::Size`: `len<M>(self: M::&Self) -> M::Size` returns the fat
   pointer's length or `N`.
-- A constant named as a length must have the pointer's `Size` as its type, or
-  be an untyped `const_int` count that fits it (`CheckConstantType`, also
-  recorded by the pointer). A bare array type's constant length is not
-  checked for its type yet.
 
 ## The slice traits
 
@@ -697,10 +698,11 @@ func f<T: Array where { const LEN: u8 }>() -> u8 { T::LEN }  // fine
   the declared type; no clause is built.
 - `const LEN = 4` (a value, rustc's `ConstEquate`) is parsed and reported
   unsupported (E2085).
-- Open: a pointer to an abstract count, `M::&[u8; T::LEN]`, needs `T::LEN`
-  representable as `M::Size` for well-formedness. Either the signature writes
-  the clause, or the obligation is proved where the signature is
-  instantiated, as `M::&S` with `S: Array` already has to work.
+- A pointer to an abstract length, `M::&[u8; T::LEN]`, needs `T::LEN`
+  representable as `M::Size`: the signature writes the clause
+  (`T: Array where { const LEN: u32 }`), decided 2026-11-29
+  (`notes/constant-parameters.md`, "Lengths"). `M::&S` with `S: Array` made by
+  substitution is still not checked again.
 
 ## Sized
 

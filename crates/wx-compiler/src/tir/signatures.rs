@@ -59,7 +59,7 @@ use super::members::{
 	TypeProjectionTarget, report_ambiguous_type_member,
 };
 use super::numbers::NumberStorage;
-use super::obligations::{BoundRequirements, ConstantPosition, TypeObligation};
+use super::obligations::{BoundRequirements, TypeObligation};
 use super::operators::OperatorTraits;
 use super::paths::PathResolver;
 use super::resolutions::{NameResolutions, Reference, Site};
@@ -1410,56 +1410,24 @@ impl Semantics {
 		);
 	}
 
-	/// A pointer into `memory` holds the array whose `length` is written at
-	/// `site`, so the length is held as the memory's `Size`: a value must be it
-	/// (`TypeObligation::ConstantRepresentable`), and a constant must have it as its type
-	/// or be an untyped count representable as it (`TypeObligation::ConstantType`).
-	fn length_representable(
-		&mut self,
+	/// The array `length` written at `site` is a non-negative integer `size`
+	/// holds (`TypeObligation::LengthFits`): `u64` for an array in no memory, its
+	/// memory's `Size` for one a pointer holds. Nothing for `_` or a length
+	/// already reported.
+	fn record_length(
 		obligations: &mut Vec<TypeObligation>,
 		scope: LexicalScope,
-		memory: TypeIndex,
+		size: TypeIndex,
 		length: TypeIndex,
 		site: SourceSpan,
 	) {
-		// Without a `Memory` there is no `Size`, and its absence is reported
-		// where the memory is declared.
-		let Some(size) = self.memory_size(memory) else {
-			return;
-		};
-		match *self.types.resolve(length) {
-			Type::Value { bits } => {
-				obligations.push(TypeObligation::ConstantRepresentable {
-					frame: scope.generic_frame,
-					ty: size,
-					bits,
-					reference: site,
-				});
-			}
-			Type::ConstRef { .. } => {
-				obligations.push(TypeObligation::ConstantType {
-					frame: scope.generic_frame,
-					length,
-					expected: size,
-					position: ConstantPosition::Length,
-					reference: site,
-				});
-			}
-			Type::GenericParam { .. }
-				if self
-					.generic_frames
-					.const_param_type(&self.types, length)
-					.is_some() =>
-			{
-				obligations.push(TypeObligation::ConstantType {
-					frame: scope.generic_frame,
-					length,
-					expected: size,
-					position: ConstantPosition::Length,
-					reference: site,
-				});
-			}
-			_ => {}
+		if length != TypeIndex::INFER && length != TypeIndex::ERROR {
+			obligations.push(TypeObligation::LengthFits {
+				frame: scope.generic_frame,
+				length,
+				size,
+				reference: site,
+			});
 		}
 	}
 
@@ -4399,7 +4367,33 @@ impl<'ast> SemanticsBuilder<'ast> {
 		sema.types.intern(Type::Value { bits })
 	}
 
-	/// An array's length, as written: a count, which is a `Value`, a constant
+	/// `[element; length]`, its length's count not checked: the caller knows
+	/// what holds it.
+	fn resolve_array_type(
+		&mut self,
+		sema: &mut Semantics,
+		obligations: &mut Vec<TypeObligation>,
+		scope: LexicalScope,
+		element: ast::TypeId,
+		length: ast::ConstId,
+		infer_policy: InferPolicy,
+	) -> TypeIndex {
+		let of = self.resolve_type_expression(
+			sema,
+			obligations,
+			scope,
+			element,
+			infer_policy,
+		);
+		let length =
+			self.array_length(sema, obligations, scope, length, infer_policy);
+		if length == TypeIndex::ERROR {
+			return TypeIndex::ERROR;
+		}
+		sema.types.intern(Type::Array { of, length })
+	}
+
+	/// An array's length, as written: a `Value`, a constant
 	/// named by a path (`Type::ConstRef`), or `Infer` for `_`. It has no type
 	/// until a pointer holds the array (`length_representable`).
 	fn array_length(
@@ -4424,6 +4418,12 @@ impl<'ast> SemanticsBuilder<'ast> {
 					report_infer_in_signature(scope.file_id, site.span, kind)
 				}
 			},
+			ast::ConstArgument::Literal(ast::Literal::NegInt(_)) => {
+				Diagnostic::error()
+					.with_code(DiagnosticCode::IntegerLiteralOutOfRange.code())
+					.with_message("an array's length is never negative")
+					.with_label(site.primary_label())
+			}
 			ast::ConstArgument::Literal(_) => Diagnostic::error()
 				.with_code(DiagnosticCode::TypeMistmatch.code())
 				.with_message("an array's length is an integer")
@@ -5527,13 +5527,28 @@ impl<'ast> SemanticsBuilder<'ast> {
 				memory,
 				inner,
 			} => {
-				let to = self.resolve_type_expression(
-					sema,
-					obligations,
-					scope,
-					inner,
-					infer_policy,
-				);
+				// An array written here is checked against the memory's `Size`
+				// below, which implies it is a non-negative integer.
+				let to = match ast.ty(inner) {
+					ast::TypeExpression::Array {
+						inner: element,
+						length,
+					} => self.resolve_array_type(
+						sema,
+						obligations,
+						scope,
+						element,
+						length,
+						infer_policy,
+					),
+					_ => self.resolve_type_expression(
+						sema,
+						obligations,
+						scope,
+						inner,
+						infer_policy,
+					),
+				};
 				let Ok(memory) = self.resolve_pointer_memory(
 					sema,
 					obligations,
@@ -5544,19 +5559,24 @@ impl<'ast> SemanticsBuilder<'ast> {
 				) else {
 					return TypeIndex::ERROR;
 				};
-				// The length of an array it points at is held as the memory's
-				// `Size`, which must represent it.
-				if let ast::TypeExpression::Array {
-					length: written, ..
-				} = ast.ty(inner)
-					&& let Type::Array { length, .. } = *sema.types.resolve(to)
+				// The length of an array it points at, written here or through
+				// an alias, is held as the memory's `Size`. Without a `Memory`
+				// there is no `Size`, reported where the memory is declared.
+				if let Type::Array { length, .. } = *sema.types.resolve(to)
+					&& let Some(size) = sema.memory_size(memory)
 				{
-					sema.length_representable(
+					let site = match ast.ty(inner) {
+						ast::TypeExpression::Array { length, .. } => {
+							ast.const_span(length)
+						}
+						_ => ast.type_span(inner),
+					};
+					Semantics::record_length(
 						obligations,
 						scope,
-						memory,
+						size,
 						length,
-						SourceSpan::new(scope.file_id, ast.const_span(written)),
+						SourceSpan::new(scope.file_id, site),
 					);
 				}
 				sema.types.intern(Type::Pointer {
@@ -5575,25 +5595,28 @@ impl<'ast> SemanticsBuilder<'ast> {
 				);
 				sema.types.intern(Type::Slice { of })
 			}
+			// In no memory: its length is one some memory can hold.
 			ast::TypeExpression::Array { inner, length } => {
-				let of = self.resolve_type_expression(
+				let ty = self.resolve_array_type(
 					sema,
 					obligations,
 					scope,
 					inner,
-					infer_policy,
-				);
-				let length = self.array_length(
-					sema,
-					obligations,
-					scope,
 					length,
 					infer_policy,
 				);
-				if length == TypeIndex::ERROR {
-					return TypeIndex::ERROR;
+				if let Type::Array { length: count, .. } =
+					*sema.types.resolve(ty)
+				{
+					Semantics::record_length(
+						obligations,
+						scope,
+						TypeIndex::U64,
+						count,
+						SourceSpan::new(scope.file_id, ast.const_span(length)),
+					);
 				}
-				sema.types.intern(Type::Array { of, length })
+				ty
 			}
 			ast::TypeExpression::Tuple { elements } => {
 				let mut elems: Vec<TypeIndex> =

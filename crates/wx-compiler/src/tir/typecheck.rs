@@ -59,7 +59,7 @@ use super::literals::{
 };
 use super::members::{TraitImplLookup, TraitMemberSelection};
 use super::numbers::NumberError;
-use super::obligations::BoundRequirements;
+use super::obligations::{BoundRequirements, TypeObligation};
 use super::operators::{
 	OperatorMethod, is_comparison, is_primitive_binary, is_primitive_unary,
 };
@@ -1015,6 +1015,8 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 				constant,
 				type_args,
 			} if type_args.is_empty() => self.sema.types.intern_const_ref(constant, &[]),
+			// Its instance's argument, as a length in a type.
+			ExprKind::ConstParam { param } => param,
 			// An impl's constant may depend on the impl's arguments, which
 			// evaluation does not substitute (yet).
 			ExprKind::Const { .. } | ExprKind::AbstractConst { .. } => {
@@ -2981,8 +2983,8 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			ExprKind::ArrayRepeat { value, count } => {
 				self.settle(value, parts.of);
 				if let (Some(count), Some(memory)) = (count, parts.memory) {
-					let length_type = self.memory_size(memory);
-					self.settle(count, length_type);
+					let size = self.memory_size(memory);
+					self.settle_repeat_length(count, size);
 				}
 				// `[value; _]` is as long as the array it becomes.
 				if count.is_none() {
@@ -3000,6 +3002,36 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			_ => unreachable!("only static data is coerced as static data"),
 		}
 		self.set_static_type(expr, target, parts, length);
+	}
+
+	/// A placed repeat's count is a length its memory's `Size` holds. An
+	/// untyped one (a literal) takes `Size` as its type; a typed constant or a
+	/// constant parameter keeps its own, checked through it
+	/// (`TypeObligation::LengthFits`).
+	fn settle_repeat_length(&mut self, count: ExprIdx, size: TypeIndex) {
+		let length = match self.body.kind(count) {
+			ExprKind::Const {
+				constant,
+				type_args,
+			} if type_args.is_empty()
+				&& !self.sema.constants[usize::from(constant)]
+					.ty
+					.is_const_kind() =>
+			{
+				self.sema.types.intern_const_ref(constant, &[])
+			}
+			ExprKind::ConstParam { param } => param,
+			_ => return self.settle(count, size),
+		};
+		self.obligations.types.push(TypeObligation::LengthFits {
+			frame: self.scope.generic_frame,
+			length,
+			size,
+			reference: SourceSpan::new(
+				self.scope.file_id,
+				self.body.span(count),
+			),
+		});
 	}
 
 	/// Places the constant `expr` names, which holds data in no memory (an
@@ -5563,6 +5595,7 @@ mod tests {
 				func too_long() -> heap::&[u8; 2] { [1, 2, 3] }
 				func repeat_too_long() -> heap::&[u8; 2] { [0; 3] }
 				func element() -> heap::&[u8] { [True] }
+				// A typed count is checked through its type: `u64` is too wide.
 				func count_type() -> heap::&[u8; 2] { [0; LONG] }
 				func computed(n: u32) -> heap::&[u8; 2] { [0; n] }
 				func computed_slice(n: u32) -> heap::&[u8] { [0; n] }
@@ -5575,7 +5608,7 @@ mod tests {
 			DiagnosticCode::ArraySizeMismatch,
 			DiagnosticCode::ArraySizeMismatch,
 			DiagnosticCode::TypeMistmatch,
-			DiagnosticCode::TypeMistmatch,
+			DiagnosticCode::IntegerLiteralOutOfRange,
 			DiagnosticCode::ArrayRepeatCountNotConst,
 			DiagnosticCode::ArrayRepeatCountNotConst,
 			DiagnosticCode::TypeAnnotationRequired,
@@ -5848,17 +5881,27 @@ mod tests {
 	}
 
 	#[test]
-	fn a_constant_parameter_as_a_length_is_of_its_memorys_size() {
+	fn a_constant_parameter_as_a_length_fits_its_memorys_size() {
+		// Its value is unknown in the body: every value of its type must fit.
 		let case = TestCase::new(indoc! {r#"
 				memory wide: u64;
 				memory narrow: u32;
 				func fits<const N: u32>(p: narrow::&[u8; N]) {}
-				func mismatch<const N: u32>(p: wide::&[u8; N]) {}
+				func widened<const N: u32>(p: wide::&[u8; N]) {}
+				func any<const N: u32, M: Memory>(p: M::&[u8; N]) {}
+				func unplaced<const N: u32>(p: narrow::&[[u8; N]; 2]) {}
+				func too_wide<const N: u64>(p: narrow::&[u8; N]) {}
+				func signed<const N: i32>(p: wide::&[u8; N]) {}
 			"#});
-		case.diagnostics()
-			.assert_codes(&[DiagnosticCode::TypeMistmatch]);
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::IntegerLiteralOutOfRange,
+			DiagnosticCode::IntegerLiteralOutOfRange,
+		]);
 		case.diagnostics().assert_error_saying(
-			"an array's length is a `u64`, but `N` is a `u32`",
+			"`N` is a `u64`, which `u32` cannot always hold",
+		);
+		case.diagnostics().assert_error_saying(
+			"`N` is a `i32`, which `u64` cannot always hold",
 		);
 	}
 
@@ -6340,18 +6383,95 @@ mod tests {
 	}
 
 	#[test]
-	fn a_constant_length_has_its_memorys_size_type() {
+	fn a_typed_constant_length_is_checked_through_its_type() {
+		// Its type is its contract: every value of it must fit, so changing the
+		// value within its type never breaks a use. `SMALL` holds 2 and is
+		// still too wide for a `u32` memory.
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
+				memory wide: u64;
 				const SHORT: u16 = 2;
 				const N: u32 = 2;
+				const SMALL: u64 = 2;
+				const FLAG: Bool = True;
+				const SIGNED: i32 = 4;
 				func narrow(a: heap::&[u8; SHORT]) {}
+				func widened(a: wide::&[u8; N]) {}
 				func abstract<M: Memory>(a: M::&[u8; N]) {}
+				func too_wide(a: heap::&[u8; SMALL]) {}
+				func fits_wide(a: wide::&[u8; SMALL]) {}
+				func flag(a: heap::&[u8; FLAG]) {}
+				func signed(a: wide::&[u8; SIGNED]) {}
 			"#});
 		case.diagnostics().assert_codes(&[
+			DiagnosticCode::IntegerLiteralOutOfRange,
 			DiagnosticCode::TypeMistmatch,
+			DiagnosticCode::IntegerLiteralOutOfRange,
+		]);
+		case.diagnostics().assert_error_saying(
+			"`SMALL` is a `u64`, which `u32` cannot always hold",
+		);
+		case.diagnostics().assert_error_saying(
+			"an array's length is a non-negative integer, but `FLAG` is a `Bool`",
+		);
+		case.diagnostics().assert_error_saying(
+			"`SIGNED` is a `i32`, which `u64` cannot always hold",
+		);
+	}
+
+	#[test]
+	fn a_repeat_count_is_a_length() {
+		let case = TestCase::new(indoc! {r#"
+				memory heap: u32;
+				memory wide: u64;
+				const BIG: u64 = 5000000000;
+				const TYPED: u32 = 2;
+				const FLAG: Bool = True;
+				func fits() { local a: wide::&[u8; TYPED] = [0; TYPED]; }
+				func too_big() { local a: heap::&[u8; _] = [0; BIG]; }
+				func flag() { local a: heap::&[u8; _] = [0; FLAG]; }
+			"#});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::IntegerLiteralOutOfRange,
 			DiagnosticCode::TypeMistmatch,
 		]);
+		case.diagnostics().assert_error_saying(
+			"`BIG` is a `u64`, which `u32` cannot always hold",
+		);
+	}
+
+	#[test]
+	fn every_array_length_is_checked() {
+		// Not only the length written right under a pointer: one in no memory,
+		// through an alias, and nested.
+		let case = TestCase::new(indoc! {r#"
+				memory wide: u64;
+				const FLAG: Bool = True;
+				const NEG: i32 = -1;
+				const X: const_int = -2;
+				const TYPED: u32 = 4;
+				const UNPLACED: [u8; FLAG] = [1];
+				const NEGATIVE: [u8; NEG] = [1];
+				const UNTYPED: [u8; X] = [];
+				type Words = [u8; TYPED];
+				func via_alias(p: wide::&Words) {}
+				func nested(p: wide::&[[u8; FLAG]; 2]) {}
+				func literal(p: wide::&[u8; -2]) {}
+			"#});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::IntegerLiteralOutOfRange,
+			DiagnosticCode::TypeMistmatch,
+			DiagnosticCode::IntegerLiteralOutOfRange,
+			DiagnosticCode::IntegerLiteralOutOfRange,
+			DiagnosticCode::TypeMistmatch,
+		]);
+		case.diagnostics().assert_error_saying(
+			"`NEG` is a `i32`, which `u64` cannot always hold",
+		);
+		case.diagnostics()
+			.assert_error_saying("`X` (`-2`) cannot be represented as `u64`");
+		case.diagnostics()
+			.assert_error_saying("an array's length is never negative");
 	}
 
 	#[test]
@@ -6385,9 +6505,9 @@ mod tests {
 				func inherent(a: heap::&[u8; P::OWN]) { local b: heap::&[u8; 2] = a; }
 				func of_array(a: heap::&[u8; A::LEN]) { local b: heap::&[u8; 4] = a; }
 				func caller(a: heap::&[u8; 3]) { of_param::<P>(a); }
-				func of_array_len<T: Array>(a: heap::&[u8; T::LEN]) {}
+				func of_array_len<T: Array where { const LEN: u32 }>(a: heap::&[u8; T::LEN]) {}
 				func call(x: heap::&[u8; 3]) { of_array_len::<[u16; 3]>(x); }
-				func abstract<M: Memory, T: Array>(a: M::&[u8; T::LEN]) {}
+				func abstract<M: Memory, T: Array where { const LEN: u32 }>(a: M::&[u8; T::LEN]) {}
 				trait Takes: StackValue { const K: u32; func f(self: Self, a: heap::&[u8; Self::K]); }
 				impl Takes for P { const K: u32 = 1; func f(self: Self, a: heap::&[u8; 1]) {} }
 				func qualified<T: Sized>(a: heap::&[u8; <T as Sized>::SIZE]) {}
@@ -6419,14 +6539,14 @@ mod tests {
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::NotATraitMember,
 			DiagnosticCode::NotATraitMember,
-			DiagnosticCode::TypeMistmatch,
+			DiagnosticCode::IntegerLiteralOutOfRange,
 			DiagnosticCode::TypeMistmatch,
 		]);
 		case.diagnostics().assert_error_saying(
 			"no associated constant named `SIZE` found for this type",
 		);
 		case.diagnostics().assert_error_saying(
-			"an array's length is a `u32`, but `N` is a `u64`",
+			"`N` is a `u64`, which `u32` cannot always hold",
 		);
 	}
 

@@ -8813,6 +8813,45 @@ mod tests {
 		});
 	}
 
+	/// A typed constant is the length of an array in a wider memory, and a
+	/// repeat count, as a constant parameter is.
+	#[test]
+	fn a_typed_length_fits_a_wider_memory() {
+		let source = r#"
+			#[memory_limits{ min_pages: 1 }]
+			memory wide: u64;
+			const TYPED: u32 = 4;
+			func typed() -> u64 {
+				local p: wide::&[u8; TYPED] = transmute::<u64, _>(16);
+				p.len()
+			}
+			func typed_repeat() -> u64 {
+				local a: wide::&[u8; TYPED] = [7; TYPED];
+				a.len()
+			}
+			func repeat<const N: u32>() -> u64 {
+				local a: wide::&[u8; N] = [7; N];
+				local b: wide::&[u8; N] = [8; _];
+				a.len() * 10 + b.len()
+			}
+			func repeated() -> u64 { repeat::<5>() }
+			export { typed, typed_repeat, repeated, wide as "wide" }
+		"#;
+		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+			let (mut store, instance) = instantiate_with_policy(source, policy);
+			let call = |store: &mut wasmtime::Store<()>, name| {
+				instance
+					.get_typed_func::<(), i64>(&mut *store, name)
+					.unwrap()
+					.call(&mut *store, ())
+					.unwrap()
+			};
+			assert_eq!(call(&mut store, "typed"), 4);
+			assert_eq!(call(&mut store, "typed_repeat"), 4);
+			assert_eq!(call(&mut store, "repeated"), 55);
+		}
+	}
+
 	/// `SELF` named on a concrete item, and through a constant holding it.
 	#[test]
 	fn a_concrete_item_self_is_the_item() {

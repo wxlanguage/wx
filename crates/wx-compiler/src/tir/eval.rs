@@ -1579,8 +1579,9 @@ impl Semantics {
 		}
 	}
 
-	/// A repeat's `count`, a node of `owner`'s body: an integer literal or a
-	/// free constant (`repeat_length`), a count whatever type it was given.
+	/// A repeat's `count`, a node of `owner`'s body: an integer literal, a
+	/// free constant or a constant parameter (`repeat_length`), a count
+	/// whatever type it was given.
 	fn repeat_count(
 		&mut self,
 		strings: &StringInterner,
@@ -1592,6 +1593,9 @@ impl Semantics {
 			ExprKind::Const { constant, .. } => {
 				let length = self.types.intern_const_ref(constant, &[]);
 				self.length_value(strings, owner, length)
+			}
+			ExprKind::ConstParam { param } => {
+				self.length_value(strings, owner, param)
 			}
 			// Reported where the count is written.
 			_ => Err(Halt::Silent),
@@ -1772,6 +1776,8 @@ impl Semantics {
 		owner: Owner<'_>,
 		length: TypeIndex,
 	) -> Result<u64, Halt> {
+		// With the instance's arguments, a constant parameter is its value.
+		let length = self.instance_type(strings, owner, length);
 		let frame = body_frame(self, owner);
 		let normalized_env = self.normalize_env(strings, frame);
 		match self.normalize(
@@ -2330,6 +2336,22 @@ impl ConstScalar {
 	/// A `Char`, held as its field.
 	pub(super) fn char(value: char) -> Self {
 		Self::u32(u32::from(value))
+	}
+
+	/// Its exact value, when it is an integer: read signed or not as its
+	/// scalar is.
+	pub(super) fn exact_integer(self) -> Option<i128> {
+		Some(match self.scalar {
+			Primitive::U8 => i128::from(self.expect_u8()),
+			Primitive::I8 => i128::from(self.expect_i8()),
+			Primitive::U16 => i128::from(self.expect_u16()),
+			Primitive::I16 => i128::from(self.expect_i16()),
+			Primitive::U32 => i128::from(self.expect_u32()),
+			Primitive::I32 => i128::from(self.expect_i32()),
+			Primitive::U64 => i128::from(self.expect_u64()),
+			Primitive::I64 => i128::from(self.expect_i64()),
+			Primitive::F32 | Primitive::F64 => return None,
+		})
 	}
 
 	pub(super) fn expect_u8(self) -> u8 {
@@ -3712,7 +3734,7 @@ mod tests {
 			DiagnosticCode::IntegerLiteralOutOfRange,
 		]);
 		case.diagnostics().assert_error_saying(
-			"an array's length is a count, but `NEGATIVE` is `-4`",
+			"`NEGATIVE` (`-4`) cannot be represented as `u32`",
 		);
 		let [address, ..] = case.value("S") else {
 			panic!("expected an address");

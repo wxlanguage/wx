@@ -14,8 +14,8 @@ use crate::tir::literals::{
 	CharMiss, ConcreteType, FloatMiss, IntegerMiss, UntypedValue,
 };
 use crate::tir::numbers::DecimalFloat;
-use crate::tir::solver::{NormalizationDepth, RewriteFlags};
-use crate::tir::types::{Type, TypeIndex};
+use crate::tir::solver::RewriteFlags;
+use crate::tir::types::TypeIndex;
 
 impl BodyContext<'_> {
 	/// Decides what building the body left open, once every constant body is
@@ -274,28 +274,11 @@ impl BodyContext<'_> {
 			unreachable!("a literal with a length becomes an array")
 		};
 		let scope = self.assumption_env;
-		let target_now = self.sema.normalize(
-			self.strings,
-			scope,
-			target_length,
-			NormalizationDepth::Deep,
-			RewriteFlags::ALL,
-		);
-		let length_now = self.sema.normalize(
-			self.strings,
-			scope,
-			length,
-			NormalizationDepth::Deep,
-			RewriteFlags::ALL,
-		);
-		let (expected, actual) = match (target_now, length_now) {
-			(Ok(expected), Ok(actual)) => (expected, actual),
-			// Reported where the constant is.
-			_ => return,
-		};
-		let (Type::Value { bits }, Type::Value { bits: length }) = (
-			*self.sema.types.resolve(expected),
-			*self.sema.types.resolve(actual),
+		// A length that is negative, not an integer, or not known here was
+		// reported where it is written, or is checked per instance.
+		let (Some(bits), Some(length)) = (
+			self.sema.known_length(self.strings, scope, target_length),
+			self.sema.known_length(self.strings, scope, length),
 		) else {
 			return;
 		};
