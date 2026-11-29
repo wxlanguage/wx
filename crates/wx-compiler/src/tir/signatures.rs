@@ -121,6 +121,9 @@ impl BindingOccurrenceKind {
 pub struct TypeAliasSignature {
 	pub generic_params: GenericFrameIdx,
 	pub target: TypeIndex,
+	/// What its bounds claim about `target`, as written
+	/// (`type X: Ord = u32;`); proven where it is declared.
+	pub claimed: Box<[SourceClauseId]>,
 }
 
 /// A trait's own resolved header: `trait X: Y + Z { ... }`. Member
@@ -540,6 +543,9 @@ enum BoundSubject {
 	/// A trait's or typeset's `Self`, whose frame's env holds its clauses.
 	Scope(GenericFrameIdx),
 	Assoc(AssocTypeIdx),
+	/// A type a declaration gives and claims bounds of (a type alias's
+	/// target): proven, never assumed, so published nowhere.
+	Claim,
 }
 
 /// What the program's declarations mean: every type, signature, checked body,
@@ -788,6 +794,7 @@ impl Semantics {
 				.map(|_| TypeAliasSignature {
 					generic_params: GenericFrameIdx::ROOT,
 					target: TypeIndex::ERROR,
+					claimed: Box::new([]),
 				})
 				.collect(),
 			traits: decls
@@ -3030,20 +3037,22 @@ impl<'ast> SemanticsBuilder<'ast> {
 				type_alias_index,
 			} => {
 				let item = &ast.item(item);
-				let (name, generic_params, body, crate_member) = match item {
-					ast::Item::TypeAlias {
-						name,
-						generic_params,
-						body,
-						..
-					} => (name, generic_params, *body, false),
-					ast::Item::PackageType {
-						name,
-						generic_params,
-						..
-					} => (name, generic_params, None, true),
-					_ => unreachable!(),
-				};
+				let (name, generic_params, body, claimed, crate_member) =
+					match item {
+						ast::Item::TypeAlias {
+							name,
+							generic_params,
+							body,
+							bounds,
+							..
+						} => (name, generic_params, *body, *bounds, false),
+						ast::Item::PackageType {
+							name,
+							generic_params,
+							..
+						} => (name, generic_params, None, None, true),
+						_ => unreachable!(),
+					};
 
 				// A `#[intrinsic]` primitive (`type u8;`) is bodiless by
 				// design — its identity already comes from
@@ -3055,6 +3064,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 						Some(target) => TypeAliasSignature {
 							generic_params: GenericFrameIdx::ROOT,
 							target,
+							claimed: Box::new([]),
 						},
 						None => {
 							let generic_frame = self.resolve_generic_params(
@@ -3094,11 +3104,43 @@ impl<'ast> SemanticsBuilder<'ast> {
 							TypeAliasSignature {
 								generic_params: generic_frame,
 								target,
+								claimed: Box::new([]),
 							}
 						}
 					};
 
+				let (frame, target) =
+					(signature.generic_params, signature.target);
 				sema.type_aliases[usize::from(type_alias_index)] = signature;
+				// `type X: Ord = u32;` claims `u32: Ord`, proven here; `X`
+				// stays `u32` wherever it is named.
+				if let Some(bound) = claimed
+					&& target != TypeIndex::ERROR
+				{
+					let scope = LexicalScope {
+						file_id,
+						namespace,
+						generic_frame: frame,
+					};
+					let (claimed, clauses) = self.resolve_subject_bounds(
+						sema,
+						obligations,
+						scope,
+						Some(bound),
+						BoundSubject::Claim,
+						target,
+						name.inner,
+					);
+					sema.record_bounds_check(
+						obligations,
+						frame,
+						BoundRequirements::Claimed { frame, clauses },
+						SourceSpan::new(file_id, ast.bound_span(bound)),
+						GenericFrameOwner::TypeAlias(type_alias_index),
+					);
+					sema.type_aliases[usize::from(type_alias_index)].claimed =
+						claimed;
+				}
 				SignatureLocation::TypeAlias(type_alias_index)
 			}
 			AstNodeRef::Constant { const_index, item } => {
@@ -4987,6 +5029,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 						let TypeAliasSignature {
 							generic_params,
 							target,
+							..
 						} = sema.type_aliases[usize::from(index)];
 						let resolved_args: Box<[TypeIndex]> = self
 							.ast(scope.file_id)
@@ -5947,6 +5990,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 						value: None,
 					})
 			}
+			BoundSubject::Claim => {}
 		}
 		self.fill_source_bounds(
 			sema,

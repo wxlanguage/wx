@@ -1902,6 +1902,17 @@ impl<'ctx> Parser<'ctx> {
 			.push_bound(BoundExpression::Path(segments), path_span))
 	}
 
+	/// `: Bound1 + Bound2`, when a `:` follows: what a type declared here
+	/// satisfies (a type alias, a package type, an associated type).
+	fn parse_optional_bounds(&mut self) -> Result<Option<BoundId>, ()> {
+		match self.lexer.next_if(Token::Colon) {
+			Some(colon) => {
+				Ok(Some(self.parse_bounds_expression(colon.span.end)?))
+			}
+			None => Ok(None),
+		}
+	}
+
 	/// Parse one or more `+`-separated bounds: `Bound1 + Bound2 + ...`,
 	/// optionally led by a `+` (`+ Bound1 + Bound2`), so a long list can put
 	/// each bound on its own line, `+` first. The leading `+` is layout, not
@@ -3899,6 +3910,7 @@ impl<'ctx> Parser<'ctx> {
 					inner: name_symbol,
 					span: name_span,
 				} = parser.expect_name(&[])?;
+				let bounds = parser.parse_optional_bounds()?;
 				parser.next_expect(Token::Eq)?;
 				let ty = parser.parse_type_expression()?;
 				let span = TextSpan::new(
@@ -3912,6 +3924,7 @@ impl<'ctx> Parser<'ctx> {
 							inner: name_symbol,
 							span: name_span,
 						},
+						bounds,
 						ty,
 						attributes: List::EMPTY,
 					},
@@ -4125,15 +4138,7 @@ impl<'ctx> Parser<'ctx> {
 							span: name_span,
 						} = parser.expect_name(&[])?;
 
-						let bounds: Option<BoundId> =
-							match parser.lexer.next_if(Token::Colon) {
-								Some(colon) => {
-									Some(parser.parse_bounds_expression(
-										colon.span.end,
-									)?)
-								}
-								None => None,
-							};
+						let bounds = parser.parse_optional_bounds()?;
 						let value = if parser.lexer.next_if(Token::Eq).is_some()
 						{
 							Some(parser.parse_type_expression()?)
@@ -4396,6 +4401,7 @@ impl<'ctx> Parser<'ctx> {
 		} = parser.expect_name(&[])?;
 
 		let generic_params = parser.parse_optional_generic_params()?;
+		let bounds = parser.parse_optional_bounds()?;
 
 		// No `= TypeExpr` body — a bodiless `type Name;` declaration, only
 		// legal when tagged `#[intrinsic]` (checked in TIR). Used for
@@ -4411,9 +4417,12 @@ impl<'ctx> Parser<'ctx> {
 			None
 		};
 
-		let end = match body {
-			Some(body) => parser.ast.types.spans[usize::from(body)].end,
-			None => name_span.end,
+		let end = match (body, bounds) {
+			(Some(body), _) => parser.ast.types.spans[usize::from(body)].end,
+			(None, Some(bounds)) => {
+				parser.ast.bounds.spans[usize::from(bounds)].end
+			}
+			(None, None) => name_span.end,
 		};
 		let span = TextSpan::new(type_span.start, end);
 		Ok(Spanned {
@@ -4425,6 +4434,7 @@ impl<'ctx> Parser<'ctx> {
 				},
 				generic_params: generic_params.list,
 				generic_params_span: generic_params.span,
+				bounds,
 				body,
 				attributes: List::EMPTY,
 			},
@@ -4914,6 +4924,7 @@ impl<'ctx> Parser<'ctx> {
 				let name = parser.expect_name(&[])?;
 				let name_span = name.span;
 				let generic_params = parser.parse_optional_generic_params()?;
+				let bounds = parser.parse_optional_bounds()?;
 				let end = if parser.lexer.next_if(Token::Eq).is_some() {
 					let body = parser.parse_type_expression()?;
 					parser.report_crate_member_body(
@@ -4921,7 +4932,12 @@ impl<'ctx> Parser<'ctx> {
 					);
 					parser.ast.types.spans[usize::from(body)].end
 				} else {
-					name_span.end
+					match bounds {
+						Some(bounds) => {
+							parser.ast.bounds.spans[usize::from(bounds)].end
+						}
+						None => name_span.end,
+					}
 				};
 				(
 					Item::PackageType {
@@ -4931,6 +4947,7 @@ impl<'ctx> Parser<'ctx> {
 						name,
 						generic_params: generic_params.list,
 						generic_params_span: generic_params.span,
+						bounds,
 					},
 					end,
 				)

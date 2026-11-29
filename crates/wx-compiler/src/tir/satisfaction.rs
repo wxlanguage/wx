@@ -606,6 +606,12 @@ impl Semantics {
 					frame,
 					self.generic_args.types(args).into(),
 				),
+				BoundRequirements::Claimed { frame, clauses } => (
+					clauses,
+					Subjects::All,
+					frame,
+					self.generic_frames.identity_args(frame).into(),
+				),
 				BoundRequirements::AssociatedType {
 					declaration,
 					trait_index,
@@ -652,7 +658,8 @@ impl Semantics {
 				BoundRequirements::Frame { args, .. } => {
 					self.argument_span(args, failure.written())
 				}
-				BoundRequirements::AssociatedType { .. } => None,
+				BoundRequirements::Claimed { .. }
+				| BoundRequirements::AssociatedType { .. } => None,
 			}
 			.unwrap_or(reference.span);
 			let diagnostic = match failure {

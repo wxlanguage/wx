@@ -688,9 +688,12 @@ impl Cursor<'_> {
 			Item::PackageType {
 				name,
 				generic_params,
+				bounds,
 				..
-			} => Within::Signature(Anchor::Name(name.span))
-				.position(self.generic_params(*generic_params)),
+			} => Within::Signature(Anchor::Name(name.span)).position(
+				self.generic_params(*generic_params)
+					.or_else(|| self.bound((*bounds)?)),
+			),
 			Item::Global {
 				name, ty, value, ..
 			}
@@ -721,10 +724,12 @@ impl Cursor<'_> {
 			Item::TypeAlias {
 				name,
 				generic_params,
+				bounds,
 				body,
 				..
 			} => Within::Signature(Anchor::Name(name.span)).position(
 				self.generic_params(*generic_params)
+					.or_else(|| self.bound((*bounds)?))
 					.or_else(|| self.ty((*body)?)),
 			),
 			Item::TypeSet {
@@ -984,7 +989,11 @@ impl Cursor<'_> {
 					name, ty, value, ..
 				} => self.constant(name.span, *ty, Some(*value)),
 				// Read in the impl's scope.
-				ImplItem::AssocType { ty, .. } => header.position(self.ty(*ty)),
+				ImplItem::AssocType { bounds, ty, .. } => header.position(
+					bounds
+						.and_then(|bounds| self.bound(bounds))
+						.or_else(|| self.ty(*ty)),
+				),
 			}
 		})
 	}

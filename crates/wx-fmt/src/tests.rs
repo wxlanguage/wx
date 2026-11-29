@@ -107,6 +107,35 @@ fn test_format_simple_function() {
 }
 
 #[test]
+fn test_format_declared_type_bounds() {
+	let source = indoc! {"
+        type A: Ord = u32;
+
+        type B<T: Ord>: Ord + Eq = T;
+
+        pub package type P: Memory where { Size = u32 };
+
+        impl Tr for S {
+            type Item: Ord = u32;
+        }
+    "};
+	let case = TestCase::new(source);
+	assert!(case.diagnostics.is_empty());
+	let output = format(
+		&case.ast,
+		&case.comments,
+		&case.interner,
+		&case.files.get(case.file_id).unwrap().source,
+		RendererConfig {
+			max_line_width: 80,
+			indent_width: 4,
+			line_ending: LineEnding::Lf,
+		},
+	);
+	assert_eq!(output, source);
+}
+
+#[test]
 fn test_format_crate_contract_items() {
 	let source = indoc! {"
         pub package type Word;

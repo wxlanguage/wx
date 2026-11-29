@@ -2655,7 +2655,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 							let at = self.context().source_span(expr);
 							self.sema.report_typeset_member(
 								self.builder.strings,
-								"constant",
+								String::from("constant"),
 								typeset,
 								member,
 								at,
@@ -5484,7 +5484,7 @@ mod tests {
 			DiagnosticCode::ArraySizeMismatch,
 			DiagnosticCode::ArraySizeMismatch,
 			DiagnosticCode::TypeMistmatch,
-			DiagnosticCode::ConstantOutOfRange,
+			DiagnosticCode::TypeMistmatch,
 			DiagnosticCode::ArrayRepeatCountNotConst,
 			DiagnosticCode::ArrayRepeatCountNotConst,
 			DiagnosticCode::TypeAnnotationRequired,
@@ -5770,15 +5770,13 @@ mod tests {
 				func signed<const N: i32>(p: wide::&[u8; N]) {}
 			"#});
 		case.diagnostics().assert_codes(&[
-			DiagnosticCode::ConstantOutOfRange,
-			DiagnosticCode::ConstantOutOfRange,
+			DiagnosticCode::TypeMistmatch,
+			DiagnosticCode::TypeMistmatch,
 		]);
-		case.diagnostics().assert_error_saying(
-			"constant parameter `N` is a `u64`, which `u32` cannot always hold",
-		);
-		case.diagnostics().assert_error_saying(
-			"constant parameter `N` is a `i32`, which `u64` cannot always hold",
-		);
+		case.diagnostics()
+			.assert_error_labeled("expected `u32`, found `u64`");
+		case.diagnostics()
+			.assert_error_labeled("expected `u64`, found `i32`");
 	}
 
 	#[test]
@@ -6280,19 +6278,16 @@ mod tests {
 				func signed(a: wide::&[u8; SIGNED]) {}
 			"#});
 		case.diagnostics().assert_codes(&[
-			DiagnosticCode::ConstantOutOfRange,
 			DiagnosticCode::TypeMistmatch,
-			DiagnosticCode::ConstantOutOfRange,
+			DiagnosticCode::TypeMistmatch,
+			DiagnosticCode::TypeMistmatch,
 		]);
-		case.diagnostics().assert_error_saying(
-			"constant `SMALL` is a `u64`, which `u32` cannot always hold",
-		);
-		case.diagnostics().assert_error_saying(
-			"an array's length is a non-negative integer, but constant `FLAG` is a `Bool`",
-		);
-		case.diagnostics().assert_error_saying(
-			"constant `SIGNED` is a `i32`, which `u64` cannot always hold",
-		);
+		case.diagnostics()
+			.assert_error_labeled("expected `u32`, found `u64`");
+		case.diagnostics()
+			.assert_error_labeled("expected `u32`, found `Bool`");
+		case.diagnostics()
+			.assert_error_labeled("expected `u64`, found `i32`");
 	}
 
 	/// A value a type cannot represent is reported the same wherever it meets
@@ -6399,6 +6394,61 @@ mod tests {
 		assert_eq!(labels, expected);
 	}
 
+	/// A type alias's bounds are a claim about the type it gives, proven
+	/// where it is declared; the alias stays that type.
+	#[test]
+	fn a_type_alias_claims_its_bounds() {
+		let case = TestCase::new(indoc! {r#"
+				memory heap: u32;
+				struct S();
+				type Number: Ord = u32;
+				type Small: Integer = u8;
+				type Heap: Memory where { Size = u32 } = heap;
+				type Same<T: Ord>: Ord = T;
+				func transparent(x: Number) -> u32 { x + 1 }
+				func generic(x: Same<u8>) -> u8 { x }
+			"#});
+		case.diagnostics().assert_none();
+	}
+
+	#[test]
+	fn a_type_alias_claim_that_does_not_hold_is_reported() {
+		for (source, code) in [
+			(
+				"struct S(); type X: Ord = S;",
+				DiagnosticCode::TraitBoundViolation,
+			),
+			(
+				"type X: Integer = f32;",
+				DiagnosticCode::TraitBoundViolation,
+			),
+			(
+				"memory heap: u32; type X: Memory where { Size = u64 } = heap;",
+				DiagnosticCode::AssocTypeEqualityMismatch,
+			),
+			// Its parameters' bounds are what it may assume.
+			("type X<T>: Ord = T;", DiagnosticCode::TraitBoundViolation),
+		] {
+			let case = TestCase::new(source);
+			assert!(
+				case.diagnostics().codes().contains(&code.code()),
+				"{source}: {:?}",
+				case.diagnostics().codes()
+			);
+		}
+	}
+
+	#[test]
+	fn an_impls_associated_type_declares_no_bounds() {
+		let case = TestCase::new(indoc! {r#"
+				struct S();
+				trait Tr { type Item: Ord; }
+				impl Tr for S { type Item: Ord = u32; }
+			"#});
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::ImplAssocTypeBounds]);
+	}
+
 	#[test]
 	fn a_repeat_count_is_a_length() {
 		let case = TestCase::new(indoc! {r#"
@@ -6412,12 +6462,11 @@ mod tests {
 				func flag() { local a: heap::&[u8; _] = [0; FLAG]; }
 			"#});
 		case.diagnostics().assert_codes(&[
-			DiagnosticCode::ConstantOutOfRange,
+			DiagnosticCode::TypeMistmatch,
 			DiagnosticCode::TypeMistmatch,
 		]);
-		case.diagnostics().assert_error_saying(
-			"constant `BIG` is a `u64`, which `u32` cannot always hold",
-		);
+		case.diagnostics()
+			.assert_error_labeled("expected `u32`, found `u64`");
 	}
 
 	#[test]
@@ -6441,13 +6490,12 @@ mod tests {
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::ConstantOutOfRange,
 			DiagnosticCode::TypeMistmatch,
-			DiagnosticCode::ConstantOutOfRange,
+			DiagnosticCode::TypeMistmatch,
 			DiagnosticCode::ConstantOutOfRange,
 			DiagnosticCode::TypeMistmatch,
 		]);
-		case.diagnostics().assert_error_saying(
-			"constant `NEG` is a `i32`, which `u64` cannot always hold",
-		);
+		case.diagnostics()
+			.assert_error_labeled("expected `u64`, found `i32`");
 		case.diagnostics().assert_error_saying(
 			"constant `X = -2` cannot be represented as `u64`",
 		);
@@ -6520,15 +6568,14 @@ mod tests {
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::NotATraitMember,
 			DiagnosticCode::NotATraitMember,
-			DiagnosticCode::ConstantOutOfRange,
+			DiagnosticCode::TypeMistmatch,
 			DiagnosticCode::TypeMistmatch,
 		]);
 		case.diagnostics().assert_error_saying(
 			"no associated constant named `SIZE` found for this type",
 		);
-		case.diagnostics().assert_error_saying(
-			"constant `N` is a `u64`, which `u32` cannot always hold",
-		);
+		case.diagnostics()
+			.assert_error_labeled("expected `u32`, found `u64`");
 	}
 
 	#[test]

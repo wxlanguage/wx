@@ -238,6 +238,7 @@ define_diagnostic_codes! {
 		IntrinsicOutsideCore => "E2117",
 		InvalidConstParamType => "E2118",
 		GenericArgumentKind => "E2119",
+		ImplAssocTypeBounds => "E2120",
 	}
 }
 

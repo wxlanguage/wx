@@ -4355,6 +4355,38 @@ fn test_bodyless_function_is_a_declaration() {
 }
 
 #[test]
+fn test_declared_types_parse_their_bounds() {
+	let case = TestCase::new(indoc! {"
+        type A: Ord = u32;
+        type B<T: Ord>: Ord + Eq = T;
+        package type P: Memory where { Size = u32 };
+        type Plain = u32;
+        impl Tr for S { type Item: Ord = u32; }
+    "});
+	case.diagnostics().assert_none();
+	let bounds = |at| match case.item(at) {
+		Item::TypeAlias { bounds, .. } | Item::PackageType { bounds, .. } => {
+			*bounds
+		}
+		_ => panic!("expected a declared type"),
+	};
+	assert!(bounds(0).is_some());
+	assert!(bounds(1).is_some());
+	assert!(bounds(2).is_some());
+	assert!(bounds(3).is_none());
+	let Item::TraitImpl { items, .. } = case.item(4) else {
+		panic!("expected an impl");
+	};
+	assert!(matches!(
+		case.ast.list(*items)[0],
+		ImplItem::AssocType {
+			bounds: Some(_),
+			..
+		}
+	));
+}
+
+#[test]
 fn test_crate_contract_items_parse_and_keep_visibility() {
 	let case = TestCase::new(indoc! {"
         pub package type Word;

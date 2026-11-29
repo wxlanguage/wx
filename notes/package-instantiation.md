@@ -43,7 +43,13 @@ package const CHECKED: Bool;
   declared in any module. Together they form one package-wide namespace;
   declaring a key twice across modules stays an error.
 - `package type` takes trait bounds and equalities, like a generic type
-  parameter.
+  parameter. Every declared type has the one shape `name: bounds = value`,
+  leaving out what another place gives: a type parameter's and a package
+  type's value comes from the argument, an associated type's from the impl,
+  and a type alias writes both (`type X: Ord = u32;`). A type alias stays
+  transparent; its bounds are a claim about its value, proven where it is
+  declared (implemented 2026-11-29). An impl's associated type parses bounds
+  and reports them (E2120): the trait declares them.
 - `package type` takes no generic parameters. `package type F<T>;` would be
   a higher-kinded parameter, which generics do not have either
   (`func x<T<U>>` is not supported). Reject it.

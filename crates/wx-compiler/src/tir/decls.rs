@@ -5218,7 +5218,33 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 								BindingKey::value(name.inner),
 							)
 						}
-						ast::ImplItem::AssocType { name, .. } => {
+						ast::ImplItem::AssocType { name, bounds, .. } => {
+							// The trait declares what it satisfies; the impl
+							// gives only its value.
+							if let Some(bounds) = bounds {
+								self.diagnostics.push(
+									Diagnostic::error()
+										.with_code(
+											DiagnosticCode::ImplAssocTypeBounds
+												.code(),
+										)
+										.with_message(
+											"an impl's associated type cannot \
+											 declare bounds",
+										)
+										.with_label(
+											SourceSpan::new(
+												file_id,
+												ast.bound_span(*bounds),
+											)
+											.primary_label(),
+										)
+										.with_note(
+											"the trait's declaration states what \
+											 it satisfies",
+										),
+								);
+							}
 							let assoc_type_index = AssocTypeIdx::new(
 								u32::try_from(self.assoc_types.len()).unwrap(),
 							);

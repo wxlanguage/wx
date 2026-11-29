@@ -62,10 +62,16 @@ impl DefinitionFormatter<'_> {
 					if target == name {
 						return Some(format!("type {name}"));
 					}
-					Some(format!(
-						"type {name}{} = {target}",
-						self.generic_params(signature.generic_params),
-					))
+					let mut text = self.bounded(
+						format!(
+							"type {name}{}",
+							self.generic_params(signature.generic_params),
+						),
+						Definition::Item(alias.loc),
+					);
+					text.push_str(" = ");
+					text.push_str(&target);
+					Some(text)
 				}
 				DeclKind::EnumVariant(index) => self.variant(index),
 				DeclKind::Trait(index) => {
@@ -455,22 +461,23 @@ impl DefinitionFormatter<'_> {
 
 	/// `head`, followed by the bounds written on `definition`, if any. A
 	/// trait's own `Self` is bounded by the trait itself.
-	fn bounded(&self, head: String, definition: Definition) -> String {
+	fn bounded(&self, mut head: String, definition: Definition) -> String {
 		if let Definition::GenericParam { frame, index: 0 } = definition
 			&& let GenericFrameOwner::Trait(trait_index) =
 				self.sema.generic_frames.owner(frame)
 		{
-			let name = self.name(self.sema.decls.name(trait_index));
-			return format!("{head}: {name}");
+			head.push_str(": ");
+			head.push_str(self.name(self.sema.decls.name(trait_index)));
+			return head;
 		}
 		let bounds = self.sema.written_bounds(definition);
 		let bounds =
 			(self.sema.bound_formatter(self.strings)).display_bounds(&bounds);
-		if bounds.is_empty() {
-			head
-		} else {
-			format!("{head}: {bounds}")
+		if !bounds.is_empty() {
+			head.push_str(": ");
+			head.push_str(&bounds);
 		}
+		head
 	}
 
 	/// `typeset Name: Bounds { A, B }`: its bounds and its members.

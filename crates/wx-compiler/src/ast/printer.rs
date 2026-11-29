@@ -185,6 +185,7 @@ impl<'a> Printer<'a> {
 				attributes,
 				name,
 				generic_params,
+				bounds,
 				..
 			} => Sexp::head(
 				"package-type",
@@ -192,7 +193,8 @@ impl<'a> Printer<'a> {
 					.into_iter()
 					.chain([Sexp::atom(self.name(name.inner))])
 					.chain(self.attributes(attributes))
-					.chain(self.generic_params(generic_params)),
+					.chain(self.generic_params(generic_params))
+					.chain(self.declared_bounds(bounds)),
 			),
 			Item::Global {
 				pub_at,
@@ -453,6 +455,7 @@ impl<'a> Printer<'a> {
 				pub_at,
 				name,
 				generic_params,
+				bounds,
 				body,
 				attributes,
 				..
@@ -463,6 +466,7 @@ impl<'a> Printer<'a> {
 					.chain([Sexp::atom(self.name(name.inner))])
 					.chain(self.attributes(attributes))
 					.chain(self.generic_params(generic_params))
+					.chain(self.declared_bounds(bounds))
 					.chain(body.map(|body| Sexp::atom(self.ty(body)))),
 			),
 		}
@@ -500,6 +504,7 @@ impl<'a> Printer<'a> {
 			ImplItem::AssocType {
 				pub_at,
 				name,
+				bounds,
 				ty,
 				attributes,
 			} => Sexp::head(
@@ -508,9 +513,16 @@ impl<'a> Printer<'a> {
 					.into_iter()
 					.chain([Sexp::atom(self.name(name.inner))])
 					.chain(self.attributes(attributes))
+					.chain(self.declared_bounds(bounds))
 					.chain([Sexp::atom(self.ty(ty))]),
 			),
 		}
+	}
+
+	/// `(bounds ..)` for what a declared type satisfies, when written.
+	fn declared_bounds(&self, bounds: Option<BoundId>) -> Option<Sexp> {
+		bounds
+			.map(|bound| Sexp::head("bounds", [Sexp::atom(self.bound(bound))]))
 	}
 
 	fn trait_item(&self, item: &TraitItem) -> Sexp {
@@ -549,9 +561,7 @@ impl<'a> Printer<'a> {
 				[Sexp::atom(self.name(name.inner))]
 					.into_iter()
 					.chain(self.attributes(attributes))
-					.chain(bounds.map(|bound| {
-						Sexp::head("bounds", [Sexp::atom(self.bound(bound))])
-					}))
+					.chain(self.declared_bounds(bounds))
 					.chain(value.map(|value| {
 						Sexp::head("default", [Sexp::atom(self.ty(value))])
 					})),

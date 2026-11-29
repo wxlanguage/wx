@@ -109,6 +109,9 @@ impl Semantics {
 				DeclKind::AssocType(index) => self.written_bounds(
 					Definition::Member(MemberKind::AssociatedType(index)),
 				),
+				DeclKind::TypeAlias(index) => {
+					self.type_aliases[usize::from(index)].claimed.to_vec()
+				}
 				DeclKind::Trait(index) => self.supertraits_written_on(index),
 				DeclKind::TypeSet(index) => self.supertraits_written_on(
 					self.decls.typesets[usize::from(index)].trait_index,

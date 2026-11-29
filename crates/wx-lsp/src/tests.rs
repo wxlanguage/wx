@@ -1056,6 +1056,25 @@ fn hover_text(
 }
 
 #[test]
+fn hover_renders_a_type_alias_with_its_bounds() {
+	let root = PathBuf::from("/test/main.wx");
+	let source = indoc::indoc! {"
+		type Number: Ord + Eq = u32;
+		type Plain = u32;
+		func f(x: Number, y: Plain) {}
+	"};
+	let (state, _) = analyzed(&root, source);
+	let uri = Uri::from_file_path(root).unwrap();
+	let hover = |needle, occurrence| {
+		hover_text(&state, &uri, source, needle, occurrence)
+			.unwrap_or_else(|| panic!("no hover on `{needle}` #{occurrence}"))
+	};
+	let wx = |signature: &str| format!("```wx\n{signature}\n```");
+	assert_eq!(hover("Number", 1), wx("type Number: Ord + Eq = u32"));
+	assert_eq!(hover("Plain", 1), wx("type Plain = u32"));
+}
+
+#[test]
 fn hover_renders_a_constant_parameter_as_a_constant() {
 	let root = PathBuf::from("/test/main.wx");
 	let source = indoc::indoc! {"
@@ -3440,6 +3459,22 @@ fn completion_in_a_signature_offers_its_parameters_and_types() {
 			"trait Show {}\ntrait Tr {\n    type Item: Sh$0;\n}\n",
 			&["Show"],
 			&[],
+		),
+		// A type alias's bound and then its value, a package type's bound.
+		(
+			"trait Show {}\ntype X: Sh$0 = u32;\n",
+			&["Show"],
+			&["Point"],
+		),
+		(
+			"trait Show {}\ntype X: Show = Po$0;\n",
+			&["Point", "u32"],
+			&["Show"],
+		),
+		(
+			"trait Show {}\npackage type X: Sh$0;\n",
+			&["Show"],
+			&["Point"],
 		),
 		// What has no bounds: a typeset's members, an associated type's
 		// default.

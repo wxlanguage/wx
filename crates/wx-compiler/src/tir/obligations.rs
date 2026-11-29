@@ -17,7 +17,7 @@
 use codespan_reporting::diagnostic::Diagnostic;
 use string_interner::symbol::SymbolU32;
 
-use super::clauses::AssumptionEnvIdx;
+use super::clauses::{AssumptionEnvIdx, PublishedClauses};
 use super::decls::{AssocTypeIdx, BindingKey, ConstIdx, TraitIdx};
 use super::eval::ResolvedConstant;
 use super::literals::{ExactValue, RepresentMiss, Represented, UntypedValue};
@@ -46,6 +46,13 @@ pub(super) enum BoundRequirements {
 	Frame {
 		frame: GenericFrameIdx,
 		args: GenericArgs,
+	},
+	/// What a declaration claims about a type it gives, proven in `frame`'s
+	/// own env: `type X: Ord = u32;` claims `u32: Ord`. The claim is written
+	/// about the type itself, so it needs no substitution.
+	Claimed {
+		frame: GenericFrameIdx,
+		clauses: PublishedClauses,
 	},
 	/// The declared bounds of `declaration`, a member of `trait_index`, whose
 	/// `Self` is `receiver`.
@@ -710,21 +717,10 @@ impl Semantics {
 				if self.representable_implies(assumption_context, ty, size) {
 					return Ok(());
 				}
-				let formatter = self.type_formatter(strings);
-				let (ty, size) =
-					(formatter.display_type(ty), formatter.display_type(size));
-				self.diagnostics.push(
-					Diagnostic::error()
-						.with_code(DiagnosticCode::ConstantOutOfRange.code())
-						.with_message(format!(
-							"{} is a `{ty}`, which `{size}` cannot always hold",
-							self.described_constant(strings, named)
-						))
-						.with_label(reference.primary_label())
-						.with_note(
-							"a typed constant is checked through its type, whatever its value",
-						),
-				);
+				// A type wider than the length's, or signed: every value of it
+				// must fit, so it is a type the length does not take.
+				self.diagnostics
+					.push(self.report_mismatch(strings, reference, size, ty));
 				Err(SolverError::Poisoned)
 			}
 			NamedLength::Assumed { subject, constant } => {
@@ -737,32 +733,20 @@ impl Semantics {
 				)? {
 					return Ok(());
 				}
-				let size = self.type_formatter(strings).display_type(size);
-				self.diagnostics.push(
-					Diagnostic::error()
-						.with_code(DiagnosticCode::ConstantOutOfRange.code())
-						.with_message(format!(
-							"{} is not known to be representable as `{size}`",
-							self.described_constant(strings, named)
-						))
-						.with_label(reference.primary_label())
-						.with_note(format!(
-							"state what it fits in a bound, as `where {{ const {name}: u32 }}`"
-						)),
+				let diagnostic = self.report_unrepresentable_constant(
+					strings,
+					reference,
+					(subject, constant),
+					size,
+					None,
+					None,
 				);
+				self.diagnostics.push(diagnostic);
 				Err(SolverError::Poisoned)
 			}
 			NamedLength::NotInteger(ty) => {
-				let ty = self.type_formatter(strings).display_type(ty);
-				self.diagnostics.push(
-					Diagnostic::error()
-						.with_code(DiagnosticCode::TypeMistmatch.code())
-						.with_message(format!(
-							"an array's length is a non-negative integer, but {} is a `{ty}`",
-							self.described_constant(strings, named)
-						))
-						.with_label(reference.primary_label()),
-				);
+				self.diagnostics
+					.push(self.report_mismatch(strings, reference, size, ty));
 				Err(SolverError::Poisoned)
 			}
 			// Reported where the constant fails.
@@ -966,20 +950,6 @@ impl Semantics {
 				))
 			}
 			_ => None,
-		}
-	}
-
-	/// How a message names `named`: "constant `X`", or "constant parameter
-	/// `N`".
-	fn described_constant(
-		&self,
-		strings: &StringInterner,
-		named: NamedConstant,
-	) -> String {
-		let name = self.named_constant_name(strings, named);
-		match named {
-			NamedConstant::Item(_) => format!("constant `{name}`"),
-			NamedConstant::Param(_) => format!("constant parameter `{name}`"),
 		}
 	}
 

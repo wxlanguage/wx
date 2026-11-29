@@ -827,6 +827,7 @@ impl<'a> Builder<'a> {
 				name,
 				generic_params,
 				generic_params_span,
+				bounds,
 				..
 			} => {
 				let mut items = Vec::new();
@@ -840,6 +841,7 @@ impl<'a> Builder<'a> {
 					*generic_params,
 					*generic_params_span,
 				));
+				self.push_bounds(&mut items, *bounds);
 				items.push(self.text(Text::Semi));
 				self.arena.concat(&items)
 			}
@@ -993,6 +995,7 @@ impl<'a> Builder<'a> {
 				name,
 				generic_params,
 				generic_params_span,
+				bounds,
 				body,
 				..
 			} => {
@@ -1004,6 +1007,7 @@ impl<'a> Builder<'a> {
 					*pub_at,
 					name,
 					generic_params,
+					*bounds,
 					*body,
 				)
 			}
@@ -1402,7 +1406,11 @@ impl<'a> Builder<'a> {
 				self.arena.concat(&nodes)
 			}
 			ast::ImplItem::AssocType {
-				pub_at, name, ty, ..
+				pub_at,
+				name,
+				bounds,
+				ty,
+				..
 			} => {
 				let mut nodes: Vec<NodeId> = Vec::new();
 				if pub_at.is_some() {
@@ -1410,6 +1418,7 @@ impl<'a> Builder<'a> {
 				}
 				nodes.push(self.text(Text::TypeKw));
 				nodes.push(self.symbol(name.inner));
+				self.push_bounds(&mut nodes, *bounds);
 				nodes.push(self.text(Text::EqSp));
 				nodes.push(self.build_type_expression(*ty));
 				nodes.push(self.text(Text::Semi));
@@ -1531,10 +1540,7 @@ impl<'a> Builder<'a> {
 			} => {
 				let mut nodes =
 					vec![self.text(Text::TypeKw), self.symbol(name.inner)];
-				if let Some(b) = bounds {
-					nodes.push(self.text(Text::ColonSp));
-					nodes.push(self.build_bound_expression(*b));
-				}
+				self.push_bounds(&mut nodes, *bounds);
 				if let Some(value) = value {
 					nodes.push(self.text(Text::EqSp));
 					nodes.push(self.build_type_expression(*value));
@@ -1568,11 +1574,24 @@ impl<'a> Builder<'a> {
 		self.arena.concat(&nodes)
 	}
 
+	/// `: Bound` after a declared type's name, when written.
+	fn push_bounds(
+		&mut self,
+		nodes: &mut Vec<NodeId>,
+		bounds: Option<ast::BoundId>,
+	) {
+		if let Some(bounds) = bounds {
+			nodes.push(self.text(Text::ColonSp));
+			nodes.push(self.build_bound_expression(bounds));
+		}
+	}
+
 	fn build_type_alias_definition(
 		&mut self,
 		pub_at: Option<TextOffset>,
 		name: &ast::Spanned<SymbolU32>,
 		generic_params: Option<NodeId>,
+		bounds: Option<ast::BoundId>,
 		body: Option<ast::TypeId>,
 	) -> NodeId {
 		let mut nodes: Vec<NodeId> = Vec::new();
@@ -1582,6 +1601,7 @@ impl<'a> Builder<'a> {
 		nodes.push(self.text(Text::TypeKw));
 		nodes.push(self.symbol(name.inner));
 		nodes.extend(generic_params);
+		self.push_bounds(&mut nodes, bounds);
 		if let Some(body) = body {
 			nodes.push(self.text(Text::EqSp));
 			nodes.push(self.build_type_expression(body));

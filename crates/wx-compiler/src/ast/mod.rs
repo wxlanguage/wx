@@ -937,6 +937,9 @@ pub enum ImplItem {
 		/// dropping it here made the formatter delete `pub` from the source.
 		pub_at: Option<TextOffset>,
 		name: Spanned<SymbolU32>,
+		/// Parsed as on a type alias and reported: the trait declares what the
+		/// associated type satisfies.
+		bounds: Option<BoundId>,
 		ty: TypeId,
 		attributes: List<Attribute>,
 	},
@@ -1146,6 +1149,8 @@ pub enum Item {
 		generic_params: List<GenericParam>,
 		/// `<` through `>`, when written.
 		generic_params_span: Option<TextSpan>,
+		/// `package type X: Ord;`: what every argument for it satisfies.
+		bounds: Option<BoundId>,
 	},
 	Global {
 		pub_at: Option<TextOffset>,
@@ -1279,6 +1284,9 @@ pub enum Item {
 		generic_params: List<GenericParam>,
 		/// `<` through `>`, when written.
 		generic_params_span: Option<TextSpan>,
+		/// `type X: Ord = u32;`: what the aliased type must satisfy, checked
+		/// where the alias is declared. The alias stays transparent.
+		bounds: Option<BoundId>,
 		body: Option<TypeId>,
 		attributes: List<Attribute>,
 	},

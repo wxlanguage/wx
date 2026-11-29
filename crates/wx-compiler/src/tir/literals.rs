@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::fmt;
+use std::fmt::Write as _;
 
 use codespan_reporting::diagnostic::Diagnostic;
 
@@ -751,62 +751,88 @@ impl Semantics {
 			let Err(miss) = self.holds(concrete, value) else {
 				continue;
 			};
-			let value_text = match value {
-				ExactValue::Integer(value) => value.to_string(),
-				ExactValue::Char(value) => format!("{value:?}"),
-				ExactValue::Float(value) => self.numbers.decimal_text(value),
-			};
-			let named = match what {
-				Represented::Unnamed => format!("constant `{value_text}`"),
-				Represented::Named(name) => {
-					format!("constant `{name} = {value_text}`")
-				}
-			};
-			let ty = self.type_formatter(strings).display_type(concrete.ty());
-			let (code, message, label) = match (concrete, miss) {
-				(ConcreteType::Member(typeset, member), _) => {
-					return Err(RepresentMiss::Report(
-						self.report_typeset_member(
-							strings, &named, typeset, member, at,
-						),
-					));
-				}
+			return Err(match (concrete, miss) {
 				(ConcreteType::Target(_), ValueMiss::WrongKind) => {
-					return Err(RepresentMiss::WrongKind);
+					RepresentMiss::WrongKind
 				}
-				(ConcreteType::Target(_), ValueMiss::OutOfRange) => (
-					DiagnosticCode::ConstantOutOfRange,
-					format!("{named} cannot be represented as `{ty}`"),
-					Some(format!("out of range for `{ty}`")),
-				),
-				(ConcreteType::Target(_), ValueMiss::Inexact) => (
-					DiagnosticCode::ConstantNotExact,
-					format!("{named} cannot be represented exactly as `{ty}`"),
-					None,
-				),
-				(ConcreteType::Target(_), ValueMiss::TooLarge) => (
-					DiagnosticCode::ConstantTooLarge,
-					format!("{named} is too large for `{ty}`"),
-					None,
-				),
-				(ConcreteType::Target(_), ValueMiss::TooSmall) => (
-					DiagnosticCode::ConstantTooSmall,
-					format!("{named} is too small to represent in `{ty}`"),
-					None,
-				),
-			};
-			let label = match label {
-				Some(message) => at.primary_label().with_message(message),
-				None => at.primary_label(),
-			};
-			return Err(RepresentMiss::Report(
-				Diagnostic::error()
-					.with_code(code.code())
-					.with_message(message)
-					.with_label(label),
-			));
+				_ => RepresentMiss::Report(self.report_unrepresentable(
+					strings, value, what, concrete, miss, at,
+				)),
+			});
 		}
 		Ok(())
+	}
+
+	/// E2005, E2007, E2061, E2062, or E2033 for a member of a typeset:
+	/// `value`, named as `what` says, is not held by `concrete`.
+	fn report_unrepresentable(
+		&self,
+		strings: &StringInterner,
+		value: ExactValue,
+		what: Represented<'_>,
+		concrete: ConcreteType,
+		miss: ValueMiss,
+		at: SourceSpan,
+	) -> Diagnostic<FileId> {
+		// "constant `300`", "constant `BIG = 300`".
+		let mut message = String::from("constant `");
+		if let Represented::Named(name) = what {
+			message.push_str(name);
+			message.push_str(" = ");
+		}
+		match value {
+			ExactValue::Integer(value) => write!(message, "{value}"),
+			ExactValue::Char(value) => write!(message, "{value:?}"),
+			ExactValue::Float(value) => {
+				message.push_str(&self.numbers.decimal_text(value));
+				Ok(())
+			}
+		}
+		.expect("writing to a String cannot fail");
+		message.push('`');
+		let ty = match concrete {
+			ConcreteType::Member(typeset, member) => {
+				return self.report_typeset_member(
+					strings, message, typeset, member, at,
+				);
+			}
+			ConcreteType::Target(ty) => {
+				self.type_formatter(strings).display_type(ty)
+			}
+		};
+		let (code, predicate, label) = match miss {
+			ValueMiss::OutOfRange => (
+				DiagnosticCode::ConstantOutOfRange,
+				"cannot be represented as",
+				Some(format!("out of range for `{ty}`")),
+			),
+			ValueMiss::Inexact => (
+				DiagnosticCode::ConstantNotExact,
+				"cannot be represented exactly as",
+				None,
+			),
+			ValueMiss::TooLarge => {
+				(DiagnosticCode::ConstantTooLarge, "is too large for", None)
+			}
+			ValueMiss::TooSmall => (
+				DiagnosticCode::ConstantTooSmall,
+				"is too small to represent in",
+				None,
+			),
+			ValueMiss::WrongKind => {
+				unreachable!("a value of another kind is its caller's mismatch")
+			}
+		};
+		write!(message, " {predicate} `{ty}`")
+			.expect("writing to a String cannot fail");
+		let label = match label {
+			Some(label) => at.primary_label().with_message(label),
+			None => at.primary_label(),
+		};
+		Diagnostic::error()
+			.with_code(code.code())
+			.with_message(message)
+			.with_label(label)
 	}
 
 	/// Why `concrete` does not hold `value`, of whichever kind it is.
@@ -864,7 +890,7 @@ impl Semantics {
 	pub(super) fn report_typeset_member(
 		&self,
 		strings: &StringInterner,
-		what: impl fmt::Display,
+		mut what: String,
 		typeset: TypesetIdx,
 		member: Spanned<TypeIndex>,
 		at: SourceSpan,
@@ -875,12 +901,14 @@ impl Semantics {
 			.unwrap();
 		let member_name =
 			self.type_formatter(strings).display_type(member.inner);
+		write!(
+			what,
+			" is not representable by every member of typeset `{name}`"
+		)
+		.expect("writing to a String cannot fail");
 		Diagnostic::error()
 			.with_code(DiagnosticCode::TypesetBoundViolation.code())
-			.with_message(format!(
-				"{what} is not representable by every member of typeset \
-				 `{name}`"
-			))
+			.with_message(what)
 			.with_label(at.primary_label().with_message(format!(
 				"cannot be represented as `{member_name}`"
 			)))
