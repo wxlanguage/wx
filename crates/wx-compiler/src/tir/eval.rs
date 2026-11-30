@@ -1898,7 +1898,7 @@ impl Semantics {
 						),
 						_ if Some(constant)
 							== self.decls.intrinsics.memory_data_end
-							&& let Type::Memory { memory_index } =
+							&& let Type::Memory { memory_index, .. } =
 								*self.types.resolve(receiver) =>
 						{
 							ResolvedConstant::DataEnd(memory_index)
@@ -2009,9 +2009,7 @@ impl Semantics {
 				Ok(())
 			}
 			Ok(ResolvedConstant::DataEnd(memory)) => {
-				let memory_type = self.types.intern(Type::Memory {
-					memory_index: memory,
-				});
+				let memory_type = self.types.intern_memory(memory, &[]);
 				let scalar = self
 					.address_scalar(
 						strings,
@@ -2193,7 +2191,7 @@ impl Semantics {
 			)
 			.unwrap_or(memory);
 		match *self.types.resolve(memory) {
-			Type::Memory { memory_index } => Some(memory_index),
+			Type::Memory { memory_index, .. } => Some(memory_index),
 			_ => None,
 		}
 	}

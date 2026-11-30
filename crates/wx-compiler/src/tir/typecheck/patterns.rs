@@ -1218,7 +1218,7 @@ impl BodyBuilder<'_, '_> {
 					)),
 			);
 		}
-		let named = self.sema.types.intern(Type::Enum { enum_index });
+		let named = self.sema.types.intern_enum(enum_index, &[]);
 		let ty = if expected == TypeIndex::ERROR {
 			TypeIndex::ERROR
 		} else {

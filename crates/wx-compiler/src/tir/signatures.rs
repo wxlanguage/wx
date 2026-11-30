@@ -1314,7 +1314,7 @@ impl Semantics {
 		let value_assoc_type_index = global_decl.value_assoc_type_index;
 		let mut_trait_impl_index = global_decl.mut_trait_impl_index;
 
-		let global_type = self.types.intern(Type::Global { global_index });
+		let global_type = self.types.intern_global(global_index, &[]);
 
 		// `Value`'s constraint lives on `Global`'s own declaration, checked
 		// like `Memory::Size` (`resolve_memory_signature`).
@@ -2948,7 +2948,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			};
 			index
 		};
-		let memory_type = sema.types.intern(Type::Memory { memory_index });
+		let memory_type = sema.types.intern_memory(memory_index, &[]);
 		sema.record_bounds_check(
 			obligations,
 			GenericFrameIdx::ROOT,
@@ -4039,7 +4039,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				enum_index,
 				..
 			} => {
-				let ty = sema.types.intern(Type::Enum { enum_index });
+				let ty = sema.types.intern_enum(enum_index, &[]);
 				sema.constants[usize::from(const_index)] = ConstantSignature {
 					ty,
 					generic_params: GenericFrameIdx::ROOT,
@@ -5120,14 +5120,14 @@ impl<'ast> SemanticsBuilder<'ast> {
 				} else {
 					// Nominal identity is available from definition collection;
 					// naming an enum does not depend on resolving its repr.
-					sema.types.intern(Type::Enum { enum_index })
+					sema.types.intern_enum(enum_index, &[])
 				}
 			}
 			// Every memory declaration is its own nominal type,
 			// including when referenced as a memory tag.
 			kind @ DeclKind::Memory(memory_index) => {
 				if stopped.type_args.is_empty() {
-					sema.types.intern(Type::Memory { memory_index })
+					sema.types.intern_memory(memory_index, &[])
 				} else {
 					// Resolved only to report what is wrong inside them.
 					for &arg in self.ast(scope.file_id).list(stopped.type_args)
@@ -5217,7 +5217,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			// `Global` impl targets; it takes no arguments.
 			kind @ DeclKind::Global(global_index) => {
 				if stopped.type_args.is_empty() {
-					sema.types.intern(Type::Global { global_index })
+					sema.types.intern_global(global_index, &[])
 				} else {
 					// Resolved only to report what is wrong inside them.
 					for &arg in self.ast(scope.file_id).list(stopped.type_args)
@@ -10784,7 +10784,7 @@ pub(super) mod tests {
 		let signature = case.function_signature("f");
 		let ty = case.sema.types.list(signature.param_types)[0];
 		assert!(
-			matches!(case.sema.types.resolve(ty), Type::Enum { enum_index: found } if *found == enum_index)
+			matches!(case.sema.types.resolve(ty), Type::Enum { enum_index: found, .. } if *found == enum_index)
 		);
 		assert_ne!(ty, TypeIndex::I32);
 		assert_eq!(signature.return_type, ty);
@@ -11038,7 +11038,7 @@ pub(super) mod tests {
 		else {
 			panic!("`Color` is an enum");
 		};
-		let color = case.sema.types.intern(Type::Enum { enum_index });
+		let color = case.sema.types.intern_enum(enum_index, &[]);
 		for path in ["Color::Red", "Color::Green"] {
 			let DeclKind::EnumVariant(const_index) =
 				case.resolve(Tier::Value, path)
@@ -12282,10 +12282,10 @@ pub(super) mod tests {
 		};
 		assert_eq!(*to, TypeIndex::U32);
 		assert_eq!(*ownership, ast::Ownership::Exclusive);
-		assert_eq!(
+		assert!(matches!(
 			case.sema.types.resolve(*memory),
-			&Type::Memory { memory_index }
-		);
+			Type::Memory { memory_index: found, .. } if *found == memory_index
+		));
 	}
 
 	#[test]
@@ -12376,10 +12376,10 @@ pub(super) mod tests {
 			&Type::Slice { of: TypeIndex::U32 }
 		);
 		assert_eq!(ownership, ast::Ownership::Shared);
-		assert_eq!(
+		assert!(matches!(
 			case.sema.types.resolve(memory),
-			&Type::Memory { memory_index }
-		);
+			Type::Memory { memory_index: found, .. } if *found == memory_index
+		));
 		let &Type::Pointer {
 			to,
 			memory,
@@ -12394,10 +12394,10 @@ pub(super) mod tests {
 		assert_eq!(of, TypeIndex::U32);
 		assert_eq!(case.sema.types.resolve(length), &Type::Value { bits: 4 });
 		assert_eq!(ownership, ast::Ownership::Exclusive);
-		assert_eq!(
+		assert!(matches!(
 			case.sema.types.resolve(memory),
-			&Type::Memory { memory_index }
-		);
+			Type::Memory { memory_index: found, .. } if *found == memory_index
+		));
 	}
 
 	#[test]
@@ -12430,12 +12430,10 @@ pub(super) mod tests {
 		else {
 			panic!("expected `x` to resolve to a pointer type");
 		};
-		assert_eq!(
+		assert!(matches!(
 			case.sema.types.resolve(*memory),
-			&Type::Memory {
-				memory_index: heap2_index
-			}
-		);
+			Type::Memory { memory_index: found, .. } if *found == heap2_index
+		));
 	}
 
 	#[test]
@@ -12848,7 +12846,7 @@ pub(super) mod tests {
 		else {
 			panic!("expected `heap` to be a memory");
 		};
-		let memory = case.sema.types.intern(Type::Memory { memory_index });
+		let memory = case.sema.types.intern_memory(memory_index, &[]);
 		let ptr = case.normalized_param("test", 0);
 		assert_eq!(
 			case.sema.types.resolve(ptr),
@@ -15142,7 +15140,7 @@ pub(super) mod tests {
 		else {
 			unreachable!()
 		};
-		let memory = case.sema.types.intern(Type::Memory { memory_index });
+		let memory = case.sema.types.intern_memory(memory_index, &[]);
 		let mut pointee = TypeIndex::U8;
 		for _ in 0..8 {
 			pointee = case.sema.types.intern(Type::Slice { of: pointee });
@@ -19254,12 +19252,10 @@ pub(super) mod tests {
 			.sema
 			.types
 			.list(case.function_signature("takes").param_types);
-		assert_eq!(
-			case.sema.types.resolve(params[0]),
-			&Type::Global {
-				global_index: counter
-			}
-		);
+		assert!(matches!(
+			*case.sema.types.resolve(params[0]),
+			Type::Global { global_index, .. } if global_index == counter
+		));
 		let types = &case.sema.types;
 		assert!(matches!(
 			*types.resolve(params[1]),

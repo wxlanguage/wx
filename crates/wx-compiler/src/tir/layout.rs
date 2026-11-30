@@ -570,7 +570,8 @@ impl Semantics {
 			NormalizationDepth::Shallow,
 			RewriteFlags::ALL,
 		)?;
-		let Type::Memory { memory_index } = *self.types.resolve(memory) else {
+		let Type::Memory { memory_index, .. } = *self.types.resolve(memory)
+		else {
 			return Ok(None);
 		};
 		let size = self.decls.memories[usize::from(memory_index)]

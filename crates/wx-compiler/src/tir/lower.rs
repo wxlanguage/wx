@@ -790,9 +790,7 @@ impl<'a> Lowerer<'a> {
 		if let Some(id) = self.memory_ids[usize::from(memory)] {
 			return id;
 		}
-		let memory_type = self.sema.types.intern(Type::Memory {
-			memory_index: memory,
-		});
+		let memory_type = self.sema.types.intern_memory(memory, &[]);
 		let kind = match self.sema.address_primitive(
 			self.strings,
 			AssumptionEnvIdx::ROOT,
@@ -856,7 +854,8 @@ impl<'a> Lowerer<'a> {
 		) else {
 			unreachable!("a concrete memory type normalizes")
 		};
-		let Type::Memory { memory_index } = *self.sema.types.resolve(memory)
+		let Type::Memory { memory_index, .. } =
+			*self.sema.types.resolve(memory)
 		else {
 			unreachable!("a checked place or pointer is in a declared memory")
 		};
@@ -982,7 +981,7 @@ impl<'a> Lowerer<'a> {
 	) -> Result<Option<Primitive>, ()> {
 		let ty = self.normalize_type(ty, file_id, span)?;
 		match *self.sema.types.resolve(ty) {
-			Type::Enum { enum_index } => {
+			Type::Enum { enum_index, .. } => {
 				let repr = self.sema.enums[usize::from(enum_index)].repr;
 				self.scalar_primitive(repr, file_id, span)
 			}
@@ -2188,7 +2187,7 @@ impl<'a> Lowerer<'a> {
 			Type::F64 => mir::ValueType::F64,
 			Type::Never => mir::ValueType::Never,
 			// `Bool` among them: `enum Bool(u8)`.
-			Type::Enum { enum_index } => {
+			Type::Enum { enum_index, .. } => {
 				let repr = self.sema.enums[usize::from(enum_index)].repr;
 				self.lower_type(repr, file_id, span)?
 			}

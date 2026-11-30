@@ -1202,7 +1202,7 @@ impl Semantics {
 			Type::Struct { struct_index, .. } => {
 				Some(FieldOwner::Struct(struct_index))
 			}
-			Type::Enum { enum_index } => Some(FieldOwner::Enum(enum_index)),
+			Type::Enum { enum_index, .. } => Some(FieldOwner::Enum(enum_index)),
 			_ => None,
 		};
 		if let Some(owner) = owner {
@@ -1410,7 +1410,7 @@ impl Semantics {
 						.intern_struct(index, &vec![TypeIndex::INFER; count])
 				}
 				DeclKind::Enum(enum_index) => {
-					self.types.intern(Type::Enum { enum_index })
+					self.types.intern_enum(enum_index, &[])
 				}
 				DeclKind::TypeAlias(index) => {
 					match self.decls.intrinsics.identity_of(index) {
@@ -1623,7 +1623,7 @@ impl Semantics {
 					},
 				))
 			}
-			Type::Enum { enum_index } => Some(
+			Type::Enum { enum_index, .. } => Some(
 				self.types
 					.list(self.enums[usize::from(enum_index)].field_types)
 					[usize::from(field)],

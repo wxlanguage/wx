@@ -378,6 +378,10 @@ pub enum Type {
 	},
 	Enum {
 		enum_index: EnumIdx,
+		/// The captured package arguments, in slot order. An enum has no type
+		/// parameters of its own, so this list is empty until the enclosing
+		/// package is instantiated.
+		type_args: TypeList,
 	},
 	/// Every `memory` declaration is its own nominal type constructor. Its
 	/// `Size` — and anything else `Memory`'s synthetic impl carries — is
@@ -387,12 +391,16 @@ pub enum Type {
 	/// `Type::Struct` itself.
 	Memory {
 		memory_index: MemoryIdx,
+		/// The captured package arguments, as `Enum::type_args`.
+		type_args: TypeList,
 	},
 	/// Every `global` declaration is its own nominal type constructor, same
 	/// reasoning as `Memory` above — `Value` lives on the synthetic impl
 	/// (`GlobalDecl::value_assoc_type_index`), not here.
 	Global {
 		global_index: GlobalIdx,
+		/// The captured package arguments, as `Enum::type_args`.
+		type_args: TypeList,
 	},
 	/// One generic parameter, identified by its declaring frame and its
 	/// index within that frame. Every use shares one interned instance.
@@ -517,6 +525,36 @@ impl Type {
 			} => (
 				Type::Struct {
 					struct_index,
+					type_args: TypeList::EMPTY,
+				},
+				type_args,
+			),
+			Type::Enum {
+				enum_index,
+				type_args,
+			} => (
+				Type::Enum {
+					enum_index,
+					type_args: TypeList::EMPTY,
+				},
+				type_args,
+			),
+			Type::Memory {
+				memory_index,
+				type_args,
+			} => (
+				Type::Memory {
+					memory_index,
+					type_args: TypeList::EMPTY,
+				},
+				type_args,
+			),
+			Type::Global {
+				global_index,
+				type_args,
+			} => (
+				Type::Global {
+					global_index,
 					type_args: TypeList::EMPTY,
 				},
 				type_args,
@@ -663,6 +701,54 @@ impl TypeInterner {
 				args,
 			),
 			(
+				Type::Enum {
+					enum_index: a,
+					type_args: xs,
+				},
+				Type::Enum {
+					enum_index: b,
+					type_args: ys,
+				},
+			) if a == b => self.match_patterns(
+				self.list(*xs),
+				self.list(*ys),
+				frames,
+				frame,
+				args,
+			),
+			(
+				Type::Memory {
+					memory_index: a,
+					type_args: xs,
+				},
+				Type::Memory {
+					memory_index: b,
+					type_args: ys,
+				},
+			) if a == b => self.match_patterns(
+				self.list(*xs),
+				self.list(*ys),
+				frames,
+				frame,
+				args,
+			),
+			(
+				Type::Global {
+					global_index: a,
+					type_args: xs,
+				},
+				Type::Global {
+					global_index: b,
+					type_args: ys,
+				},
+			) if a == b => self.match_patterns(
+				self.list(*xs),
+				self.list(*ys),
+				frames,
+				frame,
+				args,
+			),
+			(
 				Type::ConstRef {
 					constant: a,
 					type_args: xs,
@@ -782,7 +868,10 @@ impl TypeInterner {
 			Type::I64,
 			Type::F32,
 			Type::F64,
-			Type::Enum { enum_index: bool },
+			Type::Enum {
+				enum_index: bool,
+				type_args: TypeList::EMPTY,
+			},
 			Type::Struct {
 				struct_index: char,
 				type_args: TypeList::EMPTY,
@@ -853,6 +942,75 @@ impl TypeInterner {
 			hash,
 			Type::Struct {
 				struct_index,
+				type_args: list,
+			},
+		)
+	}
+
+	pub fn intern_enum(
+		&mut self,
+		enum_index: EnumIdx,
+		type_args: &[TypeIndex],
+	) -> TypeIndex {
+		let shape = Type::Enum {
+			enum_index,
+			type_args: TypeList::EMPTY,
+		};
+		let hash = self.hasher.hash_one((shape, type_args));
+		if let Some(index) = self.find(hash, shape, type_args) {
+			return index;
+		}
+		let list = self.push_list(type_args);
+		self.insert(
+			hash,
+			Type::Enum {
+				enum_index,
+				type_args: list,
+			},
+		)
+	}
+
+	pub fn intern_memory(
+		&mut self,
+		memory_index: MemoryIdx,
+		type_args: &[TypeIndex],
+	) -> TypeIndex {
+		let shape = Type::Memory {
+			memory_index,
+			type_args: TypeList::EMPTY,
+		};
+		let hash = self.hasher.hash_one((shape, type_args));
+		if let Some(index) = self.find(hash, shape, type_args) {
+			return index;
+		}
+		let list = self.push_list(type_args);
+		self.insert(
+			hash,
+			Type::Memory {
+				memory_index,
+				type_args: list,
+			},
+		)
+	}
+
+	pub fn intern_global(
+		&mut self,
+		global_index: GlobalIdx,
+		type_args: &[TypeIndex],
+	) -> TypeIndex {
+		let shape = Type::Global {
+			global_index,
+			type_args: TypeList::EMPTY,
+		};
+		let hash = self.hasher.hash_one((shape, type_args));
+		if let Some(index) = self.find(hash, shape, type_args) {
+			return index;
+		}
+		let list = self.push_list(type_args);
+		self.insert(
+			hash,
+			Type::Global {
+				global_index,
 				type_args: list,
 			},
 		)
@@ -1018,7 +1176,10 @@ impl TypeInterner {
 			}
 			Type::Tuple { elements } => self.flags_of_list(elements),
 			Type::Struct { type_args, .. }
-			| Type::Function { type_args, .. } => self
+			| Type::Function { type_args, .. }
+			| Type::Enum { type_args, .. }
+			| Type::Memory { type_args, .. }
+			| Type::Global { type_args, .. } => self
 				.flags_of_list(type_args)
 				.without(TypeFlags::HAS_UNPLACED),
 			Type::Pointer { to, memory, .. } => self.flags[usize::from(to)]
@@ -1054,9 +1215,6 @@ impl TypeInterner {
 			| Type::F32
 			| Type::F64
 			| Type::Funcref
-			| Type::Enum { .. }
-			| Type::Memory { .. }
-			| Type::Global { .. }
 			| Type::Value { .. } => TypeFlags::default(),
 		}
 	}
@@ -1191,6 +1349,45 @@ impl TypeInterner {
 				Some(self.intern_struct(struct_index, &type_args))
 			}
 			(
+				Type::Enum {
+					enum_index,
+					type_args: a,
+				},
+				Type::Enum {
+					enum_index: other,
+					type_args: b,
+				},
+			) if enum_index == other => {
+				let type_args = self.meet_lists(a, b)?;
+				Some(self.intern_enum(enum_index, &type_args))
+			}
+			(
+				Type::Memory {
+					memory_index,
+					type_args: a,
+				},
+				Type::Memory {
+					memory_index: other,
+					type_args: b,
+				},
+			) if memory_index == other => {
+				let type_args = self.meet_lists(a, b)?;
+				Some(self.intern_memory(memory_index, &type_args))
+			}
+			(
+				Type::Global {
+					global_index,
+					type_args: a,
+				},
+				Type::Global {
+					global_index: other,
+					type_args: b,
+				},
+			) if global_index == other => {
+				let type_args = self.meet_lists(a, b)?;
+				Some(self.intern_global(global_index, &type_args))
+			}
+			(
 				Type::Function {
 					func_index,
 					type_args: a,
@@ -1323,6 +1520,42 @@ impl TypeInterner {
 					type_args: actual,
 				},
 			) if struct_index == other => {
+				self.learn_lists(frames, frame, slots, declared, actual)
+			}
+			(
+				Type::Enum {
+					enum_index,
+					type_args: declared,
+				},
+				Type::Enum {
+					enum_index: other,
+					type_args: actual,
+				},
+			) if enum_index == other => {
+				self.learn_lists(frames, frame, slots, declared, actual)
+			}
+			(
+				Type::Memory {
+					memory_index,
+					type_args: declared,
+				},
+				Type::Memory {
+					memory_index: other,
+					type_args: actual,
+				},
+			) if memory_index == other => {
+				self.learn_lists(frames, frame, slots, declared, actual)
+			}
+			(
+				Type::Global {
+					global_index,
+					type_args: declared,
+				},
+				Type::Global {
+					global_index: other,
+					type_args: actual,
+				},
+			) if global_index == other => {
 				self.learn_lists(frames, frame, slots, declared, actual)
 			}
 			(
@@ -1490,6 +1723,27 @@ impl TypeInterner {
 				Some(type_args) => self.intern_function(func_index, &type_args),
 				None => ty,
 			},
+			Type::Enum {
+				enum_index,
+				type_args,
+			} => match self.substitute_list(type_args, substitution) {
+				Some(type_args) => self.intern_enum(enum_index, &type_args),
+				None => ty,
+			},
+			Type::Memory {
+				memory_index,
+				type_args,
+			} => match self.substitute_list(type_args, substitution) {
+				Some(type_args) => self.intern_memory(memory_index, &type_args),
+				None => ty,
+			},
+			Type::Global {
+				global_index,
+				type_args,
+			} => match self.substitute_list(type_args, substitution) {
+				Some(type_args) => self.intern_global(global_index, &type_args),
+				None => ty,
+			},
 			Type::ConstRef {
 				constant,
 				type_args,
@@ -1569,9 +1823,6 @@ impl TypeInterner {
 			| Type::F32
 			| Type::F64
 			| Type::Funcref
-			| Type::Enum { .. }
-			| Type::Memory { .. }
-			| Type::Global { .. }
 			| Type::Value { .. } => ty,
 		}
 	}
@@ -2135,9 +2386,7 @@ mod tests {
 		let slice = types.intern(Type::Slice { of: TypeIndex::U8 });
 		let in_tuple = types.intern_tuple(&[array, TypeIndex::U8]);
 		let nested = types.intern_tuple(&[in_tuple, TypeIndex::U16]);
-		let memory = types.intern(Type::Memory {
-			memory_index: MemoryIdx::new(0),
-		});
+		let memory = types.intern_memory(MemoryIdx::new(0), &[]);
 		let pointer = types.intern(Type::Pointer {
 			to: array,
 			memory,
@@ -2296,9 +2545,7 @@ mod tests {
 		let frame = GenericFrameIdx::new(1);
 		let t = parameter(&mut types, frame, 0);
 		let m = parameter(&mut types, frame, 1);
-		let memory = types.intern(Type::Memory {
-			memory_index: MemoryIdx::new(0),
-		});
+		let memory = types.intern_memory(MemoryIdx::new(0), &[]);
 		let original = nested_signature(&mut types, t, m);
 
 		let actual = types.substitute(
@@ -2513,12 +2760,15 @@ mod tests {
 			Type::Funcref,
 			Type::Enum {
 				enum_index: EnumIdx::new(0),
+				type_args: TypeList::EMPTY,
 			},
 			Type::Memory {
 				memory_index: MemoryIdx::new(0),
+				type_args: TypeList::EMPTY,
 			},
 			Type::Global {
 				global_index: GlobalIdx::new(0),
+				type_args: TypeList::EMPTY,
 			},
 			Type::Struct {
 				struct_index: StructIdx::new(0),
@@ -2545,6 +2795,51 @@ mod tests {
 			);
 			assert_eq!(types.entries.len(), count);
 		}
+	}
+
+	/// The enum, memory and global constructors are nominal and now carry the
+	/// captured package arguments: equal arguments intern once, different ones
+	/// distinguish applications, and substitution rewrites the arguments
+	/// without touching the constructor.
+	#[test]
+	fn enum_memory_and_global_carry_and_substitute_arguments() {
+		let mut types = TypeInterner::for_tests();
+		let envs = root_frames(&mut types);
+		let frame = GenericFrameIdx::new(1);
+		let t = parameter(&mut types, frame, 0);
+		let u = parameter(&mut types, frame, 1);
+
+		let enum_ = types.intern_enum(EnumIdx::new(0), &[t]);
+		assert_eq!(
+			enum_,
+			types.intern_enum(EnumIdx::new(0), &[t]),
+			"equal arguments intern once"
+		);
+		assert_ne!(
+			enum_,
+			types.intern_enum(EnumIdx::new(0), &[u]),
+			"arguments distinguish applications"
+		);
+
+		let memory = types.intern_memory(MemoryIdx::new(0), &[t]);
+		let global = types.intern_global(GlobalIdx::new(0), &[t]);
+		let substitution = Substitution {
+			frames: &envs,
+			frame,
+			args: &[TypeIndex::I32, TypeIndex::U8],
+		};
+		assert_eq!(
+			types.substitute(enum_, substitution),
+			types.intern_enum(EnumIdx::new(0), &[TypeIndex::I32])
+		);
+		assert_eq!(
+			types.substitute(memory, substitution),
+			types.intern_memory(MemoryIdx::new(0), &[TypeIndex::I32])
+		);
+		assert_eq!(
+			types.substitute(global, substitution),
+			types.intern_global(GlobalIdx::new(0), &[TypeIndex::I32])
+		);
 	}
 
 	#[test]

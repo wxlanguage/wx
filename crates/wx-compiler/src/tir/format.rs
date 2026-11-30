@@ -270,7 +270,7 @@ impl TypeFormatter<'_> {
 				f.push_str(self.strings.resolve(symbol).unwrap());
 				self.write_type_args(f, limit, self.types.list(*type_args));
 			}
-			Type::Enum { enum_index } => {
+			Type::Enum { enum_index, .. } => {
 				let symbol = self.decls.name(*enum_index).inner;
 				f.push_str(self.strings.resolve(symbol).unwrap());
 			}
@@ -278,7 +278,7 @@ impl TypeFormatter<'_> {
 				let symbol = self.decls.name(*memory_index).inner;
 				f.push_str(self.strings.resolve(symbol).unwrap());
 			}
-			Type::Global { global_index } => {
+			Type::Global { global_index, .. } => {
 				let symbol = self.decls.name(*global_index).inner;
 				f.push_str(self.strings.resolve(symbol).unwrap());
 			}

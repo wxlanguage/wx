@@ -1228,12 +1228,12 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			// A global's name is its handle, of its own nominal type: its value
 			// is read with `Global::get` and written with `GlobalMut::set`.
 			DeclKind::Global(global_index) => {
-				let ty = self.sema.types.intern(Type::Global { global_index });
+				let ty = self.sema.types.intern_global(global_index, &[]);
 				self.body.push(ExprKind::Global(global_index), ty, span)
 			}
 			// A memory's name is its handle, as a global's is.
 			DeclKind::Memory(memory_index) => {
-				let ty = self.sema.types.intern(Type::Memory { memory_index });
+				let ty = self.sema.types.intern_memory(memory_index, &[]);
 				self.body.push(ExprKind::Memory(memory_index), ty, span)
 			}
 			_ => {

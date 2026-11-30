@@ -273,7 +273,7 @@ impl Semantics {
 			Type::Array { of, .. } | Type::Slice { of } => {
 				SmallVec::from_elem(part(of), 1)
 			}
-			Type::Enum { enum_index } => SmallVec::from_elem(
+			Type::Enum { enum_index, .. } => SmallVec::from_elem(
 				part(self.enums[usize::from(enum_index)].repr),
 				1,
 			),

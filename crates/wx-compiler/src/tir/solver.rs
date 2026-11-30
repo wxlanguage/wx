@@ -2224,7 +2224,7 @@ impl Semantics {
 			RewriteFlags::ALL,
 		)?;
 		let size = match *self.types.resolve(memory) {
-			Type::Memory { memory_index } => {
+			Type::Memory { memory_index, .. } => {
 				let size = self.decls.memories[usize::from(memory_index)]
 					.size_assoc_type_index;
 				self.alias(size)

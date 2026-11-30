@@ -627,7 +627,7 @@ impl DefinitionFormatter<'_> {
 	/// `Enum::Variant = value`, the value the variant has in the enum's repr.
 	fn variant(&self, index: ConstIdx) -> Option<String> {
 		let variant = &self.sema.decls.constants[usize::from(index)];
-		let &Type::Enum { enum_index } = self
+		let &Type::Enum { enum_index, .. } = self
 			.sema
 			.types
 			.resolve(self.sema.constants[usize::from(index)].ty)

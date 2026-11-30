@@ -115,9 +115,9 @@ impl ImplTarget {
 			Type::Array { .. } => Self::Array,
 			Type::Slice { .. } => Self::Slice,
 			Type::Struct { struct_index, .. } => Self::Struct(*struct_index),
-			Type::Enum { enum_index } => Self::Enum(*enum_index),
-			Type::Memory { memory_index } => Self::Memory(*memory_index),
-			Type::Global { global_index } => Self::Global(*global_index),
+			Type::Enum { enum_index, .. } => Self::Enum(*enum_index),
+			Type::Memory { memory_index, .. } => Self::Memory(*memory_index),
+			Type::Global { global_index, .. } => Self::Global(*global_index),
 			Type::Function { func_index, .. } => Self::Function(*func_index),
 			Type::Error
 			| Type::Infer
@@ -970,7 +970,7 @@ impl Semantics {
 				self.types.intern_struct(struct_index, &[])
 			}
 			ImplTarget::Enum(enum_index) => {
-				self.types.intern(Type::Enum { enum_index })
+				self.types.intern_enum(enum_index, &[])
 			}
 			ImplTarget::TypedFuncref
 			| ImplTarget::Array

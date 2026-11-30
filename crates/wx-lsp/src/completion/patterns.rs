@@ -132,7 +132,7 @@ pub(super) fn complete(
 	let suffix =
 		after_name(source, snapshot.compilation.comments(file), offset);
 	let constructor = match *snapshot.sema.types.resolve(expected) {
-		Type::Enum { enum_index } if forms == PatternForms::Tests => {
+		Type::Enum { enum_index, .. } if forms == PatternForms::Tests => {
 			let enum_loc =
 				snapshot.sema.decls.enums[usize::from(enum_index)].loc;
 			// The qualifier may already name this enum; otherwise a visible
@@ -192,7 +192,7 @@ pub(super) fn complete(
 			}
 			None
 		}
-		Type::Enum { enum_index } => Some(FieldOwner::Enum(enum_index)),
+		Type::Enum { enum_index, .. } => Some(FieldOwner::Enum(enum_index)),
 		Type::Struct { struct_index, .. } => {
 			Some(FieldOwner::Struct(struct_index))
 		}
@@ -281,7 +281,7 @@ impl PatternContext<'_> {
 			let Some(ty) = body.pattern_type_of(self.ast, pattern) else {
 				continue;
 			};
-			let Type::Enum { enum_index } = *self.sema.types.resolve(ty) else {
+			let Type::Enum { enum_index, .. } = *self.sema.types.resolve(ty) else {
 				continue;
 			};
 			let Some(segment) = self.ast.list(path).last() else {
@@ -436,7 +436,7 @@ impl PatternContext<'_> {
 				owner: FieldOwner::Struct(written),
 				args: type_args,
 			},
-			(DeclKind::Enum(written), Type::Enum { enum_index })
+			(DeclKind::Enum(written), Type::Enum { enum_index, .. })
 				if written == enum_index =>
 			{
 				let field_owner = FieldOwner::Enum(written);

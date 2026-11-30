@@ -393,7 +393,7 @@ impl BodyContext<'_> {
 			}
 			return bits.to_string();
 		}
-		if let Type::Enum { enum_index } = *self.sema.types.resolve(ty) {
+		if let Type::Enum { enum_index, .. } = *self.sema.types.resolve(ty) {
 			let decl = &self.sema.decls.enums[usize::from(enum_index)];
 			let (enum_name, variants) = (
 				self.sema.decls.item(decl.loc).name.inner,
@@ -427,7 +427,7 @@ impl Shapes for BodyContext<'_> {
 		}
 		match *self.sema.types.resolve(ty) {
 			Type::Tuple { .. } | Type::Struct { .. } => CtorSet::Single,
-			Type::Enum { enum_index } => {
+			Type::Enum { enum_index, .. } => {
 				match self.variant_values(enum_index) {
 					Some(values) => CtorSet::Listed(values),
 					None => CtorSet::Unlisted,

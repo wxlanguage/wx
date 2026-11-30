@@ -484,7 +484,7 @@ impl BodyBuilder<'_, '_> {
 			Type::Struct { struct_index, .. } => {
 				FieldOwner::Struct(struct_index)
 			}
-			Type::Enum { enum_index } => FieldOwner::Enum(enum_index),
+			Type::Enum { enum_index, .. } => FieldOwner::Enum(enum_index),
 			_ => {
 				let found = self
 					.sema
@@ -1042,7 +1042,7 @@ fn field_owner(ty: &Type) -> Option<FieldOwner> {
 		Type::Struct { struct_index, .. } => {
 			Some(FieldOwner::Struct(struct_index))
 		}
-		Type::Enum { enum_index } => Some(FieldOwner::Enum(enum_index)),
+		Type::Enum { enum_index, .. } => Some(FieldOwner::Enum(enum_index)),
 		_ => None,
 	}
 }

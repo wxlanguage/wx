@@ -343,7 +343,8 @@ impl Lowerer<'_> {
 		let [handle] = *self.sema.types.list(callee.args) else {
 			unreachable!("`global_get` and `global_set` take one type argument")
 		};
-		let Type::Global { global_index } = *self.sema.types.resolve(handle)
+		let Type::Global { global_index, .. } =
+			*self.sema.types.resolve(handle)
 		else {
 			unreachable!("an instance's `G: Global` is a global's handle type")
 		};

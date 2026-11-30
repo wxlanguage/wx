@@ -1320,14 +1320,25 @@ pub(super) fn known_distinct(
 				struct_index: b, ..
 			},
 		) => a != b,
-		(Type::Enum { enum_index: a }, Type::Enum { enum_index: b }) => a != b,
 		(
-			Type::Memory { memory_index: a },
-			Type::Memory { memory_index: b },
+			Type::Enum { enum_index: a, .. },
+			Type::Enum { enum_index: b, .. },
 		) => a != b,
 		(
-			Type::Global { global_index: a },
-			Type::Global { global_index: b },
+			Type::Memory {
+				memory_index: a, ..
+			},
+			Type::Memory {
+				memory_index: b, ..
+			},
+		) => a != b,
+		(
+			Type::Global {
+				global_index: a, ..
+			},
+			Type::Global {
+				global_index: b, ..
+			},
 		) => a != b,
 		(
 			Type::Function { func_index: a, .. },
@@ -1646,11 +1657,8 @@ mod tests {
 	#[test]
 	fn distinct_declarations_of_one_kind_are_known_distinct() {
 		let mut types = TypeInterner::for_tests();
-		let [a, b] = [0, 1].map(|index| {
-			types.intern(Type::Enum {
-				enum_index: EnumIdx::new(index),
-			})
-		});
+		let [a, b] =
+			[0, 1].map(|index| types.intern_enum(EnumIdx::new(index), &[]));
 		assert!(known_distinct(&types, a, b));
 		assert!(!known_distinct(&types, a, a));
 	}
