@@ -483,7 +483,7 @@ mod tests {
 	use crate::testing::DiagnosticView;
 	use crate::tir::decls::{
 		AliasIdx, BindingKey, BindingTarget, DeclKind, FunctionIdx, MemberKind,
-		Namespace, Tier, TraitIdx,
+		Tier, TraitIdx,
 	};
 	use crate::tir::impls::ImplDispatch;
 	use crate::tir::resolutions::NameResolutions;
@@ -569,7 +569,12 @@ mod tests {
 		fn definition(&self, tier: Tier, name: &str) -> DeclKind {
 			let symbol =
 				self.strings.get(name).expect("expected a fixture name");
-			let root = Namespace::Package(self.sema.decls.root_package);
+			let root = self
+				.sema
+				.decls
+				.namespaces
+				.package_scope(self.sema.decls.root_package)
+				.into();
 			let BindingTarget::Accessible(key) =
 				self.sema.decls.namespaces.symbols(root).bindings
 					[&BindingKey::new(tier, symbol)]

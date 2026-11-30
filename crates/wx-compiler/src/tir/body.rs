@@ -1235,7 +1235,7 @@ mod tests {
 	use crate::diagnostics::{DiagnosticCode, SourceSpan};
 	use crate::symbols::{Keyword, StringInterner};
 	use crate::testing::DiagnosticView;
-	use crate::tir::decls::{FunctionIdx, Scope};
+	use crate::tir::decls::FunctionIdx;
 	use crate::tir::resolutions::{Reference, Site};
 	use crate::tir::signatures::Semantics;
 	use crate::tir::signatures::tests::source_graph;
@@ -1283,10 +1283,12 @@ mod tests {
 			mut strings: StringInterner,
 		) -> Self {
 			let sema = crate::tir::check(&graph, &mut strings);
-			let file = sema
-				.decls
-				.namespaces
-				.file_id(Scope::Package(sema.decls.root_package).into());
+			let file = sema.decls.namespaces.file_id(
+				sema.decls
+					.namespaces
+					.package_scope(sema.decls.root_package)
+					.into(),
+			);
 			Self {
 				source,
 				file,

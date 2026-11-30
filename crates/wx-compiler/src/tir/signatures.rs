@@ -46,8 +46,9 @@ use super::clauses::{
 use super::decls::{
 	AliasIdx, AstEntry, AstNodeRef, BindingKey, BindingTarget, ConstIdx,
 	DeclKind, Declarations, Declared, EnumIdx, FunctionIdx, GlobalIdx,
-	InherentImplIdx, ItemLoc, MemberKind, MemberOwner, MemoryIdx, Namespace,
-	Scope, SignatureQuery, StructIdx, Tier, TraitIdx, TraitImplIdx, TypesetIdx,
+	InherentImplIdx, ItemLoc, MemberKind, MemberOwner, MemoryIdx,
+	NamespaceOwner, Scope, SignatureQuery, StructIdx, Tier, TraitIdx,
+	TraitImplIdx, TypesetIdx,
 };
 use super::impls::{ImplDispatch, ImplTarget};
 use super::imports::report_private_identifier;
@@ -68,6 +69,7 @@ use super::satisfaction::{TypeArgsNotAllowedOn, report_type_args_not_allowed};
 use super::solver::{
 	ImplMember, NormalizationDepth, RewriteFlags, Solver, SolverError,
 };
+use super::trait_scopes::TraitScopes;
 use super::typecheck::{BodyBuilder, BodyContext};
 use super::types::{
 	GenericArgArena, GenericFrameArena, GenericFrameIdx, GenericParamDecl,
@@ -570,6 +572,8 @@ pub struct Semantics {
 	pub(super) solver: Solver,
 
 	pub decls: Declarations,
+	/// Complete lexical trait sets, independent of namespace storage.
+	pub(super) trait_scopes: TraitScopes,
 	/// Built before the signature sweep and never mutated by its queries.
 	pub(super) impl_dispatch: ImplDispatch,
 	/// The trait and method each overloadable operator dispatches through.
@@ -747,21 +751,23 @@ impl Semantics {
 				MemberOwner::TraitImpl(index) => {
 					self.trait_impl_target(index)?
 				}
-				MemberOwner::Free => match current.namespace {
-					Namespace::Package(package) => {
-						steps.reverse();
-						return Some(ItemPath { package, steps });
+				MemberOwner::Free => {
+					match decls.namespaces.owner(current.namespace) {
+						NamespaceOwner::Package(package) => {
+							steps.reverse();
+							return Some(ItemPath { package, steps });
+						}
+						NamespaceOwner::Module(index) => {
+							decls.modules[usize::from(index)].loc
+						}
+						NamespaceOwner::Enum(index) => {
+							decls.enums[usize::from(index)].loc
+						}
+						NamespaceOwner::Import(index) => {
+							decls.imports[usize::from(index)].loc
+						}
 					}
-					Namespace::Module(index) => {
-						decls.modules[usize::from(index)].loc
-					}
-					Namespace::Enum(index) => {
-						decls.enums[usize::from(index)].loc
-					}
-					Namespace::Import(index) => {
-						decls.imports[usize::from(index)].loc
-					}
-				},
+				}
 			};
 			steps.push(current);
 		}
@@ -857,6 +863,7 @@ impl Semantics {
 			trait_impls: decls.trait_impls.iter().map(|_| None).collect(),
 			exports: FxHashMap::default(),
 			impl_dispatch,
+			trait_scopes: TraitScopes::new(&decls),
 			decls,
 		}
 	}
@@ -6431,9 +6438,7 @@ pub(super) mod tests {
 
 	use super::*;
 	use crate::testing::DiagnosticView;
-	use crate::tir::decls::{
-		Declarations, MemberOwner, Namespace, Scope, UseItemKind,
-	};
+	use crate::tir::decls::{Declarations, MemberOwner, UseItemKind};
 	use crate::tir::impls::ImplTarget;
 	use crate::tir::resolutions::{Reference, Route, Site};
 	use crate::tir::solver::{NormalizationDepth, RewriteFlags, Verdict};
@@ -6479,7 +6484,12 @@ pub(super) mod tests {
 		let case = TestCase::new(SOURCE);
 		case.diagnostics().assert_none();
 
-		let root = Namespace::Package(case.sema.decls.root_package);
+		let root = case
+			.sema
+			.decls
+			.namespaces
+			.package_scope(case.sema.decls.root_package)
+			.into();
 		let file_id = case.sema.decls.namespaces.file_id(root);
 		// The span of `name` inside the first occurrence of `context`.
 		let span_of = |context: &str, name: &str| {
@@ -6573,11 +6583,13 @@ pub(super) mod tests {
 		let case = TestCase::new("func f(x: Missing) {}");
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::UndeclaredIdentifier]);
-		let file_id = case
-			.sema
-			.decls
-			.namespaces
-			.file_id(Scope::Package(case.sema.decls.root_package).into());
+		let file_id = case.sema.decls.namespaces.file_id(
+			case.sema
+				.decls
+				.namespaces
+				.package_scope(case.sema.decls.root_package)
+				.into(),
+		);
 		assert!(
 			!case
 				.sema
@@ -8272,16 +8284,19 @@ pub(super) mod tests {
 			MemberLookup, TraitImplLookup, TraitMemberSelection,
 		};
 		builder.build(sema);
-		let file_id = sema
-			.decls
-			.namespaces
-			.file_id(Namespace::Package(sema.decls.root_package));
+		let file_id = sema.decls.namespaces.file_id(
+			sema.decls
+				.namespaces
+				.package_scope(sema.decls.root_package)
+				.into(),
+		);
 		let reference = SourceSpan::new(file_id, TextSpan::from(0..1));
 		let name = builder.strings.get(name).unwrap();
 		let key = BindingKey::ty(name);
 		let MemberLookup::Found(member) = sema.resolve_applicable_member(
 			builder.strings,
 			AssumptionEnvIdx::ROOT,
+			sema.decls.namespaces.package_scope(sema.decls.root_package),
 			receiver,
 			key,
 		) else {
@@ -8529,7 +8544,11 @@ pub(super) mod tests {
 		fn root_inherent_impls(
 			&self,
 		) -> impl Iterator<Item = InherentImplIdx> + '_ {
-			let root = Scope::Package(self.sema.decls.root_package);
+			let root = self
+				.sema
+				.decls
+				.namespaces
+				.package_scope(self.sema.decls.root_package);
 			(self.sema.decls.inherent_impls.iter().enumerate())
 				.filter(move |(_, decl)| decl.namespace == root)
 				.map(|(index, _)| InherentImplIdx::new(index as u32))
@@ -8537,7 +8556,11 @@ pub(super) mod tests {
 
 		/// The declaration [`Self::resolve`] finds, as its row.
 		fn resolve_loc(&self, tier: Tier, path: &str) -> ItemLoc {
-			let root = Scope::Package(self.sema.decls.root_package);
+			let root = self
+				.sema
+				.decls
+				.namespaces
+				.package_scope(self.sema.decls.root_package);
 			let file_id = self.sema.decls.namespaces.file_id(root.into());
 
 			let segments: Box<[ast::PathSegment]> = path
@@ -11523,6 +11546,9 @@ pub(super) mod tests {
 						.resolve_applicable_member(
 							builder.strings,
 							AssumptionEnvIdx::ROOT,
+							sema.decls
+								.namespaces
+								.package_scope(sema.decls.root_package),
 							receiver,
 							key,
 						)
@@ -11593,6 +11619,9 @@ pub(super) mod tests {
 					sema.resolve_applicable_member(
 						builder.strings,
 						AssumptionEnvIdx::ROOT,
+						sema.decls
+							.namespaces
+							.package_scope(sema.decls.root_package),
 						receiver,
 						BindingKey::ty(builder.strings.get("Extra").unwrap())
 					),
@@ -12801,7 +12830,7 @@ pub(super) mod tests {
 	#[test]
 	fn memory_tag_membership_waits_for_associated_equalities() {
 		let mut case = TestCase::new(indoc! {"
-            impl Memory for u32 { type Size = u32; const SELF: Self = 0; const DATA_END: Self::*u8 = transmute::<u32, Self::*u8>(0); }
+            memory heap: u32;
 
             trait Container {
                 type Item;
@@ -12809,18 +12838,23 @@ pub(super) mod tests {
 
             func test<
                 T: Container where { Item = U::Item::*u8 },
-                U: Container where { Item = u32 },
+                U: Container where { Item = heap },
             >(ptr: T::Item) {}
         "});
 		case.diagnostics().assert_none();
 		// `T::Item` means a pointer tagged with `U::Item`, which `U`'s equality
-		// makes `u32`, a memory.
+		// makes `heap`, a memory.
+		let DeclKind::Memory(memory_index) = case.resolve(Tier::Type, "heap")
+		else {
+			panic!("expected `heap` to be a memory");
+		};
+		let memory = case.sema.types.intern(Type::Memory { memory_index });
 		let ptr = case.normalized_param("test", 0);
 		assert_eq!(
 			case.sema.types.resolve(ptr),
 			&Type::Pointer {
 				to: TypeIndex::U8,
-				memory: TypeIndex::U32,
+				memory,
 				ownership: ast::Ownership::Exclusive
 			}
 		);
@@ -14760,16 +14794,13 @@ pub(super) mod tests {
 	#[test]
 	fn synthetic_values_normalize_and_synthetic_cycles_recover() {
 		let mut case = TestCase::new(indoc! {r#"
-			typeset PointerSize { u32 }
-			trait Memory { type Size: PointerSize; }
-			trait Global { type Value; }
 			trait Container { type Item; }
 			struct Wrapper();
 			impl Container for Wrapper { type Item = u32; }
 			func f(a: heap::Size, b: host::shared::Size) {}
 			memory heap: Wrapper::Item;
 			global counter: Wrapper::Item = 0;
-			import "env" as host { memory shared: super::Wrapper::Item; global counter: super::Wrapper::Item; }
+			import "env" as host { use super::Container; memory shared: super::Wrapper::Item; global counter: super::Wrapper::Item; }
 		"#});
 		assert!(
 			case.sema.diagnostics.is_empty(),
@@ -14805,9 +14836,7 @@ pub(super) mod tests {
 			"import \"env\" as host { memory heap: heap::Size; }",
 			"import \"env\" as host { memory heap: super::host::heap::Size; }",
 		] {
-			let case = TestCase::new(&format!(
-				"trait Memory {{ type Size; }} {declaration}"
-			));
+			let case = TestCase::new(declaration);
 			assert_eq!(
 				case.sema.diagnostics.len(),
 				1,
@@ -17751,6 +17780,9 @@ pub(super) mod tests {
 						.resolve_applicable_member(
 							builder.strings,
 							sema.assumption_envs.normalized(frame),
+							sema.decls
+								.namespaces
+								.package_scope(sema.decls.root_package),
 							TypeIndex::I32,
 							key,
 						)
@@ -17833,6 +17865,9 @@ pub(super) mod tests {
 					sema.resolve_applicable_member(
 						builder.strings,
 						sema.assumption_envs.written(frame),
+						sema.decls
+							.namespaces
+							.package_scope(sema.decls.root_package),
 						ty,
 						BindingKey::ty(builder.strings.get("Output").unwrap())
 					),
@@ -17847,6 +17882,9 @@ pub(super) mod tests {
 					sema.resolve_applicable_member(
 						builder.strings,
 						sema.assumption_envs.written(frame),
+						sema.decls
+							.namespaces
+							.package_scope(sema.decls.root_package),
 						ty,
 						BindingKey::ty(builder.strings.get("Output").unwrap())
 					),
@@ -17889,6 +17927,9 @@ pub(super) mod tests {
 						.resolve_applicable_member(
 							builder.strings,
 							sema.assumption_envs.normalized(frame),
+							sema.decls
+								.namespaces
+								.package_scope(sema.decls.root_package),
 							receiver,
 							key,
 						)
@@ -19120,7 +19161,7 @@ pub(super) mod tests {
 				.sema
 				.decls
 				.namespaces
-				.symbols(Namespace::Package(dep))
+				.symbols(case.sema.decls.namespaces.package_scope(dep).into())
 				.bindings
 				.contains_key(&BindingKey::value(
 					case.strings.get("run").unwrap()

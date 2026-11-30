@@ -20,7 +20,7 @@
 //!
 //! Deliberately stops at the namespace graph's edge. Once a segment
 //! resolves to a `DeclKind` that doesn't own a namespace of its own
-//! (`Namespace::of` returns `None`) — a struct, an enum variant, a
+//! (`Declarations::entered_by` returns `None`) — a struct, an enum variant, a
 //! trait, ... — there's nowhere left to look up the next segment using this
 //! module's own machinery: namespace bindings are the only kind it knows
 //! about. Resolving `Type::member` needs the inherent/trait impl dispatch
@@ -262,8 +262,7 @@ impl<'r> PathResolver<'r> {
 							first_namespace_with_type_args,
 						};
 					};
-					let Some(namespace) = self.decls.namespaces.entered_by(loc)
-					else {
+					let Some(namespace) = self.decls.entered_by(loc) else {
 						return PathResolution {
 							stopped_at: index as u32,
 							stopped_with: outcome,
@@ -285,7 +284,8 @@ impl<'r> PathResolver<'r> {
 				// bind may be a member of its impls, which is the caller's to
 				// look up past the enum, as past any other type.
 				BindingLookup::NotFound { .. }
-					if let Namespace::Enum(_) = base
+					if let super::decls::NamespaceOwner::Enum(_) =
+						self.decls.namespaces.owner(base)
 						&& let Some((
 							target,
 							visibility,
@@ -653,7 +653,7 @@ mod tests {
 		}
 
 		fn root_namespace(&self) -> Scope {
-			Scope::Package(self.decls.root_package)
+			self.decls.namespaces.package_scope(self.decls.root_package)
 		}
 
 		/// Supply a source offset for diagnostic tests; synthetic queries use empty spans.
@@ -790,7 +790,7 @@ mod tests {
 		let DeclKind::Module(inner) = inner_key.symbol_kind(&case.decls) else {
 			panic!("expected a module");
 		};
-		let inner_namespace = Scope::Module(inner);
+		let inner_namespace = case.decls.modules[usize::from(inner)].scope;
 
 		let resolution = case.try_resolve(inner_namespace, Tier::Type, "Outer");
 		assert_eq!(resolution.stopped_at, 0);
@@ -863,7 +863,11 @@ mod tests {
 
 		let root = case.root_namespace();
 		let key = case.resolve(root, Tier::Type, "core::i32").expect_success();
-		let core = Namespace::Package(case.decls.namespaces.core_package());
+		let core = case
+			.decls
+			.namespaces
+			.package_scope(case.decls.namespaces.core_package())
+			.into();
 		assert_eq!(key.namespace, core);
 	}
 
@@ -900,7 +904,11 @@ mod tests {
 		let key = case
 			.resolve(root, Tier::Type, "kernel::i32")
 			.expect_success();
-		let core = Namespace::Package(case.decls.namespaces.core_package());
+		let core = case
+			.decls
+			.namespaces
+			.package_scope(case.decls.namespaces.core_package())
+			.into();
 		assert_eq!(key.namespace, core);
 	}
 
@@ -918,7 +926,8 @@ mod tests {
 		let DeclKind::Module(module) = module.symbol_kind(&case.decls) else {
 			panic!("`core::intrinsics` is a module")
 		};
-		let intrinsics = Namespace::from(Scope::Module(module));
+		let intrinsics =
+			Namespace::from(case.decls.modules[usize::from(module)].scope);
 		for path in ["intrinsics::i32_add", "core::intrinsics::i32_add"] {
 			let key = case.resolve(root, Tier::Value, path).expect_success();
 			assert_eq!(key.namespace, intrinsics, "{path}");
@@ -1089,7 +1098,7 @@ mod tests {
 			.item(case.decls.modules[usize::from(module)].loc)
 			.name;
 		assert_eq!(case.strings.resolve(name.inner), Some("b"));
-		let namespace = Scope::Module(module);
+		let namespace = case.decls.modules[usize::from(module)].scope;
 		let original =
 			case.resolve(namespace, Tier::Type, "C").expect_success();
 		assert_eq!(target, original);

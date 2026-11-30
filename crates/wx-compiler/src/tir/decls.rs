@@ -812,6 +812,7 @@ impl FieldOwner {
 pub struct EnumDecl {
 	/// Its row, in the table of the scope it is written in.
 	pub loc: ItemLoc,
+	pub namespace: NamespaceIdx,
 	/// The enum's variants, in written order, a duplicate name included: a
 	/// variant is a constant of the enum's type, and an enum's variants are
 	/// one run of `constants`, so a variant's position is what its implicit
@@ -1520,7 +1521,7 @@ pub enum DeclKind {
 	Package(PackageId),
 	/// A package instance, `package "key" as alias;`: the name it binds. What a path
 	/// continues into is the package it instantiates, which only
-	/// [`Namespaces::entered_by`] can say.
+	/// `Declarations::entered_by` can say.
 	PackageInstance(PackageInstanceIdx),
 	Enum(EnumIdx),
 	EnumVariant(ConstIdx),
@@ -1609,12 +1610,15 @@ impl DeclKind {
 	}
 }
 
-/// Something a path can continue into: what `a::` names when `a` is a
-/// package, a module, an enum or an import block. Each is addressed by its
-/// owner's own index, so the handle and the owner are one thing.
+index_newtype!(NamespaceIdx);
+
+/// A namespace's identity, independent of the declaration that owns it.
+pub use NamespaceIdx as Namespace;
+
+/// The declaration owning a namespace; not an index into namespace storage.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
-pub enum Namespace {
+pub enum NamespaceOwner {
 	Package(PackageId),
 	Module(ModuleIdx),
 	Enum(EnumIdx),
@@ -1627,31 +1631,12 @@ pub enum Namespace {
 /// names. Enums expose variants through paths and are not scopes.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
-pub enum Scope {
-	Package(PackageId),
-	Module(ModuleIdx),
-	Import(ImportIdx),
-}
+pub struct Scope(NamespaceIdx);
 
 impl From<Scope> for Namespace {
 	#[inline]
 	fn from(scope: Scope) -> Self {
-		match scope {
-			Scope::Package(package) => Self::Package(package),
-			Scope::Module(module) => Self::Module(module),
-			Scope::Import(import) => Self::Import(import),
-		}
-	}
-}
-
-impl Namespace {
-	pub(super) fn as_scope(self) -> Option<Scope> {
-		match self {
-			Self::Package(package) => Some(Scope::Package(package)),
-			Self::Module(module) => Some(Scope::Module(module)),
-			Self::Import(import) => Some(Scope::Import(import)),
-			Self::Enum(_) => None,
-		}
+		scope.0
 	}
 }
 
@@ -1714,11 +1699,12 @@ impl SymbolTable {
 	}
 }
 
-/// A scope's symbols, plus what only a scope has: a place in the lexical tree
-/// and the globs its `use path::*;` items brought in.
+/// Lexical metadata alongside a namespace's symbols: its owner, place in the
+/// lexical tree and the globs its `use path::*;` items brought in.
 #[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
 pub struct ScopeTable {
-	pub symbols: SymbolTable,
+	owner: ScopeOwner,
+	declaration: ItemLoc,
 	pub parent: Option<Scope>,
 	/// The package this scope belongs to — every scope is inside exactly
 	/// one, so it's stored rather than recovered by walking parents.
@@ -1730,35 +1716,16 @@ pub struct ScopeTable {
 }
 
 impl ScopeTable {
-	/// A module or import block has the same explicit scope qualifiers:
-	/// `self` names its own declaration `own`, `super` the one of the scope
-	/// it is written in, `parent_key`, and `package` its package's root.
-	/// `super` is private, so it is reached from the scope and its
-	/// descendants only (`super::super::x`): a glob from its parent does not
-	/// bring it in, and `shapes::super` is not a path.
+	/// Describe a child lexical scope; `push_scope` installs its qualifiers.
 	fn child(
-		mut symbols: SymbolTable,
+		owner: ScopeOwner,
 		own: ItemLoc,
 		parent: Scope,
-		parent_key: ItemLoc,
 		package_id: PackageId,
 	) -> Self {
-		for (name, target, visibility) in [
-			(Keyword::SelfLower, own, Visibility::Public),
-			(
-				Keyword::Package,
-				ItemLoc::new(Namespace::Package(package_id), DeclIdx::SELF),
-				Visibility::Public,
-			),
-			(Keyword::Super, parent_key, Visibility::Private),
-		] {
-			symbols.bindings.insert(
-				BindingKey::ty(name.symbol()),
-				Binding::definition(target, visibility),
-			);
-		}
 		Self {
-			symbols,
+			owner,
+			declaration: own,
 			parent: Some(parent),
 			package_id,
 			glob_imports: Vec::new(),
@@ -1766,24 +1733,75 @@ impl ScopeTable {
 	}
 }
 
-/// Every namespace's table, each list indexed by its owner's own index:
-/// `packages` by `PackageId`, `modules` by `ModuleIdx`, `enums` by `EnumIdx`
-/// and `imports` by `ImportIdx`. An owner and its table are pushed together,
-/// which is what keeps the two aligned.
+#[derive(Clone, Copy)]
+#[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
+enum ScopeOwner {
+	Package(PackageId),
+	Module(ModuleIdx),
+	Import(ImportIdx),
+}
+
+#[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
+enum NamespaceKind {
+	Scope(ScopeTable),
+	/// Variant expressions retain their enclosing lexical scope.
+	Enum {
+		owner: EnumIdx,
+		scope: Scope,
+	},
+}
+
+#[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
+struct NamespaceData {
+	symbols: SymbolTable,
+	kind: NamespaceKind,
+}
+
+/// One arena for every namespace. Owners and lexical scopes address the same
+/// entries; package IDs have a small root-handle mapping, not separate tables.
 #[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
 pub struct Namespaces {
 	/// The package that provides the core: its root is the prelude, the
 	/// last place an unqualified name is looked up, and a builtin name
 	/// (`u8`, `Add`, ...) is only recognized in it.
 	core_package: PackageId,
-	packages: Vec<ScopeTable>,
-	modules: Vec<ScopeTable>,
-	enums: Vec<SymbolTable>,
-	imports: Vec<ScopeTable>,
+	entries: Vec<NamespaceData>,
+	packages: Vec<Scope>,
 	/// Every package instance, indexed by `PackageInstanceIdx`. Held here because what
 	/// a package instance's alias leads into is part of how a path walks, and the
 	/// item says which package that is.
 	package_instances: Vec<PackageInstanceDecl>,
+}
+
+/// Owner records borrowed by import resolution, which mutates namespace
+/// bindings but never these declarations.
+#[derive(Clone, Copy)]
+pub(super) struct NamespaceDeclarations<'a> {
+	pub(super) modules: &'a [ModuleDecl],
+	pub(super) enums: &'a [EnumDecl],
+	pub(super) imports: &'a [ImportDecl],
+}
+
+impl NamespaceDeclarations<'_> {
+	pub(super) fn entered_by(
+		self,
+		namespaces: &Namespaces,
+		loc: ItemLoc,
+	) -> Option<NamespaceIdx> {
+		Some(match namespaces.kind(loc) {
+			DeclKind::Package(id) => namespaces.package_scope(id).into(),
+			DeclKind::Module(id) => self.modules[usize::from(id)].scope.into(),
+			DeclKind::Enum(id) => self.enums[usize::from(id)].namespace,
+			DeclKind::Import(id) => self.imports[usize::from(id)].scope.into(),
+			// Package instances still enter the instantiated package's root.
+			DeclKind::PackageInstance(id) => namespaces
+				.package_scope(
+					namespaces.package_instances[usize::from(id)].package?,
+				)
+				.into(),
+			_ => return None,
+		})
+	}
 }
 
 /// The result of [`Namespaces::lookup`]/[`Namespaces::indirect_lookup`].
@@ -1996,10 +2014,8 @@ impl Namespaces {
 	fn new(core_package: PackageId) -> Self {
 		Self {
 			core_package,
+			entries: Vec::new(),
 			packages: Vec::new(),
-			modules: Vec::new(),
-			enums: Vec::new(),
-			imports: Vec::new(),
 			package_instances: Vec::new(),
 		}
 	}
@@ -2008,75 +2024,124 @@ impl Namespaces {
 		self.core_package
 	}
 
-	pub(super) fn symbols(&self, namespace: Namespace) -> &SymbolTable {
-		match namespace {
-			Namespace::Package(package) => {
-				&self.packages[package.as_usize()].symbols
-			}
-			Namespace::Module(module) => {
-				&self.modules[usize::from(module)].symbols
-			}
-			Namespace::Enum(enum_index) => &self.enums[usize::from(enum_index)],
-			Namespace::Import(import) => {
-				&self.imports[usize::from(import)].symbols
-			}
+	pub fn package_scope(&self, package: PackageId) -> Scope {
+		self.packages[package.as_usize()]
+	}
+
+	pub fn owner(&self, namespace: Namespace) -> NamespaceOwner {
+		match &self.entries[usize::from(namespace)].kind {
+			NamespaceKind::Scope(scope) => match scope.owner {
+				ScopeOwner::Package(id) => NamespaceOwner::Package(id),
+				ScopeOwner::Module(id) => NamespaceOwner::Module(id),
+				ScopeOwner::Import(id) => NamespaceOwner::Import(id),
+			},
+			NamespaceKind::Enum { owner, .. } => NamespaceOwner::Enum(*owner),
 		}
 	}
 
-	fn symbols_mut(&mut self, namespace: Namespace) -> &mut SymbolTable {
-		match namespace {
-			Namespace::Package(package) => {
-				&mut self.packages[package.as_usize()].symbols
-			}
-			Namespace::Module(module) => {
-				&mut self.modules[usize::from(module)].symbols
-			}
-			Namespace::Enum(enum_index) => {
-				&mut self.enums[usize::from(enum_index)]
-			}
-			Namespace::Import(import) => {
-				&mut self.imports[usize::from(import)].symbols
-			}
+	pub(super) fn as_scope(&self, namespace: Namespace) -> Option<Scope> {
+		match self.entries[usize::from(namespace)].kind {
+			NamespaceKind::Scope(_) => Some(Scope(namespace)),
+			NamespaceKind::Enum { .. } => None,
 		}
+	}
+
+	pub(super) fn lexical_scope(&self, namespace: Namespace) -> Scope {
+		match self.entries[usize::from(namespace)].kind {
+			NamespaceKind::Scope(_) => Scope(namespace),
+			NamespaceKind::Enum { scope, .. } => scope,
+		}
+	}
+
+	fn next_index(&self) -> NamespaceIdx {
+		NamespaceIdx::new(u32::try_from(self.entries.len()).unwrap())
+	}
+
+	/// `self` names the scope's declaration, `package` its package root, and
+	/// a child's private `super` its parent declaration. Private `super` is
+	/// not exposed through a parent's glob or a sibling's qualified path.
+	fn push_scope(
+		&mut self,
+		mut symbols: SymbolTable,
+		data: ScopeTable,
+	) -> Scope {
+		let scope = Scope(self.next_index());
+		let root = if data.parent.is_none() {
+			data.declaration
+		} else {
+			ItemLoc::new(
+				self.package_scope(data.package_id).into(),
+				DeclIdx::SELF,
+			)
+		};
+		for (name, target) in [
+			(Keyword::SelfLower, data.declaration),
+			(Keyword::Package, root),
+		] {
+			symbols.bindings.insert(
+				BindingKey::ty(name.symbol()),
+				Binding::definition(target, Visibility::Public),
+			);
+		}
+		if let Some(parent) = data.parent {
+			symbols.bindings.insert(
+				BindingKey::ty(Keyword::Super.symbol()),
+				Binding::definition(
+					self.scope(parent).declaration,
+					Visibility::Private,
+				),
+			);
+		}
+		self.entries.push(NamespaceData {
+			symbols,
+			kind: NamespaceKind::Scope(data),
+		});
+		scope
+	}
+
+	pub(super) fn symbols(&self, namespace: Namespace) -> &SymbolTable {
+		&self.entries[usize::from(namespace)].symbols
+	}
+
+	fn symbols_mut(&mut self, namespace: Namespace) -> &mut SymbolTable {
+		&mut self.entries[usize::from(namespace)].symbols
 	}
 
 	/// Every declaration of every namespace, in no particular order.
 	pub fn keys(&self) -> impl Iterator<Item = ItemLoc> + '_ {
-		let packages = self
-			.packages
-			.iter()
-			.map(|table| Namespace::Package(table.package_id));
-		let modules = (0..self.modules.len())
-			.map(|index| Namespace::Module(ModuleIdx::new(index as u32)));
-		let enums = (0..self.enums.len())
-			.map(|index| Namespace::Enum(EnumIdx::new(index as u32)));
-		let imports = (0..self.imports.len())
-			.map(|index| Namespace::Import(ImportIdx::new(index as u32)));
-		packages
-			.chain(modules)
-			.chain(enums)
-			.chain(imports)
-			.flat_map(move |namespace| {
-				(0..self.symbols(namespace).items.len()).map(move |index| {
-					ItemLoc::new(namespace, DeclIdx::new(index as u32))
-				})
+		self.indices().flat_map(move |namespace| {
+			(0..self.symbols(namespace).items.len()).map(move |index| {
+				ItemLoc::new(namespace, DeclIdx::new(index as u32))
 			})
+		})
+	}
+
+	pub(super) fn indices(&self) -> impl Iterator<Item = NamespaceIdx> + '_ {
+		(0..self.entries.len()).map(|index| NamespaceIdx::new(index as u32))
+	}
+
+	/// Every lexical namespace; enum tables are not writing scopes.
+	pub fn scopes(&self) -> impl Iterator<Item = Scope> + '_ {
+		self.indices()
+			.filter_map(|namespace| self.as_scope(namespace))
 	}
 
 	pub(super) fn scope(&self, scope: Scope) -> &ScopeTable {
-		match scope {
-			Scope::Package(package) => &self.packages[package.as_usize()],
-			Scope::Module(module) => &self.modules[usize::from(module)],
-			Scope::Import(import) => &self.imports[usize::from(import)],
-		}
+		let NamespaceKind::Scope(data) =
+			&self.entries[usize::from(scope.0)].kind
+		else {
+			unreachable!("Scope handles only address lexical scopes")
+		};
+		data
 	}
 
 	pub(super) fn scope_mut(&mut self, scope: Scope) -> &mut ScopeTable {
-		match scope {
-			Scope::Package(package) => &mut self.packages[package.as_usize()],
-			Scope::Module(module) => &mut self.modules[usize::from(module)],
-			Scope::Import(import) => &mut self.imports[usize::from(import)],
-		}
+		let NamespaceKind::Scope(data) =
+			&mut self.entries[usize::from(scope.0)].kind
+		else {
+			unreachable!("Scope handles only address lexical scopes")
+		};
+		data
 	}
 
 	pub(super) fn file_id(&self, namespace: Namespace) -> FileId {
@@ -2099,7 +2164,7 @@ impl Namespaces {
 
 	/// The rows of the package instances that instantiate `package`, in any
 	/// package and scope, in the order they were scanned: what
-	/// [`Self::entered_by`] maps back to `package`.
+	/// `Declarations::entered_by` maps back to `package`.
 	pub fn instances_of(
 		&self,
 		package: PackageId,
@@ -2107,24 +2172,6 @@ impl Namespaces {
 		(self.package_instances.iter())
 			.filter(move |instance| instance.package == Some(package))
 			.map(|instance| instance.loc)
-	}
-
-	/// The namespace a path continues into after `loc`: what `a::` names
-	/// when `a` is a package, a module, an enum, an import block or a crate
-	/// item. `None` for anything a path cannot continue through.
-	pub(super) fn entered_by(&self, loc: ItemLoc) -> Option<Namespace> {
-		Some(match self.kind(loc) {
-			DeclKind::Package(package) => Namespace::Package(package),
-			DeclKind::Module(module) => Namespace::Module(module),
-			DeclKind::Enum(enum_index) => Namespace::Enum(enum_index),
-			DeclKind::Import(import) => Namespace::Import(import),
-			// Until instances are told apart, a package instance leads into its
-			// package's own namespace.
-			DeclKind::PackageInstance(index) => Namespace::Package(
-				self.package_instances[usize::from(index)].package?,
-			),
-			_ => return None,
-		})
 	}
 
 	/// Whether `scope` is `ancestor` itself, or nested inside it.
@@ -2152,8 +2199,8 @@ impl Namespaces {
 			Visibility::Public => true,
 			// An enum has no lexical scope; import signatures do, and inherit
 			// access to private declarations in their enclosing module.
-			Visibility::Private => target
-				.as_scope()
+			Visibility::Private => self
+				.as_scope(target)
 				.is_some_and(|target| self.contains(target, accessor)),
 		}
 	}
@@ -2264,7 +2311,7 @@ impl Namespaces {
 		target: Namespace,
 		key: BindingKey,
 	) -> BindingLookup {
-		let Some(target) = target.as_scope() else {
+		let Some(target) = self.as_scope(target) else {
 			return BindingLookup::NotFound { skipped: None };
 		};
 		let mut candidates = CandidateMerge::new();
@@ -2392,7 +2439,7 @@ impl Namespaces {
 		let own = Namespace::from(accessor);
 		match self.lookup(use_items, accessor, own, key) {
 			BindingLookup::NotFound { skipped } => {
-				let prelude = Namespace::Package(self.core_package);
+				let prelude = self.package_scope(self.core_package).into();
 				match self.lookup(use_items, accessor, prelude, key) {
 					// What the scope's own globs skipped explains the miss.
 					BindingLookup::NotFound { .. } => {
@@ -2523,6 +2570,7 @@ pub struct ModuleDecl {
 	/// Its row, in the table of the scope `mod foo` is written in, which is
 	/// where its name is bound and what `super` names inside it.
 	pub loc: ItemLoc,
+	pub scope: Scope,
 	/// The file that IS `foo`'s content: `foo.wx` for `mod foo;`, or the
 	/// file `mod foo { .. }` is written in, its row's
 	/// (`Declarations::file_id(decl)`), for an inline module.
@@ -2565,6 +2613,7 @@ pub struct ImportDecl {
 	/// Its row, in the table of the scope the block is written in, where
 	/// its alias is bound.
 	pub loc: ItemLoc,
+	pub scope: Scope,
 	pub external_name: ast::Spanned<SymbolU32>,
 }
 
@@ -2729,6 +2778,16 @@ impl DuplicateDefinitionDiagnostic<'_> {
 }
 
 impl Declarations {
+	/// The namespace a path through this declaration enters.
+	pub(super) fn entered_by(&self, loc: ItemLoc) -> Option<NamespaceIdx> {
+		NamespaceDeclarations {
+			modules: &self.modules,
+			enums: &self.enums,
+			imports: &self.imports,
+		}
+		.entered_by(&self.namespaces, loc)
+	}
+
 	/// The declaration `loc` addresses, its row.
 	pub fn item(&self, loc: ItemLoc) -> &ItemDecl {
 		self.namespaces.item(loc)
@@ -2740,17 +2799,10 @@ impl Declarations {
 		self.import_entries.get(&loc)
 	}
 
-	/// The scope `loc` is declared in, where the names its signature writes
-	/// are looked up: its table's, or for an enum's variant, the enum's.
+	/// The scope where the declaration's signature resolves names. Enum
+	/// variants use the scope surrounding their enum, not its variant table.
 	pub fn scope(&self, loc: ItemLoc) -> Scope {
-		match loc.namespace {
-			Namespace::Package(package) => Scope::Package(package),
-			Namespace::Module(module) => Scope::Module(module),
-			Namespace::Import(import) => Scope::Import(import),
-			Namespace::Enum(index) => {
-				self.scope(self.enums[usize::from(index)].loc)
-			}
-		}
+		self.namespaces.lexical_scope(loc.namespace)
 	}
 
 	/// The file `loc` is declared in: its table's, since every namespace is
@@ -2839,8 +2891,8 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				package.id.as_usize(),
 				"packages are listed in `PackageId` order"
 			);
-			let root =
-				ItemLoc::new(Namespace::Package(package.id), DeclIdx::SELF);
+			let own_namespace = namespaces.next_index();
+			let root = ItemLoc::new(own_namespace, DeclIdx::SELF);
 			let mut symbols = SymbolTable::new(
 				package.modules[package.root.as_usize()].file_id,
 			);
@@ -2854,22 +2906,18 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				},
 				Visibility::Private,
 			));
-			for symbol in [
-				ast::Keyword::SelfLower.symbol(),
-				ast::Keyword::Package.symbol(),
-			] {
-				symbols.bindings.insert(
-					BindingKey::ty(symbol),
-					Binding::definition(root, Visibility::Public),
-				);
-			}
 
-			namespaces.packages.push(ScopeTable {
+			let scope = namespaces.push_scope(
 				symbols,
-				parent: None,
-				package_id: package.id,
-				glob_imports: Vec::new(),
-			});
+				ScopeTable {
+					owner: ScopeOwner::Package(package.id),
+					declaration: root,
+					parent: None,
+					package_id: package.id,
+					glob_imports: Vec::new(),
+				},
+			);
+			namespaces.packages.push(scope);
 		}
 
 		let mut builder = Self {
@@ -2931,7 +2979,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				Site::Label(SourceSpan::new(file, instance.package_name.span)),
 				Reference::Item {
 					item: ItemLoc::new(
-						Namespace::Package(package),
+						builder.namespaces.package_scope(package).into(),
 						DeclIdx::SELF,
 					),
 					route: Route::Direct,
@@ -2944,6 +2992,11 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 			resolutions,
 			builder.strings,
 			&mut builder.namespaces,
+			NamespaceDeclarations {
+				modules: &builder.modules,
+				enums: &builder.enums,
+				imports: &builder.imports,
+			},
 			&builder.use_items,
 			&builder.use_paths,
 			&builder.pending_named_imports,
@@ -3039,7 +3092,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 			);
 			let package = &packages[source_module.package_id.as_usize()];
 			let scope = match &source_module.declaration {
-				None => Scope::Package(package.id),
+				None => self.namespaces.package_scope(package.id),
 				Some(declaration) => {
 					let parent_module =
 						&package.modules[declaration.parent.as_usize()];
@@ -3072,7 +3125,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 							.report(),
 						);
 					}
-					Scope::Module(module)
+					self.modules[usize::from(module)].scope
 				}
 			};
 			file_namespaces.push(scope);
@@ -3716,18 +3769,6 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 		);
 	}
 
-	/// The declaration that names `scope`: a module's or an import block's
-	/// row, or a package's own entry.
-	fn scope_key(&self, scope: Scope) -> ItemLoc {
-		match scope {
-			Scope::Package(package) => {
-				ItemLoc::new(Namespace::Package(package), DeclIdx::SELF)
-			}
-			Scope::Module(module) => self.modules[usize::from(module)].loc,
-			Scope::Import(import) => self.imports[usize::from(import)].loc,
-		}
-	}
-
 	/// Pushes a module, its row in `parent`'s table and its scope, which
 	/// binds `self` to the module, `package` to its package's root and
 	/// `super` to the scope it was declared in.
@@ -3748,15 +3789,20 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				Visibility::from(pub_at),
 			),
 		);
-		let parent_key = self.scope_key(parent);
-		self.modules.push(ModuleDecl { loc, own_file });
-		self.namespaces.modules.push(ScopeTable::child(
+		let scope = self.namespaces.push_scope(
 			SymbolTable::new(own_file),
+			ScopeTable::child(
+				ScopeOwner::Module(index),
+				loc,
+				parent,
+				package_id,
+			),
+		);
+		self.modules.push(ModuleDecl {
 			loc,
-			parent,
-			parent_key,
-			package_id,
-		));
+			own_file,
+			scope,
+		});
 		index
 	}
 
@@ -3780,15 +3826,20 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				Visibility::Private,
 			),
 		);
-		let parent_key = self.scope_key(parent);
-		self.imports.push(ImportDecl { loc, external_name });
-		self.namespaces.imports.push(ScopeTable::child(
+		let scope = self.namespaces.push_scope(
 			SymbolTable::new(file_id),
+			ScopeTable::child(
+				ScopeOwner::Import(index),
+				loc,
+				parent,
+				package_id,
+			),
+		);
+		self.imports.push(ImportDecl {
 			loc,
-			parent,
-			parent_key,
-			package_id,
-		));
+			external_name,
+			scope,
+		});
 		index
 	}
 
@@ -4076,7 +4127,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				let variants = || ast.ids(*variants).zip(ast.list(*variants));
 				let enum_index =
 					EnumIdx::new(u32::try_from(self.enums.len()).unwrap());
-				let own_namespace = Namespace::Enum(enum_index);
+				let own_namespace = self.namespaces.next_index();
 				let loc = self.push_decl(
 					Namespace::from(namespace),
 					ItemDecl::new(
@@ -4085,7 +4136,13 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 						Visibility::from(*pub_at),
 					),
 				);
-				self.namespaces.enums.push(SymbolTable::new(file_id));
+				self.namespaces.entries.push(NamespaceData {
+					symbols: SymbolTable::new(file_id),
+					kind: NamespaceKind::Enum {
+						owner: enum_index,
+						scope: namespace,
+					},
+				});
 				// Each variant's row, in the enum's own table.
 				let first_variant =
 					ConstIdx::new(u32::try_from(self.constants.len()).unwrap());
@@ -4122,6 +4179,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				}
 				self.enums.push(EnumDecl {
 					loc,
+					namespace: own_namespace,
 					variants: first_variant..end_variant,
 					fields,
 				});
@@ -4334,7 +4392,11 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				}
 
 				for id in ast.ids(*items) {
-					self.scan_item(file_id, Scope::Module(module), id);
+					self.scan_item(
+						file_id,
+						self.modules[usize::from(module)].scope,
+						id,
+					);
 				}
 			}
 			// Nothing to do: Phase 1a already created this module's
@@ -4792,7 +4854,8 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					external_name,
 					internal_name,
 				);
-				let own_namespace = Namespace::Import(import);
+				let own_namespace =
+					self.imports[usize::from(import)].scope.into();
 				if let Err(collision) = self.bind_child(
 					namespace,
 					internal_name.inner,
@@ -4814,7 +4877,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 
 				// Imported declarations are written inside the block: resolve
 				// their signatures (and synthetic impls) in its sibling scope.
-				let namespace = Scope::Import(import);
+				let namespace = self.imports[usize::from(import)].scope;
 				for ((entry, item), &item_span) in ast
 					.ids(*entries)
 					.zip(ast.list(*entries))
@@ -5749,7 +5812,6 @@ mod tests {
 			};
 			self.case
 				.decls
-				.namespaces
 				.entered_by(key)
 				.expect("expected a namespace")
 		}
@@ -5861,7 +5923,7 @@ mod tests {
 		}
 
 		fn root_namespace(&self) -> Scope {
-			Scope::Package(self.decls.root_package)
+			self.decls.namespaces.package_scope(self.decls.root_package)
 		}
 
 		fn diagnostics(&self) -> DiagnosticView<'_> {
@@ -5922,7 +5984,11 @@ mod tests {
 		}
 
 		fn scope(&mut self, path: &str) -> Scope {
-			self.namespace(path).as_scope().expect("expected a scope")
+			let namespace = self.namespace(path);
+			self.decls
+				.namespaces
+				.as_scope(namespace)
+				.expect("expected a scope")
 		}
 	}
 
@@ -6138,7 +6204,8 @@ mod tests {
 		// and (since it isn't in the core package) must not be recorded
 		// as an intrinsic at all.
 		let root_namespace = case.root_namespace();
-		let core_namespace = Scope::Package(case.graph.core_package);
+		let core_namespace =
+			case.decls.namespaces.package_scope(case.graph.core_package);
 		assert_ne!(
 			root_namespace, core_namespace,
 			"the binary package must not be the core package"
@@ -6188,7 +6255,7 @@ mod tests {
 
 		// Imported declarations are written in their block's own scope.
 		let root = case.root_namespace();
-		let imported = Scope::Import(ImportIdx::new(0));
+		let imported = case.decls.imports[0].scope;
 		let mut indices = Vec::new();
 		for (path, name, namespace) in
 			[("heap", "heap", root), ("host::shared", "shared", imported)]
@@ -6322,6 +6389,60 @@ mod tests {
 		);
 	}
 
+	#[test]
+	fn namespace_arena_indexes_all_owner_kinds_and_preserves_lexical_scopes() {
+		let case = TestCase::new(indoc! {r#"
+			mod outer {
+				enum Kind(value: u32) { First = 1 }
+				import "env" as host { func external(); }
+				mod nested {}
+			}
+			mod sibling {}
+		"#});
+		case.diagnostics().assert_none();
+		let decls = &case.decls;
+		let namespaces = &decls.namespaces;
+		for (index, namespace) in namespaces.indices().enumerate() {
+			assert_eq!(usize::from(namespace), index);
+			let loc = match namespaces.owner(namespace) {
+				NamespaceOwner::Package(id) => {
+					let scope = namespaces.package_scope(id);
+					assert_eq!(NamespaceIdx::from(scope), namespace);
+					namespaces.scope(scope).declaration
+				}
+				NamespaceOwner::Module(id) => {
+					let module = &decls.modules[usize::from(id)];
+					assert_eq!(NamespaceIdx::from(module.scope), namespace);
+					module.loc
+				}
+				NamespaceOwner::Import(id) => {
+					let import = &decls.imports[usize::from(id)];
+					assert_eq!(NamespaceIdx::from(import.scope), namespace);
+					import.loc
+				}
+				NamespaceOwner::Enum(id) => {
+					let enumeration = &decls.enums[usize::from(id)];
+					assert_eq!(enumeration.namespace, namespace);
+					assert!(namespaces.as_scope(namespace).is_none());
+					assert_eq!(
+						namespaces.lexical_scope(namespace),
+						decls.scope(enumeration.loc),
+					);
+					enumeration.loc
+				}
+			};
+			assert_eq!(decls.entered_by(loc), Some(namespace));
+			if let Some(scope) = namespaces.as_scope(namespace) {
+				assert_eq!(namespaces.scope(scope).declaration, loc);
+				assert_eq!(namespaces.lexical_scope(namespace), scope);
+			}
+		}
+		assert_eq!(
+			namespaces.scopes().count() + decls.enums.len(),
+			namespaces.indices().count(),
+		);
+	}
+
 	/// A module and an import block are declared where their names are
 	/// written: a row in the table of the scope around them, which `self`
 	/// inside them and `super` inside their children name too.
@@ -6341,11 +6462,17 @@ mod tests {
 		assert_eq!(key("geo::host::self"), host);
 		assert_eq!(key("geo::host::super"), geo);
 		let root = case.decls.root_package;
-		assert_eq!(geo.namespace, Namespace::Package(root));
+		assert_eq!(
+			geo.namespace,
+			case.decls.namespaces.package_scope(root).into()
+		);
 		let DeclKind::Module(module) = case.decls.namespaces.kind(geo) else {
 			panic!("`geo` is a module");
 		};
-		assert_eq!(host.namespace, Namespace::Module(module));
+		assert_eq!(
+			host.namespace,
+			case.decls.modules[usize::from(module)].scope.into()
+		);
 		for (key, name) in [(geo, "geo"), (host, "host")] {
 			let span = key.source_span(&case.decls.namespaces).span;
 			assert_eq!(span.extract_str(source), name);
@@ -6478,18 +6605,18 @@ mod tests {
 		let packages = namespaces.packages.len();
 		assert_eq!(namespaces.keys().count(), rows + packages);
 		for package in &namespaces.packages {
-			let own = ItemLoc::new(
-				Namespace::Package(package.package_id),
-				DeclIdx::SELF,
-			);
+			let own = ItemLoc::new((*package).into(), DeclIdx::SELF);
 			let row = namespaces.item(own);
-			assert_eq!(row.kind, DeclKind::Package(package.package_id));
+			assert_eq!(
+				row.kind,
+				DeclKind::Package(namespaces.scope(*package).package_id)
+			);
 			assert_eq!(row.name.inner, Keyword::Package.symbol());
 			assert_eq!(row.name.span, TextSpan::empty_at(TextOffset::ZERO));
 		}
 		// The user's members, generated rows and import entries are rows of
 		// the scope they are written in, under their own names.
-		let root = Namespace::Package(decls.root_package);
+		let root = decls.namespaces.package_scope(decls.root_package).into();
 		let names_in = |namespace: Namespace| -> Vec<(&str, bool, Visibility)> {
 			namespaces
 				.symbols(namespace)
@@ -6534,7 +6661,8 @@ mod tests {
 		else {
 			unreachable!()
 		};
-		let host_rows = names_in(Namespace::Import(import));
+		let host_rows =
+			names_in(decls.imports[usize::from(import)].scope.into());
 		for written in ["log", "base", "mem"] {
 			assert!(
 				host_rows.contains(&(written, false, Visibility::Private)),
@@ -7357,11 +7485,9 @@ mod tests {
 		case.diagnostics().assert_none();
 
 		let m = case.scope("m");
-		let inner = case
-			.resolve_from(m, Tier::Type, "inner")
-			.expect_namespace()
-			.as_scope()
-			.unwrap();
+		let inner =
+			case.resolve_from(m, Tier::Type, "inner").expect_namespace();
+		let inner = case.decls.namespaces.as_scope(inner).unwrap();
 		let helper = case.strings.get_or_intern("helper");
 
 		match case.decls.namespaces.lookup(
@@ -7662,7 +7788,10 @@ mod tests {
 		assert_eq!(case.decls.exports.len(), 1);
 		let export = &case.decls.exports[&case.strings.get("run").unwrap()];
 		assert_eq!(export.name.inner, case.strings.get("first").unwrap());
-		assert_eq!(export.namespace, Scope::Package(case.decls.root_package));
+		assert_eq!(
+			export.namespace,
+			case.decls.namespaces.package_scope(case.decls.root_package)
+		);
 		let diagnostic = &case.diagnostics[0];
 		assert_eq!(diagnostic.labels.len(), 2);
 	}
@@ -7868,7 +7997,7 @@ mod tests {
 			case.resolutions.get(Site::Label(key))
 				== Some(Reference::Item {
 					item: ItemLoc::new(
-						Namespace::Package(package),
+						case.decls.namespaces.package_scope(package).into(),
 						DeclIdx::SELF
 					),
 					route: Route::Direct,

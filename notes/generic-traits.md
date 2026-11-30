@@ -10,6 +10,13 @@ Two parts, separable: **clause blocks** (`where { .. }` after an item header)
 are useful on their own and come first; **generic traits** (`trait From<Source>`)
 build on them and wait for a concrete need.
 
+Package-instantiation follow-up (2026-11-30): written trait impls now require
+either the trait or the target's outer constructor to be defined in the
+impl's package. This supplements key uniqueness; it does not change shallow
+selection. Captured package arguments distinguish applied trait identities
+by full equality, rather than becoming additional head-keyed explicit
+inputs. See `package-instantiation.md`, "Ownership prerequisite".
+
 ## The model
 
 A trait is a relation over its **inputs**: `Self` (input 0) and its type

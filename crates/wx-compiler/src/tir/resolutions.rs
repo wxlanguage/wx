@@ -33,11 +33,12 @@
 use super::body::{BodyOwner, LocalIdx, ParamIdx, TargetIdx};
 use super::decls::Declared;
 use super::decls::{
-	BindingKey, BindingLookup, DeclKind, FieldIdx, FieldOwner, FunctionIdx,
-	InherentImplIdx, ItemLoc, MemberKind, NameUse, Namespace, Scope, Tier,
-	TraitIdx, TraitImplIdx, UseItemIndex,
+	BindingLookup, DeclKind, FieldIdx, FieldOwner, FunctionIdx,
+	InherentImplIdx, ItemLoc, MemberKind, NameUse, Scope, Tier, TraitIdx,
+	TraitImplIdx, UseItemIndex,
 };
 use super::members::MemberLookup;
+use super::names::NameExplorer;
 use super::signatures::Semantics;
 use super::types::{GenericFrameIdx, GenericFrameOwner, ImplKind};
 use crate::ast::Keyword;
@@ -561,21 +562,14 @@ impl Semantics {
 			}
 			_ => false,
 		};
-		let roots = [
-			Namespace::from(namespace),
-			Namespace::Package(self.decls.namespaces.core_package()),
-		];
+		let mut explorer = NameExplorer::default();
 		for &tier in used_as.listed_tiers() {
-			for name in self.candidates(&roots, tier) {
-				if hidden(tier, name) {
-					continue;
-				}
-				let key = BindingKey::new(tier, name);
-				let lookup = self.decls.namespaces.lookup_unqualified(
-					&self.decls.use_items,
-					namespace,
-					key,
-				);
+			for (key, lookup) in
+				explorer.in_scope(&self.decls, namespace, |key, kind| {
+					key.tier == tier
+						&& !hidden(tier, key.symbol)
+						&& kind.is_some_and(|kind| used_as.admits(tier, kind))
+				}) {
 				if let BindingLookup::Found {
 					target, reachable, ..
 				} = lookup
@@ -583,7 +577,7 @@ impl Semantics {
 					&& used_as.admits(tier, self.declaration_kind(loc))
 					&& reachable
 				{
-					found.push((name, Definition::Item(loc)));
+					found.push((key.symbol, Definition::Item(loc)));
 				}
 			}
 		}
@@ -604,28 +598,32 @@ impl Semantics {
 		prefix: ItemLoc,
 		used_as: NameUse,
 	) -> Vec<(SymbolU32, Definition)> {
-		let namespaces = &self.decls.namespaces;
-		let Some(base) = namespaces.entered_by(prefix) else {
+		let Some(base) = self.decls.entered_by(prefix) else {
 			return Vec::new();
 		};
 		let mut found: Vec<(SymbolU32, Definition)> = Vec::new();
+		let mut explorer = NameExplorer::default();
 		for &tier in used_as.listed_tiers() {
-			for name in self.candidates(&[base], tier) {
+			for (key, lookup) in explorer.in_namespace(
+				&self.decls,
+				accessor,
+				base,
+				|key, kind| {
+					key.tier == tier
+						&& kind.is_some_and(|kind| used_as.admits(tier, kind))
+				},
+			) {
+				let name = key.symbol;
 				if used_as == NameUse::Import
 					&& (is_path_keyword(name)
 						|| found.iter().any(|&(listed, _)| listed == name))
 				{
 					continue;
 				}
-				let key = BindingKey::new(tier, name);
 				if let BindingLookup::Found {
 					target, reachable, ..
-				} = namespaces.lookup(
-					&self.decls.use_items,
-					accessor,
-					base,
-					key,
-				) && let Some(loc) = target.loc()
+				} = lookup
+					&& let Some(loc) = target.loc()
 					&& used_as.admits(tier, self.declaration_kind(loc))
 					&& reachable
 				{
@@ -789,38 +787,7 @@ impl Semantics {
 	/// The scope a module or an import block declared at `loc` opens, where
 	/// the items written inside it are.
 	pub fn scope_entered_by(&self, loc: ItemLoc) -> Option<Scope> {
-		self.decls.namespaces.entered_by(loc)?.as_scope()
-	}
-
-	/// Every name of `tier` a lookup in `roots` might find, each once: their
-	/// own bindings and those their globs reach. A superset: the callers
-	/// keep what the lookup itself finds.
-	fn candidates(&self, roots: &[Namespace], tier: Tier) -> Vec<SymbolU32> {
-		let namespaces = &self.decls.namespaces;
-		let mut pending = roots.to_vec();
-		let mut visited = Vec::new();
-		let mut names = Vec::new();
-		while let Some(namespace) = pending.pop() {
-			if visited.contains(&namespace) {
-				continue;
-			}
-			visited.push(namespace);
-			for key in namespaces.symbols(namespace).bindings.keys() {
-				if key.tier == tier && !names.contains(&key.symbol) {
-					names.push(key.symbol);
-				}
-			}
-			if let Some(scope) = namespace.as_scope() {
-				pending.extend(
-					namespaces
-						.scope(scope)
-						.glob_imports
-						.iter()
-						.map(|glob| glob.namespace),
-				);
-			}
-		}
-		names
+		self.decls.namespaces.as_scope(self.decls.entered_by(loc)?)
 	}
 
 	/// The checked body of `owner`, if it has one.
@@ -894,7 +861,7 @@ mod tests {
 	use crate::diagnostics::DiagnosticCode;
 	use crate::diagnostics::{Diagnostics, TextSpan};
 	use crate::tir::body::Local;
-	use crate::tir::decls::{BindingKey, DeclKind, Scope, StructIdx};
+	use crate::tir::decls::{BindingKey, DeclKind, StructIdx};
 	use crate::tir::impls::ImplTarget;
 	use crate::tir::paths::PathResolver;
 	use crate::tir::signatures::Semantics;
@@ -927,8 +894,10 @@ mod tests {
 			let parse_diagnostics = compilation.collect_diagnostics();
 			assert!(!parse_diagnostics.has_errors(), "{parse_diagnostics:?}");
 			let sema = crate::tir::check(&compilation, &mut strings);
-			let file =
-				sema.decls.namespaces.file_id(Scope::Package(root).into());
+			let file = sema
+				.decls
+				.namespaces
+				.file_id(sema.decls.namespaces.package_scope(root).into());
 			Self {
 				source,
 				file,
@@ -1059,7 +1028,10 @@ mod tests {
 			)
 			.resolve_path(
 				self.file,
-				Scope::Package(self.sema.decls.root_package),
+				self.sema
+					.decls
+					.namespaces
+					.package_scope(self.sema.decls.root_package),
 				&segments,
 				tier,
 			);

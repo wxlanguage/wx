@@ -2725,12 +2725,68 @@ fn completion_after_self_and_a_type_parameter_offers_their_members() {
 		"func hidden() {}\n        func g() { Self::$0 }",
 	))
 	.expect("a segment after `Self`");
-	assert_offers(&labels, &["hidden", "origin", "show"], &[]);
+	assert_offers(&labels, &["hidden", "origin"], &["show"]);
 	let labels = completions(&format!(
 		"{TYPE_MEMBER_ITEMS}func f<T: Show>() -> T {{\n    T::$0\n}}\n"
 	))
 	.expect("a segment after a type parameter");
 	assert_eq!(labels, ["make", "show"]);
+}
+
+#[test]
+fn completion_of_trait_members_requires_the_trait_in_scope() {
+	let declarations = "
+		mod extensions {
+			pub struct S();
+			pub trait Extension: StackValue {
+				type Out;
+				func extension(self: Self) -> u32 { 7 }
+			}
+			impl Extension for S { type Out = u32; }
+		}
+		use extensions::S;
+	";
+	for usage in [
+		"func f(x: S) { x.$0 }",
+		"func f() { S::$0 }",
+		"func f(x: S::$0) {}",
+	] {
+		let member = if usage.ends_with(") {}") {
+			"Out"
+		} else {
+			"extension"
+		};
+		let labels =
+			completions(&format!("{declarations} {usage}")).unwrap_or_default();
+		assert_offers(&labels, &[], &[member]);
+		for import in [
+			"use extensions::Extension;",
+			"use extensions::Extension as Alias;",
+			"use extensions::*;",
+		] {
+			let labels =
+				completions(&format!("{declarations} {import} {usage}"))
+					.unwrap();
+			assert_offers(&labels, &[member], &[]);
+		}
+	}
+	let labels = completions(&format!(
+		"{declarations}
+		 func f<T: extensions::Extension>(x: T) {{ x.$0 }}"
+	))
+	.unwrap();
+	assert_offers(&labels, &["extension"], &[]);
+}
+
+#[test]
+fn completion_keeps_failed_trait_imports_from_exposing_prelude_members() {
+	let labels = completions(
+		"mod missing {}
+		 use missing::Add;
+		 func f(x: u32) { x.$0 }",
+	)
+	.unwrap();
+	assert_offers(&labels, &["sub"], &["add"]);
 }
 
 #[test]

@@ -1,5 +1,34 @@
 # Member selection and equalities
 
+## Lexical trait discovery (2026-11-30)
+
+Implicit member lookup on a concrete receiver considers only traits in its
+writing namespace: local declarations, named imports (aliases included),
+glob imports and the core prelude, under ordinary privacy and shadowing
+rules. Parent-module imports are not inherited. This applies to methods,
+associated functions, constants and associated types; inherent members
+retain precedence. Bounds and their implied traits still supply members
+without a separate import, and explicit trait qualification needs none.
+
+Scope controls discovery, not membership: impl selection, bound proofs,
+operator dispatch and normalization remain independent of lexical imports.
+Completion uses the same lookup. A failed concrete lookup can point at
+accessible out-of-scope traits and suggest importing or qualifying them,
+without making them candidates.
+
+Trait scopes are constructed as a separate immutable side table from resolved
+declarations when `Semantics` is created. Unified namespace indexes address
+sorted trait runs in contiguous storage; enum namespaces have empty runs.
+Namespaces hold no trait-scope state. Construction shares a name explorer
+with tooling: it walks direct
+bindings and accessor-visible glob edges, filters candidate names, then uses
+ordinary lookup to decide visibility, shadowing and ambiguity. Filtering does
+not remove competing bindings from lookup. Traversal scratch is reused across
+scopes, and member lookup fetches the resulting slice once per search. No
+bitsets, cached glob closures or trait-set interning are involved.
+
+The original design and historical implementation discussion follow.
+
 Status: both decided 2026-11-26. Decision 1 implemented; decision 2
 (option C) stage 1 implemented, stages 2 and 3 open.
 

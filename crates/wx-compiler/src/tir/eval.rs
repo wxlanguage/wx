@@ -2939,7 +2939,7 @@ mod tests {
 	use crate::diagnostics::DiagnosticCode;
 	use crate::diagnostics::TextOffset;
 	use crate::testing::DiagnosticView;
-	use crate::tir::decls::{DeclKind, Scope, Tier};
+	use crate::tir::decls::{DeclKind, Tier};
 	use crate::tir::paths::PathResolver;
 	use crate::tir::resolutions::NameResolutions;
 	use crate::vfs::{self, Files};
@@ -2986,10 +2986,12 @@ mod tests {
 			let mut sema = crate::tir::check(&graph, &mut strings);
 			// The core's own bodies use forms the checker does not cover
 			// yet; those reports are not what this suite is about.
-			let root_file = sema
-				.decls
-				.namespaces
-				.file_id(Scope::Package(sema.decls.root_package).into());
+			let root_file = sema.decls.namespaces.file_id(
+				sema.decls
+					.namespaces
+					.package_scope(sema.decls.root_package)
+					.into(),
+			);
 			sema.diagnostics.retain(|diagnostic| {
 				let in_core = diagnostic
 					.labels
@@ -3013,7 +3015,11 @@ mod tests {
 		/// What a root-level `name` resolves to in `tier`, by real path
 		/// resolution.
 		fn resolve(&self, tier: Tier, name: &str) -> DeclKind {
-			let root = Scope::Package(self.sema.decls.root_package);
+			let root = self
+				.sema
+				.decls
+				.namespaces
+				.package_scope(self.sema.decls.root_package);
 			let file_id = self.sema.decls.namespaces.file_id(root.into());
 			let segment = ast::PathSegment::new(Spanned {
 				inner: self.strings.get(name).unwrap(),

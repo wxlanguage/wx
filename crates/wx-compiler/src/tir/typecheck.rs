@@ -3104,9 +3104,7 @@ mod tests {
 	use super::super::body::{
 		Body, ElementOrder, ExprIdx, ExprKind, ExprRange, PlaceIdx, PlaceKind,
 	};
-	use super::super::decls::{
-		DeclKind, FunctionIdx, MemberOwner, Scope, Tier,
-	};
+	use super::super::decls::{DeclKind, FunctionIdx, MemberOwner, Tier};
 	use super::super::eval::{ConstScalar, ConstValueState};
 	use super::super::paths::PathResolver;
 	use super::super::resolutions::{NameResolutions, Reference, Site};
@@ -3187,10 +3185,12 @@ mod tests {
 			let mut sema = crate::tir::check(&graph, &mut strings);
 			// The core's own bodies use forms the checker does not cover
 			// yet; those reports are not what this suite is about.
-			let root_file = sema
-				.decls
-				.namespaces
-				.file_id(Scope::Package(sema.decls.root_package).into());
+			let root_file = sema.decls.namespaces.file_id(
+				sema.decls
+					.namespaces
+					.package_scope(sema.decls.root_package)
+					.into(),
+			);
 			sema.diagnostics.retain(|diagnostic| {
 				let in_core = diagnostic
 					.labels
@@ -3216,7 +3216,11 @@ mod tests {
 		}
 
 		fn resolve(&self, name: &str) -> DeclKind {
-			let root = Scope::Package(self.sema.decls.root_package);
+			let root = self
+				.sema
+				.decls
+				.namespaces
+				.package_scope(self.sema.decls.root_package);
 			let file_id = self.sema.decls.namespaces.file_id(root.into());
 			let segments: Box<[ast::PathSegment]> = name
 				.split("::")
@@ -3827,11 +3831,13 @@ mod tests {
 		let body = case.body("f");
 		assert!(body.scope(super::ScopeIdx::ROOT).parent.is_none());
 		// Each use of a parameter is recorded as a reference to it.
-		let file_id = case
-			.sema
-			.decls
-			.namespaces
-			.file_id(Scope::Package(case.sema.decls.root_package).into());
+		let file_id = case.sema.decls.namespaces.file_id(
+			case.sema
+				.decls
+				.namespaces
+				.package_scope(case.sema.decls.root_package)
+				.into(),
+		);
 		let start = SOURCE.find("a + b").unwrap() as u32;
 		let site = Site::Value(crate::diagnostics::SourceSpan::new(
 			file_id,
@@ -4618,11 +4624,13 @@ mod tests {
 		const SOURCE: &str = "func f() { loop :outer { break :outer; } }";
 		let case = TestCase::new(SOURCE);
 		case.diagnostics().assert_none();
-		let file_id = case
-			.sema
-			.decls
-			.namespaces
-			.file_id(Scope::Package(case.sema.decls.root_package).into());
+		let file_id = case.sema.decls.namespaces.file_id(
+			case.sema
+				.decls
+				.namespaces
+				.package_scope(case.sema.decls.root_package)
+				.into(),
+		);
 		let start = (SOURCE.rfind(":outer").unwrap() + 1) as u32;
 		let site = Site::Label(crate::diagnostics::SourceSpan::new(
 			file_id,
@@ -4640,11 +4648,13 @@ mod tests {
 			"func f() { loop :outer { loop { break; } continue :outer; } }";
 		let case = TestCase::new(SOURCE);
 		case.diagnostics().assert_none();
-		let file_id = case
-			.sema
-			.decls
-			.namespaces
-			.file_id(Scope::Package(case.sema.decls.root_package).into());
+		let file_id = case.sema.decls.namespaces.file_id(
+			case.sema
+				.decls
+				.namespaces
+				.package_scope(case.sema.decls.root_package)
+				.into(),
+		);
 		let site = |keyword: &str| {
 			let start = SOURCE.find(keyword).unwrap() as u32;
 			Site::Label(crate::diagnostics::SourceSpan::new(
@@ -7002,6 +7012,266 @@ mod tests {
 	}
 
 	#[test]
+	fn trait_scope_requires_imports_for_implicit_concrete_members() {
+		const ITEMS: &str = "
+			mod extensions {
+				pub struct S();
+				pub trait Extension: StackValue {
+					type Out;
+					const CODE: u32;
+					func extension(self: Self) -> u32 { 7 }
+				}
+				impl Extension for S {
+					type Out = u32;
+					const CODE: u32 = 7;
+				}
+			}
+			use extensions::S;
+		";
+		for (usage, code) in [
+			(
+				"func f(x: S) -> u32 { x.extension() }",
+				DiagnosticCode::MethodNotFound,
+			),
+			(
+				"func f(x: S) -> u32 { S::extension(x) }",
+				DiagnosticCode::MethodNotFound,
+			),
+			(
+				"func f() -> u32 { S::CODE }",
+				DiagnosticCode::MethodNotFound,
+			),
+			("func f(x: S::Out) {}", DiagnosticCode::NotATraitMember),
+			("const C: u32 = S::CODE;", DiagnosticCode::MethodNotFound),
+			(
+				"memory heap: u32; func f(x: heap::&[u8; S::CODE]) {}",
+				DiagnosticCode::NotATraitMember,
+			),
+		] {
+			let case = TestCase::new(&format!("{ITEMS} {usage}"));
+			case.diagnostics().assert_codes(&[code]);
+			assert!(
+				case.sema.diagnostics[0].notes.iter().any(|note| {
+					note.contains("trait `Extension` is not in scope")
+				}),
+				"{usage}: {:?}",
+				case.sema.diagnostics
+			);
+			for import in [
+				"use extensions::Extension;",
+				"use extensions::Extension as Renamed;",
+				"use extensions::*;",
+				"use extensions::{Extension as A, Extension as B};",
+				"mod bridge { pub use super::extensions::*; } use bridge::*;",
+			] {
+				let case = TestCase::new(&format!("{ITEMS} {import} {usage}"));
+				case.diagnostics().assert_none();
+			}
+		}
+	}
+
+	#[test]
+	fn trait_scope_keeps_qualification_bounds_and_inherent_members_available() {
+		let case = TestCase::new(indoc! {"
+			mod extensions {
+				pub struct S();
+				pub trait Base: StackValue {
+					type Out;
+					const CODE: u32;
+					func extension(self: Self) -> u32 { 7 }
+				}
+				pub trait Derived: Base {}
+				impl Base for S { type Out = u32; const CODE: u32 = 7; }
+				impl Derived for S {}
+				impl S { pub func inherent(self: Self) -> u32 { 9 } }
+			}
+			use extensions::S;
+			func qualified(x: S) -> u32 {
+				<S as extensions::Base>::extension(x)
+			}
+			func associated(x: <S as extensions::Base>::Out) {}
+			func bounded<T: extensions::Base>(x: T) -> u32 { x.extension() }
+			func inherited<T: extensions::Derived>(x: T) -> u32 { x.extension() }
+			func inherent(x: S) -> u32 { x.inherent() }
+			func prove<T: extensions::Base>(x: T) {}
+			func caller(x: S) { prove(x); }
+		"});
+		case.diagnostics().assert_none();
+	}
+
+	#[test]
+	fn trait_scope_filters_before_ambiguity_and_preserves_inherent_precedence()
+	{
+		const ITEMS: &str = "
+			struct S();
+			mod a {
+				pub trait A: StackValue { func extension(self: Self) -> u32 { 1 } }
+				impl A for super::S {}
+			}
+			mod b {
+				pub trait B: StackValue { func extension(self: Self) -> u32 { 2 } }
+				impl B for super::S {}
+			}
+			func f(x: S) -> u32 { x.extension() }
+		";
+		for import in ["use a::A;", "use b::B;"] {
+			let case = TestCase::new(&format!("{ITEMS} {import}"));
+			case.diagnostics().assert_none();
+		}
+		let case = TestCase::new(&format!("{ITEMS} use a::A; use b::B;"));
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::AmbiguousTraitMember]);
+		let case = TestCase::new(&format!(
+			"{ITEMS} use a::A; use b::B;
+			 impl S {{ func extension(self: Self) -> u32 {{ 3 }} }}"
+		));
+		case.diagnostics().assert_none();
+	}
+
+	#[test]
+	fn trait_scope_obeys_module_boundaries_and_shadowing() {
+		const ITEMS: &str = "
+			mod extensions {
+				pub struct S();
+				pub trait Extension: StackValue {
+					func extension(self: Self) -> u32 { 7 }
+				}
+				impl Extension for S {}
+			}
+			use extensions::Extension;
+		";
+		for declarations in [
+			"mod nested {
+				func f(x: super::extensions::S) -> u32 { x.extension() }
+			}",
+			"mod nested {
+				use super::extensions::*;
+				struct Extension();
+				func f(x: S) -> u32 { x.extension() }
+			}",
+		] {
+			let case = TestCase::new(&format!("{ITEMS} {declarations}"));
+			case.diagnostics()
+				.assert_codes(&[DiagnosticCode::MethodNotFound]);
+		}
+		let case = TestCase::new(&format!(
+			"{ITEMS}
+			 mod nested {{
+				use super::extensions::*;
+				func f(x: S) -> u32 {{ x.extension() }}
+			 }}"
+		));
+		case.diagnostics().assert_none();
+	}
+
+	#[test]
+	fn trait_scope_prelude_shadowing_does_not_change_operator_dispatch() {
+		for import in ["", "use core::Add as Plus;"] {
+			let case = TestCase::new(&format!(
+				"struct Add(); {import}
+				 func operator(x: u32) -> u32 {{ x + 1 }}
+				 func method(x: u32) -> u32 {{ x.add(1) }}"
+			));
+			if import.is_empty() {
+				case.diagnostics()
+					.assert_codes(&[DiagnosticCode::MethodNotFound]);
+			} else {
+				case.diagnostics().assert_none();
+			}
+		}
+	}
+
+	#[test]
+	fn trait_scope_failed_import_does_not_fall_back_to_the_prelude() {
+		let case = TestCase::new(
+			"mod missing {}
+			 use missing::Add;
+			 func f(x: u32) -> u32 { x.add(1) }",
+		);
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::UnresolvedImport,
+			DiagnosticCode::MethodNotFound,
+		]);
+	}
+
+	#[test]
+	fn trait_scope_import_signatures_use_the_import_blocks_own_bindings() {
+		const ITEMS: &str = "
+			mod extensions {
+				pub struct S();
+				pub trait Extension { type Out; }
+				impl Extension for S { type Out = u32; }
+			}
+			use extensions::Extension;
+		";
+		for import in [
+			"",
+			"use super::extensions::Extension as Alias;",
+			"use super::extensions::*;",
+		] {
+			let case = TestCase::new(&format!(
+				"{ITEMS}
+				 import \"env\" as host {{
+					use super::extensions::S;
+					{import}
+					func external(x: S::Out);
+				 }}"
+			));
+			if import.is_empty() {
+				case.diagnostics()
+					.assert_codes(&[DiagnosticCode::NotATraitMember]);
+			} else {
+				case.diagnostics().assert_none();
+			}
+		}
+	}
+
+	#[test]
+	fn trait_scope_does_not_import_a_dependency_traits_with_its_type() {
+		use std::collections::HashMap;
+
+		for import in ["", "use dep::Extension as Imported;"] {
+			let mut strings = ast::Keyword::create_interner();
+			let name = strings.get_or_intern("dep");
+			let mut builder = vfs::CompilationUnitBuilder::new(&mut strings);
+			builder.load_core();
+			let workspace =
+				vfs::VirtualFileSource::from_relative(HashMap::from([
+					(
+						"main.wx".to_string(),
+						format!(
+							"package \"dep\" as dep; use dep::S; {import}
+							 func f(x: S) -> u32 {{ x.extension() }}"
+						),
+					),
+					(
+						"dep.wx".to_string(),
+						"pub struct S();
+						 pub trait Extension: StackValue {
+							func extension(self: Self) -> u32 { 7 }
+						 }
+						 impl Extension for S {}"
+							.to_string(),
+					),
+				]));
+			let dep = builder
+				.load_package(vfs::AbsolutePath::new("/dep.wx"), &workspace)
+				.unwrap();
+			let root = builder
+				.load_package(vfs::AbsolutePath::new("/main.wx"), &workspace)
+				.unwrap();
+			builder.add_dependency(root, name, dep);
+			let case = TestCase::checked(builder.build(root), strings);
+			if import.is_empty() {
+				case.diagnostics()
+					.assert_codes(&[DiagnosticCode::MethodNotFound]);
+			} else {
+				case.diagnostics().assert_none();
+			}
+		}
+	}
+
+	#[test]
 	fn a_member_must_exist_and_be_visible() {
 		let case = TestCase::new(indoc! {"
 				mod inner {
@@ -7017,10 +7287,13 @@ mod tests {
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::MethodNotFound,
 			DiagnosticCode::PrivateItem,
-			DiagnosticCode::PrivateItem,
+			DiagnosticCode::MethodNotFound,
 		]);
 		case.diagnostics()
 			.assert_error_saying("associated function `hidden` is private");
+		// A private out-of-scope trait must not leak through import suggestions.
+		assert!(case.sema.diagnostics[2].notes.is_empty());
+		assert_eq!(case.sema.diagnostics[2].labels.len(), 1);
 	}
 
 	#[test]

@@ -50,7 +50,8 @@ use super::body::{
 };
 use super::clauses::AssumptionEnvIdx;
 use super::decls::{
-	Attributes, Declared, FieldIdx, FunctionIdx, GlobalIdx, MemoryIdx, Scope,
+	Attributes, Declared, FieldIdx, FunctionIdx, GlobalIdx, MemoryIdx,
+	NamespaceOwner,
 };
 use super::eval::Val;
 use super::intrinsics::Intrinsic;
@@ -717,12 +718,12 @@ impl<'a> Lowerer<'a> {
 		// one (`Meters(u32)`) is too.
 		let ty = self.lower_type(value_type, file_id, name.span)?;
 		let id = mir::GlobalId::new(u32::try_from(self.globals.len()).unwrap());
-		let origin = match self
-			.sema
-			.decls
-			.scope(self.sema.decls.globals[usize::from(global)].loc)
-		{
-			Scope::Import(import_index) => {
+		let owner =
+			self.sema.decls.namespaces.owner(
+				self.sema.decls.globals[usize::from(global)].loc.namespace,
+			);
+		let origin = match owner {
+			NamespaceOwner::Import(import_index) => {
 				let entry = mir::ImportIdx::new(
 					u32::try_from(self.imports.len()).unwrap(),
 				);
@@ -807,12 +808,12 @@ impl<'a> Lowerer<'a> {
 		let limits = self.sema.decls.memories[usize::from(memory)].limits;
 		let pages =
 			|bound: Option<Spanned<u64>>| bound.map(|pages| pages.inner);
-		let origin = match self
-			.sema
-			.decls
-			.scope(self.sema.decls.memories[usize::from(memory)].loc)
-		{
-			Scope::Import(import_index) => {
+		let owner =
+			self.sema.decls.namespaces.owner(
+				self.sema.decls.memories[usize::from(memory)].loc.namespace,
+			);
+		let origin = match owner {
+			NamespaceOwner::Import(import_index) => {
 				let entry = mir::ImportIdx::new(
 					u32::try_from(self.imports.len()).unwrap(),
 				);
@@ -4822,6 +4823,38 @@ mod tests {
 	}
 
 	#[test]
+	fn lexical_trait_scope_selects_the_member_without_restricting_proofs() {
+		let source = r#"
+			struct S();
+			mod a {
+				pub trait A: StackValue {
+					func extension(self: Self) -> u32 { 1 }
+				}
+				impl A for super::S {}
+			}
+			mod b {
+				pub trait B: StackValue {
+					func extension(self: Self) -> u32 { 2 }
+				}
+				impl B for super::S {}
+			}
+			use a::A as Imported;
+			func bounded<T: b::B>(x: T) -> u32 { x.extension() }
+			func run() -> u32 {
+				S().extension() * 100
+					+ <S as b::B>::extension(S()) * 10
+					+ bounded(S())
+			}
+			export { run as "run" }
+		"#;
+		let (mut store, instance) = instantiate(source);
+		let run = instance
+			.get_typed_func::<(), u32>(&mut store, "run")
+			.unwrap();
+		assert_eq!(run.call(&mut store, ()).unwrap(), 122);
+	}
+
+	#[test]
 	fn a_trait_method_on_a_type_parameter_runs_the_impl_its_type_selects() {
 		let source = r#"
 			trait Shape: StackValue { func area(self: Self) -> u32; }
@@ -6105,6 +6138,21 @@ mod tests {
 				.unwrap(),
 			-1.5
 		);
+	}
+
+	#[test]
+	fn enum_initializers_use_the_surrounding_scope_not_variant_bindings() {
+		let source = r#"
+			const Base: u32 = 7;
+			enum Value(value: u32) { Base = 2, Result = Base }
+			func run() -> Value { Value::Result }
+			export { run as "run" }
+		"#;
+		let (mut store, instance) = instantiate(source);
+		let run = instance
+			.get_typed_func::<(), u32>(&mut store, "run")
+			.unwrap();
+		assert_eq!(run.call(&mut store, ()).unwrap(), 7);
 	}
 
 	/// A variant written without a value counts on from the one before it;

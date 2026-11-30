@@ -355,6 +355,15 @@ impl<'a, 'ast> ImplDispatchBuilder<'a, 'ast> {
 					if let (Some(trait_idx), Some((target, bucket))) =
 						(trait_idx, target)
 					{
+						self.check_trait_impl_locality(
+							entry.file_id,
+							entry.namespace,
+							Spanned {
+								inner: trait_idx,
+								span: trait_name.span,
+							},
+							target,
+						);
 						self.register_trait(
 							target,
 							bucket,
@@ -774,7 +783,7 @@ impl<'a, 'ast> ImplDispatchBuilder<'a, 'ast> {
 	/// Inherent members belong to the package defining their target. Builtin
 	/// constructors belong to core; named targets keep their declaration's
 	/// owner even when reached through an import or a package instance.
-	/// Trait impls deliberately have no such restriction.
+	/// Trait impls instead require either their trait or target to be local.
 	fn check_inherent_impl_locality(
 		&mut self,
 		file_id: FileId,
@@ -806,6 +815,47 @@ impl<'a, 'ast> ImplDispatchBuilder<'a, 'ast> {
 					"consider defining a trait and implementing it for the \
 					 type, or wrapping it in a struct of your own and \
 					 implementing that instead",
+				),
+		);
+	}
+
+	/// A written trait impl must be anchored in its package by its trait or
+	/// its target's outer constructor. Imports and re-exports preserve the
+	/// declaration's owner; arguments beneath a foreign head do not make it
+	/// local. Generated impls have a local trait (typesets) or target (items).
+	fn check_trait_impl_locality(
+		&mut self,
+		file_id: FileId,
+		namespace: Scope,
+		trait_decl: Spanned<TraitIdx>,
+		target: Spanned<ItemLoc>,
+	) {
+		let decls = self.decls;
+		let package = decls.namespaces.scope(namespace).package_id;
+		let trait_loc = decls.traits[usize::from(trait_decl.inner)].loc;
+		if decls.package_id(trait_loc) == package
+			|| decls.package_id(target.inner) == package
+		{
+			return;
+		}
+		// As for inherent locality errors, keep the resolved header and
+		// candidate for subsequent checking and editor queries.
+		self.diagnostics.push(
+			Diagnostic::error()
+				.with_code(DiagnosticCode::ForeignTraitImpl.code())
+				.with_message("cannot implement a foreign trait for a foreign type")
+				.with_label(
+					SourceSpan::new(file_id, target.span)
+						.primary_label()
+						.with_message("type constructor defined outside this package"),
+				)
+				.with_label(
+					SourceSpan::new(file_id, trait_decl.span)
+						.secondary_label()
+						.with_message("trait defined outside this package"),
+				)
+				.with_note(
+					"define the trait or the type constructor in this package, or wrap the type in a local struct",
 				),
 		);
 	}
@@ -1013,6 +1063,184 @@ mod tests {
 
 		fn diagnostics(&self) -> DiagnosticView<'_> {
 			DiagnosticView::new("impl dispatch", &self.diagnostics, &self.files)
+		}
+
+		fn with_dependency(source: &str, dependency: &str) -> Self {
+			let mut strings = Keyword::create_interner();
+			let name = strings.get_or_intern("dep");
+			let mut builder = vfs::CompilationUnitBuilder::new(&mut strings);
+			builder.load_core();
+			let workspace =
+				vfs::VirtualFileSource::from_relative(HashMap::from([
+					("main.wx".to_string(), source.to_string()),
+					("dep.wx".to_string(), dependency.to_string()),
+				]));
+			let dep = builder
+				.load_package(vfs::AbsolutePath::new("/dep.wx"), &workspace)
+				.unwrap();
+			let root = builder
+				.load_package(vfs::AbsolutePath::new("/main.wx"), &workspace)
+				.unwrap();
+			builder.add_dependency(root, name, dep);
+			Self::from_graph(builder.build(root), strings)
+		}
+	}
+
+	#[test]
+	fn trait_impl_locality_requires_a_local_trait_or_outer_constructor() {
+		const DEPENDENCY: &str = indoc! {"
+			pub trait Foreign {}
+			pub struct Wrap<T>(value: T);
+			pub enum Kind(value: u8) { A = 0 }
+		"};
+		for implementation in [
+			"impl dep::Foreign for i32 {}",
+			"impl dep::Foreign for dep::Kind {}",
+			"impl dep::Foreign for dep::Wrap<Local> {}",
+			"use dep::Foreign as ImportedTrait; use dep::Kind as ImportedType;
+			 impl ImportedTrait for ImportedType {}",
+			"pub use dep::Foreign as ReexportedTrait;
+			 pub use dep::Kind as ReexportedType;
+			 impl ReexportedTrait for ReexportedType {}",
+			"mod nested { impl super::dep::Foreign for super::dep::Kind {} }",
+		] {
+			let source = format!(
+				"package \"dep\" as dep; struct Local(); {implementation}"
+			);
+			let case = TestCase::with_dependency(&source, DEPENDENCY);
+			case.diagnostics()
+				.assert_codes(&[DiagnosticCode::ForeignTraitImpl]);
+		}
+	}
+
+	#[test]
+	fn trait_impl_locality_allows_either_local_declaration() {
+		const DEPENDENCY: &str = indoc! {"
+			pub trait Foreign {}
+			pub struct Wrap<T>(value: T);
+			pub enum Kind(value: u8) { A = 0 }
+		"};
+		for implementation in [
+			"impl Ours for i32 {}",
+			"impl Ours for dep::Kind {}",
+			"impl Ours for dep::Wrap<Local<()>> {}",
+			"impl dep::Foreign for Local<dep::Kind> {}",
+			"impl dep::Foreign for Kind {}",
+			"impl<T> dep::Foreign for Local<T> {}",
+			"impl<T> Ours for Local<T> {}",
+			"mod nested {
+				use super::Ours as ImportedTrait;
+				impl ImportedTrait for i32 {}
+			}",
+			"mod nested { impl super::dep::Foreign for super::Kind {} }",
+		] {
+			let source = format!(
+				"package \"dep\" as dep;
+				 trait Ours {{}} struct Local<T>(value: T);
+				 enum Kind(value: u8) {{ A = 0 }}
+				 {implementation}"
+			);
+			let case = TestCase::with_dependency(&source, DEPENDENCY);
+			case.diagnostics().assert_none();
+		}
+	}
+
+	#[test]
+	fn trait_impl_locality_diagnostic_labels_both_foreign_declarations() {
+		let source = r#"package "dep" as dep; impl dep::Foreign for i32 {}"#;
+		let case = TestCase::with_dependency(source, "pub trait Foreign {}");
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::ForeignTraitImpl]);
+		let diagnostic = &case.diagnostics[0];
+		assert_eq!(
+			diagnostic.message,
+			"cannot implement a foreign trait for a foreign type"
+		);
+		assert_eq!(diagnostic.labels.len(), 2);
+		for (label, text, message) in [
+			(
+				&diagnostic.labels[0],
+				"i32",
+				"type constructor defined outside this package",
+			),
+			(
+				&diagnostic.labels[1],
+				"dep::Foreign",
+				"trait defined outside this package",
+			),
+		] {
+			let file = case.files.get(label.file_id).unwrap();
+			assert_eq!(&file.source[label.range.clone()], text);
+			assert_eq!(label.message, message);
+		}
+	}
+
+	#[test]
+	fn trait_impl_locality_preserves_shallow_duplicate_checking() {
+		let case = TestCase::new(
+			"trait Ours {} struct Wrap<T>(value: T);
+			 impl Ours for Wrap<u8> {}
+			 impl Ours for Wrap<u16> {}",
+		);
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::DuplicateTraitImpl]);
+	}
+
+	#[test]
+	fn trait_impl_locality_treats_primitives_and_core_types_as_foreign() {
+		for target in [
+			"u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "f32", "f64",
+			"funcref", "Bool", "Char",
+		] {
+			let source = format!(
+				"package \"dep\" as dep;
+				 use core::{target} as Imported;
+				 impl dep::Foreign for Imported {{}}"
+			);
+			let case =
+				TestCase::with_dependency(&source, "pub trait Foreign {}");
+			case.diagnostics()
+				.assert_codes(&[DiagnosticCode::ForeignTraitImpl]);
+		}
+	}
+
+	#[test]
+	fn trait_impl_locality_is_package_wide_not_file_local() {
+		let mut strings = Keyword::create_interner();
+		let mut builder = vfs::CompilationUnitBuilder::new(&mut strings);
+		builder.load_core();
+		let workspace = vfs::VirtualFileSource::from_relative(HashMap::from([
+			(
+				"main.wx".to_string(),
+				"mod definitions;
+					 use definitions::LocalTrait as Imported;
+					 impl Imported for i32 {}
+					 impl core::Eq for definitions::LocalType {}"
+					.to_string(),
+			),
+			(
+				"definitions.wx".to_string(),
+				"pub trait LocalTrait {} pub struct LocalType();".to_string(),
+			),
+		]));
+		let root = builder
+			.load_package(vfs::AbsolutePath::new("/main.wx"), &workspace)
+			.unwrap();
+		let case = TestCase::from_graph(builder.build(root), strings);
+		case.diagnostics().assert_none();
+	}
+
+	#[test]
+	fn trait_impl_locality_does_not_add_errors_for_invalid_targets() {
+		for implementation in [
+			"impl<T> dep::Foreign for T {}",
+			"type Alias = i32; impl dep::Foreign for Alias {}",
+		] {
+			let source = format!("package \"dep\" as dep; {implementation}");
+			let case =
+				TestCase::with_dependency(&source, "pub trait Foreign {}");
+			case.diagnostics()
+				.assert_codes(&[DiagnosticCode::InvalidImplTarget]);
 		}
 	}
 

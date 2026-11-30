@@ -208,6 +208,23 @@ sites.
   the instance, so `impl LocalTrait for i32` in two instances implements
   two distinct traits and does not overlap.
 
+### Ownership prerequisite (2026-11-30)
+
+A written trait impl must be in the package defining either its trait or
+its target's outer constructor. Imports and re-exports do not change
+ownership, and a local argument under a foreign constructor does not make
+that constructor local. Inherent impls continue to require a local target.
+This ownership check is independent of package instantiation; shallow
+one-impl-per-trait-and-head uniqueness is unchanged.
+
+For instantiation, full package arguments distinguish applied trait and
+type identities, while shallow lookup selects the source impl declaration.
+The selected impl's enclosing arguments must then match those identities.
+At least one side is local by the ownership rule, anchoring the impl's
+package substitution; no foreign-trait/foreign-type impl can depend on an
+otherwise unidentifiable enclosing instance. Instance-aware references and
+matching remain to be implemented.
+
 ## Name resolution carries the instance
 
 The largest structural change. A path through an alias, `use dep::Foo`, a

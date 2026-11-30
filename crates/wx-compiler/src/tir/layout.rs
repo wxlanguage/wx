@@ -598,7 +598,7 @@ mod tests {
 	use crate::diagnostics::TextOffset;
 	use crate::diagnostics::{DiagnosticCode, TextSpan};
 	use crate::testing::DiagnosticView;
-	use crate::tir::decls::{DeclKind, FunctionIdx, Scope, Tier};
+	use crate::tir::decls::{DeclKind, FunctionIdx, Tier};
 	use crate::tir::paths::PathResolver;
 	use crate::tir::resolutions::NameResolutions;
 	use crate::tir::signatures::FunctionSignature;
@@ -631,7 +631,11 @@ mod tests {
 		/// The function a root-level `name` resolves to, by real path
 		/// resolution.
 		fn function(&self, name: &str) -> FunctionIdx {
-			let root = Scope::Package(self.sema.decls.root_package);
+			let root = self
+				.sema
+				.decls
+				.namespaces
+				.package_scope(self.sema.decls.root_package);
 			let file_id = self.sema.decls.namespaces.file_id(root.into());
 			let segment = ast::PathSegment::new(Spanned {
 				inner: self

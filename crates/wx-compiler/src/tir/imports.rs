@@ -18,8 +18,8 @@ use crate::{
 use super::decls::{
 	Binding, BindingKey, BindingLookup, BindingTarget,
 	DuplicateDefinitionDiagnostic, GlobCandidate, GlobImport, ItemLoc,
-	Namespace, Namespaces, Scope, UseItemDecl, UseItemIndex, UseItemKind,
-	UsePathIndex, UsePathSegment, Visibility,
+	Namespace, NamespaceDeclarations, Namespaces, Scope, UseItemDecl,
+	UseItemIndex, UseItemKind, UsePathIndex, UsePathSegment, Visibility,
 };
 use super::resolutions::{NameResolutions, Reference, Site};
 
@@ -123,7 +123,8 @@ impl<T: Copy> ResolveStatus<T> {
 /// Everything import resolution needs, split out of
 /// `DeclarationsBuilder` along the line that actually matters here:
 /// `namespaces` (bindings get inserted into it) and `diagnostics` are still
-/// mutated; `use_items`/`use_paths`/`pending_named_imports` are frozen by
+/// mutated; namespace owner records and
+/// `use_items`/`use_paths`/`pending_named_imports` are frozen by
 /// the time this phase runs. Storing the frozen parts as borrows (not the
 /// owned `Vec`/`HashMap` fields `DeclarationsBuilder` has) means
 /// reading them never competes with the `&mut self` calls that touch
@@ -133,6 +134,7 @@ pub(super) struct ImportResolver<'r> {
 	resolutions: &'r mut NameResolutions,
 	strings: &'r StringInterner,
 	namespaces: &'r mut Namespaces,
+	declarations: NamespaceDeclarations<'r>,
 
 	use_items: &'r [UseItemDecl],
 	use_paths: &'r [UsePathSegment],
@@ -160,6 +162,7 @@ impl<'r> ImportResolver<'r> {
 		resolutions: &mut NameResolutions,
 		strings: &StringInterner,
 		namespaces: &mut Namespaces,
+		declarations: NamespaceDeclarations<'_>,
 		use_items: &[UseItemDecl],
 		use_paths: &[UsePathSegment],
 		pending_named_imports: &FxHashMap<
@@ -175,6 +178,7 @@ impl<'r> ImportResolver<'r> {
 			resolutions,
 			strings,
 			namespaces,
+			declarations,
 			use_items,
 			use_paths,
 			pending_named_imports,
@@ -185,7 +189,7 @@ impl<'r> ImportResolver<'r> {
 		};
 
 		// A named leaf installs a real binding; a glob only ever records a
-		// lookup-time fallback edge (`Namespace::glob_imports`) plus, if
+		// lookup-time fallback edge (`ScopeTable::glob_imports`) plus, if
 		// `pub`, chases the target's own `pub` globs so cycles are caught
 		// here rather than at some arbitrary later lookup.
 		for index in 0..use_items.len() {
@@ -207,14 +211,16 @@ impl<'r> ImportResolver<'r> {
 	) -> BindingLookup {
 		match target {
 			Some(target) => {
-				if let Some(scope) = target.as_scope() {
+				if let Some(scope) = self.namespaces.as_scope(target) {
 					self.settle(scope, key.symbol, current);
 				}
 				self.namespaces
 					.lookup(self.use_items, accessor, target, key)
 			}
 			None => {
-				let prelude = Scope::Package(self.namespaces.core_package());
+				let prelude = self
+					.namespaces
+					.package_scope(self.namespaces.core_package());
 				self.settle(accessor, key.symbol, current);
 				self.settle(prelude, key.symbol, current);
 				self.namespaces.lookup_unqualified(
@@ -617,8 +623,9 @@ impl<'r> ImportResolver<'r> {
 		};
 
 		let mut unsafe_cycle = false;
-		if let Some(candidates) = target
-			.as_scope()
+		if let Some(candidates) = self
+			.namespaces
+			.as_scope(target)
 			.and_then(|scope| self.pending_glob_targets.get(&scope))
 		{
 			for &candidate in candidates {
@@ -707,7 +714,7 @@ impl<'r> ImportResolver<'r> {
 	/// A single `BindingKey` slot lookup — deliberately simpler than
 	/// `binding_to_import_scope`: the terminal leaf of a `use` can be any
 	/// def kind (function, struct, const...), not just a namespace, so
-	/// there's no `Namespace::of` requirement here, just visibility and
+	/// there's no namespace-entry requirement here, just visibility and
 	/// `Def`-ness.
 	fn resolve_member_decl(
 		&mut self,
@@ -925,7 +932,7 @@ impl<'r> ImportResolver<'r> {
 			return Err(());
 		};
 
-		match self.namespaces.entered_by(loc) {
+		match self.declarations.entered_by(self.namespaces, loc) {
 			Some(namespace) => Ok(namespace),
 			None => {
 				let diagnostic = report_cannot_use_as_namespace(
@@ -1269,7 +1276,10 @@ mod tests {
 		}
 
 		fn root_namespace(&self) -> Namespace {
-			Namespace::Package(self.decls.root_package)
+			self.decls
+				.namespaces
+				.package_scope(self.decls.root_package)
+				.into()
 		}
 
 		fn diagnostics(&self) -> DiagnosticView<'_> {
@@ -1319,7 +1329,7 @@ mod tests {
 			name: &str,
 		) -> Namespace {
 			let key = self.expect_direct_decl(namespace, Tier::Type, name);
-			self.decls.namespaces.entered_by(key).unwrap_or_else(|| {
+			self.decls.entered_by(key).unwrap_or_else(|| {
 				panic!(
 					"`{name}` is not a namespace: {:?}",
 					key.symbol_kind(&self.decls)
@@ -1329,7 +1339,11 @@ mod tests {
 
 		/// The namespaces `namespace` glob-imports, in declaration order.
 		fn glob_targets(&self, namespace: Namespace) -> Vec<Namespace> {
-			let scope = namespace.as_scope().expect("only a scope has globs");
+			let scope = self
+				.decls
+				.namespaces
+				.as_scope(namespace)
+				.expect("only a scope has globs");
 			self.decls
 				.namespaces
 				.scope(scope)
@@ -1836,7 +1850,11 @@ mod tests {
 		case.diagnostics().assert_none();
 
 		let root = case.root_namespace();
-		let core = Namespace::Package(case.decls.namespaces.core_package());
+		let core = case
+			.decls
+			.namespaces
+			.package_scope(case.decls.namespaces.core_package())
+			.into();
 		let ordering = case.child_namespace(core, "Ordering");
 		assert_eq!(
 			case.expect_direct_decl(root, Tier::Value, "Less"),

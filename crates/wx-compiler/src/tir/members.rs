@@ -4,8 +4,9 @@
 //! through the namespace graph — this module picks up exactly where that
 //! one's own doc comment says it has to stop: once a segment names
 //! something that doesn't own a namespace, continuing needs impl dispatch
-//! (`impls.rs`) or bound projection instead, neither of which involves the
-//! namespace graph, `use`, or `Visibility` at all.
+//! (`impls.rs`) or bound projection instead. Implicit discovery of a concrete
+//! receiver's trait members is restricted to traits in the lexical namespace;
+//! declared bounds and explicitly qualified paths already identify their traits.
 
 use codespan_reporting::diagnostic::Diagnostic;
 use string_interner::symbol::SymbolU32;
@@ -466,11 +467,18 @@ impl Semantics {
 				});
 			}
 			MemberLookup::NotFound => {
-				self.diagnostics.push(report_no_such_type_member(
+				let diagnostic = report_no_such_type_member(
 					scope.file_id,
 					strings,
 					segment.ident,
 					noun,
+				);
+				self.diagnostics.push(self.trait_scope_help(
+					strings,
+					scope.namespace,
+					current,
+					key,
+					diagnostic,
 				));
 			}
 			MemberLookup::Ambiguous(candidates) => {
@@ -725,6 +733,7 @@ impl Semantics {
 		&mut self,
 		strings: &StringInterner,
 		assumption_context: AssumptionEnvIdx,
+		namespace: Scope,
 		receiver: TypeIndex,
 		target: ImplTarget,
 		key: BindingKey,
@@ -758,8 +767,11 @@ impl Semantics {
 		// trait, so no assumption in scope can add a candidate
 		// (`Solver::find_trait_impl_query`).
 		let mut traits = SmallVec::<[TraitIdx; 1]>::new();
+		let lexical_traits = self.trait_scopes.get(namespace);
 		for trait_index in self.trait_candidates(target) {
-			if self.decls.declared_trait_member(trait_index, key).is_some() {
+			if lexical_traits.contains(&trait_index)
+				&& self.decls.declared_trait_member(trait_index, key).is_some()
+			{
 				traits.push(trait_index);
 			}
 		}
@@ -1019,8 +1031,50 @@ pub(super) enum ReceiverFit {
 }
 
 impl Semantics {
-	/// The member `key` of `receiver` in the scope `assumption_context`:
-	/// the shared applicability and ambiguity search. Declaration identity
+	/// Explain an unsuccessful implicit lookup without making out-of-scope
+	/// traits candidates. Keep private traits out of suggestions.
+	pub(super) fn trait_scope_help(
+		&self,
+		strings: &StringInterner,
+		namespace: Scope,
+		receiver: TypeIndex,
+		key: BindingKey,
+		mut diagnostic: Diagnostic<FileId>,
+	) -> Diagnostic<FileId> {
+		let Some(target) = ImplTarget::from_type(self.types.resolve(receiver))
+		else {
+			return diagnostic;
+		};
+		let lexical_traits = self.trait_scopes.get(namespace);
+		for index in self.trait_candidates(target) {
+			let loc = self.decls.traits[usize::from(index)].loc;
+			if !lexical_traits.contains(&index)
+				&& self.decls.declared_trait_member(index, key).is_some()
+				&& self.decls.namespaces.is_accessible_from(
+					namespace,
+					self.decls.scope(loc).into(),
+					self.decls.item(loc).visibility,
+				) {
+				let name =
+					strings.resolve(self.decls.name(index).inner).unwrap();
+				diagnostic = diagnostic
+					.with_label(
+						self.decls.declaration_span(loc)
+							.secondary_label()
+							.with_message(format!("trait `{name}` defines this member")),
+					)
+					.with_note(format!(
+						"trait `{name}` is not in scope; import it or use an explicitly trait-qualified member path",
+					));
+			}
+		}
+		diagnostic
+	}
+
+	/// The member `key` of `receiver`: `assumption_context` supplies proofs,
+	/// while `namespace` restricts implicit concrete trait discovery. Lexical
+	/// imports never change impl selection or its solver caches.
+	/// This is the shared applicability and ambiguity search. Declaration identity
 	/// and implementation selection happen after it completes. It reads
 	/// finished signatures only, so it runs once every signature exists: in
 	/// bodies, and after the sweep.
@@ -1028,6 +1082,7 @@ impl Semantics {
 		&mut self,
 		strings: &StringInterner,
 		assumption_context: AssumptionEnvIdx,
+		namespace: Scope,
 		receiver: TypeIndex,
 		key: BindingKey,
 	) -> MemberLookup {
@@ -1062,6 +1117,7 @@ impl Semantics {
 			Some(target) => self.resolve_concrete_member(
 				strings,
 				assumption_context,
+				namespace,
 				receiver,
 				target,
 				key,
@@ -1082,12 +1138,14 @@ impl Semantics {
 		&mut self,
 		strings: &StringInterner,
 		assumption_context: AssumptionEnvIdx,
+		namespace: Scope,
 		receiver: TypeIndex,
 		key: BindingKey,
 	) -> Option<ApplicableMember> {
 		let MemberLookup::Found(member) = self.resolve_applicable_member(
 			strings,
 			assumption_context,
+			namespace,
 			receiver,
 			key,
 		) else {
@@ -1178,7 +1236,8 @@ impl Semantics {
 			_ => receiver,
 		};
 		for key in self.member_candidates(strings, env, path, Tier::Value) {
-			let Some(member) = self.usable_member(strings, env, path, key)
+			let Some(member) =
+				self.usable_member(strings, env, scope.namespace, path, key)
 			else {
 				continue;
 			};
@@ -1319,9 +1378,13 @@ impl Semantics {
 		for key in
 			self.member_candidates(strings, assumption_env, receiver, tier)
 		{
-			if let Some(member) =
-				self.usable_member(strings, assumption_env, receiver, key)
-				&& self.member_accessible(&member, key, namespace)
+			if let Some(member) = self.usable_member(
+				strings,
+				assumption_env,
+				namespace,
+				receiver,
+				key,
+			) && self.member_accessible(&member, key, namespace)
 			{
 				let kind = member.selected_kind(&self.decls);
 				if used_as.takes_member(kind) {
@@ -1658,7 +1721,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 	/// Selects the trait that supplies an associated type named by `key` off
 	/// `receiver`, for a written type path. Selection reads declarations only:
 	/// a parameter's bounds, the assumptions in scope, and the traits that have
-	/// an impl for the receiver's type constructor (`ImplDispatch`). With one
+	/// an impl for the receiver's type constructor (`ImplDispatch`) and are
+	/// lexically in scope. With one
 	/// impl per trait per constructor that index names the provider exactly, so
 	/// no impl header is read and nothing is matched. Whether the receiver
 	/// really implements the selected trait is recorded as a membership check.
@@ -1666,6 +1730,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		&mut self,
 		sema: &mut Semantics,
 		assumption_context: AssumptionEnvIdx,
+		namespace: Scope,
 		receiver: TypeIndex,
 		key: BindingKey,
 		reference: SourceSpan,
@@ -1691,11 +1756,13 @@ impl<'ast> SemanticsBuilder<'ast> {
 			if let Some(target) =
 				ImplTarget::from_type(sema.types.resolve(receiver))
 			{
+				let lexical_traits = sema.trait_scopes.get(namespace);
 				for trait_index in sema.trait_candidates(target) {
-					if sema
-						.decls
-						.declared_trait_member(trait_index, key)
-						.is_some()
+					if lexical_traits.contains(&trait_index)
+						&& sema
+							.decls
+							.declared_trait_member(trait_index, key)
+							.is_some()
 					{
 						traits.push(trait_index);
 					}
@@ -1786,6 +1853,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			let lookup = self.select_associated_type(
 				sema,
 				written,
+				scope.namespace,
 				current,
 				key,
 				SourceSpan::new(scope.file_id, segment.ident.span),
@@ -1901,8 +1969,14 @@ impl<'ast> SemanticsBuilder<'ast> {
 		}
 		let reference = SourceSpan::new(scope.file_id, segment.ident.span);
 		let written = sema.assumption_envs.written(scope.generic_frame);
-		let lookup = self
-			.select_associated_type(sema, written, receiver, key, reference);
+		let lookup = self.select_associated_type(
+			sema,
+			written,
+			scope.namespace,
+			receiver,
+			key,
+			reference,
+		);
 		let ApplicableMember::AbstractTraitMember {
 			trait_index,
 			declaration,
@@ -2148,10 +2222,12 @@ mod tests {
 				.filter(|diagnostic| diagnostic.severity >= Severity::Error)
 				.collect();
 			assert!(errors.is_empty(), "{errors:?}");
-			let file = sema
-				.decls
-				.namespaces
-				.file_id(Scope::Package(sema.decls.root_package).into());
+			let file = sema.decls.namespaces.file_id(
+				sema.decls
+					.namespaces
+					.package_scope(sema.decls.root_package)
+					.into(),
+			);
 			Self {
 				source,
 				file,

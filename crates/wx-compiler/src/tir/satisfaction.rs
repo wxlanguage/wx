@@ -1156,7 +1156,7 @@ mod tests {
 	use crate::ast::{self, Spanned};
 	use crate::diagnostics::TextOffset;
 	use crate::diagnostics::TextSpan;
-	use crate::tir::decls::{DeclKind, Scope, Tier};
+	use crate::tir::decls::{DeclKind, Tier};
 	use crate::tir::paths::PathResolver;
 	use crate::tir::resolutions::NameResolutions;
 	use crate::tir::signatures::tests::source_graph;
@@ -1180,7 +1180,11 @@ mod tests {
 		/// Resolves `path` (`::`-separated) as a `tier`-tier path from the
 		/// root namespace, the same mechanism a written bound or type uses.
 		fn resolve(&self, tier: Tier, path: &str) -> DeclKind {
-			let root = Scope::Package(self.sema.decls.root_package);
+			let root = self
+				.sema
+				.decls
+				.namespaces
+				.package_scope(self.sema.decls.root_package);
 			let file_id = self.sema.decls.namespaces.file_id(root.into());
 			let segments: Box<[ast::PathSegment]> = path
 				.split("::")

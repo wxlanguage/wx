@@ -551,6 +551,7 @@ impl BodyBuilder<'_, '_> {
 			None => self.sema.resolve_applicable_member(
 				self.builder.strings,
 				self.assumption_env,
+				self.scope.namespace,
 				receiver,
 				key,
 			),
@@ -838,22 +839,24 @@ impl BodyBuilder<'_, '_> {
 		member: &ast::PathSegment,
 	) {
 		let name = self.builder.strings.resolve(member.ident.inner).unwrap();
-		let receiver = self
+		let receiver_name = self
 			.sema
 			.type_formatter(self.builder.strings)
 			.display_type(receiver);
-		self.sema.diagnostics.push(
-			Diagnostic::error()
-				.with_code(DiagnosticCode::MethodNotFound.code())
-				.with_message(format!(
-					"no function or constant named `{name}` found for type \
-					 `{receiver}`"
-				))
-				.with_label(Label::primary(
-					self.scope.file_id,
-					member.ident.span,
-				)),
-		);
+		let diagnostic = Diagnostic::error()
+			.with_code(DiagnosticCode::MethodNotFound.code())
+			.with_message(format!(
+				"no function or constant named `{name}` found for type \
+					 `{receiver_name}`"
+			))
+			.with_label(Label::primary(self.scope.file_id, member.ident.span));
+		self.sema.diagnostics.push(self.sema.trait_scope_help(
+			self.builder.strings,
+			self.scope.namespace,
+			receiver,
+			BindingKey::value(member.ident.inner),
+			diagnostic,
+		));
 	}
 }
 

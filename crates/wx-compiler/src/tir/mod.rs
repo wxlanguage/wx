@@ -12,6 +12,7 @@ mod layout;
 mod literals;
 mod lower;
 mod members;
+mod names;
 mod numbers;
 mod obligations;
 mod operators;
@@ -20,6 +21,7 @@ mod resolutions;
 mod satisfaction;
 mod signatures;
 mod solver;
+mod trait_scopes;
 mod typecheck;
 mod types;
 mod usefulness;
@@ -38,8 +40,8 @@ use self::decls::Declarations;
 pub use self::decls::{
 	AliasIdx, ConstIdx, DeclKind, Declared, EnumIdx, FieldIdx, FieldOwner,
 	FunctionIdx, GlobalIdx, InherentImplIdx, ItemLoc, MemberKind, MemberOwner,
-	MemoryIdx, NameUse, Scope, StructIdx, Tier, TraitIdx, TraitImplIdx,
-	TypeRole, TypesetIdx, UseItemIndex, Visibility,
+	MemoryIdx, NameUse, NamespaceIdx, NamespaceOwner, Scope, StructIdx, Tier,
+	TraitIdx, TraitImplIdx, TypeRole, TypesetIdx, UseItemIndex, Visibility,
 };
 pub use self::eval::{AllocIdx, ConstScalar, Val};
 pub use self::format::{BoundFormatter, DefinitionFormatter, TypeFormatter};
