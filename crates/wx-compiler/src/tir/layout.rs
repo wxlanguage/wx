@@ -189,7 +189,7 @@ impl Layouts {
 		&mut self,
 		fields: &[MemoryForm],
 		order: FieldOrder,
-	) -> AggregateIdx {
+	) -> Result<AggregateIdx, SolverError> {
 		let layouts: Vec<Layout> =
 			fields.iter().map(|&field| self.layout(field)).collect();
 		let mut placed: Vec<usize> = (0..fields.len()).collect();
@@ -199,11 +199,18 @@ impl Layouts {
 		let (mut size, mut align) = (0u32, 1);
 		let mut offsets = vec![0; fields.len()];
 		for at in placed {
-			size = size.next_multiple_of(layouts[at].align);
+			size = size
+				.checked_next_multiple_of(layouts[at].align)
+				.ok_or(SolverError::Overflow)?;
 			offsets[at] = size;
-			size += layouts[at].size;
+			size = size
+				.checked_add(layouts[at].size)
+				.ok_or(SolverError::Overflow)?;
 			align = align.max(layouts[at].align);
 		}
+		let size = size
+			.checked_next_multiple_of(align)
+			.ok_or(SolverError::Overflow)?;
 
 		let mut scalars = Vec::new();
 		for (&field, &base) in fields.iter().zip(&offsets) {
@@ -221,11 +228,8 @@ impl Layouts {
 			}
 		}
 
-		let layout = Layout {
-			size: size.next_multiple_of(align),
-			align,
-		};
-		self.intern(layout, &offsets, &scalars)
+		let layout = Layout { size, align };
+		Ok(self.intern(layout, &offsets, &scalars))
 	}
 
 	/// The index of the layout with these rows, stored only if no equal one
@@ -548,7 +552,7 @@ impl Semantics {
 			forms.push(form);
 		}
 
-		let index = self.solver.layouts.place(&forms, order);
+		let index = self.solver.layouts.place(&forms, order)?;
 		if concrete {
 			self.solver.layouts.keys.insert(key, index);
 		}
@@ -750,6 +754,62 @@ mod tests {
 
 	fn known(size: u32, align: u32) -> Option<Layout> {
 		Some(Layout { size, align })
+	}
+
+	#[test]
+	fn aggregate_layout_rejects_sizes_that_overflow_u32() {
+		let mut layouts = Layouts::default();
+		let large = MemoryForm::Array(Layout {
+			size: u32::MAX,
+			align: 1,
+		});
+		let byte = MemoryForm::Scalars {
+			primitive: Primitive::U8,
+			count: 1,
+		};
+		let aligned = MemoryForm::Array(Layout { size: 0, align: 8 });
+		for (fields, order) in [
+			// Both fields fit individually, but their aggregate does not.
+			(vec![large, byte], FieldOrder::Optimal),
+			// Aligning a later field overflows before adding its size.
+			(vec![large, aligned], FieldOrder::Fixed),
+			// Trailing padding alone exceeds the layout limit.
+			(vec![aligned, large], FieldOrder::Optimal),
+		] {
+			assert!(matches!(
+				layouts.place(&fields, order),
+				Err(SolverError::Overflow)
+			));
+			assert!(layouts.aggregates.is_empty());
+			assert!(layouts.field_offsets.is_empty());
+			assert!(layouts.scalars.is_empty());
+		}
+		assert!(layouts.place(&[large], FieldOrder::Optimal).is_ok());
+	}
+
+	#[test]
+	fn oversized_struct_layout_queries_return_overflow_without_caching() {
+		let mut case = TestCase::new(
+			"memory heap: u32;
+			 struct Huge(a: [u8; 4294967295], b: u8);
+			 func f(p: heap::&Huge) {}",
+		);
+		case.diagnostics().assert_none();
+		let Type::Pointer { to, .. } =
+			*case.sema.types.resolve(case.param_types("f")[0])
+		else {
+			panic!("the parameter is a pointer");
+		};
+		for _ in 0..2 {
+			assert_eq!(
+				case.sema.memory_layout(
+					&case.strings,
+					AssumptionEnvIdx::ROOT,
+					to,
+				),
+				Err(SolverError::Overflow),
+			);
+		}
 	}
 
 	fn aggregate(
