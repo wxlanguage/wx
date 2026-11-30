@@ -1,5 +1,6 @@
 use std::num::NonZeroU32;
 
+use smallvec::{SmallVec, smallvec};
 use string_interner::symbol::SymbolU32;
 use wx_compiler::ast;
 use wx_compiler::diagnostics::{TextOffset, TextSpan};
@@ -2536,7 +2537,8 @@ impl<'a> Builder<'a> {
 				self.arena.concat(&[open, argument, close])
 			}
 			_ => {
-				let mut nodes = Vec::with_capacity(3 * arguments.len());
+				let mut nodes =
+					SmallVec::<[NodeId; 8]>::with_capacity(3 * arguments.len());
 				nodes.push(self.line());
 				for (index, &argument) in arguments.iter().enumerate() {
 					nodes.push(self.build_expression_at(
@@ -2836,7 +2838,7 @@ impl<'a> Builder<'a> {
 		expression: ast::ExprId,
 	) -> (NodeId, Option<NodeId>) {
 		let mut receiver = expression;
-		let mut methods = Vec::new();
+		let mut methods = SmallVec::<[NodeId; 4]>::new();
 		while let ast::Expression::Call { callee, arguments } =
 			self.ast.expr(receiver)
 		{
@@ -2931,7 +2933,7 @@ impl<'a> Builder<'a> {
 			return (assignment, None);
 		}
 
-		let mut operands = vec![right, left];
+		let mut operands: SmallVec<[ast::ExprId; 4]> = smallvec![right, left];
 		let mut current = left;
 		while let ast::Expression::Binary {
 			left,
@@ -2954,7 +2956,7 @@ impl<'a> Builder<'a> {
 		// expression), independently of this chain's operator breaks.
 		let first_continuation =
 			first_continuation.map(|node| self.arena.group(node));
-		let mut continuation = Vec::new();
+		let mut continuation = SmallVec::<[NodeId; 4]>::new();
 		for &operand in &operands[1..] {
 			let line = self.soft_line();
 			let op = self.text(Text::from(operator));
@@ -3431,7 +3433,7 @@ impl<'a> Builder<'a> {
 		if rest.is_empty() {
 			return first;
 		}
-		let mut items = vec![first];
+		let mut items: SmallVec<[NodeId; 8]> = smallvec![first];
 		for &segment in rest {
 			items.push(self.text(Text::ColonColon));
 			items.push(self.build_path_segment(segment, open));
@@ -3449,7 +3451,7 @@ impl<'a> Builder<'a> {
 		if segment.type_args.is_empty() {
 			return name;
 		}
-		let mut items = vec![name, self.text(open)];
+		let mut items: SmallVec<[NodeId; 8]> = smallvec![name, self.text(open)];
 		for (i, &arg) in self.ast.list(segment.type_args).iter().enumerate() {
 			if i > 0 {
 				items.push(self.text(Text::CommaSp));
