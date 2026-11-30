@@ -140,33 +140,9 @@ impl Lowerer<'_> {
 				}
 			};
 		}
-		// Wasm has no integer negation or bitwise not: `0 - x`, `x ^ -1`.
-		macro_rules! with_constant {
-			($op:ident, $constant:expr, $first:expr) => {{
-				let value = operand!();
-				let constant =
-					state.push(mir::ExprKind::Int { value: $constant }, ty);
-				let (lhs, rhs) = if $first {
-					(constant, value)
-				} else {
-					(value, constant)
-				};
-				mir::ExprKind::Binary {
-					op: mir::BinaryOp::$op,
-					lhs,
-					rhs,
-				}
-			}};
-		}
 		let kind = match intrinsic {
 			Intrinsic::Trap => mir::ExprKind::Unreachable,
-			Intrinsic::I32Neg | Intrinsic::I64Neg => {
-				with_constant!(Sub, 0, true)
-			}
 			Intrinsic::F32Neg | Intrinsic::F64Neg => unary!(Neg),
-			Intrinsic::I32BitNot | Intrinsic::I64BitNot => {
-				with_constant!(Xor, -1, false)
-			}
 			Intrinsic::I32Eqz => unary!(Eqz),
 			Intrinsic::F32Sqrt | Intrinsic::F64Sqrt => unary!(Sqrt),
 			Intrinsic::F32Abs | Intrinsic::F64Abs => unary!(Abs),
