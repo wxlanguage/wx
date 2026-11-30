@@ -27,6 +27,9 @@ use crate::state::{
 use crate::trace::Trace;
 use crate::{Backend, build_service};
 
+#[path = "benchmarks.rs"]
+mod benchmarks;
+
 fn open_document(text: &str) -> OpenDocument {
 	OpenDocument {
 		text: text.to_string(),
