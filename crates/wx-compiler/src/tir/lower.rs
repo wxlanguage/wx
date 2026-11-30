@@ -50,10 +50,9 @@ use super::body::{
 };
 use super::clauses::AssumptionEnvIdx;
 use super::decls::{
-	Attributes, Declared, FieldIdx, FunctionIdx, GlobalIdx, MemoryIdx,
-	NamespaceOwner,
+	Attributes, Declared, FieldIdx, FunctionIdx, NamespaceOwner,
 };
-use super::eval::Val;
+use super::eval::{GlobalInstance, MemoryInstance, Val};
 use super::intrinsics::Intrinsic;
 use super::literals::ConcreteType;
 use super::members::ResolvedFunction;
@@ -235,15 +234,14 @@ struct Lowerer<'a> {
 	imports: Vec<mir::Import>,
 	/// Indexed by `GlobalId`.
 	globals: Vec<mir::Global>,
-	/// Each source global's backend identity, given the first time something
-	/// names it; indexed by `GlobalIdx`.
-	global_ids: Vec<Option<mir::GlobalId>>,
+	/// Each source global instance's backend identity, given the first time
+	/// something names it.
+	global_ids: HashMap<GlobalInstance, mir::GlobalId>,
 	/// Indexed by `MemoryId`.
 	memories: Vec<mir::MemoryInfo>,
-	/// Each source memory's backend identity, given the first time something
-	/// names it (a pointer into it, an access, an export); indexed by
-	/// `MemoryIdx`.
-	memory_ids: Vec<Option<mir::MemoryId>>,
+	/// Each source memory instance's backend identity, given the first time
+	/// something names it (a pointer into it, an access, an export).
+	memory_ids: HashMap<MemoryInstance, mir::MemoryId>,
 	/// Backend identity, minted here per instance. Never a source or Wasm
 	/// index.
 	ids: HashMap<FunctionInstance, mir::FunctionId>,
@@ -270,8 +268,6 @@ pub(super) fn build(
 	sema: &mut Semantics,
 	strings: &StringInterner,
 ) -> Result<mir::MIR, ()> {
-	let global_count = sema.decls.globals.len();
-	let memory_count = sema.decls.memories.len();
 	Lowerer {
 		sema,
 		strings,
@@ -279,9 +275,9 @@ pub(super) fn build(
 		function_flags: Vec::new(),
 		imports: Vec::new(),
 		globals: Vec::new(),
-		global_ids: vec![None; global_count],
+		global_ids: HashMap::new(),
 		memories: Vec::new(),
-		memory_ids: vec![None; memory_count],
+		memory_ids: HashMap::new(),
 		ids: HashMap::new(),
 		shapes: StackShapes::default(),
 		signatures: mir::Signatures::default(),
@@ -315,14 +311,14 @@ impl<'a> Lowerer<'a> {
 					});
 				}
 				super::signatures::ExportedItem::Global(global) => {
-					let id = self.global(global)?;
+					let id = self.global(GlobalInstance::of(global))?;
 					mir_exports.push(mir::Export {
 						name,
 						item: mir::Item::Global(id),
 					});
 				}
 				super::signatures::ExportedItem::Memory(memory) => {
-					let id = self.memory(memory);
+					let id = self.memory(MemoryInstance::of(memory));
 					mir_exports.push(mir::Export {
 						name,
 						item: mir::Item::Memory(id),
@@ -702,26 +698,34 @@ impl<'a> Lowerer<'a> {
 	/// value's type, and an import entry or its compile-time value.
 	pub(super) fn global(
 		&mut self,
-		global: GlobalIdx,
+		global: GlobalInstance,
 	) -> Result<mir::GlobalId, ()> {
-		if let Some(id) = self.global_ids[usize::from(global)] {
+		if let Some(&id) = self.global_ids.get(&global) {
 			return Ok(id);
 		}
-		let decl = &self.sema.decls.globals[usize::from(global)];
-		let (file_id, name, mutable) = (
+		let decl = &self.sema.decls.globals[usize::from(global.global)];
+		let (file_id, name, mutable, pkg_id, namespace) = (
 			self.sema.decls.file_id(decl.loc),
 			self.sema.decls.item(decl.loc).name,
 			decl.mut_trait_impl_index.is_some(),
+			self.sema.decls.package_id(decl.loc),
+			decl.loc.namespace,
 		);
-		let value_type = self.sema.global_value_type(global);
+		let value_type = self.sema.global_value_type(global.global);
+		let value_type = if global.args.is_empty() {
+			value_type
+		} else {
+			let pkg_frame = self.sema.package_frame(pkg_id);
+			let args: Box<[TypeIndex]> =
+				self.sema.types.list(global.args).into();
+			let substituted = self.substitute(value_type, pkg_frame, &args);
+			self.normalize_type(substituted, file_id, name.span)?
+		};
 		// The checker proved it one Wasm value: a scalar, which a struct of
 		// one (`Meters(u32)`) is too.
 		let ty = self.lower_type(value_type, file_id, name.span)?;
 		let id = mir::GlobalId::new(u32::try_from(self.globals.len()).unwrap());
-		let owner =
-			self.sema.decls.namespaces.owner(
-				self.sema.decls.globals[usize::from(global)].loc.namespace,
-			);
+		let owner = self.sema.decls.namespaces.owner(namespace);
 		let origin = match owner {
 			NamespaceOwner::Import(import_index) => {
 				let entry = mir::ImportIdx::new(
@@ -732,7 +736,7 @@ impl<'a> Lowerer<'a> {
 						.external_name
 						.inner,
 					name: self.sema.decls.import_entries
-						[&global.loc(&self.sema.decls)]
+						[&global.global.loc(&self.sema.decls)]
 						.field
 						.inner,
 					item: mir::Item::Global(id),
@@ -740,10 +744,12 @@ impl<'a> Lowerer<'a> {
 				mir::Origin::Imported(entry)
 			}
 			_ => {
-				let value = self.sema.global_values[usize::from(global)]
-					.as_deref()
-					.expect("a checked global without errors has a value");
-				let [scalar] = value else {
+				let value = self
+					.sema
+					.global_instance_value(self.strings, global)
+					.ok_or(())?
+					.to_vec();
+				let [scalar] = value.as_slice() else {
 					unreachable!("a global's value is one Wasm value")
 				};
 				mir::Origin::Defined(match scalar.val {
@@ -779,18 +785,21 @@ impl<'a> Lowerer<'a> {
 			},
 			origin,
 		});
-		self.global_ids[usize::from(global)] = Some(id);
+		self.global_ids.insert(global, id);
 		Ok(id)
 	}
 
 	/// `memory`'s backend identity, lowered the first time something names
 	/// it. Its kind is its `Size`, and its limits are what the checker read
 	/// from its `#[memory_limits]`.
-	pub(super) fn memory(&mut self, memory: MemoryIdx) -> mir::MemoryId {
-		if let Some(id) = self.memory_ids[usize::from(memory)] {
+	pub(super) fn memory(&mut self, memory: MemoryInstance) -> mir::MemoryId {
+		if let Some(&id) = self.memory_ids.get(&memory) {
 			return id;
 		}
-		let memory_type = self.sema.types.intern_memory(memory, &[]);
+		let mem_args: Box<[TypeIndex]> =
+			self.sema.types.list(memory.args).into();
+		let memory_type =
+			self.sema.types.intern_memory(memory.memory, &mem_args);
 		let kind = match self.sema.address_primitive(
 			self.strings,
 			AssumptionEnvIdx::ROOT,
@@ -803,13 +812,15 @@ impl<'a> Lowerer<'a> {
 		let id =
 			mir::MemoryId::new(u32::try_from(self.memories.len()).unwrap());
 		// Checked against the memory's `Size`: a count of pages it holds.
-		let limits = self.sema.decls.memories[usize::from(memory)].limits;
+		let limits =
+			self.sema.decls.memories[usize::from(memory.memory)].limits;
 		let pages =
 			|bound: Option<Spanned<u64>>| bound.map(|pages| pages.inner);
-		let owner =
-			self.sema.decls.namespaces.owner(
-				self.sema.decls.memories[usize::from(memory)].loc.namespace,
-			);
+		let owner = self.sema.decls.namespaces.owner(
+			self.sema.decls.memories[usize::from(memory.memory)]
+				.loc
+				.namespace,
+		);
 		let origin = match owner {
 			NamespaceOwner::Import(import_index) => {
 				let entry = mir::ImportIdx::new(
@@ -820,7 +831,7 @@ impl<'a> Lowerer<'a> {
 						.external_name
 						.inner,
 					name: self.sema.decls.import_entries
-						[&memory.loc(&self.sema.decls)]
+						[&memory.memory.loc(&self.sema.decls)]
 						.field
 						.inner,
 					item: mir::Item::Memory(id),
@@ -836,7 +847,7 @@ impl<'a> Lowerer<'a> {
 			max_pages: pages(limits.max_pages),
 			origin,
 		});
-		self.memory_ids[usize::from(memory)] = Some(id);
+		self.memory_ids.insert(memory, id);
 		id
 	}
 
@@ -854,12 +865,17 @@ impl<'a> Lowerer<'a> {
 		) else {
 			unreachable!("a concrete memory type normalizes")
 		};
-		let Type::Memory { memory_index, .. } =
-			*self.sema.types.resolve(memory)
+		let Type::Memory {
+			memory_index,
+			type_args,
+		} = *self.sema.types.resolve(memory)
 		else {
 			unreachable!("a checked place or pointer is in a declared memory")
 		};
-		self.memory(memory_index)
+		self.memory(MemoryInstance {
+			memory: memory_index,
+			args: type_args,
+		})
 	}
 
 	/// `instance`'s MIR signature, and its parameter and result types.
@@ -10188,5 +10204,365 @@ mod tests {
 				.into_iter()
 				.any(|reference| matches!(reference, Reference::Field { .. }))
 		);
+	}
+
+	fn emit_manifest_wasm(files: &[(&str, &str)]) -> (mir::MIR, Vec<u8>) {
+		let mut strings = crate::symbols::Keyword::create_interner();
+		let workspace = crate::vfs::VirtualFileSource::new(
+			files
+				.iter()
+				.map(|(path, source)| {
+					(crate::vfs::AbsolutePath::new(*path), source.to_string())
+				})
+				.collect(),
+		);
+		let unit = crate::vfs::open_manifest(
+			crate::vfs::AbsolutePath::new("/app"),
+			&workspace,
+			&mut strings,
+		)
+		.expect("manifest test graph must load cleanly");
+		let mut sema = crate::tir::check(&unit, &mut strings);
+		assert!(
+			!sema.diagnostics().has_errors(),
+			"unexpected check errors: {:#?}",
+			sema.diagnostics()
+		);
+		let mut mir =
+			crate::tir::lower(&mut sema, &strings).unwrap_or_else(|()| {
+				panic!("lowering failed: {:#?}", sema.diagnostics())
+			});
+		let bytes = crate::backend::emit(&mut mir, &strings, None)
+			.expect("lowered MIR must encode")
+			.encode();
+		(mir, bytes)
+	}
+
+	#[test]
+	fn parameterized_package_distinct_and_shared_globals_and_memories() {
+		let (mir, bytes) = emit_manifest_wasm(&[
+			(
+				"/app/wx.json",
+				r#"{
+					"entry": "main.wx",
+					"dependencies": { "counter": { "type": "local", "path": "../counter" } }
+				}"#,
+			),
+			("/counter/wx.json", r#"{ "entry": "main.wx" }"#),
+			(
+				"/counter/main.wx",
+				r#"
+				package const INIT: i32;
+				package const STEP: i32;
+
+				global mut count: i32 = INIT;
+
+				#[memory_limits{ min_pages: 1 }]
+				memory scratch: u32;
+
+				pub const BASE: i32 = INIT + STEP;
+
+				pub func bump() -> i32 {
+					count.set(count.get() + STEP);
+					count.get()
+				}
+
+				pub func store(v: u32) {
+					local p: scratch::*u32 = transmute(0: u32);
+					p.* = v;
+				}
+
+				pub func load() -> u32 {
+					local p: scratch::&u32 = transmute(0: u32);
+					p.*
+				}
+				"#,
+			),
+			(
+				"/app/main.wx",
+				r#"
+				package "counter" as a { const INIT = 10, const STEP = 3 }
+				package "counter" as a2 { const INIT = 10, const STEP = 3 }
+				package "counter" as b { const INIT = 100, const STEP = 7 }
+
+				func bump_a() -> i32 { a::bump() }
+				func bump_a2() -> i32 { a2::bump() }
+				func bump_b() -> i32 { b::bump() }
+				func base_sum() -> i32 { a::BASE + b::BASE }
+				func test_memories() -> u32 {
+					a::store(42);
+					b::store(99);
+					a2::load() * 1000 + b::load()
+				}
+
+				export { bump_a, bump_a2, bump_b, base_sum, test_memories }
+				"#,
+			),
+		]);
+
+		// Equal instances `a` and `a2` share one global and one memory; `b` gets its own.
+		assert_eq!(mir.globals.len(), 2);
+		assert_eq!(mir.memories.len(), 2);
+
+		let engine = wasmtime::Engine::default();
+		let module = wasmtime::Module::new(&engine, &bytes)
+			.expect("lowered module must be valid Wasm");
+		let mut store = wasmtime::Store::new(&engine, ());
+		let instance = wasmtime::Instance::new(&mut store, &module, &[])
+			.expect("module must instantiate");
+
+		let bump_a = instance
+			.get_typed_func::<(), i32>(&mut store, "bump_a")
+			.unwrap();
+		let bump_a2 = instance
+			.get_typed_func::<(), i32>(&mut store, "bump_a2")
+			.unwrap();
+		let bump_b = instance
+			.get_typed_func::<(), i32>(&mut store, "bump_b")
+			.unwrap();
+		let base_sum = instance
+			.get_typed_func::<(), i32>(&mut store, "base_sum")
+			.unwrap();
+		let test_memories = instance
+			.get_typed_func::<(), u32>(&mut store, "test_memories")
+			.unwrap();
+
+		assert_eq!(bump_a.call(&mut store, ()).unwrap(), 13);
+		assert_eq!(bump_a2.call(&mut store, ()).unwrap(), 16);
+		assert_eq!(bump_b.call(&mut store, ()).unwrap(), 107);
+		assert_eq!(base_sum.call(&mut store, ()).unwrap(), 120);
+		assert_eq!(test_memories.call(&mut store, ()).unwrap(), 42099);
+	}
+
+	#[test]
+	fn parameterized_package_memory_param_static_data_and_data_end() {
+		let (_, bytes) = emit_manifest_wasm(&[
+			(
+				"/app/wx.json",
+				r#"{
+					"entry": "main.wx",
+					"dependencies": { "buf": { "type": "local", "path": "../buf" } }
+				}"#,
+			),
+			("/buf/wx.json", r#"{ "entry": "main.wx" }"#),
+			(
+				"/buf/main.wx",
+				r#"
+				package type M: Memory where { Size = u32 };
+				package const TAG: u8;
+
+				const GREETING: M::&[u8] = "hi";
+				global end_ptr: M::*u8 = M::DATA_END;
+
+				pub func first_byte_plus_tag() -> u8 {
+					GREETING[0] + TAG
+				}
+
+				pub func data_end_matches_global() -> u32 {
+					local a: u32 = transmute(M::DATA_END);
+					local b: u32 = transmute(end_ptr.get());
+					if (a == b && a >= 2) { 1 } else { 0 }
+				}
+				"#,
+			),
+			(
+				"/app/main.wx",
+				r#"
+				#[memory_limits{ min_pages: 1 }]
+				memory mem_a: u32;
+				#[memory_limits{ min_pages: 1 }]
+				memory mem_b: u32;
+
+				package "buf" as a { M = mem_a, const TAG = 1 }
+				package "buf" as b { M = mem_b, const TAG = 2 }
+
+				func byte_a() -> u8 { a::first_byte_plus_tag() }
+				func byte_b() -> u8 { b::first_byte_plus_tag() }
+				func end_ok() -> u32 {
+					a::data_end_matches_global() + b::data_end_matches_global()
+				}
+
+				export { byte_a, byte_b, end_ok }
+				"#,
+			),
+		]);
+
+		let engine = wasmtime::Engine::default();
+		let module = wasmtime::Module::new(&engine, &bytes)
+			.expect("lowered module must be valid Wasm");
+		let mut store = wasmtime::Store::new(&engine, ());
+		let instance = wasmtime::Instance::new(&mut store, &module, &[])
+			.expect("module must instantiate");
+		let byte_a = instance
+			.get_typed_func::<(), u32>(&mut store, "byte_a")
+			.unwrap();
+		let byte_b = instance
+			.get_typed_func::<(), u32>(&mut store, "byte_b")
+			.unwrap();
+		let end_ok = instance
+			.get_typed_func::<(), u32>(&mut store, "end_ok")
+			.unwrap();
+		assert_eq!(byte_a.call(&mut store, ()).unwrap(), u32::from(b'h') + 1);
+		assert_eq!(byte_b.call(&mut store, ()).unwrap(), u32::from(b'h') + 2);
+		assert_eq!(end_ok.call(&mut store, ()).unwrap(), 2);
+	}
+
+	#[test]
+	fn parameterized_package_applied_traits_defaults_and_foreign_impls() {
+		let (_, bytes) = emit_manifest_wasm(&[
+			(
+				"/app/wx.json",
+				r#"{
+					"entry": "main.wx",
+					"dependencies": { "ops": { "type": "local", "path": "../ops" } }
+				}"#,
+			),
+			("/ops/wx.json", r#"{ "entry": "main.wx" }"#),
+			(
+				"/ops/main.wx",
+				r#"
+				package const FACTOR: i32;
+
+				pub trait Scale: StackValue {
+					const UNIT: i32 = FACTOR;
+					func scale(self: Self) -> i32;
+					func doubled(self: Self) -> i32 { self.scale() * 2 }
+				}
+
+				pub struct Val(pub v: i32);
+
+				impl Scale for Val {
+					func scale(self: Self) -> i32 { self.v * FACTOR }
+				}
+
+				impl Scale for i32 {
+					func scale(self: Self) -> i32 { self + FACTOR }
+				}
+
+				pub func apply<T: Scale>(x: T) -> i32 {
+					x.doubled() + T::UNIT
+				}
+				"#,
+			),
+			(
+				"/app/main.wx",
+				r#"
+				package "ops" as a { const FACTOR = 3 }
+				package "ops" as b { const FACTOR = 10 }
+
+				struct Local(v: i32);
+				impl a::Scale for Local {
+					func scale(self: Self) -> i32 { self.v + 1 }
+				}
+
+				func val_a() -> i32 { a::apply(a::Val(5)) }
+				func val_b() -> i32 { b::apply(b::Val(5)) }
+				func int_a() -> i32 { a::apply(5: i32) }
+				func int_b() -> i32 { b::apply(5: i32) }
+				func local_a() -> i32 { a::apply(Local(7)) }
+
+				export { val_a, val_b, int_a, int_b, local_a }
+				"#,
+			),
+		]);
+
+		let engine = wasmtime::Engine::default();
+		let module = wasmtime::Module::new(&engine, &bytes)
+			.expect("lowered module must be valid Wasm");
+		let mut store = wasmtime::Store::new(&engine, ());
+		let instance = wasmtime::Instance::new(&mut store, &module, &[])
+			.expect("module must instantiate");
+
+		let call = |store: &mut wasmtime::Store<()>, name: &str| {
+			instance
+				.get_typed_func::<(), i32>(&mut *store, name)
+				.unwrap()
+				.call(&mut *store, ())
+				.unwrap()
+		};
+		assert_eq!(call(&mut store, "val_a"), 33);
+		assert_eq!(call(&mut store, "val_b"), 110);
+		assert_eq!(call(&mut store, "int_a"), 19);
+		assert_eq!(call(&mut store, "int_b"), 40);
+		assert_eq!(call(&mut store, "local_a"), 19);
+	}
+
+	#[test]
+	fn parameterized_package_diamond_reexport_and_enum_pattern() {
+		let (_, bytes) = emit_manifest_wasm(&[
+			(
+				"/app/wx.json",
+				r#"{
+					"entry": "main.wx",
+					"dependencies": {
+						"leaf": { "type": "local", "path": "../leaf" },
+						"mid": { "type": "local", "path": "../mid" }
+					}
+				}"#,
+			),
+			(
+				"/mid/wx.json",
+				r#"{
+					"entry": "main.wx",
+					"dependencies": {
+						"leaf": { "type": "local", "path": "../leaf" }
+					}
+				}"#,
+			),
+			("/leaf/wx.json", r#"{ "entry": "main.wx" }"#),
+			(
+				"/leaf/main.wx",
+				r#"
+				package const N: u32;
+
+				pub enum Mode(value: u8) { Off = 0, On = 1 }
+				pub struct Token(pub mode: Mode, pub val: u32);
+
+				pub func make(m: Mode) -> Token { Token(m, N) }
+				"#,
+			),
+			(
+				"/mid/main.wx",
+				r#"
+				package const K: u32;
+				pub package "leaf" as inner { const N = K }
+
+				pub func inspect(t: inner::Token) -> u32 {
+					match (t.mode) {
+						inner::Mode::On => t.val + 1,
+						inner::Mode::Off => 0,
+						_ => 99,
+					}
+				}
+				"#,
+			),
+			(
+				"/app/main.wx",
+				r#"
+				package "leaf" as direct { const N = 40 }
+				package "mid" as m { const K = 40 }
+
+				func on_val() -> u32 { m::inspect(direct::make(direct::Mode::On)) }
+				func off_val() -> u32 { m::inspect(direct::make(direct::Mode::Off)) }
+
+				export { on_val, off_val }
+				"#,
+			),
+		]);
+
+		let engine = wasmtime::Engine::default();
+		let module = wasmtime::Module::new(&engine, &bytes)
+			.expect("lowered module must be valid Wasm");
+		let mut store = wasmtime::Store::new(&engine, ());
+		let instance = wasmtime::Instance::new(&mut store, &module, &[])
+			.expect("module must instantiate");
+		let on_val = instance
+			.get_typed_func::<(), u32>(&mut store, "on_val")
+			.unwrap();
+		let off_val = instance
+			.get_typed_func::<(), u32>(&mut store, "off_val")
+			.unwrap();
+		assert_eq!(on_val.call(&mut store, ()).unwrap(), 41);
+		assert_eq!(off_val.call(&mut store, ()).unwrap(), 0);
 	}
 }

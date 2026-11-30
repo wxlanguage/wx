@@ -5166,3 +5166,49 @@ fn a_filled_line_counts_the_trailing_comma() {
 		"},
 	);
 }
+
+#[test]
+fn formats_package_instance_with_named_generic_args() {
+	assert_eq!(
+		checked_format(
+			indoc! {"
+				package \"dep\" as dep;
+				package \"alloc\" as alloc { M = heap, const CAP = 64 }
+				pub package \"empty\" as empty {}
+			"},
+			80,
+			4,
+		),
+		indoc! {"
+			package \"dep\" as dep;
+
+			package \"alloc\" as alloc { M = heap, const CAP = 64 }
+
+			pub package \"empty\" as empty {}
+		"},
+	);
+
+	assert_eq!(
+		checked_format(
+			"package \"alloc\" as alloc { M = heap, const CAP = 64, const MAX = LIMIT }",
+			40,
+			4,
+		),
+		indoc! {"
+			package \"alloc\" as alloc {
+			    M = heap,
+			    const CAP = 64,
+			    const MAX = LIMIT,
+			}
+		"},
+	);
+
+	assert_eq!(
+		checked_format(
+			"func f<M: Memory where { Size: UnsignedInt = u32, const ALIGN: u32 = 8 }>() {}",
+			80,
+			4,
+		),
+		"func f<M: Memory where { Size: UnsignedInt = u32, const ALIGN: u32 = 8 }>() {}\n",
+	);
+}

@@ -967,10 +967,21 @@ impl Semantics {
 			ImplTarget::F64 => TypeIndex::F64,
 			ImplTarget::Funcref => TypeIndex::FUNCREF,
 			ImplTarget::Struct(struct_index) => {
-				self.types.intern_struct(struct_index, &[])
+				let pkg_frame = self.package_frame(self.decls.package_id(
+					self.decls.structs[usize::from(struct_index)].loc,
+				));
+				let pkg_args =
+					self.generic_frames.identity_args(pkg_frame).to_vec();
+				self.types.intern_struct(struct_index, &pkg_args)
 			}
 			ImplTarget::Enum(enum_index) => {
-				self.types.intern_enum(enum_index, &[])
+				let pkg_frame =
+					self.package_frame(self.decls.package_id(
+						self.decls.enums[usize::from(enum_index)].loc,
+					));
+				let pkg_args =
+					self.generic_frames.identity_args(pkg_frame).to_vec();
+				self.types.intern_enum(enum_index, &pkg_args)
 			}
 			ImplTarget::TypedFuncref
 			| ImplTarget::Array

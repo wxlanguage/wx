@@ -61,6 +61,42 @@ use crate::index::index_newtype;
 
 index_newtype!(AllocIdx);
 
+/// A declared memory with its package instance's concrete arguments; empty for
+/// a memory in an unparameterized package.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(any(debug_assertions, test), derive(Debug))]
+pub struct MemoryInstance {
+	pub memory: MemoryIdx,
+	pub args: TypeList,
+}
+
+impl MemoryInstance {
+	pub(super) fn of(memory: MemoryIdx) -> Self {
+		Self {
+			memory,
+			args: TypeList::EMPTY,
+		}
+	}
+}
+
+/// A declared global with its package instance's concrete arguments; empty for
+/// a global in an unparameterized package.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(any(debug_assertions, test), derive(Debug))]
+pub(super) struct GlobalInstance {
+	pub(super) global: GlobalIdx,
+	pub(super) args: TypeList,
+}
+
+impl GlobalInstance {
+	pub(super) fn of(global: GlobalIdx) -> Self {
+		Self {
+			global,
+			args: TypeList::EMPTY,
+		}
+	}
+}
+
 /// A Wasm value, as its bits. An address into linear memory has no bits
 /// yet: it is an offset into an allocation, and its number is known once
 /// the allocation is placed in its memory.
@@ -81,7 +117,7 @@ pub enum Val {
 	/// known once the program's data is laid out. As wide as the memory's
 	/// `Size`.
 	DataEnd {
-		memory: MemoryIdx,
+		memory: MemoryInstance,
 	},
 }
 
@@ -92,7 +128,7 @@ pub(super) enum AddressTarget {
 	/// The bytes hold the offset into the allocation.
 	Allocation(AllocIdx),
 	/// The memory's data end; the bytes hold zero.
-	DataEnd(MemoryIdx),
+	DataEnd(MemoryInstance),
 }
 
 /// Bytes a constant's value points into, placed in `memory`'s data when
@@ -101,7 +137,7 @@ pub(super) enum AddressTarget {
 #[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug))]
 pub(super) struct Allocation {
-	pub(super) memory: MemoryIdx,
+	pub(super) memory: MemoryInstance,
 	pub(super) align: u32,
 	pub(super) bytes: Box<[u8]>,
 	/// The addresses written in `bytes`, sorted by offset, with what each
@@ -323,7 +359,7 @@ pub(super) enum ResolvedConstant {
 	Length(TypeIndex),
 	/// `Memory::DATA_END` of a declared memory, which its synthetic impl
 	/// does not hold: it is known once the program's data is laid out.
-	DataEnd(MemoryIdx),
+	DataEnd(MemoryInstance),
 	/// The `SELF` of a function, global or memory: the item's own value,
 	/// which is zero-sized.
 	Item,
@@ -353,13 +389,16 @@ fn body_of<'a>(sema: &'a Semantics, owner: Owner<'_>) -> &'a Body {
 	}
 }
 
-/// The type scope `owner`'s body is checked in: a global's is the root.
+/// The type scope `owner`'s body is checked in.
 fn body_frame(sema: &Semantics, owner: Owner<'_>) -> GenericFrameIdx {
 	match owner.body {
 		Evaluated::Constant(const_index) => {
 			sema.constants[usize::from(const_index)].generic_params
 		}
-		Evaluated::Global(_) => GenericFrameIdx::ROOT,
+		Evaluated::Global(global_index) => sema.package_frame(
+			sema.decls
+				.package_id(sema.decls.globals[usize::from(global_index)].loc),
+		),
 		Evaluated::Function(function_index) => {
 			sema.functions[usize::from(function_index)].generic_params
 		}
@@ -452,6 +491,62 @@ impl Semantics {
 				self.diagnostics.push(diagnostic);
 			}
 		}
+	}
+
+	/// The evaluated initializer value of `global` for its package instance.
+	/// Unparameterized globals are evaluated during checking (`global_values`);
+	/// globals in parameterized packages are evaluated on demand per instance
+	/// and cached in `solver.global_instance_values`.
+	pub(super) fn global_instance_value(
+		&mut self,
+		strings: &StringInterner,
+		global: GlobalInstance,
+	) -> Option<&[ConstScalar]> {
+		if global.args.is_empty() {
+			return self.global_values[usize::from(global.global)].as_deref();
+		}
+		if !self.solver.global_instance_values.contains_key(&global) {
+			let args: Box<[TypeIndex]> = self.types.list(global.args).into();
+			let owner = Owner {
+				body: Evaluated::Global(global.global),
+				args: &args,
+			};
+			let root = body_of(self, owner).root();
+			let ty = self.global_value_type(global.global);
+			let ty = self.instance_type(strings, owner, ty);
+			let mut scalars = Vec::new();
+			let value = if self
+				.root_scalars(strings, AssumptionEnvIdx::ROOT, ty, &mut scalars)
+				.is_ok()
+				&& scalars.len() == 1
+			{
+				let mut stack = Vec::new();
+				match self.eval(strings, owner, root, &mut stack) {
+					Ok(())
+						if stack
+							.iter()
+							.map(|value| value.scalar)
+							.eq(scalars) =>
+					{
+						Some(stack.into_boxed_slice())
+					}
+					Ok(()) | Err(Halt::Silent) => None,
+					Err(Halt::Own(error)) => {
+						let diagnostic = self.report_global_failure(
+							strings,
+							global.global,
+							&error,
+						);
+						self.diagnostics.push(diagnostic);
+						None
+					}
+				}
+			} else {
+				None
+			};
+			self.solver.global_instance_values.insert(global, value);
+		}
+		self.solver.global_instance_values[&global].as_deref()
 	}
 
 	/// The value of the static data `expr` of `function`'s body (one of
@@ -654,7 +749,14 @@ impl Semantics {
 		strings: &StringInterner,
 		const_index: ConstIdx,
 	) -> Result<i128, Unevaluable> {
-		let instance = Instance::of(const_index);
+		self.exact_instance_value(strings, Instance::of(const_index))
+	}
+
+	pub(super) fn exact_instance_value(
+		&mut self,
+		strings: &StringInterner,
+		instance: Instance,
+	) -> Result<i128, Unevaluable> {
 		if let Err(Unevaluable::Silent) =
 			self.instance_value(strings, instance, None)
 		{
@@ -1719,13 +1821,13 @@ impl Semantics {
 		owner: Owner<'_>,
 		ty: TypeIndex,
 		span: TextSpan,
-	) -> Result<(MemoryIdx, Primitive), Halt> {
+	) -> Result<(MemoryInstance, Primitive), Halt> {
 		let normalized_env =
 			self.normalize_env(strings, body_frame(self, owner));
 		let Type::Pointer { memory, .. } = *self.types.resolve(ty) else {
 			unreachable!("static data is behind a pointer")
 		};
-		let Some(memory_index) =
+		let Some(memory_instance) =
 			self.memory_of(strings, normalized_env, memory)
 		else {
 			return Err(Halt::Own(EvalError {
@@ -1737,7 +1839,7 @@ impl Semantics {
 		let width = self
 			.address_scalar(strings, normalized_env, memory)
 			.map_err(|_| Halt::Silent)?;
-		Ok((memory_index, width))
+		Ok((memory_instance, width))
 	}
 
 	/// Stores `allocation` and pushes its address, followed by `len` for a
@@ -1872,16 +1974,31 @@ impl Semantics {
 				self.instance(constant, args),
 			));
 		};
-		let receiver = args[0];
-		if self.types.has_param(receiver) {
+		let trait_pkg = self
+			.decls
+			.package_id(self.decls.traits[usize::from(trait_index)].loc);
+		let pkg_count = self
+			.generic_frames
+			.generic_count(self.package_frame(trait_pkg));
+		let trait_args_slice = &args[..pkg_count];
+		let receiver = args[pkg_count];
+		if self.types.has_param(receiver)
+			|| trait_args_slice.iter().any(|&a| self.types.has_param(a))
+		{
 			return Ok(ResolvedConstant::Abstract);
 		}
+		let trait_args = if trait_args_slice.is_empty() {
+			TypeList::EMPTY
+		} else {
+			self.types.push_list(trait_args_slice)
+		};
 		Ok(
-			match self.find_trait_impl_query(
+			match self.find_applied_trait_impl_query(
 				strings,
 				AssumptionEnvIdx::ROOT,
 				receiver,
 				trait_index,
+				trait_args,
 			)? {
 				Some(TraitImplLookup::Concrete {
 					impl_index,
@@ -1898,10 +2015,15 @@ impl Semantics {
 						),
 						_ if Some(constant)
 							== self.decls.intrinsics.memory_data_end
-							&& let Type::Memory { memory_index, .. } =
-								*self.types.resolve(receiver) =>
+							&& let Type::Memory {
+								memory_index,
+								type_args,
+							} = *self.types.resolve(receiver) =>
 						{
-							ResolvedConstant::DataEnd(memory_index)
+							ResolvedConstant::DataEnd(MemoryInstance {
+								memory: memory_index,
+								args: type_args,
+							})
 						}
 						_ if self.is_item_self(constant, receiver) => {
 							ResolvedConstant::Item
@@ -1975,7 +2097,7 @@ impl Semantics {
 					.ty
 					.is_const_kind() =>
 			{
-				let value = match self.exact_value(strings, instance.constant) {
+				let value = match self.exact_instance_value(strings, instance) {
 					Ok(value) => value,
 					Err(Unevaluable::NoValue) => {
 						return Err(Halt::Own(EvalError {
@@ -2009,7 +2131,10 @@ impl Semantics {
 				Ok(())
 			}
 			Ok(ResolvedConstant::DataEnd(memory)) => {
-				let memory_type = self.types.intern_memory(memory, &[]);
+				let mem_args: Box<[TypeIndex]> =
+					self.types.list(memory.args).into();
+				let memory_type =
+					self.types.intern_memory(memory.memory, &mem_args);
 				let scalar = self
 					.address_scalar(
 						strings,
@@ -2153,14 +2278,11 @@ impl Semantics {
 		scope: AssumptionEnvIdx,
 		memory: TypeIndex,
 	) -> Result<Primitive, ConstValueState> {
-		let Some(memory_index) = self.memory_of(strings, scope, memory) else {
+		let Some(memory) = self.memory_of(strings, scope, memory) else {
 			return Err(ConstValueState::NoValue);
 		};
-		let size = self.decls.memories[usize::from(memory_index)]
-			.size_assoc_type_index;
 		let size = self
-			.alias(size)
-			.and_then(|alias| alias.value)
+			.memory_size_type(memory.memory, memory.args)
 			.ok_or(ConstValueState::Poisoned)?;
 		let size = self
 			.normalize(
@@ -2180,7 +2302,7 @@ impl Semantics {
 		strings: &StringInterner,
 		scope: AssumptionEnvIdx,
 		memory: TypeIndex,
-	) -> Option<MemoryIdx> {
+	) -> Option<MemoryInstance> {
 		let memory = self
 			.normalize(
 				strings,
@@ -2191,9 +2313,41 @@ impl Semantics {
 			)
 			.unwrap_or(memory);
 		match *self.types.resolve(memory) {
-			Type::Memory { memory_index, .. } => Some(memory_index),
+			Type::Memory {
+				memory_index,
+				type_args,
+			} => Some(MemoryInstance {
+				memory: memory_index,
+				args: type_args,
+			}),
 			_ => None,
 		}
+	}
+
+	/// The `Size` type declared for `memory_index`, substituted with its
+	/// package instance's `type_args` when parameterized.
+	pub(super) fn memory_size_type(
+		&mut self,
+		memory_index: MemoryIdx,
+		type_args: TypeList,
+	) -> Option<TypeIndex> {
+		let size_alias = self.decls.memories[usize::from(memory_index)]
+			.size_assoc_type_index;
+		let alias = self.alias(size_alias)?;
+		let value = alias.value?;
+		if type_args.is_empty() {
+			return Some(value);
+		}
+		let frame = alias.generic_params;
+		let args: Box<[TypeIndex]> = self.types.list(type_args).into();
+		Some(self.types.substitute(
+			value,
+			Substitution {
+				frames: &self.generic_frames,
+				frame,
+				args: &args,
+			},
+		))
 	}
 }
 
@@ -3052,12 +3206,12 @@ mod tests {
 			}
 		}
 
-		fn memory(&self, name: &str) -> MemoryIdx {
+		fn memory(&self, name: &str) -> MemoryInstance {
 			let DeclKind::Memory(index) = self.resolve(Tier::Value, name)
 			else {
 				panic!("expected `{name}` to be a memory");
 			};
-			index
+			MemoryInstance::of(index)
 		}
 
 		/// The allocation an address points into, and the offset there.

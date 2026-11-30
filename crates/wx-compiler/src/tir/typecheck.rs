@@ -1186,17 +1186,81 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			DeclKind::Const(const_index)
 			| DeclKind::EnumVariant(const_index) => {
 				let signature = &self.sema.constants[usize::from(const_index)];
-				let ty = signature.ty;
-				let env = self
-					.sema
-					.assumption_envs
-					.normalized(signature.generic_params);
-				let ty = self.context().normalized_in(ty, env);
+				let (ty, generic_params) =
+					(signature.ty, signature.generic_params);
+				let pkg_frame =
+					self.sema.generic_frames.package_frame(generic_params);
+				let pkg_args = self.sema.compose_path_package_args(
+					self.scope.namespace,
+					segments,
+					Tier::Value,
+					self.sema.decls.package_id(key),
+				);
+				let ty = if pkg_args.is_empty() {
+					let env =
+						self.sema.assumption_envs.normalized(generic_params);
+					self.context().normalized_in(ty, env)
+				} else {
+					let substituted =
+						self.sema.substitute_type(ty, pkg_frame, &pkg_args);
+					self.context().normalized(substituted)
+				};
+				let type_args = if pkg_args.is_empty() {
+					GenericArgs::EMPTY
+				} else {
+					self.sema
+						.generic_args
+						.push(pkg_args.into_iter().map(|ty| (ty, span)))
+				};
 				let kind = ExprKind::Const {
 					constant: const_index,
-					type_args: GenericArgs::EMPTY,
+					type_args,
 				};
 				self.body.push(kind, ty, span)
+			}
+			DeclKind::PackageConst(param_index) => {
+				let decl =
+					&self.sema.decls.package_params[usize::from(param_index)];
+				let (package, index) = (decl.package, decl.index);
+				let frame = self.sema.package_frame(package);
+				let ty = self
+					.sema
+					.generic_frames
+					.const_param_type_at(frame, index)
+					.unwrap_or(TypeIndex::ERROR);
+				let pkg_args = self.sema.compose_path_package_args(
+					self.scope.namespace,
+					segments,
+					Tier::Value,
+					package,
+				);
+				let param = pkg_args[index as usize];
+				match *self.sema.types.resolve(param) {
+					Type::ConstRef {
+						constant,
+						type_args,
+					} => {
+						let list = self.sema.types.list(type_args).to_vec();
+						let type_args = if list.is_empty() {
+							GenericArgs::EMPTY
+						} else {
+							self.sema
+								.generic_args
+								.push(list.into_iter().map(|t| (t, span)))
+						};
+						self.body.push(
+							ExprKind::Const {
+								constant,
+								type_args,
+							},
+							ty,
+							span,
+						)
+					}
+					_ => {
+						self.body.push(ExprKind::ConstParam { param }, ty, span)
+					}
+				}
 			}
 			DeclKind::Struct(struct_index) => {
 				let name = self.sema.decls.name(struct_index);
@@ -1219,21 +1283,46 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 				);
 				self.body.push(ExprKind::Error, TypeIndex::ERROR, span)
 			}
-			DeclKind::Function(function_index) => self.build_function_value(
-				Callee::new(self.sema, function_index, &[], 0),
-				segments.last().unwrap(),
-				expected,
-				span,
-			),
+			DeclKind::Function(function_index) => {
+				let pkg_args = self.sema.compose_path_package_args(
+					self.scope.namespace,
+					segments,
+					Tier::Value,
+					self.sema.decls.package_id(key),
+				);
+				self.build_function_value(
+					Callee::new(
+						self.sema,
+						function_index,
+						&pkg_args,
+						pkg_args.len(),
+					),
+					segments.last().unwrap(),
+					expected,
+					span,
+				)
+			}
 			// A global's name is its handle, of its own nominal type: its value
 			// is read with `Global::get` and written with `GlobalMut::set`.
 			DeclKind::Global(global_index) => {
-				let ty = self.sema.types.intern_global(global_index, &[]);
+				let pkg_args = self.sema.compose_path_package_args(
+					self.scope.namespace,
+					segments,
+					Tier::Value,
+					self.sema.decls.package_id(key),
+				);
+				let ty = self.sema.types.intern_global(global_index, &pkg_args);
 				self.body.push(ExprKind::Global(global_index), ty, span)
 			}
 			// A memory's name is its handle, as a global's is.
 			DeclKind::Memory(memory_index) => {
-				let ty = self.sema.types.intern_memory(memory_index, &[]);
+				let pkg_args = self.sema.compose_path_package_args(
+					self.scope.namespace,
+					segments,
+					Tier::Value,
+					self.sema.decls.package_id(key),
+				);
+				let ty = self.sema.types.intern_memory(memory_index, &pkg_args);
 				self.body.push(ExprKind::Memory(memory_index), ty, span)
 			}
 			_ => {
@@ -1292,6 +1381,12 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		}
 		let stop = walk.stopped_at as usize;
 		let stopped = &segments[stop];
+		let instances = super::paths::collect_package_instances(
+			&self.sema.decls,
+			self.scope.namespace,
+			&segments[..=stop],
+			Tier::Type,
+		);
 		// A generic struct named without its arguments leaves them to the
 		// call to learn, as its construction does (`Layout::of::<T>()`).
 		if stopped.type_args.is_empty()
@@ -1300,7 +1395,11 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		{
 			let params =
 				self.sema.structs[usize::from(struct_index)].generic_params;
-			let count = self.sema.generic_frames.params(params).len();
+			let own = self
+				.sema
+				.generic_frames
+				.own_frame(params, GenericFrameOwner::Struct(struct_index));
+			let count = self.sema.generic_frames.params(own).len();
 			if count > 0 {
 				if stop + 1 != prefix.len() {
 					return Err(self.unsupported(
@@ -1308,10 +1407,15 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 						"a path past a generic type without its type arguments",
 					));
 				}
-				let receiver = self.sema.types.intern_struct(
-					struct_index,
-					&vec![TypeIndex::INFER; count],
+				let pkg_args = self.sema.compose_package_args(
+					&instances,
+					self.sema.decls.package_id(key),
 				);
+				let mut args = Vec::with_capacity(pkg_args.len() + count);
+				args.extend_from_slice(&pkg_args);
+				args.resize(pkg_args.len() + count, TypeIndex::INFER);
+				let receiver =
+					self.sema.types.intern_struct(struct_index, &args);
 				return Ok(ValuePath::Member(MemberPath::new(
 					receiver, member,
 				)));
@@ -1322,6 +1426,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			&mut self.obligations.types,
 			self.scope,
 			key,
+			&instances,
 			stopped,
 			InferPolicy::Allow,
 		);
@@ -1516,8 +1621,19 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			let DeclKind::Function(function_index) = kind else {
 				unreachable!("any other item is called as a value")
 			};
+			let pkg_args = self.sema.compose_path_package_args(
+				self.scope.namespace,
+				segments,
+				Tier::Value,
+				self.sema.decls.package_id(key),
+			);
 			return self.build_function_call(
-				Callee::new(self.sema, function_index, &[], 0),
+				Callee::new(
+					self.sema,
+					function_index,
+					&pkg_args,
+					pkg_args.len(),
+				),
 				segments.last().unwrap(),
 				None,
 				arguments,
@@ -1536,8 +1652,18 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		}
 		// The struct's type arguments are learned within this call: from what
 		// is written on its name, the expected type, and then the fields.
-		let type_args =
-			self.struct_type_args(struct_index, segment, expected.ty());
+		let pkg_args = self.sema.compose_path_package_args(
+			self.scope.namespace,
+			segments,
+			Tier::Value,
+			self.sema.decls.package_id(key),
+		);
+		let type_args = self.struct_type_args(
+			struct_index,
+			&pkg_args,
+			segment,
+			expected.ty(),
+		);
 		self.build_construction(
 			struct_index,
 			type_args,
@@ -1582,7 +1708,11 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		);
 		self.expect_arguments(&target, &type_args, &mut given);
 		let args = self.use_args(&target, segment, &type_args, &given);
-		self.check_use_bounds(&target, 0, segment, args);
+		let pkg_frame = self.sema.generic_frames.package_frame(
+			self.sema.structs[usize::from(struct_index)].generic_params,
+		);
+		let proven = self.sema.generic_frames.generic_count(pkg_frame);
+		self.check_use_bounds(&target, proven, segment, args);
 		let fields = self.arguments_value(
 			&target,
 			&type_args,
@@ -1613,16 +1743,23 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 	fn struct_type_args(
 		&mut self,
 		struct_index: StructIdx,
+		pkg_args: &[TypeIndex],
 		segment: &ast::PathSegment,
 		expected: TypeIndex,
 	) -> Box<[TypeIndex]> {
 		let params_frame =
 			self.sema.structs[usize::from(struct_index)].generic_params;
-		let count = self.sema.generic_frames.params(params_frame).len();
-		let mut type_args = vec![TypeIndex::INFER; count].into_boxed_slice();
+		let own = self
+			.sema
+			.generic_frames
+			.own_frame(params_frame, GenericFrameOwner::Struct(struct_index));
+		let own_len = self.sema.generic_frames.params(own).len();
+		let mut type_args =
+			vec![TypeIndex::INFER; pkg_args.len() + own_len].into_boxed_slice();
+		type_args[..pkg_args.len()].copy_from_slice(pkg_args);
 		self.write_type_args(
 			segment,
-			params_frame,
+			own,
 			GenericFrameOwner::Struct(struct_index),
 			&mut type_args,
 		);
@@ -1638,7 +1775,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		} = *self.sema.types.resolve(expected)
 			&& hinted == struct_index
 		{
-			for at in 0..count {
+			for at in 0..type_args.len() {
 				let hint = self.sema.types.list(hints)[at];
 				if let Some(met) = self.sema.types.meet(type_args[at], hint) {
 					type_args[at] = met;
@@ -1728,7 +1865,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 				.and_then(|start| slot.checked_sub(start))
 				.and_then(|at| ast.list(segment.type_args).get(at))
 			{
-				return ast.type_argument_span(written);
+				return ast.generic_argument_span(written);
 			}
 			given
 				.iter()

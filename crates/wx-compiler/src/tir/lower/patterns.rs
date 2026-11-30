@@ -24,12 +24,13 @@ use super::{
 	Body, ExprIdx, FunctionState, LocalRun, Lowerer, ScalarRange, mir,
 };
 use crate::ast::BinaryOp;
-use crate::diagnostics::TextSpan;
+use crate::diagnostics::{SourceSpan, TextSpan};
 use crate::tir::body::{
 	Arm, ArmRange, ExprKind, PatIdx, PatternKind, PatternRange,
 };
 use crate::tir::clauses::AssumptionEnvIdx;
 use crate::tir::decls::{ConstIdx, FieldIdx, MemberKind};
+use crate::tir::eval::ResolvedConstant;
 use crate::tir::members::{TraitImplLookup, TraitMemberSelection};
 use crate::tir::types::Primitive;
 use crate::tir::types::{GenericArgs, Type, TypeIndex};
@@ -587,23 +588,57 @@ impl Lowerer<'_> {
 		type_args: GenericArgs,
 	) -> Result<Option<mir::ExprId>, ()> {
 		let span = body.pattern_span(pattern);
-		if !type_args.is_empty() {
-			self.unsupported(
-				state.file_id,
-				span,
-				"an associated or generic constant pattern",
-			)?;
-			unreachable!()
-		}
-		let value = match self.sema.const_value(self.strings, constant) {
-			Ok(value) => value.to_vec(),
-			Err(_) => {
-				self.unsupported(
-					state.file_id,
-					span,
-					"a constant pattern with no value",
-				)?;
-				unreachable!()
+		let file_id = state.file_id;
+		let value = if type_args.is_empty() {
+			match self.sema.const_value(self.strings, constant) {
+				Ok(value) => value.to_vec(),
+				Err(_) => {
+					self.unsupported(
+						file_id,
+						span,
+						"a constant pattern with no value",
+					)?;
+					unreachable!()
+				}
+			}
+		} else {
+			let written: Vec<TypeIndex> =
+				self.sema.generic_args.types(type_args).to_vec();
+			let args = written
+				.into_iter()
+				.map(|arg| {
+					let arg = self.substitute(arg, state.frame, &state.args);
+					self.normalize_type(arg, file_id, span)
+				})
+				.collect::<Result<Vec<TypeIndex>, ()>>()?;
+			let instance =
+				match self.sema.resolve_constant(self.strings, constant, &args)
+				{
+					Ok(ResolvedConstant::Instance(instance)) => instance,
+					_ => {
+						self.unsupported(
+							file_id,
+							span,
+							"an associated or generic constant pattern",
+						)?;
+						unreachable!()
+					}
+				};
+			let used_at = SourceSpan::new(file_id, span);
+			match self.sema.instance_value(
+				self.strings,
+				instance,
+				Some(used_at),
+			) {
+				Ok(value) => value.to_vec(),
+				Err(_) => {
+					self.unsupported(
+						file_id,
+						span,
+						"a constant pattern with no value",
+					)?;
+					unreachable!()
+				}
 			}
 		};
 		if subject.ty == mir::ValueType::Unit {

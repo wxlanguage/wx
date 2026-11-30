@@ -331,8 +331,20 @@ impl Semantics {
 				if !self.types.is_abstract(subject) {
 					return Rewritten::Proved;
 				}
+				let trait_args = if written.trait_args.is_empty() {
+					written.trait_args
+				} else {
+					let raw: Vec<TypeIndex> =
+						self.types.list(written.trait_args).to_vec();
+					let normalized: Vec<TypeIndex> = raw
+						.into_iter()
+						.map(|ty| normalize(self, scope.rewriting_env, ty))
+						.collect();
+					self.types.push_list(&normalized)
+				};
 				Rewritten::Assumed(Clause::Trait(TraitClause {
 					subject,
+					trait_args,
 					..written
 				}))
 			}
@@ -424,7 +436,8 @@ impl Semantics {
 			}
 			let trait_frame =
 				self.traits[usize::from(trait_index)].generic_params;
-			let lent = self.instantiate_clauses(declared, trait_frame, &[base]);
+			let args = self.generic_frames.trait_args(trait_frame, base);
+			let lent = self.instantiate_clauses(declared, trait_frame, &args);
 			let range =
 				lent.final_range().expect("instantiated clauses are final");
 			self.rewrite_run(strings, scope, range, Provenance::Lent, out);

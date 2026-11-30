@@ -337,10 +337,7 @@ impl ItemIndex {
 /// empty), nor a package's own entry or a package instance, which name
 /// packages rather than items.
 fn is_named_item(sema: &Semantics, item: ItemLoc) -> bool {
-	if matches!(
-		sema.declaration_kind(item),
-		DeclKind::Package(_) | DeclKind::PackageInstance(_)
-	) {
+	if matches!(sema.declaration_kind(item), DeclKind::PackageInstance(_)) {
 		return false;
 	}
 	sema.definition_span(Definition::Item(item))

@@ -457,7 +457,7 @@ pub struct Block {
 #[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
 pub struct PathSegment {
 	pub ident: Spanned<SymbolU32>,
-	pub type_args: List<TypeArgument>,
+	pub type_args: List<GenericArgument>,
 }
 
 impl PathSegment {
@@ -522,7 +522,7 @@ pub enum BoundExpression {
 	/// associated-type bindings.
 	WithBindings {
 		path: List<PathSegment>,
-		bindings: List<AssocBinding>,
+		bindings: List<GenericBinding>,
 		/// Where the `{` is; the bound's span ends at the `}`.
 		open_brace: TextOffset,
 	},
@@ -568,12 +568,12 @@ impl GenericParam {
 	}
 }
 
-/// One argument in a `<...>` list. What it is follows from its own shape: a
-/// literal is a constant, and anything else is a type unless `const` marks
-/// it as a constant (`const SIZE`).
+/// One generic argument — a type or a constant. In a positional `<...>` list,
+/// what it is follows from its own shape: a literal is a constant, and anything
+/// else is a type unless `const` marks it as a constant (`const SIZE`).
 #[derive(Clone, Copy)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
-pub enum TypeArgument {
+pub enum GenericArgument {
 	Type(TypeId),
 	Const(ConstId),
 }
@@ -610,35 +610,39 @@ pub struct FunctionTypeParam {
 	pub span: TextSpan,
 }
 
-/// One entry of a `where { .. }` block, constraining a member of the bound's
-/// trait: an associated type (`Size = u32`, `Size: UnsignedInt`) or, marked
-/// `const`, an associated constant (`const LEN: u32`, `const LEN = 4`).
+/// One entry of a type-level `{ .. }` binding block (`where { .. }`, package
+/// instantiation `package "dep" as dep { .. }`, or named generic arguments):
+/// `Name (: Bound)? (= Type)?` or `const NAME (: Type)? (= Const)?`, with at
+/// least one of `:` or `=` present. Stored in a [`Column`] so each entry
+/// carries its full span (from `const` or `name` through the end of the RHS).
 #[derive(Clone, Copy)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
-pub struct AssocBinding {
+pub struct GenericBinding {
 	pub name: Spanned<SymbolU32>,
-	pub kind: AssocBindingKind,
-	pub span: TextSpan,
+	pub kind: GenericBindingKind,
 }
 
-/// What an [`AssocBinding`] states. The `const` keyword alone tells a
-/// constant's entry from a type's.
+/// What a [`GenericBinding`] states. The `const` keyword alone tells a
+/// constant's entry from a type's, and the 6 variants guarantee that at least
+/// one of `:` or `=` is always present.
 #[derive(Clone, Copy)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
-pub enum AssocBindingKind {
-	/// `Size = u32` — the associated type must equal exactly this type.
-	Equals(TypeId),
-	/// `Size: UnsignedInt` — the associated type must satisfy this bound.
-	Bound(BoundId),
-	/// `const LEN: u32` — the constant's value must be representable as this
-	/// type.
-	ConstRepresentable { const_at: TextOffset, ty: TypeId },
-	/// `const LEN = 4` — the constant must have this value.
-	ConstEquals {
-		const_at: TextOffset,
-		value: ConstId,
-	},
+pub enum GenericBindingKind {
+	/// `Size: UnsignedInt`
+	TypeBound(BoundId),
+	/// `Size = u32`
+	TypeEquals(TypeId),
+	/// `Size: UnsignedInt = u32`
+	TypeBoundEquals(BoundId, TypeId),
+	/// `const LEN: u32`
+	ConstType(TypeId),
+	/// `const LEN = 4`
+	ConstEquals(ConstId),
+	/// `const LEN: u32 = 4`
+	ConstTypeEquals(TypeId, ConstId),
 }
+
+const _: () = assert!(size_of::<GenericBinding>() <= 24);
 
 /// `*T` = exclusive pointer/slice/array, `&T` = shared, always read-only.
 /// No enforcement of "only one exclusive value at a time" — this is a naming
@@ -1240,15 +1244,21 @@ pub enum Item {
 		pub_at: Option<TextOffset>,
 		name: Spanned<SymbolU32>,
 	},
-	/// A package instance, `package "math" as math;` — instantiates the package the manifest
-	/// declares under the key `"math"` and binds it here as `math`. With
-	/// `pub`, whoever can see this module can also name the package through
-	/// it. Allowed in any module, not just a package's root.
+	/// A package instance, `package "math" as math;` or
+	/// `package "alloc" as alloc { M = heap, const CAP = 64 }` — instantiates
+	/// the package the manifest declares under the key and binds it here under
+	/// `alias`. With `pub`, whoever can see this module can also name the
+	/// package through it. Allowed in any module, not just a package's root.
 	PackageInstance {
 		pub_at: Option<TextOffset>,
 		/// The raw quoted manifest key, decoded where it is resolved.
 		package: TextSpan,
 		alias: Spanned<SymbolU32>,
+		/// Where `{` starts when written with an argument block (even if
+		/// empty); the item's span ends at `}`. `None` for
+		/// `package "dep" as dep;`.
+		open_brace: Option<TextOffset>,
+		arguments: List<GenericBinding>,
 	},
 	Trait {
 		pub_at: Option<TextOffset>,
@@ -1328,8 +1338,8 @@ impl Item {
 			| Item::ModuleDeclaration { .. }
 			| Item::TypeAlias { .. }
 			| Item::Struct { .. }
-			| Item::PackageInstance { .. }
 			| Item::Use { .. } => false,
+			Item::PackageInstance { open_brace, .. } => open_brace.is_some(),
 		}
 	}
 
@@ -1576,10 +1586,9 @@ macro_rules! identified {
 
 listed! {
 	PathSegment => segments,
-	TypeArgument => type_args,
+	GenericArgument => type_args,
 	TypeId => type_lists,
 	BoundId => bound_lists,
-	AssocBinding => assoc_bindings,
 	FunctionTypeParam => function_type_params,
 	PatId => pat_lists,
 	PatternElement => pattern_elements,
@@ -1598,6 +1607,7 @@ columns! {
 	TraitItem => trait_items,
 	UseTree => use_trees,
 	GenericParam => generic_params,
+	GenericBinding => generic_bindings,
 	FunctionParam => function_params,
 	StructField => struct_fields,
 	EnumVariant => enum_variants,
@@ -1671,10 +1681,9 @@ pub struct AST {
 	loop_headers: Box<[LoopHeader]>,
 	signatures: Box<[FunctionSignature]>,
 	segments: Box<[PathSegment]>,
-	type_args: Box<[TypeArgument]>,
+	type_args: Box<[GenericArgument]>,
 	type_lists: Box<[TypeId]>,
 	bound_lists: Box<[BoundId]>,
-	assoc_bindings: Box<[AssocBinding]>,
 	function_type_params: Box<[FunctionTypeParam]>,
 	pat_lists: Box<[PatId]>,
 	pattern_elements: Box<[PatternElement]>,
@@ -1688,6 +1697,7 @@ pub struct AST {
 	trait_items: Column<TraitItem>,
 	use_trees: Column<UseTree>,
 	generic_params: Column<GenericParam>,
+	generic_bindings: Column<GenericBinding>,
 	function_params: Column<FunctionParam>,
 	struct_fields: Column<StructField>,
 	enum_variants: Column<EnumVariant>,
@@ -1711,10 +1721,9 @@ struct AstBuilder {
 	loop_headers: Vec<LoopHeader>,
 	signatures: Vec<FunctionSignature>,
 	segments: Vec<PathSegment>,
-	type_args: Vec<TypeArgument>,
+	type_args: Vec<GenericArgument>,
 	type_lists: Vec<TypeId>,
 	bound_lists: Vec<BoundId>,
-	assoc_bindings: Vec<AssocBinding>,
 	function_type_params: Vec<FunctionTypeParam>,
 	pat_lists: Vec<PatId>,
 	pattern_elements: Vec<PatternElement>,
@@ -1728,6 +1737,7 @@ struct AstBuilder {
 	trait_items: ColumnBuilder<TraitItem>,
 	use_trees: ColumnBuilder<UseTree>,
 	generic_params: ColumnBuilder<GenericParam>,
+	generic_bindings: ColumnBuilder<GenericBinding>,
 	function_params: ColumnBuilder<FunctionParam>,
 	struct_fields: ColumnBuilder<StructField>,
 	enum_variants: ColumnBuilder<EnumVariant>,
@@ -1755,7 +1765,6 @@ impl AstBuilder {
 			type_args: self.type_args.into_boxed_slice(),
 			type_lists: self.type_lists.into_boxed_slice(),
 			bound_lists: self.bound_lists.into_boxed_slice(),
-			assoc_bindings: self.assoc_bindings.into_boxed_slice(),
 			function_type_params: self.function_type_params.into_boxed_slice(),
 			pat_lists: self.pat_lists.into_boxed_slice(),
 			pattern_elements: self.pattern_elements.into_boxed_slice(),
@@ -1769,6 +1778,7 @@ impl AstBuilder {
 			trait_items: self.trait_items.finish(),
 			use_trees: self.use_trees.finish(),
 			generic_params: self.generic_params.finish(),
+			generic_bindings: self.generic_bindings.finish(),
 			function_params: self.function_params.finish(),
 			struct_fields: self.struct_fields.finish(),
 			enum_variants: self.enum_variants.finish(),
@@ -2082,10 +2092,10 @@ impl AST {
 		self.use_trees.spans[usize::from(id)]
 	}
 
-	pub fn type_argument_span(&self, argument: TypeArgument) -> TextSpan {
+	pub fn generic_argument_span(&self, argument: GenericArgument) -> TextSpan {
 		match argument {
-			TypeArgument::Type(ty) => self.type_span(ty),
-			TypeArgument::Const(constant) => self.const_span(constant),
+			GenericArgument::Type(ty) => self.type_span(ty),
+			GenericArgument::Const(constant) => self.const_span(constant),
 		}
 	}
 
@@ -2095,8 +2105,8 @@ impl AST {
 		let args = self.list(segment.type_args);
 		match (args.first(), args.last()) {
 			(Some(&first), Some(&last)) => TextSpan::new(
-				self.type_argument_span(first).start,
-				self.type_argument_span(last).end,
+				self.generic_argument_span(first).start,
+				self.generic_argument_span(last).end,
 			),
 			_ => TextSpan::new(segment.ident.span.end, segment.ident.span.end),
 		}

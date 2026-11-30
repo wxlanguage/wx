@@ -45,7 +45,7 @@ use super::solver::{
 	UnsatisfiedClause,
 };
 use super::types::{
-	GenericFrameIdx, GenericFrameOwner, Substitution, Type, TypeIndex,
+	GenericFrameIdx, GenericFrameOwner, Substitution, Type, TypeIndex, TypeList,
 };
 use crate::ast::{self, Spanned, StringInterner};
 use crate::diagnostics::{DiagnosticCode, SourceSpan, TextSpan};
@@ -68,6 +68,21 @@ impl Semantics {
 		)
 	}
 
+	fn trait_member_substitution_args(
+		&self,
+		trait_args: TypeList,
+		target: TypeIndex,
+		own_params: &[TypeIndex],
+	) -> Box<[TypeIndex]> {
+		self.types
+			.list(trait_args)
+			.iter()
+			.copied()
+			.chain(std::iter::once(target))
+			.chain(own_params.iter().copied())
+			.collect()
+	}
+
 	/// The env a caller through the trait sees `function` in: the impl's
 	/// env around it, and the clauses the declaration itself states with
 	/// `Self` as `target` and the declaration's parameters as the
@@ -80,6 +95,7 @@ impl Semantics {
 		strings: &StringInterner,
 		declaration: FunctionIdx,
 		function: FunctionIdx,
+		trait_args: TypeList,
 		target: TypeIndex,
 	) -> AssumptionEnvIdx {
 		let frame = self.functions[usize::from(function)].generic_params;
@@ -90,9 +106,11 @@ impl Semantics {
 		if requirements.is_empty() {
 			return impl_env;
 		}
-		let arguments: Box<[TypeIndex]> = std::iter::once(target)
-			.chain(self.own_params(frame).iter().copied())
-			.collect();
+		let arguments = self.trait_member_substitution_args(
+			trait_args,
+			target,
+			self.own_params(frame),
+		);
 		let clauses = self.instantiate_clauses(
 			requirements,
 			declaration_frame,
@@ -144,6 +162,9 @@ impl Semantics {
 					subject: self
 						.types
 						.substitute(clause.subject, substitution),
+					trait_args: self
+						.types
+						.substitute_type_list(clause.trait_args, substitution),
 					..clause
 				}),
 				Clause::Equality(clause) => Clause::Equality(EqualityClause {
@@ -742,7 +763,7 @@ impl Semantics {
 							)
 						});
 					match ast.list(last.type_args).get(index) {
-						Some(&ast::TypeArgument::Type(argument))
+						Some(&ast::GenericArgument::Type(argument))
 							if spells_its_arguments =>
 						{
 							Some(argument)
@@ -987,7 +1008,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 		let header = sema.trait_impls[usize::from(impl_index)]
 			.as_ref()
 			.expect("every signature exists when declarations are checked");
-		let (frame, target) = (header.generic_params, header.target);
+		let (frame, header_trait_args, target) =
+			(header.generic_params, header.trait_args, header.target);
 		let file_id = sema.decls.trait_impls[usize::from(impl_index)].file_id;
 		let at_target = SourceSpan::new(file_id, target.span);
 		let owner = GenericFrameOwner::Trait(trait_index);
@@ -996,6 +1018,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			sema,
 			impl_index,
 			trait_index,
+			header_trait_args,
 			target.inner,
 			at_target,
 		)?;
@@ -1004,7 +1027,12 @@ impl<'ast> SemanticsBuilder<'ast> {
 		// must satisfy them where the impl is written, with its parameters'
 		// bounds assumed.
 		let trait_frame = sema.traits[usize::from(trait_index)].generic_params;
-		let args = sema.generic_args.push([(target.inner, target.span)]);
+		let mut trait_args: Vec<TypeIndex> =
+			sema.types.list(header_trait_args).to_vec();
+		trait_args.push(target.inner);
+		let args = sema
+			.generic_args
+			.push(trait_args.into_iter().map(|ty| (ty, target.span)));
 		let normalized_env = sema.normalize_env(self.strings, frame);
 		let result = sema.check_bound_requirements(
 			self.strings,
@@ -1096,6 +1124,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		sema: &mut Semantics,
 		impl_index: TraitImplIdx,
 		trait_index: TraitIdx,
+		trait_args: TypeList,
 		target: TypeIndex,
 		at_target: SourceSpan,
 	) -> Result<(), SolverError> {
@@ -1150,6 +1179,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 						declaration,
 						expected,
 						found,
+						trait_args,
 						target,
 					);
 					sema.report_unfinished(self.strings, result, at_member)?;
@@ -1163,6 +1193,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 						trait_index,
 						expected,
 						found,
+						trait_args,
 						target,
 					);
 					sema.report_unfinished(self.strings, result, at_member)?;
@@ -1240,6 +1271,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		member: MemberKind,
 		declaration: FunctionIdx,
 		function: FunctionIdx,
+		trait_args: TypeList,
 		target: TypeIndex,
 	) -> Result<(), SolverError> {
 		let declaration_frame =
@@ -1260,8 +1292,13 @@ impl<'ast> SemanticsBuilder<'ast> {
 			);
 			return Ok(());
 		}
-		let contract =
-			sema.contract_env(self.strings, declaration, function, target);
+		let contract = sema.contract_env(
+			self.strings,
+			declaration,
+			function,
+			trait_args,
+			target,
+		);
 		if !sema.check_own_bounds(
 			self.strings,
 			trait_index,
@@ -1293,9 +1330,11 @@ impl<'ast> SemanticsBuilder<'ast> {
 			);
 			return Ok(());
 		}
-		let arguments: Box<[TypeIndex]> = std::iter::once(target)
-			.chain(sema.own_params(frame).iter().copied())
-			.collect();
+		let arguments = sema.trait_member_substitution_args(
+			trait_args,
+			target,
+			sema.own_params(frame),
+		);
 		// The result is compared as one more position, after the parameters.
 		for position in 0..=params {
 			let (expected, found) = if position < params {
@@ -1432,6 +1471,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		trait_index: TraitIdx,
 		declaration: ConstIdx,
 		constant: ConstIdx,
+		trait_args: TypeList,
 		target: TypeIndex,
 	) -> Result<(), SolverError> {
 		let expected_signature = &sema.constants[usize::from(declaration)];
@@ -1439,12 +1479,14 @@ impl<'ast> SemanticsBuilder<'ast> {
 			(expected_signature.ty, expected_signature.generic_params);
 		let signature = &sema.constants[usize::from(constant)];
 		let (found, frame) = (signature.ty, signature.generic_params);
+		let arguments =
+			sema.trait_member_substitution_args(trait_args, target, &[]);
 		let expected = sema.types.substitute(
 			expected,
 			Substitution {
 				frames: &sema.generic_frames,
 				frame: declaration_frame,
-				args: &[target],
+				args: &arguments,
 			},
 		);
 		let normalized_env = sema.normalize_env(self.strings, frame);

@@ -16,10 +16,11 @@ use crate::{
 };
 
 use super::decls::{
-	Binding, BindingKey, BindingLookup, BindingTarget,
+	Binding, BindingKey, BindingLookup, BindingTarget, DeclKind,
 	DuplicateDefinitionDiagnostic, GlobCandidate, GlobImport, ItemLoc,
-	Namespace, NamespaceDeclarations, Namespaces, Scope, UseItemDecl,
-	UseItemIndex, UseItemKind, UsePathIndex, UsePathSegment, Visibility,
+	Namespace, NamespaceDeclarations, Namespaces, PackageChainIdx, Scope,
+	UseItemDecl, UseItemIndex, UseItemKind, UsePathIndex, UsePathSegment,
+	Visibility,
 };
 use super::resolutions::{NameResolutions, Reference, Site};
 
@@ -30,8 +31,8 @@ use super::resolutions::{NameResolutions, Reference, Site};
 /// but only `Absent` means there's truly nothing to install.
 #[derive(Clone, Copy)]
 enum ImportSlot {
-	Accessible(ItemLoc, Visibility),
-	Inaccessible(ItemLoc, Visibility),
+	Accessible(ItemLoc, Visibility, PackageChainIdx),
+	Inaccessible(ItemLoc, Visibility, PackageChainIdx),
 	/// No binding for this key at all — genuinely nothing by this name.
 	Absent,
 	/// A binding exists, but it's an `Error`-recovery placeholder from an
@@ -49,15 +50,19 @@ impl ImportSlot {
 	/// use` can't escalate a private item's reach. `None` when there's
 	/// nothing to install at all; a poisoned slot installs an error, so its
 	/// uses stay silent.
-	fn resolved(self) -> Option<(BindingTarget, Visibility)> {
+	fn resolved(self) -> Option<(BindingTarget, Visibility, PackageChainIdx)> {
 		match self {
-			Self::Accessible(key, visibility) => {
-				Some((BindingTarget::Accessible(key), visibility))
+			Self::Accessible(key, visibility, chain) => {
+				Some((BindingTarget::Accessible(key), visibility, chain))
 			}
-			Self::Inaccessible(key, visibility) => {
-				Some((BindingTarget::Inaccessible(key), visibility))
+			Self::Inaccessible(key, visibility, chain) => {
+				Some((BindingTarget::Inaccessible(key), visibility, chain))
 			}
-			Self::Poisoned => Some((BindingTarget::Error, Visibility::Public)),
+			Self::Poisoned => Some((
+				BindingTarget::Error,
+				Visibility::Public,
+				PackageChainIdx::EMPTY,
+			)),
 			Self::Absent => None,
 		}
 	}
@@ -66,8 +71,8 @@ impl ImportSlot {
 	/// nothing reading the installed binding reports it again.
 	fn recovered(self) -> Self {
 		match self {
-			Self::Inaccessible(key, visibility) => {
-				Self::Accessible(key, visibility)
+			Self::Inaccessible(key, visibility, chain) => {
+				Self::Accessible(key, visibility, chain)
 			}
 			slot => slot,
 		}
@@ -142,7 +147,7 @@ pub(super) struct ImportResolver<'r> {
 		&'r FxHashMap<(Scope, SymbolU32), SmallVec<[UseItemIndex; 1]>>,
 	pending_glob_targets: &'r FxHashMap<Scope, SmallVec<[UseItemIndex; 1]>>,
 
-	path_state: &'r mut [ResolveStatus<Namespace>],
+	path_state: &'r mut [ResolveStatus<(Namespace, PackageChainIdx)>],
 	item_state: &'r mut [ResolveStatus<()>],
 	/// Every `use` item currently being resolved, innermost last — pushed
 	/// and popped, generically, by `ensure_import_item` for both named leaves
@@ -197,6 +202,7 @@ impl<'r> ImportResolver<'r> {
 				u32::try_from(index).unwrap(),
 			));
 		}
+		resolver.namespaces.precompute_package_chain_concats();
 	}
 
 	/// What `key` binds for `accessor` in `target`, or, for a path's first
@@ -214,8 +220,12 @@ impl<'r> ImportResolver<'r> {
 				if let Some(scope) = self.namespaces.as_scope(target) {
 					self.settle(scope, key.symbol, current);
 				}
-				self.namespaces
-					.lookup(self.use_items, accessor, target, key)
+				self.namespaces.lookup_interning(
+					self.use_items,
+					accessor,
+					target,
+					key,
+				)
 			}
 			None => {
 				let prelude = self
@@ -223,7 +233,7 @@ impl<'r> ImportResolver<'r> {
 					.package_scope(self.namespaces.core_package());
 				self.settle(accessor, key.symbol, current);
 				self.settle(prelude, key.symbol, current);
-				self.namespaces.lookup_unqualified(
+				self.namespaces.lookup_unqualified_interning(
 					self.use_items,
 					accessor,
 					key,
@@ -393,6 +403,7 @@ impl<'r> ImportResolver<'r> {
 							BindingTarget::Error,
 							visibility,
 							index,
+							PackageChainIdx::EMPTY,
 						);
 						self.insert_type_and_value(
 							namespace,
@@ -455,16 +466,16 @@ impl<'r> ImportResolver<'r> {
 		let item = &self.use_items[usize::from(index)];
 		let namespace = item.namespace;
 
-		let scope = match prefix {
+		let (scope, prefix_chain) = match prefix {
 			Some(prefix) => {
 				match self.ensure_import_path(namespace, prefix, index) {
-					Ok(ns) => Some(ns),
+					Ok((ns, chain)) => (Some(ns), chain),
 					Err(()) => return,
 				}
 			}
 			// Bare `use foo;` — looked up as the first segment of any
 			// `use` path is.
-			None => None,
+			None => (None, PackageChainIdx::EMPTY),
 		};
 		// `use a::` with no name: the parser reported it, and the prefix is
 		// resolved; there is nothing to bind.
@@ -475,6 +486,7 @@ impl<'r> ImportResolver<'r> {
 		let (mut type_decl, type_ambiguity) = self.resolve_member_decl(
 			namespace,
 			scope,
+			prefix_chain,
 			BindingKey::ty(name.inner),
 			name.span,
 			index,
@@ -482,6 +494,7 @@ impl<'r> ImportResolver<'r> {
 		let (mut value_decl, value_ambiguity) = self.resolve_member_decl(
 			namespace,
 			scope,
+			prefix_chain,
 			BindingKey::value(name.inner),
 			name.span,
 			index,
@@ -504,8 +517,8 @@ impl<'r> ImportResolver<'r> {
 		match (type_decl, value_decl) {
 			(ImportSlot::Accessible(..), _)
 			| (_, ImportSlot::Accessible(..)) => {}
-			(ImportSlot::Inaccessible(loc, _), _)
-			| (_, ImportSlot::Inaccessible(loc, _)) => {
+			(ImportSlot::Inaccessible(loc, _, _), _)
+			| (_, ImportSlot::Inaccessible(loc, _, _)) => {
 				let file_id = self.namespaces.file_id(namespace.into());
 				let diagnostic = report_private_identifier(
 					self.namespaces,
@@ -548,6 +561,7 @@ impl<'r> ImportResolver<'r> {
 				BindingTarget::Error,
 				declared_visibility,
 				index,
+				PackageChainIdx::EMPTY,
 			);
 			self.insert_type_and_value(
 				namespace,
@@ -565,7 +579,7 @@ impl<'r> ImportResolver<'r> {
 		let reexports_private = [type_decl, value_decl]
 			.into_iter()
 			.flatten()
-			.any(|(target, source_visibility)| {
+			.any(|(target, source_visibility, _)| {
 				declared_visibility == Visibility::Public
 					&& source_visibility == Visibility::Private
 					&& matches!(target, BindingTarget::Accessible(_))
@@ -578,14 +592,18 @@ impl<'r> ImportResolver<'r> {
 			);
 			self.diagnostics.push(diagnostic);
 		}
-		let binding =
-			|(target, source_visibility): (BindingTarget, Visibility)| {
-				Binding::import(
-					target,
-					declared_visibility.cap(source_visibility),
-					index,
-				)
-			};
+		let binding = |(target, source_visibility, chain): (
+			BindingTarget,
+			Visibility,
+			PackageChainIdx,
+		)| {
+			Binding::import(
+				target,
+				declared_visibility.cap(source_visibility),
+				index,
+				chain,
+			)
+		};
 		match (type_decl.map(binding), value_decl.map(binding)) {
 			(Some(ty), Some(value)) => self.insert_type_and_value(
 				namespace,
@@ -618,7 +636,9 @@ impl<'r> ImportResolver<'r> {
 	fn compute_glob_import(&mut self, index: UseItemIndex, path: UsePathIndex) {
 		let namespace = self.use_items[usize::from(index)].namespace;
 
-		let Ok(target) = self.ensure_import_path(namespace, path, index) else {
+		let Ok((target, chain)) =
+			self.ensure_import_path(namespace, path, index)
+		else {
 			return;
 		};
 
@@ -678,6 +698,7 @@ impl<'r> ImportResolver<'r> {
 			.push(GlobImport {
 				use_item: index,
 				namespace: target,
+				chain,
 			});
 	}
 
@@ -720,6 +741,7 @@ impl<'r> ImportResolver<'r> {
 		&mut self,
 		accessor: Scope,
 		scope: Option<Namespace>,
+		prefix_chain: PackageChainIdx,
 		key: BindingKey,
 		span: TextSpan,
 		current: UseItemIndex,
@@ -727,7 +749,7 @@ impl<'r> ImportResolver<'r> {
 		let source_span =
 			SourceSpan::new(self.namespaces.file_id(accessor.into()), span);
 
-		let (target, visibility, reachable) =
+		let (target, visibility, reachable, member_chain) =
 			match self.lookup(accessor, scope, key, current) {
 				BindingLookup::NotFound { .. } => {
 					return (ImportSlot::Absent, None);
@@ -737,6 +759,7 @@ impl<'r> ImportResolver<'r> {
 					visibility,
 					reachable,
 					import,
+					chain,
 				} => {
 					if let Some(loc) = target.loc() {
 						self.resolutions.record(
@@ -744,7 +767,7 @@ impl<'r> ImportResolver<'r> {
 							Reference::from_lookup(loc, import),
 						);
 					}
-					(target, visibility, reachable)
+					(target, visibility, reachable, chain)
 				}
 				// Recovered as an error, as any path's ambiguity is.
 				BindingLookup::Ambiguous(mut candidates) => {
@@ -758,6 +781,9 @@ impl<'r> ImportResolver<'r> {
 					return (ImportSlot::Poisoned, Some(ambiguity));
 				}
 			};
+		let chain = self
+			.namespaces
+			.concat_package_chains(prefix_chain, member_chain);
 		// Nothing is reported here: whether an inaccessible slot is an error
 		// depends on the leaf's other namespace (`compute_named_import`), and
 		// an ambiguity is the leaf's to report once.
@@ -765,13 +791,13 @@ impl<'r> ImportResolver<'r> {
 			// Already inaccessible at an earlier link in a re-export chain —
 			// can't become more accessible by being re-exported further.
 			BindingTarget::Inaccessible(loc) => {
-				ImportSlot::Inaccessible(loc, visibility)
+				ImportSlot::Inaccessible(loc, visibility, chain)
 			}
 			BindingTarget::Accessible(loc) if reachable => {
-				ImportSlot::Accessible(loc, visibility)
+				ImportSlot::Accessible(loc, visibility, chain)
 			}
 			BindingTarget::Accessible(loc) => {
-				ImportSlot::Inaccessible(loc, visibility)
+				ImportSlot::Inaccessible(loc, visibility, chain)
 			}
 			// An `Error`-recovery placeholder — already diagnosed by
 			// whoever caused that, nothing new to report here.
@@ -785,7 +811,7 @@ impl<'r> ImportResolver<'r> {
 		origin: Scope,
 		path: UsePathIndex,
 		current_item: UseItemIndex,
-	) -> Result<Namespace, ()> {
+	) -> Result<(Namespace, PackageChainIdx), ()> {
 		match self.path_state[usize::from(path)].poll() {
 			ResolveStep::Ready(result) => return result,
 			ResolveStep::Cycle => {
@@ -824,21 +850,26 @@ impl<'r> ImportResolver<'r> {
 		origin: Scope,
 		path: UsePathIndex,
 		current_item: UseItemIndex,
-	) -> Result<Namespace, ()> {
+	) -> Result<(Namespace, PackageChainIdx), ()> {
 		let segment = self.use_paths[usize::from(path)];
 		match segment.parent {
-			None => {
-				self.binding_to_import_scope(None, origin, path, current_item)
-			}
+			None => self.binding_to_import_scope(
+				None,
+				PackageChainIdx::EMPTY,
+				origin,
+				path,
+				current_item,
+			),
 			// Every segment after the first looks its own name up inside
 			// the namespace the previous segment resolved to; only the
 			// first is looked up unqualified (the `None` branch above),
 			// since there's no prior scope yet to look inside of.
 			Some(parent) => {
-				let parent_scope =
+				let (parent_scope, parent_chain) =
 					self.ensure_import_path(origin, parent, current_item)?;
 				self.binding_to_import_scope(
 					Some(parent_scope),
+					parent_chain,
 					origin,
 					path,
 					current_item,
@@ -861,10 +892,11 @@ impl<'r> ImportResolver<'r> {
 	fn binding_to_import_scope(
 		&mut self,
 		target_namespace: Option<Namespace>,
+		parent_chain: PackageChainIdx,
 		accessor: Scope,
 		path: UsePathIndex,
 		current_item: UseItemIndex,
-	) -> Result<Namespace, ()> {
+	) -> Result<(Namespace, PackageChainIdx), ()> {
 		let segment = self.use_paths[usize::from(path)];
 		let key = BindingKey::ty(segment.segment.inner);
 
@@ -873,7 +905,7 @@ impl<'r> ImportResolver<'r> {
 			segment.segment.span,
 		);
 
-		let (target, reachable) =
+		let (target, reachable, lookup_chain) =
 			match self.lookup(accessor, target_namespace, key, current_item) {
 				BindingLookup::NotFound { .. } => {
 					let diagnostic = self.report_unresolved_import(
@@ -888,6 +920,7 @@ impl<'r> ImportResolver<'r> {
 					target,
 					reachable,
 					import,
+					chain,
 					..
 				} => {
 					if let Some(loc) = target.loc() {
@@ -896,7 +929,7 @@ impl<'r> ImportResolver<'r> {
 							Reference::from_lookup(loc, import),
 						);
 					}
-					(target, reachable)
+					(target, reachable, chain)
 				}
 				BindingLookup::Ambiguous(mut candidates) => {
 					let diagnostic = report_ambiguous_identifier(
@@ -933,7 +966,18 @@ impl<'r> ImportResolver<'r> {
 		};
 
 		match self.declarations.entered_by(self.namespaces, loc) {
-			Some(namespace) => Ok(namespace),
+			Some(namespace) => {
+				let mut chain = self
+					.namespaces
+					.concat_package_chains(parent_chain, lookup_chain);
+				if let DeclKind::PackageInstance(id) = self.namespaces.kind(loc)
+					&& !self.namespaces.package_instances()[usize::from(id)]
+						.is_self_package()
+				{
+					chain = self.namespaces.append_package_chain(chain, id);
+				}
+				Ok((namespace, chain))
+			}
 			None => {
 				let diagnostic = report_cannot_use_as_namespace(
 					self.namespaces,

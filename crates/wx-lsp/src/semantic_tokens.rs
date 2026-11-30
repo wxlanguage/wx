@@ -263,10 +263,17 @@ fn classify(
 	};
 	let (kind, modifiers) = match definition {
 		Definition::Item(key) => match sema.declaration_kind(key) {
-			DeclKind::Package(_) => return None,
-			DeclKind::Module(_)
-			| DeclKind::Import(_)
-			| DeclKind::PackageInstance(_) => (TokenType::Namespace, 0),
+			DeclKind::Module(_) | DeclKind::Import(_) => {
+				(TokenType::Namespace, 0)
+			}
+			DeclKind::PackageInstance(index) => {
+				if sema.decls.namespaces.package_instances()[usize::from(index)]
+					.is_self_package()
+				{
+					return None;
+				}
+				(TokenType::Namespace, 0)
+			}
 			DeclKind::Enum(_) => (TokenType::Enum, 0),
 			DeclKind::EnumVariant(_) => (TokenType::EnumMember, 0),
 			DeclKind::Struct(_) => (TokenType::Struct, 0),
@@ -285,10 +292,13 @@ fn classify(
 				(TokenType::Variable, STATIC | readonly)
 			}
 			DeclKind::Function(index) => (function(snapshot, index), 0),
-			DeclKind::Const(_) => (TokenType::Variable, READONLY),
+			DeclKind::Const(_) | DeclKind::PackageConst(_) => {
+				(TokenType::Variable, READONLY)
+			}
 			DeclKind::AssocType(_) | DeclKind::TypeAlias(_) => {
 				(TokenType::Type, 0)
 			}
+			DeclKind::PackageType(_) => (TokenType::TypeParameter, 0),
 		},
 		Definition::Member(
 			MemberKind::Function(index) | MemberKind::Method(index),

@@ -113,7 +113,7 @@ impl Semantics {
 		let written = ast
 			.list(segment.type_args)
 			.iter()
-			.map(|&argument| ast.type_argument_span(argument));
+			.map(|&argument| ast.generic_argument_span(argument));
 		let generic_args = self
 			.generic_args
 			.push(parents.chain(args.iter().copied().zip(written)));
@@ -151,8 +151,10 @@ impl Semantics {
 			args.iter_mut().zip(ast.list(segment.type_args)).enumerate()
 		{
 			let index = u32::try_from(index).unwrap();
-			let site =
-				SourceSpan::new(scope.file_id, ast.type_argument_span(written));
+			let site = SourceSpan::new(
+				scope.file_id,
+				ast.generic_argument_span(written),
+			);
 			let param = self.generic_frames.params(params_frame)
 				[index as usize]
 				.name
@@ -162,7 +164,7 @@ impl Semantics {
 				written,
 			) {
 				// A bare constant parameter (`Buf<N>`) is written as a type.
-				(ParamKind::Type, ast::TypeArgument::Type(_))
+				(ParamKind::Type, ast::GenericArgument::Type(_))
 					if self
 						.generic_frames
 						.const_param_type(&self.types, *arg)
@@ -177,8 +179,8 @@ impl Semantics {
 					));
 					false
 				}
-				(ParamKind::Type, ast::TypeArgument::Type(_)) => true,
-				(ParamKind::Const { ty }, ast::TypeArgument::Type(_))
+				(ParamKind::Type, ast::GenericArgument::Type(_)) => true,
+				(ParamKind::Const { ty }, ast::GenericArgument::Type(_))
 					if self
 						.generic_frames
 						.const_param_type(&self.types, *arg)
@@ -195,12 +197,12 @@ impl Semantics {
 					true
 				}
 				// `_` leaves either kind to be inferred.
-				(ParamKind::Const { .. }, ast::TypeArgument::Type(ty))
+				(ParamKind::Const { .. }, ast::GenericArgument::Type(ty))
 					if matches!(ast.ty(ty), ast::TypeExpression::Infer) =>
 				{
 					true
 				}
-				(ParamKind::Type, ast::TypeArgument::Const(_)) => {
+				(ParamKind::Type, ast::GenericArgument::Const(_)) => {
 					self.diagnostics.push(report_argument_kind(
 						strings,
 						site,
@@ -210,7 +212,7 @@ impl Semantics {
 					));
 					false
 				}
-				(ParamKind::Const { .. }, ast::TypeArgument::Type(_)) => {
+				(ParamKind::Const { .. }, ast::GenericArgument::Type(_)) => {
 					self.diagnostics.push(
 						report_argument_kind(
 							strings,
@@ -227,7 +229,7 @@ impl Semantics {
 				}
 				(
 					ParamKind::Const { ty },
-					ast::TypeArgument::Const(constant),
+					ast::GenericArgument::Const(constant),
 				) => {
 					ty == TypeIndex::ERROR
 						|| self.check_constant_argument(
@@ -252,7 +254,7 @@ impl Semantics {
 	/// value's bits in `ty` (`const_param_bits`), which a negative one could
 	/// not be before its type was known.
 	#[allow(clippy::too_many_arguments)]
-	fn check_constant_argument(
+	pub(super) fn check_constant_argument(
 		&mut self,
 		strings: &StringInterner,
 		obligations: &mut Vec<TypeObligation>,
@@ -390,7 +392,7 @@ impl Semantics {
 
 /// The parameter `param` takes `expected`, a type or a constant, and is
 /// given `found`, the other.
-fn report_argument_kind(
+pub(super) fn report_argument_kind(
 	strings: &StringInterner,
 	site: SourceSpan,
 	param: SymbolU32,
@@ -630,6 +632,11 @@ impl Semantics {
 						declaration,
 						self.generic_frames.param_types(frame)[0],
 					);
+					let args = self
+						.generic_frames
+						.trait_args(frame, receiver)
+						.into_vec()
+						.into_boxed_slice();
 					(
 						clauses,
 						Subjects::Rooted {
@@ -637,7 +644,7 @@ impl Semantics {
 							subject: value,
 						},
 						frame,
-						Box::new([receiver]),
+						args,
 					)
 				}
 			};
@@ -1091,7 +1098,7 @@ fn report_type_arg_count_mismatch(
 			)),
 	];
 	for (index, &arg) in args.iter().enumerate() {
-		let label = SourceSpan::new(file_id, ast.type_argument_span(arg))
+		let label = SourceSpan::new(file_id, ast.generic_argument_span(arg))
 			.secondary_label();
 		labels.push(if index + 1 == args.len() {
 			if expected == 0 {

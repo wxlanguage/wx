@@ -20,11 +20,12 @@ use super::clauses::{
 	SelfSubstitution, SourceClauseId, known_distinct,
 };
 use super::decls::{
-	AliasIdx, ConstIdx, Declarations, MemberKind, TraitIdx, TraitImplIdx,
+	AliasIdx, ConstIdx, Declarations, Declared, MemberKind, TraitIdx,
+	TraitImplIdx,
 };
 use super::eval::{
-	Allocation, ConstValue, ConstValueState, Instance, ResolvedConstant,
-	StaticInstance,
+	Allocation, ConstValue, ConstValueState, GlobalInstance, Instance,
+	ResolvedConstant, StaticInstance,
 };
 use super::finiteness::{FiniteType, Finiteness};
 use super::impls::ImplTarget;
@@ -559,6 +560,10 @@ pub(super) struct Solver {
 	/// The value of each piece of a function's static data evaluated, per
 	/// instance; `None` once its failure is reported (`static_value`).
 	pub(super) static_values: FxHashMap<StaticInstance, Option<ConstValue>>,
+	/// The evaluated initializer of each global in a parameterized package,
+	/// per package instance; `None` once its failure is reported.
+	pub(super) global_instance_values:
+		FxHashMap<GlobalInstance, Option<ConstValue>>,
 }
 
 impl Solver {
@@ -580,6 +585,7 @@ impl Solver {
 			instance_values: FxHashMap::default(),
 			allocations: Vec::new(),
 			static_values: FxHashMap::default(),
+			global_instance_values: FxHashMap::default(),
 		}
 	}
 
@@ -1004,12 +1010,13 @@ impl Semantics {
 					.inner;
 				let frame =
 					self.traits[usize::from(trait_index)].generic_params;
+				let args = self.generic_frames.trait_args(frame, target);
 				Ok(self.types.substitute(
 					default,
 					Substitution {
 						frames: &self.generic_frames,
 						frame,
-						args: &[target],
+						args: &args,
 					},
 				))
 			}
@@ -1787,6 +1794,23 @@ impl Semantics {
 		receiver: TypeIndex,
 		required_trait: TraitIdx,
 	) -> Result<Option<TraitImplLookup>, SolverError> {
+		self.find_applied_trait_impl_query(
+			strings,
+			assumption_context,
+			receiver,
+			required_trait,
+			TypeList::EMPTY,
+		)
+	}
+
+	pub(super) fn find_applied_trait_impl_query(
+		&mut self,
+		strings: &StringInterner,
+		assumption_context: AssumptionEnvIdx,
+		receiver: TypeIndex,
+		required_trait: TraitIdx,
+		required_trait_args: TypeList,
+	) -> Result<Option<TraitImplLookup>, SolverError> {
 		if matches!(self.types.resolve(receiver), Type::Error | Type::Infer) {
 			return Err(SolverError::Poisoned);
 		}
@@ -1818,10 +1842,11 @@ impl Semantics {
 		// can target (a tuple, a pointer) is no exception: it has no impl.
 		let mut assumed = Assumption::Unproven;
 		if self.types.is_param_or_projection(receiver) {
-			assumed = self.states_trait(
+			assumed = self.states_applied_trait(
 				assumption_context,
 				receiver,
 				required_trait,
+				required_trait_args,
 			)?;
 			if assumed == Assumption::Holds {
 				return Ok(Some(TraitImplLookup::Abstract));
@@ -1861,16 +1886,18 @@ impl Semantics {
 					assumption_context,
 					impl_index,
 					normalized,
+					required_trait_args,
 				)?
 				.map(|args| TraitImplLookup::Concrete { impl_index, args }));
 		}
 		if normalized != receiver
 			&& self.types.is_param_or_projection(normalized)
 		{
-			assumed = assumed.max(self.states_trait(
+			assumed = assumed.max(self.states_applied_trait(
 				assumption_context,
 				normalized,
 				required_trait,
+				required_trait_args,
 			)?);
 		}
 		match assumed {
@@ -2224,13 +2251,12 @@ impl Semantics {
 			RewriteFlags::ALL,
 		)?;
 		let size = match *self.types.resolve(memory) {
-			Type::Memory { memory_index, .. } => {
-				let size = self.decls.memories[usize::from(memory_index)]
-					.size_assoc_type_index;
-				self.alias(size)
-					.and_then(|alias| alias.value)
-					.ok_or(SolverError::Pending)?
-			}
+			Type::Memory {
+				memory_index,
+				type_args,
+			} => self
+				.memory_size_type(memory_index, type_args)
+				.ok_or(SolverError::Pending)?,
 			Type::Error | Type::Infer => return Err(SolverError::Poisoned),
 			_ => self.memory_size(memory).ok_or(SolverError::Poisoned)?,
 		};
@@ -2402,6 +2428,21 @@ impl Semantics {
 		ty: TypeIndex,
 		required: TraitIdx,
 	) -> Result<Assumption, SolverError> {
+		self.states_applied_trait(
+			assumption_context,
+			ty,
+			required,
+			TypeList::EMPTY,
+		)
+	}
+
+	pub(super) fn states_applied_trait(
+		&self,
+		assumption_context: AssumptionEnvIdx,
+		ty: TypeIndex,
+		required: TraitIdx,
+		required_args: TypeList,
+	) -> Result<Assumption, SolverError> {
 		let tables = self.clause_tables();
 		let mut declared = tables.declared_traits(
 			&self.types,
@@ -2409,18 +2450,44 @@ impl Semantics {
 			ty,
 			self.solver.state.recursion_budget,
 		);
-		if declared.any(|trait_index| trait_index == required) {
+		if required_args.is_empty()
+			&& declared.any(|trait_index| trait_index == required)
+		{
 			return Ok(Assumption::Holds);
 		}
 		let mut readiness = declared.readiness;
 		if self.types.is_abstract(ty) {
 			readiness =
 				readiness.and(tables.assumptions_readiness(assumption_context));
-			if tables
-				.assumed_subjects(assumption_context, required)
-				.any(|subject| subject == ty)
-			{
-				return Ok(Assumption::Holds);
+			if required_args.is_empty() {
+				if tables
+					.assumed_subjects(assumption_context, required)
+					.any(|subject| subject == ty)
+				{
+					return Ok(Assumption::Holds);
+				}
+			} else {
+				let trait_pkg =
+					self.decls.package_id(required.loc(&self.decls));
+				let identity = self
+					.generic_frames
+					.identity_args(self.package_frame(trait_pkg));
+				let reflexive_matches =
+					self.types.list(required_args) == identity;
+				for env in self.assumption_envs.chain(assumption_context) {
+					if reflexive_matches
+						&& env.reflexive == Some((ty, required))
+					{
+						return Ok(Assumption::Holds);
+					}
+					if self.clauses.traits(env.clauses.range()).any(|clause| {
+						clause.subject == ty
+							&& clause.trait_index == required
+							&& clause.trait_args == required_args
+					}) {
+						return Ok(Assumption::Holds);
+					}
+				}
 			}
 		}
 		match readiness {
@@ -2440,18 +2507,25 @@ impl Semantics {
 		assumption_context: AssumptionEnvIdx,
 		impl_index: TraitImplIdx,
 		receiver: TypeIndex,
+		required_trait_args: TypeList,
 	) -> Result<Option<ImplArgs>, SolverError> {
 		let Some(header) = self.trait_impls[usize::from(impl_index)].as_ref()
 		else {
 			return Err(SolverError::Pending);
 		};
+		let (impl_frame, header_trait_args, target) = (
+			header.generic_params,
+			header.trait_args,
+			header.target.inner,
+		);
 		self.match_impl_target_and_bounds(
 			strings,
 			assumption_context,
 			ImplKind::Trait(impl_index),
-			header.generic_params,
-			header.target.inner,
+			impl_frame,
+			target,
 			receiver,
+			(header_trait_args, required_trait_args),
 		)
 	}
 
@@ -2461,6 +2535,7 @@ impl Semantics {
 	/// a synthetic impl, the frame it is generic over). The impl's
 	/// requirements are proved in the caller's assumptions, never the
 	/// candidate's.
+	#[allow(clippy::too_many_arguments)]
 	pub(super) fn match_impl_target_and_bounds(
 		&mut self,
 		strings: &StringInterner,
@@ -2469,6 +2544,7 @@ impl Semantics {
 		impl_frame: GenericFrameIdx,
 		target: TypeIndex,
 		receiver: TypeIndex,
+		trait_args: (TypeList, TypeList),
 	) -> Result<Option<ImplArgs>, SolverError> {
 		// Structural matching below compares `receiver`'s nested children
 		// against `target`'s pattern directly, with no normalization of its
@@ -2492,13 +2568,52 @@ impl Semantics {
 			TypeIndex::INFER,
 			self.generic_frames.generic_count(impl_frame),
 		);
-		if !self.types.match_impl_target_into(
-			target,
-			receiver,
-			&self.generic_frames,
-			impl_frame,
-			&mut args,
-		) {
+		if self
+			.types
+			.match_pattern(
+				target,
+				receiver,
+				&self.generic_frames,
+				impl_frame,
+				&mut args,
+			)
+			.is_none()
+		{
+			return Ok(None);
+		}
+		let (pattern_trait_args, required_trait_args) = trait_args;
+		if !pattern_trait_args.is_empty() && !required_trait_args.is_empty() {
+			let patterns: smallvec::SmallVec<[TypeIndex; 4]> =
+				self.types.list(pattern_trait_args).into();
+			let requireds: smallvec::SmallVec<[TypeIndex; 4]> =
+				self.types.list(required_trait_args).into();
+			if patterns.len() != requireds.len() {
+				return Ok(None);
+			}
+			for (pattern, actual) in patterns.into_iter().zip(requireds) {
+				let actual = self.normalize(
+					strings,
+					assumption_context,
+					actual,
+					NormalizationDepth::Deep,
+					RewriteFlags::ALL,
+				)?;
+				if self
+					.types
+					.match_pattern(
+						pattern,
+						actual,
+						&self.generic_frames,
+						impl_frame,
+						&mut args,
+					)
+					.is_none()
+				{
+					return Ok(None);
+				}
+			}
+		}
+		if args.contains(&TypeIndex::INFER) {
 			return Ok(None);
 		}
 		// The impl's requirements are a definition, judged once before any
@@ -2732,12 +2847,25 @@ impl Semantics {
 			} else {
 				stated
 			};
+			let required_trait_args = if clause.trait_args.is_empty() {
+				TypeList::EMPTY
+			} else {
+				self.types.substitute_type_list(
+					clause.trait_args,
+					Substitution {
+						frames: &self.generic_frames,
+						frame,
+						args: arguments,
+					},
+				)
+			};
 			if self
-				.find_trait_impl_query(
+				.find_applied_trait_impl_query(
 					strings,
 					assumption_context,
 					receiver,
 					clause.trait_index,
+					required_trait_args,
 				)?
 				.is_some()
 			{

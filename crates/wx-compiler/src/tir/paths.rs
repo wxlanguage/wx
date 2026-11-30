@@ -55,6 +55,7 @@
 //! it.)
 
 use codespan_reporting::diagnostic::Diagnostic;
+use smallvec::SmallVec;
 use string_interner::symbol::SymbolU32;
 
 use crate::{
@@ -64,8 +65,8 @@ use crate::{
 };
 
 use super::decls::{
-	BindingKey, BindingLookup, BindingTarget, Declarations, ItemLoc, Namespace,
-	Scope, Tier,
+	BindingKey, BindingLookup, BindingTarget, DeclKind, Declarations, ItemLoc,
+	Namespace, PackageChainIdx, PackageInstanceIdx, Scope, Tier,
 };
 use super::imports::{
 	report_ambiguous_identifier, report_cannot_use_as_namespace,
@@ -125,6 +126,7 @@ struct PathResolution {
 /// (`Full`/`Partial`) — every caller needs `stopped_at` regardless, either
 /// to know where to continue from, or (a caller that never continues) to
 /// point its own diagnostic at the right segment.
+#[derive(Clone, Copy)]
 pub(super) struct PathWalk {
 	pub(super) target: BindingTarget,
 	pub(super) stopped_at: u32,
@@ -222,6 +224,7 @@ impl<'r> PathResolver<'r> {
 					visibility,
 					reachable,
 					import,
+					..
 				} => {
 					// `target.loc()` computed once and reused below —
 					// also what makes an already-errored placeholder
@@ -300,6 +303,7 @@ impl<'r> PathResolver<'r> {
 							visibility,
 							reachable,
 							import,
+							chain: PackageChainIdx::EMPTY,
 						},
 						first_inaccessible,
 						first_namespace_with_type_args,
@@ -505,6 +509,57 @@ impl<'r> PathResolver<'r> {
 		}
 		target.loc().ok_or(())
 	}
+}
+
+/// Explicit package instance sites crossed by `segments` when resolved from
+/// `accessor`, outermost first. Callers only invoke this after a path walk has
+/// landed in another package that declares package parameters, keeping normal
+/// path resolution zero-overhead.
+pub(super) fn collect_package_instances(
+	decls: &Declarations,
+	accessor: Scope,
+	segments: &[PathSegment],
+	final_tier: Tier,
+) -> SmallVec<[PackageInstanceIdx; 4]> {
+	let mut instances = SmallVec::new();
+	let mut base = Namespace::from(accessor);
+	for (index, segment) in segments.iter().enumerate() {
+		let is_last = index + 1 == segments.len();
+		let seg_tier = if is_last { final_tier } else { Tier::Type };
+		let key = BindingKey::new(seg_tier, segment.ident.inner);
+		let outcome = if index == 0 {
+			decls
+				.namespaces
+				.lookup_unqualified(&decls.use_items, accessor, key)
+		} else {
+			decls
+				.namespaces
+				.lookup(&decls.use_items, accessor, base, key)
+		};
+		let BindingLookup::Found { target, chain, .. } = outcome else {
+			break;
+		};
+		if chain != PackageChainIdx::EMPTY {
+			instances.extend_from_slice(decls.namespaces.package_chain(chain));
+		}
+		if is_last {
+			break;
+		}
+		let Some(loc) = target.loc() else {
+			break;
+		};
+		let Some(namespace) = decls.entered_by(loc) else {
+			break;
+		};
+		if let DeclKind::PackageInstance(id) = decls.namespaces.kind(loc)
+			&& !decls.namespaces.package_instances()[usize::from(id)]
+				.is_self_package()
+		{
+			instances.push(id);
+		}
+		base = namespace;
+	}
+	instances
 }
 
 /// One code regardless of tier — matches rustc, which reports both
@@ -1334,5 +1389,139 @@ mod tests {
 				);
 			},
 		);
+	}
+
+	#[test]
+	fn collect_package_instances_tracks_direct_reexported_and_partial_paths() {
+		let mut strings = crate::symbols::Keyword::create_interner();
+		let workspace = vfs::VirtualFileSource::new(
+			[
+				(
+					"/app/wx.json",
+					r#"{ "entry": "main.wx", "dependencies": { "mid": { "type": "local", "path": "../mid" } } }"#,
+				),
+				(
+					"/app/main.wx",
+					r#"
+					package "mid" as mid;
+					use mid::*;
+					use mid::inn::E;
+					use mid::leaf as reexported;
+					"#,
+				),
+				(
+					"/mid/wx.json",
+					r#"{ "entry": "main.wx", "dependencies": { "leaf": { "type": "local", "path": "../leaf" } } }"#,
+				),
+				(
+					"/mid/main.wx",
+					r#"
+					pub package "leaf" as inn;
+					pub use inn::leaf;
+					"#,
+				),
+				("/leaf/wx.json", r#"{ "entry": "main.wx" }"#),
+				(
+					"/leaf/main.wx",
+					r#"
+					pub func leaf() {}
+					pub enum E(val: u32) { A = 0 }
+					"#,
+				),
+			]
+			.into_iter()
+			.map(|(path, source)| {
+				(vfs::AbsolutePath::new(path), source.to_string())
+			})
+			.collect(),
+		);
+		let graph = vfs::open_manifest(
+			vfs::AbsolutePath::new("/app"),
+			&workspace,
+			&mut strings,
+		)
+		.unwrap();
+		let mut case = TestCase::from_graph(graph, strings);
+		case.diagnostics().assert_none();
+
+		let root = case.root_namespace();
+		fn instance_names(
+			case: &TestCase,
+			instances: &[PackageInstanceIdx],
+		) -> Vec<String> {
+			instances
+				.iter()
+				.map(|&idx| {
+					let loc = case.decls.namespaces.package_instances()
+						[usize::from(idx)]
+					.loc;
+					case.strings
+						.resolve(case.decls.item(loc).name.inner)
+						.unwrap()
+						.to_owned()
+				})
+				.collect()
+		}
+
+		// Direct multi-package path, glob re-export, and named re-export all
+		// collect `["mid", "inn"]`.
+		for path in ["mid::inn::leaf", "mid::leaf", "reexported"] {
+			let segments = case.segments(path, None);
+			let walk = PathResolver::new(
+				&mut Vec::new(),
+				&mut NameResolutions::default(),
+				&case.strings,
+				&case.decls,
+				&case.graph.asts,
+			)
+			.walk_path(
+				case.decls.namespaces.file_id(root.into()),
+				root,
+				&segments,
+				Tier::Value,
+			);
+			assert!(walk.is_complete(&segments), "{path}");
+			let collected = collect_package_instances(
+				&case.decls,
+				root,
+				&segments[..=walk.stopped_at as usize],
+				Tier::Value,
+			);
+			assert_eq!(
+				instance_names(&case, &collected),
+				["mid", "inn"],
+				"{path}"
+			);
+		}
+
+		// Partial walk stopping at an enum for an associated member in `Tier::Value`
+		// must look up the stopped enum segment in `Tier::Type`.
+		let assoc_segments = case.segments("E::ASSOC", None);
+		let walk = PathResolver::new(
+			&mut Vec::new(),
+			&mut NameResolutions::default(),
+			&case.strings,
+			&case.decls,
+			&case.graph.asts,
+		)
+		.walk_path(
+			case.decls.namespaces.file_id(root.into()),
+			root,
+			&assoc_segments,
+			Tier::Value,
+		);
+		assert!(!walk.is_complete(&assoc_segments));
+		let final_tier = if walk.is_complete(&assoc_segments) {
+			Tier::Value
+		} else {
+			Tier::Type
+		};
+		let collected = collect_package_instances(
+			&case.decls,
+			root,
+			&assoc_segments[..=walk.stopped_at as usize],
+			final_tier,
+		);
+		assert_eq!(instance_names(&case, &collected), ["mid", "inn"]);
 	}
 }

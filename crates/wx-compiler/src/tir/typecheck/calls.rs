@@ -65,13 +65,22 @@ impl Callee {
 		sema: &Semantics,
 		function: FunctionIdx,
 		leading: &[TypeIndex],
-		proven: usize,
+		mut proven: usize,
 	) -> Self {
 		let frame = sema.functions[usize::from(function)].generic_params;
 		let mut type_args =
 			vec![TypeIndex::INFER; sema.generic_frames.generic_count(frame)]
 				.into_boxed_slice();
-		type_args[..leading.len()].copy_from_slice(leading);
+		if leading.is_empty() {
+			let pkg_frame = sema.generic_frames.package_frame(frame);
+			if pkg_frame != GenericFrameIdx::ROOT {
+				let pkg_args = sema.generic_frames.identity_args(pkg_frame);
+				type_args[..pkg_args.len()].copy_from_slice(pkg_args);
+				proven = proven.max(pkg_args.len());
+			}
+		} else {
+			type_args[..leading.len()].copy_from_slice(leading);
+		}
 		Self {
 			function,
 			type_args,

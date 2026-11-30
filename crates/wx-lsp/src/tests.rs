@@ -5429,3 +5429,217 @@ fn a_local_destructuring_path_offers_constructors_and_no_tests() {
 		);
 	}
 }
+
+#[test]
+fn package_instance_argument_completion_offers_remaining_params_and_rhs_names()
+{
+	let app = PathBuf::from("/virtual/param_app/main.wx");
+	let dep = PathBuf::from("/virtual/param_dep/main.wx");
+	let dep_source = "\
+package type M: Memory where { Size = u32 };
+package const CAP: u32;
+pub func cap() -> u32 { CAP }
+";
+	let complete_at = |source: &str| {
+		let offset = source.find("$0").expect("a `$0` marks the cursor");
+		let text = source.replacen("$0", "", 1);
+		let mut state = ServerState::default();
+		state
+			.open_documents
+			.insert(app.clone(), open_document(&text));
+		state
+			.open_documents
+			.insert(dep.clone(), open_document(dep_source));
+		state.open_documents.insert(
+				app.parent().unwrap().join("wx.json"),
+				open_document(
+					r#"{"entry":"main.wx","dependencies":{"dep":{"type":"local","path":"../param_dep"}}}"#,
+				),
+			);
+		state.open_documents.insert(
+			dep.parent().unwrap().join("wx.json"),
+			open_document(r#"{"entry":"main.wx"}"#),
+		);
+		compute_refresh(&mut state, &app, &mut trace());
+		let line = text[..offset].matches('\n').count();
+		let line_start = text[..offset].rfind('\n').map_or(0, |at| at + 1);
+		let params = tower_lsp_server::ls_types::CompletionParams {
+			text_document_position: TextDocumentPositionParams {
+				text_document: TextDocumentIdentifier {
+					uri: Uri::from_file_path(&app).unwrap(),
+				},
+				position: Position {
+					line: line as u32,
+					character: (offset - line_start) as u32,
+				},
+			},
+			work_done_progress_params: Default::default(),
+			partial_result_params: Default::default(),
+			context: None,
+		};
+		match crate::completion::completion(&mut state, &params)? {
+			tower_lsp_server::ls_types::CompletionResponse::Array(items) => {
+				Some(items)
+			}
+			_ => None,
+		}
+	};
+
+	// Empty argument block offers both `M` and `CAP` (with `const CAP` insert text).
+	let items = complete_at("memory heap: u32;\npackage \"dep\" as d { $0 }\n")
+		.expect("offers package params");
+	let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+	assert_eq!(labels, ["M", "CAP"]);
+	assert_eq!(items[0].insert_text, None);
+	assert_eq!(items[1].insert_text.as_deref(), Some("const CAP"));
+
+	// Already-supplied `M` is filtered out, leaving only `CAP`.
+	let remaining = complete_at(
+		"memory heap: u32;\npackage \"dep\" as d { M = heap, $0 }\n",
+	)
+	.expect("offers remaining package param");
+	let remaining_labels: Vec<&str> =
+		remaining.iter().map(|i| i.label.as_str()).collect();
+	assert_eq!(remaining_labels, ["CAP"]);
+
+	// RHS of `M = ` offers types in scope (like `heap`).
+	let rhs_types = complete_at(
+			"memory heap: u32;\nconst LIMIT: u32 = 64;\npackage \"dep\" as d { M = h$0 }\n",
+		)
+		.expect("offers types on RHS");
+	let rhs_type_labels: Vec<&str> =
+		rhs_types.iter().map(|i| i.label.as_str()).collect();
+	assert!(
+		rhs_type_labels.contains(&"heap"),
+		"expected `heap` in {rhs_type_labels:?}"
+	);
+
+	// RHS of `const CAP = ` offers constants in scope (like `LIMIT`).
+	let rhs_consts = complete_at(
+			"memory heap: u32;\nconst LIMIT: u32 = 64;\npackage \"dep\" as d { M = heap, const CAP = L$0 }\n",
+		)
+		.expect("offers constants on RHS");
+	let rhs_const_labels: Vec<&str> =
+		rhs_consts.iter().map(|i| i.label.as_str()).collect();
+	assert!(
+		rhs_const_labels.contains(&"LIMIT"),
+		"expected `LIMIT` in {rhs_const_labels:?}"
+	);
+}
+
+#[test]
+fn package_instance_arguments_support_hover_definition_and_references() {
+	let app = PathBuf::from("/virtual/nav_app/main.wx");
+	let dep = PathBuf::from("/virtual/nav_dep/main.wx");
+	let dep_source = "\
+package type M: Memory where { Size = u32 };
+package const CAP: u32;
+pub func cap() -> u32 { CAP }
+";
+	let app_source = "\
+memory heap: u32;
+package \"dep\" as d { M = heap, const CAP = 64 }
+func run() -> u32 { d::cap() }
+";
+	let mut state = ServerState::default();
+	state
+		.open_documents
+		.insert(app.clone(), open_document(app_source));
+	state
+		.open_documents
+		.insert(dep.clone(), open_document(dep_source));
+	state.open_documents.insert(
+			app.parent().unwrap().join("wx.json"),
+			open_document(
+				r#"{"entry":"main.wx","dependencies":{"dep":{"type":"local","path":"../nav_dep"}}}"#,
+			),
+		);
+	state.open_documents.insert(
+		dep.parent().unwrap().join("wx.json"),
+		open_document(r#"{"entry":"main.wx"}"#),
+	);
+	compute_refresh(&mut state, &app, &mut trace());
+
+	let app_uri = Uri::from_file_path(&app).unwrap();
+	let dep_uri = Uri::from_file_path(&dep).unwrap();
+
+	// Hover on instance alias `d` shows the applied instance arguments.
+	let alias_col = "package \"dep\" as ".len() as u32;
+	let hover = crate::requests::hover(
+		&state,
+		&HoverParams {
+			text_document_position_params: TextDocumentPositionParams {
+				text_document: TextDocumentIdentifier {
+					uri: app_uri.clone(),
+				},
+				position: Position {
+					line: 1,
+					character: alias_col,
+				},
+			},
+			work_done_progress_params: Default::default(),
+		},
+	)
+	.expect("hover on package instance alias");
+	let HoverContents::Markup(markup) = hover.contents else {
+		panic!("expected markdown hover");
+	};
+	assert!(
+		markup
+			.value
+			.contains("package \"dep\" as d { M = heap, const CAP = 64 }"),
+		"unexpected hover: {}",
+		markup.value
+	);
+
+	// Go-to-definition on `CAP` in the instance block jumps to `dep/main.wx`.
+	let cap_col = "package \"dep\" as d { M = heap, const ".len() as u32;
+	let def = crate::requests::goto_definition(
+		&state,
+		&GotoDefinitionParams {
+			text_document_position_params: TextDocumentPositionParams {
+				text_document: TextDocumentIdentifier {
+					uri: app_uri.clone(),
+				},
+				position: Position {
+					line: 1,
+					character: cap_col,
+				},
+			},
+			work_done_progress_params: Default::default(),
+			partial_result_params: Default::default(),
+		},
+	)
+	.expect("definition on package param argument");
+	let GotoDefinitionResponse::Scalar(loc) = def else {
+		panic!("expected scalar definition");
+	};
+	assert_eq!(loc.uri, dep_uri);
+	assert_eq!(loc.range.start.line, 1);
+
+	// Hover on `CAP` in the instance block shows `package const CAP: u32`.
+	let param_hover = crate::requests::hover(
+		&state,
+		&HoverParams {
+			text_document_position_params: TextDocumentPositionParams {
+				text_document: TextDocumentIdentifier {
+					uri: app_uri.clone(),
+				},
+				position: Position {
+					line: 1,
+					character: cap_col,
+				},
+			},
+			work_done_progress_params: Default::default(),
+		},
+	)
+	.expect("hover on package param argument");
+	let HoverContents::Markup(param_markup) = param_hover.contents else {
+		panic!("expected markdown hover");
+	};
+	assert!(
+		param_markup.value.contains("package const CAP: u32"),
+		"unexpected hover: {}",
+		param_markup.value
+	);
+}

@@ -52,6 +52,33 @@ impl DefinitionFormatter<'_> {
 						self.ty(signature.ty)
 					))
 				}
+				DeclKind::PackageConst(index) => {
+					let param = &sema.decls.package_params[usize::from(index)];
+					let frame = sema.package_frame(param.package);
+					let ty = sema
+						.generic_frames
+						.const_param_type_at(frame, param.index)?;
+					Some(format!(
+						"package const {}: {}",
+						self.name(sema.decls.item(param.loc).name),
+						self.ty(ty),
+					))
+				}
+				DeclKind::PackageType(index) => {
+					let param = &sema.decls.package_params[usize::from(index)];
+					let frame = sema.package_frame(param.package);
+					let def = Definition::GenericParam {
+						frame,
+						index: param.index,
+					};
+					Some(self.bounded(
+						format!(
+							"package type {}",
+							self.name(sema.decls.item(param.loc).name)
+						),
+						def,
+					))
+				}
 				DeclKind::TypeAlias(index) => {
 					let alias = &sema.decls.aliases[usize::from(index)];
 					let signature = sema.alias(index)?;
@@ -62,11 +89,12 @@ impl DefinitionFormatter<'_> {
 					if target == name {
 						return Some(format!("type {name}"));
 					}
+					let own = sema.generic_frames.own_frame(
+						signature.generic_params,
+						GenericFrameOwner::TypeAlias(index),
+					);
 					let mut text = self.bounded(
-						format!(
-							"type {name}{}",
-							self.generic_params(signature.generic_params),
-						),
+						format!("type {name}{}", self.generic_params(own),),
 						Definition::Item(alias.loc),
 					);
 					text.push_str(" = ");
@@ -122,17 +150,56 @@ impl DefinitionFormatter<'_> {
 						self.name(sema.decls.item(decl.loc).name)
 					))
 				}
-				// Named by no name of its own, only by the key each dependent
-				// declares it under; `documentation` says where its source is.
-				DeclKind::Package(_) => Some("package".to_owned()),
+				// A self-package instance (`package::`) is named by no name of
+				// its own, only by the key each dependent declares it under;
+				// `documentation` says where its source is.
 				DeclKind::PackageInstance(index) => {
 					let decl = &sema.decls.namespaces.package_instances()
 						[usize::from(index)];
-					Some(format!(
-						"package \"{}\" as {}",
-						self.name(decl.package_name),
-						self.name(sema.decls.item(decl.loc).name)
-					))
+					match decl.package_name {
+						Some(package_name) => {
+							let mut text = format!(
+								"package \"{}\" as {}",
+								self.name(package_name),
+								self.name(sema.decls.item(decl.loc).name)
+							);
+							if let Some(target) = decl.package {
+								let args = sema.types.list(
+									sema.package_instance_args
+										[usize::from(index)],
+								);
+								let params = &sema.decls.package_param_lists
+									[target.as_usize()];
+								if !params.is_empty()
+									&& params.len() == args.len()
+								{
+									text.push_str(" { ");
+									for (i, (&param_idx, &arg)) in
+										params.iter().zip(args).enumerate()
+									{
+										if i > 0 {
+											text.push_str(", ");
+										}
+										let param = &sema.decls.package_params
+											[usize::from(param_idx)];
+										if param.kind
+											== crate::tir::decls::PackageParamKind::Const
+										{
+											text.push_str("const ");
+										}
+										text.push_str(self.name(
+											sema.decls.item(param.loc).name,
+										));
+										text.push_str(" = ");
+										text.push_str(&self.ty(arg));
+									}
+									text.push_str(" }");
+								}
+							}
+							Some(text)
+						}
+						None => Some("package".to_owned()),
+					}
 				}
 			},
 			Definition::GenericParam { frame, index } => {
@@ -543,9 +610,13 @@ impl DefinitionFormatter<'_> {
 			MemberOwner::InherentImpl(index) => {
 				let header =
 					self.sema.inherent_impls[usize::from(index)].as_ref()?;
+				let own = self.sema.generic_frames.own_frame(
+					header.generic_params,
+					GenericFrameOwner::InherentImpl(index),
+				);
 				Some(format!(
 					"impl{} {}",
-					self.generic_params(header.generic_params),
+					self.generic_params(own),
 					self.ty(header.target.inner),
 				))
 			}
@@ -554,9 +625,13 @@ impl DefinitionFormatter<'_> {
 					self.sema.trait_impls[usize::from(index)].as_ref()?;
 				let trait_index = self.sema.trait_impl_trait(index)?;
 				let decl = &self.sema.decls.traits[usize::from(trait_index)];
+				let own = self.sema.generic_frames.own_frame(
+					header.generic_params,
+					GenericFrameOwner::TraitImpl(index),
+				);
 				Some(format!(
 					"impl{} {} for {}",
-					self.generic_params(header.generic_params),
+					self.generic_params(own),
 					self.name(self.sema.decls.item(decl.loc).name),
 					self.ty(header.target.inner),
 				))
@@ -567,6 +642,10 @@ impl DefinitionFormatter<'_> {
 	fn structure(&self, index: StructIdx) -> String {
 		let decl = &self.sema.decls.structs[usize::from(index)];
 		let signature = &self.sema.structs[usize::from(index)];
+		let own = self.sema.generic_frames.own_frame(
+			signature.generic_params,
+			GenericFrameOwner::Struct(index),
+		);
 		let types = self.sema.types.list(signature.field_types);
 		let fields: Vec<_> = types
 			.iter()
@@ -582,7 +661,7 @@ impl DefinitionFormatter<'_> {
 		format!(
 			"struct {}{}({})",
 			self.name(self.sema.decls.item(decl.loc).name),
-			self.generic_params(signature.generic_params),
+			self.generic_params(own),
 			fields.join(", ")
 		)
 	}

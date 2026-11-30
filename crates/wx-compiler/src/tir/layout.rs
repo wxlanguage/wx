@@ -570,13 +570,14 @@ impl Semantics {
 			NormalizationDepth::Shallow,
 			RewriteFlags::ALL,
 		)?;
-		let Type::Memory { memory_index, .. } = *self.types.resolve(memory)
+		let Type::Memory {
+			memory_index,
+			type_args,
+		} = *self.types.resolve(memory)
 		else {
 			return Ok(None);
 		};
-		let size = self.decls.memories[usize::from(memory_index)]
-			.size_assoc_type_index;
-		let Some(size) = self.alias(size).and_then(|alias| alias.value) else {
+		let Some(size) = self.memory_size_type(memory_index, type_args) else {
 			return Err(SolverError::Pending);
 		};
 		let size = self.normalize(
