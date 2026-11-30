@@ -1,6 +1,8 @@
 //! The parser: tokens to the AST, by recursive descent with a Pratt loop
 //! for expressions. Every parse function that fails has reported why.
 
+use std::borrow::Cow;
+
 use codespan_reporting::diagnostic::{Diagnostic, Label};
 use smallvec::{SmallVec, smallvec};
 use string_interner::symbol::SymbolU32;
@@ -2744,7 +2746,12 @@ impl<'ctx> Parser<'ctx> {
 	/// The value of the integer literal at `span`, reported and read as `0`
 	/// when it does not fit a `u64`.
 	fn integer_literal(&mut self, span: TextSpan) -> u64 {
-		let text = span.extract_str(self.source).replace('_', "");
+		let text = span.extract_str(self.source);
+		let text = if text.contains('_') {
+			Cow::Owned(text.replace('_', ""))
+		} else {
+			Cow::Borrowed(text)
+		};
 		let value = if let Some(rest) =
 			text.strip_prefix("0b").or_else(|| text.strip_prefix("0B"))
 		{

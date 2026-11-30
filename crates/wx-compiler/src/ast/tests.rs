@@ -2183,6 +2183,33 @@ fn short_and_long_paths_preserve_every_segment() {
 }
 
 #[test]
+fn integer_separators_preserve_values_in_every_radix() {
+	for (plain, separated, expected) in [
+		("1000000", "1_000_000", 1_000_000),
+		("0xdeadbeef", "0xde_ad_be_ef", 0xdead_beef),
+		("0XFFFFFFFFFFFFFFFF", "0XFFFF_FFFF_FFFF_FFFF", u64::MAX),
+		("0b10100101", "0b1010_0101", 0b1010_0101),
+		("0B11110000", "0B1111_0000", 0b1111_0000),
+		(
+			"18446744073709551615",
+			"18_446_744_073_709_551_615",
+			u64::MAX,
+		),
+	] {
+		for literal in [plain, separated] {
+			let source = format!("func f() {{ local n = {literal}; }}");
+			let case = TestCase::new(&source);
+			case.diagnostics().assert_none();
+			let statements = case.function_block(0);
+			assert!(matches!(
+				case.local_definition_value(&statements, 0),
+				Expression::Int { value } if value == expected
+			));
+		}
+	}
+}
+
+#[test]
 fn test_numeric_literal_forms() {
 	let case = TestCase::new(indoc! {"
         func f() {
