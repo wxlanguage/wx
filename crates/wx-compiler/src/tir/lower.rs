@@ -2505,6 +2505,8 @@ fn binary_kind(
 
 #[cfg(test)]
 mod tests {
+	mod usage;
+
 	use super::*;
 	use crate::diagnostics::Diagnostics;
 	use crate::tir::body::BodyOwner;
