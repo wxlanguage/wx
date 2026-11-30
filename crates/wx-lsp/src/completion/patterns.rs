@@ -281,7 +281,8 @@ impl PatternContext<'_> {
 			let Some(ty) = body.pattern_type_of(self.ast, pattern) else {
 				continue;
 			};
-			let Type::Enum { enum_index, .. } = *self.sema.types.resolve(ty) else {
+			let Type::Enum { enum_index, .. } = *self.sema.types.resolve(ty)
+			else {
 				continue;
 			};
 			let Some(segment) = self.ast.list(path).last() else {
