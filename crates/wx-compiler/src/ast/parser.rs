@@ -2,6 +2,7 @@
 //! for expressions. Every parse function that fails has reported why.
 
 use codespan_reporting::diagnostic::{Diagnostic, Label};
+use smallvec::{SmallVec, smallvec};
 use string_interner::symbol::SymbolU32;
 
 use super::lexer::{Lexer, Token};
@@ -594,6 +595,9 @@ struct TypeParams {
 	list: List<GenericParam>,
 	span: Option<TextSpan>,
 }
+
+/// Most paths are a name or `module::name`; longer paths spill normally.
+type PathSegments = SmallVec<[PathSegment; 2]>;
 
 /// A loop's parameter as it is read, before the header splits its list
 /// into parameters and initial values.
@@ -1534,7 +1538,7 @@ impl<'ctx> Parser<'ctx> {
 				let bad = self.lexer.peek();
 				self.diagnostics
 					.push(report_invalid_namespace(self.file_id, bad.span));
-				self.push_path(vec![PathSegment::missing(after)])
+				self.push_path(smallvec![PathSegment::missing(after)])
 			};
 			let span = TextSpan::new(open_span.start, path.span.end);
 			let segments = path.segments;
@@ -1797,7 +1801,7 @@ impl<'ctx> Parser<'ctx> {
 
 	/// A path written into the tree, spanned from its first name to its
 	/// last.
-	fn push_path(&mut self, segments: Vec<PathSegment>) -> Path {
+	fn push_path(&mut self, segments: PathSegments) -> Path {
 		let span = AST::path_span(&segments);
 		Path {
 			segments: self.ast.push_list(segments),
@@ -1815,8 +1819,8 @@ impl<'ctx> Parser<'ctx> {
 	/// position has no such ambiguity to avoid.
 	fn parse_value_path(&mut self) -> Result<Path, ()> {
 		let first_ident = self.parse_path_ident()?;
-		let mut segments: Vec<PathSegment> =
-			vec![PathSegment::new(first_ident)];
+		let mut segments: PathSegments =
+			smallvec![PathSegment::new(first_ident)];
 
 		while self.lexer.peek().inner == Token::ColonColon {
 			self.lexer.next(); // consume `::`
@@ -1850,7 +1854,7 @@ impl<'ctx> Parser<'ctx> {
 	/// `Vec::Item`.
 	fn parse_type_path(&mut self) -> Result<Path, ()> {
 		let mut ident = self.parse_path_ident()?;
-		let mut segments: Vec<PathSegment> = Vec::new();
+		let mut segments = PathSegments::new();
 		loop {
 			let mut segment = PathSegment::new(ident);
 			if self.lexer.peek().inner == Token::LeftArrow {
@@ -2023,7 +2027,7 @@ impl<'ctx> Parser<'ctx> {
 		first: Spanned<SymbolU32>,
 	) -> Result<TypeId, ()> {
 		let mut ident = first;
-		let mut segments: Vec<PathSegment> = Vec::new();
+		let mut segments = PathSegments::new();
 		let path_end = loop {
 			let mut segment = PathSegment::new(ident);
 			let mut end = ident.span.end;
@@ -2088,7 +2092,7 @@ impl<'ctx> Parser<'ctx> {
 			let bad = self.lexer.peek();
 			self.diagnostics
 				.push(report_invalid_namespace(self.file_id, bad.span));
-			self.push_path(vec![PathSegment::missing(after)])
+			self.push_path(smallvec![PathSegment::missing(after)])
 		};
 		let span = TextSpan::new(open_span.start, path.span.end);
 		let segments = path.segments;
@@ -2138,7 +2142,7 @@ impl<'ctx> Parser<'ctx> {
 	/// tag is written before it.
 	fn parse_pointer_type_expression(
 		&mut self,
-		memory: Option<Vec<PathSegment>>,
+		memory: Option<PathSegments>,
 	) -> Result<TypeId, ()> {
 		let sigil = self.lexer.next();
 		let ownership = if sigil.inner == Token::Star {
@@ -2483,7 +2487,7 @@ impl<'ctx> Parser<'ctx> {
 			let bad = self.lexer.peek();
 			self.diagnostics
 				.push(report_invalid_namespace(self.file_id, bad.span));
-			self.push_path(vec![PathSegment::missing(after)])
+			self.push_path(smallvec![PathSegment::missing(after)])
 		};
 		let span = TextSpan::new(open_span.start, path.span.end);
 		let segments = path.segments;
@@ -2509,7 +2513,7 @@ impl<'ctx> Parser<'ctx> {
 		])?;
 
 		// Start the path with the first segment (no type args yet).
-		let mut segments: Vec<PathSegment> = vec![PathSegment::new(first)];
+		let mut segments: PathSegments = smallvec![PathSegment::new(first)];
 
 		while self.lexer.peek().inner == Token::ColonColon {
 			let colons = self.lexer.next(); // consume `::`
