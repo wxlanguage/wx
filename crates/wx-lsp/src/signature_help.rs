@@ -44,6 +44,16 @@ pub(crate) fn signature_help(
 			_ => None,
 		})
 		.filter(|&(_, arguments)| {
+			let span = ast.arguments_span(arguments);
+			if offset <= span.start || span.end < offset {
+				return false;
+			}
+			// Only the cursor at the very end needs to distinguish an
+			// incomplete argument list from one whose delimiter is closed.
+			// In particular, do not inspect comments for unrelated calls.
+			if offset < span.end {
+				return true;
+			}
 			let (close, last) = match ast.argument_list(arguments) {
 				ArgumentList::Positional(values) => {
 					(')', values.last().map(|&arg| ast.expr_span(arg).end))
@@ -57,15 +67,13 @@ pub(crate) fn signature_help(
 					}),
 				),
 			};
-			let span = ast.arguments_span(arguments);
 			let closed = source[..usize::from(span.end)].ends_with(close)
 				&& last.is_none_or(|last| last < span.end)
 				&& !comments.iter().any(|comment| {
 					comment.span.start < span.end
 						&& span.end <= comment.span.end
 				});
-			span.start < offset
-				&& (offset < span.end || (!closed && offset == span.end))
+			!closed
 		})
 		.min_by_key(|&(_, arguments)| {
 			let span = ast.arguments_span(arguments);

@@ -4527,6 +4527,39 @@ fn signature_help_chooses_the_innermost_call_and_ignores_comment_commas() {
 }
 
 #[test]
+fn signature_help_distinguishes_comment_delimiters_and_call_boundaries() {
+	for (call, active) in [
+		("pair($0 1, 2)", Some(0)),
+		("pair(1, // not a closing delimiter )\n $0", Some(1)),
+		("pair(1, 2 // not a closing delimiter )\n $0", Some(1)),
+		("pair(1, 2$0)", Some(1)),
+	] {
+		let help = signature_help(
+			&format!("{SIGNATURE_FUNCTIONS}func f() {{ {call}"),
+			true,
+		)
+		.unwrap_or_else(|| panic!("no signature for {call}"));
+		assert_eq!(help.active_parameter, active, "{call}");
+	}
+	for call in [
+		"pair$0(1, 2)",
+		"pair(1, 2)$0",
+		"pair(1, 2) $0",
+		"pair(1, // $0comment\n 2)",
+		"pair(1, // comment$0\n 2)",
+	] {
+		assert!(
+			signature_help(
+				&format!("{SIGNATURE_FUNCTIONS}func f() {{ {call}"),
+				true,
+			)
+			.is_none(),
+			"{call}",
+		);
+	}
+}
+
+#[test]
 fn signature_help_omits_only_an_implicit_method_receiver() {
 	let source = "struct S(); impl S { pub func get(self: Self, count: u32) -> u32 { count } pub func sin(self: Self) -> f64 { 0.0 } }";
 	for (call, expected, active) in [
