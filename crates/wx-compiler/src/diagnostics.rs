@@ -240,6 +240,7 @@ define_diagnostic_codes! {
 		GenericArgumentKind => "E2119",
 		ImplAssocTypeBounds => "E2120",
 		ForeignTraitImpl => "E2121",
+		InherentAssociatedType => "E2122",
 	}
 }
 

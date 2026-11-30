@@ -2628,6 +2628,7 @@ dependencies = [
  "indoc",
  "serde",
  "serde_json",
+ "smallvec",
  "string-interner",
  "wx-compiler",
 ]

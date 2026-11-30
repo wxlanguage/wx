@@ -7,6 +7,144 @@ use super::*;
 use crate::testing::DiagnosticView;
 use crate::vfs;
 
+#[test]
+fn export_encoding_preserves_resource_kinds_and_utf8_name_lengths() {
+	let engine = wasmtime::Engine::default();
+	for length in [0, 127, 128] {
+		let function_name = "f".repeat(length);
+		let source = format!(
+			r#"
+			func run() -> u32 {{ 42 }}
+			global answer: u32 = 7;
+			#[memory_limits{{ min_pages: 1 }}]
+			memory heap: u32;
+			export {{
+				run as "{function_name}",
+				answer as "réponse😀",
+				heap as "heap",
+			}}
+			"#
+		);
+		let (strings, mut mir) = lower(&source);
+		let module = crate::backend::emit(&mut mir, &strings, None).unwrap();
+		// Encoding borrows the names and leaves the module reusable.
+		let bytes = module.encode();
+		assert_eq!(module.encode(), bytes);
+		let compiled = wasmtime::Module::new(&engine, bytes).unwrap();
+		let mut store = wasmtime::Store::new(&engine, ());
+		let instance =
+			wasmtime::Instance::new(&mut store, &compiled, &[]).unwrap();
+		assert_eq!(
+			instance
+				.get_typed_func::<(), i32>(&mut store, &function_name)
+				.unwrap()
+				.call(&mut store, ())
+				.unwrap(),
+			42,
+		);
+		assert_eq!(
+			instance
+				.get_global(&mut store, "réponse😀")
+				.unwrap()
+				.get(&mut store)
+				.i32(),
+			Some(7),
+		);
+		assert_eq!(
+			instance
+				.get_memory(&mut store, "heap")
+				.unwrap()
+				.size(&store),
+			1,
+		);
+	}
+}
+
+#[test]
+fn direct_body_encoding_preserves_local_groups_and_leb128_boundaries() {
+	let (strings, mut mir) = lower("func run(x: i32) {} export { run }");
+	let mut module = crate::backend::emit(&mut mir, &strings, None).unwrap();
+	let engine = wasmtime::Engine::default();
+	for (types, instructions) in [
+		(Vec::new(), 0),
+		(Vec::new(), 125),
+		(Vec::new(), 126),
+		(Vec::new(), 127),
+		(Vec::new(), 16381),
+		(Vec::new(), 16382),
+		(vec![ScalarType::I32; 127], 0),
+		(vec![ScalarType::I32; 128], 0),
+		(vec![ScalarType::I64; 16384], 0),
+		(
+			(0..127)
+				.map(|i| {
+					if i % 2 == 0 {
+						ScalarType::I32
+					} else {
+						ScalarType::F64
+					}
+				})
+				.collect(),
+			127,
+		),
+		(
+			(0..128)
+				.map(|i| {
+					if i % 2 == 0 {
+						ScalarType::I32
+					} else {
+						ScalarType::F64
+					}
+				})
+				.collect(),
+			128,
+		),
+	] {
+		// Parameter and first declared local deliberately share a type:
+		// parameters must not contribute to the encoded local groups.
+		module.code.functions[0].locals = std::iter::once(ScalarType::I32)
+			.chain(types.iter().copied())
+			.map(|ty| wasm::Local { ty })
+			.collect();
+		module.code.functions[0].expressions =
+			vec![Opcode::Nop as u8; instructions].into_boxed_slice();
+
+		// Reference construction: materialize the complete payload, then
+		// prefix its actual length, independently of the size calculation.
+		let mut groups: Vec<(ScalarType, u32)> = Vec::new();
+		for &ty in &types {
+			match groups.last_mut() {
+				Some((last, count)) if *last == ty => *count += 1,
+				_ => groups.push((ty, 1)),
+			}
+		}
+		let mut payload = Vec::new();
+		(groups.len() as u32).encode(&mut payload);
+		for (ty, count) in groups {
+			count.encode(&mut payload);
+			ty.encode(&mut payload);
+		}
+		payload.extend(std::iter::repeat_n(Opcode::Nop as u8, instructions));
+		payload.push(Opcode::End as u8);
+		let mut expected = Vec::new();
+		(payload.len() as u32).encode(&mut expected);
+		expected.extend(payload);
+		let mut actual = Vec::new();
+		module.code.functions[0].encode(&mut actual, &module, FuncIndex(0));
+		assert_eq!(actual, expected);
+
+		let compiled = wasmtime::Module::new(&engine, module.encode()).unwrap();
+		let mut store = wasmtime::Store::new(&engine, ());
+		let instance =
+			wasmtime::Instance::new(&mut store, &compiled, &[]).unwrap();
+		instance
+			.get_typed_func::<i32, ()>(&mut store, "run")
+			.unwrap()
+			.call(&mut store, 42)
+			.unwrap();
+	}
+}
+
 fn lower(source: &str) -> (ast::StringInterner, mir::MIR) {
 	let mut strings = crate::symbols::Keyword::create_interner();
 	let mut builder = vfs::CompilationUnitBuilder::new(&mut strings);

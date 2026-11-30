@@ -36,8 +36,7 @@ use crate::tir::decls::{
 };
 use crate::tir::imports::report_private_identifier;
 use crate::tir::literals::{
-	CharLiteralError, ExactValue, RepresentMiss, Represented,
-	parse_char_literal,
+	ExactValue, RepresentMiss, Represented, parse_char_literal,
 };
 use crate::tir::resolutions::{Definition, Reference, Site};
 use crate::tir::signatures::Semantics;
@@ -1304,27 +1303,9 @@ impl BodyBuilder<'_, '_> {
 						}
 					},
 					Err(error) => {
-						let message = match error {
-							CharLiteralError::Empty => {
-								"empty character literal"
-							}
-							CharLiteralError::TooLong => {
-								"character literal may only contain one \
-								 codepoint"
-							}
-						};
-						self.sema.diagnostics.push(
-							Diagnostic::error()
-								.with_code(
-									DiagnosticCode::InvalidCharacterLiteral
-										.code(),
-								)
-								.with_message(message)
-								.with_label(Label::primary(
-									self.scope.file_id,
-									span,
-								)),
-						);
+						self.sema.diagnostics.push(error.diagnostic(
+							SourceSpan::new(self.scope.file_id, span),
+						));
 						self.error_pattern(span, expected)
 					}
 				}

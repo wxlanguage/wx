@@ -183,12 +183,79 @@ mod tests {
 			assert_eq!(error.span, TextSpan::from(0..source.len() as u32));
 		}
 	}
+
+	#[test]
+	fn character_literals_decode_supported_escapes() {
+		for (source, expected) in [
+			("'λ'", 'λ'),
+			(r"'\n'", '\n'),
+			(r"'\r'", '\r'),
+			(r"'\t'", '\t'),
+			(r"'\\'", '\\'),
+			(r"'\''", '\''),
+			(r#"'\"'"#, '"'),
+			(r"'\0'", '\0'),
+			(r"'\x00'", '\0'),
+			(r"'\x7f'", '\x7f'),
+			(r"'\xFF'", 'ÿ'),
+		] {
+			assert_eq!(parse_char_literal(source), Ok(expected), "{source}");
+		}
+	}
+
+	#[test]
+	fn unknown_character_escapes_have_utf8_byte_ranges() {
+		for (source, ch, end) in
+			[(r"'\q'", 'q', 3), (r"'\💥'", '💥', 6), (r"'\λ'", 'λ', 4)]
+		{
+			assert_eq!(
+				parse_char_literal(source),
+				Err(CharLiteralError::UnknownEscape {
+					ch,
+					span: TextSpan::from(2..end),
+				}),
+			);
+		}
+	}
+
+	#[test]
+	fn malformed_character_literals_keep_their_existing_errors() {
+		assert_eq!(parse_char_literal("''"), Err(CharLiteralError::Empty));
+		for source in ["'ab'", r"'\x'", r"'\x0'", r"'\xGG'"] {
+			assert_eq!(
+				parse_char_literal(source),
+				Err(CharLiteralError::TooLong),
+				"{source}",
+			);
+		}
+	}
 }
 
 #[cfg_attr(test, derive(Debug, PartialEq))]
 pub enum CharLiteralError {
 	Empty,
 	TooLong,
+	UnknownEscape { ch: char, span: TextSpan },
+}
+
+impl CharLiteralError {
+	pub(super) fn diagnostic(self, literal: SourceSpan) -> Diagnostic<FileId> {
+		let message = match self {
+			Self::Empty => "empty character literal",
+			Self::TooLong => "character literal may only contain one codepoint",
+			Self::UnknownEscape { ch, span } => {
+				return StringLiteralError {
+					kind: StringLiteralErrorKind::UnknownEscape(ch),
+					span,
+				}
+				.diagnostic(literal);
+			}
+		};
+		Diagnostic::error()
+			.with_code(DiagnosticCode::InvalidCharacterLiteral.code())
+			.with_message(message)
+			.with_label(literal.primary_label())
+	}
 }
 
 pub fn parse_char_literal(s: &str) -> Result<char, CharLiteralError> {
@@ -208,6 +275,7 @@ pub fn parse_char_literal(s: &str) -> Result<char, CharLiteralError> {
 			Some('t') => '\t',
 			Some('\\') => '\\',
 			Some('\'') => '\'',
+			Some('"') => '"',
 			Some('0') => '\0',
 			Some('x') => {
 				let hi = chars.next().and_then(|c| c.to_digit(16));
@@ -220,7 +288,18 @@ pub fn parse_char_literal(s: &str) -> Result<char, CharLiteralError> {
 					_ => return Err(CharLiteralError::TooLong),
 				}
 			}
-			Some(c) => c,
+			Some(ch) => {
+				let content_offset = usize::from(s.len() != content.len());
+				let offset = content_offset + content.len()
+					- chars.as_str().len()
+					- ch.len_utf8();
+				return Err(CharLiteralError::UnknownEscape {
+					ch,
+					span: TextSpan::from(
+						offset as u32..(offset + ch.len_utf8()) as u32,
+					),
+				});
+			}
 		},
 		Some('\r') if chars.as_str() == "\n" => chars.next().unwrap(),
 		Some(c) => c,

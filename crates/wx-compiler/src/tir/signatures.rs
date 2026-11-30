@@ -53,9 +53,7 @@ use super::decls::{
 use super::impls::{ImplDispatch, ImplTarget};
 use super::imports::report_private_identifier;
 use super::intrinsics::Intrinsic;
-use super::literals::{
-	CharLiteralError, parse_char_literal, unescape_string_literal,
-};
+use super::literals::{parse_char_literal, unescape_string_literal};
 use super::members::{
 	ApplicableMember, ConstantTarget, MemberLookup, TraitMemberSelection,
 	TypeProjectionTarget, report_ambiguous_type_member,
@@ -1555,22 +1553,6 @@ fn report_infer_in_signature(
 				.primary_label()
 				.with_message("the type must be written"),
 		)
-}
-
-fn report_invalid_char_literal(
-	site: SourceSpan,
-	error: CharLiteralError,
-) -> Diagnostic<FileId> {
-	let message = match error {
-		CharLiteralError::Empty => "empty character literal",
-		CharLiteralError::TooLong => {
-			"character literal may only contain one codepoint"
-		}
-	};
-	Diagnostic::error()
-		.with_code(DiagnosticCode::InvalidCharacterLiteral.code())
-		.with_message(message)
-		.with_label(site.primary_label())
 }
 
 fn report_const_param_as_type(
@@ -4369,10 +4351,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 				match parse_char_literal(span.extract_str(source)) {
 					Ok(value) => u64::from(u32::from(value)),
 					Err(error) => {
-						sema.diagnostics.push(report_invalid_char_literal(
-							SourceSpan::new(scope.file_id, span),
-							error,
-						));
+						let site = SourceSpan::new(scope.file_id, span);
+						sema.diagnostics.push(error.diagnostic(site));
 						return TypeIndex::ERROR;
 					}
 				}

@@ -54,8 +54,8 @@ use super::decls::{
 };
 use super::imports::report_private_identifier;
 use super::literals::{
-	CharLiteralError, ConcreteType, ExactValue, Integer, RepresentMiss,
-	Represented, parse_char_literal, unescape_string_literal,
+	ConcreteType, ExactValue, Integer, RepresentMiss, Represented,
+	parse_char_literal, unescape_string_literal,
 };
 use super::members::{TraitImplLookup, TraitMemberSelection};
 use super::numbers::NumberError;
@@ -1079,19 +1079,8 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 				span,
 			),
 			Err(error) => {
-				let message = match error {
-					CharLiteralError::Empty => "empty character literal",
-					CharLiteralError::TooLong => {
-						"character literal may only contain one codepoint"
-					}
-				};
 				self.sema.diagnostics.push(
-					Diagnostic::error()
-						.with_code(
-							DiagnosticCode::InvalidCharacterLiteral.code(),
-						)
-						.with_message(message)
-						.with_label(Label::primary(self.scope.file_id, span)),
+					error.diagnostic(SourceSpan::new(self.scope.file_id, span)),
 				);
 				self.body.push(ExprKind::Error, TypeIndex::ERROR, span)
 			}
@@ -3908,6 +3897,50 @@ mod tests {
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::TypeAnnotationRequired]);
 		assert_eq!(case.locals("f"), [("x".into(), "{unknown}".into())]);
+	}
+
+	#[test]
+	fn inherent_associated_types_report_errors_and_keep_other_members() {
+		let case = TestCase::new(
+			"struct S();
+			 impl S {
+			     type Before = u32;
+			     func value() -> u32 { Self::VALUE }
+			     type Middle = u8;
+			     const VALUE: u32 = 42;
+			     type After = u64;
+			 }
+			 func run() -> u32 { S::value() }",
+		);
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::InherentAssociatedType,
+			DiagnosticCode::InherentAssociatedType,
+			DiagnosticCode::InherentAssociatedType,
+		]);
+		case.diagnostics().assert_error_saying(
+			"associated types are not allowed in inherent impls",
+		);
+	}
+
+	#[test]
+	fn unknown_character_escapes_are_rejected_in_every_literal_context() {
+		for source in [
+			r"func f() -> u32 { '\q' }",
+			r"const C: Char = '\q';",
+			r"func f(c: Char) { match (c) { '\q' => (), _ => () } }",
+			r"func letter<const C: Char>() {} func f() { letter::<'\q'>(); }",
+		] {
+			let case = TestCase::new(source);
+			case.diagnostics()
+				.assert_codes(&[DiagnosticCode::UnknownCharacterEscape]);
+			case.diagnostics()
+				.assert_error_saying("unknown character escape: `q`");
+			let offset = source.find(r"\q").unwrap() + 1;
+			assert_eq!(
+				case.sema.diagnostics[0].labels[0].range,
+				offset..offset + 1,
+			);
+		}
 	}
 
 	#[test]

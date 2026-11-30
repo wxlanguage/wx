@@ -4783,10 +4783,23 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 								member_index,
 							)
 						}
-						ast::ImplItem::AssocType { .. } => {
-							unimplemented!(
-								"associated types are not allowed in inherent impls"
-							)
+						ast::ImplItem::AssocType { name, .. } => {
+							self.diagnostics.push(
+								Diagnostic::error()
+									.with_code(
+										DiagnosticCode::InherentAssociatedType
+											.code(),
+									)
+									.with_message(
+										"associated types are not allowed in \
+										 inherent impls",
+									)
+									.with_label(
+										SourceSpan::new(file_id, name.span)
+											.primary_label(),
+									),
+							);
+							continue;
 						}
 					};
 					// A function is also its own type, so it holds the name in both

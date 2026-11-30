@@ -2140,6 +2140,76 @@ fn test_address_of_through_field() {
 }
 
 #[test]
+fn short_and_long_paths_preserve_every_segment() {
+	for path in ["a", "a::b", "a::b::c", "a::b::c::d::e"] {
+		let source = format!("func f() {{ local n = {path}; }}");
+		let case = TestCase::new(&source);
+		case.diagnostics().assert_none();
+		let statements = case.function_block(0);
+		let Expression::Path(segments) =
+			case.local_definition_value(&statements, 0)
+		else {
+			panic!("expected a path");
+		};
+		let actual: Vec<_> = case
+			.ast
+			.list(segments)
+			.iter()
+			.map(|segment| case.name(segment.ident.inner))
+			.collect();
+		assert_eq!(actual.join("::"), path);
+
+		let source = format!("func f(p: {path}::&u8) {{}}");
+		let case = TestCase::new(&source);
+		case.diagnostics().assert_none();
+		let memory = case
+			.ast
+			.types
+			.kinds
+			.iter()
+			.find_map(|ty| match ty {
+				TypeExpression::Pointer { memory, .. } => *memory,
+				_ => None,
+			})
+			.expect("a memory-tagged pointer");
+		let actual: Vec<_> = case
+			.ast
+			.list(memory)
+			.iter()
+			.map(|segment| case.name(segment.ident.inner))
+			.collect();
+		assert_eq!(actual.join("::"), path);
+	}
+}
+
+#[test]
+fn integer_separators_preserve_values_in_every_radix() {
+	for (plain, separated, expected) in [
+		("1000000", "1_000_000", 1_000_000),
+		("0xdeadbeef", "0xde_ad_be_ef", 0xdead_beef),
+		("0XFFFFFFFFFFFFFFFF", "0XFFFF_FFFF_FFFF_FFFF", u64::MAX),
+		("0b10100101", "0b1010_0101", 0b1010_0101),
+		("0B11110000", "0B1111_0000", 0b1111_0000),
+		(
+			"18446744073709551615",
+			"18_446_744_073_709_551_615",
+			u64::MAX,
+		),
+	] {
+		for literal in [plain, separated] {
+			let source = format!("func f() {{ local n = {literal}; }}");
+			let case = TestCase::new(&source);
+			case.diagnostics().assert_none();
+			let statements = case.function_block(0);
+			assert!(matches!(
+				case.local_definition_value(&statements, 0),
+				Expression::Int { value } if value == expected
+			));
+		}
+	}
+}
+
+#[test]
 fn test_numeric_literal_forms() {
 	let case = TestCase::new(indoc! {"
         func f() {

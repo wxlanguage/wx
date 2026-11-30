@@ -27,6 +27,9 @@ use crate::state::{
 use crate::trace::Trace;
 use crate::{Backend, build_service};
 
+#[path = "benchmarks.rs"]
+mod benchmarks;
+
 fn open_document(text: &str) -> OpenDocument {
 	OpenDocument {
 		text: text.to_string(),
@@ -4523,6 +4526,39 @@ fn signature_help_chooses_the_innermost_call_and_ignores_comment_commas() {
 				.unwrap();
 		assert_eq!(help.signatures[0].label, label);
 		assert_eq!(help.active_parameter, active);
+	}
+}
+
+#[test]
+fn signature_help_distinguishes_comment_delimiters_and_call_boundaries() {
+	for (call, active) in [
+		("pair($0 1, 2)", Some(0)),
+		("pair(1, // not a closing delimiter )\n $0", Some(1)),
+		("pair(1, 2 // not a closing delimiter )\n $0", Some(1)),
+		("pair(1, 2$0)", Some(1)),
+	] {
+		let help = signature_help(
+			&format!("{SIGNATURE_FUNCTIONS}func f() {{ {call}"),
+			true,
+		)
+		.unwrap_or_else(|| panic!("no signature for {call}"));
+		assert_eq!(help.active_parameter, active, "{call}");
+	}
+	for call in [
+		"pair$0(1, 2)",
+		"pair(1, 2)$0",
+		"pair(1, 2) $0",
+		"pair(1, // $0comment\n 2)",
+		"pair(1, // comment$0\n 2)",
+	] {
+		assert!(
+			signature_help(
+				&format!("{SIGNATURE_FUNCTIONS}func f() {{ {call}"),
+				true,
+			)
+			.is_none(),
+			"{call}",
+		);
 	}
 }
 
