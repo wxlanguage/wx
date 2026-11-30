@@ -4048,6 +4048,29 @@ mod tests {
 	}
 
 	#[test]
+	fn inherent_associated_types_report_errors_and_keep_other_members() {
+		let case = TestCase::new(
+			"struct S();
+			 impl S {
+			     type Before = u32;
+			     func value() -> u32 { Self::VALUE }
+			     type Middle = u8;
+			     const VALUE: u32 = 42;
+			     type After = u64;
+			 }
+			 func run() -> u32 { S::value() }",
+		);
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::InherentAssociatedType,
+			DiagnosticCode::InherentAssociatedType,
+			DiagnosticCode::InherentAssociatedType,
+		]);
+		case.diagnostics().assert_error_saying(
+			"associated types are not allowed in inherent impls",
+		);
+	}
+
+	#[test]
 	fn a_character_literal_is_a_char_or_an_integer_that_represents_it() {
 		let case = TestCase::new(indoc! {"
 				func c() -> Char { 'a' }

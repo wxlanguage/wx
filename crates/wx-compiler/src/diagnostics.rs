@@ -244,6 +244,7 @@ define_diagnostic_codes! {
 		PackageTypeGenericParams => "E2123",
 		GenericArgumentConstraint => "E2124",
 		CyclicPackageInstance => "E2125",
+		InherentAssociatedType => "E2126",
 	}
 }
 
