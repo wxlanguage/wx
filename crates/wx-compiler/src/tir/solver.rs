@@ -10,6 +10,7 @@
 //! providers. Structural substitution remains independent in `types.rs`.
 
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 
 use crate::ast::{Ownership, StringInterner};
 #[cfg(test)]
@@ -153,6 +154,127 @@ impl UnsatisfiedClause {
 			| UnsatisfiedClause::Equality { written, .. }
 			| UnsatisfiedClause::Representable { written, .. } => written,
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::diagnostics::Diagnostics;
+	use crate::{symbols, vfs};
+
+	#[test]
+	fn normalization_copies_lists_only_after_a_change() {
+		let source = vfs::VirtualFileSource::new(
+			[
+				("/app/wx.json", r#"{ "entry": "main.wx" }"#),
+				(
+					"/app/main.wx",
+					"const FOUR: u32 = 2 + 2; const FIVE: u32 = 2 + 3;",
+				),
+			]
+			.into_iter()
+			.map(|(path, source)| {
+				(vfs::AbsolutePath::new(path), source.to_owned())
+			})
+			.collect(),
+		);
+		let mut strings = symbols::Keyword::create_interner();
+		let unit = vfs::open_manifest(
+			vfs::AbsolutePath::new("/app"),
+			&source,
+			&mut strings,
+		)
+		.unwrap();
+		let mut sema = crate::tir::check(&unit, &mut strings);
+		assert!(!sema.diagnostics().has_errors());
+		let mut named = |name| {
+			let index = sema
+				.decls
+				.constants
+				.iter()
+				.position(|decl| {
+					strings.resolve(sema.decls.item(decl.loc).name.inner)
+						== Some(name)
+				})
+				.unwrap();
+			sema.types
+				.intern_const_ref(ConstIdx::new(index as u32), &[])
+		};
+		let four = named("FOUR");
+		let five = named("FIVE");
+		let cases: &[&[TypeIndex]] = &[
+			&[TypeIndex::U32, four, TypeIndex::BOOL],
+			&[TypeIndex::U32, TypeIndex::BOOL, four],
+			&[
+				TypeIndex::U32,
+				four,
+				TypeIndex::BOOL,
+				five,
+				TypeIndex::CHAR,
+				TypeIndex::U8,
+			],
+		];
+		for &original in cases {
+			let list = sema.types.push_list(original);
+			// Named constants stay symbolic without VALUES; no copy is needed.
+			assert_eq!(
+				sema.normalize_list(
+					&strings,
+					AssumptionEnvIdx::ROOT,
+					list,
+					NormalizationDepth::Deep,
+					RewriteFlags::EQUALITIES | RewriteFlags::DEFINITIONS,
+				),
+				Ok(None)
+			);
+			let actual = sema
+				.normalize_list(
+					&strings,
+					AssumptionEnvIdx::ROOT,
+					list,
+					NormalizationDepth::Deep,
+					RewriteFlags::ALL,
+				)
+				.unwrap()
+				.expect("a named constant changed");
+			let expected: SmallVec<[TypeIndex; 4]> = original
+				.iter()
+				.map(|&ty| {
+					if ty == four {
+						sema.types.intern(Type::Value { bits: 4 })
+					} else if ty == five {
+						sema.types.intern(Type::Value { bits: 5 })
+					} else {
+						ty
+					}
+				})
+				.collect();
+			assert_eq!(actual, expected);
+			assert_eq!(actual.spilled(), original.len() > 4);
+		}
+
+		// Normalizing the nested tuple stores a new list before the outer
+		// list is copied. Its unchanged prefix/suffix must still be read from
+		// the original run, not from a slice held across recursive mutation.
+		let nested = sema.types.intern_tuple(&[four, five]);
+		let list =
+			sema.types
+				.push_list(&[TypeIndex::U8, nested, TypeIndex::U32]);
+		let actual = sema
+			.normalize_list(
+				&strings,
+				AssumptionEnvIdx::ROOT,
+				list,
+				NormalizationDepth::Deep,
+				RewriteFlags::ALL,
+			)
+			.unwrap()
+			.unwrap();
+		let four = sema.types.intern(Type::Value { bits: 4 });
+		let five = sema.types.intern(Type::Value { bits: 5 });
+		let nested = sema.types.intern_tuple(&[four, five]);
+		assert_eq!(&actual[..], &[TypeIndex::U8, nested, TypeIndex::U32]);
 	}
 }
 
@@ -1638,8 +1760,37 @@ impl Semantics {
 		result
 	}
 
-	/// Rebuild a structured type from its normalized children. Interning
-	/// returns the original index when nothing changed.
+	/// Normalized elements, copied only after the first changed one. Read by
+	/// position: recursive normalization may grow the interner's list arena.
+	fn normalize_list(
+		&mut self,
+		strings: &StringInterner,
+		assumption_context: AssumptionEnvIdx,
+		list: TypeList,
+		depth: NormalizationDepth,
+		facts: RewriteFlags,
+	) -> Result<Option<SmallVec<[TypeIndex; 4]>>, SolverError> {
+		let mut normalized: Option<SmallVec<[TypeIndex; 4]>> = None;
+		for index in 0..list.len() {
+			let original = self.types.list(list)[index];
+			let next = self.normalize(
+				strings,
+				assumption_context,
+				original,
+				depth,
+				facts,
+			)?;
+			if next != original {
+				normalized.get_or_insert_with(|| {
+					SmallVec::from_slice(self.types.list(list))
+				})[index] = next;
+			}
+		}
+		Ok(normalized)
+	}
+
+	/// Rebuild a structured type from its normalized children. Unchanged
+	/// lists keep their original type without copying or re-interning.
 	fn normalize_children(
 		&mut self,
 		strings: &StringInterner,
@@ -1650,48 +1801,96 @@ impl Semantics {
 	) -> Result<TypeIndex, SolverError> {
 		let rebuilt = match *self.types.resolve(ty) {
 			Type::Tuple { elements } => {
-				let mut elements = self.types.list(elements).to_vec();
-				for item in elements.iter_mut() {
-					*item = self.normalize(
-						strings,
-						assumption_context,
-						*item,
-						depth,
-						facts,
-					)?;
-				}
+				let Some(elements) = self.normalize_list(
+					strings,
+					assumption_context,
+					elements,
+					depth,
+					facts,
+				)?
+				else {
+					return Ok(ty);
+				};
 				return Ok(self.types.intern_tuple(&elements));
 			}
 			Type::Struct {
 				struct_index,
 				type_args,
 			} => {
-				let mut type_args = self.types.list(type_args).to_vec();
-				for item in type_args.iter_mut() {
-					*item = self.normalize(
-						strings,
-						assumption_context,
-						*item,
-						depth,
-						facts,
-					)?;
-				}
+				let Some(type_args) = self.normalize_list(
+					strings,
+					assumption_context,
+					type_args,
+					depth,
+					facts,
+				)?
+				else {
+					return Ok(ty);
+				};
 				return Ok(self.types.intern_struct(struct_index, &type_args));
+			}
+			Type::Enum {
+				enum_index,
+				type_args,
+			} => {
+				let Some(type_args) = self.normalize_list(
+					strings,
+					assumption_context,
+					type_args,
+					depth,
+					facts,
+				)?
+				else {
+					return Ok(ty);
+				};
+				return Ok(self.types.intern_enum(enum_index, &type_args));
+			}
+			Type::Memory {
+				memory_index,
+				type_args,
+			} => {
+				let Some(type_args) = self.normalize_list(
+					strings,
+					assumption_context,
+					type_args,
+					depth,
+					facts,
+				)?
+				else {
+					return Ok(ty);
+				};
+				return Ok(self.types.intern_memory(memory_index, &type_args));
+			}
+			Type::Global {
+				global_index,
+				type_args,
+			} => {
+				let Some(type_args) = self.normalize_list(
+					strings,
+					assumption_context,
+					type_args,
+					depth,
+					facts,
+				)?
+				else {
+					return Ok(ty);
+				};
+				return Ok(self.types.intern_global(global_index, &type_args));
 			}
 			Type::Function {
 				func_index,
 				type_args,
 			} => {
-				let mut type_args = self.types.list(type_args).to_vec();
-				for item in type_args.iter_mut() {
-					*item = self.normalize(
-						strings,
-						assumption_context,
-						*item,
-						depth,
-						facts,
-					)?;
-				}
+				let Some(type_args) = self.normalize_list(
+					strings,
+					assumption_context,
+					type_args,
+					depth,
+					facts,
+				)?
+				else {
+					return Ok(ty);
+				};
 				return Ok(self.types.intern_function(func_index, &type_args));
 			}
 			Type::TypedFuncref { param, result } => Type::TypedFuncref {
@@ -1778,9 +1977,6 @@ impl Semantics {
 			| Type::F32
 			| Type::F64
 			| Type::Funcref
-			| Type::Enum { .. }
-			| Type::Memory { .. }
-			| Type::Global { .. }
 			| Type::GenericParam { .. }
 			| Type::Value { .. } => return Ok(ty),
 		};

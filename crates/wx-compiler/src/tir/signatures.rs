@@ -98,6 +98,14 @@ struct BindingOccurrence {
 	kind: BindingOccurrenceKind,
 }
 
+/// A supplied named argument. Missing parameter slots contain `None`; an
+/// invalid supplied argument retains its name and an `ERROR` value.
+#[derive(Clone, Copy)]
+struct PackageArgument {
+	name_span: TextSpan,
+	value: Spanned<TypeIndex>,
+}
+
 /// An entry and the member it names. A written type is not resolved yet:
 /// `fill_source_bounds` resolves it once every sibling param has
 /// provisional memberships published.
@@ -333,17 +341,17 @@ impl Semantics {
 		let mut current_args: SmallVec<[TypeIndex; 4]> = SmallVec::new();
 		let mut current_frame = GenericFrameIdx::ROOT;
 		for &inst in instances {
-			let raw: SmallVec<[TypeIndex; 4]> = self
-				.types
-				.list(self.package_instance_args[usize::from(inst)])
-				.into();
+			let raw = self.package_instance_args[usize::from(inst)];
 			let next_args = if current_frame == GenericFrameIdx::ROOT
 				|| current_args.is_empty()
 			{
-				raw
+				self.types.list(raw).into()
 			} else {
 				let mut substituted = SmallVec::with_capacity(raw.len());
-				for ty in raw {
+				for index in 0..raw.len() {
+					// Substitution may grow the list arena; retain only the
+					// handle and copy one element before each recursive call.
+					let ty = self.types.list(raw)[index];
 					substituted.push(self.substitute_type(
 						ty,
 						current_frame,
@@ -2170,17 +2178,15 @@ impl<'ast> SemanticsBuilder<'ast> {
 	/// Resolves and validates the named arguments of a `package "dep" as alias`
 	/// instance site against the target package's parameter frame, recording
 	/// its resolved slot-order argument list and bound-checking obligations.
-	#[allow(clippy::too_many_arguments)]
 	fn resolve_package_instance(
 		&mut self,
 		sema: &mut Semantics,
 		obligations: &mut Vec<TypeObligation>,
-		file_id: FileId,
-		namespace: Scope,
-		pkg_frame: GenericFrameIdx,
+		scope: LexicalScope,
 		instance: PackageInstanceIdx,
 		item: ast::ItemId,
 	) {
+		let file_id = scope.file_id;
 		let Some(target_pkg) = sema.decls.namespaces.package_instances()
 			[usize::from(instance)]
 		.package
@@ -2194,89 +2200,67 @@ impl<'ast> SemanticsBuilder<'ast> {
 			unreachable!();
 		};
 		let target_frame = sema.package_frame(target_pkg);
-		let param_count = sema.generic_frames.params(target_frame).len();
-		let mut args = vec![TypeIndex::ERROR; param_count];
-		let mut arg_spans = vec![alias.span; param_count];
-		let mut seen: Vec<Option<TextSpan>> = vec![None; param_count];
+		let args = self.resolve_package_arguments(
+			sema,
+			obligations,
+			scope,
+			target_pkg,
+			alias,
+			arguments,
+		);
+		if target_frame != GenericFrameIdx::ROOT {
+			let generic_args =
+				sema.generic_args.push(args.iter().map(|slot| {
+					slot.as_ref()
+						.map_or((TypeIndex::ERROR, alias.span), |arg| {
+							(arg.value.inner, arg.value.span)
+						})
+				}));
+			sema.record_bounds_check(
+				obligations,
+				scope.generic_frame,
+				BoundRequirements::Frame {
+					frame: target_frame,
+					args: generic_args,
+				},
+				SourceSpan::new(file_id, alias.span),
+				GenericFrameOwner::Package(target_pkg),
+			);
+			sema.package_instance_args[usize::from(instance)] =
+				sema.types.push_list(args.iter().map(|slot| {
+					slot.as_ref()
+						.map_or(&TypeIndex::ERROR, |arg| &arg.value.inner)
+				}));
+		}
+	}
 
-		let scope = LexicalScope {
-			file_id,
-			namespace,
-			generic_frame: pkg_frame,
-		};
+	/// Matches named arguments to package parameter slots, preserving supplied
+	/// names independently of whether their values are valid. Does not publish
+	/// the instance or record the target frame's requirements.
+	fn resolve_package_arguments(
+		&mut self,
+		sema: &mut Semantics,
+		obligations: &mut Vec<TypeObligation>,
+		scope: LexicalScope,
+		target_pkg: PackageId,
+		alias: Spanned<SymbolU32>,
+		arguments: ast::List<ast::GenericBinding>,
+	) -> SmallVec<[Option<PackageArgument>; 4]> {
+		let file_id = scope.file_id;
+		let target_frame = sema.package_frame(target_pkg);
+		let param_count = sema.generic_frames.params(target_frame).len();
+		let mut args: SmallVec<[Option<PackageArgument>; 4]> =
+			smallvec::smallvec![None; param_count];
 		let infer_policy =
 			InferPolicy::Reject(InferSignatureKind::PackageInstanceArg);
 
-		let entries: Vec<_> = self.ast(file_id).spanned(arguments).collect();
-		for spanned in entries {
+		for spanned in self.ast(file_id).spanned(arguments) {
 			let binding = spanned.inner;
 			// A missing name (`{ const }`) was already reported by the parser.
 			if binding.name.inner == Keyword::Error.symbol() {
 				continue;
 			}
-			let ast = self.ast(file_id);
-			let is_missing_rhs = match binding.kind {
-				ast::GenericBindingKind::TypeEquals(ty)
-				| ast::GenericBindingKind::ConstType(ty) => {
-					matches!(ast.ty(ty), ast::TypeExpression::Error)
-						&& ast.type_span(ty).start == binding.name.span.end
-				}
-				_ => false,
-			};
-
-			// Constraints (`: Bound` / `: Type`) are not allowed on generic
-			// arguments; report them and continue checking any `= value`.
-			if !is_missing_rhs {
-				match binding.kind {
-					ast::GenericBindingKind::TypeBound(bound)
-					| ast::GenericBindingKind::TypeBoundEquals(bound, _) => {
-						let span = ast.bound_span(bound);
-						sema.diagnostics.push(
-							Diagnostic::error()
-								.with_code(
-									DiagnosticCode::GenericArgumentConstraint
-										.code(),
-								)
-								.with_message(
-									"bounds are not allowed on generic \
-									 arguments",
-								)
-								.with_label(
-									SourceSpan::new(file_id, span)
-										.primary_label()
-										.with_message(
-											"use `=` to supply a type argument",
-										),
-								),
-						);
-					}
-					ast::GenericBindingKind::ConstType(ty)
-					| ast::GenericBindingKind::ConstTypeEquals(ty, _) => {
-						let span = ast.type_span(ty);
-						sema.diagnostics.push(
-							Diagnostic::error()
-								.with_code(
-									DiagnosticCode::GenericArgumentConstraint
-										.code(),
-								)
-								.with_message(
-									"type annotations are not allowed on \
-									 generic arguments",
-								)
-								.with_label(
-									SourceSpan::new(file_id, span)
-										.primary_label()
-										.with_message(
-											"use `=` to supply a constant \
-											 argument",
-										),
-								),
-						);
-					}
-					ast::GenericBindingKind::TypeEquals(_)
-					| ast::GenericBindingKind::ConstEquals(_) => {}
-				}
-			}
+			let written = self.package_argument_rhs(sema, file_id, binding);
 
 			let slot = sema
 				.generic_frames
@@ -2303,11 +2287,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				sema.diagnostics.push(diagnostic);
 				// Still resolve any written type expression so inner errors
 				// surface.
-				if let ast::GenericBindingKind::TypeEquals(ty)
-				| ast::GenericBindingKind::TypeBoundEquals(_, ty) =
-					binding.kind
-					&& !is_missing_rhs
-				{
+				if let Some(ast::GenericArgument::Type(ty)) = written {
 					self.resolve_type_expression(
 						sema,
 						obligations,
@@ -2323,8 +2303,6 @@ impl<'ast> SemanticsBuilder<'ast> {
 				sema.decls.package_param_lists[target_pkg.as_usize()][slot];
 			let param_kind =
 				sema.generic_frames.param_kind(target_frame, slot as u32);
-			let param_name =
-				sema.generic_frames.params(target_frame)[slot].name.inner;
 			let tier = match param_kind {
 				ParamKind::Type => Tier::Type,
 				ParamKind::Const { .. } => Tier::Value,
@@ -2337,7 +2315,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				},
 			);
 
-			if let Some(first_span) = seen[slot] {
+			if let Some(first) = args[slot] {
 				let name_str =
 					self.strings.resolve(binding.name.inner).unwrap();
 				sema.diagnostics.push(
@@ -2355,121 +2333,39 @@ impl<'ast> SemanticsBuilder<'ast> {
 								.with_message("supplied again here"),
 						)
 						.with_label(
-							SourceSpan::new(file_id, first_span)
+							SourceSpan::new(file_id, first.name_span)
 								.secondary_label()
 								.with_message("first supplied here"),
 						),
 				);
 				continue;
 			}
-			seen[slot] = Some(binding.name.span);
+			let supplied = args[slot].insert(PackageArgument {
+				name_span: binding.name.span,
+				value: Spanned {
+					inner: TypeIndex::ERROR,
+					span: alias.span,
+				},
+			});
 
-			if is_missing_rhs {
+			let Some(written) = written else {
 				continue;
-			}
-
-			match binding.kind {
-				ast::GenericBindingKind::TypeBound(_)
-				| ast::GenericBindingKind::ConstType(_) => {
-					// Already diagnosed above; no value was written.
-				}
-				ast::GenericBindingKind::TypeEquals(ty)
-				| ast::GenericBindingKind::TypeBoundEquals(_, ty) => {
-					let val_span = self.ast(file_id).type_span(ty);
-					let site = SourceSpan::new(file_id, val_span);
-					match param_kind {
-						ParamKind::Const { .. } => {
-							let name_str =
-								self.strings.resolve(param_name).unwrap();
-							sema.diagnostics.push(
-								report_argument_kind(
-									self.strings,
-									site,
-									param_name,
-									"a constant",
-									"a type",
-								)
-								.with_note(
-									format!(
-										"write `const {name_str} = ...` to supply \
-									 a constant argument"
-									),
-								),
-							);
-						}
-						ParamKind::Type => {
-							let resolved = self.resolve_type_expression(
-								sema,
-								obligations,
-								scope,
-								ty,
-								infer_policy,
-							);
-							if sema
-								.generic_frames
-								.const_param_type(&sema.types, resolved)
-								.is_some()
-							{
-								sema.diagnostics.push(report_argument_kind(
-									self.strings,
-									site,
-									param_name,
-									"a type",
-									"a constant",
-								));
-							} else {
-								args[slot] = resolved;
-								arg_spans[slot] = val_span;
-							}
-						}
-					}
-				}
-				ast::GenericBindingKind::ConstEquals(constant)
-				| ast::GenericBindingKind::ConstTypeEquals(_, constant) => {
-					let val_span = self.ast(file_id).const_span(constant);
-					let site = SourceSpan::new(file_id, val_span);
-					match param_kind {
-						ParamKind::Type => {
-							sema.diagnostics.push(report_argument_kind(
-								self.strings,
-								site,
-								param_name,
-								"a type",
-								"a constant",
-							));
-						}
-						ParamKind::Const { ty: expected_ty } => {
-							let mut resolved = self.constant_argument(
-								sema,
-								obligations,
-								scope,
-								constant,
-								infer_policy,
-							);
-							let written = self.ast(file_id).constant(constant);
-							let fits = expected_ty == TypeIndex::ERROR
-								|| sema.check_constant_argument(
-									self.strings,
-									obligations,
-									scope,
-									site,
-									expected_ty,
-									written,
-									&mut resolved,
-								);
-							if fits {
-								args[slot] = resolved;
-								arg_spans[slot] = val_span;
-							}
-						}
-					}
-				}
+			};
+			let param = sema.generic_frames.params(target_frame)[slot];
+			if let Some(value) = self.resolve_package_argument(
+				sema,
+				obligations,
+				scope,
+				param,
+				written,
+			) {
+				supplied.value = value;
 			}
 		}
 
 		// Report any missing required parameters.
 		let missing: Vec<usize> = (0..param_count)
-			.filter(|&slot| seen[slot].is_none())
+			.filter(|&slot| args[slot].is_none())
 			.collect();
 		if !missing.is_empty() {
 			let names: Vec<String> = missing
@@ -2510,23 +2406,161 @@ impl<'ast> SemanticsBuilder<'ast> {
 			);
 		}
 
-		if target_frame != GenericFrameIdx::ROOT {
-			let generic_args = sema
-				.generic_args
-				.push(args.iter().copied().zip(arg_spans.iter().copied()));
-			sema.record_bounds_check(
-				obligations,
-				scope.generic_frame,
-				BoundRequirements::Frame {
-					frame: target_frame,
-					args: generic_args,
-				},
-				SourceSpan::new(file_id, alias.span),
-				GenericFrameOwner::Package(target_pkg),
-			);
-			sema.package_instance_args[usize::from(instance)] =
-				sema.types.push_list(&args);
+		args
+	}
+
+	/// Interprets a binding as a supplied argument, not a constraint. Recover
+	/// an equality after an illegal annotation, but leave parser-reported
+	/// incomplete entries alone so their names can still occupy a slot.
+	fn package_argument_rhs(
+		&self,
+		sema: &mut Semantics,
+		file_id: FileId,
+		binding: ast::GenericBinding,
+	) -> Option<ast::GenericArgument> {
+		let ast = self.ast(file_id);
+		if let ast::GenericBindingKind::TypeEquals(ty)
+		| ast::GenericBindingKind::ConstType(ty) = binding.kind
+			&& matches!(ast.ty(ty), ast::TypeExpression::Error)
+			&& ast.type_span(ty).start == binding.name.span.end
+		{
+			return None;
 		}
+		let annotation = match binding.kind {
+			ast::GenericBindingKind::TypeBound(bound)
+			| ast::GenericBindingKind::TypeBoundEquals(bound, _) => Some((
+				ast.bound_span(bound),
+				"bounds are not allowed on generic arguments",
+				"use `=` to supply a type argument",
+			)),
+			ast::GenericBindingKind::ConstType(ty)
+			| ast::GenericBindingKind::ConstTypeEquals(ty, _) => Some((
+				ast.type_span(ty),
+				"type annotations are not allowed on generic arguments",
+				"use `=` to supply a constant argument",
+			)),
+			_ => None,
+		};
+		if let Some((span, message, hint)) = annotation {
+			sema.diagnostics.push(
+				Diagnostic::error()
+					.with_code(DiagnosticCode::GenericArgumentConstraint.code())
+					.with_message(message)
+					.with_label(
+						SourceSpan::new(file_id, span)
+							.primary_label()
+							.with_message(hint),
+					),
+			);
+		}
+		match binding.kind {
+			ast::GenericBindingKind::TypeEquals(ty)
+			| ast::GenericBindingKind::TypeBoundEquals(_, ty) => {
+				Some(ast::GenericArgument::Type(ty))
+			}
+			ast::GenericBindingKind::ConstEquals(constant)
+			| ast::GenericBindingKind::ConstTypeEquals(_, constant) => {
+				Some(ast::GenericArgument::Const(constant))
+			}
+			ast::GenericBindingKind::TypeBound(_)
+			| ast::GenericBindingKind::ConstType(_) => None,
+		}
+	}
+
+	/// Named syntax establishes the argument's kind before its RHS is resolved.
+	/// Unlike positional arguments, a type-shaped RHS cannot implicitly supply
+	/// a constant parameter, and inference is rejected at this boundary.
+	fn resolve_package_argument(
+		&mut self,
+		sema: &mut Semantics,
+		obligations: &mut Vec<TypeObligation>,
+		scope: LexicalScope,
+		param: GenericParamDecl,
+		written: ast::GenericArgument,
+	) -> Option<Spanned<TypeIndex>> {
+		let ast = self.ast(scope.file_id);
+		let span = ast.generic_argument_span(written);
+		let infer_policy =
+			InferPolicy::Reject(InferSignatureKind::PackageInstanceArg);
+		let site = SourceSpan::new(scope.file_id, span);
+		let value = match (param.kind, written) {
+			(ParamKind::Type, ast::GenericArgument::Type(ty)) => {
+				let value = self.resolve_type_expression(
+					sema,
+					obligations,
+					scope,
+					ty,
+					infer_policy,
+				);
+				if sema
+					.generic_frames
+					.const_param_type(&sema.types, value)
+					.is_some()
+				{
+					sema.diagnostics.push(report_argument_kind(
+						self.strings,
+						site,
+						param.name.inner,
+						"a type",
+						"a constant",
+					));
+					return None;
+				}
+				value
+			}
+			(
+				ParamKind::Const { ty },
+				ast::GenericArgument::Const(constant),
+			) => {
+				let mut value = self.constant_argument(
+					sema,
+					obligations,
+					scope,
+					constant,
+					infer_policy,
+				);
+				if ty != TypeIndex::ERROR
+					&& !sema.check_constant_argument(
+						self.strings,
+						obligations,
+						scope,
+						site,
+						ty,
+						ast.constant(constant),
+						&mut value,
+					) {
+					return None;
+				}
+				value
+			}
+			(ParamKind::Const { .. }, ast::GenericArgument::Type(_)) => {
+				let name = self.strings.resolve(param.name.inner).unwrap();
+				sema.diagnostics.push(
+					report_argument_kind(
+						self.strings,
+						site,
+						param.name.inner,
+						"a constant",
+						"a type",
+					)
+					.with_note(format!(
+						"write `const {name} = ...` to supply a constant argument"
+					)),
+				);
+				return None;
+			}
+			(ParamKind::Type, ast::GenericArgument::Const(_)) => {
+				sema.diagnostics.push(report_argument_kind(
+					self.strings,
+					site,
+					param.name.inner,
+					"a type",
+					"a constant",
+				));
+				return None;
+			}
+		};
+		Some(Spanned { inner: value, span })
 	}
 
 	/// Ensures every explicit package instance traversed by `segments` has its
@@ -3805,9 +3839,11 @@ impl<'ast> SemanticsBuilder<'ast> {
 				self.resolve_package_instance(
 					sema,
 					obligations,
-					file_id,
-					namespace,
-					pkg_frame,
+					LexicalScope {
+						file_id,
+						namespace,
+						generic_frame: pkg_frame,
+					},
 					instance,
 					item,
 				);
@@ -5881,38 +5917,36 @@ impl<'ast> SemanticsBuilder<'ast> {
 		owner: GenericFrameOwner,
 		infer_policy: InferPolicy,
 		check_well_formed: bool,
-	) -> Vec<TypeIndex> {
+	) -> SmallVec<[TypeIndex; 4]> {
 		let own = sema.generic_frames.own_frame(params_frame, owner);
-		let resolved_args: Box<[TypeIndex]> = self
-			.ast(scope.file_id)
-			.list(stopped.type_args)
-			.iter()
-			.map(|&arg| {
-				if check_well_formed {
-					self.resolve_type_argument(
-						sema,
-						obligations,
-						scope,
-						arg,
-						infer_policy,
-					)
-				} else {
-					self.resolve_type_argument_expression(
-						sema,
-						obligations,
-						scope,
-						arg,
-						infer_policy,
-					)
-				}
-			})
-			.collect();
+		let mut args =
+			SmallVec::with_capacity(pkg_args.len() + stopped.type_args.len());
+		for &arg in self.ast(scope.file_id).list(stopped.type_args) {
+			let resolved = if check_well_formed {
+				self.resolve_type_argument(
+					sema,
+					obligations,
+					scope,
+					arg,
+					infer_policy,
+				)
+			} else {
+				self.resolve_type_argument_expression(
+					sema,
+					obligations,
+					scope,
+					arg,
+					infer_policy,
+				)
+			};
+			args.push(resolved);
+		}
 		let own_parent = if own == GenericFrameIdx::ROOT {
 			&[][..]
 		} else {
 			pkg_args
 		};
-		let own_args = sema.resolve_type_args(
+		sema.check_type_args(
 			self.strings,
 			obligations,
 			scope,
@@ -5920,13 +5954,11 @@ impl<'ast> SemanticsBuilder<'ast> {
 			stopped,
 			own,
 			own_parent,
-			&resolved_args,
+			&mut args,
 			owner,
 		);
-		let mut full_args = Vec::with_capacity(pkg_args.len() + own_args.len());
-		full_args.extend_from_slice(pkg_args);
-		full_args.extend_from_slice(&own_args);
-		full_args
+		args.insert_from_slice(0, pkg_args);
+		args
 	}
 
 	/// The type a definition a path stopped at names, with the arguments
@@ -6276,7 +6308,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		parent_args: &[TypeIndex],
 		segment: &ast::PathSegment,
 		infer_policy: InferPolicy,
-	) -> Box<[TypeIndex]> {
+	) -> SmallVec<[TypeIndex; 4]> {
 		let query = SignatureQuery::Function(function);
 		if matches!(self.query_state[&query].state, QueryState::Pending) {
 			let _ = self.ensure_signature(
@@ -6301,7 +6333,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		} else {
 			GenericFrameIdx::ROOT
 		};
-		let written: Box<[TypeIndex]> = self
+		let mut args: SmallVec<[TypeIndex; 4]> = self
 			.ast(scope.file_id)
 			.list(segment.type_args)
 			.iter()
@@ -6315,7 +6347,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				)
 			})
 			.collect();
-		sema.resolve_type_args(
+		sema.check_type_args(
 			self.strings,
 			obligations,
 			scope,
@@ -6323,9 +6355,10 @@ impl<'ast> SemanticsBuilder<'ast> {
 			segment,
 			own,
 			parent_args,
-			&written,
+			&mut args,
 			GenericFrameOwner::Function(function),
-		)
+		);
+		args
 	}
 
 	/// An associated type declares no generic parameters, so arguments
@@ -6504,7 +6537,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					// impl `base_ty` has.
 					MemberKind::Function(function)
 					| MemberKind::Method(function) => {
-						let own_args = self.member_function_type_args(
+						let mut type_args = self.member_function_type_args(
 							sema,
 							obligations,
 							scope,
@@ -6513,8 +6546,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 							first,
 							infer_policy,
 						);
-						let mut type_args = vec![base_ty];
-						type_args.extend_from_slice(&own_args);
+						type_args.insert(0, base_ty);
 						sema.types.intern_function(function, &type_args)
 					}
 					MemberKind::Constant(_) => {
@@ -11213,6 +11245,44 @@ pub(super) mod tests {
 	}
 
 	#[test]
+	fn wide_type_argument_count_errors_keep_the_expected_slots() {
+		let case = TestCase::new(indoc! {"
+			struct Wide<A, B, C, D, E, F>();
+			type Alias<A, B, C, D, E, F> = (A, B, C, D, E, F);
+			struct Host();
+			impl Host {
+				func make<A, B, C, D, E, F>() {}
+			}
+			func bad(
+				short: Wide<u32>,
+				long: Wide<u8, u16, u32, u64, i8, i16, i32>,
+				alias: Alias<u32>,
+			) {
+				local _ = Host::make::<u32>;
+			}
+		"});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::TypeArgumentCountMismatch,
+			DiagnosticCode::TypeArgumentCountMismatch,
+			DiagnosticCode::TypeArgumentCountMismatch,
+			DiagnosticCode::TypeArgumentCountMismatch,
+		]);
+		for &ty in &case.param_types("bad")[..2] {
+			let Type::Struct { type_args, .. } = *case.sema.types.resolve(ty)
+			else {
+				panic!("a count error preserves the struct");
+			};
+			assert_eq!(case.sema.types.list(type_args), [TypeIndex::ERROR; 6]);
+		}
+		let Type::Tuple { elements } =
+			*case.sema.types.resolve(case.param_types("bad")[2])
+		else {
+			panic!("a count error preserves the alias's tuple");
+		};
+		assert_eq!(case.sema.types.list(elements), [TypeIndex::ERROR; 6]);
+	}
+
+	#[test]
 	fn a_generic_alias_substitutes_its_arguments() {
 		let case = TestCase::new(indoc! {"
 			type Pair<T> = (T, T);
@@ -12077,6 +12147,60 @@ pub(super) mod tests {
 	}
 
 	#[test]
+	fn package_instance_invalid_supplied_arguments_are_not_missing() {
+		for (bindings, expected) in [
+			(
+				"const M = 4, const CAP = 300, const CAP = 8",
+				&[
+					DiagnosticCode::GenericArgumentKind,
+					DiagnosticCode::ConstantOutOfRange,
+					DiagnosticCode::DuplicateNamedArgument,
+				][..],
+			),
+			(
+				"M: Memory, const CAP: u8",
+				&[
+					DiagnosticCode::GenericArgumentConstraint,
+					DiagnosticCode::GenericArgumentConstraint,
+				][..],
+			),
+			(
+				"M, const CAP",
+				// Parsing already reports these incomplete entries; checking
+				// must not add annotation or missing-argument diagnostics.
+				&[][..],
+			),
+		] {
+			let source = format!("package \"dep\" as dep {{ {bindings} }}");
+			let case = manifest_case(&[
+				(
+					"/app/wx.json",
+					r#"{
+						"entry": "main.wx",
+						"dependencies": { "dep": { "type": "local", "path": "../dep" } }
+					}"#,
+				),
+				("/dep/wx.json", r#"{ "entry": "main.wx" }"#),
+				("/dep/main.wx", "package type M; package const CAP: u8;"),
+				("/app/main.wx", &source),
+			]);
+			case.diagnostics().assert_codes(expected);
+			let DeclKind::PackageInstance(instance) =
+				case.resolve(Tier::Type, "dep")
+			else {
+				panic!("expected a package instance");
+			};
+			let args = case
+				.sema
+				.types
+				.list(case.sema.package_instance_args[usize::from(instance)]);
+			// Invalid first arguments still occupy their slots; a later
+			// duplicate cannot replace one with a valid value.
+			assert_eq!(args, [TypeIndex::ERROR; 2], "{bindings}");
+		}
+	}
+
+	#[test]
 	fn package_instance_bound_and_constant_type_failures() {
 		let dep_files = [
 			(
@@ -12339,6 +12463,101 @@ pub(super) mod tests {
 			),
 		]);
 		mismatch_case.diagnostics().assert_codes(&[
+			DiagnosticCode::TypeMistmatch,
+			DiagnosticCode::TypeMistmatch,
+		]);
+	}
+
+	#[test]
+	fn package_instance_nominal_arguments_are_normalized() {
+		fn case(app: &str) -> TestCase {
+			manifest_case(&[
+				(
+					"/app/wx.json",
+					r#"{ "entry": "main.wx", "dependencies": {
+						"dep": { "type": "local", "path": "../dep" }
+					} }"#,
+				),
+				("/dep/wx.json", r#"{ "entry": "main.wx" }"#),
+				(
+					"/dep/main.wx",
+					indoc! {"
+						package const N: u32;
+						pub enum Flag(value: u8) { On = 1 }
+						pub memory heap: u32;
+						pub global state: u32 = N;
+					"},
+				),
+				("/app/main.wx", app),
+			])
+		}
+
+		let mut equal = case(indoc! {"
+			const FOUR: u32 = 2 + 2;
+			package \"dep\" as a { const N = 4 }
+			package \"dep\" as b { const N = FOUR }
+			func literal(x: (a::Flag, a::heap, a::state)) {}
+			func named(x: (b::Flag, b::heap, b::state)) {}
+			func convert(x: a::Flag, p: a::heap::&u8, g: a::state)
+				-> (b::Flag, b::heap::&u8, b::state) {
+				local _: b::Flag = a::Flag::On;
+				(x, p, g)
+			}
+		"});
+		equal.diagnostics().assert_no_errors();
+
+		let signature = equal.function_signature("named");
+		let frame = signature.generic_params;
+		let written = equal.sema.types.list(signature.param_types)[0];
+		let signature = equal.function_signature("literal");
+		let expected = equal.sema.types.list(signature.param_types)[0];
+		let env = equal.sema.assumption_envs.normalized(frame);
+		assert_ne!(written, expected);
+		// Looking only at the head must not normalize captured arguments.
+		assert_eq!(
+			equal.sema.normalize(
+				&equal.strings,
+				env,
+				written,
+				NormalizationDepth::Shallow,
+				RewriteFlags::ALL,
+			),
+			Ok(written)
+		);
+		// Early checks preserve named constants until values may be read.
+		assert_eq!(
+			equal.sema.normalize(
+				&equal.strings,
+				env,
+				written,
+				NormalizationDepth::Deep,
+				RewriteFlags::EQUALITIES | RewriteFlags::DEFINITIONS,
+			),
+			Ok(written)
+		);
+		assert_eq!(
+			equal.sema.normalize(
+				&equal.strings,
+				env,
+				written,
+				NormalizationDepth::Deep,
+				RewriteFlags::ALL,
+			),
+			Ok(expected)
+		);
+
+		let distinct = case(indoc! {"
+			const FIVE: u32 = 2 + 3;
+			package \"dep\" as a { const N = 4 }
+			package \"dep\" as b { const N = FIVE }
+			func bad(x: a::Flag, p: a::heap::&u8, g: a::state) {
+				local _: b::Flag = x;
+				local _: b::heap::&u8 = p;
+				local _: b::state = g;
+			}
+		"});
+		distinct.diagnostics().assert_codes(&[
+			DiagnosticCode::TypeMistmatch,
 			DiagnosticCode::TypeMistmatch,
 			DiagnosticCode::TypeMistmatch,
 		]);

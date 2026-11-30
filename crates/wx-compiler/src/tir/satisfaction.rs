@@ -13,6 +13,7 @@
 //! target's supertraits through the same check.
 
 use codespan_reporting::diagnostic::Diagnostic;
+use smallvec::SmallVec;
 
 use super::clauses::{AssumptionEnvIdx, PublishedClauses, SourceClauseId};
 use string_interner::symbol::SymbolU32;
@@ -57,9 +58,9 @@ impl Semantics {
 		});
 	}
 
-	/// Resolves a written type-argument list against `params_frame`, `owner`'s
-	/// own frame (`ROOT` when it declares no parameters). Always returns as
-	/// many arguments as the frame declares. A wrong count is reported and makes every one `ERROR`:
+	/// Checks a resolved type-argument buffer against `params_frame`, `owner`'s
+	/// own frame (`ROOT` when it declares no parameters). Leaves as many
+	/// arguments as the frame declares. A wrong count is reported and makes every one `ERROR`:
 	/// there is no sensible pairing to salvage, and the caller still sees a
 	/// `Wrapper`, not a second "not a struct" error. Otherwise the arguments
 	/// are kept as written, and the frame's bounds are recorded, each failure
@@ -67,7 +68,7 @@ impl Semantics {
 	/// when an argument satisfies neither. `parent_args` are the arguments of
 	/// the frames around `params_frame`, outer first, which a bound may name;
 	/// a failure about one is reported at the segment.
-	pub(super) fn resolve_type_args(
+	pub(super) fn check_type_args(
 		&mut self,
 		strings: &StringInterner,
 		obligations: &mut Vec<TypeObligation>,
@@ -76,9 +77,9 @@ impl Semantics {
 		segment: &ast::PathSegment,
 		params_frame: GenericFrameIdx,
 		parent_args: &[TypeIndex],
-		args: &[TypeIndex],
+		args: &mut SmallVec<[TypeIndex; 4]>,
 		owner: GenericFrameOwner,
-	) -> Box<[TypeIndex]> {
+	) {
 		if !self.check_type_arg_count(
 			strings,
 			scope,
@@ -88,12 +89,14 @@ impl Semantics {
 			owner,
 		) {
 			let expected = self.generic_frames.params(params_frame).len();
-			return vec![TypeIndex::ERROR; expected].into_boxed_slice();
+			args.clear();
+			args.resize(expected, TypeIndex::ERROR);
+			return;
 		}
 		if params_frame == GenericFrameIdx::ROOT {
-			return Box::new([]);
+			args.clear();
+			return;
 		}
-		let mut args: Box<[TypeIndex]> = args.into();
 		self.check_argument_kinds(
 			strings,
 			obligations,
@@ -101,7 +104,7 @@ impl Semantics {
 			asts,
 			segment,
 			params_frame,
-			&mut args,
+			args,
 		);
 		debug_assert_eq!(
 			parent_args.len(),
@@ -127,7 +130,6 @@ impl Semantics {
 			SourceSpan::new(scope.file_id, segment.ident.span),
 			owner,
 		);
-		args
 	}
 
 	/// Whether each of `args`, written in `segment` for `params_frame`'s own

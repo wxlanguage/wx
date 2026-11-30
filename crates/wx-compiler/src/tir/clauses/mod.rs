@@ -685,7 +685,7 @@ impl SourceClauseArena {
 			panic!("source bounds are immutable after publication")
 		};
 		debug_assert_eq!(*trait_index, bound.trait_index);
-		debug_assert_eq!(*trait_args, bound.trait_args);
+		debug_assert!(*trait_args == bound.trait_args);
 		debug_assert!(*span == bound.span);
 		*slot = SourceClauseEntry::Resolved(bound);
 	}

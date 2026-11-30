@@ -276,18 +276,18 @@ pub(super) enum ResolvedFunction {
 	/// with `[Self, own...]`.
 	Instance {
 		function: FunctionIdx,
-		args: Box<[TypeIndex]>,
+		args: SmallVec<[TypeIndex; 4]>,
 	},
 	/// `Call::call` of a function item: the item's function with its own
 	/// arguments, called with the `Args` value as its parameters.
 	Item {
 		function: FunctionIdx,
-		args: Box<[TypeIndex]>,
+		args: SmallVec<[TypeIndex; 4]>,
 	},
 	/// A function the compiler supplies for `Self` (`Call` of a function
 	/// reference, a slice's or an array's `len` and `as_ref`;
 	/// `IntrinsicDefs::supplies`). No function provides it.
-	Builtin,
+	Builtin { args: SmallVec<[TypeIndex; 4]> },
 	/// A trait's declaration whose `Self` is not known here.
 	Abstract,
 }
@@ -301,15 +301,12 @@ impl Semantics {
 		&mut self,
 		strings: &StringInterner,
 		function: FunctionIdx,
-		args: &[TypeIndex],
+		args: SmallVec<[TypeIndex; 4]>,
 	) -> Result<ResolvedFunction, SolverError> {
 		let MemberOwner::Trait(trait_index) =
 			self.decls.functions[usize::from(function)].owner
 		else {
-			return Ok(ResolvedFunction::Instance {
-				function,
-				args: args.into(),
-			});
+			return Ok(ResolvedFunction::Instance { function, args });
 		};
 		let trait_pkg = self.decls.package_id(trait_index.loc(&self.decls));
 		let pkg_count = self
@@ -359,18 +356,15 @@ impl Semantics {
 					) {
 						TraitMemberSelection::Impl(
 							MemberKind::Function(own) | MemberKind::Method(own),
-						) => ResolvedFunction::Instance {
-							function: own,
-							args: impl_args
-								.iter()
-								.chain(own_args)
-								.copied()
-								.collect(),
-						},
-						_ => ResolvedFunction::Instance {
-							function,
-							args: args.into(),
-						},
+						) => {
+							let mut args = impl_args;
+							args.extend_from_slice(own_args);
+							ResolvedFunction::Instance {
+								function: own,
+								args,
+							}
+						}
+						_ => ResolvedFunction::Instance { function, args },
 					}
 				}
 				// What the compiler supplies has no function; a default is
@@ -382,12 +376,11 @@ impl Semantics {
 						.intrinsics
 						.supplies(trait_index, function) =>
 				{
-					ResolvedFunction::Builtin
+					ResolvedFunction::Builtin { args }
 				}
-				Some(TraitImplLookup::Builtin) => ResolvedFunction::Instance {
-					function,
-					args: args.into(),
-				},
+				Some(TraitImplLookup::Builtin) => {
+					ResolvedFunction::Instance { function, args }
+				}
 				Some(TraitImplLookup::Abstract) => ResolvedFunction::Abstract,
 				// The unmet bound was reported where the function is named.
 				None => return Err(SolverError::Poisoned),
@@ -1953,7 +1946,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				// `current`, whatever impl `current` has.
 				MemberKind::Function(function)
 				| MemberKind::Method(function) => {
-					let own_args = self.member_function_type_args(
+					let mut type_args = self.member_function_type_args(
 						sema,
 						obligations,
 						scope,
@@ -1962,8 +1955,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 						segment,
 						infer_policy,
 					);
-					let mut type_args = vec![current];
-					type_args.extend_from_slice(&own_args);
+					type_args.insert(0, current);
 					sema.types.intern_function(function, &type_args)
 				}
 				MemberKind::Constant(_) => {

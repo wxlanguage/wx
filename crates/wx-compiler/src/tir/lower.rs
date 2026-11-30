@@ -42,6 +42,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use codespan_reporting::diagnostic::{Diagnostic, Label};
+use smallvec::SmallVec;
 use string_interner::symbol::{Symbol, SymbolU32};
 
 use super::body::{
@@ -148,7 +149,7 @@ struct FunctionState {
 	/// made concrete with both where it is read (`Lowerer::expr_ty`); every
 	/// type past that point has no parameter.
 	frame: GenericFrameIdx,
-	args: Box<[TypeIndex]>,
+	args: SmallVec<[TypeIndex; 4]>,
 	/// The instance being lowered, which a call in its body records as the
 	/// callee's caller.
 	instance: FunctionInstance,
@@ -384,27 +385,24 @@ impl<'a> Lowerer<'a> {
 		type_args: GenericArgs,
 		span: TextSpan,
 	) -> Result<(FunctionInstance, Dispatch), ()> {
-		let written: Vec<TypeIndex> =
-			self.sema.generic_args.types(type_args).to_vec();
 		// Normalized, so a projection the instance's arguments reduce
 		// (`M::Size`, an operator's `Self`) selects its impl.
-		let args = written
-			.into_iter()
-			.map(|arg| {
-				let arg = self.substitute(arg, state.frame, &state.args);
-				self.normalize_type(arg, state.file_id, span)
-			})
-			.collect::<Result<Vec<TypeIndex>, ()>>()?;
+		let mut args = SmallVec::with_capacity(type_args.len());
+		for index in 0..type_args.len() {
+			let arg = self.sema.generic_args.types(type_args)[index];
+			let arg = self.substitute(arg, state.frame, &state.args);
+			args.push(self.normalize_type(arg, state.file_id, span)?);
+		}
 		let (function, args, dispatch) =
-			match self.sema.resolve_function(self.strings, function, &args) {
+			match self.sema.resolve_function(self.strings, function, args) {
 				Ok(ResolvedFunction::Instance { function, args }) => {
 					(function, args, Dispatch::Direct)
 				}
 				Ok(ResolvedFunction::Item { function, args }) => {
 					(function, args, Dispatch::Item)
 				}
-				Ok(ResolvedFunction::Builtin) => {
-					(function, args.into(), Dispatch::Supplied)
+				Ok(ResolvedFunction::Builtin { args }) => {
+					(function, args, Dispatch::Supplied)
 				}
 				Ok(ResolvedFunction::Abstract) => {
 					unreachable!("an instance's arguments are concrete")
@@ -463,10 +461,10 @@ impl<'a> Lowerer<'a> {
 			let definition = self.sema.decls.declaration_span(function.loc);
 			let (definition_file, definition_span) =
 				(definition.file_id, definition.span);
-			let item = self.sema.types.intern_function(
-				instance.function,
-				self.sema.types.list(instance.args).to_vec().as_slice(),
-			);
+			let item = self.sema.types.intern(Type::Function {
+				func_index: instance.function,
+				type_args: instance.args,
+			});
 			let name =
 				self.sema.type_formatter(self.strings).display_type(item);
 			self.sema.diagnostics.push(
@@ -531,18 +529,19 @@ impl<'a> Lowerer<'a> {
 				)?;
 			}
 		}
+		let args: SmallVec<[TypeIndex; 4]> =
+			self.sema.types.list(instance.args).into();
 		let (signature, param_types, result_type) =
-			self.lower_signature(instance)?;
+			self.lower_signature(instance, &args)?;
 		let frame = self.sema.functions[usize::from(function)].generic_params;
-		let args: Box<[TypeIndex]> = self.sema.types.list(instance.args).into();
 
 		// The evaluator reads the body, which lowering holds: the instance's
 		// static data is evaluated first, and lowering reads the values.
 		let index = self.sema.function_implementations[usize::from(function)]
 			.body()
 			.expect("only a defined function enters body lowering");
-		let statics = self.sema.body(index).statics().to_vec();
-		for expr in statics {
+		for at in 0..self.sema.body(index).statics().len() {
+			let expr = self.sema.body(index).statics()[at];
 			let _ = self.sema.static_value(self.strings, function, &args, expr);
 		}
 		let body = std::mem::take(&mut self.sema.bodies[usize::from(index)]);
@@ -610,12 +609,12 @@ impl<'a> Lowerer<'a> {
 			self.sema.decls.functions[usize::from(instance.function)].loc,
 		);
 		let (signature, param_types, result_type) =
-			self.lower_signature(instance)?;
+			self.lower_signature(instance, &[])?;
 		let mut state = FunctionState {
 			file_id,
 			frame: self.sema.functions[usize::from(instance.function)]
 				.generic_params,
-			args: Box::default(),
+			args: SmallVec::new(),
 			instance,
 			bindings: Vec::new(),
 			locals: Vec::new(),
@@ -672,7 +671,9 @@ impl<'a> Lowerer<'a> {
 		import: super::decls::ImportIdx,
 	) -> Result<(), ()> {
 		let id = self.ids[&instance];
-		let (signature, _, _) = self.lower_signature(instance)?;
+		let args: SmallVec<[TypeIndex; 4]> =
+			self.sema.types.list(instance.args).into();
+		let (signature, _, _) = self.lower_signature(instance, &args)?;
 		let entry =
 			mir::ImportIdx::new(u32::try_from(self.imports.len()).unwrap());
 		self.imports.push(mir::Import {
@@ -716,7 +717,7 @@ impl<'a> Lowerer<'a> {
 			value_type
 		} else {
 			let pkg_frame = self.sema.package_frame(pkg_id);
-			let args: Box<[TypeIndex]> =
+			let args: SmallVec<[TypeIndex; 4]> =
 				self.sema.types.list(global.args).into();
 			let substituted = self.substitute(value_type, pkg_frame, &args);
 			self.normalize_type(substituted, file_id, name.span)?
@@ -744,12 +745,11 @@ impl<'a> Lowerer<'a> {
 				mir::Origin::Imported(entry)
 			}
 			_ => {
-				let value = self
+				let &[scalar] = self
 					.sema
 					.global_instance_value(self.strings, global)
 					.ok_or(())?
-					.to_vec();
-				let [scalar] = value.as_slice() else {
+				else {
 					unreachable!("a global's value is one Wasm value")
 				};
 				mir::Origin::Defined(match scalar.val {
@@ -796,10 +796,10 @@ impl<'a> Lowerer<'a> {
 		if let Some(&id) = self.memory_ids.get(&memory) {
 			return id;
 		}
-		let mem_args: Box<[TypeIndex]> =
-			self.sema.types.list(memory.args).into();
-		let memory_type =
-			self.sema.types.intern_memory(memory.memory, &mem_args);
+		let memory_type = self.sema.types.intern(Type::Memory {
+			memory_index: memory.memory,
+			type_args: memory.args,
+		});
 		let kind = match self.sema.address_primitive(
 			self.strings,
 			AssumptionEnvIdx::ROOT,
@@ -851,7 +851,8 @@ impl<'a> Lowerer<'a> {
 		id
 	}
 
-	/// The memory a concrete `Type::Memory` names.
+	/// The memory a concrete `Type::Memory` names, with its captured arguments
+	/// normalized so equivalent constant spellings share one backend identity.
 	pub(super) fn memory_of_type(
 		&mut self,
 		memory: TypeIndex,
@@ -860,7 +861,7 @@ impl<'a> Lowerer<'a> {
 			self.strings,
 			AssumptionEnvIdx::ROOT,
 			memory,
-			NormalizationDepth::Shallow,
+			NormalizationDepth::Deep,
 			RewriteFlags::ALL,
 		) else {
 			unreachable!("a concrete memory type normalizes")
@@ -882,6 +883,7 @@ impl<'a> Lowerer<'a> {
 	fn lower_signature(
 		&mut self,
 		instance: FunctionInstance,
+		args: &[TypeIndex],
 	) -> Result<(mir::SignatureIndex, Vec<mir::ValueType>, mir::ValueType), ()>
 	{
 		let function = instance.function;
@@ -904,19 +906,18 @@ impl<'a> Lowerer<'a> {
 		// (E2018), so a missing argument is a broken invariant.
 		assert_eq!(
 			self.sema.generic_frames.identity_args(generic_params).len(),
-			instance.args.len(),
+			args.len(),
 			"an instance has an argument for every parameter in its chain"
 		);
 
-		// Copy the lists out so lowering a type may borrow `sema` mutably.
-		let args: Box<[TypeIndex]> = self.sema.types.list(instance.args).into();
-		let params: Vec<TypeIndex> = self.sema.types.list(param_list).to_vec();
-		let mut param_types = Vec::with_capacity(params.len());
-		for ty in params {
-			let ty = self.substitute(ty, generic_params, &args);
+		// Read one parameter by index before lowering may grow the type arena.
+		let mut param_types = Vec::with_capacity(param_list.len());
+		for at in 0..param_list.len() {
+			let ty = self.sema.types.list(param_list)[at];
+			let ty = self.substitute(ty, generic_params, args);
 			param_types.push(self.lower_type(ty, file_id, name_span)?);
 		}
-		let return_type = self.substitute(return_type, generic_params, &args);
+		let return_type = self.substitute(return_type, generic_params, args);
 		let result_type = self.lower_type(return_type, file_id, name_span)?;
 
 		// Each parameter is its scalars, as its locals are, and so is the
@@ -1020,7 +1021,7 @@ impl<'a> Lowerer<'a> {
 		instance: FunctionInstance,
 		file_id: FileId,
 		frame: GenericFrameIdx,
-		args: Box<[TypeIndex]>,
+		args: SmallVec<[TypeIndex; 4]>,
 		body: &Body,
 		param_types: &[mir::ValueType],
 		result_type: mir::ValueType,
@@ -2317,7 +2318,7 @@ impl<'a> Lowerer<'a> {
 						&self.sema.structs[usize::from(struct_index)];
 					(signature.generic_params, signature.field_types)
 				};
-				let args: Box<[TypeIndex]> =
+				let args: SmallVec<[TypeIndex; 4]> =
 					self.sema.types.list(type_args).into();
 				let mut fields = Vec::with_capacity(field_list.len());
 				for at in 0..field_list.len() {
@@ -3746,30 +3747,25 @@ mod tests {
 
 	#[test]
 	fn unavailable_function_implementations_are_explicit_diagnostics() {
-		for (source, message) in [(
-			r#"func trap() -> !; func run() -> ! { trap() } export { run as "run" }"#,
-			"without an implementation",
-		)] {
-			let mut strings = crate::symbols::Keyword::create_interner();
-			let graph = crate::tir::signatures::tests::source_graph(
-				source,
-				&mut strings,
-			);
-			let mut sema = crate::tir::check(&graph, &mut strings);
-			let mir = crate::tir::lower(&mut sema, &strings).ok();
-			let diagnostics = sema.diagnostics();
-			assert!(
-				mir.is_none(),
-				"unsupported implementation must not emit MIR"
-			);
-			assert!(
-				diagnostics.iter().any(|d| d.message.contains(message)
-					&& d.code.as_deref()
-						== Some(DiagnosticCode::UnsupportedExpression.code())
-					&& !d.labels.is_empty()),
-				"expected {message:?}, got {diagnostics:#?}"
-			);
-		}
+		let source = r#"func trap() -> !; func run() -> ! { trap() } export { run as "run" }"#;
+		let message = "without an implementation";
+		let mut strings = crate::symbols::Keyword::create_interner();
+		let graph =
+			crate::tir::signatures::tests::source_graph(source, &mut strings);
+		let mut sema = crate::tir::check(&graph, &mut strings);
+		let mir = crate::tir::lower(&mut sema, &strings).ok();
+		let diagnostics = sema.diagnostics();
+		assert!(
+			mir.is_none(),
+			"unsupported implementation must not emit MIR"
+		);
+		assert!(
+			diagnostics.iter().any(|d| d.message.contains(message)
+				&& d.code.as_deref()
+					== Some(DiagnosticCode::UnsupportedExpression.code())
+				&& !d.labels.is_empty()),
+			"expected {message:?}, got {diagnostics:#?}"
+		);
 	}
 
 	/// Three imports under one Wasm name: two with the same Wasm type, one
@@ -10485,6 +10481,148 @@ mod tests {
 		assert_eq!(call(&mut store, "int_a"), 19);
 		assert_eq!(call(&mut store, "int_b"), 40);
 		assert_eq!(call(&mut store, "local_a"), 19);
+	}
+
+	#[test]
+	fn parameterized_package_equal_named_arguments_share_nominal_types() {
+		let (mir, bytes) = emit_manifest_wasm(&[
+			(
+				"/app/wx.json",
+				r#"{ "entry": "main.wx", "dependencies": {
+					"dep": { "type": "local", "path": "../dep" }
+				} }"#,
+			),
+			("/dep/wx.json", r#"{ "entry": "main.wx" }"#),
+			(
+				"/dep/main.wx",
+				r#"
+				package const N: u32;
+				pub enum Flag(value: u8) { On = 1 }
+				#[memory_limits{ min_pages: 1 }]
+				pub memory heap: u32;
+				pub global state: u32 = N;
+				"#,
+			),
+			(
+				"/app/main.wx",
+				r#"
+				const FOUR: u32 = 2 + 2;
+				package "dep" as a { const N = 4 }
+				package "dep" as b { const N = FOUR }
+
+				func read(p: b::heap::*u32, g: b::state, flag: b::Flag) -> u32 {
+					p.* + g.get() + match (flag) {
+						b::Flag::On => 1,
+						_ => 0,
+					}
+				}
+				func run() -> u32 {
+					local p: a::heap::*u32 = transmute(0: u32);
+					p.* = 42;
+					read(p, a::state, a::Flag::On)
+				}
+				export run;
+				"#,
+			),
+		]);
+		assert_eq!(mir.memories.len(), 1);
+		assert_eq!(mir.globals.len(), 1);
+
+		let engine = wasmtime::Engine::default();
+		let module = wasmtime::Module::new(&engine, &bytes)
+			.expect("lowered module must be valid Wasm");
+		let mut store = wasmtime::Store::new(&engine, ());
+		let instance = wasmtime::Instance::new(&mut store, &module, &[])
+			.expect("module must instantiate");
+		let run = instance
+			.get_typed_func::<(), u32>(&mut store, "run")
+			.unwrap();
+		assert_eq!(run.call(&mut store, ()).unwrap(), 47);
+	}
+
+	#[test]
+	fn wide_package_arguments_compose_with_an_items_own_arguments() {
+		let (_, bytes) = emit_manifest_wasm(&[
+			(
+				"/app/wx.json",
+				r#"{ "entry": "main.wx", "dependencies": {
+					"leaf": { "type": "local", "path": "../leaf" },
+					"mid": { "type": "local", "path": "../mid" }
+				} }"#,
+			),
+			(
+				"/mid/wx.json",
+				r#"{ "entry": "main.wx", "dependencies": {
+					"leaf": { "type": "local", "path": "../leaf" }
+				} }"#,
+			),
+			("/leaf/wx.json", r#"{ "entry": "main.wx" }"#),
+			(
+				"/leaf/main.wx",
+				r#"
+				package type T: StackValue;
+				package const A: u32;
+				package const B: u32;
+				package const C: u32;
+				package const D: u32;
+				package const E: u32;
+				pub struct Wrap<U>(pub value: U, pub tag: T);
+				pub func id<U: StackValue>(value: U) -> U { value }
+				pub func sum() -> u32 {
+					A * 10000 + B * 1000 + C * 100 + D * 10 + E
+				}
+				"#,
+			),
+			(
+				"/mid/main.wx",
+				r#"
+				package type T: StackValue;
+				package const A: u32;
+				package const B: u32;
+				package const C: u32;
+				package const D: u32;
+				package const E: u32;
+				pub package "leaf" as inner {
+					T = T, const A = A, const B = B,
+					const C = C, const D = D, const E = E,
+				}
+				"#,
+			),
+			(
+				"/app/main.wx",
+				r#"
+				const ONE: u32 = 1;
+				const TWO: u32 = 2;
+				const THREE: u32 = 3;
+				const FOUR: u32 = 4;
+				const FIVE: u32 = 5;
+				package "mid" as mid {
+					const E = FIVE, const D = FOUR, const C = THREE,
+					const B = TWO, const A = ONE, T = u32,
+				}
+				package "leaf" as direct {
+					T = u32, const A = 1, const B = 2,
+					const C = 3, const D = 4, const E = 5,
+				}
+				func run() -> u32 {
+					local x: mid::inner::Wrap<u32> = mid::inner::Wrap(7, 11);
+					local y: direct::Wrap<u32> = direct::id(x);
+					y.value + y.tag + direct::sum() + mid::inner::sum()
+				}
+				export run;
+				"#,
+			),
+		]);
+		let engine = wasmtime::Engine::default();
+		let module = wasmtime::Module::new(&engine, &bytes)
+			.expect("lowered module must be valid Wasm");
+		let mut store = wasmtime::Store::new(&engine, ());
+		let instance = wasmtime::Instance::new(&mut store, &module, &[])
+			.expect("module must instantiate");
+		let run = instance
+			.get_typed_func::<(), u32>(&mut store, "run")
+			.unwrap();
+		assert_eq!(run.call(&mut store, ()).unwrap(), 24708);
 	}
 
 	#[test]
