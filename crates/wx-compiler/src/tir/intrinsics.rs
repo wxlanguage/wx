@@ -11,12 +11,8 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Intrinsic {
 	Trap,
-	I32Neg,
-	I64Neg,
 	F32Neg,
 	F64Neg,
-	I32BitNot,
-	I64BitNot,
 	I32Eqz,
 	F32Sqrt,
 	F64Sqrt,
@@ -144,12 +140,8 @@ impl Intrinsic {
 	pub(super) fn from_core_name(name: &str) -> Option<Self> {
 		Some(match name {
 			"trap" => Self::Trap,
-			"i32_neg" => Self::I32Neg,
-			"i64_neg" => Self::I64Neg,
 			"f32_neg" => Self::F32Neg,
 			"f64_neg" => Self::F64Neg,
-			"i32_bitnot" => Self::I32BitNot,
-			"i64_bitnot" => Self::I64BitNot,
 			"i32_eqz" => Self::I32Eqz,
 			"f32_sqrt" => Self::F32Sqrt,
 			"f64_sqrt" => Self::F64Sqrt,

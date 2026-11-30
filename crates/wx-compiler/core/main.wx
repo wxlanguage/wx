@@ -510,7 +510,7 @@ impl Rem for i32 {
 impl Neg for i32 {
     #[inline]
     func neg(self: Self) -> Self {
-        i32_neg(self)
+        i32_sub(0, self)
     }
 }
 
@@ -552,7 +552,7 @@ impl Shr for i32 {
 impl BitNot for i32 {
     #[inline]
     func bitnot(self: Self) -> Self {
-        i32_bitnot(self)
+        i32_bitxor(self, -1)
     }
 }
 
@@ -641,7 +641,7 @@ impl Shr for u32 {
 impl BitNot for u32 {
     #[inline]
     func bitnot(self: Self) -> Self {
-        transmute(i32_bitnot(transmute(self)))
+        transmute(i32_bitxor(transmute(self), -1))
     }
 }
 
@@ -695,7 +695,7 @@ impl Rem for i64 {
 impl Neg for i64 {
     #[inline]
     func neg(self: Self) -> Self {
-        i64_neg(self)
+        i64_sub(0, self)
     }
 }
 
@@ -737,7 +737,7 @@ impl Shr for i64 {
 impl BitNot for i64 {
     #[inline]
     func bitnot(self: Self) -> Self {
-        i64_bitnot(self)
+        i64_bitxor(self, -1)
     }
 }
 
@@ -826,7 +826,7 @@ impl Shr for u64 {
 impl BitNot for u64 {
     #[inline]
     func bitnot(self: Self) -> Self {
-        transmute(i64_bitnot(transmute(self)))
+        transmute(i64_bitxor(transmute(self), -1))
     }
 }
 
@@ -948,7 +948,7 @@ impl Rem for i8 {
 impl Neg for i8 {
     #[inline]
     func neg(self: Self) -> Self {
-        transmute(i32_shr(i32_shl(i32_neg(transmute(self)), 24), 24))
+        transmute(i32_shr(i32_shl(i32_sub(0, transmute(self)), 24), 24))
     }
 }
 
@@ -1009,7 +1009,7 @@ impl Shr for i8 {
 impl BitNot for i8 {
     #[inline]
     func bitnot(self: Self) -> Self {
-        transmute(i32_shr(i32_shl(i32_bitnot(transmute(self)), 24), 24))
+        transmute(i32_shr(i32_shl(i32_bitxor(transmute(self), -1), 24), 24))
     }
 }
 
@@ -1101,7 +1101,7 @@ impl Shr for u8 {
 impl BitNot for u8 {
     #[inline]
     func bitnot(self: Self) -> Self {
-        transmute(i32_bitand(i32_bitnot(transmute(self)), 0xFF))
+        transmute(i32_bitand(i32_bitxor(transmute(self), -1), 0xFF))
     }
 }
 
@@ -1153,7 +1153,7 @@ impl Rem for i16 {
 impl Neg for i16 {
     #[inline]
     func neg(self: Self) -> Self {
-        transmute(i32_shr(i32_shl(i32_neg(transmute(self)), 16), 16))
+        transmute(i32_shr(i32_shl(i32_sub(0, transmute(self)), 16), 16))
     }
 }
 
@@ -1214,7 +1214,7 @@ impl Shr for i16 {
 impl BitNot for i16 {
     #[inline]
     func bitnot(self: Self) -> Self {
-        transmute(i32_shr(i32_shl(i32_bitnot(transmute(self)), 16), 16))
+        transmute(i32_shr(i32_shl(i32_bitxor(transmute(self), -1), 16), 16))
     }
 }
 
@@ -1312,7 +1312,7 @@ impl Shr for u16 {
 impl BitNot for u16 {
     #[inline]
     func bitnot(self: Self) -> Self {
-        transmute(i32_bitand(i32_bitnot(transmute(self)), 0xFFFF))
+        transmute(i32_bitand(i32_bitxor(transmute(self), -1), 0xFFFF))
     }
 }
 
