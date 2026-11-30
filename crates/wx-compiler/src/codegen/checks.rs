@@ -7,6 +7,59 @@ use super::*;
 use crate::testing::DiagnosticView;
 use crate::vfs;
 
+#[test]
+fn export_encoding_preserves_resource_kinds_and_utf8_name_lengths() {
+	let engine = wasmtime::Engine::default();
+	for length in [0, 127, 128] {
+		let function_name = "f".repeat(length);
+		let source = format!(
+			r#"
+			func run() -> u32 {{ 42 }}
+			global answer: u32 = 7;
+			#[memory_limits{{ min_pages: 1 }}]
+			memory heap: u32;
+			export {{
+				run as "{function_name}",
+				answer as "réponse😀",
+				heap as "heap",
+			}}
+			"#
+		);
+		let (strings, mut mir) = lower(&source);
+		let module = crate::backend::emit(&mut mir, &strings, None).unwrap();
+		// Encoding borrows the names and leaves the module reusable.
+		let bytes = module.encode();
+		assert_eq!(module.encode(), bytes);
+		let compiled = wasmtime::Module::new(&engine, bytes).unwrap();
+		let mut store = wasmtime::Store::new(&engine, ());
+		let instance =
+			wasmtime::Instance::new(&mut store, &compiled, &[]).unwrap();
+		assert_eq!(
+			instance
+				.get_typed_func::<(), i32>(&mut store, &function_name)
+				.unwrap()
+				.call(&mut store, ())
+				.unwrap(),
+			42,
+		);
+		assert_eq!(
+			instance
+				.get_global(&mut store, "réponse😀")
+				.unwrap()
+				.get(&mut store)
+				.i32(),
+			Some(7),
+		);
+		assert_eq!(
+			instance
+				.get_memory(&mut store, "heap")
+				.unwrap()
+				.size(&store),
+			1,
+		);
+	}
+}
+
 fn lower(source: &str) -> (ast::StringInterner, mir::MIR) {
 	let mut strings = crate::symbols::Keyword::create_interner();
 	let mut builder = vfs::CompilationUnitBuilder::new(&mut strings);

@@ -1478,7 +1478,7 @@ enum ExportKind {
 
 impl Encode for ExportItem {
 	fn encode(&self, sink: &mut Vec<u8>) {
-		match self.clone() {
+		match self {
 			ExportItem::Function { name, func_index } => {
 				(name.len() as u32).encode(sink);
 				sink.extend_from_slice(name.as_bytes());
