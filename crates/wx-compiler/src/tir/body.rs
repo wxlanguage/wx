@@ -20,6 +20,7 @@
 //! and resolved: the mode it was written in is gone, and destructuring has
 //! one child per element or field of its type, in declaration order.
 
+use rustc_hash::FxHashSet;
 use string_interner::symbol::SymbolU32;
 
 use super::decls::{
@@ -850,13 +851,13 @@ impl Body {
 	/// in the body.
 	pub fn locals_at(&self, offset: TextOffset) -> Vec<LocalIdx> {
 		let mut found: Vec<LocalIdx> = Vec::new();
+		let mut seen = FxHashSet::default();
 		for (scope, locals) in self.scopes_from(offset) {
 			for local in locals {
 				let name = self.local(local).name.inner;
-				if !found
-					.iter()
-					.any(|&kept| self.local(kept).name.inner == name)
-				{
+				// Lookup order chooses the binding; the set only records
+				// names already chosen, without rescanning the output.
+				if seen.insert(name) {
 					found.push(local);
 				}
 			}
@@ -1427,6 +1428,39 @@ mod tests {
 			checked += 1;
 		}
 		assert!(checked > 20, "only {checked} uses checked");
+	}
+
+	#[test]
+	fn many_visible_locals_keep_lookup_order_and_the_nearest_binding() {
+		let mut source = String::from("func f() {\n");
+		for index in 0..128 {
+			source.push_str(&format!("local v{index}: u32 = 1;\n"));
+		}
+		source.push_str("local v64: u32 = 2;\n// cursor\n}\n");
+		let case = Case::new(&source);
+		DiagnosticView::new(
+			"checking",
+			case.sema.diagnostics(),
+			&case.graph.files,
+		)
+		.assert_none();
+		let body = case.body("f");
+		let offset = TextOffset::from(source.find("// cursor").unwrap() as u32);
+		let expected: Vec<_> = (0..129)
+			.rev()
+			.filter(|&index| index != 64)
+			.map(LocalIdx::new)
+			.collect();
+		for _ in 0..3 {
+			let found = body.locals_at(offset);
+			assert_eq!(found, expected);
+			for local in found {
+				assert_eq!(
+					body.local_named_at(offset, body.local(local).name.inner),
+					Some(local),
+				);
+			}
+		}
 	}
 
 	/// What `operand_with_span` finds in `function` at `object`, which
