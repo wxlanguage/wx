@@ -1478,7 +1478,7 @@ enum ExportKind {
 
 impl Encode for ExportItem {
 	fn encode(&self, sink: &mut Vec<u8>) {
-		match self.clone() {
+		match self {
 			ExportItem::Function { name, func_index } => {
 				(name.len() as u32).encode(sink);
 				sink.extend_from_slice(name.as_bytes());
@@ -1584,37 +1584,33 @@ impl FunctionBody {
 		module: &WasmModule,
 		func_index: FuncIndex,
 	) {
-		let mut body_content: Vec<u8> = Vec::new();
-
 		let type_index = module.functions.types[func_index.0 as usize];
-		let signature = module.types.signatures[type_index.0 as usize].clone();
-
-		let mut grouped_locals = Vec::<(ScalarType, u32)>::new();
-		for local in self.locals.iter().skip(signature.param_count) {
-			match grouped_locals.last_mut() {
-				Some((last_ty, count)) if *last_ty == local.ty => {
-					*count += 1;
-				}
-				_ => {
-					grouped_locals.push((local.ty, 1));
-				}
-			}
+		let param_count =
+			module.types.signatures[type_index.0 as usize].param_count;
+		let locals = &self.locals[param_count..];
+		let groups = || locals.chunk_by(|a, b| a.ty == b.ty);
+		let encoded_size = |value| leb128fmt::encode_u32(value).unwrap().1;
+		let mut group_count = 0u32;
+		let mut declarations_size = 0;
+		for group in groups() {
+			group_count += 1;
+			// A local group is a LEB128 count and one scalar-type byte.
+			declarations_size += encoded_size(group.len() as u32) + 1;
 		}
-
-		(grouped_locals.len() as u32).encode(&mut body_content);
-		for (group_type, count) in grouped_locals {
-			count.encode(&mut body_content);
-			group_type.encode(&mut body_content);
+		// Compute the prefix before writing, instead of assembling and
+		// copying a temporary body. Instructions are already encoded.
+		let body_size = encoded_size(group_count)
+			+ declarations_size
+			+ self.expressions.len()
+			+ 1; // final `end`
+		(body_size as u32).encode(sink);
+		group_count.encode(sink);
+		for group in groups() {
+			(group.len() as u32).encode(sink);
+			group[0].ty.encode(sink);
 		}
-
-		body_content.extend_from_slice(
-			&module.code.functions[func_index.0 as usize].expressions,
-		);
-		body_content.push(Opcode::End as u8);
-
-		let body_size = body_content.len() as u32;
-		body_size.encode(sink);
-		sink.extend_from_slice(&body_content);
+		sink.extend_from_slice(&self.expressions);
+		sink.push(Opcode::End as u8);
 	}
 }
 

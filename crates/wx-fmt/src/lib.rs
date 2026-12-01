@@ -1,5 +1,6 @@
 use std::num::NonZeroU32;
 
+use smallvec::{SmallVec, smallvec};
 use string_interner::symbol::SymbolU32;
 use wx_compiler::ast;
 use wx_compiler::diagnostics::{TextOffset, TextSpan};
@@ -1015,6 +1016,8 @@ impl<'a> Builder<'a> {
 				pub_at,
 				package,
 				alias,
+				open_brace,
+				arguments,
 			} => {
 				let mut parts: Vec<NodeId> = Vec::new();
 				if pub_at.is_some() {
@@ -1024,7 +1027,16 @@ impl<'a> Builder<'a> {
 				parts.push(self.source_text(*package));
 				parts.push(self.text(Text::As));
 				parts.push(self.symbol(alias.inner));
-				parts.push(self.text(Text::Semi));
+				match *open_brace {
+					Some(open_brace) => {
+						parts.push(self.text(Text::Space));
+						parts.push(self.build_generic_bindings(
+							TextSpan::new(open_brace, span.end),
+							*arguments,
+						));
+					}
+					None => parts.push(self.text(Text::Semi)),
+				}
 				self.arena.concat(&parts)
 			}
 			ast::Item::Use { tree, pub_at } => {
@@ -2525,7 +2537,8 @@ impl<'a> Builder<'a> {
 				self.arena.concat(&[open, argument, close])
 			}
 			_ => {
-				let mut nodes = Vec::with_capacity(3 * arguments.len());
+				let mut nodes =
+					SmallVec::<[NodeId; 8]>::with_capacity(3 * arguments.len());
 				nodes.push(self.line());
 				for (index, &argument) in arguments.iter().enumerate() {
 					nodes.push(self.build_expression_at(
@@ -2825,7 +2838,7 @@ impl<'a> Builder<'a> {
 		expression: ast::ExprId,
 	) -> (NodeId, Option<NodeId>) {
 		let mut receiver = expression;
-		let mut methods = Vec::new();
+		let mut methods = SmallVec::<[NodeId; 4]>::new();
 		while let ast::Expression::Call { callee, arguments } =
 			self.ast.expr(receiver)
 		{
@@ -2920,7 +2933,7 @@ impl<'a> Builder<'a> {
 			return (assignment, None);
 		}
 
-		let mut operands = vec![right, left];
+		let mut operands: SmallVec<[ast::ExprId; 4]> = smallvec![right, left];
 		let mut current = left;
 		while let ast::Expression::Binary {
 			left,
@@ -2943,7 +2956,7 @@ impl<'a> Builder<'a> {
 		// expression), independently of this chain's operator breaks.
 		let first_continuation =
 			first_continuation.map(|node| self.arena.group(node));
-		let mut continuation = Vec::new();
+		let mut continuation = SmallVec::<[NodeId; 4]>::new();
 		for &operand in &operands[1..] {
 			let line = self.soft_line();
 			let op = self.text(Text::from(operator));
@@ -3420,7 +3433,7 @@ impl<'a> Builder<'a> {
 		if rest.is_empty() {
 			return first;
 		}
-		let mut items = vec![first];
+		let mut items: SmallVec<[NodeId; 8]> = smallvec![first];
 		for &segment in rest {
 			items.push(self.text(Text::ColonColon));
 			items.push(self.build_path_segment(segment, open));
@@ -3438,7 +3451,7 @@ impl<'a> Builder<'a> {
 		if segment.type_args.is_empty() {
 			return name;
 		}
-		let mut items = vec![name, self.text(open)];
+		let mut items: SmallVec<[NodeId; 8]> = smallvec![name, self.text(open)];
 		for (i, &arg) in self.ast.list(segment.type_args).iter().enumerate() {
 			if i > 0 {
 				items.push(self.text(Text::CommaSp));
@@ -3451,10 +3464,10 @@ impl<'a> Builder<'a> {
 
 	/// One `<...>` argument. A literal is printed as written, without the
 	/// redundant `const` the parser dropped; a constant path keeps its own.
-	fn build_type_argument(&mut self, arg: ast::TypeArgument) -> NodeId {
+	fn build_type_argument(&mut self, arg: ast::GenericArgument) -> NodeId {
 		match arg {
-			ast::TypeArgument::Type(ty) => self.build_type_expression(ty),
-			ast::TypeArgument::Const(constant) => {
+			ast::GenericArgument::Type(ty) => self.build_type_expression(ty),
+			ast::GenericArgument::Const(constant) => {
 				match self.ast.constant(constant) {
 					ast::ConstArgument::Literal(_)
 					| ast::ConstArgument::Infer => self.build_const_argument(constant),
@@ -3470,6 +3483,69 @@ impl<'a> Builder<'a> {
 				}
 			}
 		}
+	}
+
+	/// A `{ Name (: Bound)? (= Type)?, const N (: Type)? (= Const)? }`
+	/// type-level binding block.
+	fn build_generic_bindings(
+		&mut self,
+		braces: TextSpan,
+		bindings: ast::List<ast::GenericBinding>,
+	) -> NodeId {
+		let entries = self
+			.ast
+			.spanned(bindings)
+			.map(|entry| {
+				let name = self.symbol(entry.inner.name.inner);
+				let node = match entry.inner.kind {
+					ast::GenericBindingKind::TypeBound(bound) => {
+						let colon = self.text(Text::ColonSp);
+						let bound = self.build_bound_expression(bound);
+						self.arena.concat(&[name, colon, bound])
+					}
+					ast::GenericBindingKind::TypeEquals(ty) => {
+						let eq = self.text(Text::EqSp);
+						let ty = self.build_type_expression(ty);
+						self.arena.concat(&[name, eq, ty])
+					}
+					ast::GenericBindingKind::TypeBoundEquals(bound, ty) => {
+						let colon = self.text(Text::ColonSp);
+						let bound = self.build_bound_expression(bound);
+						let eq = self.text(Text::EqSp);
+						let ty = self.build_type_expression(ty);
+						self.arena.concat(&[name, colon, bound, eq, ty])
+					}
+					ast::GenericBindingKind::ConstType(ty) => {
+						let marker = self.text(Text::Const);
+						let colon = self.text(Text::ColonSp);
+						let ty = self.build_type_expression(ty);
+						self.arena.concat(&[marker, name, colon, ty])
+					}
+					ast::GenericBindingKind::ConstEquals(value) => {
+						let marker = self.text(Text::Const);
+						let eq = self.text(Text::EqSp);
+						let value = self.build_const_argument(value);
+						self.arena.concat(&[marker, name, eq, value])
+					}
+					ast::GenericBindingKind::ConstTypeEquals(ty, value) => {
+						let marker = self.text(Text::Const);
+						let colon = self.text(Text::ColonSp);
+						let ty = self.build_type_expression(ty);
+						let eq = self.text(Text::EqSp);
+						let value = self.build_const_argument(value);
+						self.arena.concat(&[marker, name, colon, ty, eq, value])
+					}
+				};
+				(entry.span, node)
+			})
+			.collect();
+		self.build_delimited_list(
+			braces,
+			Text::LBrace,
+			Text::RBrace,
+			ListLayout::Padded,
+			entries,
+		)
 	}
 
 	/// A constant as written, without a marker: where only a constant can
@@ -3548,60 +3624,9 @@ impl<'a> Builder<'a> {
 				// binding per line, as other braced lists break.
 				let base_id = self.build_type_path(ast.list(path));
 				let where_kw = self.text(Text::Where);
-				let entries = ast
-					.list(bindings)
-					.iter()
-					.map(|binding| {
-						let mut key = self.symbol(binding.name.inner);
-						if let ast::AssocBindingKind::ConstRepresentable {
-							..
-						}
-						| ast::AssocBindingKind::ConstEquals { .. } =
-							binding.kind
-						{
-							let marker = self.text(Text::Const);
-							key = self.arena.concat(&[marker, key]);
-						}
-						let rhs = match binding.kind {
-							ast::AssocBindingKind::Equals(ty) => {
-								let eq = self.text(Text::EqSp);
-								let ty = self.build_type_expression(ty);
-								self.arena.concat(&[eq, ty])
-							}
-							ast::AssocBindingKind::Bound(bound) => {
-								let colon = self.text(Text::ColonSp);
-								let bound = self.build_bound_expression(bound);
-								self.arena.concat(&[colon, bound])
-							}
-							ast::AssocBindingKind::ConstRepresentable {
-								ty,
-								..
-							} => {
-								let colon = self.text(Text::ColonSp);
-								let ty = self.build_type_expression(ty);
-								self.arena.concat(&[colon, ty])
-							}
-							ast::AssocBindingKind::ConstEquals {
-								value,
-								..
-							} => {
-								let eq = self.text(Text::EqSp);
-								let value = self.build_const_argument(value);
-								self.arena.concat(&[eq, value])
-							}
-						};
-						(binding.span, self.arena.concat(&[key, rhs]))
-					})
-					.collect();
 				let braces =
 					TextSpan::new(open_brace, ast.bound_span(bound).end);
-				let block = self.build_delimited_list(
-					braces,
-					Text::LBrace,
-					Text::RBrace,
-					ListLayout::Padded,
-					entries,
-				);
+				let block = self.build_generic_bindings(braces, bindings);
 				self.arena.concat(&[base_id, where_kw, block])
 			}
 			// `A + B + C` when it fits; otherwise one bound per line, each led

@@ -394,12 +394,24 @@ impl<'a> Printer<'a> {
 				pub_at,
 				package,
 				alias,
+				open_brace,
+				arguments,
 			} => Sexp::head(
 				"package",
-				self.visibility(pub_at).into_iter().chain([
-					Sexp::atom(self.text(package)),
-					Sexp::atom(self.name(alias.inner)),
-				]),
+				self.visibility(pub_at)
+					.into_iter()
+					.chain([
+						Sexp::atom(self.text(package)),
+						Sexp::atom(self.name(alias.inner)),
+					])
+					.chain(open_brace.map(|_| {
+						Sexp::head(
+							"args",
+							self.ast.list(arguments).iter().map(|&binding| {
+								Sexp::atom(self.generic_binding(binding))
+							}),
+						)
+					})),
 			),
 			Item::Trait {
 				pub_at,
@@ -1185,28 +1197,7 @@ impl<'a> Printer<'a> {
 					.ast
 					.list(bindings)
 					.iter()
-					.map(|binding| {
-						let name = self.name(binding.name.inner);
-						match binding.kind {
-							AssocBindingKind::Equals(ty) => {
-								format!("{name} = {}", self.ty(ty))
-							}
-							AssocBindingKind::Bound(bound) => {
-								format!("{name}: {}", self.bound(bound))
-							}
-							AssocBindingKind::ConstRepresentable {
-								ty, ..
-							} => {
-								format!("const {name}: {}", self.ty(ty))
-							}
-							AssocBindingKind::ConstEquals { value, .. } => {
-								format!(
-									"const {name} = {}",
-									self.constant(value)
-								)
-							}
-						}
-					})
+					.map(|&binding| self.generic_binding(binding))
 					.collect::<Vec<_>>()
 					.join(", ");
 				format!("{} where {{ {bindings} }}", self.type_path(path))
@@ -1240,18 +1231,47 @@ impl<'a> Printer<'a> {
 		}
 	}
 
-	/// A type argument; a constant named by a path is marked `const`, which
+	/// A generic argument; a constant named by a path is marked `const`, which
 	/// is what tells it from a type.
-	fn type_argument(&self, argument: TypeArgument) -> String {
+	fn type_argument(&self, argument: GenericArgument) -> String {
 		match argument {
-			TypeArgument::Type(ty) => self.ty(ty),
-			TypeArgument::Const(constant) => {
+			GenericArgument::Type(ty) => self.ty(ty),
+			GenericArgument::Const(constant) => {
 				match self.ast.constant(constant) {
 					ConstArgument::Path(_) => {
 						format!("const {}", self.constant(constant))
 					}
 					_ => self.constant(constant),
 				}
+			}
+		}
+	}
+
+	/// One entry of a type-level `{ .. }` binding block.
+	fn generic_binding(&self, binding: GenericBinding) -> String {
+		let name = self.name(binding.name.inner);
+		match binding.kind {
+			GenericBindingKind::TypeBound(bound) => {
+				format!("{name}: {}", self.bound(bound))
+			}
+			GenericBindingKind::TypeEquals(ty) => {
+				format!("{name} = {}", self.ty(ty))
+			}
+			GenericBindingKind::TypeBoundEquals(bound, ty) => {
+				format!("{name}: {} = {}", self.bound(bound), self.ty(ty))
+			}
+			GenericBindingKind::ConstType(ty) => {
+				format!("const {name}: {}", self.ty(ty))
+			}
+			GenericBindingKind::ConstEquals(value) => {
+				format!("const {name} = {}", self.constant(value))
+			}
+			GenericBindingKind::ConstTypeEquals(ty, value) => {
+				format!(
+					"const {name}: {} = {}",
+					self.ty(ty),
+					self.constant(value)
+				)
 			}
 		}
 	}

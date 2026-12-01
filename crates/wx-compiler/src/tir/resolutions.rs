@@ -811,6 +811,9 @@ impl Semantics {
 	fn env_owner_file(&self, owner: GenericFrameOwner) -> FileId {
 		let decls = &self.decls;
 		match owner {
+			GenericFrameOwner::Package(package) => decls
+				.namespaces
+				.file_id(decls.namespaces.package_scope(package).into()),
 			GenericFrameOwner::Constant(index) => {
 				decls.file_id(decls.constants[usize::from(index)].loc)
 			}

@@ -1,0 +1,5 @@
+package type T: StackValue;
+package const N: u32;
+
+package "leaf" as inner { T = T, const N = N }
+pub use inner::{Wrap, Flag, heap, state, identity};

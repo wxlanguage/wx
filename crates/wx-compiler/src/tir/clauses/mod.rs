@@ -57,6 +57,7 @@
 //! in the caller's context.
 
 use codespan_reporting::diagnostic::Diagnostic;
+use smallvec::SmallVec;
 use string_interner::symbol::SymbolU32;
 
 use crate::ast::{Spanned, StringInterner};
@@ -72,7 +73,7 @@ use super::signatures::{
 };
 use super::types::{
 	GenericFrameArena, GenericFrameIdx, GenericFrameOwner, Projection,
-	Substitution, Type, TypeIndex, TypeInterner,
+	Substitution, Type, TypeIndex, TypeInterner, TypeList,
 };
 
 mod normalization;
@@ -96,6 +97,8 @@ pub(super) struct BindingRef {
 #[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
 pub(super) struct SourceClause {
 	pub(super) trait_index: TraitIdx,
+	/// Applied package arguments of `trait_index` (empty when unparameterized).
+	pub(super) trait_args: TypeList,
 	pub(super) span: SourceSpan,
 	pub(super) bindings: Box<[SourceBinding]>,
 }
@@ -129,6 +132,8 @@ pub(super) enum BindingRequirement {
 pub(super) struct TraitClause {
 	pub(super) subject: TypeIndex,
 	pub(super) trait_index: TraitIdx,
+	/// Applied package arguments of `trait_index` (empty when unparameterized).
+	pub(super) trait_args: TypeList,
 	pub(super) source: SourceClauseId,
 	pub(super) origin: SourceClauseId,
 }
@@ -174,7 +179,9 @@ impl Clause {
 	pub(super) fn states_same(&self, other: &Clause) -> bool {
 		match (self, other) {
 			(Clause::Trait(a), Clause::Trait(b)) => {
-				a.subject == b.subject && a.trait_index == b.trait_index
+				a.subject == b.subject
+					&& a.trait_index == b.trait_index
+					&& a.trait_args == b.trait_args
 			}
 			(Clause::Equality(a), Clause::Equality(b)) => {
 				a.projection == b.projection && a.value == b.value
@@ -612,6 +619,7 @@ pub(super) struct SourceClauseArena {
 enum SourceClauseEntry {
 	Reserved {
 		trait_index: TraitIdx,
+		trait_args: TypeList,
 		span: SourceSpan,
 	},
 	Resolved(SourceClause),
@@ -628,11 +636,15 @@ impl SourceClauseArena {
 	pub(super) fn reserve(
 		&mut self,
 		trait_index: TraitIdx,
+		trait_args: TypeList,
 		span: SourceSpan,
 	) -> SourceClauseId {
 		let id = self.next_id();
-		self.entries
-			.push(SourceClauseEntry::Reserved { trait_index, span });
+		self.entries.push(SourceClauseEntry::Reserved {
+			trait_index,
+			trait_args,
+			span,
+		});
 		id
 	}
 
@@ -655,12 +667,25 @@ impl SourceClauseArena {
 		}
 	}
 
+	pub(super) fn trait_args(&self, id: SourceClauseId) -> TypeList {
+		match &self.entries[usize::from(id)] {
+			SourceClauseEntry::Reserved { trait_args, .. } => *trait_args,
+			SourceClauseEntry::Resolved(bound) => bound.trait_args,
+		}
+	}
+
 	pub(super) fn fill(&mut self, id: SourceClauseId, bound: SourceClause) {
 		let slot = &mut self.entries[usize::from(id)];
-		let SourceClauseEntry::Reserved { trait_index, span } = slot else {
+		let SourceClauseEntry::Reserved {
+			trait_index,
+			trait_args,
+			span,
+		} = slot
+		else {
 			panic!("source bounds are immutable after publication")
 		};
 		debug_assert_eq!(*trait_index, bound.trait_index);
+		debug_assert!(*trait_args == bound.trait_args);
 		debug_assert!(*span == bound.span);
 		*slot = SourceClauseEntry::Resolved(bound);
 	}
@@ -826,10 +851,11 @@ impl ValueClauseBuilder<'_> {
 			return;
 		};
 		let inherited_since = self.equalities.len();
+		let args = self.generic_frames.trait_args(frame, subject);
 		let substitution = Substitution {
 			frames: self.generic_frames,
 			frame,
-			args: &[subject],
+			args: &args,
 		};
 		for clause in self.clauses.get(range) {
 			match *clause {
@@ -1518,20 +1544,26 @@ impl<'ast> SemanticsBuilder<'ast> {
 		let Some(frame) = self.trait_clause_frame(sema, bound) else {
 			return;
 		};
+		let bound_trait_args = sema.source_clauses.trait_args(bound);
+		let mut flat_args: SmallVec<[TypeIndex; 4]> =
+			sema.types.list(bound_trait_args).into();
+		flat_args.push(subject);
 		let range = sema.assumption_envs.requirements(frame).range();
 		for clause in sema.clauses.traits(range) {
-			let subject = sema.types.substitute(
-				clause.subject,
-				Substitution {
-					frames: &sema.generic_frames,
-					frame,
-					args: &[subject],
-				},
-			);
+			let substitution = Substitution {
+				frames: &sema.generic_frames,
+				frame,
+				args: &flat_args,
+			};
+			let subject = sema.types.substitute(clause.subject, substitution);
+			let trait_args = sema
+				.types
+				.substitute_type_list(clause.trait_args, substitution);
 			push_trait_clause(
 				out,
 				TraitClause {
 					subject,
+					trait_args,
 					origin,
 					..*clause
 				},

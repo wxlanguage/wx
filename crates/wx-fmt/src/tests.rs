@@ -71,6 +71,32 @@ fn empty_files_have_no_document_content() {
 }
 
 #[test]
+fn expression_buffers_preserve_short_and_spilled_lists() {
+	for count in [1, 2, 3, 4, 5, 8, 9, 16] {
+		let names: Vec<_> = (0..count).map(|i| format!("v{i}")).collect();
+		let arguments = names.join(", ");
+		let path = names.join("::");
+		let chain = format!("root{}", ".step()".repeat(count));
+		let binary = names.join(" + ");
+		for expression in [
+			format!("call({arguments})"),
+			format!("make::<{arguments}>()"),
+			path,
+			chain,
+			binary,
+		] {
+			let source = format!("func f() {{ {expression} }}");
+			assert_eq!(
+				checked_format(&source, 4096, 4),
+				format!("func f() {{\n    {expression}\n}}\n"),
+			);
+			// Also exercise broken layouts on both sides of inline capacity.
+			checked_format(&source, 24, 4);
+		}
+	}
+}
+
+#[test]
 fn test_format_simple_function() {
 	let case = TestCase::new(indoc! {"
         func add(a: i32, b: i32) -> i32 {
@@ -5164,5 +5190,51 @@ fn a_filled_line_counts_the_trailing_comma() {
 			    40000,
 			];
 		"},
+	);
+}
+
+#[test]
+fn formats_package_instance_with_named_generic_args() {
+	assert_eq!(
+		checked_format(
+			indoc! {"
+				package \"dep\" as dep;
+				package \"alloc\" as alloc { M = heap, const CAP = 64 }
+				pub package \"empty\" as empty {}
+			"},
+			80,
+			4,
+		),
+		indoc! {"
+			package \"dep\" as dep;
+
+			package \"alloc\" as alloc { M = heap, const CAP = 64 }
+
+			pub package \"empty\" as empty {}
+		"},
+	);
+
+	assert_eq!(
+		checked_format(
+			"package \"alloc\" as alloc { M = heap, const CAP = 64, const MAX = LIMIT }",
+			40,
+			4,
+		),
+		indoc! {"
+			package \"alloc\" as alloc {
+			    M = heap,
+			    const CAP = 64,
+			    const MAX = LIMIT,
+			}
+		"},
+	);
+
+	assert_eq!(
+		checked_format(
+			"func f<M: Memory where { Size: UnsignedInt = u32, const ALIGN: u32 = 8 }>() {}",
+			80,
+			4,
+		),
+		"func f<M: Memory where { Size: UnsignedInt = u32, const ALIGN: u32 = 8 }>() {}\n",
 	);
 }

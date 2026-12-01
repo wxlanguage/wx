@@ -88,7 +88,9 @@ pub(crate) fn documentation(
 	// A package is declared at the start of its entry file, which is what
 	// describes it.
 	if let Definition::Item(key) = definition
-		&& let DeclKind::Package(_) = sema.declaration_kind(key)
+		&& let DeclKind::PackageInstance(index) = sema.declaration_kind(key)
+		&& sema.decls.namespaces.package_instances()[usize::from(index)]
+			.is_self_package()
 	{
 		return Some(format!("`{}`", file.name));
 	}

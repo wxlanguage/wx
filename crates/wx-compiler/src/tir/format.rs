@@ -270,17 +270,29 @@ impl TypeFormatter<'_> {
 				f.push_str(self.strings.resolve(symbol).unwrap());
 				self.write_type_args(f, limit, self.types.list(*type_args));
 			}
-			Type::Enum { enum_index, .. } => {
+			Type::Enum {
+				enum_index,
+				type_args,
+			} => {
 				let symbol = self.decls.name(*enum_index).inner;
 				f.push_str(self.strings.resolve(symbol).unwrap());
+				self.write_type_args(f, limit, self.types.list(*type_args));
 			}
-			Type::Memory { memory_index, .. } => {
+			Type::Memory {
+				memory_index,
+				type_args,
+			} => {
 				let symbol = self.decls.name(*memory_index).inner;
 				f.push_str(self.strings.resolve(symbol).unwrap());
+				self.write_type_args(f, limit, self.types.list(*type_args));
 			}
-			Type::Global { global_index, .. } => {
+			Type::Global {
+				global_index,
+				type_args,
+			} => {
 				let symbol = self.decls.name(*global_index).inner;
 				f.push_str(self.strings.resolve(symbol).unwrap());
+				self.write_type_args(f, limit, self.types.list(*type_args));
 			}
 			Type::Pointer {
 				to,
@@ -340,18 +352,26 @@ impl TypeFormatter<'_> {
 				let function =
 					&self.decls.functions[usize::from(*function_index)];
 				let mut type_args = self.types.list(*type_args);
-				// A trait's declaration takes `Self` first; it is written as
-				// the receiver, `<Self as Trait>::f<own>`, always qualified
-				// for the same reason a projection is.
+				// A trait's declaration takes `[trait_pkg_args..., Self, own...]`;
+				// it is written as `<Self as Trait<pkg_args>>::f<own>`, always
+				// qualified for the same reason a projection is.
 				if let MemberOwner::Trait(trait_index) = function.owner {
-					let (&receiver, own) = type_args
+					let trait_pkg = self.decls.package_id(
+						self.decls.traits[usize::from(trait_index)].loc,
+					);
+					let pkg_count = self.decls.package_param_lists
+						[trait_pkg.as_usize()]
+					.len();
+					let (trait_args, rest) = type_args.split_at(pkg_count);
+					let (&receiver, own) = rest
 						.split_first()
-						.expect("a trait's function takes `Self` first");
+						.expect("a trait's function takes `Self`");
 					f.push('<');
 					self.write_part(f, limit, receiver);
 					f.push_str(" as ");
 					let symbol = self.decls.name(trait_index).inner;
 					f.push_str(self.strings.resolve(symbol).unwrap());
+					self.write_type_args(f, limit, trait_args);
 					f.push_str(">::");
 					type_args = own;
 				}
@@ -417,11 +437,18 @@ impl TypeFormatter<'_> {
 			.unwrap();
 		match decl.owner {
 			MemberOwner::Trait(trait_index) => {
+				let trait_pkg = self.decls.package_id(
+					self.decls.traits[usize::from(trait_index)].loc,
+				);
+				let pkg_count =
+					self.decls.package_param_lists[trait_pkg.as_usize()].len();
+				let (trait_args, rest) = args.split_at(pkg_count);
 				f.push('<');
-				self.write_part(f, limit, args[0]);
+				self.write_part(f, limit, rest[0]);
 				f.push_str(" as ");
 				let symbol = self.decls.name(trait_index).inner;
 				f.push_str(self.strings.resolve(symbol).unwrap());
+				self.write_type_args(f, limit, trait_args);
 				f.push_str(">::");
 				f.push_str(name);
 			}

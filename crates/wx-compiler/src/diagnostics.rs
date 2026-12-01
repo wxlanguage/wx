@@ -240,6 +240,11 @@ define_diagnostic_codes! {
 		GenericArgumentKind => "E2119",
 		ImplAssocTypeBounds => "E2120",
 		ForeignTraitImpl => "E2121",
+		PackageParamInCore => "E2122",
+		PackageTypeGenericParams => "E2123",
+		GenericArgumentConstraint => "E2124",
+		CyclicPackageInstance => "E2125",
+		InherentAssociatedType => "E2126",
 	}
 }
 

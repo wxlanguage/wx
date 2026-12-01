@@ -33,7 +33,7 @@ use crate::ast::Spanned;
 use crate::diagnostics::TextSpan;
 use crate::index::index_newtype;
 use crate::tir::decls::{Declarations, FunctionIdx, IntrinsicDefs};
-use crate::vfs::FileId;
+use crate::vfs::{FileId, PackageId};
 use string_interner::symbol::SymbolU32;
 
 use super::decls::{
@@ -626,7 +626,7 @@ impl TypeInterner {
 			&& !args.contains(&TypeIndex::INFER)
 	}
 
-	fn match_pattern(
+	pub(super) fn match_pattern(
 		&self,
 		pattern: TypeIndex,
 		actual: TypeIndex,
@@ -1108,10 +1108,14 @@ impl TypeInterner {
 	) -> TypeList {
 		let start = self.lists.len();
 		self.lists.extend(elements);
+		let len = self.lists.len() - start;
+		if len == 0 {
+			return TypeList::EMPTY;
+		}
 		TypeList {
 			start: u32::try_from(start)
 				.expect("type interner exceeded u32 list capacity"),
-			len: u32::try_from(self.lists.len() - start).unwrap(),
+			len: u32::try_from(len).unwrap(),
 		}
 	}
 
@@ -1685,6 +1689,19 @@ impl TypeInterner {
 	///
 	/// Panics if an encountered parameter in the targeted frame has no
 	/// corresponding argument. Argument arity is the caller's responsibility.
+	/// Substitutes every element of `list`, returning `list` unchanged without
+	/// allocating when no element contains a parameter in `substitution.frame`.
+	pub(super) fn substitute_type_list(
+		&mut self,
+		list: TypeList,
+		substitution: Substitution<'_>,
+	) -> TypeList {
+		match self.substitute_list(list, substitution) {
+			Some(substituted) => self.push_list(&substituted),
+			None => list,
+		}
+	}
+
 	pub(super) fn substitute(
 		&mut self,
 		ty: TypeIndex,
@@ -1872,6 +1889,7 @@ pub(super) struct Substitution<'a> {
 /// diagnostics, even though they currently have no type parameters.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum GenericFrameOwner {
+	Package(PackageId),
 	Constant(ConstIdx),
 	Enum(EnumIdx),
 	Struct(StructIdx),
@@ -1894,6 +1912,7 @@ pub(super) enum ImplKind {
 impl GenericFrameOwner {
 	pub(super) fn noun(self) -> &'static str {
 		match self {
+			Self::Package(_) => "package",
 			Self::Constant(_) => "constant",
 			Self::Enum(_) => "enum",
 			Self::Struct(_) => "struct",
@@ -1904,13 +1923,14 @@ impl GenericFrameOwner {
 		}
 	}
 
-	/// `None` for `InherentImpl`/`TraitImpl` — an impl block has no
-	/// written name to report.
+	/// `None` for `Package`/`InherentImpl`/`TraitImpl` — a package or impl
+	/// block has no written name to report.
 	pub(super) fn name(
 		self,
 		decls: &Declarations,
 	) -> Option<Spanned<SymbolU32>> {
 		Some(match self {
+			Self::Package(_) => return None,
 			Self::Constant(index) => decls.name(index),
 			Self::Enum(index) => decls.name(index),
 			Self::Struct(struct_index) => decls.name(struct_index),
@@ -1923,6 +1943,9 @@ impl GenericFrameOwner {
 
 	pub(super) fn file_id(self, decls: &Declarations) -> FileId {
 		match self {
+			Self::Package(package) => decls
+				.namespaces
+				.file_id(decls.namespaces.package_scope(package).into()),
 			Self::Constant(index) => {
 				decls.file_id(decls.constants[usize::from(index)].loc)
 			}
@@ -2243,6 +2266,56 @@ impl GenericFrameArena {
 			.then(|| self.parent_count(owner) + param_index as usize)
 	}
 
+	/// `frame` if it is owned by `expected`, else `GenericFrameIdx::ROOT`.
+	#[inline]
+	pub(super) fn own_frame(
+		&self,
+		frame: GenericFrameIdx,
+		expected: GenericFrameOwner,
+	) -> GenericFrameIdx {
+		if frame != GenericFrameIdx::ROOT && self.owner(frame) == expected {
+			frame
+		} else {
+			GenericFrameIdx::ROOT
+		}
+	}
+
+	/// The enclosing package frame on `frame`'s chain, if any.
+	#[inline]
+	pub(super) fn package_frame(
+		&self,
+		frame: GenericFrameIdx,
+	) -> GenericFrameIdx {
+		self.chain(frame)
+			.find(|&f| matches!(self.owner(f), GenericFrameOwner::Package(_)))
+			.unwrap_or(GenericFrameIdx::ROOT)
+	}
+
+	/// The flat arguments for a trait's `Self` frame (`[package_args..., self_type]`).
+	pub(super) fn trait_args(
+		&self,
+		trait_frame: GenericFrameIdx,
+		self_type: TypeIndex,
+	) -> ImplArgs {
+		let pkg_frame = self.package_frame(trait_frame);
+		let mut args = ImplArgs::from_slice(self.identity_args(pkg_frame));
+		args.push(self_type);
+		args
+	}
+
+	/// The type of the constant parameter at `param_index` in `frame`, if any.
+	#[inline]
+	pub(super) fn const_param_type_at(
+		&self,
+		frame: GenericFrameIdx,
+		param_index: u32,
+	) -> Option<TypeIndex> {
+		match self.param_kind(frame, param_index) {
+			ParamKind::Const { ty } => Some(ty),
+			ParamKind::Type => None,
+		}
+	}
+
 	/// The impl owning the nearest impl frame on `frame`'s chain, if any.
 	pub(super) fn enclosing_impl(
 		&self,
@@ -2266,7 +2339,9 @@ impl GenericFrameArena {
 
 	/// Where `name` is declared, walking from `frame` towards `Root`: the
 	/// frame and the parameter's position in it. `None` means no frame in
-	/// the chain declares it.
+	/// the chain declares it. Package frames are excluded: package parameters
+	/// are resolved through module namespaces so visibility and module scoping
+	/// apply.
 	pub(super) fn resolve(
 		&self,
 		frame: GenericFrameIdx,
@@ -2275,7 +2350,11 @@ impl GenericFrameArena {
 		let mut current = frame;
 		loop {
 			match &self.frames[usize::from(current)] {
-				GenericFrame::Root => return None,
+				GenericFrame::Root
+				| GenericFrame::Item {
+					owner: GenericFrameOwner::Package(_),
+					..
+				} => return None,
 				GenericFrame::Item { parent, .. } => {
 					if let Some(index) = self
 						.params(current)

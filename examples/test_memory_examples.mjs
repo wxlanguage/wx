@@ -269,16 +269,23 @@ try {
             await mkdir(bad);
             const dependency = relative(bad, join(root, "examples/wasi"));
             await writeFile(join(bad, "wx.json"), JSON.stringify({
-                type: "bin", entry: "main.wx", dependencies: { wasi: { type: "local", path: dependency } },
+                entry: "main.wx", dependencies: {
+                    wasi: { type: "local", path: dependency },
+                    alloc: { type: "local", path: relative(bad, join(root, "examples/alloc")) },
+                },
             }));
             await writeFile(join(bad, "main.wx"), [
-                'package "wasi" as wasi;',
-                "use wasi::{Fd, heap};",
+                'package "wasi" as wasi { M = heap }',
+                'package "alloc" as alloc;',
+                "use wasi::Fd;",
+                "#[memory_limits{ min_pages: 1 }]",
+                "memory heap: u32;",
                 "func main() {",
-                "    local arena = wasi::arena();",
-                '    Fd::Stdout.write(arena, "ok\\n");',
-                '    Fd::from_raw(99).write(arena, "never\\n");',
-                '    Fd::Stdout.write(arena, "unreachable\\n");',
+                "    local arena = alloc::BumpAllocator::<heap>::bootstrap(heap);",
+                "    local scratch = wasi::IoScratch::new_in(arena);",
+                '    Fd::STDOUT.write_all(scratch, "ok\\n").or_exit();',
+                '    Fd::from_raw_unchecked(99).write_all(scratch, "never\\n").or_exit();',
+                '    Fd::STDOUT.write_all(scratch, "unreachable\\n").or_exit();',
                 "}",
                 'export { main as "_start", heap as "memory" }',
             ].join("\n"));
@@ -294,16 +301,17 @@ try {
             assert.equal(status, 8);
             assert.equal(await readFile(stdoutPath, "utf8"), "ok\n");
         }
-        // `args`, `panic`, `write_signed` and `write_hex`, through a program written here.
+        // Arguments, explicit error exits and number formatting.
         {
             const buildLocal = async (name, source) => {
                 const dir = join(temporary, name);
                 await mkdir(dir);
                 await writeFile(join(dir, "wx.json"), JSON.stringify({
-                    type: "bin", entry: "main.wx",
+                    entry: "main.wx",
                     dependencies: {
                         wasi: { type: "local", path: relative(dir, join(root, "examples/wasi")) },
                         fmt: { type: "local", path: relative(dir, join(root, "examples/fmt")) },
+                        alloc: { type: "local", path: relative(dir, join(root, "examples/alloc")) },
                     },
                 }));
                 await writeFile(join(dir, "main.wx"), source);
@@ -340,21 +348,25 @@ try {
             assert.equal(big.out, lots.map((a, i) => `${i}: ${a}\n`).join(""), "the allocator grows the memory for many arguments");
 
             const numbers = await buildLocal("numbers", [
-                'package "wasi" as wasi;',
+                'package "wasi" as wasi { M = heap }',
                 'package "fmt" as fmt;',
-                "use wasi::{Fd, heap};",
-                "func line(arena: heap::*wasi::Arena, buffer: heap::*[u8], value: i32) {",
-                "    Fd::Stdout.write(arena, fmt::signed::<heap>(buffer, value));",
-                '    Fd::Stdout.write(arena, " ");',
-                "    Fd::Stdout.write(arena, fmt::hex::<heap>(buffer, transmute(value)));",
-                '    Fd::Stdout.write(arena, "\\n");',
+                'package "alloc" as alloc;',
+                "use wasi::Fd;",
+                "#[memory_limits{ min_pages: 1 }]",
+                "memory heap: u32;",
+                "func line(scratch: wasi::IoScratch, buffer: heap::*[u8], value: i32) {",
+                "    Fd::STDOUT.write_all(scratch, fmt::signed::<heap>(buffer, value)).or_exit();",
+                '    Fd::STDOUT.write_all(scratch, " ").or_exit();',
+                "    Fd::STDOUT.write_all(scratch, fmt::hex::<heap>(buffer, transmute(value))).or_exit();",
+                '    Fd::STDOUT.write_all(scratch, "\\n").or_exit();',
                 "}",
                 "func main() {",
-                "    local arena = wasi::arena();",
+                "    local arena = alloc::BumpAllocator::<heap>::bootstrap(heap);",
+                "    local scratch = wasi::IoScratch::new_in(arena);",
                 "    local buffer = arena.allocate_slice_uninit::<u8>(fmt::SIGNED_LEN);",
-                "    line(arena, buffer, 0); line(arena, buffer, 7); line(arena, buffer, -1);",
-                "    line(arena, buffer, 255); line(arena, buffer, -2147483648);",
-                "    line(arena, buffer, 2147483647);",
+                "    line(scratch, buffer, 0); line(scratch, buffer, 7); line(scratch, buffer, -1);",
+                "    line(scratch, buffer, 255); line(scratch, buffer, -2147483648);",
+                "    line(scratch, buffer, 2147483647);",
                 "}",
                 'export { main as "_start", heap as "memory" }',
             ].join("\n"));
@@ -366,9 +378,86 @@ try {
         console.log(`PASS wasi_cat, wasi_wc: ${inputs.length} inputs (up to 300000 bytes) match; a failed write exits with its errno`);
     }
 
+    // The WASI library receives its memory, including through another package.
+    // Equal instantiations reached through this diamond must share nominal types.
+    {
+        const adapter = join(temporary, "wasi_adapter");
+        await mkdir(adapter);
+        await writeFile(join(adapter, "wx.json"), JSON.stringify({
+            entry: "main.wx",
+            dependencies: { wasi: { type: "local", path: relative(adapter, join(root, "examples/wasi")) } },
+        }));
+        await writeFile(join(adapter, "main.wx"), [
+            "pub package type M: Memory where { Size = u32 };",
+            'package "wasi" as wasi { M = M }',
+            "pub func stdout() -> wasi::Fd { wasi::Fd::STDOUT }",
+            "pub func scratch(iovec: M::*wasi::raw::Iovec, count: M::*u32) -> wasi::IoScratch { wasi::IoScratch::new(iovec, count) }",
+            'pub func write(fd: wasi::Fd, scratch: wasi::IoScratch) { fd.write_all(scratch, "nested\\n").or_exit(); }',
+        ].join("\n"));
+
+        const app = join(temporary, "wasi_instance");
+        await mkdir(app);
+        await writeFile(join(app, "wx.json"), JSON.stringify({
+            entry: "main.wx",
+            dependencies: {
+                wasi: { type: "local", path: relative(app, join(root, "examples/wasi")) },
+                adapter: { type: "local", path: relative(app, adapter) },
+            },
+        }));
+        const source = [
+            'import "host" as host { memory heap: u32; }',
+            "use host::heap;",
+            'package "wasi" as wasi { M = heap }',
+            'package "wasi" as again { M = heap }',
+            'package "adapter" as adapter { M = heap }',
+            "func main() {",
+            "    local fd: again::Fd = adapter::stdout();",
+            "    local scratch: again::IoScratch = adapter::scratch(transmute::<u32, heap::*wasi::raw::Iovec>(1024), transmute::<u32, heap::*u32>(1032));",
+            '    fd.write_all(scratch, "direct\\n").or_exit();',
+            "    adapter::write(wasi::Fd::STDOUT, scratch);",
+            "}",
+            'export { main as "_start", heap as "memory" }',
+        ].join("\n");
+        await writeFile(join(app, "main.wx"), source);
+        const output = join(temporary, "wasi_instance.wasm");
+        const built = command(["build", app, "-o", output]);
+        assert.equal(built.status, 0, built.stdout + built.stderr);
+        const bytes = await readFile(output);
+        assert.equal(sectionIds(bytes).includes(5), false, "WASI and adapter define no memories");
+        const module = await WebAssembly.compile(bytes);
+        const memory = new WebAssembly.Memory({ initial: 2 });
+        const out = join(temporary, "instance.out");
+        const stdout = openSync(out, "w");
+        try {
+            const wasi = new WASI({ version: "preview1", args: [], env: {}, stdout });
+            const instance = await WebAssembly.instantiate(module, {
+                ...wasi.getImportObject(), host: { heap: memory },
+            });
+            assert.equal(instance.exports.memory, memory, "application chooses the host memory");
+            wasi.start(instance);
+        } finally {
+            closeSync(stdout);
+        }
+        assert.equal(await readFile(out, "utf8"), "direct\nnested\n");
+
+        const reject = async (source, code) => {
+            await writeFile(join(app, "main.wx"), source);
+            const checked = command(["check", app, "--message-format", "json"]);
+            assert.equal(checked.status, 1, checked.stdout + checked.stderr);
+            const diagnostics = checked.stderr.split("\n").filter(line => line.startsWith("{")).map(line => JSON.parse(line));
+            assert.ok(diagnostics.some(d => d.code === code), checked.stderr);
+            assert.ok(diagnostics.every(d => d.severity !== "bug"), checked.stderr);
+        };
+        await reject(source + '\nmemory other: u32;\nfunc wrong(scratch: wasi::IoScratch, bytes: other::&[u8]) { _ = wasi::Fd::STDOUT.write(scratch, bytes); }', "E2002");
+        await reject(source + '\nmemory other: u32;\npackage "wasi" as other_wasi { M = other }\nfunc wrong(fd: other_wasi::Fd, scratch: wasi::IoScratch) { adapter::write(fd, scratch); }', "E2002");
+        await reject('package "wasi" as wasi;', "E2093");
+        await reject('memory wide: u64;\npackage "wasi" as wasi { M = wide }', "E2083");
+        console.log("PASS wasi instances: imported application memory, equal aliases and forwarded diamond; wrong memory, distinct types, missing argument and memory64 rejected");
+    }
+
     const negative = join(temporary, "wrong_memory");
     await mkdir(negative);
-    await writeFile(join(negative, "wx.json"), JSON.stringify({ type: "bin", entry: "main.wx" }));
+    await writeFile(join(negative, "wx.json"), JSON.stringify({ entry: "main.wx" }));
     const source = await readFile(resolve(root, "examples/two_memories/main.wx"), "utf8");
     const wrong = await readFile(resolve(root, "examples/two_memories/wrong_memory.wx.fail"), "utf8");
     await writeFile(join(negative, "main.wx"), `${source}\n${wrong}`);

@@ -189,4 +189,66 @@ shapes::Point::origin — func origin() -> Point  [main.wx:7:18]"
 			"{all}"
 		);
 	}
+
+	#[test]
+	fn a_parameterized_package_shows_its_params_and_applied_instance() {
+		let fixture = Fixture::new(&[
+			(
+				"app/wx.json",
+				r#"{ "entry": "main.wx", "dependencies": { "buf": { "type": "local", "path": "../buf" } } }"#,
+			),
+			(
+				"app/main.wx",
+				"memory heap: u32;\npackage \"buf\" as b { M = heap, const CAP = 64 }\nfunc run() -> u32 { b::cap() }\n",
+			),
+			("buf/wx.json", r#"{ "entry": "main.wx" }"#),
+			(
+				"buf/main.wx",
+				"pub package type M: Memory where { Size = u32 };\npub package const CAP: u32;\npub func cap() -> u32 { CAP }\n",
+			),
+		]);
+		let analysis = fixture.analysis_of("app");
+		let dep_outline = outline(
+			&analysis,
+			&options(json!({ "path": "", "package": "buf" })),
+		)
+		.unwrap();
+		assert!(
+			dep_outline.contains("b::M — package type M: Memory"),
+			"{dep_outline}"
+		);
+		assert!(
+			dep_outline.contains("b::CAP — package const CAP: u32"),
+			"{dep_outline}"
+		);
+		assert!(
+			dep_outline.contains("b::cap — func cap() -> u32"),
+			"{dep_outline}"
+		);
+		let main_path = fixture.path("app/main.wx");
+		let line2 = crate::tools::inspect::inspect(
+			&analysis,
+			&options(json!({ "path": "", "file": main_path, "line": 2 })),
+		)
+		.unwrap();
+		assert!(
+			line2.contains(
+				"M (column 22): `package type M: Memory where { Size = u32 }`"
+			),
+			"{line2}"
+		);
+		assert!(
+			line2.contains("CAP (column 38): `package const CAP: u32`"),
+			"{line2}"
+		);
+		let line3 = crate::tools::inspect::inspect(
+			&analysis,
+			&options(json!({ "path": "", "file": main_path, "line": 3 })),
+		)
+		.unwrap();
+		assert!(
+			line3.contains("package \"buf\" as b { M = heap, const CAP = 64 }"),
+			"{line3}"
+		);
+	}
 }

@@ -6,8 +6,9 @@
 
 use string_interner::symbol::SymbolU32;
 use tower_lsp_server::ls_types::{CompletionItem, CompletionItemLabelDetails};
+use wx_compiler::diagnostics::SourceSpan;
 use wx_compiler::symbols::Keyword;
-use wx_compiler::tir::{Definition, MemberKind, TypeIndex};
+use wx_compiler::tir::{DeclKind, Definition, MemberKind, Tier, TypeIndex};
 
 use super::{
 	ArgumentTarget, Entry, Order, Request, SlotSite, as_trait, candidate,
@@ -151,6 +152,65 @@ pub(super) fn complete(
 							detail: as_trait(snapshot, from),
 							description: None,
 						});
+					}
+					item
+				})
+				.collect();
+			Some(items)
+		}
+		SlotSite::PackageParam {
+			alias,
+			entry,
+			written,
+		} => {
+			let Definition::Item(loc) =
+				snapshot.declared_at(SourceSpan::new(file, alias))?
+			else {
+				return None;
+			};
+			let DeclKind::PackageInstance(instance) =
+				snapshot.sema.declaration_kind(loc)
+			else {
+				return None;
+			};
+			let target = snapshot.sema.decls.namespaces.package_instances()
+				[usize::from(instance)]
+			.package?;
+			let params =
+				&snapshot.sema.decls.package_param_lists[target.as_usize()];
+			let items = params
+				.iter()
+				.filter_map(|&param_idx| {
+					let param = &snapshot.sema.decls.package_params
+						[usize::from(param_idx)];
+					let is_const = matches!(
+						snapshot.sema.declaration_kind(param.loc),
+						DeclKind::PackageConst(_)
+					);
+					let tier = if is_const { Tier::Value } else { Tier::Type };
+					let allowed = match entry {
+						Entry::Unmarked => true,
+						Entry::Type => !is_const,
+						Entry::Constant => is_const,
+					};
+					let name = snapshot.sema.decls.item(param.loc).name.inner;
+					(allowed && !written.contains(&(tier, name)))
+						.then_some((name, param.loc, is_const))
+				})
+				.enumerate()
+				.map(|(at, (name, loc, is_const))| {
+					let mut item = slot_item(
+						snapshot,
+						name,
+						Definition::Item(loc),
+						at,
+						None,
+						label_details,
+					);
+					if matches!(entry, Entry::Unmarked) && is_const {
+						item.insert_text =
+							Some(format!("const {}", item.label));
+						item.filter_text = Some(item.label.clone());
 					}
 					item
 				})

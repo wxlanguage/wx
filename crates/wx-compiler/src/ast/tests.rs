@@ -258,8 +258,8 @@ fn call_type_args(case: &TestCase, index: usize) -> Vec<String> {
 		.list(case.ast.list(segments)[0].type_args)
 		.iter()
 		.map(|&arg| match arg {
-			TypeArgument::Type(_) => "type".to_string(),
-			TypeArgument::Const(constant) => {
+			GenericArgument::Type(_) => "type".to_string(),
+			GenericArgument::Const(constant) => {
 				match case.ast.constant(constant) {
 					ConstArgument::Literal(_) => "literal".to_string(),
 					ConstArgument::Infer => "_".to_string(),
@@ -2140,6 +2140,76 @@ fn test_address_of_through_field() {
 }
 
 #[test]
+fn short_and_long_paths_preserve_every_segment() {
+	for path in ["a", "a::b", "a::b::c", "a::b::c::d::e"] {
+		let source = format!("func f() {{ local n = {path}; }}");
+		let case = TestCase::new(&source);
+		case.diagnostics().assert_none();
+		let statements = case.function_block(0);
+		let Expression::Path(segments) =
+			case.local_definition_value(&statements, 0)
+		else {
+			panic!("expected a path");
+		};
+		let actual: Vec<_> = case
+			.ast
+			.list(segments)
+			.iter()
+			.map(|segment| case.name(segment.ident.inner))
+			.collect();
+		assert_eq!(actual.join("::"), path);
+
+		let source = format!("func f(p: {path}::&u8) {{}}");
+		let case = TestCase::new(&source);
+		case.diagnostics().assert_none();
+		let memory = case
+			.ast
+			.types
+			.kinds
+			.iter()
+			.find_map(|ty| match ty {
+				TypeExpression::Pointer { memory, .. } => *memory,
+				_ => None,
+			})
+			.expect("a memory-tagged pointer");
+		let actual: Vec<_> = case
+			.ast
+			.list(memory)
+			.iter()
+			.map(|segment| case.name(segment.ident.inner))
+			.collect();
+		assert_eq!(actual.join("::"), path);
+	}
+}
+
+#[test]
+fn integer_separators_preserve_values_in_every_radix() {
+	for (plain, separated, expected) in [
+		("1000000", "1_000_000", 1_000_000),
+		("0xdeadbeef", "0xde_ad_be_ef", 0xdead_beef),
+		("0XFFFFFFFFFFFFFFFF", "0XFFFF_FFFF_FFFF_FFFF", u64::MAX),
+		("0b10100101", "0b1010_0101", 0b1010_0101),
+		("0B11110000", "0B1111_0000", 0b1111_0000),
+		(
+			"18446744073709551615",
+			"18_446_744_073_709_551_615",
+			u64::MAX,
+		),
+	] {
+		for literal in [plain, separated] {
+			let source = format!("func f() {{ local n = {literal}; }}");
+			let case = TestCase::new(&source);
+			case.diagnostics().assert_none();
+			let statements = case.function_block(0);
+			assert!(matches!(
+				case.local_definition_value(&statements, 0),
+				Expression::Int { value } if value == expected
+			));
+		}
+	}
+}
+
+#[test]
 fn test_numeric_literal_forms() {
 	let case = TestCase::new(indoc! {"
         func f() {
@@ -2828,6 +2898,8 @@ fn test_package_instances() {
 		pub_at,
 		package,
 		alias,
+		open_brace,
+		arguments,
 	} = case.item(0)
 	else {
 		panic!(
@@ -2836,6 +2908,9 @@ fn test_package_instances() {
 		)
 	};
 	assert!(pub_at.is_none());
+	assert!(open_brace.is_none());
+	assert!(arguments.is_empty());
+	assert!(!case.item(0).ends_in_brace());
 	assert_eq!(
 		package.extract_str(&case.files.get(case.file_id).unwrap().source),
 		"\"math\"",
@@ -2843,14 +2918,250 @@ fn test_package_instances() {
 	);
 	assert_eq!(case.strings.resolve(alias.inner), Some("math"));
 
-	let Item::PackageInstance { pub_at, alias, .. } = case.item(1) else {
+	let Item::PackageInstance {
+		pub_at,
+		alias,
+		open_brace,
+		arguments,
+		..
+	} = case.item(1)
+	else {
 		panic!(
 			"expected a package instance, got {}",
 			item_kind(case.item(1))
 		)
 	};
 	assert!(pub_at.is_some());
+	assert!(open_brace.is_none());
+	assert!(arguments.is_empty());
 	assert_eq!(case.strings.resolve(alias.inner), Some("math2"));
+}
+
+#[test]
+fn test_package_instance_with_named_generic_args() {
+	let case = TestCase::new(indoc! {"
+        package \"alloc\" as alloc {
+            M = heap,
+            const CAP = 64,
+            const MAX = LIMIT,
+            Slice = heap::&[u8; 4],
+        }
+        pub package \"empty\" as empty {}
+        func after() {}
+    "});
+
+	case.diagnostics().assert_none();
+
+	let Item::PackageInstance {
+		pub_at,
+		alias,
+		open_brace: Some(open_brace),
+		arguments,
+		..
+	} = *case.item(0)
+	else {
+		panic!(
+			"expected a package instance with arguments, got {}",
+			item_kind(case.item(0))
+		)
+	};
+	assert!(pub_at.is_none());
+	assert!(case.item(0).ends_in_brace());
+	assert_eq!(case.strings.resolve(alias.inner), Some("alloc"));
+
+	let source = &case.files.get(case.file_id).unwrap().source;
+	let item_span = case.ast.spans(case.ast.root)[0];
+	let braces = TextSpan::new(open_brace, item_span.end);
+	assert!(braces.extract_str(source).starts_with('{'));
+	assert!(braces.extract_str(source).ends_with('}'));
+
+	let entries: Vec<_> = case.ast.spanned(arguments).collect();
+	assert_eq!(entries.len(), 4);
+
+	assert_eq!(case.strings.resolve(entries[0].inner.name.inner), Some("M"));
+	assert!(matches!(
+		entries[0].inner.kind,
+		GenericBindingKind::TypeEquals(_)
+	));
+	assert_eq!(entries[0].span.extract_str(source), "M = heap");
+
+	assert_eq!(
+		case.strings.resolve(entries[1].inner.name.inner),
+		Some("CAP")
+	);
+	assert!(matches!(
+		entries[1].inner.kind,
+		GenericBindingKind::ConstEquals(_)
+	));
+	assert_eq!(entries[1].span.extract_str(source), "const CAP = 64");
+
+	assert_eq!(
+		case.strings.resolve(entries[2].inner.name.inner),
+		Some("MAX")
+	);
+	let GenericBindingKind::ConstEquals(max_const) = entries[2].inner.kind
+	else {
+		panic!("expected const argument for MAX");
+	};
+	assert!(matches!(
+		case.ast.constant(max_const),
+		ConstArgument::Path(_)
+	));
+	assert_eq!(entries[2].span.extract_str(source), "const MAX = LIMIT");
+
+	assert_eq!(
+		case.strings.resolve(entries[3].inner.name.inner),
+		Some("Slice")
+	);
+	assert!(matches!(
+		entries[3].inner.kind,
+		GenericBindingKind::TypeEquals(_)
+	));
+	assert_eq!(
+		entries[3].span.extract_str(source),
+		"Slice = heap::&[u8; 4]"
+	);
+
+	let Item::PackageInstance {
+		pub_at,
+		alias,
+		open_brace: Some(_),
+		arguments: empty_args,
+		..
+	} = *case.item(1)
+	else {
+		panic!("expected empty-block package instance")
+	};
+	assert!(pub_at.is_some());
+	assert!(case.item(1).ends_in_brace());
+	assert_eq!(case.strings.resolve(alias.inner), Some("empty"));
+	assert!(empty_args.is_empty());
+
+	assert!(matches!(case.item(2), Item::Function { .. }));
+}
+
+#[test]
+fn test_package_instance_named_args_error_recovery() {
+	// Missing alias still parses the argument block.
+	let missing_alias = TestCase::new("package \"alloc\" { M = heap }");
+	missing_alias
+		.diagnostics()
+		.assert_codes(&[DiagnosticCode::MissingPackageAlias]);
+	let Item::PackageInstance {
+		open_brace: Some(_),
+		arguments,
+		..
+	} = *missing_alias.item(0)
+	else {
+		panic!("expected package instance with recovered arguments");
+	};
+	assert_eq!(missing_alias.ast.list(arguments).len(), 1);
+
+	// Incomplete entries are preserved with error nodes so completion still
+	// sees the names.
+	let incomplete = TestCase::new(indoc! {"
+        package \"alloc\" as alloc {
+            M,
+            N =,
+            const,
+            const CAP,
+            const MAX =,
+        }
+    "});
+	assert!(!incomplete.diagnostics.is_empty());
+	let Item::PackageInstance {
+		open_brace: Some(_),
+		arguments,
+		..
+	} = *incomplete.item(0)
+	else {
+		panic!("expected package instance");
+	};
+	let args = incomplete.ast.list(arguments);
+	assert_eq!(args.len(), 5);
+	assert_eq!(incomplete.strings.resolve(args[0].name.inner), Some("M"));
+	assert!(matches!(
+		args[0].kind,
+		GenericBindingKind::TypeEquals(ty) if matches!(incomplete.ast.ty(ty), TypeExpression::Error)
+	));
+	assert_eq!(incomplete.strings.resolve(args[1].name.inner), Some("N"));
+	assert!(matches!(
+		args[1].kind,
+		GenericBindingKind::TypeEquals(ty) if matches!(incomplete.ast.ty(ty), TypeExpression::Error)
+	));
+	assert_eq!(args[2].name.inner, Keyword::Error.symbol());
+	assert!(matches!(
+		args[2].kind,
+		GenericBindingKind::ConstType(ty) if matches!(incomplete.ast.ty(ty), TypeExpression::Error)
+	));
+	assert_eq!(incomplete.strings.resolve(args[3].name.inner), Some("CAP"));
+	assert!(matches!(
+		args[3].kind,
+		GenericBindingKind::ConstType(ty) if matches!(incomplete.ast.ty(ty), TypeExpression::Error)
+	));
+	assert_eq!(incomplete.strings.resolve(args[4].name.inner), Some("MAX"));
+	assert!(matches!(
+		args[4].kind,
+		GenericBindingKind::ConstEquals(c) if matches!(incomplete.ast.constant(c), ConstArgument::Error)
+	));
+
+	// `:` is syntactically valid in the unified binding grammar (rejected
+	// semantically in TIR for package instances), so both entries parse cleanly.
+	let with_bound = TestCase::new(
+		"package \"alloc\" as alloc { M: Memory, const CAP = 8 }",
+	);
+	with_bound.diagnostics().assert_none();
+	let Item::PackageInstance {
+		open_brace: Some(_),
+		arguments,
+		..
+	} = *with_bound.item(0)
+	else {
+		panic!("expected package instance");
+	};
+	let args = with_bound.ast.list(arguments);
+	assert_eq!(args.len(), 2);
+	assert!(matches!(args[0].kind, GenericBindingKind::TypeBound(_)));
+	assert!(matches!(args[1].kind, GenericBindingKind::ConstEquals(_)));
+
+	// Unclosed `{` reports unclosed delimiter.
+	let unclosed = TestCase::new("package \"alloc\" as alloc { M = heap");
+	unclosed
+		.diagnostics()
+		.assert_codes(&[DiagnosticCode::UnclosedDelimiter]);
+}
+
+#[test]
+fn generic_binding_supports_combined_constraint_and_value() {
+	let case = TestCase::new(
+		"func f<M: Memory where { Size: UnsignedInt = u32, const ALIGN: u32 = 8 }>() {}",
+	);
+	case.diagnostics().assert_none();
+	let Item::Function { signature, .. } = case.item(0) else {
+		panic!("expected function");
+	};
+	let sig = case.ast.signature(*signature);
+	let GenericParam::Type {
+		bounds: Some(bound),
+		..
+	} = case.ast.list(sig.generic_params)[0]
+	else {
+		panic!("expected bounded type param");
+	};
+	let BoundExpression::WithBindings { bindings, .. } = case.ast.bound(bound)
+	else {
+		panic!("expected WithBindings");
+	};
+	let entries = case.ast.list(bindings);
+	assert_eq!(entries.len(), 2);
+	assert!(matches!(
+		entries[0].kind,
+		GenericBindingKind::TypeBoundEquals(_, _)
+	));
+	assert!(matches!(
+		entries[1].kind,
+		GenericBindingKind::ConstTypeEquals(_, _)
+	));
 }
 
 /// A package instance is an item like any other, so it is not limited to the
@@ -2985,7 +3296,7 @@ fn a_type_parameter_and_a_binding_span_what_is_written() {
 	else {
 		panic!("expected a bound with bindings")
 	};
-	assert_eq!(text(case.ast.list(bindings)[0].span), "Size = u32");
+	assert_eq!(text(case.ast.spans(bindings)[0]), "Size = u32");
 }
 
 #[test]
@@ -3057,9 +3368,9 @@ fn a_type_path_takes_constant_arguments() {
 	assert!(matches!(
 		case.ast.list(segments[0].type_args),
 		&[
-			TypeArgument::Type(_),
-			TypeArgument::Const(path),
-			TypeArgument::Const(literal),
+			GenericArgument::Type(_),
+			GenericArgument::Const(path),
+			GenericArgument::Const(literal),
 		] if matches!(case.ast.constant(path), ConstArgument::Path(_))
 			&& matches!(
 				case.ast.constant(literal),
@@ -3137,7 +3448,7 @@ fn a_constant_path_may_start_from_a_bracketed_type() {
 	};
 	assert!(matches!(
 		case.ast.list(case.ast.list(segments)[0].type_args),
-		&[TypeArgument::Const(constant)]
+		&[GenericArgument::Const(constant)]
 			if matches!(
 				case.ast.constant(constant),
 				ConstArgument::QualifiedPath { .. }
@@ -3479,7 +3790,7 @@ fn test_generic_application_type_args() {
 	for &argument in type_args {
 		assert!(matches!(
 			argument,
-			TypeArgument::Type(ty)
+			GenericArgument::Type(ty)
 				if matches!(case.ast.ty(ty), TypeExpression::Path(_))
 		));
 	}
@@ -3565,13 +3876,10 @@ fn a_constant_binding_is_marked_const() {
 			case.ast.list(bindings)[0].kind
 		})
 		.collect();
-	assert!(matches!(
-		kinds[0],
-		AssocBindingKind::ConstRepresentable { .. }
-	));
+	assert!(matches!(kinds[0], GenericBindingKind::ConstType(_)));
 	assert!(matches!(
 		kinds[1],
-		AssocBindingKind::ConstEquals { value, .. }
+		GenericBindingKind::ConstEquals(value)
 			if matches!(case.ast.constant(value), ConstArgument::Literal(_))
 	));
 }
@@ -3747,7 +4055,7 @@ fn a_missing_bound_keeps_its_owner_and_spans_the_gap() {
 				if let BoundExpression::WithBindings { bindings, .. } =
 					case.ast.bound(bound)
 				{
-					let AssocBindingKind::Bound(bound) =
+					let GenericBindingKind::TypeBound(bound) =
 						case.ast.list(bindings)[0].kind
 					else {
 						panic!("expected an associated bound")
@@ -3812,8 +4120,8 @@ fn a_binding_with_nothing_after_its_name_or_its_eq_keeps_the_bound() {
 		};
 		assert_eq!(source.as_bytes()[usize::from(open_brace)], b'{');
 		let first = case.ast.list(bindings)[0];
-		let (AssocBindingKind::Equals(ty)
-		| AssocBindingKind::ConstRepresentable { ty, .. }) = first.kind
+		let (GenericBindingKind::TypeEquals(ty)
+		| GenericBindingKind::ConstType(ty)) = first.kind
 		else {
 			panic!("expected a type entry in {source:?}")
 		};
@@ -4745,7 +5053,7 @@ fn a_type_argument_list_may_open_with_a_qualified_type() {
 		panic!("expected one segment, got {}", segments.len())
 	};
 	assert_eq!(case.name(segment.ident.inner), "Is");
-	let &[TypeArgument::Type(first), TypeArgument::Type(_)] =
+	let &[GenericArgument::Type(first), GenericArgument::Type(_)] =
 		case.ast.list(segment.type_args)
 	else {
 		panic!("expected two type arguments, got {:?}", segment.type_args)

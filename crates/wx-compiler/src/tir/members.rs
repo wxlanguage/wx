@@ -39,7 +39,7 @@ use super::solver::{
 };
 use super::types::{
 	GenericFrameIdx, GenericFrameOwner, ImplArgs, Projection, Substitution,
-	Type, TypeIndex, TypeInterner,
+	Type, TypeIndex, TypeInterner, TypeList,
 };
 
 /// What type-relative member applicability found.
@@ -276,50 +276,62 @@ pub(super) enum ResolvedFunction {
 	/// with `[Self, own...]`.
 	Instance {
 		function: FunctionIdx,
-		args: Box<[TypeIndex]>,
+		args: SmallVec<[TypeIndex; 4]>,
 	},
 	/// `Call::call` of a function item: the item's function with its own
 	/// arguments, called with the `Args` value as its parameters.
 	Item {
 		function: FunctionIdx,
-		args: Box<[TypeIndex]>,
+		args: SmallVec<[TypeIndex; 4]>,
 	},
 	/// A function the compiler supplies for `Self` (`Call` of a function
 	/// reference, a slice's or an array's `len` and `as_ref`;
 	/// `IntrinsicDefs::supplies`). No function provides it.
-	Builtin,
+	Builtin { args: SmallVec<[TypeIndex; 4]> },
 	/// A trait's declaration whose `Self` is not known here.
 	Abstract,
 }
 
 impl Semantics {
 	/// What `function` with `args` runs, as `resolve_constant` is for a
-	/// constant: itself, or, for a trait's declaration (`args` is `[Self,
-	/// own...]`), what the impl its `Self` selects provides.
+	/// constant: itself, or, for a trait's declaration (`args` is
+	/// `[trait_pkg_args..., Self, own...]`), what the impl its `Self` selects
+	/// provides.
 	pub(super) fn resolve_function(
 		&mut self,
 		strings: &StringInterner,
 		function: FunctionIdx,
-		args: &[TypeIndex],
+		args: SmallVec<[TypeIndex; 4]>,
 	) -> Result<ResolvedFunction, SolverError> {
 		let MemberOwner::Trait(trait_index) =
 			self.decls.functions[usize::from(function)].owner
 		else {
-			return Ok(ResolvedFunction::Instance {
-				function,
-				args: args.into(),
-			});
+			return Ok(ResolvedFunction::Instance { function, args });
 		};
-		let receiver = args[0];
-		if self.types.has_param(receiver) {
+		let trait_pkg = self.decls.package_id(trait_index.loc(&self.decls));
+		let pkg_count = self
+			.generic_frames
+			.generic_count(self.package_frame(trait_pkg));
+		let trait_args_slice = &args[..pkg_count];
+		let receiver = args[pkg_count];
+		let own_args = &args[pkg_count + 1..];
+		if self.types.has_param(receiver)
+			|| trait_args_slice.iter().any(|&a| self.types.has_param(a))
+		{
 			return Ok(ResolvedFunction::Abstract);
 		}
+		let trait_args = if trait_args_slice.is_empty() {
+			TypeList::EMPTY
+		} else {
+			self.types.push_list(trait_args_slice)
+		};
 		Ok(
-			match self.find_trait_impl_query(
+			match self.find_applied_trait_impl_query(
 				strings,
 				AssumptionEnvIdx::ROOT,
 				receiver,
 				trait_index,
+				trait_args,
 			)? {
 				Some(TraitImplLookup::Concrete {
 					impl_index,
@@ -344,18 +356,15 @@ impl Semantics {
 					) {
 						TraitMemberSelection::Impl(
 							MemberKind::Function(own) | MemberKind::Method(own),
-						) => ResolvedFunction::Instance {
-							function: own,
-							args: impl_args
-								.iter()
-								.chain(&args[1..])
-								.copied()
-								.collect(),
-						},
-						_ => ResolvedFunction::Instance {
-							function,
-							args: args.into(),
-						},
+						) => {
+							let mut args = impl_args;
+							args.extend_from_slice(own_args);
+							ResolvedFunction::Instance {
+								function: own,
+								args,
+							}
+						}
+						_ => ResolvedFunction::Instance { function, args },
 					}
 				}
 				// What the compiler supplies has no function; a default is
@@ -367,12 +376,11 @@ impl Semantics {
 						.intrinsics
 						.supplies(trait_index, function) =>
 				{
-					ResolvedFunction::Builtin
+					ResolvedFunction::Builtin { args }
 				}
-				Some(TraitImplLookup::Builtin) => ResolvedFunction::Instance {
-					function,
-					args: args.into(),
-				},
+				Some(TraitImplLookup::Builtin) => {
+					ResolvedFunction::Instance { function, args }
+				}
 				Some(TraitImplLookup::Abstract) => ResolvedFunction::Abstract,
 				// The unmet bound was reported where the function is named.
 				None => return Err(SolverError::Poisoned),
@@ -579,6 +587,7 @@ impl Semantics {
 		Ok(kind)
 	}
 
+	#[allow(clippy::too_many_arguments)]
 	pub(super) fn resolve_trait_qualified_value(
 		&mut self,
 		strings: &StringInterner,
@@ -586,6 +595,7 @@ impl Semantics {
 		frame: GenericFrameIdx,
 		receiver: TypeIndex,
 		required_trait: TraitIdx,
+		trait_args: TypeList,
 		name: Spanned<SymbolU32>,
 		file_id: FileId,
 	) -> Result<ApplicableMember, ()> {
@@ -600,12 +610,13 @@ impl Semantics {
 			name,
 			file_id,
 		)?;
-		let found = self.find_trait_impl(
+		let found = self.find_applied_trait_impl(
 			strings,
 			obligations,
 			frame,
 			receiver,
 			required_trait,
+			trait_args,
 			file_id,
 			name.span,
 		)?;
@@ -672,23 +683,26 @@ impl Semantics {
 	/// check: it doesn't care whether that impl/bound actually provides
 	/// everything the trait requires, only whether one exists at all —
 	/// completeness is `check_trait_conformance`'s own, separate job.
-	pub(super) fn find_trait_impl(
+	#[allow(clippy::too_many_arguments)]
+	pub(super) fn find_applied_trait_impl(
 		&mut self,
 		strings: &StringInterner,
 		obligations: &mut Vec<TypeObligation>,
 		frame: GenericFrameIdx,
 		receiver: TypeIndex,
 		required_trait: TraitIdx,
+		trait_args: TypeList,
 		file_id: FileId,
 		span: TextSpan,
 	) -> Result<TraitImplLookup, ()> {
 		let reference = SourceSpan::new(file_id, span);
 		let normalized_env = self.normalize_env(strings, frame);
-		match self.find_trait_impl_query(
+		match self.find_applied_trait_impl_query(
 			strings,
 			normalized_env,
 			receiver,
 			required_trait,
+			trait_args,
 		) {
 			Ok(Some(found)) => Ok(found),
 			Ok(None) => {
@@ -1405,12 +1419,29 @@ impl Semantics {
 				DeclKind::Struct(index) => {
 					let params =
 						self.structs[usize::from(index)].generic_params;
-					let count = self.generic_frames.params(params).len();
-					self.types
-						.intern_struct(index, &vec![TypeIndex::INFER; count])
+					let own = self
+						.generic_frames
+						.own_frame(params, GenericFrameOwner::Struct(index));
+					let pkg_frame = self.generic_frames.package_frame(params);
+					let pkg_args = self.generic_frames.identity_args(pkg_frame);
+					let own_len = self.generic_frames.params(own).len();
+					let mut args = Vec::with_capacity(pkg_args.len() + own_len);
+					args.extend_from_slice(pkg_args);
+					args.resize(pkg_args.len() + own_len, TypeIndex::INFER);
+					self.types.intern_struct(index, &args)
 				}
 				DeclKind::Enum(enum_index) => {
-					self.types.intern_enum(enum_index, &[])
+					let pkg_frame =
+						self.package_frame(self.decls.package_id(loc));
+					let pkg_args =
+						self.generic_frames.identity_args(pkg_frame).to_vec();
+					self.types.intern_enum(enum_index, &pkg_args)
+				}
+				DeclKind::PackageType(param_index) => {
+					let decl =
+						&self.decls.package_params[usize::from(param_index)];
+					let frame = self.package_frame(decl.package);
+					self.generic_frames.param_types(frame)[decl.index as usize]
 				}
 				DeclKind::TypeAlias(index) => {
 					match self.decls.intrinsics.identity_of(index) {
@@ -1419,11 +1450,11 @@ impl Semantics {
 							let alias = self
 								.alias(index)
 								.expect("aliases resolve before bodies");
-							if !self
-								.generic_frames
-								.params(alias.generic_params)
-								.is_empty()
-							{
+							let own = self.generic_frames.own_frame(
+								alias.generic_params,
+								GenericFrameOwner::TypeAlias(index),
+							);
+							if !self.generic_frames.params(own).is_empty() {
 								return None;
 							}
 							alias.value.expect("a free alias has a value")
@@ -1915,7 +1946,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				// `current`, whatever impl `current` has.
 				MemberKind::Function(function)
 				| MemberKind::Method(function) => {
-					let own_args = self.member_function_type_args(
+					let mut type_args = self.member_function_type_args(
 						sema,
 						obligations,
 						scope,
@@ -1924,8 +1955,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 						segment,
 						infer_policy,
 					);
-					let mut type_args = vec![current];
-					type_args.extend_from_slice(&own_args);
+					type_args.insert(0, current);
 					sema.types.intern_function(function, &type_args)
 				}
 				MemberKind::Constant(_) => {
