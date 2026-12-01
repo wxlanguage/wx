@@ -1,21 +1,37 @@
 // args: prints each command-line argument on its own line, numbered from 0.
 // With no argument besides the program's name it prints a usage message to
 // standard error and fails.
-package "wasi" as wasi;
+package "wasi" as wasi { M = heap }
+
 package "fmt" as fmt;
-use wasi::{Fd, heap};
+use wasi::Fd;
+package "alloc" as alloc;
+
+#[memory_limits{ min_pages: 1 }]
+memory heap: u32;
 
 func main() {
-    local arena = wasi::arena();
+    local arena = alloc::BumpAllocator::<heap>::bootstrap(heap);
+    local scratch = wasi::IoScratch::new_in(arena);
     local digits = arena.allocate_slice_uninit::<u8>(fmt::DECIMAL_LEN);
-    local arguments = wasi::args(arena);
-    if (arguments.len() < 2) { wasi::panic(arena, "usage: args <word>...") };
+    local args = wasi::ArgsScratch::new_in(arena);
+    local sizes = args.sizes().or_exit();
+    local pointers = arena.allocate_slice_uninit::<u32>(sizes.count);
+    local text = arena.allocate_slice_uninit::<u8>(sizes.text_bytes);
+    local views = arena.allocate_slice_uninit::<heap::&[u8]>(sizes.count);
+    local arguments = args.read(pointers, text, views).or_exit();
+    if (arguments.len() < 2) {
+        _ = Fd::STDERR.write_all(scratch, "usage: args <word>...\n");
+        wasi::exit(1);
+    }
     loop (i: u32 = 0) {
         if (i == arguments.len()) { break };
-        Fd::STDOUT.write(arena, fmt::decimal::<heap>(digits, i));
-        Fd::STDOUT.write(arena, ": ");
-        Fd::STDOUT.write(arena, arguments[i]);
-        Fd::STDOUT.write(arena, "\n");
+        Fd::STDOUT
+            .write_all(scratch, fmt::decimal::<heap>(digits, i))
+            .or_exit();
+        Fd::STDOUT.write_all(scratch, ": ").or_exit();
+        Fd::STDOUT.write_all(scratch, arguments[i]).or_exit();
+        Fd::STDOUT.write_all(scratch, "\n").or_exit();
         continue i + 1;
     }
 }
