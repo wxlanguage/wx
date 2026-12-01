@@ -58,7 +58,7 @@ use super::intrinsics::Intrinsic;
 use super::literals::ConcreteType;
 use super::members::ResolvedFunction;
 use super::signatures::Semantics;
-use super::solver::{NormalizationDepth, RewriteFlags};
+use super::solver::{NormalizationDepth, RewriteMode};
 use super::types::Primitive;
 use super::types::{
 	GenericArgs, GenericFrameIdx, Substitution, Type, TypeIndex, TypeList,
@@ -862,7 +862,7 @@ impl<'a> Lowerer<'a> {
 			AssumptionEnvIdx::ROOT,
 			memory,
 			NormalizationDepth::Deep,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		) else {
 			unreachable!("a concrete memory type normalizes")
 		};
@@ -2271,7 +2271,7 @@ impl<'a> Lowerer<'a> {
 			AssumptionEnvIdx::ROOT,
 			ty,
 			NormalizationDepth::Deep,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		) {
 			Ok(ty) => Ok(ty),
 			Err(_) => {
@@ -9165,7 +9165,7 @@ mod tests {
 				p.*
 			}
 			func sizes() -> u32 {
-				size_of::<Pair, heap>() * 100 + align_of::<Pair, heap>()
+				<Pair as Sized>::SIZE * 100 + <Pair as Sized>::ALIGN
 			}
 			export {
 				grow as "grow",
@@ -10098,7 +10098,7 @@ mod tests {
 					env,
 					item,
 					NormalizationDepth::Deep,
-					RewriteFlags::ALL,
+					RewriteMode::TypesAndValues,
 				)
 				.unwrap();
 			let Ok(width) = sema.const_value(&strings, width) else {
@@ -10704,5 +10704,51 @@ mod tests {
 			.unwrap();
 		assert_eq!(on_val.call(&mut store, ()).unwrap(), 41);
 		assert_eq!(off_val.call(&mut store, ()).unwrap(), 0);
+	}
+
+	#[test]
+	fn sized_constants_in_consts_arrays_layout_and_raw_ptr() {
+		let source = r#"
+			memory heap: u32;
+			struct Pair(a: u8, b: u64);
+			const PAIR_BYTES: const_int = <Pair as Sized>::SIZE;
+			const PAIR_ALIGN: u32 = <Pair as Sized>::ALIGN;
+			const BUF: [u8; PAIR_BYTES] = [0; PAIR_BYTES];
+
+			func layout_check() -> u32 {
+				local l = Layout::<heap>::of::<Pair>();
+				local a = Layout::<heap>::array::<Pair>(3);
+				l.size() * 1000 + l.align() * 100 + a.size()
+			}
+			func raw_ptr_step() -> u32 {
+				local p = RawPtr::<heap, Pair>::from_addr(32);
+				p.add(2).sub(1).addr()
+			}
+			func buf_len() -> u32 {
+				local r: heap::&[u8; PAIR_BYTES] = BUF;
+				r.len() * 10 + PAIR_ALIGN
+			}
+			export {
+				layout_check as "layout_check",
+				raw_ptr_step as "raw_ptr_step",
+				buf_len as "buf_len",
+				heap as "heap",
+			}
+		"#;
+		each_policy(source, |store, instance, _| {
+			let call = |store: &mut wasmtime::Store<()>, name: &str| {
+				instance
+					.get_typed_func::<(), u32>(&mut *store, name)
+					.unwrap()
+					.call(&mut *store, ())
+					.unwrap()
+			};
+			// Pair: size 16, align 8; array(3): size 48
+			assert_eq!(call(store, "layout_check"), 16 * 1000 + 8 * 100 + 48);
+			// 32 + 2*16 - 1*16 = 48
+			assert_eq!(call(store, "raw_ptr_step"), 48);
+			// BUF len = 16, PAIR_ALIGN = 8
+			assert_eq!(call(store, "buf_len"), 16 * 10 + 8);
+		});
 	}
 }

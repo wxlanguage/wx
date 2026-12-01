@@ -19,12 +19,12 @@ use string_interner::symbol::SymbolU32;
 
 use super::clauses::{AssumptionEnvIdx, PublishedClauses};
 use super::decls::{AliasIdx, BindingKey, ConstIdx, TraitIdx};
-use super::eval::ResolvedConstant;
+use super::eval::{EvaluatedConst, ResolvedConstant};
 use super::literals::{ExactValue, RepresentMiss, Represented, UntypedValue};
 use super::members::report_type_does_not_implement_trait;
 use super::signatures::Semantics;
 use super::solver::{
-	Definition, ImplMember, NormalizationDepth, ProjectionCycle, RewriteFlags,
+	Definition, ImplMember, NormalizationDepth, ProjectionCycle, RewriteMode,
 	SolverError, Verdict,
 };
 use super::types::{
@@ -225,14 +225,14 @@ impl Semantics {
 						env,
 						ty,
 						NormalizationDepth::Deep,
-						RewriteFlags::ALL,
+						RewriteMode::TypesAndValues,
 					)?;
 					let self_type = self.normalize(
 						strings,
 						env,
 						self_type,
 						NormalizationDepth::Deep,
-						RewriteFlags::ALL,
+						RewriteMode::TypesAndValues,
 					)?;
 					Ok((ty, self_type))
 				})();
@@ -342,7 +342,7 @@ impl Semantics {
 					env,
 					ty,
 					NormalizationDepth::Deep,
-					RewriteFlags::ALL,
+					RewriteMode::TypesAndValues,
 				) {
 					Ok(_) => Ok(()),
 					Err(SolverError::Cycle(cycle)) => {
@@ -675,7 +675,7 @@ impl Semantics {
 			assumption_context,
 			size,
 			NormalizationDepth::Deep,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		)?;
 		if size == TypeIndex::ERROR {
 			return Ok(());
@@ -771,7 +771,7 @@ impl Semantics {
 					assumption_context,
 					length,
 					NormalizationDepth::Deep,
-					RewriteFlags::ALL,
+					RewriteMode::TypesAndValues,
 				)
 				.ok()?,
 		};
@@ -820,14 +820,19 @@ impl Semantics {
 		if !ty.is_integer() {
 			return None;
 		}
-		let ResolvedConstant::Instance(instance) =
-			self.resolve_constant(strings, constant, args).ok()?
+		let ResolvedConstant::Instance(instance) = self
+			.resolve_constant(strings, assumption_context, constant, args)
+			.ok()?
 		else {
 			return None;
 		};
 		match self.instance_value(strings, instance, None).ok()? {
-			[scalar] => scalar.exact_integer(),
-			_ => None,
+			EvaluatedConst::Scalars(scalars) => match &scalars[..] {
+				[scalar] => scalar.exact_integer(),
+				_ => None,
+			},
+			EvaluatedConst::Int(value) => Some(*value),
+			EvaluatedConst::Float(_) => None,
 		}
 	}
 
@@ -916,7 +921,7 @@ impl Semantics {
 				env,
 				ty,
 				NormalizationDepth::Deep,
-				RewriteFlags::ALL,
+				RewriteMode::TypesAndValues,
 			);
 		}
 		let ty = self.types.substitute(
@@ -932,7 +937,7 @@ impl Semantics {
 			assumption_context,
 			ty,
 			NormalizationDepth::Deep,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		)
 	}
 
@@ -1005,7 +1010,7 @@ impl Semantics {
 			assumption_context,
 			expected,
 			NormalizationDepth::Deep,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		)?;
 		if found == expected
 			|| found == TypeIndex::ERROR

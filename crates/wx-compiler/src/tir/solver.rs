@@ -224,7 +224,7 @@ mod tests {
 					AssumptionEnvIdx::ROOT,
 					list,
 					NormalizationDepth::Deep,
-					RewriteFlags::EQUALITIES | RewriteFlags::DEFINITIONS,
+					RewriteMode::Types,
 				),
 				Ok(None)
 			);
@@ -234,7 +234,7 @@ mod tests {
 					AssumptionEnvIdx::ROOT,
 					list,
 					NormalizationDepth::Deep,
-					RewriteFlags::ALL,
+					RewriteMode::TypesAndValues,
 				)
 				.unwrap()
 				.expect("a named constant changed");
@@ -267,7 +267,7 @@ mod tests {
 				AssumptionEnvIdx::ROOT,
 				list,
 				NormalizationDepth::Deep,
-				RewriteFlags::ALL,
+				RewriteMode::TypesAndValues,
 			)
 			.unwrap()
 			.unwrap();
@@ -802,7 +802,7 @@ impl Semantics {
 			normalized_env,
 			value,
 			NormalizationDepth::Deep,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		);
 		let Some(SolverFrame::Judgement { outer_budget, .. }) =
 			self.solver.state.frames.pop()
@@ -972,7 +972,7 @@ pub(super) struct Normalization {
 	env: AssumptionEnvIdx,
 	pub(super) ty: TypeIndex,
 	depth: NormalizationDepth,
-	facts: RewriteFlags,
+	facts: RewriteMode,
 }
 
 impl Normalization {
@@ -985,7 +985,7 @@ impl Normalization {
 		env: AssumptionEnvIdx,
 		ty: TypeIndex,
 		depth: NormalizationDepth,
-		facts: RewriteFlags,
+		facts: RewriteMode,
 	) -> Self {
 		let env = if types.has_param(ty) {
 			env
@@ -1028,41 +1028,16 @@ pub(super) enum NormalizationDepth {
 	Deep,
 }
 
-/// The facts that may rewrite a type, each a source of answers of its own.
-/// They are part of a request's identity: the same type under other facts can
-/// mean something else.
+/// Whether normalization also evaluates constant references in types.
+/// Equalities and impl definitions are always applied. Part of a request's
+/// identity: the same type with and without constant evaluation can differ.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct RewriteFlags(u8);
-
-impl std::ops::BitOr for RewriteFlags {
-	type Output = Self;
-
-	fn bitor(self, other: Self) -> Self {
-		self.union(other)
-	}
-}
-
-impl RewriteFlags {
-	/// Equalities written in bounds. Comparing evidence for a trait reads only
-	/// these: it must not select the impl being proved.
-	pub(super) const EQUALITIES: Self = Self(1 << 0);
-	/// The impl's definition, when no equality applies.
-	pub(super) const DEFINITIONS: Self = Self(1 << 1);
-	/// The value of a constant named in a type. Without it a `Const` stays as
-	/// written, whether or not it can be evaluated.
-	pub(super) const VALUES: Self = Self(1 << 2);
-	/// Every source: what a request that is not comparing evidence reads.
-	pub(super) const ALL: Self = Self::EQUALITIES
-		.union(Self::DEFINITIONS)
-		.union(Self::VALUES);
-
-	pub(super) const fn union(self, other: Self) -> Self {
-		Self(self.0 | other.0)
-	}
-
-	pub(super) fn contains(self, other: Self) -> bool {
-		self.0 & other.0 == other.0
-	}
+pub(super) enum RewriteMode {
+	/// Evaluate constant references (`ConstRef` -> `Value`).
+	TypesAndValues,
+	/// Leave constant references as written, whether or not they can be
+	/// evaluated.
+	Types,
 }
 
 /// What the assumptions in scope say a projection equals. Unfinished facts are
@@ -1275,7 +1250,7 @@ impl Semantics {
 		assumption_context: AssumptionEnvIdx,
 		ty: TypeIndex,
 		depth: NormalizationDepth,
-		facts: RewriteFlags,
+		facts: RewriteMode,
 	) -> Result<TypeIndex, SolverError> {
 		// Nothing to reduce: no frame is opened or read, and no budget spent,
 		// since a type without a projection cannot loop.
@@ -1347,7 +1322,7 @@ impl Semantics {
 		assumption_context: AssumptionEnvIdx,
 		ty: TypeIndex,
 		depth: NormalizationDepth,
-		facts: RewriteFlags,
+		facts: RewriteMode,
 	) -> Result<TypeIndex, SolverError> {
 		if let Some(blocked) = self.solver.state.blocked_at {
 			// Unwinding to `blocked`: the answer is only a way out.
@@ -1405,7 +1380,7 @@ impl Semantics {
 		constant: ConstIdx,
 		type_args: TypeList,
 		depth: NormalizationDepth,
-		facts: RewriteFlags,
+		facts: RewriteMode,
 	) -> Result<TypeIndex, SolverError> {
 		let mut args = self.types.list(type_args).to_vec();
 		for item in args.iter_mut() {
@@ -1417,13 +1392,19 @@ impl Semantics {
 				facts,
 			)?;
 		}
-		if !facts.contains(RewriteFlags::VALUES) {
+		if facts == RewriteMode::Types {
 			return Ok(self.types.intern_const_ref(constant, &args));
 		}
-		let value = match self.resolve_constant(strings, constant, &args)? {
+		let value = match self.resolve_constant(
+			strings,
+			assumption_context,
+			constant,
+			&args,
+		)? {
 			ResolvedConstant::Instance(instance) => {
 				self.instance_bits(strings, instance)
 			}
+			ResolvedConstant::Exact(value) => u64::try_from(value).ok(),
 			ResolvedConstant::Length(length) => {
 				return self.normalize(
 					strings,
@@ -1453,7 +1434,7 @@ impl Semantics {
 		assumption_context: AssumptionEnvIdx,
 		projection: TypeIndex,
 		depth: NormalizationDepth,
-		facts: RewriteFlags,
+		facts: RewriteMode,
 	) -> Result<TypeIndex, SolverError> {
 		let normalization = Normalization::new(
 			&self.types,
@@ -1495,7 +1476,7 @@ impl Semantics {
 		assumption_context: AssumptionEnvIdx,
 		projection: TypeIndex,
 		depth: NormalizationDepth,
-		facts: RewriteFlags,
+		facts: RewriteMode,
 	) -> Result<TypeIndex, SolverError> {
 		let Some(Projection {
 			declaration: assoc_type_index,
@@ -1573,9 +1554,6 @@ impl Semantics {
 				}
 				EqualityLookup::Absent | EqualityLookup::Ambiguous => {}
 			}
-		}
-		if !facts.contains(RewriteFlags::DEFINITIONS) {
-			return Ok(projection);
 		}
 		self.project_value(
 			strings,
@@ -1748,7 +1726,7 @@ impl Semantics {
 		projection: TypeIndex,
 		value: TypeIndex,
 		depth: NormalizationDepth,
-		facts: RewriteFlags,
+		facts: RewriteMode,
 	) -> Result<TypeIndex, SolverError> {
 		if value == projection {
 			return Ok(projection);
@@ -1768,7 +1746,7 @@ impl Semantics {
 		assumption_context: AssumptionEnvIdx,
 		list: TypeList,
 		depth: NormalizationDepth,
-		facts: RewriteFlags,
+		facts: RewriteMode,
 	) -> Result<Option<SmallVec<[TypeIndex; 4]>>, SolverError> {
 		let mut normalized: Option<SmallVec<[TypeIndex; 4]>> = None;
 		for index in 0..list.len() {
@@ -1797,7 +1775,7 @@ impl Semantics {
 		assumption_context: AssumptionEnvIdx,
 		ty: TypeIndex,
 		depth: NormalizationDepth,
-		facts: RewriteFlags,
+		facts: RewriteMode,
 	) -> Result<TypeIndex, SolverError> {
 		let rebuilt = match *self.types.resolve(ty) {
 			Type::Tuple { elements } => {
@@ -2031,6 +2009,12 @@ impl Semantics {
 				Err(error) => Err(error),
 			};
 		}
+		// Every type is `Sized` by its linear-memory layout, whatever impls exist.
+		if Some(required_trait) == self.decls.intrinsics.sized {
+			return Ok(self
+				.is_sized(strings, assumption_context, receiver)?
+				.then_some(TraitImplLookup::Builtin));
+		}
 		// Only an abstract type takes a trait from assumptions. Any other type
 		// has the trait exactly when its impl says so: there is one impl per
 		// trait and constructor, so a local assumption cannot make it hold, only
@@ -2053,7 +2037,7 @@ impl Semantics {
 			assumption_context,
 			receiver,
 			NormalizationDepth::Shallow,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		)?;
 		if normalized == TypeIndex::ERROR {
 			return Err(SolverError::Poisoned);
@@ -2123,7 +2107,7 @@ impl Semantics {
 			assumption_context,
 			projection,
 			NormalizationDepth::Deep,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		)
 	}
 
@@ -2286,7 +2270,7 @@ impl Semantics {
 				assumption_context,
 				repr,
 				NormalizationDepth::Deep,
-				RewriteFlags::ALL,
+				RewriteMode::TypesAndValues,
 			)?;
 			let start = elements.len();
 			if !self.splice_repr(value, &mut elements) {
@@ -2444,7 +2428,7 @@ impl Semantics {
 			assumption_context,
 			memory,
 			NormalizationDepth::Shallow,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		)?;
 		let size = match *self.types.resolve(memory) {
 			Type::Memory {
@@ -2476,7 +2460,7 @@ impl Semantics {
 			assumption_context,
 			projection,
 			NormalizationDepth::Deep,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		)
 	}
 
@@ -2533,9 +2517,77 @@ impl Semantics {
 		}
 	}
 
+	/// Whether `ty` has a compile-time-known layout in linear memory (`Sized`).
+	/// `Ok(true)` for primitives, pointers, enums, zero-sized items, arrays of
+	/// `Sized` elements, structs and tuples whose fields are all `Sized`, and
+	/// abstract types assumed `Sized`. `Ok(false)` for slices, function
+	/// references, unassumed abstract types, and aggregates containing one.
+	/// `Err(SolverError::Poisoned)` for error or infinite types.
+	pub(super) fn is_sized(
+		&mut self,
+		strings: &StringInterner,
+		assumption_context: AssumptionEnvIdx,
+		ty: TypeIndex,
+	) -> Result<bool, SolverError> {
+		let ty = self.finite(strings, assumption_context, ty)?;
+		self.finite_is_sized(strings, ty)
+	}
+
+	fn finite_is_sized(
+		&mut self,
+		strings: &StringInterner,
+		ty: FiniteType,
+	) -> Result<bool, SolverError> {
+		let ty =
+			self.normalize_finite(strings, ty, NormalizationDepth::Shallow)?;
+		let env = ty.env();
+		match *self.types.resolve(ty.ty()) {
+			Type::Error
+			| Type::Infer
+			| Type::ConstInt
+			| Type::ConstFloat
+			| Type::ConstChar
+			| Type::Value { .. }
+			| Type::ConstRef { .. } => Err(SolverError::Poisoned),
+			Type::Never
+			| Type::Function { .. }
+			| Type::Memory { .. }
+			| Type::Global { .. }
+			| Type::U8
+			| Type::I8
+			| Type::U16
+			| Type::I16
+			| Type::U32
+			| Type::I32
+			| Type::U64
+			| Type::I64
+			| Type::F32
+			| Type::F64
+			| Type::Enum { .. }
+			| Type::Pointer { .. } => Ok(true),
+			Type::Funcref | Type::TypedFuncref { .. } | Type::Slice { .. } => {
+				Ok(false)
+			}
+			Type::Array { .. } | Type::Tuple { .. } | Type::Struct { .. } => {
+				for part in self.parts(ty) {
+					if !self.finite_is_sized(strings, part)? {
+						return Ok(false);
+					}
+				}
+				Ok(true)
+			}
+			Type::GenericParam { .. } | Type::Alias { .. } => {
+				let Some(sized) = self.decls.intrinsics.sized else {
+					return Ok(false);
+				};
+				self.assumes(env, ty.ty(), sized)
+			}
+		}
+	}
+
 	/// The builtin reduction, called with a metadata projection on the solver
 	/// stack. A slice adds its length to its element's metadata; an abstract
-	/// pointee is thin only when assumed `StackValue` or `Array`.
+	/// pointee is thin only when assumed `Sized`.
 	fn compute_pointer_metadata(
 		&mut self,
 		strings: &StringInterner,
@@ -2543,7 +2595,7 @@ impl Semantics {
 		pointee: TypeIndex,
 		memory: TypeIndex,
 		size: TypeIndex,
-		facts: RewriteFlags,
+		facts: RewriteMode,
 	) -> Result<Option<TypeIndex>, SolverError> {
 		// Keep looping equalities rigid. Shallow reduction would unfold
 		// `T::Item = [T::Item]` once per element and start the loop afresh.
@@ -2575,15 +2627,10 @@ impl Semantics {
 				}))
 			}
 			Type::GenericParam { .. } | Type::Alias { .. } => {
-				let intrinsics = &self.decls.intrinsics;
-				let (Some(stack_value), Some(array)) =
-					(intrinsics.stack_value, intrinsics.array)
-				else {
+				let Some(sized) = self.decls.intrinsics.sized else {
 					return Ok(Some(TypeIndex::UNIT));
 				};
-				if self.assumes(assumption_context, pointee, stack_value)?
-					|| self.assumes(assumption_context, pointee, array)?
-				{
+				if self.assumes(assumption_context, pointee, sized)? {
 					Ok(Some(TypeIndex::UNIT))
 				} else {
 					Ok(None)
@@ -2595,7 +2642,7 @@ impl Semantics {
 
 	/// Whether the facts in scope prove `ty: required` (`states_trait`);
 	/// `Pending` while a table they come from is unfinished.
-	fn assumes(
+	pub(super) fn assumes(
 		&self,
 		assumption_context: AssumptionEnvIdx,
 		ty: TypeIndex,
@@ -2758,7 +2805,7 @@ impl Semantics {
 			assumption_context,
 			receiver,
 			NormalizationDepth::Deep,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		)?;
 		let mut args = ImplArgs::from_elem(
 			TypeIndex::INFER,
@@ -2792,7 +2839,7 @@ impl Semantics {
 					assumption_context,
 					actual,
 					NormalizationDepth::Deep,
-					RewriteFlags::ALL,
+					RewriteMode::TypesAndValues,
 				)?;
 				if self
 					.types
@@ -3038,7 +3085,7 @@ impl Semantics {
 					assumption_context,
 					stated,
 					NormalizationDepth::Deep,
-					RewriteFlags::ALL,
+					RewriteMode::TypesAndValues,
 				)?
 			} else {
 				stated
@@ -3129,14 +3176,14 @@ impl Semantics {
 						assumption_context,
 						projection,
 						NormalizationDepth::Deep,
-						RewriteFlags::ALL,
+						RewriteMode::TypesAndValues,
 					)?;
 					let expected = self.normalize(
 						strings,
 						assumption_context,
 						required,
 						NormalizationDepth::Deep,
-						RewriteFlags::ALL,
+						RewriteMode::TypesAndValues,
 					)?;
 					if found == expected
 						|| found == TypeIndex::ERROR
@@ -3187,7 +3234,7 @@ impl Semantics {
 						assumption_context,
 						stated,
 						NormalizationDepth::Deep,
-						RewriteFlags::ALL,
+						RewriteMode::TypesAndValues,
 					)?;
 					let ty = self.types.substitute(
 						clause.ty,
@@ -3202,7 +3249,7 @@ impl Semantics {
 						assumption_context,
 						ty,
 						NormalizationDepth::Deep,
-						RewriteFlags::ALL,
+						RewriteMode::TypesAndValues,
 					)?;
 					if subject == TypeIndex::ERROR || ty == TypeIndex::ERROR {
 						continue;
@@ -3375,7 +3422,7 @@ impl Semantics {
 			assumption_context,
 			ty,
 			NormalizationDepth::Shallow,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		);
 		self.settle(strings, result, ty, site)
 	}
@@ -3393,7 +3440,7 @@ impl Semantics {
 			assumption_context,
 			ty,
 			NormalizationDepth::Deep,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		);
 		self.settle(strings, result, ty, site)
 	}

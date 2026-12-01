@@ -11,7 +11,7 @@ use smallvec::SmallVec;
 use super::clauses::AssumptionEnvIdx;
 use super::decls::{FieldIdx, StructIdx};
 use super::signatures::Semantics;
-use super::solver::{NormalizationDepth, RewriteFlags, SolverError};
+use super::solver::{NormalizationDepth, RewriteMode, SolverError};
 use super::types::{ImplArgs, Substitution, Type, TypeIndex};
 use crate::ast::StringInterner;
 use crate::diagnostics::{DiagnosticCode, SourceSpan};
@@ -219,8 +219,13 @@ impl Semantics {
 		ty: FiniteType,
 		depth: NormalizationDepth,
 	) -> Result<FiniteType, SolverError> {
-		let normalized =
-			self.normalize(strings, ty.env, ty.ty, depth, RewriteFlags::ALL)?;
+		let normalized = self.normalize(
+			strings,
+			ty.env,
+			ty.ty,
+			depth,
+			RewriteMode::TypesAndValues,
+		)?;
 		Ok(FiniteType {
 			env: ty.env,
 			ty: normalized,
@@ -554,7 +559,7 @@ impl Semantics {
 			env,
 			ty,
 			NormalizationDepth::Deep,
-			RewriteFlags::EQUALITIES | RewriteFlags::DEFINITIONS,
+			RewriteMode::Types,
 		) {
 			Ok(normalized) if normalized != ty => Ok(Some(normalized)),
 			Ok(_) => Ok(None),

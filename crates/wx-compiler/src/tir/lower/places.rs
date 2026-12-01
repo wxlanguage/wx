@@ -114,6 +114,14 @@ impl Lowerer<'_> {
 					// Checking reported a failure on this type.
 					Err(_) => return Err(()),
 				};
+				let Ok(offset) = u32::try_from(offset) else {
+					self.unsupported(
+						state.file_id,
+						data.span,
+						"a field offset wider than u32",
+					)?;
+					unreachable!()
+				};
 				Ok(Address {
 					offset: address.offset + offset,
 					..address
@@ -245,7 +253,7 @@ impl Lowerer<'_> {
 					_ => {
 						let stride = state.push(
 							mir::ExprKind::Int {
-								value: i64::from(stride),
+								value: stride.cast_signed(),
 							},
 							size_ty,
 						);
@@ -453,6 +461,8 @@ impl Lowerer<'_> {
 			.map(|(at, &ty)| {
 				let pointer = self.read_address(state, read);
 				let (primitive, offset) = layouts.scalar(value.form, at);
+				let offset = u32::try_from(offset)
+					.expect("a stack value's scalar offset fits u32");
 				state.push(
 					mir::ExprKind::PointerLoad {
 						pointer,
@@ -493,6 +503,8 @@ impl Lowerer<'_> {
 				let ty = state.locals[usize::from(local)].ty;
 				let scalar = state.push(mir::ExprKind::LocalGet { local }, ty);
 				let (primitive, offset) = layouts.scalar(value.form, at);
+				let offset = u32::try_from(offset)
+					.expect("a stack value's scalar offset fits u32");
 				state.push(
 					mir::ExprKind::PointerStore {
 						pointer,

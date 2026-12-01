@@ -68,7 +68,7 @@ use super::resolutions::{Reference, Site};
 use super::signatures::{
 	InferPolicy, LexicalScope, Semantics, SemanticsBuilder,
 };
-use super::solver::{NormalizationDepth, RewriteFlags, SolverError};
+use super::solver::{NormalizationDepth, RewriteMode, SolverError};
 use super::types::{
 	GenericArgs, GenericFrameIdx, GenericFrameOwner, ImplKind, ParamKind,
 	Substitution, Type, TypeIndex,
@@ -203,7 +203,7 @@ impl<'a> BodyContext<'a> {
 			scope,
 			ty,
 			NormalizationDepth::Deep,
-			RewriteFlags::EQUALITIES | RewriteFlags::DEFINITIONS,
+			RewriteMode::Types,
 		) {
 			Ok(normalized) => normalized,
 			Err(_) => ty,
@@ -216,7 +216,7 @@ impl<'a> BodyContext<'a> {
 	fn normalize_at(
 		&mut self,
 		ty: TypeIndex,
-		facts: RewriteFlags,
+		facts: RewriteMode,
 		site: TextSpan,
 	) -> Result<TypeIndex, ()> {
 		let site = SourceSpan::new(self.scope.file_id, site);
@@ -256,7 +256,7 @@ impl<'a> BodyContext<'a> {
 		&mut self,
 		expected: TypeIndex,
 		actual: TypeIndex,
-		facts: RewriteFlags,
+		facts: RewriteMode,
 		site: TextSpan,
 	) -> Result<TypeEquality, ()> {
 		if self.fits(expected, actual) {
@@ -271,7 +271,7 @@ impl<'a> BodyContext<'a> {
 		let actual = self.normalize_at(actual, facts, site)?;
 		Ok(if self.fits(expected, actual) {
 			TypeEquality::Equal
-		} else if !facts.contains(RewriteFlags::VALUES)
+		} else if facts == RewriteMode::Types
 			&& (self.sema.types.has_const_ref(expected)
 				|| self.sema.types.has_const_ref(actual))
 		{
@@ -612,7 +612,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		match self.context().equality(
 			expected,
 			actual,
-			RewriteFlags::EQUALITIES | RewriteFlags::DEFINITIONS,
+			RewriteMode::Types,
 			span,
 		) {
 			Ok(TypeEquality::Equal) => {}
@@ -3059,7 +3059,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		match self.context().equality(
 			parts.of,
 			actual,
-			RewriteFlags::EQUALITIES | RewriteFlags::DEFINITIONS,
+			RewriteMode::Types,
 			span,
 		) {
 			Ok(TypeEquality::Equal | TypeEquality::NeedsValues) => {}
@@ -3231,11 +3231,11 @@ mod tests {
 		Body, ElementOrder, ExprIdx, ExprKind, ExprRange, PlaceIdx, PlaceKind,
 	};
 	use super::super::decls::{DeclKind, FunctionIdx, MemberOwner, Tier};
-	use super::super::eval::{ConstScalar, ConstValueState};
+	use super::super::eval::{ConstScalar, ConstValueState, EvaluatedConst};
 	use super::super::paths::PathResolver;
 	use super::super::resolutions::{NameResolutions, Reference, Site};
 	use super::super::signatures::Semantics;
-	use super::super::solver::{NormalizationDepth, RewriteFlags};
+	use super::super::solver::{NormalizationDepth, RewriteMode};
 	use super::super::types::{GenericFrameIdx, Type, TypeIndex};
 	use crate::ast::{self, Spanned, StringInterner};
 	use crate::diagnostics::TextOffset;
@@ -6869,8 +6869,7 @@ mod tests {
 		case.diagnostics().assert_none();
 		let (scope, named) = first_param(&case, "named");
 		let (_, written) = first_param(&case, "written");
-		let without_values =
-			RewriteFlags::EQUALITIES.union(RewriteFlags::DEFINITIONS);
+		let without_values = RewriteMode::Types;
 		let mut normalize = |ty, facts| {
 			case.sema
 				.normalize(
@@ -6886,11 +6885,11 @@ mod tests {
 		// from the other's cache entry, whichever is asked first.
 		for _ in 0..2 {
 			assert_eq!(normalize(named, without_values), named);
-			assert_eq!(normalize(named, RewriteFlags::ALL), written);
+			assert_eq!(normalize(named, RewriteMode::TypesAndValues), written);
 		}
 		// A type that cannot reach a constant means the same either way.
 		assert_eq!(normalize(written, without_values), written);
-		assert_eq!(normalize(written, RewriteFlags::ALL), written);
+		assert_eq!(normalize(written, RewriteMode::TypesAndValues), written);
 		assert!(case.sema.types.has_const_ref(named));
 		assert!(!case.sema.types.has_const_ref(written));
 	}
@@ -6991,7 +6990,9 @@ mod tests {
 		};
 		assert_eq!(
 			case.sema.solver.const_values[usize::from(index)],
-			ConstValueState::Evaluated(Box::new([ConstScalar::bool(false)]))
+			ConstValueState::Evaluated(EvaluatedConst::Scalars(Box::new([
+				ConstScalar::bool(false)
+			])))
 		);
 	}
 
@@ -7049,7 +7050,9 @@ mod tests {
 			};
 			assert_eq!(
 				case.sema.solver.const_values[usize::from(index)],
-				ConstValueState::Evaluated(Box::new([]))
+				ConstValueState::Evaluated(EvaluatedConst::Scalars(Box::new(
+					[]
+				)))
 			);
 		}
 		assert_eq!(case.shape("f"), "(block => (abstract call<id<u8>> ID 1))");
@@ -7086,7 +7089,7 @@ mod tests {
 		};
 		assert_eq!(
 			case.sema.solver.const_values[usize::from(index)],
-			ConstValueState::Evaluated(Box::new([]))
+			ConstValueState::Evaluated(EvaluatedConst::Scalars(Box::new([])))
 		);
 		assert_eq!(
 			case.shape("read"),
@@ -7533,13 +7536,13 @@ mod tests {
 		let case = TestCase::new(indoc! {"
 				memory heap: u32;
 				struct P<M: Memory, T>(addr: M::Size);
-				impl<M: Memory, T: StackValue> P<M, T> {
+				impl<M: Memory, T: Sized> P<M, T> {
 					pub func at(addr: M::Size) -> Self { Self{ addr } }
 					pub func get(self: Self) -> M::*T { transmute(self.addr) }
 					pub func peek(self: heap::&Self) -> M::&T { loop {} }
 				}
 				func by_value(n: u32) -> heap::*u8 { P::at(n).get() }
-				func make<M: Memory, T: StackValue>(a: u32) -> M::*P<M, T> {
+				func make<M: Memory, T: Sized>(a: u32) -> M::*P<M, T> {
 					loop {}
 				}
 				func by_pointer(n: u32) -> heap::&u8 { make(n).peek() }
@@ -9170,7 +9173,7 @@ mod tests {
 					e: Is<heap::&heap::&[u8], ()>,
 				) {}
 				func abstract_memory<M: Memory>(a: Is<M::&[u8], M::Size>, b: Is<M::*u8, ()>) {}
-				func thin<M: Memory, T: StackValue, A: Array>(
+				func thin<M: Memory, T: Sized, A: Array + Sized>(
 					a: Is<M::&T, ()>,
 					b: Is<M::*A, ()>,
 				) {}
@@ -9217,7 +9220,7 @@ mod tests {
 				func start(s: heap::&[u8]) -> u32 { address(s) }
 				func generic_address<M: Memory, T>(p: M::*T) -> M::Size { address(p) }
 				func thin(p: heap::*[u8; 4]) -> () { metadata(p) }
-				func generic_len<M: Memory, T: StackValue>(s: M::&[T]) -> M::Size {
+				func generic_len<M: Memory, T: Sized>(s: M::&[T]) -> M::Size {
 					metadata(s)
 				}
 				func rebuild<P: Pointer>(p: P, at: <P::Memory as Memory>::Size) -> P {
@@ -9335,10 +9338,11 @@ mod tests {
 					of_array::<[u8; 2]>();
 					of_array::<[u8]>();
 					value::<[u8]>();
-					local z = size_of::<[u8], heap>();
+					local z = Layout::<heap>::of::<[u8]>();
 				}
 			"});
 		case.diagnostics().assert_codes(&[
+			DiagnosticCode::TraitBoundViolation,
 			DiagnosticCode::TraitBoundViolation,
 			DiagnosticCode::TraitBoundViolation,
 		]);
@@ -9349,21 +9353,21 @@ mod tests {
 		let case = TestCase::new(indoc! {"
 				memory heap: u32;
 				func f<M: Memory, T>(p: M::&T) { local x = p.*; }
-				func g<M: Memory, T: StackValue>(p: M::&T) -> T { p.* }
+				func g<M: Memory, T: StackValue + Sized>(p: M::&T) -> T { p.* }
 				func h(p: heap::&[u8; 2]) { local x = p.*; }
 			"});
 		case.diagnostics().assert_codes(&[
-			DiagnosticCode::NotStackValue,
+			DiagnosticCode::TraitBoundViolation,
 			DiagnosticCode::NotStackValue,
 		]);
 	}
 
-	/// An abstract pointee is thin when it is a `StackValue`, which holds no
-	/// slice; otherwise its pointer's metadata is unknown.
+	/// An abstract pointee is thin when it is `Sized`; otherwise its pointer's
+	/// metadata is unknown.
 	#[test]
 	fn a_pointer_to_an_unbounded_parameter_may_be_fat() {
 		let case = TestCase::new(indoc! {"
-				func thin<M: Memory, T: StackValue>(p: M::&T) -> M::Size {
+				func thin<M: Memory, T: Sized>(p: M::&T) -> M::Size {
 					transmute(p)
 				}
 				func fat<M: Memory, T>(p: M::&T) -> M::Size { transmute(p) }
@@ -9901,5 +9905,132 @@ mod tests {
 			DiagnosticCode::UnexpectedToken,
 		]);
 		case.diagnostics().assert_none();
+	}
+
+	#[test]
+	fn sized_satisfaction_by_type_class() {
+		let case = TestCase::new(indoc! {"
+			memory heap: u32;
+			enum Color(v: u8) { Red = 0 }
+			struct Pair(a: u32, b: u8);
+			struct UnsizedSlice(x: u32, tail: [u8]);
+			struct WithRef(f: funcref);
+			func need<T: Sized>() {}
+			func ok<M: Memory, T, S: Sized>() {
+				need::<u32>();
+				need::<()>();
+				need::<Color>();
+				need::<Pair>();
+				need::<(u8, u64)>();
+				need::<[u16; 4]>();
+				need::<heap::&[u8]>();
+				need::<M::*T>();
+				need::<S>();
+			}
+			func bad<T>() {
+				need::<[u8]>();
+				need::<funcref>();
+				need::<func(u32) -> u32>();
+				need::<UnsizedSlice>();
+				need::<WithRef>();
+				need::<T>();
+			}
+		"});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::TraitBoundViolation,
+			DiagnosticCode::TraitBoundViolation,
+			DiagnosticCode::TraitBoundViolation,
+			DiagnosticCode::TraitBoundViolation,
+			DiagnosticCode::TraitBoundViolation,
+			DiagnosticCode::TraitBoundViolation,
+		]);
+	}
+
+	#[test]
+	fn sized_representability_rejects_oversized_layout_for_32bit_memory() {
+		let case = TestCase::new(indoc! {"
+			memory heap32: u32;
+			memory heap64: u64;
+			const BIG: const_int = 1 << 33;
+			func ok() -> Layout<heap64> {
+				Layout::<heap64>::of::<[u8; BIG]>()
+			}
+			func too_big() -> Layout<heap32> {
+				Layout::<heap32>::of::<[u8; BIG]>()
+			}
+		"});
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::UnrepresentableConstant]);
+	}
+
+	#[test]
+	fn layout_cycle_through_sized_size_is_a_constant_cycle() {
+		let case = TestCase::new(indoc! {"
+			struct A(x: [u8; <A as Sized>::SIZE]);
+		"});
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::CyclicConstant]);
+	}
+
+	#[test]
+	fn generic_struct_layout_cycle_is_a_constant_cycle() {
+		let case = TestCase::new(indoc! {"
+			struct A<T>(x: [u8; <A<T> as Sized>::SIZE]);
+		"});
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::CyclicConstant]);
+	}
+
+	#[test]
+	fn const_layout_cycle_reports_on_user_const() {
+		let case = TestCase::new(indoc! {"
+			const N: const_int = <[u8; N] as Sized>::SIZE;
+		"});
+		let diagnostics = case.diagnostics();
+		diagnostics.assert_codes(&[DiagnosticCode::CyclicConstant]);
+		let rendered = diagnostics.render();
+		assert!(
+			rendered.contains("evaluating constant `N`"),
+			"expected cycle owner to be `N`, got:\n{rendered}"
+		);
+	}
+
+	#[test]
+	fn dereferencing_unsized_or_funcref_pointer_requires_sized() {
+		let case = TestCase::new(indoc! {"
+			memory heap: u32;
+			struct WithRef(f: funcref);
+			func deref_ref(p: heap::&funcref) -> funcref { p.* }
+			func field_ref(p: heap::&WithRef) -> funcref { p.f }
+			func deref_param<M: Memory, T>(p: M::&T) { local _ = p.*; }
+		"});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::TraitBoundViolation,
+			DiagnosticCode::TraitBoundViolation,
+			DiagnosticCode::TraitBoundViolation,
+		]);
+	}
+
+	#[test]
+	fn unqualified_sized_or_stack_value_member_suggests_qualification() {
+		let case = TestCase::new(indoc! {"
+			struct Pair(a: u32, b: u8);
+			func bad_size() -> u32 { Pair::SIZE }
+			func bad_repr(x: Pair::Repr) {}
+		"});
+		let diagnostics = case.diagnostics();
+		diagnostics.assert_codes(&[
+			DiagnosticCode::NotATraitMember,
+			DiagnosticCode::MethodNotFound,
+		]);
+		let rendered = diagnostics.render();
+		assert!(
+			rendered.contains("qualify it as `<Pair as Sized>::SIZE`"),
+			"expected Sized qualification note, got:\n{rendered}"
+		);
+		assert!(
+			rendered.contains("qualify it as `<Pair as StackValue>::Repr`"),
+			"expected StackValue qualification note, got:\n{rendered}"
+		);
 	}
 }

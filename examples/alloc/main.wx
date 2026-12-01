@@ -33,7 +33,8 @@ impl<Mem: Memory> BumpAllocator<Mem> {
     /// helpers can call this without threading a pointer through every
     /// signature.
     pub func bootstrap(mem: Mem) -> Mem::*Self {
-        local align = align_of::<Self, Mem>();
+        local layout = Layout::<Mem>::of::<Mem::Size>();
+        local align = layout.align();
         local end = RawPtr::from_ptr(Mem::DATA_END).addr();
         // Address 0 is `RawPtr::null()`, so nothing is placed there: with no
         // static data the first usable address is 1, which aligns up to `align`.
@@ -43,7 +44,7 @@ impl<Mem: Memory> BumpAllocator<Mem> {
         // Wasm memory is zero-initialized and a live `next` is never 0, so a
         // null `next` means "not bootstrapped yet".
         if (this.next.is_null()) {
-            this.* = Self::new(mem, base.addr() + size_of::<Self, Mem>());
+            this.* = Self::new(mem, base.addr() + layout.size());
         }
         this
     }

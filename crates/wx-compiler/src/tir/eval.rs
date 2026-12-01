@@ -49,7 +49,7 @@ use super::members::{TraitImplLookup, TraitMemberSelection};
 use super::numbers::DecimalFloat;
 use super::signatures::Semantics;
 use super::solver::{
-	NormalizationDepth, RewriteFlags, Solver, SolverError, SolverFrame,
+	NormalizationDepth, RewriteMode, Solver, SolverError, SolverFrame,
 	metadata_len,
 };
 use super::types::{
@@ -191,6 +191,43 @@ pub(super) enum Operation {
 	Negate,
 }
 
+/// The evaluated value of a constant, typed or untyped.
+#[derive(Clone, PartialEq)]
+#[cfg_attr(any(debug_assertions, test), derive(Debug))]
+pub(super) enum EvaluatedConst {
+	/// Typed Wasm scalars, in declaration order.
+	Scalars(ConstValue),
+	/// An untyped integer or char constant (`const_int` / `const_char`),
+	/// exact until a use gives it a concrete type.
+	Int(i128),
+	/// An untyped floating constant (`const_float`), exact decimal until a
+	/// use gives it `f32` or `f64`.
+	Float(DecimalFloat),
+}
+
+impl EvaluatedConst {
+	pub(super) fn as_scalars(&self) -> Result<&[ConstScalar], Unevaluable> {
+		match self {
+			Self::Scalars(scalars) => Ok(scalars),
+			Self::Int(_) | Self::Float(_) => Err(Unevaluable::NoValue),
+		}
+	}
+
+	pub(super) fn as_int(&self) -> Result<i128, Unevaluable> {
+		match self {
+			Self::Int(value) => Ok(*value),
+			Self::Scalars(_) | Self::Float(_) => Err(Unevaluable::NoValue),
+		}
+	}
+
+	pub(super) fn as_float(&self) -> Result<DecimalFloat, Unevaluable> {
+		match self {
+			Self::Float(value) => Ok(*value),
+			Self::Scalars(_) | Self::Int(_) => Err(Unevaluable::NoValue),
+		}
+	}
+}
+
 /// The value query's state for one constant.
 #[derive(Clone, PartialEq)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug))]
@@ -203,13 +240,7 @@ pub(super) enum ConstValueState {
 	Checked,
 	/// Being checked or evaluated; asking for it again closes a loop.
 	InProgress,
-	Evaluated(ConstValue),
-	/// The value of an untyped constant (`const X: const_int`): a number of
-	/// its kind, exact, with no type until a use gives it one
-	/// (`Semantics::exact_value`).
-	Exact(i128),
-	/// Exact decimal value and sign, with no concrete precision yet.
-	FloatLiteral(DecimalFloat),
+	Evaluated(EvaluatedConst),
 	/// Not evaluated at all: the evaluator holds no values of its type
 	/// (`check_value_type`), or it has no initializer. A constant that reads
 	/// it is not a constant expression.
@@ -223,15 +254,11 @@ pub(super) enum ConstValueState {
 
 impl ConstValueState {
 	/// What a reader of the constant learns, once the state is final.
-	fn answer(&self) -> Option<Result<&[ConstScalar], Unevaluable>> {
+	fn answer(&self) -> Option<Result<&EvaluatedConst, Unevaluable>> {
 		match self {
 			Self::Unchecked | Self::Checked | Self::InProgress => None,
 			Self::Evaluated(value) => Some(Ok(value)),
-			// Read as a number of a type only through `exact_value`, by the
-			// use that gives it one.
-			Self::NoValue | Self::Exact(_) | Self::FloatLiteral(_) => {
-				Some(Err(Unevaluable::NoValue))
-			}
+			Self::NoValue => Some(Err(Unevaluable::NoValue)),
 			Self::Poisoned | Self::Failed(_) => Some(Err(Unevaluable::Silent)),
 		}
 	}
@@ -355,7 +382,9 @@ enum Evaluated {
 pub(super) enum ResolvedConstant {
 	/// This instance's value.
 	Instance(Instance),
-	/// `Array::SIZE`: the array type's length.
+	/// A compiler-computed exact integer (`Sized::SIZE`, `Sized::ALIGN`).
+	Exact(i128),
+	/// `Array::LEN`: the array type's length.
 	Length(TypeIndex),
 	/// `Memory::DATA_END` of a declared memory, which its synthetic impl
 	/// does not hold: it is known once the program's data is laid out.
@@ -726,19 +755,11 @@ impl Semantics {
 		strings: &StringInterner,
 		instance: Instance,
 	) -> Option<u64> {
-		// An untyped constant is a count where a type reads it.
-		if self.constants[usize::from(instance.constant)]
-			.ty
-			.is_const_kind()
-		{
-			return self
-				.exact_value(strings, instance.constant)
-				.ok()
-				.and_then(|value| u64::try_from(value).ok());
+		match self.instance_value(strings, instance, None).ok()? {
+			EvaluatedConst::Int(value) => u64::try_from(*value).ok(),
+			EvaluatedConst::Scalars(scalars) => value_bits(scalars),
+			EvaluatedConst::Float(_) => None,
 		}
-		self.instance_value(strings, instance, None)
-			.ok()
-			.and_then(value_bits)
 	}
 
 	/// The value of an untyped constant (`const X: const_int`), memoized and
@@ -757,16 +778,8 @@ impl Semantics {
 		strings: &StringInterner,
 		instance: Instance,
 	) -> Result<i128, Unevaluable> {
-		if let Err(Unevaluable::Silent) =
-			self.instance_value(strings, instance, None)
-		{
-			return Err(Unevaluable::Silent);
-		}
-		match *self.solver.const_state(instance) {
-			ConstValueState::Exact(value) => Ok(value),
-			ConstValueState::NoValue => Err(Unevaluable::NoValue),
-			_ => Err(Unevaluable::Silent),
-		}
+		self.instance_value(strings, instance, None)
+			.and_then(EvaluatedConst::as_int)
 	}
 
 	/// A `const_float` instance's exact decimal value, with no default
@@ -776,16 +789,8 @@ impl Semantics {
 		strings: &StringInterner,
 		instance: Instance,
 	) -> Result<DecimalFloat, Unevaluable> {
-		if let Err(Unevaluable::Silent) =
-			self.instance_value(strings, instance, None)
-		{
-			return Err(Unevaluable::Silent);
-		}
-		match *self.solver.const_state(instance) {
-			ConstValueState::FloatLiteral(value) => Ok(value),
-			ConstValueState::NoValue => Err(Unevaluable::NoValue),
-			_ => Err(Unevaluable::Silent),
-		}
+		self.instance_value(strings, instance, None)
+			.and_then(EvaluatedConst::as_float)
 	}
 
 	/// A constant's value as a pattern compares with it: the bits of its one
@@ -898,32 +903,106 @@ impl Semantics {
 		diagnostic
 	}
 
+	pub(super) fn is_sized_constant(&self, constant: ConstIdx) -> bool {
+		Some(constant) == self.decls.intrinsics.sized_size
+			|| Some(constant) == self.decls.intrinsics.sized_align
+	}
+
+	/// Evaluates `<receiver as Sized>::SIZE` or `<receiver as Sized>::ALIGN`
+	/// under `env`, pushing a `SolverFrame::Evaluation` frame so layout cycles
+	/// (concrete or generic) close on the shared stack. Concrete receivers
+	/// memoize through `instance_values`.
+	pub(super) fn sized_constant_value(
+		&mut self,
+		strings: &StringInterner,
+		env: AssumptionEnvIdx,
+		constant: ConstIdx,
+		receiver: TypeIndex,
+	) -> Result<Option<u64>, SolverError> {
+		if !self.types.has_param(receiver) {
+			let instance = self.instance(constant, &[receiver]);
+			return match self.exact_instance_value(strings, instance) {
+				Ok(value) => Ok(u64::try_from(value).ok()),
+				Err(Unevaluable::NoValue) => Ok(None),
+				Err(Unevaluable::Silent) => Err(SolverError::Poisoned),
+			};
+		}
+		let instance = self.instance(constant, &[receiver]);
+		if matches!(
+			self.solver.const_state(instance),
+			ConstValueState::Poisoned
+		) {
+			return Err(SolverError::Poisoned);
+		}
+		if self.solver.state.frames.iter().any(|frame| {
+			matches!(frame, SolverFrame::Evaluation { instance: on, .. } if *on == instance)
+		}) {
+			self.close_const_loop(strings, instance);
+			return Err(SolverError::Poisoned);
+		}
+		self.solver.state.frames.push(SolverFrame::Evaluation {
+			instance,
+			outer_budget: std::mem::replace(
+				&mut self.solver.state.recursion_budget,
+				self.solver.recursion_limit,
+			),
+		});
+		let layout = self.memory_layout(strings, env, receiver);
+		let Some(SolverFrame::Evaluation { outer_budget, .. }) =
+			self.solver.state.frames.pop()
+		else {
+			unreachable!(
+				"the evaluation is the innermost frame once it is done"
+			)
+		};
+		self.solver.state.recursion_budget = outer_budget;
+		match layout? {
+			Some(layout) => Ok(Some(
+				if Some(constant) == self.decls.intrinsics.sized_size {
+					layout.size
+				} else {
+					u64::from(layout.align)
+				},
+			)),
+			None => Ok(None),
+		}
+	}
+
+	fn instance_span(&self, instance: Instance) -> SourceSpan {
+		if self.is_sized_constant(instance.constant)
+			&& let Some(&ty) = self.types.list(instance.args).first()
+			&& let Type::Struct { struct_index, .. } = *self.types.resolve(ty)
+		{
+			return self.decls.declaration_span(
+				self.decls.structs[usize::from(struct_index)].loc,
+			);
+		}
+		let decl = &self.decls.constants[usize::from(instance.constant)];
+		self.decls.declaration_span(decl.loc)
+	}
+
 	fn report_const_cycle(
 		&self,
 		strings: &StringInterner,
 		cycle: &[Instance],
 	) -> Diagnostic<crate::vfs::FileId> {
-		let decl = &self.decls.constants[usize::from(cycle[0].constant)];
 		let mut diagnostic = Diagnostic::error()
 			.with_code(DiagnosticCode::CyclicConstant.code())
 			.with_message(format!(
 				"cycle detected when evaluating constant `{}`",
 				self.instance_name(strings, cycle[0])
 			))
-			.with_label(self.decls.declaration_span(decl.loc).primary_label());
+			.with_label(self.instance_span(cycle[0]).primary_label());
 		for (at, &member) in cycle.iter().enumerate() {
 			let next = cycle[(at + 1) % cycle.len()];
-			let member_decl =
-				&self.decls.constants[usize::from(member.constant)];
 			diagnostic = diagnostic.with_label(
-				self.decls
-					.declaration_span(member_decl.loc)
-					.secondary_label()
-					.with_message(format!(
+				self.instance_span(member).secondary_label().with_message(
+					format!(
 						"`{}` requires evaluating `{}`",
 						self.instance_name(strings, member),
 						self.instance_name(strings, next)
-					)),
+					),
+				),
 			);
 		}
 		diagnostic
@@ -935,7 +1014,9 @@ impl Semantics {
 	/// has not been evaluated (or has no compile-time value).
 	pub fn constant_value(&self, constant: ConstIdx) -> Option<&[ConstScalar]> {
 		match &self.solver.const_values[usize::from(constant)] {
-			ConstValueState::Evaluated(value) => Some(value),
+			ConstValueState::Evaluated(EvaluatedConst::Scalars(value)) => {
+				Some(value)
+			}
 			_ => None,
 		}
 	}
@@ -972,10 +1053,9 @@ impl Solver {
 	}
 
 	/// `instance` was asked for again while it is evaluated: the loop is
-	/// the constants evaluated on the stack from its own evaluation, read
-	/// from its first-defined member: each requires the next, and the last
-	/// requires the first.
-	fn const_cycle(&mut self, instance: Instance) -> Box<[Instance]> {
+	/// the constants evaluated on the stack from its own evaluation, each
+	/// requiring the next, and the last requiring the first.
+	fn const_cycle(&mut self, instance: Instance) -> Vec<Instance> {
 		let start = self
 			.state
 			.frames
@@ -985,18 +1065,13 @@ impl Solver {
 			})
 			.expect("an in-progress constant is on the stack");
 		self.state.read_frame(start);
-		let mut members: Vec<Instance> = self.state.frames[start..]
+		self.state.frames[start..]
 			.iter()
 			.filter_map(|frame| match *frame {
 				SolverFrame::Evaluation { instance, .. } => Some(instance),
 				_ => None,
 			})
-			.collect();
-		let owner = (0..members.len())
-			.min_by_key(|&at| usize::from(members[at].constant))
-			.unwrap();
-		members.rotate_left(owner);
-		members.into_boxed_slice()
+			.collect()
 	}
 }
 
@@ -1008,7 +1083,9 @@ impl Semantics {
 		const_index: ConstIdx,
 	) -> Option<&[ConstScalar]> {
 		match &self.solver.const_values[usize::from(const_index)] {
-			ConstValueState::Evaluated(value) => Some(value),
+			ConstValueState::Evaluated(EvaluatedConst::Scalars(value)) => {
+				Some(value)
+			}
 			_ => None,
 		}
 	}
@@ -1024,6 +1101,7 @@ impl Semantics {
 		const_index: ConstIdx,
 	) -> Result<&[ConstScalar], Unevaluable> {
 		self.instance_value(strings, Instance::of(const_index), None)
+			.and_then(EvaluatedConst::as_scalars)
 	}
 
 	/// The memoized value of `instance`, as `const_value`. An instance of a
@@ -1035,7 +1113,7 @@ impl Semantics {
 		strings: &StringInterner,
 		instance: Instance,
 		used_at: Option<SourceSpan>,
-	) -> Result<&[ConstScalar], Unevaluable> {
+	) -> Result<&EvaluatedConst, Unevaluable> {
 		let const_index = instance.constant;
 		if self.solver.const_values[usize::from(const_index)]
 			== ConstValueState::Unchecked
@@ -1068,6 +1146,11 @@ impl Semantics {
 					.answer()
 					.expect("a state past evaluation is final");
 			}
+		}
+		if Some(const_index) == self.decls.intrinsics.sized_size
+			|| Some(const_index) == self.decls.intrinsics.sized_align
+		{
+			return self.evaluate_sized_constant(strings, instance, used_at);
 		}
 		let root = match self.const_bodies[usize::from(const_index)] {
 			ConstBody::Built(body) => self.body(body).root(),
@@ -1139,22 +1222,70 @@ impl Semantics {
 
 		let state = match evaluated {
 			Ok(()) if let Some(value) = float_literal => {
-				ConstValueState::FloatLiteral(value)
+				ConstValueState::Evaluated(EvaluatedConst::Float(value))
 			}
-			Ok(()) if let Some(value) = exact => ConstValueState::Exact(value),
+			Ok(()) if let Some(value) = exact => {
+				ConstValueState::Evaluated(EvaluatedConst::Int(value))
+			}
 			Ok(())
 				if stack
 					.iter()
 					.map(|value| value.scalar)
 					.eq(scalars.iter().copied()) =>
 			{
-				ConstValueState::Evaluated(stack.into_boxed_slice())
+				ConstValueState::Evaluated(EvaluatedConst::Scalars(
+					stack.into_boxed_slice(),
+				))
 			}
 			// A root of another type is `ERROR` once the checker reports it, so
 			// this is a value the checker accepted in another scalar.
 			Ok(()) => ConstValueState::Poisoned,
 			Err(Halt::Own(error)) => ConstValueState::Failed(error),
 			Err(Halt::Silent) => ConstValueState::Poisoned,
+		};
+		self.settle_constant(strings, instance, state, used_at)
+	}
+
+	/// Evaluates `<T as Sized>::SIZE` or `<T as Sized>::ALIGN` inside an
+	/// `Evaluation` frame so layout cycles (`struct A(x: [u8; A::SIZE])`)
+	/// close on the shared stack.
+	fn evaluate_sized_constant(
+		&mut self,
+		strings: &StringInterner,
+		instance: Instance,
+		used_at: Option<SourceSpan>,
+	) -> Result<&EvaluatedConst, Unevaluable> {
+		*self.solver.const_state_mut(instance) = ConstValueState::InProgress;
+		self.solver.state.frames.push(SolverFrame::Evaluation {
+			instance,
+			outer_budget: std::mem::replace(
+				&mut self.solver.state.recursion_budget,
+				self.solver.recursion_limit,
+			),
+		});
+		let ty = self.types.list(instance.args)[0];
+		let layout = self.memory_layout(strings, AssumptionEnvIdx::ROOT, ty);
+		let Some(SolverFrame::Evaluation { outer_budget, .. }) =
+			self.solver.state.frames.pop()
+		else {
+			unreachable!(
+				"the evaluation is the innermost frame once it is done"
+			)
+		};
+		self.solver.state.recursion_budget = outer_budget;
+		let state = match layout {
+			Ok(Some(layout)) => {
+				let value = if Some(instance.constant)
+					== self.decls.intrinsics.sized_size
+				{
+					i128::from(layout.size)
+				} else {
+					i128::from(layout.align)
+				};
+				ConstValueState::Evaluated(EvaluatedConst::Int(value))
+			}
+			Ok(None) => ConstValueState::NoValue,
+			Err(_) => ConstValueState::Poisoned,
 		};
 		self.settle_constant(strings, instance, state, used_at)
 	}
@@ -1168,7 +1299,7 @@ impl Semantics {
 		instance: Instance,
 		state: ConstValueState,
 		used_at: Option<SourceSpan>,
-	) -> Result<&[ConstScalar], Unevaluable> {
+	) -> Result<&EvaluatedConst, Unevaluable> {
 		self.solver.set_const_state(instance, state);
 		if !instance.args.is_empty()
 			&& let ConstValueState::Failed(error) =
@@ -1193,10 +1324,17 @@ impl Semantics {
 		strings: &StringInterner,
 		instance: Instance,
 	) -> Unevaluable {
-		let cycle = self.solver.const_cycle(instance);
+		let mut cycle = self.solver.const_cycle(instance);
+		let owner = (0..cycle.len())
+			.min_by_key(|&at| {
+				let c = cycle[at].constant;
+				(self.is_sized_constant(c), usize::from(c))
+			})
+			.unwrap();
+		cycle.rotate_left(owner);
 		let diagnostic = self.report_const_cycle(strings, &cycle);
 		self.diagnostics.push(diagnostic);
-		for &member in &*cycle {
+		for &member in &cycle {
 			*self.solver.const_state_mut(member) = ConstValueState::Poisoned;
 		}
 		Unevaluable::Silent
@@ -1500,8 +1638,9 @@ impl Semantics {
 					.into_iter()
 					.map(|arg| self.instance_type(strings, owner, arg))
 					.collect();
+				let env = self.normalize_env(strings, body_frame(self, owner));
 				let resolved = self
-					.resolve_constant(strings, constant, &args)
+					.resolve_constant(strings, env, constant, &args)
 					.map_err(|_| Halt::Silent)?;
 				let ResolvedConstant::Instance(instance) = resolved else {
 					return Err(own(EvalErrorKind::NotConst));
@@ -1542,12 +1681,39 @@ impl Semantics {
 		match kind {
 			ExprKind::Int(value) => Ok(i128::from(value)),
 			ExprKind::Char(value) => Ok(i128::from(u32::from(value))),
-			ExprKind::Const { constant, .. } => self
-				.exact_value(strings, constant)
-				.map_err(|error| match error {
-					Unevaluable::NoValue => own(EvalErrorKind::NotConst),
-					Unevaluable::Silent => Halt::Silent,
-				}),
+			ExprKind::Const {
+				constant,
+				type_args,
+			}
+			| ExprKind::AbstractConst {
+				constant,
+				type_args,
+			} => {
+				let args = self.generic_args.types(type_args).to_vec();
+				let args: Vec<_> = args
+					.into_iter()
+					.map(|arg| self.instance_type(strings, owner, arg))
+					.collect();
+				let env = self.normalize_env(strings, body_frame(self, owner));
+				let resolved = self
+					.resolve_constant(strings, env, constant, &args)
+					.map_err(|_| Halt::Silent)?;
+				match resolved {
+					ResolvedConstant::Instance(instance) => self
+						.exact_instance_value(strings, instance)
+						.map_err(|error| match error {
+							Unevaluable::NoValue => {
+								own(EvalErrorKind::NotConst)
+							}
+							Unevaluable::Silent => Halt::Silent,
+						}),
+					ResolvedConstant::Exact(value) => Ok(value),
+					ResolvedConstant::Length(length) => self
+						.length_value(strings, owner, length)
+						.map(i128::from),
+					_ => Err(own(EvalErrorKind::NotConst)),
+				}
+			}
 			ExprKind::PrimitiveUnary {
 				op: UnaryOp::InvertSign,
 				operand,
@@ -1766,7 +1932,7 @@ impl Semantics {
 			};
 		// An offset into an allocation is a `u32`.
 		let Some(size) = count
-			.checked_mul(u64::from(layout.size))
+			.checked_mul(layout.size)
 			.and_then(|size| u32::try_from(size).ok())
 		else {
 			return Err(Halt::Own(EvalError {
@@ -1779,12 +1945,13 @@ impl Semantics {
 		// A zero-sized element has no values to write.
 		if !places.is_empty() {
 			let elements = stack[start..].chunks_exact(places.len()).cycle();
+			let elem_size = u32::try_from(layout.size).unwrap();
 			for (at, value) in (0..u32::try_from(count).unwrap()).zip(elements)
 			{
 				write_value(
 					&mut bytes,
 					&mut relocations,
-					at * layout.size,
+					at * elem_size,
 					value,
 					&places,
 				);
@@ -1887,7 +2054,7 @@ impl Semantics {
 			normalized_env,
 			length,
 			NormalizationDepth::Shallow,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		) {
 			Ok(length) => match *self.types.resolve(length) {
 				Type::Value { bits } => Ok(bits),
@@ -1922,7 +2089,7 @@ impl Semantics {
 			normalized_env,
 			ty,
 			NormalizationDepth::Deep,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		)
 		.unwrap_or(TypeIndex::ERROR)
 	}
@@ -1964,6 +2131,7 @@ impl Semantics {
 	pub(super) fn resolve_constant(
 		&mut self,
 		strings: &StringInterner,
+		env: AssumptionEnvIdx,
 		constant: ConstIdx,
 		args: &[TypeIndex],
 	) -> Result<ResolvedConstant, SolverError> {
@@ -1982,6 +2150,19 @@ impl Semantics {
 			.generic_count(self.package_frame(trait_pkg));
 		let trait_args_slice = &args[..pkg_count];
 		let receiver = args[pkg_count];
+		if self.is_sized_constant(constant) {
+			if !self.is_sized(strings, env, receiver)? {
+				return Err(SolverError::Poisoned);
+			}
+			return Ok(
+				match self
+					.sized_constant_value(strings, env, constant, receiver)?
+				{
+					Some(value) => ResolvedConstant::Exact(i128::from(value)),
+					None => ResolvedConstant::Abstract,
+				},
+			);
+		}
 		if self.types.has_param(receiver)
 			|| trait_args_slice.iter().any(|&a| self.types.has_param(a))
 		{
@@ -2038,7 +2219,7 @@ impl Semantics {
 						*self.types.resolve(receiver)
 					else {
 						unreachable!(
-							"the compiler implements only `Array::LEN`"
+							"the compiler implements only `Array::LEN` here"
 						)
 					};
 					debug_assert_eq!(
@@ -2066,60 +2247,51 @@ impl Semantics {
 		span: TextSpan,
 		stack: &mut Vec<ConstScalar>,
 	) -> Result<(), Halt> {
-		match self.resolve_constant(strings, constant, args) {
-			Ok(ResolvedConstant::Instance(instance))
-				if self.constants[usize::from(instance.constant)].ty
-					== TypeIndex::CONST_FLOAT =>
-			{
+		let env = self.normalize_env(strings, body_frame(self, owner));
+		match self.resolve_constant(strings, env, constant, args) {
+			Ok(ResolvedConstant::Instance(instance)) => {
+				let used_at = SourceSpan::new(body_file(self, owner), span);
 				let value =
-					self.float_value(strings, instance).map_err(|error| {
-						match error {
-							Unevaluable::NoValue => Halt::Own(EvalError {
+					match self.instance_value(strings, instance, Some(used_at))
+					{
+						Ok(value) => value.clone(),
+						Err(Unevaluable::NoValue) => {
+							return Err(Halt::Own(EvalError {
 								span,
 								kind: EvalErrorKind::NotConst,
-							}),
-							Unevaluable::Silent => Halt::Silent,
+							}));
 						}
-					})?;
-				let read = self
-					.read_float_literal(value, ConcreteType::Target(ty))
-					.ok()
-					.ok_or(Halt::Silent)?;
-				stack.push(match ty {
-					TypeIndex::F32 => ConstScalar::f32(read as f32),
-					TypeIndex::F64 => ConstScalar::f64(read),
-					_ => return Err(Halt::Silent),
-				});
-				Ok(())
-			}
-			Ok(ResolvedConstant::Instance(instance))
-				if self.constants[usize::from(instance.constant)]
-					.ty
-					.is_const_kind() =>
-			{
-				let value = match self.exact_instance_value(strings, instance) {
-					Ok(value) => value,
-					Err(Unevaluable::NoValue) => {
-						return Err(Halt::Own(EvalError {
-							span,
-							kind: EvalErrorKind::NotConst,
-						}));
+						Err(Unevaluable::Silent) => return Err(Halt::Silent),
+					};
+				match value {
+					EvaluatedConst::Scalars(scalars) => {
+						stack.extend_from_slice(&scalars);
+						Ok(())
 					}
-					Err(Unevaluable::Silent) => return Err(Halt::Silent),
-				};
+					EvaluatedConst::Int(value) => {
+						// Its use checked that the value is representable.
+						stack
+							.push(exact_scalar(value, ty).ok_or(Halt::Silent)?);
+						Ok(())
+					}
+					EvaluatedConst::Float(value) => {
+						let read = self
+							.read_float_literal(value, ConcreteType::Target(ty))
+							.ok()
+							.ok_or(Halt::Silent)?;
+						stack.push(match ty {
+							TypeIndex::F32 => ConstScalar::f32(read as f32),
+							TypeIndex::F64 => ConstScalar::f64(read),
+							_ => return Err(Halt::Silent),
+						});
+						Ok(())
+					}
+				}
+			}
+			Ok(ResolvedConstant::Exact(value)) => {
 				// Its use checked that the value is representable.
 				stack.push(exact_scalar(value, ty).ok_or(Halt::Silent)?);
 				Ok(())
-			}
-			Ok(ResolvedConstant::Instance(instance)) => {
-				let used_at = SourceSpan::new(body_file(self, owner), span);
-				self.read_constant(
-					strings,
-					instance,
-					Some(used_at),
-					span,
-					stack,
-				)
 			}
 			Ok(ResolvedConstant::Length(length)) => {
 				let length = self.length_value(strings, owner, length)?;
@@ -2169,7 +2341,10 @@ impl Semantics {
 		span: TextSpan,
 		stack: &mut Vec<ConstScalar>,
 	) -> Result<(), Halt> {
-		match self.instance_value(strings, instance, used_at) {
+		match self
+			.instance_value(strings, instance, used_at)
+			.and_then(EvaluatedConst::as_scalars)
+		{
 			Ok(value) => {
 				stack.extend_from_slice(value);
 				Ok(())
@@ -2290,7 +2465,7 @@ impl Semantics {
 				scope,
 				size,
 				NormalizationDepth::Deep,
-				RewriteFlags::ALL,
+				RewriteMode::TypesAndValues,
 			)
 			.unwrap_or(size);
 		Primitive::of(size).ok_or(ConstValueState::Poisoned)
@@ -2309,7 +2484,7 @@ impl Semantics {
 				scope,
 				memory,
 				NormalizationDepth::Deep,
-				RewriteFlags::ALL,
+				RewriteMode::TypesAndValues,
 			)
 			.unwrap_or(memory);
 		match *self.types.resolve(memory) {
@@ -2637,11 +2812,11 @@ fn write_value(
 	relocations: &mut Vec<(u32, AddressTarget)>,
 	base: u32,
 	value: &[ConstScalar],
-	places: &[(Primitive, u32)],
+	places: &[(Primitive, u64)],
 ) {
 	debug_assert_eq!(value.len(), places.len());
 	for (number, &(primitive, offset)) in value.iter().zip(places) {
-		let at = base + offset;
+		let at = base + u32::try_from(offset).unwrap();
 		let bits = match number.val {
 			Val::I32(bits) | Val::F32(bits) => u128::from(bits),
 			Val::I64(bits) | Val::F64(bits) => u128::from(bits),
@@ -3201,7 +3376,9 @@ mod tests {
 
 		fn value(&self, name: &str) -> &[ConstScalar] {
 			match self.state(name) {
-				ConstValueState::Evaluated(value) => value,
+				ConstValueState::Evaluated(EvaluatedConst::Scalars(value)) => {
+					value
+				}
 				state => panic!("expected `{name}` to have a value: {state:?}"),
 			}
 		}
@@ -3655,7 +3832,7 @@ mod tests {
 
 	fn exact(case: &TestCase, name: &str) -> i128 {
 		match case.state(name) {
-			ConstValueState::Exact(value) => *value,
+			ConstValueState::Evaluated(EvaluatedConst::Int(value)) => *value,
 			state => panic!("expected `{name}` to be untyped: {state:?}"),
 		}
 	}
@@ -3668,7 +3845,9 @@ mod tests {
 			"const F: const_float = {TEXT};\nconst NEG: const_float = -F;\nconst A: f32 = F;\nconst B: f64 = NEG;\nconst ZERO: const_float = -0.0e100;\nconst Z: f32 = ZERO;"
 		));
 		case.diagnostics().assert_none();
-		let ConstValueState::FloatLiteral(literal) = *case.state("F") else {
+		let ConstValueState::Evaluated(EvaluatedConst::Float(literal)) =
+			*case.state("F")
+		else {
 			panic!("an untyped float must retain its literal");
 		};
 

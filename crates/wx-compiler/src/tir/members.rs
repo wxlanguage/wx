@@ -34,9 +34,7 @@ use super::signatures::{
 	InferPolicy, LexicalScope, QueryInfo, Semantics, SemanticsBuilder,
 	SignatureLocation, SignatureStatus,
 };
-use super::solver::{
-	Assumption, NormalizationDepth, RewriteFlags, SolverError,
-};
+use super::solver::{Assumption, NormalizationDepth, RewriteMode, SolverError};
 use super::types::{
 	GenericFrameIdx, GenericFrameOwner, ImplArgs, Projection, Substitution,
 	Type, TypeIndex, TypeInterner, TypeList,
@@ -1055,31 +1053,67 @@ impl Semantics {
 		key: BindingKey,
 		mut diagnostic: Diagnostic<FileId>,
 	) -> Diagnostic<FileId> {
-		let Some(target) = ImplTarget::from_type(self.types.resolve(receiver))
-		else {
-			return diagnostic;
-		};
-		let lexical_traits = self.trait_scopes.get(namespace);
-		for index in self.trait_candidates(target) {
-			let loc = self.decls.traits[usize::from(index)].loc;
-			if !lexical_traits.contains(&index)
-				&& self.decls.declared_trait_member(index, key).is_some()
-				&& self.decls.namespaces.is_accessible_from(
-					namespace,
-					self.decls.scope(loc).into(),
-					self.decls.item(loc).visibility,
-				) {
-				let name =
-					strings.resolve(self.decls.name(index).inner).unwrap();
-				diagnostic = diagnostic
-					.with_label(
-						self.decls.declaration_span(loc)
-							.secondary_label()
-							.with_message(format!("trait `{name}` defines this member")),
-					)
-					.with_note(format!(
-						"trait `{name}` is not in scope; import it or use an explicitly trait-qualified member path",
-					));
+		let resolved = self.types.resolve(receiver);
+		if let Some(target) = ImplTarget::from_type(resolved) {
+			let lexical_traits = self.trait_scopes.get(namespace);
+			for index in self.trait_candidates(target) {
+				let loc = self.decls.traits[usize::from(index)].loc;
+				if !lexical_traits.contains(&index)
+					&& self.decls.declared_trait_member(index, key).is_some()
+					&& self.decls.namespaces.is_accessible_from(
+						namespace,
+						self.decls.scope(loc).into(),
+						self.decls.item(loc).visibility,
+					) {
+					let name =
+						strings.resolve(self.decls.name(index).inner).unwrap();
+					diagnostic = diagnostic
+						.with_label(
+							self.decls.declaration_span(loc)
+								.secondary_label()
+								.with_message(format!("trait `{name}` defines this member")),
+						)
+						.with_note(format!(
+							"trait `{name}` is not in scope; import it or use an explicitly trait-qualified member path",
+						));
+				}
+			}
+		}
+		// Compiler-answered structural traits (`Sized`, `StackValue`,
+		// `Pointer`) are not in `trait_candidates` for concrete receivers;
+		// suggest explicit qualification when the requested member matches.
+		let intrinsics = &self.decls.intrinsics;
+		let structural = [
+			(
+				intrinsics.sized,
+				!matches!(
+					resolved,
+					Type::Slice { .. }
+						| Type::Funcref
+						| Type::TypedFuncref { .. }
+				),
+			),
+			(
+				intrinsics.stack_value,
+				!matches!(resolved, Type::Slice { .. } | Type::Array { .. }),
+			),
+			(intrinsics.pointer, matches!(resolved, Type::Pointer { .. })),
+		];
+		for (trait_index, plausible) in structural {
+			let Some(trait_index) = trait_index else {
+				continue;
+			};
+			if plausible
+				&& self.decls.declared_trait_member(trait_index, key).is_some()
+			{
+				let trait_name = strings
+					.resolve(self.decls.name(trait_index).inner)
+					.unwrap();
+				let member_name = strings.resolve(key.symbol).unwrap();
+				let ty = self.type_formatter(strings).display_type(receiver);
+				diagnostic = diagnostic.with_note(format!(
+					"`{trait_name}` is a compiler-provided trait; qualify it as `<{ty} as {trait_name}>::{member_name}`",
+				));
 			}
 		}
 		diagnostic
@@ -1119,7 +1153,7 @@ impl Semantics {
 			assumption_context,
 			receiver,
 			NormalizationDepth::Shallow,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		) {
 			Ok(receiver) => receiver,
 			Err(error) => return error.into(),
@@ -1241,7 +1275,7 @@ impl Semantics {
 				env,
 				receiver,
 				NormalizationDepth::Deep,
-				RewriteFlags::EQUALITIES | RewriteFlags::DEFINITIONS,
+				RewriteMode::Types,
 			)
 			.unwrap_or(receiver);
 		// A method is looked up on a pointer's pointee.
@@ -1500,7 +1534,7 @@ impl Semantics {
 				assumption_context,
 				receiver,
 				NormalizationDepth::Shallow,
-				RewriteFlags::ALL,
+				RewriteMode::TypesAndValues,
 			)
 			.unwrap_or(receiver);
 		for ty in [receiver, normalized] {

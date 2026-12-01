@@ -98,12 +98,22 @@ impl BodyBuilder<'_, '_> {
 				to,
 				memory,
 				ownership,
-			} => Operand::Place(self.body.push_place(Place {
-				kind: PlaceKind::Deref { pointer, ownership },
-				ty: to,
-				memory,
-				span,
-			})),
+			} => {
+				let to = self.require_sized(to, span);
+				if to == TypeIndex::ERROR {
+					return Operand::Value(self.body.push(
+						ExprKind::Error,
+						TypeIndex::ERROR,
+						span,
+					));
+				}
+				Operand::Place(self.body.push_place(Place {
+					kind: PlaceKind::Deref { pointer, ownership },
+					ty: to,
+					memory,
+					span,
+				}))
+			}
 			Type::Error => Operand::Value(self.body.push(
 				ExprKind::Error,
 				TypeIndex::ERROR,
@@ -166,6 +176,14 @@ impl BodyBuilder<'_, '_> {
 			ownership,
 		} = *self.sema.types.resolve(object_ty)
 		{
+			let to = self.require_sized(to, span);
+			if to == TypeIndex::ERROR {
+				return Operand::Value(self.body.push(
+					ExprKind::Error,
+					TypeIndex::ERROR,
+					span,
+				));
+			}
 			let pointer = match object {
 				Operand::Place(place) => self.load(place),
 				Operand::Value(value) => value,
@@ -423,6 +441,62 @@ impl BodyBuilder<'_, '_> {
 				None
 			}
 		}
+	}
+
+	/// `ty`, dereferenced through a pointer at `span`: itself when it is
+	/// `Sized` (or a slice or array, which indexing steps into), else `ERROR`,
+	/// reported.
+	fn require_sized(&mut self, ty: TypeIndex, span: TextSpan) -> TypeIndex {
+		if ty == TypeIndex::ERROR {
+			return ty;
+		}
+		let normalized = self.context().normalized(ty);
+		if matches!(
+			self.sema.types.resolve(normalized),
+			Type::Slice { .. } | Type::Array { .. }
+		) {
+			return ty;
+		}
+		let site = SourceSpan::new(self.scope.file_id, span);
+		match self.sema.is_sized(
+			self.builder.strings,
+			self.assumption_env,
+			normalized,
+		) {
+			Ok(true) => return ty,
+			Ok(false) => {
+				let found = self
+					.sema
+					.type_formatter(self.builder.strings)
+					.display_type(ty);
+				self.sema.diagnostics.push(
+					Diagnostic::error()
+						.with_code(DiagnosticCode::TraitBoundViolation.code())
+						.with_message(format!("type `{found}` is not `Sized`"))
+						.with_label(site.primary_label().with_message(
+							"cannot be accessed in linear memory without a known size",
+						)),
+				);
+			}
+			Err(SolverError::Overflow) => {
+				self.sema
+					.diagnostics
+					.push(self.sema.overflow_diagnostic(site));
+			}
+			Err(SolverError::Cycle(cycle)) => {
+				let diagnostic = self.sema.cycle_diagnostic(
+					self.builder.strings,
+					&cycle,
+					site,
+				);
+				self.sema.diagnostics.push(diagnostic);
+			}
+			Err(SolverError::Poisoned) => {}
+			Err(SolverError::Pending) => {
+				unreachable!("every signature is final when bodies are checked")
+			}
+		}
+		TypeIndex::ERROR
 	}
 
 	/// `ty`, made at `span` as a value: itself when it is a `StackValue`, else

@@ -30,7 +30,7 @@ bitsets, cached glob closures or trait-set interning are involved.
 The original design and historical implementation discussion follow.
 
 Status: both decided 2026-11-26. Decision 1 implemented; decision 2
-(option C) stage 1 implemented, stages 2 and 3 open.
+(option C) stages 1 and 3 implemented, stage 2 open.
 
 Terminology: the "completed env" below is called the normalized env in the
 code (`Semantics::normalize_env`, `AssumptionEnvArena::normalized`,
@@ -468,8 +468,9 @@ one normalized list per item with its parents' predicates in it.
    impl's completed env.
 2. A subject that is not abstract becomes the requirements of the impl that
    matches, replacing E2085; mostly worth it with general `where` clauses.
-3. `RewriteFlags` becomes normalization with or without values: nothing
-   normalizes with `EQUALITIES` alone once source 3 is gone.
+3. Done (2026-12-01): `RewriteFlags` collapsed to `RewriteMode`
+   (`TypesAndValues` / `Types`); nothing normalizes with `EQUALITIES`
+   alone once source 3 is gone.
 
 **Stage 1 as built** (`tir/clauses/normalization.rs`). What implementing it settled:
 

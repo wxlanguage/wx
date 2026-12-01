@@ -1375,6 +1375,11 @@ pub struct IntrinsicDefs {
 	/// `StackValue`'s declaration of `Repr`, which every type answers by a
 	/// compiler rule.
 	pub stack_value_repr: Option<AliasIdx>,
+	/// `Sized`, which the compiler answers from a type's linear-memory layout,
+	/// and its untyped `SIZE` and `ALIGN` constants.
+	pub sized: Option<TraitIdx>,
+	pub sized_size: Option<ConstIdx>,
+	pub sized_align: Option<ConstIdx>,
 	/// `Slice` and `Array`, which the compiler implements for the slices and
 	/// arrays `[T]` and `[T; N]`.
 	pub slice: Option<TraitIdx>,
@@ -1499,6 +1504,7 @@ impl IntrinsicDefs {
 			"Call" => &mut self.call,
 			"Function" => &mut self.function,
 			"StackValue" => &mut self.stack_value,
+			"Sized" => &mut self.sized,
 			"Slice" => &mut self.slice,
 			"Array" => &mut self.array,
 			"Pointer" => &mut self.pointer,
@@ -5211,6 +5217,9 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					self.intrinsics.call_result = declared("Result");
 				} else if self.intrinsics.stack_value == this {
 					self.intrinsics.stack_value_repr = declared("Repr");
+				} else if self.intrinsics.sized == this {
+					self.intrinsics.sized_size = constant("SIZE");
+					self.intrinsics.sized_align = constant("ALIGN");
 				} else if self.intrinsics.memory == this {
 					self.intrinsics.memory_size = declared("Size");
 					self.intrinsics.memory_data_end = constant("DATA_END");

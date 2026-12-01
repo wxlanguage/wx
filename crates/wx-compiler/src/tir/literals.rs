@@ -5,10 +5,10 @@ use codespan_reporting::diagnostic::Diagnostic;
 
 use super::clauses::{AssumptionEnvIdx, BindingRef, Readiness};
 use super::decls::{ConstIdx, TypesetIdx};
-use super::eval::ResolvedConstant;
+use super::eval::{EvaluatedConst, ResolvedConstant};
 use super::numbers::{DecimalFloat, FloatRangeError};
 use super::signatures::Semantics;
-use super::solver::{NormalizationDepth, RewriteFlags, SolverError};
+use super::solver::{NormalizationDepth, RewriteMode, SolverError};
 use super::types::{GenericFrameOwner, Substitution, Type, TypeIndex};
 use crate::ast::{Spanned, StringInterner, UnaryOp};
 use crate::{
@@ -584,19 +584,21 @@ impl Semantics {
 		constant: ConstIdx,
 		args: &[TypeIndex],
 	) -> Result<UntypedValue, SolverError> {
-		let resolved = match self.resolve_constant(strings, constant, args) {
+		let resolved = match self.resolve_constant(strings, env, constant, args)
+		{
 			Ok(resolved) => resolved,
 			Err(SolverError::Pending) => return Err(SolverError::Pending),
 			Err(_) => return Ok(UntypedValue::Failed),
 		};
 		Ok(match resolved {
+			ResolvedConstant::Exact(value) => UntypedValue::Known(value),
 			ResolvedConstant::Length(length) => {
 				let length = match self.normalize(
 					strings,
 					env,
 					length,
 					NormalizationDepth::Deep,
-					RewriteFlags::ALL,
+					RewriteMode::TypesAndValues,
 				) {
 					Ok(length) => length,
 					Err(SolverError::Pending) => {
@@ -611,16 +613,17 @@ impl Semantics {
 					_ => UntypedValue::Abstract,
 				}
 			}
-			ResolvedConstant::Instance(instance)
-				if self.constants[usize::from(instance.constant)].ty
-					== TypeIndex::CONST_FLOAT =>
-			{
-				self.float_value(strings, instance)
-					.map_or(UntypedValue::Failed, UntypedValue::KnownFloat)
+			ResolvedConstant::Instance(instance) => {
+				match self.instance_value(strings, instance, None) {
+					Ok(EvaluatedConst::Int(value)) => {
+						UntypedValue::Known(*value)
+					}
+					Ok(EvaluatedConst::Float(value)) => {
+						UntypedValue::KnownFloat(*value)
+					}
+					_ => UntypedValue::Failed,
+				}
 			}
-			ResolvedConstant::Instance(instance) => self
-				.exact_value(strings, instance.constant)
-				.map_or(UntypedValue::Failed, UntypedValue::Known),
 			ResolvedConstant::Abstract => UntypedValue::Abstract,
 			ResolvedConstant::DataEnd(_) => {
 				unreachable!("`Memory::DATA_END` is a pointer, not untyped")
@@ -800,7 +803,7 @@ impl Semantics {
 				env,
 				assumed,
 				NormalizationDepth::Deep,
-				RewriteFlags::ALL,
+				RewriteMode::TypesAndValues,
 			)?;
 			if self.representable_implies(env, assumed, ty) {
 				return Ok(true);

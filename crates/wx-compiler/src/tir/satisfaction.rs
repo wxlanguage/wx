@@ -26,7 +26,7 @@ use super::members::{MemberLookup, report_no_such_type_member};
 use super::obligations::{BoundRequirements, TypeObligation};
 use super::signatures::{LexicalScope, Semantics};
 use super::solver::{
-	NormalizationDepth, RewriteFlags, SolverError, Subjects, UnsatisfiedClause,
+	NormalizationDepth, RewriteMode, SolverError, Subjects, UnsatisfiedClause,
 };
 use super::types::{
 	GenericArgs, GenericFrameIdx, GenericParamDecl, ParamKind, Type, TypeIndex,
@@ -781,7 +781,7 @@ impl Semantics {
 			assumption_context,
 			projection,
 			NormalizationDepth::Shallow,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		) {
 			Ok(normalized) => normalized,
 			// The projection has no value (an impl omits it, or its own

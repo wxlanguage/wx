@@ -130,8 +130,6 @@ pub(super) enum Intrinsic {
 	GlobalGet,
 	GlobalSet,
 	Transmute,
-	SizeOf,
-	AlignOf,
 }
 
 impl Intrinsic {
@@ -259,8 +257,6 @@ impl Intrinsic {
 			"global_get" => Self::GlobalGet,
 			"global_set" => Self::GlobalSet,
 			"transmute" => Self::Transmute,
-			"size_of" => Self::SizeOf,
-			"align_of" => Self::AlignOf,
 			_ => return None,
 		})
 	}

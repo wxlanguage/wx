@@ -299,6 +299,6 @@ pub func exit(code: u32) -> ! {
 // projection is restricted to an already-writable slice, never an arbitrary
 // readonly reference. With borrowing it must preserve that slice's exclusive
 // borrow; replace with the typed mutable-slice projection when available.
-func slice_start_mut<T: StackValue>(slice: M::*[T]) -> M::*T {
+func slice_start_mut<T: Sized>(slice: M::*[T]) -> M::*T {
     RawPtr::from_ref(slice.as_ref()).as_ptr()
 }

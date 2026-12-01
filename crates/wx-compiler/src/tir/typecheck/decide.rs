@@ -12,7 +12,7 @@ use crate::tir::literals::{
 	ExactValue, RepresentMiss, Represented, UntypedValue,
 };
 use crate::tir::numbers::DecimalFloat;
-use crate::tir::solver::RewriteFlags;
+use crate::tir::solver::RewriteMode;
 use crate::tir::types::TypeIndex;
 
 impl BodyContext<'_> {
@@ -49,7 +49,8 @@ impl BodyContext<'_> {
 	fn decide_equal(&mut self, expr: ExprIdx, expected: TypeIndex) {
 		let actual = self.body.ty(expr);
 		let span = self.body.span(expr);
-		match self.equality(expected, actual, RewriteFlags::ALL, span) {
+		match self.equality(expected, actual, RewriteMode::TypesAndValues, span)
+		{
 			Ok(TypeEquality::Equal) => {}
 			Ok(_) => self.report_mismatch(expr, expected),
 			Err(()) => self.body.set_ty(expr, TypeIndex::ERROR),

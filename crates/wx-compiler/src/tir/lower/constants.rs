@@ -10,9 +10,11 @@
 
 use super::{Body, ExprIdx, FunctionState, Lowerer, mir};
 use crate::diagnostics::{SourceSpan, TextSpan};
+use crate::tir::clauses::AssumptionEnvIdx;
 use crate::tir::decls::ConstIdx;
 use crate::tir::eval::{
-	ConstScalar, ResolvedConstant, Unevaluable, Val, const_param_scalar,
+	ConstScalar, EvaluatedConst, ResolvedConstant, Unevaluable, Val,
+	const_param_scalar,
 };
 use crate::tir::literals::ConcreteType;
 use crate::tir::types::{GenericArgs, Type, TypeIndex};
@@ -39,78 +41,61 @@ impl Lowerer<'_> {
 				self.normalize_type(arg, file_id, span)
 			})
 			.collect::<Result<Vec<TypeIndex>, ()>>()?;
-		let instance =
-			match self.sema.resolve_constant(self.strings, constant, &args) {
-				Ok(ResolvedConstant::Instance(instance)) => instance,
-				Ok(ResolvedConstant::Length(length)) => {
-					let length = self.normalize_type(length, file_id, span)?;
-					let Type::Value { bits } = *self.sema.types.resolve(length)
-					else {
-						unreachable!("a concrete array's length is a value")
-					};
-					return Ok(state
-						.push(mir::ExprKind::Int { value: bits as i64 }, ty));
-				}
-				Ok(ResolvedConstant::DataEnd(memory)) => {
-					let memory = self.memory(memory);
-					return Ok(
-						state.push(mir::ExprKind::DataEnd { memory }, ty)
-					);
-				}
-				Ok(ResolvedConstant::Item) => {
-					return self.materialize_constant(
-						state,
-						file_id,
-						span,
-						ty,
-						&[],
-					);
-				}
-				Ok(ResolvedConstant::Abstract) => {
-					unreachable!("an instance's arguments are concrete")
-				}
-				// The checker proved the bound, so only a reported failure
-				// reaches here.
-				Err(_) => return Err(()),
-			};
-		if self.sema.constants[usize::from(instance.constant)].ty
-			== TypeIndex::CONST_FLOAT
-		{
-			let literal = self
-				.sema
-				.float_value(self.strings, instance)
-				.map_err(|_| ())?;
-			let target = match ty {
-				mir::ValueType::F32 => TypeIndex::F32,
-				mir::ValueType::F64 => TypeIndex::F64,
-				_ => unreachable!("a floating constant is used as a float"),
-			};
-			let value = self
-				.sema
-				.read_float_literal(literal, ConcreteType::Target(target))
-				.ok()
-				.ok_or(())?;
-			let scalar = match ty {
-				mir::ValueType::F32 => ConstScalar::f32(value as f32),
-				_ => ConstScalar::f64(value),
-			};
-			return self.materialize_constant(
-				state,
-				file_id,
-				span,
-				ty,
-				&[scalar],
-			);
-		}
-		// Copy the flat value out before lowering: building its nodes needs
-		// `sema` mutably, and the evaluator's slice borrows it.
+		let instance = match self.sema.resolve_constant(
+			self.strings,
+			AssumptionEnvIdx::ROOT,
+			constant,
+			&args,
+		) {
+			Ok(ResolvedConstant::Instance(instance)) => instance,
+			Ok(ResolvedConstant::Exact(value)) => {
+				let bits = i64::try_from(value)
+					.or_else(|_| u64::try_from(value).map(u64::cast_signed))
+					.expect("checked constant value fits in 64 bits");
+				return Ok(state.push(mir::ExprKind::Int { value: bits }, ty));
+			}
+			Ok(ResolvedConstant::Length(length)) => {
+				let length = self.normalize_type(length, file_id, span)?;
+				let Type::Value { bits } = *self.sema.types.resolve(length)
+				else {
+					unreachable!("a concrete array's length is a value")
+				};
+				return Ok(state.push(
+					mir::ExprKind::Int {
+						value: bits.cast_signed(),
+					},
+					ty,
+				));
+			}
+			Ok(ResolvedConstant::DataEnd(memory)) => {
+				let memory = self.memory(memory);
+				return Ok(state.push(mir::ExprKind::DataEnd { memory }, ty));
+			}
+			Ok(ResolvedConstant::Item) => {
+				return self.materialize_constant(
+					state,
+					file_id,
+					span,
+					ty,
+					&[],
+				);
+			}
+			Ok(ResolvedConstant::Abstract) => {
+				unreachable!("an instance's arguments are concrete")
+			}
+			// The checker proved the bound, so only a reported failure
+			// reaches here.
+			Err(_) => return Err(()),
+		};
+		// Copy the evaluated value out before lowering: building its nodes
+		// needs `sema` mutably, and the evaluator borrows it.
 		let used_at = SourceSpan::new(file_id, span);
-		let scalars = match self.sema.instance_value(
+		let evaluated = match self.sema.instance_value(
 			self.strings,
 			instance,
 			Some(used_at),
 		) {
-			Ok(value) => value.to_vec(),
+			Ok(value) => value.clone(),
 			Err(Unevaluable::NoValue) => {
 				self.unsupported(
 					file_id,
@@ -122,7 +107,34 @@ impl Lowerer<'_> {
 			// Reported by the instance's first reader.
 			Err(Unevaluable::Silent) => return Err(()),
 		};
-		self.materialize_constant(state, file_id, span, ty, &scalars)
+		match evaluated {
+			EvaluatedConst::Scalars(scalars) => {
+				self.materialize_constant(state, file_id, span, ty, &scalars)
+			}
+			EvaluatedConst::Int(value) => {
+				let bits = i64::try_from(value)
+					.or_else(|_| u64::try_from(value).map(u64::cast_signed))
+					.expect("checked constant value fits in 64 bits");
+				Ok(state.push(mir::ExprKind::Int { value: bits }, ty))
+			}
+			EvaluatedConst::Float(literal) => {
+				let target = match ty {
+					mir::ValueType::F32 => TypeIndex::F32,
+					mir::ValueType::F64 => TypeIndex::F64,
+					_ => unreachable!("a floating constant is used as a float"),
+				};
+				let value = self
+					.sema
+					.read_float_literal(literal, ConcreteType::Target(target))
+					.ok()
+					.ok_or(())?;
+				let scalar = match ty {
+					mir::ValueType::F32 => ConstScalar::f32(value as f32),
+					_ => ConstScalar::f64(value),
+				};
+				self.materialize_constant(state, file_id, span, ty, &[scalar])
+			}
+		}
 	}
 
 	/// A constant parameter's value: the instance's argument, a `Value` once

@@ -1,7 +1,7 @@
 # `Pointee` and `Sized`
 
-Status as of 2026-11-26: **designed; infinite types implemented** (see
-"Infinite types"), the traits not yet. A follow-up to
+Status as of 2026-12-01: **designed; infinite types and `Sized` implemented**
+(see "Order of work"), GATs and `Pointee` not yet. A follow-up to
 `slices-and-untyped-constants.md`, which settled most of the ground on
 2026-10-30/31 and stays the reference for it: `Sized` with untyped `SIZE`
 and `ALIGN` ("Sized"), rectangular nested slices and any number of unsized
@@ -680,10 +680,11 @@ superseded by the steps above.
 
 0. Finiteness, steps 1–5 of "Implementation steps" under "Infinite
    types": done 2026-11-26. Independent of the traits below.
-1. `Sized`, as in "Sized" of `slices-and-untyped-constants.md`: replaces
-   `size_of`/`align_of` and gives array elements their stride; its layout
-   runs inside constant evaluation ("Layout cycles are not infinite
-   types"). Needs no generic associated types.
+1. `Sized`, as in "Sized" of `slices-and-untyped-constants.md`: done
+   2026-12-01. Replaces `size_of`/`align_of`, answers `SIZE`/`ALIGN`
+   through `Layouts` (`u64`) inside constant evaluation ("Layout cycles are
+   not infinite types"), governs pointer thinness (`compute_pointer_metadata`)
+   and pointer dereference/field places. Needs no generic associated types.
 2. Generic associated types, as a language feature with its own tests
    (`generic-associated-types.md`, "Stages, if revived").
 3. `Pointee` with `Metadata<Size>`; `Pointer`'s metadata derived from it;

@@ -68,7 +68,7 @@ use super::satisfaction::{
 	TypeArgsNotAllowedOn, report_argument_kind, report_type_args_not_allowed,
 };
 use super::solver::{
-	ImplMember, NormalizationDepth, RewriteFlags, Solver, SolverError,
+	ImplMember, NormalizationDepth, RewriteMode, Solver, SolverError,
 };
 use super::trait_scopes::TraitScopes;
 use super::typecheck::{BodyBuilder, BodyContext};
@@ -776,8 +776,7 @@ impl Semantics {
 			self.assumption_envs.normalized(scope.generic_frame),
 			ty,
 			super::solver::NormalizationDepth::Deep,
-			super::solver::RewriteFlags::EQUALITIES
-				| super::solver::RewriteFlags::DEFINITIONS,
+			RewriteMode::Types,
 		)
 		.ok()
 	}
@@ -1176,7 +1175,7 @@ impl Semantics {
 			assumption_context,
 			receiver,
 			NormalizationDepth::Deep,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		)?;
 		let mut args = ImplArgs::from_elem(
 			TypeIndex::INFER,
@@ -7533,7 +7532,7 @@ pub(super) mod tests {
 	use crate::tir::decls::{Declarations, MemberOwner, UseItemKind};
 	use crate::tir::impls::ImplTarget;
 	use crate::tir::resolutions::{Reference, Route, Site};
-	use crate::tir::solver::{NormalizationDepth, RewriteFlags, Verdict};
+	use crate::tir::solver::{NormalizationDepth, RewriteMode, Verdict};
 	use crate::tir::types::Projection;
 	use crate::vfs;
 
@@ -7768,7 +7767,9 @@ pub(super) mod tests {
 	mod const_initializers {
 		use super::*;
 		use crate::tir::body::{Body, ElementOrder, ExprIdx, ExprKind};
-		use crate::tir::eval::{ConstScalar, ConstValue, ConstValueState};
+		use crate::tir::eval::{
+			ConstScalar, ConstValue, ConstValueState, EvaluatedConst,
+		};
 
 		fn body<'c>(case: &'c TestCase, name: &str) -> &'c Body {
 			let (DeclKind::Const(index) | DeclKind::EnumVariant(index)) =
@@ -8103,7 +8104,9 @@ pub(super) mod tests {
 
 		fn value(case: &TestCase, name: &str) -> ConstValue {
 			match state(case, name) {
-				ConstValueState::Evaluated(value) => value.clone(),
+				ConstValueState::Evaluated(EvaluatedConst::Scalars(value)) => {
+					value.clone()
+				}
 				state => panic!("`{name}` has no value: {state:?}"),
 			}
 		}
@@ -10032,7 +10035,7 @@ pub(super) mod tests {
 					self.sema.assumption_envs.normalized(frame),
 					ty,
 					NormalizationDepth::Deep,
-					RewriteFlags::ALL,
+					RewriteMode::TypesAndValues,
 				)
 				.unwrap_or_else(|error| {
 					panic!("expected {ty:?} to normalize, got {error:?}")
@@ -10061,7 +10064,7 @@ pub(super) mod tests {
 				self.sema.assumption_envs.normalized(frame),
 				ty,
 				NormalizationDepth::Deep,
-				RewriteFlags::ALL,
+				RewriteMode::TypesAndValues,
 			)
 		}
 
@@ -12500,7 +12503,7 @@ pub(super) mod tests {
 				env,
 				written,
 				NormalizationDepth::Shallow,
-				RewriteFlags::ALL,
+				RewriteMode::TypesAndValues,
 			),
 			Ok(written)
 		);
@@ -12511,7 +12514,7 @@ pub(super) mod tests {
 				env,
 				written,
 				NormalizationDepth::Deep,
-				RewriteFlags::EQUALITIES | RewriteFlags::DEFINITIONS,
+				RewriteMode::Types,
 			),
 			Ok(written)
 		);
@@ -12521,7 +12524,7 @@ pub(super) mod tests {
 				env,
 				written,
 				NormalizationDepth::Deep,
-				RewriteFlags::ALL,
+				RewriteMode::TypesAndValues,
 			),
 			Ok(expected)
 		);
@@ -13469,7 +13472,7 @@ pub(super) mod tests {
 					case.sema.assumption_envs.normalized(frame),
 					written,
 					NormalizationDepth::Deep,
-					RewriteFlags::ALL
+					RewriteMode::TypesAndValues
 				),
 				Err(SolverError::Poisoned)
 			));
@@ -13897,7 +13900,7 @@ pub(super) mod tests {
 						case.sema.assumption_envs.normalized(frame),
 						written,
 						NormalizationDepth::Deep,
-						RewriteFlags::ALL
+						RewriteMode::TypesAndValues
 					),
 					Err(SolverError::Poisoned)
 				);
@@ -17106,7 +17109,7 @@ pub(super) mod tests {
 						AssumptionEnvIdx::ROOT,
 						projection,
 						NormalizationDepth::Deep,
-						RewriteFlags::ALL
+						RewriteMode::TypesAndValues
 					),
 					Err(SolverError::Cycle(_))
 				));
@@ -17117,7 +17120,7 @@ pub(super) mod tests {
 						AssumptionEnvIdx::ROOT,
 						TypeIndex::I32,
 						NormalizationDepth::Deep,
-						RewriteFlags::ALL
+						RewriteMode::TypesAndValues
 					),
 					Ok(TypeIndex::I32)
 				);
@@ -17962,7 +17965,7 @@ pub(super) mod tests {
 				case.sema.assumption_envs.normalized(frame),
 				written,
 				NormalizationDepth::Deep,
-				RewriteFlags::ALL
+				RewriteMode::TypesAndValues
 			),
 			Err(SolverError::Poisoned)
 		));
@@ -18716,7 +18719,7 @@ pub(super) mod tests {
 						sema.assumption_envs.written(frame),
 						projection,
 						NormalizationDepth::Deep,
-						RewriteFlags::ALL
+						RewriteMode::TypesAndValues
 					),
 					Err(SolverError::Pending)
 				);
@@ -18727,7 +18730,7 @@ pub(super) mod tests {
 						sema.assumption_envs.written(frame),
 						projection,
 						NormalizationDepth::Deep,
-						RewriteFlags::ALL
+						RewriteMode::TypesAndValues
 					),
 					Ok(TypeIndex::I32)
 				);
@@ -20007,7 +20010,7 @@ pub(super) mod tests {
 							sema.assumption_envs.normalized(frame),
 							ty,
 							NormalizationDepth::Deep,
-							RewriteFlags::ALL
+							RewriteMode::TypesAndValues
 						),
 						Ok(TypeIndex::UNIT)
 					);
@@ -20193,7 +20196,7 @@ pub(super) mod tests {
 					env,
 					projection,
 					NormalizationDepth::Deep,
-					RewriteFlags::ALL
+					RewriteMode::TypesAndValues
 				),
 				Ok(repr)
 			);
@@ -20232,32 +20235,18 @@ pub(super) mod tests {
 				let ty = case.sema.generic_frames.param_types(frame)[0];
 				let projection =
 					case.sema.types.intern_projection(assoc_type_index, ty);
-				// Equality-only normalization can leave even an unproven Repr
-				// rigid. That cache entry is not evidence of membership.
 				if name == "unknown" {
-					assert_eq!(
-						case.sema.normalize(
-							&case.strings,
-							env,
-							projection,
-							NormalizationDepth::Deep,
-							RewriteFlags::EQUALITIES
-						),
-						Ok(projection)
-					);
-					let entries = case.sema.solver.normalized.len();
 					assert_eq!(
 						case.sema.stack_value_repr(&case.strings, env, ty),
 						Err(SolverError::Poisoned)
 					);
-					assert_eq!(case.sema.solver.normalized.len(), entries);
 					assert_eq!(
 						case.sema.normalize(
 							&case.strings,
 							env,
 							projection,
 							NormalizationDepth::Deep,
-							RewriteFlags::ALL
+							RewriteMode::TypesAndValues
 						),
 						Err(SolverError::Poisoned)
 					);
@@ -20717,7 +20706,7 @@ pub(super) mod tests {
 							sema.assumption_envs.normalized(frame),
 							written,
 							NormalizationDepth::Deep,
-							RewriteFlags::ALL
+							RewriteMode::TypesAndValues
 						),
 						Ok(u)
 					);

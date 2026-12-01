@@ -41,7 +41,7 @@ use super::obligations::BoundRequirements;
 use super::resolutions::{Reference, Site};
 use super::signatures::{Semantics, SemanticsBuilder};
 use super::solver::{
-	ImplMember, NormalizationDepth, RewriteFlags, SolverError, Subjects,
+	ImplMember, NormalizationDepth, RewriteMode, SolverError, Subjects,
 	UnsatisfiedClause,
 };
 use super::types::{
@@ -1399,14 +1399,14 @@ impl<'ast> SemanticsBuilder<'ast> {
 				contract,
 				expected,
 				NormalizationDepth::Deep,
-				RewriteFlags::ALL,
+				RewriteMode::TypesAndValues,
 			)?;
 			let found = sema.normalize(
 				self.strings,
 				contract,
 				found,
 				NormalizationDepth::Deep,
-				RewriteFlags::ALL,
+				RewriteMode::TypesAndValues,
 			)?;
 			// Normalizing may still meet an error (a projection with no value),
 			// which was reported where it belongs.
@@ -1495,14 +1495,14 @@ impl<'ast> SemanticsBuilder<'ast> {
 			normalized_env,
 			expected,
 			NormalizationDepth::Deep,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		)?;
 		let found = sema.normalize(
 			self.strings,
 			normalized_env,
 			found,
 			NormalizationDepth::Deep,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		)?;
 		if expected == found
 			|| sema.types.has_error(expected)

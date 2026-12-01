@@ -38,7 +38,7 @@ use super::decls::{FieldIdx, FieldOrder, StructIdx};
 use super::finiteness::FiniteType;
 use super::signatures::Semantics;
 use super::solver::{
-	NormalizationDepth, RewriteFlags, SolverError, metadata_len,
+	NormalizationDepth, RewriteMode, SolverError, metadata_len,
 };
 use super::types::{Primitive, Type, TypeIndex, TypeList};
 use crate::ast::StringInterner;
@@ -50,7 +50,7 @@ index_newtype!(AggregateIdx);
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug))]
 pub(super) struct Layout {
-	pub(super) size: u32,
+	pub(super) size: u64,
 	pub(super) align: u32,
 }
 
@@ -96,12 +96,12 @@ pub(super) struct Layouts {
 	keys: FxHashMap<AggregateKey, AggregateIdx>,
 	aggregates: Vec<AggregateLayout>,
 	/// Each field's byte offset from its aggregate's start.
-	field_offsets: Vec<u32>,
+	field_offsets: Vec<u64>,
 	/// Each Wasm value an aggregate holds, nested aggregates flattened, in
 	/// declaration order: its primitive and its byte offset from the
 	/// aggregate's start. An array field holds none: an aggregate holding
 	/// one is no `StackValue`, so it is never one value.
-	scalars: Vec<(Primitive, u32)>,
+	scalars: Vec<(Primitive, u64)>,
 	/// The index of every aggregate layout, found by its contents.
 	lookup: HashTable<AggregateIdx>,
 	hasher: FxBuildHasher,
@@ -128,13 +128,13 @@ pub(super) enum MemoryForm {
 
 impl Layouts {
 	/// Each field's byte offset, by declared index.
-	pub(super) fn field_offsets(&self, index: AggregateIdx) -> &[u32] {
+	pub(super) fn field_offsets(&self, index: AggregateIdx) -> &[u64] {
 		let fields = self.aggregates[usize::from(index)].fields;
 		rows(&self.field_offsets, fields.start, fields.len)
 	}
 
 	/// Each Wasm value's primitive and byte offset, in declaration order.
-	pub(super) fn scalars(&self, index: AggregateIdx) -> &[(Primitive, u32)] {
+	pub(super) fn scalars(&self, index: AggregateIdx) -> &[(Primitive, u64)] {
 		let scalars = self.aggregates[usize::from(index)].scalars;
 		rows(&self.scalars, scalars.start, scalars.len)
 	}
@@ -156,11 +156,14 @@ impl Layouts {
 		&self,
 		form: MemoryForm,
 		at: usize,
-	) -> (Primitive, u32) {
+	) -> (Primitive, u64) {
 		match form {
 			MemoryForm::Scalars { primitive, count } => {
 				assert!(at < count as usize, "a scalar of the value");
-				(primitive, at as u32 * primitive.size())
+				(
+					primitive,
+					u64::try_from(at).unwrap() * u64::from(primitive.size()),
+				)
 			}
 			MemoryForm::Aggregate(index) => self.scalars(index)[at],
 			MemoryForm::Empty | MemoryForm::Array(_) => {
@@ -173,7 +176,7 @@ impl Layouts {
 		match form {
 			MemoryForm::Empty => Layout { size: 0, align: 1 },
 			MemoryForm::Scalars { primitive, count } => Layout {
-				size: primitive.size() * count,
+				size: u64::from(primitive.size()) * u64::from(count),
 				align: primitive.size(),
 			},
 			MemoryForm::Aggregate(index) => {
@@ -196,11 +199,11 @@ impl Layouts {
 		if order == FieldOrder::Optimal {
 			placed.sort_by_key(|&at| std::cmp::Reverse(layouts[at].align));
 		}
-		let (mut size, mut align) = (0u32, 1);
-		let mut offsets = vec![0; fields.len()];
+		let (mut size, mut align) = (0u64, 1u32);
+		let mut offsets = vec![0u64; fields.len()];
 		for at in placed {
 			size = size
-				.checked_next_multiple_of(layouts[at].align)
+				.checked_next_multiple_of(u64::from(layouts[at].align))
 				.ok_or(SolverError::Overflow)?;
 			offsets[at] = size;
 			size = size
@@ -209,17 +212,21 @@ impl Layouts {
 			align = align.max(layouts[at].align);
 		}
 		let size = size
-			.checked_next_multiple_of(align)
+			.checked_next_multiple_of(u64::from(align))
 			.ok_or(SolverError::Overflow)?;
 
 		let mut scalars = Vec::new();
 		for (&field, &base) in fields.iter().zip(&offsets) {
 			match field {
 				MemoryForm::Empty | MemoryForm::Array(_) => {}
-				MemoryForm::Scalars { primitive, count } => scalars.extend(
-					(0..count)
-						.map(|at| (primitive, base + at * primitive.size())),
-				),
+				MemoryForm::Scalars { primitive, count } => {
+					scalars.extend((0..count).map(|at| {
+						(
+							primitive,
+							base + u64::from(at) * u64::from(primitive.size()),
+						)
+					}))
+				}
 				MemoryForm::Aggregate(index) => scalars.extend(
 					self.scalars(index)
 						.iter()
@@ -237,8 +244,8 @@ impl Layouts {
 	fn intern(
 		&mut self,
 		layout: Layout,
-		field_offsets: &[u32],
-		scalars: &[(Primitive, u32)],
+		field_offsets: &[u64],
+		scalars: &[(Primitive, u64)],
 	) -> AggregateIdx {
 		let hash = self.hasher.hash_one((layout, field_offsets, scalars));
 		let Self {
@@ -282,9 +289,9 @@ impl Layouts {
 /// alignment, and its rows.
 fn contents<'a>(
 	aggregate: &AggregateLayout,
-	field_offsets: &'a [u32],
-	scalars: &'a [(Primitive, u32)],
-) -> (Layout, &'a [u32], &'a [(Primitive, u32)]) {
+	field_offsets: &'a [u64],
+	scalars: &'a [(Primitive, u64)],
+) -> (Layout, &'a [u64], &'a [(Primitive, u64)]) {
 	(
 		aggregate.layout,
 		rows(field_offsets, aggregate.fields.start, aggregate.fields.len),
@@ -318,7 +325,7 @@ impl Semantics {
 		strings: &StringInterner,
 		assumption_context: AssumptionEnvIdx,
 		ty: TypeIndex,
-	) -> Result<Option<(Layout, Box<[(Primitive, u32)]>)>, SolverError> {
+	) -> Result<Option<(Layout, Box<[(Primitive, u64)]>)>, SolverError> {
 		let Some(form) = self.memory_form(strings, assumption_context, ty)?
 		else {
 			return Ok(None);
@@ -326,7 +333,9 @@ impl Semantics {
 		let values = match form {
 			MemoryForm::Empty => Box::default(),
 			MemoryForm::Scalars { primitive, count } => (0..count)
-				.map(|at| (primitive, at * primitive.size()))
+				.map(|at| {
+					(primitive, u64::from(at) * u64::from(primitive.size()))
+				})
 				.collect(),
 			MemoryForm::Aggregate(index) => {
 				self.solver.layouts.scalars(index).into()
@@ -337,7 +346,7 @@ impl Semantics {
 					assumption_context,
 					ty,
 					NormalizationDepth::Shallow,
-					RewriteFlags::ALL,
+					RewriteMode::TypesAndValues,
 				)?;
 				let Type::Array { of, .. } = *self.types.resolve(ty) else {
 					unreachable!("an array's form is an array's")
@@ -402,7 +411,7 @@ impl Semantics {
 		assumption_context: AssumptionEnvIdx,
 		ty: TypeIndex,
 		field: FieldIdx,
-	) -> Result<Option<u32>, SolverError> {
+	) -> Result<Option<u64>, SolverError> {
 		// An enum is laid out as its repr, its one field.
 		if let Type::Enum { .. } = *self.types.resolve(ty) {
 			return Ok(Some(0));
@@ -446,10 +455,27 @@ impl Semantics {
 				primitive: Primitive::of(ty.ty()).expect("a primitive type"),
 				count: 1,
 			},
-			Type::Funcref
-			| Type::TypedFuncref { .. }
-			| Type::GenericParam { .. }
-			| Type::Alias { .. } => return Ok(None),
+			Type::Funcref | Type::TypedFuncref { .. } => return Ok(None),
+			Type::GenericParam { .. } | Type::Alias { .. } => {
+				let intrinsics = &self.decls.intrinsics;
+				let is_handle =
+					[intrinsics.memory, intrinsics.global, intrinsics.function]
+						.into_iter()
+						.flatten()
+						.try_fold(false, |found, trait_idx| {
+							Ok(found
+								|| self.assumes(
+									assumption_context,
+									ty.ty(),
+									trait_idx,
+								)?)
+						})?;
+				if is_handle {
+					MemoryForm::Empty
+				} else {
+					return Ok(None);
+				}
+			}
 			Type::Enum { .. } => {
 				let [repr] = self.parts(ty)[..] else {
 					unreachable!("an enum's one part is its repr")
@@ -489,7 +515,7 @@ impl Semantics {
 					assumption_context,
 					length,
 					NormalizationDepth::Shallow,
-					RewriteFlags::ALL,
+					RewriteMode::TypesAndValues,
 				)?;
 				let Type::Value { bits } = *self.types.resolve(length) else {
 					return Ok(None);
@@ -501,9 +527,9 @@ impl Semantics {
 					return Ok(None);
 				};
 				let element = self.solver.layouts.layout(element);
-				let size = u32::try_from(bits)
-					.ok()
-					.and_then(|count| element.size.checked_mul(count))
+				let size = element
+					.size
+					.checked_mul(bits)
 					.ok_or(SolverError::Overflow)?;
 				MemoryForm::Array(Layout {
 					size,
@@ -572,7 +598,7 @@ impl Semantics {
 			assumption_context,
 			memory,
 			NormalizationDepth::Shallow,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		)?;
 		let Type::Memory {
 			memory_index,
@@ -589,7 +615,7 @@ impl Semantics {
 			assumption_context,
 			size,
 			NormalizationDepth::Shallow,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		)?;
 		Primitive::of(size).map(Some).ok_or(SolverError::Poisoned)
 	}
@@ -729,8 +755,8 @@ mod tests {
 	#[derive(Debug, PartialEq)]
 	struct Contents {
 		layout: Layout,
-		field_offsets: Vec<u32>,
-		scalars: Vec<(Primitive, u32)>,
+		field_offsets: Vec<u64>,
+		scalars: Vec<(Primitive, u64)>,
 	}
 
 	fn contents(case: &TestCase, index: AggregateIdx) -> Contents {
@@ -752,15 +778,15 @@ mod tests {
 		contents(case, aggregate)
 	}
 
-	fn known(size: u32, align: u32) -> Option<Layout> {
+	fn known(size: u64, align: u32) -> Option<Layout> {
 		Some(Layout { size, align })
 	}
 
 	#[test]
-	fn aggregate_layout_rejects_sizes_that_overflow_u32() {
+	fn aggregate_layout_rejects_sizes_that_overflow_u64() {
 		let mut layouts = Layouts::default();
 		let large = MemoryForm::Array(Layout {
-			size: u32::MAX,
+			size: u64::MAX,
 			align: 1,
 		});
 		let byte = MemoryForm::Scalars {
@@ -790,8 +816,8 @@ mod tests {
 	#[test]
 	fn oversized_struct_layout_queries_return_overflow_without_caching() {
 		let mut case = TestCase::new(
-			"memory heap: u32;
-			 struct Huge(a: [u8; 4294967295], b: u8);
+			"memory heap: u64;
+			 struct Huge(a: [u8; 18446744073709551615], b: u8);
 			 func f(p: heap::&Huge) {}",
 		);
 		case.diagnostics().assert_none();
@@ -813,9 +839,9 @@ mod tests {
 	}
 
 	fn aggregate(
-		(size, align): (u32, u32),
-		field_offsets: &[u32],
-		scalars: &[(Primitive, u32)],
+		(size, align): (u64, u32),
+		field_offsets: &[u64],
+		scalars: &[(Primitive, u64)],
 	) -> Contents {
 		Contents {
 			layout: Layout { size, align },
@@ -1020,7 +1046,7 @@ mod tests {
 			#[fixed_order]
 			struct Swapped(a: u8, b: u32);
 			struct Wrap<T>(a: T);
-			func f<T: StackValue>(
+			func f<T: Sized>(
 				a: Pair<u32, u8>, b: (u32, u8), c: Named, d: Swapped,
 				e: Wrap<heap::&T>, g: Wrap<heap::&u8>,
 			) {}
@@ -1043,7 +1069,7 @@ mod tests {
 	#[test]
 	fn a_pointer_holds_one_count_per_slice_level() {
 		let source = with_memories(indoc! {"
-			func f<S: Slice, A: Array>(
+			func f<S: Slice, A: Array + Sized>(
 				a: heap::&[[u8]], b: wide::*[[[u16]]], c: heap::&[[u8; 4]],
 				d: heap::&S, e: heap::&A,
 			) {}
@@ -1053,7 +1079,7 @@ mod tests {
 		assert_eq!(param_layout(&mut case, "f", 0), Ok(known(12, 4)));
 		assert_eq!(param_layout(&mut case, "f", 1), Ok(known(32, 8)));
 		assert_eq!(param_layout(&mut case, "f", 2), Ok(known(8, 4)));
-		// A slice or an array: its counts are not known until it is.
+		// A slice: its counts are not known until it is.
 		assert_eq!(param_layout(&mut case, "f", 3), Ok(None));
 		assert_eq!(param_layout(&mut case, "f", 4), Ok(known(4, 4)));
 	}
@@ -1062,7 +1088,7 @@ mod tests {
 	fn an_abstract_part_or_a_reference_has_no_layout() {
 		let source = with_memories(indoc! {"
 			struct Wrap<T>(a: T);
-			func f<T: StackValue, Mem: Memory>(
+			func f<T: StackValue + Sized, Mem: Memory>(
 				a: T, b: Wrap<T>, c: heap::&T, d: Mem::&u8,
 				e: func(u32) -> u32, g: (u8, func(u32) -> u32),
 			) {}

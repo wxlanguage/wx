@@ -8,8 +8,8 @@ pub use package as core;
 pub mod intrinsics;
 use intrinsics::*;
 pub use intrinsics::{
-    align_of, i32_wrap_i64, i64_extend_i32, memory_copy, memory_fill, size_of,
-    transmute, trap, u64_extend_u32,
+    i32_wrap_i64, i64_extend_i32, memory_copy, memory_fill, transmute, trap,
+    u64_extend_u32,
 };
 
 pub type i8;
@@ -205,7 +205,7 @@ pub trait Ord: PartialOrd + Eq {
 
 /// The slice of `len` values starting at `data`.
 #[inline]
-pub func slice_from_parts<Mem: Memory, T: StackValue>(
+pub func slice_from_parts<Mem: Memory, T: Sized>(
     data: Mem::&T,
     len: Mem::Size,
 ) -> Mem::&[T] {
@@ -214,7 +214,7 @@ pub func slice_from_parts<Mem: Memory, T: StackValue>(
 
 /// The exclusive slice of `len` values starting at `data`.
 #[inline]
-pub func slice_from_parts_mut<Mem: Memory, T: StackValue>(
+pub func slice_from_parts_mut<Mem: Memory, T: Sized>(
     data: Mem::*T,
     len: Mem::Size,
 ) -> Mem::*[T] {
@@ -223,7 +223,7 @@ pub func slice_from_parts_mut<Mem: Memory, T: StackValue>(
 
 /// The array of the one value `data` points at.
 #[inline]
-pub func array_from_ref<Mem: Memory, T: StackValue>(
+pub func array_from_ref<Mem: Memory, T: Sized>(
     data: Mem::&T,
 ) -> Mem::&[T; 1] {
     transmute(data)
@@ -231,7 +231,7 @@ pub func array_from_ref<Mem: Memory, T: StackValue>(
 
 /// The exclusive array of the one value `data` points at.
 #[inline]
-pub func array_from_mut<Mem: Memory, T: StackValue>(
+pub func array_from_mut<Mem: Memory, T: Sized>(
     data: Mem::*T,
 ) -> Mem::*[T; 1] {
     transmute(data)
@@ -266,14 +266,14 @@ pub trait Array: Slice {
     const LEN: const_int;
 
     func as_slice<
-        Self: Array where { const LEN: Mem::Size, Value: StackValue },
+        Self: Sized + Array where { const LEN: Mem::Size, Value: Sized },
         Mem: Memory,
     >(self: Mem::&Self) -> Mem::&[Self::Value] {
         slice_from_parts(transmute(self), Self::LEN)
     }
 
     func as_slice_mut<
-        Self: Array where { const LEN: Mem::Size, Value: StackValue },
+        Self: Sized + Array where { const LEN: Mem::Size, Value: Sized },
         Mem: Memory,
     >(self: Mem::*Self) -> Mem::*[Self::Value] {
         slice_from_parts_mut(transmute(self), Self::LEN)
@@ -1909,7 +1909,8 @@ pub typeset PointerSize:
     + PartialEq
     + PartialOrd
     + UnsignedInt
-    + StackValue { u32, u64 }
+    + StackValue
+    + Sized where { const SIZE: Self, const ALIGN: Self } { u32, u64 }
 
 /// How a value sits on the Wasm stack; the compiler answers it from the type's
 /// structure. `Repr` is the value's Wasm values as wx's own primitives: its
@@ -1921,6 +1922,14 @@ pub trait StackValue {
     type Repr;
 }
 
+/// A type with a compile-time-known layout in linear memory: its byte size and
+/// the alignment it needs. `SIZE` is a multiple of `ALIGN`, so it is also the
+/// stride between elements of an array.
+pub trait Sized {
+    const SIZE: const_int;
+    const ALIGN: const_int;
+}
+
 /// The types of a single Wasm value.
 pub typeset StackScalar { i32, i64, f32, f64, funcref }
 
@@ -1928,7 +1937,7 @@ pub typeset StackScalar { i32, i64, f32, f64, funcref }
 /// pointer's structure. `Metadata` is what the pointer carries beside its
 /// address, each count a `Memory::Size`: `()` for a pointer to a value or an
 /// array, the length for a pointer to a slice.
-pub trait Pointer: StackValue where {
+pub trait Pointer: Sized + StackValue where {
     Repr = <(Self::Memory::Size, Self::Metadata) as StackValue>::Repr,
 } {
     type Memory: Memory;
@@ -1969,7 +1978,7 @@ pub func address<P: Pointer>(pointer: P) -> P::Memory::Size {
     address
 }
 
-pub trait Global: StackValue {
+pub trait Global: StackValue + Sized {
     type Value: StackValue where { Repr: StackScalar };
 
     /// This global, as a value: a body generic over `G: Global` reaches it
@@ -1987,7 +1996,7 @@ pub trait GlobalMut: Global {
     }
 }
 
-pub trait Memory: StackValue {
+pub trait Memory: StackValue + Sized {
     type Size: PointerSize;
 
     /// This memory, as a value: a body generic over `M: Memory` reaches it
@@ -2028,7 +2037,7 @@ pub trait Call: StackValue {
     func call(self: Self, args: Self::Args) -> Self::Result;
 }
 
-pub trait Function: Call {
+pub trait Function: Call + Sized {
     /// This function, as a value: a body generic over `F: Function` calls
     /// it with `F::SELF.call(args)`.
     const SELF: Self;
@@ -2038,13 +2047,17 @@ pub struct Layout<Mem: Memory>(size: Mem::Size, align: Mem::Size);
 
 impl<Mem: Memory> Layout<Mem> {
     #[inline]
-    pub func of<T>() -> Self {
-        Self{ size: size_of::<T, Mem>(), align: align_of::<T, Mem>() }
+    pub func of<
+        T: Sized where { const SIZE: Mem::Size, const ALIGN: Mem::Size },
+    >() -> Self {
+        Self{ size: T::SIZE, align: T::ALIGN }
     }
 
     #[inline]
-    pub func array<T>(count: Mem::Size) -> Self {
-        Self{ align: align_of::<T, Mem>(), size: size_of::<T, Mem>() * count }
+    pub func array<
+        T: Sized where { const SIZE: Mem::Size, const ALIGN: Mem::Size },
+    >(count: Mem::Size) -> Self {
+        Self{ align: T::ALIGN, size: T::SIZE * count }
     }
 
     #[inline]
@@ -2067,7 +2080,12 @@ pub trait Allocator {
     ) -> Self::Mem::*u8;
 
     #[inline]
-    func allocate_value<T: StackValue>(
+    func allocate_value<
+        T: StackValue + Sized where {
+            const SIZE: Self::Mem::Size,
+            const ALIGN: Self::Mem::Size,
+        },
+    >(
         self: Self::Mem::*Self,
         value: T,
     ) -> Self::Mem::*T {
@@ -2077,7 +2095,12 @@ pub trait Allocator {
     }
 
     #[inline]
-    func allocate_slice_uninit<T: StackValue>(
+    func allocate_slice_uninit<
+        T: Sized where {
+            const SIZE: Self::Mem::Size,
+            const ALIGN: Self::Mem::Size,
+        },
+    >(
         self: Self::Mem::*Self,
         len: Self::Mem::Size,
     ) -> Self::Mem::*[T] {
@@ -2117,10 +2140,17 @@ impl<Mem: Memory, T> RawPtr<Mem, T> {
     pub func cast<U>(self: Self) -> RawPtr<Mem, U> {
         RawPtr{ addr: self.addr }
     }
+
+    /// Rounds `addr` up to the next multiple of `align`.
+    /// **`align` must be a power of two.**
+    #[inline]
+    pub func align_up(self: Self, align: Mem::Size) -> Self {
+        Self{ addr: (self.addr + align - 1) & ^(align - 1) }
+    }
 }
 
 /// What needs `T`'s pointers thin: an address and nothing else.
-impl<Mem: Memory, T: StackValue> RawPtr<Mem, T> {
+impl<Mem: Memory, T: Sized> RawPtr<Mem, T> {
     #[inline]
     pub func from_ref(ref: Mem::&T) -> Self {
         Self{ addr: transmute(ref) }
@@ -2140,22 +2170,17 @@ impl<Mem: Memory, T: StackValue> RawPtr<Mem, T> {
     pub func as_ptr(self: Self) -> Mem::*T {
         transmute(self.addr)
     }
+}
 
+impl<Mem: Memory, T: Sized where { const SIZE: Mem::Size }> RawPtr<Mem, T> {
     #[inline]
     pub func sub(self: Self, count: Mem::Size) -> Self {
-        Self{ addr: self.addr - count * size_of::<T, Mem>() }
+        Self{ addr: self.addr - count * T::SIZE }
     }
 
     #[inline]
     pub func add(self: Self, count: Mem::Size) -> Self {
-        Self{ addr: self.addr + count * size_of::<T, Mem>() }
-    }
-
-    /// Rounds `addr` up to the next multiple of `align`.
-    /// **`align` must be a power of two.**
-    #[inline]
-    pub func align_up(self: Self, align: Mem::Size) -> Self {
-        Self{ addr: (self.addr + align - 1) & ^(align - 1) }
+        Self{ addr: self.addr + count * T::SIZE }
     }
 }
 

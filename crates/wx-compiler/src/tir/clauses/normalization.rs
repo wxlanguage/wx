@@ -11,7 +11,7 @@ use super::{
 use crate::ast::StringInterner;
 use crate::diagnostics::SourceSpan;
 use crate::tir::signatures::Semantics;
-use crate::tir::solver::{NormalizationDepth, RewriteFlags, SolverError};
+use crate::tir::solver::{NormalizationDepth, RewriteMode, SolverError};
 use crate::tir::types::{GenericFrameIdx, Projection, Type, TypeIndex};
 
 /// What one frame's clauses are rewritten against.
@@ -458,7 +458,7 @@ impl Semantics {
 			env,
 			ty,
 			NormalizationDepth::Deep,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		) {
 			Ok(normalized) => normalized,
 			Err(error) => {

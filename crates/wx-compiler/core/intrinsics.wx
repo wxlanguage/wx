@@ -609,9 +609,3 @@ pub func global_set<G: GlobalMut>(g: G, value: G::Value);
 pub func transmute<T: StackValue, U: StackValue where { Repr = T::Repr }>(
     value: T,
 ) -> U;
-
-#[intrinsic]
-pub func size_of<T, Mem: Memory>() -> Mem::Size;
-
-#[intrinsic]
-pub func align_of<T, Mem: Memory>() -> Mem::Size;

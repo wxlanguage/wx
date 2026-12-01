@@ -30,7 +30,7 @@ use crate::tir::body::{
 };
 use crate::tir::clauses::AssumptionEnvIdx;
 use crate::tir::decls::{ConstIdx, FieldIdx, MemberKind};
-use crate::tir::eval::ResolvedConstant;
+use crate::tir::eval::{EvaluatedConst, ResolvedConstant};
 use crate::tir::members::{TraitImplLookup, TraitMemberSelection};
 use crate::tir::types::Primitive;
 use crate::tir::types::{GenericArgs, Type, TypeIndex};
@@ -611,25 +611,28 @@ impl Lowerer<'_> {
 					self.normalize_type(arg, file_id, span)
 				})
 				.collect::<Result<Vec<TypeIndex>, ()>>()?;
-			let instance =
-				match self.sema.resolve_constant(self.strings, constant, &args)
-				{
-					Ok(ResolvedConstant::Instance(instance)) => instance,
-					_ => {
-						self.unsupported(
-							file_id,
-							span,
-							"an associated or generic constant pattern",
-						)?;
-						unreachable!()
-					}
-				};
-			let used_at = SourceSpan::new(file_id, span);
-			match self.sema.instance_value(
+			let instance = match self.sema.resolve_constant(
 				self.strings,
-				instance,
-				Some(used_at),
+				AssumptionEnvIdx::ROOT,
+				constant,
+				&args,
 			) {
+				Ok(ResolvedConstant::Instance(instance)) => instance,
+				_ => {
+					self.unsupported(
+						file_id,
+						span,
+						"an associated or generic constant pattern",
+					)?;
+					unreachable!()
+				}
+			};
+			let used_at = SourceSpan::new(file_id, span);
+			match self
+				.sema
+				.instance_value(self.strings, instance, Some(used_at))
+				.and_then(EvaluatedConst::as_scalars)
+			{
 				Ok(value) => value.to_vec(),
 				Err(_) => {
 					self.unsupported(
