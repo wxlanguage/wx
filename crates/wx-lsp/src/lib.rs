@@ -6,6 +6,7 @@ mod convert;
 mod diagnostics;
 mod documents;
 mod hover;
+mod incremental;
 mod projects;
 mod query;
 mod rename;
@@ -20,6 +21,6 @@ mod trace;
 #[cfg(test)]
 mod tests;
 
+pub use backend::{Backend, build_service, build_service_incremental};
 #[cfg(not(target_arch = "wasm32"))]
-pub use backend::run_stdio;
-pub use backend::{Backend, build_service};
+pub use backend::{run_stdio, run_stdio_incremental};

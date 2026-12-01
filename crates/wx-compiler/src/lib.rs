@@ -4,6 +4,7 @@ pub mod backend;
 mod backend_tests;
 pub mod codegen;
 pub mod diagnostics;
+pub mod incremental;
 mod index;
 pub mod mir;
 pub mod opt;
