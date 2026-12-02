@@ -7,7 +7,6 @@ use string_interner::symbol::SymbolU32;
 use crate::index::index_newtype;
 
 pub mod body;
-pub mod inline;
 pub mod references;
 mod signatures;
 

@@ -805,6 +805,28 @@ fn test_pub_memory_and_global_record_pub() {
 }
 
 #[test]
+fn test_pub_import_records_pub() {
+	let case = TestCase::new(indoc! {r#"
+        pub import "env" as public_env {
+            func ping();
+        }
+        import "env" as private_env {
+            func secret();
+        }
+    "#});
+
+	case.diagnostics().assert_none();
+	let Item::Import { pub_at, .. } = case.item(0) else {
+		panic!("item 0 is {}, not an import block", item_kind(case.item(0)))
+	};
+	assert!(pub_at.is_some());
+	let Item::Import { pub_at, .. } = case.item(1) else {
+		panic!("item 1 is {}, not an import block", item_kind(case.item(1)))
+	};
+	assert!(pub_at.is_none());
+}
+
+#[test]
 fn test_bare_glob_with_no_path_reports_unexpected_token() {
 	// `*` needs at least one namespace segment before it — `parse_use_tree`
 	// always parses an identifier first, so a lone `*` right after `use`

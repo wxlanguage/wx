@@ -224,23 +224,25 @@ impl<'a> Printer<'a> {
 					.map(|entry| self.export_entry(entry)),
 			),
 			Item::Import {
+				pub_at,
 				external_name,
 				internal_name,
 				entries,
 				..
 			} => Sexp::head(
 				"import",
-				[
-					Sexp::atom(self.text(external_name)),
-					Sexp::atom(self.name(internal_name.inner)),
-				]
-				.into_iter()
-				.chain(
-					self.ast
-						.list(entries)
-						.iter()
-						.map(|entry| self.import_entry(entry)),
-				),
+				self.visibility(pub_at)
+					.into_iter()
+					.chain([
+						Sexp::atom(self.text(external_name)),
+						Sexp::atom(self.name(internal_name.inner)),
+					])
+					.chain(
+						self.ast
+							.list(entries)
+							.iter()
+							.map(|entry| self.import_entry(entry)),
+					),
 			),
 			Item::Enum {
 				pub_at,

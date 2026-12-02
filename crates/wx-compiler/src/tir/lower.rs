@@ -2509,6 +2509,7 @@ mod tests {
 
 	use super::*;
 	use crate::diagnostics::Diagnostics;
+	use crate::opt;
 	use crate::tir::body::BodyOwner;
 	use crate::tir::decls::{ConstIdx, MemberOwner};
 	use crate::tir::resolutions::Reference;
@@ -2592,7 +2593,7 @@ mod tests {
 			func wide() -> f64 { value::<f64>() }
 			export { narrow as "narrow", wide as "wide" }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let text =
 				"1.0000000596046447753906250000000000000000000000000000001";
@@ -2658,7 +2659,7 @@ mod tests {
 	}
 
 	fn instantiate(source: &str) -> (wasmtime::Store<()>, wasmtime::Instance) {
-		instantiate_with_policy(source, Some(mir::inline::Policy::DEFAULT))
+		instantiate_with_policy(source, Some(opt::inline::Policy::DEFAULT))
 	}
 
 	/// An engine with the proposals lowering emits: a memory with a `u64`
@@ -2674,7 +2675,7 @@ mod tests {
 	/// sequence `wx build` runs (`backend::emit`).
 	fn instantiate_with_policy(
 		source: &str,
-		policy: Option<mir::inline::Policy>,
+		policy: Option<opt::inline::Policy>,
 	) -> (wasmtime::Store<()>, wasmtime::Instance) {
 		let mut strings = crate::symbols::Keyword::create_interner();
 		let graph =
@@ -2916,7 +2917,7 @@ mod tests {
 			let code = mir.code(mir::FunctionId::new(index as u32));
 			assert_eq!(code.callees().count(), 0);
 		}
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let add = instance
 				.get_typed_func::<(i32, i32), i32>(&mut store, "add")
@@ -3187,7 +3188,7 @@ mod tests {
 			}
 			export { named, single, state }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			for (name, expected) in
 				[("named", 3), ("single", 10), ("state", 10)]
@@ -3262,7 +3263,7 @@ mod tests {
 					export {{ run }}
 					"#
 				);
-				for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+				for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 					let (mut store, instance) =
 						instantiate_with_policy(&source, policy);
 					let run = instance.get_func(&mut store, "run").unwrap();
@@ -3298,7 +3299,7 @@ mod tests {
 			func read() -> i32 { trace.get() }
 			export { divide, remainder, read }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			for name in ["divide", "remainder"] {
 				let run = instance
@@ -3334,7 +3335,7 @@ mod tests {
 					export {{ discarded, ordered, converted, read }}
 					"#
 				);
-				for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+				for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 					let (mut store, instance) =
 						instantiate_with_policy(&source, policy);
 					for invalid in [f64::NAN, f64::INFINITY, 1e30] {
@@ -3399,7 +3400,7 @@ mod tests {
 			func run(x: i32) -> i32 { (10 / x) * 0 }
 			export { run }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let run = instance
 				.get_typed_func::<i32, i32>(&mut store, "run")
@@ -3427,7 +3428,7 @@ mod tests {
 			}
 			export { branch, repeat }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let branch = instance
 				.get_typed_func::<i32, i32>(&mut store, "branch")
@@ -3458,7 +3459,7 @@ mod tests {
 			}
 			export { divide32, divide64, remainder32, remainder64, overflow32, overflow64, folded }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			assert!(
 				instance
@@ -3643,7 +3644,7 @@ mod tests {
 			}
 			export { u8_ops, i8_ops, u16_ops, i16_ops }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let u8_ops = instance
 				.get_typed_func::<i32, (i32, i32, i32, i32)>(
@@ -3699,7 +3700,7 @@ mod tests {
 			}
 			export { compound }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let compound = instance
 				.get_typed_func::<(i32, i32), (i32, i32)>(
@@ -3727,7 +3728,7 @@ mod tests {
 			}
 			export { u8_ops, i8_ops }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let u8_ops = instance
 				.get_typed_func::<(i32, i32), (i32, i32, i32)>(
@@ -3995,7 +3996,7 @@ mod tests {
 			}
 			export { run }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let run = instance
 				.get_typed_func::<(), i32>(&mut store, "run")
@@ -4025,7 +4026,7 @@ mod tests {
 			}
 			export { called, aggregate }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			for (name, expected) in [("called", 15), ("aggregate", 12)] {
 				let run = instance
@@ -4061,7 +4062,7 @@ mod tests {
 			}
 			export { branch, repeat }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let branch = instance
 				.get_typed_func::<i32, i32>(&mut store, "branch")
@@ -4194,7 +4195,7 @@ mod tests {
 		let bytes = crate::backend::emit(
 			&mut mir,
 			&strings,
-			Some(crate::mir::inline::Policy::DEFAULT),
+			Some(crate::opt::inline::Policy::DEFAULT),
 		)
 		.expect("lowered MIR must encode")
 		.encode();
@@ -4519,7 +4520,7 @@ mod tests {
 			}
 			export { run, identity }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let run = instance
 				.get_typed_func::<(), i32>(&mut store, "run")
@@ -4551,7 +4552,7 @@ mod tests {
 			}
 			export { run }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let run = instance
 				.get_typed_func::<(), i32>(&mut store, "run")
@@ -4573,7 +4574,7 @@ mod tests {
 			}
 			export { run, read }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let run = instance
 				.get_typed_func::<(), i32>(&mut store, "run")
@@ -5673,7 +5674,7 @@ mod tests {
 			}
 			export { sum, later }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			for (name, expected) in [("sum", 6), ("later", 120)] {
 				let run = instance
@@ -5699,7 +5700,7 @@ mod tests {
 			}
 			export { sum }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let sum = instance
 				.get_typed_func::<i32, i32>(&mut store, "sum")
@@ -5736,7 +5737,7 @@ mod tests {
 			}
 			export { aggregate, block_result }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let aggregate = instance
 				.get_typed_func::<i32, (i32, i32, i32)>(&mut store, "aggregate")
@@ -5769,7 +5770,7 @@ mod tests {
 			}
 			export { run }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let run = instance
 				.get_typed_func::<i32, (i32, i32, i32)>(&mut store, "run")
@@ -5818,7 +5819,7 @@ mod tests {
             }
             export { run as "run" }
         "#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let run = instance
 				.get_typed_func::<i32, f64>(&mut store, "run")
@@ -5867,7 +5868,7 @@ mod tests {
 				iterations += 1;
 			}
 		}
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let escape = instance
 				.get_typed_func::<(f64, f64, i32), i32>(&mut store, "escape")
@@ -7492,7 +7493,7 @@ mod tests {
 		let built = crate::backend::emit(
 			&mut built,
 			&strings,
-			Some(mir::inline::Policy::DEFAULT),
+			Some(opt::inline::Policy::DEFAULT),
 		)
 		.expect("lowered MIR must encode")
 		.encode();
@@ -8209,7 +8210,7 @@ mod tests {
 		export { folded, runtime }
 	"#;
 		let mut results = Vec::new();
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let runtime = instance
 				.get_typed_func::<(i32, u32), (i32, i32, i32, i32)>(
@@ -8240,7 +8241,7 @@ mod tests {
 		}
 		export { signed, unsigned }
 	"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let signed = instance
 				.get_typed_func::<(i32, i32), (i32, i32, i32, i32, i32, i32)>(
@@ -8294,7 +8295,7 @@ mod tests {
 		func bits(x: f64) -> i64 { core::intrinsics::i64_reinterpret_f64(-x) }
 		export { run, bits }
 	"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let run = instance
 				.get_typed_func::<f64, (f64, f64, f64, i32, i32)>(
@@ -8355,7 +8356,7 @@ mod tests {
 		}
 		export { run }
 	"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let run = instance
 				.get_typed_func::<i32, (i32, i32, i32)>(&mut store, "run")
@@ -8397,7 +8398,7 @@ mod tests {
 		}
 		export { run }
 	"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let run = instance
 				.get_typed_func::<i32, (i32, i32)>(&mut store, "run")
@@ -8440,7 +8441,7 @@ mod tests {
 		}
 		export { run }
 	"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let run = instance
 				.get_typed_func::<(i32, i32, i32), (i32, i32)>(
@@ -8476,7 +8477,7 @@ mod tests {
 		}
 		export { run }
 	"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let run = instance
 				.get_typed_func::<(), (i32, i32)>(&mut store, "run")
@@ -8499,7 +8500,7 @@ mod tests {
 		func read() -> i32 { log.get() }
 		export { run, read }
 	"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let run = instance
 				.get_typed_func::<(), i32>(&mut store, "run")
@@ -8535,7 +8536,7 @@ mod tests {
 		}
 		export { run }
 	"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let run = instance
 				.get_typed_func::<i32, (i32, i32, i32, i32, i32)>(
@@ -8590,7 +8591,7 @@ mod tests {
 		}
 		export { gcd, crc }
 	"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let gcd = instance
 				.get_typed_func::<(u32, u32), u32>(&mut store, "gcd")
@@ -8674,7 +8675,7 @@ mod tests {
 		}
 		export { run }
 	"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let mut strings = crate::symbols::Keyword::create_interner();
 			let graph = crate::tir::signatures::tests::source_graph(
 				source,
@@ -8686,7 +8687,7 @@ mod tests {
 			)
 			.expect("import must lower");
 			if let Some(policy) = policy {
-				mir::inline::run(&mut mir, policy);
+				opt::inline::run(&mut mir, policy);
 			}
 			let bytes = crate::backend::emit(&mut mir, &strings, None)
 				.unwrap()
@@ -8728,7 +8729,7 @@ mod tests {
 			wasmtime::Memory,
 		),
 	) {
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let memory = instance.get_memory(&mut store, "heap").unwrap();
 			check(&mut store, &instance, memory);
@@ -8792,7 +8793,7 @@ mod tests {
 			func named() -> i32 { narrow::<-1>() * 10 + narrow::<const NEG>() }
 			export { sum, wide, picked, code, named }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let call_i32 = |store: &mut wasmtime::Store<()>, name| {
 				instance
@@ -8898,7 +8899,7 @@ mod tests {
 			func repeated() -> u64 { repeat::<5>() }
 			export { typed, typed_repeat, repeated, wide as "wide" }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let call = |store: &mut wasmtime::Store<()>, name| {
 				instance
@@ -8926,7 +8927,7 @@ mod tests {
 			}
 			export { direct }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let direct = instance
 				.get_typed_func::<(), i32>(&mut store, "direct")
@@ -9801,6 +9802,150 @@ mod tests {
 				.call(&mut *store, (64, 9))
 				.unwrap();
 			assert_eq!(read_bytes(store, memory, 64, 2), [5, 9]);
+		});
+	}
+
+	/// `as_mut`, `subslice` and `subslice_mut` compute element-strided
+	/// pointers, accept empty subslices at the end without indexing past it,
+	/// and trap on out-of-bounds or overflowing ranges.
+	#[test]
+	fn slice_as_mut_and_subslice_lower() {
+		let source = r#"
+			#[memory_limits{ min_pages: 1 }]
+			memory heap: u32;
+			func write_first(s: heap::*[u32], v: u32) {
+				s.as_mut().* = v;
+			}
+			func write_array_first(address: u32, v: u16) {
+				local a: heap::*[u16; 3] = transmute(address);
+				a.as_mut().* = v;
+			}
+			func sub_get(s: heap::&[u32], start: u32, len: u32, idx: u32) -> u32 {
+				s.subslice(start, len)[idx]
+			}
+			func sub_len(s: heap::&[u32], start: u32, len: u32) -> u32 {
+				s.subslice(start, len).len()
+			}
+			func sub_mut_set(
+				s: heap::*[u32],
+				start: u32,
+				len: u32,
+				idx: u32,
+				v: u32,
+			) {
+				local sub = s.subslice_mut(start, len);
+				sub[idx] = v;
+			}
+			func arr_sub() -> u16 {
+				local a: heap::&[u16; 4] = [10, 20, 30, 40];
+				local sub = a.subslice(1, 2);
+				sub[0] + sub[1]
+			}
+			func arr_sub_mut(address: u32, v: u16) {
+				local a: heap::*[u16; 3] = transmute(address);
+				a.subslice_mut(1, 2)[1] = v;
+			}
+			export {
+				write_first as "write_first",
+				write_array_first as "write_array_first",
+				sub_get as "sub_get",
+				sub_len as "sub_len",
+				sub_mut_set as "sub_mut_set",
+				arr_sub as "arr_sub",
+				arr_sub_mut as "arr_sub_mut",
+				heap as "heap"
+			}
+		"#;
+		each_policy(source, |store, instance, memory| {
+			// Four u32s at offset 64: [10, 20, 30, 40].
+			memory
+				.write(
+					&mut *store,
+					64,
+					&[10, 0, 0, 0, 20, 0, 0, 0, 30, 0, 0, 0, 40, 0, 0, 0],
+				)
+				.unwrap();
+			let sub_get = instance
+				.get_typed_func::<(u32, u32, u32, u32, u32), u32>(
+					&mut *store,
+					"sub_get",
+				)
+				.unwrap();
+			let sub_len = instance
+				.get_typed_func::<(u32, u32, u32, u32), u32>(
+					&mut *store,
+					"sub_len",
+				)
+				.unwrap();
+			let sub_mut_set = instance
+				.get_typed_func::<(u32, u32, u32, u32, u32, u32), ()>(
+					&mut *store,
+					"sub_mut_set",
+				)
+				.unwrap();
+
+			// Multi-byte element subslice: elements [20, 30].
+			assert_eq!(
+				sub_get.call(&mut *store, (64, 4, 1, 2, 0)).unwrap(),
+				20
+			);
+			assert_eq!(
+				sub_get.call(&mut *store, (64, 4, 1, 2, 1)).unwrap(),
+				30
+			);
+
+			// Empty subslice at the very end succeeds without trapping.
+			assert_eq!(sub_len.call(&mut *store, (64, 4, 4, 0)).unwrap(), 0);
+			assert_eq!(sub_len.call(&mut *store, (64, 0, 0, 0)).unwrap(), 0);
+
+			// Out-of-bounds and overflow-prone ranges trap.
+			assert!(sub_len.call(&mut *store, (64, 4, 5, 0)).is_err());
+			assert!(sub_len.call(&mut *store, (64, 4, 2, 3)).is_err());
+			assert!(sub_len.call(&mut *store, (64, 4, u32::MAX, 1)).is_err());
+			assert!(sub_len.call(&mut *store, (64, 4, 1, u32::MAX)).is_err());
+
+			// Mutable subslice writes at (base + (start + idx) * 4).
+			sub_mut_set.call(&mut *store, (64, 4, 1, 2, 1, 99)).unwrap();
+			assert_eq!(
+				sub_get.call(&mut *store, (64, 4, 0, 4, 2)).unwrap(),
+				99
+			);
+
+			// Slice::as_mut writes the first element.
+			instance
+				.get_typed_func::<(u32, u32, u32), ()>(
+					&mut *store,
+					"write_first",
+				)
+				.unwrap()
+				.call(&mut *store, (64, 4, 77))
+				.unwrap();
+			assert_eq!(
+				sub_get.call(&mut *store, (64, 4, 0, 4, 0)).unwrap(),
+				77
+			);
+
+			// Array subslice, array subslice_mut, and array as_mut.
+			let arr_sub = instance
+				.get_typed_func::<(), u32>(&mut *store, "arr_sub")
+				.unwrap();
+			assert_eq!(arr_sub.call(&mut *store, ()).unwrap(), 50);
+
+			memory.write(&mut *store, 128, &[1, 0, 2, 0, 3, 0]).unwrap();
+			instance
+				.get_typed_func::<(u32, u32), ()>(
+					&mut *store,
+					"write_array_first",
+				)
+				.unwrap()
+				.call(&mut *store, (128, 11))
+				.unwrap();
+			instance
+				.get_typed_func::<(u32, u32), ()>(&mut *store, "arr_sub_mut")
+				.unwrap()
+				.call(&mut *store, (128, 33))
+				.unwrap();
+			assert_eq!(read_bytes(store, memory, 128, 6), [11, 0, 2, 0, 33, 0]);
 		});
 	}
 

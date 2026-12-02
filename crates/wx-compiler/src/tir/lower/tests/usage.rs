@@ -50,7 +50,7 @@ fn ipv4_parser_agrees_with_the_standard_library() {
 		}
 	}
 
-	for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+	for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 		let (mut store, instance) = instantiate_with_policy(source, policy);
 		let memory = instance.get_memory(&mut store, "memory").unwrap();
 		let parse = instance

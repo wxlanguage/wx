@@ -870,12 +870,14 @@ impl<'a> Builder<'a> {
 				self.build_export_definition(span, *entries)
 			}
 			ast::Item::Import {
+				pub_at,
 				external_name,
 				internal_name,
 				entries,
 				..
 			} => self.build_import_definition(
 				span,
+				*pub_at,
 				external_name,
 				Some(internal_name),
 				*entries,
@@ -1111,13 +1113,18 @@ impl<'a> Builder<'a> {
 	fn build_import_definition(
 		&mut self,
 		span: TextSpan,
+		pub_at: Option<TextOffset>,
 		module: &TextSpan,
 		alias: Option<&ast::Spanned<SymbolU32>>,
 		entries: ast::List<ast::ImportEntry>,
 	) -> NodeId {
 		let ast = self.ast;
-		let mut items: Vec<NodeId> =
-			vec![self.text(Text::Import), self.source_text(*module)];
+		let mut items: Vec<NodeId> = Vec::new();
+		if pub_at.is_some() {
+			items.push(self.text(Text::Pub));
+		}
+		items.push(self.text(Text::Import));
+		items.push(self.source_text(*module));
 
 		if let Some(alias) = alias {
 			items.push(self.text(Text::As));

@@ -843,7 +843,7 @@ mod tests {
 	use codespan_reporting::diagnostic::{Diagnostic, LabelStyle};
 
 	use crate::diagnostics::DiagnosticCode;
-	use crate::mir;
+	use crate::opt;
 	use crate::symbols::Keyword;
 	use crate::testing::DiagnosticView;
 	use crate::tir::signatures::tests::source_graph;
@@ -860,7 +860,7 @@ mod tests {
 		let module = crate::backend::emit(
 			&mut mir,
 			&strings,
-			Some(mir::inline::Policy::DEFAULT),
+			Some(opt::inline::Policy::DEFAULT),
 		)
 		.expect("lowered MIR encodes");
 		let engine = wasmtime::Engine::default();

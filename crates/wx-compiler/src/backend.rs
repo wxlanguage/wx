@@ -4,19 +4,23 @@
 
 use crate::ast::StringInterner;
 use crate::codegen::{self, WasmModule};
-use crate::mir::{self, MIR};
+use crate::mir::MIR;
+use crate::opt;
 
 /// Optionally inline, optimize reached function bodies, and emit retained items.
 /// `None` skips inlining; function optimization and reachability always run.
 pub fn emit(
 	mir: &mut MIR,
 	strings: &StringInterner,
-	inline: Option<mir::inline::Policy>,
+	inline: Option<opt::inline::Policy>,
 ) -> Result<WasmModule, ()> {
-	if let Some(policy) = inline {
-		mir::inline::run(mir, policy);
-	}
-	let reached = crate::opt::optimize_reachable(mir);
+	let reached = match inline {
+		Some(policy) => {
+			opt::inline::run_and_optimize(mir, policy);
+			opt::Reachability::collect(mir)
+		}
+		None => opt::optimize_reachable(mir),
+	};
 	codegen::Builder::build(mir, strings, &reached)
 }
 
@@ -83,7 +87,7 @@ mod tests {
 				.assert_no_errors();
 			let mut mir = lowered.expect("the package lowers");
 			let bytes =
-				emit(&mut mir, &strings, Some(mir::inline::Policy::DEFAULT))
+				emit(&mut mir, &strings, Some(opt::inline::Policy::DEFAULT))
 					.unwrap()
 					.encode();
 			let engine = wasmtime::Engine::default();
@@ -122,7 +126,7 @@ mod tests {
 		.expect("the source lowers");
 		assert_eq!(mir.functions.len(), 2);
 		let bytes =
-			emit(&mut mir, &strings, Some(mir::inline::Policy::DEFAULT))
+			emit(&mut mir, &strings, Some(opt::inline::Policy::DEFAULT))
 				.expect("the MIR encodes")
 				.encode();
 		assert_eq!(mir.functions.len(), 2, "MIR IDs stay stable");
@@ -152,7 +156,7 @@ mod tests {
 			func run(x: i32) -> i32 { return x; dead(x) }
 			export { run as "run" }
 		"#;
-		for inline in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for inline in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let mut strings = crate::symbols::Keyword::create_interner();
 			let graph = source_graph(source, &mut strings);
 			let mut mir = crate::tir::lower(
@@ -192,5 +196,73 @@ mod tests {
 				assert_eq!(run.call(&mut store, x).unwrap(), x);
 			}
 		}
+	}
+
+	/// Bottom-up optimization simplifies small multi-scalar struct wrappers
+	/// before inlining decisions, exposing their constant fields to the
+	/// caller's constant/branch folder and eliminating dead host imports.
+	#[test]
+	fn bottom_up_opt_and_inline_fold_struct_constants_and_drop_dead_imports() {
+		let source = r#"
+			import "host" as host {
+				func public_only(x: i32) -> i32;
+			}
+			struct Scope(is_public: Bool, a: i32, b: i32, c: i32);
+			impl Scope {
+				func private() -> Self {
+					Self{ is_public: False, a: 10, b: 20, c: 30 }
+				}
+				func is_pub(self: Self) -> Bool {
+					self.is_public
+				}
+			}
+			func run_a(x: i32) -> i32 {
+				local s = Scope::private();
+				if (s.is_pub()) {
+					host::public_only(x)
+				} else {
+					x + s.a + s.b + s.c
+				}
+			}
+			func run_b(x: i32) -> i32 {
+				local s = Scope::private();
+				if (s.is_pub()) {
+					host::public_only(x)
+				} else {
+					x + s.a + s.b + s.c + 1
+				}
+			}
+			export { run_a as "run_a", run_b as "run_b" }
+		"#;
+		let mut strings = crate::symbols::Keyword::create_interner();
+		let graph = source_graph(source, &mut strings);
+		let mut mir = crate::tir::lower(
+			&mut crate::tir::check(&graph, &mut strings),
+			&strings,
+		)
+		.expect("lowers");
+		let bytes =
+			emit(&mut mir, &strings, Some(opt::inline::Policy::DEFAULT))
+				.expect("emits")
+				.encode();
+
+		let engine = wasmtime::Engine::default();
+		let module = wasmtime::Module::new(&engine, &bytes).unwrap();
+		assert_eq!(
+			module.imports().count(),
+			0,
+			"dead host import behind folded struct flag must be eliminated"
+		);
+		let mut store = wasmtime::Store::new(&engine, ());
+		let instance =
+			wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
+		let run_a = instance
+			.get_typed_func::<i32, i32>(&mut store, "run_a")
+			.unwrap();
+		let run_b = instance
+			.get_typed_func::<i32, i32>(&mut store, "run_b")
+			.unwrap();
+		assert_eq!(run_a.call(&mut store, 5).unwrap(), 65);
+		assert_eq!(run_b.call(&mut store, 5).unwrap(), 66);
 	}
 }

@@ -4,6 +4,7 @@
 mod reachability;
 
 use super::*;
+use crate::opt;
 use crate::testing::DiagnosticView;
 use crate::vfs;
 
@@ -238,7 +239,7 @@ fn compare_emitter_size_locals_and_execution() {
 		let mut reference = None;
 		for mode in [Mode::Direct, Mode::Graph, Mode::GraphWithTee] {
 			let (strings, mut mir) = lower(&source);
-			mir::inline::run(&mut mir, mir::inline::Policy::DEFAULT);
+			opt::inline::run(&mut mir, opt::inline::Policy::DEFAULT);
 			let module = compile(&mut mir, &strings, mode);
 			let locals: usize = module
 				.code
@@ -294,7 +295,7 @@ fn graph_emission_removes_dead_calls_without_changing_item_ids() {
 		let (strings, mut mir) = lower(source);
 		// ATTRIBUTE_ONLY keeps helper calls in the arena until graph construction.
 		if inline {
-			mir::inline::run(&mut mir, mir::inline::Policy::ATTRIBUTE_ONLY);
+			opt::inline::run(&mut mir, opt::inline::Policy::ATTRIBUTE_ONLY);
 		}
 		assert_eq!(
 			mir.functions.len(),
@@ -341,7 +342,7 @@ fn reachability_skips_a_removed_callee_and_the_program_still_executes() {
 	for inline in [false, true] {
 		let (strings, mut mir) = lower(source);
 		if inline {
-			mir::inline::run(&mut mir, mir::inline::Policy::ATTRIBUTE_ONLY);
+			opt::inline::run(&mut mir, opt::inline::Policy::ATTRIBUTE_ONLY);
 		}
 		let mir::Item::Function(caller) = mir.exports[0].item else {
 			panic!("run is an exported function");

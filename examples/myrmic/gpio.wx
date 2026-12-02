@@ -1,0 +1,81 @@
+// GPIO host wrappers (`gpio` namespace).
+use super::host;
+use super::host::{Option, Result, Status};
+pub use super::host::{Edge, Level, Pin};
+
+impl Pin {
+    /// Returns whether `pin` is supported and available on the host hardware.
+    pub func is_supported(pin: u32) -> Result<Bool> {
+        host::gpio::is_pin_supported(pin).into_result()
+    }
+
+    /// Claims `pin` if supported on the host, returning `Option::none` otherwise.
+    pub func try_get(pin: u32) -> Result<Option<Self>> {
+        local sup = Self::is_supported(pin);
+        if (sup.is_err()) {
+            return Result::err(sup.status(), Option::none(Self::from_raw(0)))
+        }
+        if (sup.unwrap()) {
+            Result::ok(Option::some(Self::from_raw(pin)))
+        } else {
+            Result::ok(Option::none(Self::from_raw(0)))
+        }
+    }
+
+    /// Reads the current pin level.
+    pub func read(self: Self) -> Result<Level> {
+        host::gpio::read(self).into_result()
+    }
+
+    pub func is_high(self: Self) -> Result<Bool> {
+        local res = self.read();
+        if (res.is_err()) { return Result::err(res.status(), False) };
+        Result::ok(res.unwrap() == Level::High)
+    }
+
+    pub func is_low(self: Self) -> Result<Bool> {
+        local res = self.read();
+        if (res.is_err()) { return Result::err(res.status(), False) };
+        Result::ok(res.unwrap() == Level::Low)
+    }
+
+    pub func set(self: Self, level: Level) -> Status {
+        host::gpio::set(self, level)
+    }
+
+    pub func set_high(self: Self) -> Status {
+        host::gpio::set(self, Level::High)
+    }
+
+    pub func set_low(self: Self) -> Status {
+        host::gpio::set(self, Level::Low)
+    }
+
+    pub func wait_for_level(self: Self, level: Level) -> Status {
+        host::gpio::wait_for_level(self, level)
+    }
+
+    pub func wait_for_high(self: Self) -> Status {
+        host::gpio::wait_for_level(self, Level::High)
+    }
+
+    pub func wait_for_low(self: Self) -> Status {
+        host::gpio::wait_for_level(self, Level::Low)
+    }
+
+    pub func wait_for_edge(self: Self, edge: Edge) -> Status {
+        host::gpio::wait_for_edge(self, edge)
+    }
+
+    pub func wait_for_rising_edge(self: Self) -> Status {
+        host::gpio::wait_for_edge(self, Edge::Rising)
+    }
+
+    pub func wait_for_falling_edge(self: Self) -> Status {
+        host::gpio::wait_for_edge(self, Edge::Falling)
+    }
+
+    pub func wait_for_any_edge(self: Self) -> Status {
+        host::gpio::wait_for_edge(self, Edge::Any)
+    }
+}

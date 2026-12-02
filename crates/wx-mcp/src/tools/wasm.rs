@@ -4,7 +4,7 @@
 use schemars::JsonSchema;
 use serde::Deserialize;
 use wx_compiler::diagnostics::Diagnostics as _;
-use wx_compiler::{backend, mir, tir};
+use wx_compiler::{backend, opt, tir};
 
 use super::capped;
 use crate::analysis::Analysis;
@@ -46,7 +46,7 @@ pub(crate) fn wasm(
 	let module = backend::emit(
 		&mut mir,
 		&analysis.strings,
-		Some(mir::inline::Policy::DEFAULT),
+		Some(opt::inline::Policy::DEFAULT),
 	)
 	.map_err(|()| "WebAssembly code generation failed".to_owned())?;
 	let bytes = module.encode();

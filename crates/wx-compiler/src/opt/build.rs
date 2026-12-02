@@ -239,7 +239,8 @@ impl Builder<'_> {
 					return false;
 				}
 				let value = self.pop();
-				self.value(NodeKind::Unary(op, value), ty);
+				let node = self.function.fold_unary(op, value, scalar(ty));
+				self.built.push(node);
 				true
 			}
 			ExprKind::Binary { op, lhs, rhs } => {
@@ -249,11 +250,22 @@ impl Builder<'_> {
 				let rhs = self.pop();
 				let lhs = self.pop();
 				if op.can_trap() {
-					let op = TrappingOp::Binary(op, lhs, rhs);
-					let effect = self.effect(Effect::Trapping(op));
-					self.result(effect, 0, scalar(ty));
+					if let Some(folded) = self.function.fold_trapping_binary(
+						op,
+						lhs,
+						rhs,
+						scalar(ty),
+					) {
+						self.built.push(folded);
+					} else {
+						let op = TrappingOp::Binary(op, lhs, rhs);
+						let effect = self.effect(Effect::Trapping(op));
+						self.result(effect, 0, scalar(ty));
+					}
 				} else {
-					self.value(NodeKind::Binary(op, lhs, rhs), ty);
+					let node =
+						self.function.fold_binary(op, lhs, rhs, scalar(ty));
+					self.built.push(node);
 				}
 				true
 			}
@@ -263,7 +275,8 @@ impl Builder<'_> {
 				}
 				let rhs = self.pop();
 				let lhs = self.pop();
-				self.value(NodeKind::Compare(op, lhs, rhs), ty);
+				let node = self.function.fold_compare(op, lhs, rhs);
+				self.built.push(node);
 				true
 			}
 			ExprKind::Convert { op, value } => {
@@ -272,11 +285,21 @@ impl Builder<'_> {
 				}
 				let value = self.pop();
 				if op.can_trap() {
-					let op = TrappingOp::Convert(op, value);
-					let effect = self.effect(Effect::Trapping(op));
-					self.result(effect, 0, scalar(ty));
+					if let Some(folded) = self.function.fold_trapping_convert(
+						op,
+						value,
+						scalar(ty),
+					) {
+						self.built.push(folded);
+					} else {
+						let op = TrappingOp::Convert(op, value);
+						let effect = self.effect(Effect::Trapping(op));
+						self.result(effect, 0, scalar(ty));
+					}
 				} else {
-					self.value(NodeKind::Convert(op, value), ty);
+					let node =
+						self.function.fold_convert(op, value, scalar(ty));
+					self.built.push(node);
 				}
 				true
 			}
@@ -565,6 +588,17 @@ impl Builder<'_> {
 			return false;
 		}
 		let condition = self.pop();
+		if let NodeKind::Int(value) =
+			self.function.kind(self.function.resolve(condition))
+		{
+			return if value != 0 {
+				self.expr(then)
+			} else if let Some(otherwise) = otherwise {
+				self.expr(otherwise)
+			} else {
+				true
+			};
+		}
 		let writes = self.writes.of(expr);
 		let exit = self.open_join(writes, scalars(self.mir, ty).len());
 		let saved = self.save(writes);
@@ -597,6 +631,30 @@ impl Builder<'_> {
 			return false;
 		}
 		let selector = self.pop();
+		let selector_resolved = self.function.resolve(selector);
+		if let NodeKind::Int(value) = self.function.kind(selector_resolved) {
+			let selector_ty = self.function.ty(selector_resolved);
+			let target = self
+				.body
+				.cases(cases)
+				.iter()
+				.find(|case| {
+					let case_val = match selector_ty {
+						ScalarType::I32 => i64::from(case.value as i32),
+						_ => case.value,
+					};
+					case_val == value
+				})
+				.map(|case| case.body)
+				.or(default);
+			return match target {
+				Some(body) => self.expr(body),
+				None => {
+					self.effect(Effect::Unreachable);
+					false
+				}
+			};
+		}
 		let writes = self.writes.of(expr);
 		let exit = self.open_join(writes, scalars(self.mir, ty).len());
 		let saved = self.save(writes);

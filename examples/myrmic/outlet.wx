@@ -1,0 +1,99 @@
+// Signal Layer outlet discovery and writing (`outlet` namespace).
+use super::{M, host};
+use super::host::{Option, OutBuf, Result, Status, TapKind};
+pub use super::host::OutletHandle;
+use super::postcard::Encoder;
+use super::tap::{ListEntry, fnv1a_32};
+
+/// Resolved Signal Layer outlet handle paired with its declared `WireType::TYPE_ID`.
+pub struct Outlet(handle: OutletHandle, type_id: u32);
+
+impl Outlet {
+    /// Resolves `name` to an `Outlet`, using `id_slot` to receive its wire type id.
+    /// Returns `Ok(Option::none)` if `name` is not registered.
+    pub func resolve(name: M::&[u8], id_slot: M::*u32) -> Result<Option<Self>> {
+        local zero = Self{ handle: OutletHandle(0), type_id: 0 };
+        local resolved = host::outlet::outlet_resolve(name).into_result();
+        if (resolved.is_err()) {
+            return Result::err(resolved.status(), Option::none(zero))
+        }
+        local opt = resolved.unwrap();
+        if (opt.is_none()) { return Result::ok(Option::none(zero)) };
+        local handle = opt.unwrap();
+        local status =
+            host::outlet::outlet_type_id(handle, OutBuf::new(id_slot));
+        if (status.is_err()) { return Result::err(status, Option::none(zero)) };
+        Result::ok(Option::some(Self{ handle, type_id: id_slot.* }))
+    }
+
+    pub func raw_handle(self: Self) -> OutletHandle {
+        self.handle
+    }
+
+    pub func wire_type_id(self: Self) -> u32 {
+        self.type_id
+    }
+
+    /// Writes a raw postcard-encoded command payload into this outlet.
+    /// Returns `Status::ERR_SERIALISATION` if the host rejects decoding (`EINVAL`),
+    /// `Status::ESTALE` if the handle is stale (re-resolve), or `Status::SUCCESS`.
+    pub func write(self: Self, bytes: M::&[u8]) -> Status {
+        local status = host::outlet::outlet_write_retained(self.handle, bytes);
+        if (status == Status::EINVAL) { return Status::ERR_SERIALISATION };
+        status
+    }
+
+    /// Encodes and writes an `f32`, checking `wire_type_id == fnv1a_32("f32")` first.
+    pub func write_f32(self: Self, value: f32, scratch: M::*[u8]) -> Status {
+        if (self.type_id != fnv1a_32("f32")) { return Status::TYPE_MISMATCH };
+        local enc = Encoder::new(scratch).write_f32(value).finish();
+        if (enc.is_err()) { return enc.status() };
+        self.write(enc.unwrap())
+    }
+
+    /// Encodes and writes a `bool`, checking `wire_type_id == fnv1a_32("bool")` first.
+    pub func write_bool(self: Self, value: Bool, scratch: M::*[u8]) -> Status {
+        if (self.type_id != fnv1a_32("bool")) { return Status::TYPE_MISMATCH };
+        local enc = Encoder::new(scratch).write_bool(value).finish();
+        if (enc.is_err()) { return enc.status() };
+        self.write(enc.unwrap())
+    }
+
+    /// Encodes and writes a `u32`, checking `wire_type_id == fnv1a_32("u32")` first.
+    pub func write_u32(self: Self, value: u32, scratch: M::*[u8]) -> Status {
+        if (self.type_id != fnv1a_32("u32")) { return Status::TYPE_MISMATCH };
+        local enc = Encoder::new(scratch).write_u32(value).finish();
+        if (enc.is_err()) { return enc.status() };
+        self.write(enc.unwrap())
+    }
+}
+
+/// Returns the number of registered outlets.
+pub func list_len() -> Result<u32> {
+    host::outlet::outlet_list_len().into_result()
+}
+
+/// Reads the name and kind of the outlet at `index`.
+/// Returns `Ok(Option::none)` if `index` is out of bounds.
+pub func list_entry(
+    index: u32,
+    name_buf: M::*[u8],
+    kind_slot: M::*TapKind,
+) -> Result<Option<ListEntry>> {
+    local empty = ListEntry{ name: "", kind: TapKind::RETAINED };
+    local res = host::outlet::outlet_list_entry(
+        index,
+        name_buf,
+        OutBuf::new(kind_slot),
+    )
+        .into_result();
+    if (res.is_err()) { return Result::err(res.status(), Option::none(empty)) };
+    local opt = res.unwrap();
+    if (opt.is_none()) { return Result::ok(Option::none(empty)) };
+    local len = opt.unwrap();
+    local clamped = if (len > name_buf.len()) { name_buf.len() } else { len };
+    Result::ok(Option::some(ListEntry{
+        name: name_buf.subslice(0, clamped),
+        kind: kind_slot.*,
+    }))
+}

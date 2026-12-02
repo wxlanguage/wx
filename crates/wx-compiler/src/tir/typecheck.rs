@@ -9349,6 +9349,40 @@ mod tests {
 	}
 
 	#[test]
+	fn slice_as_mut_and_subslice_typecheck() {
+		let case = TestCase::new(indoc! {"
+				memory heap: u32;
+				func ok(
+					ro: heap::&[u32],
+					rw: heap::*[u32],
+					arr_ro: heap::&[u16; 4],
+					arr_rw: heap::*[u16; 4],
+				) {
+					local p: heap::*u32 = rw.as_mut();
+					local ap: heap::*u16 = arr_rw.as_mut();
+					local s1: heap::&[u32] = ro.subslice(1, 2);
+					local s2: heap::&[u32] = rw.subslice(0, 1);
+					local s3: heap::*[u32] = rw.subslice_mut(1, 2);
+					local a1: heap::&[u16] = arr_ro.subslice(1, 2);
+					local a2: heap::*[u16] = arr_rw.subslice_mut(1, 2);
+					_ = (p, ap, s1, s2, s3, a1, a2);
+				}
+				func bad(ro: heap::&[u32], arr_ro: heap::&[u16; 4]) {
+					_ = ro.as_mut();
+					_ = ro.subslice_mut(0, 1);
+					_ = arr_ro.as_mut();
+					_ = arr_ro.subslice_mut(0, 1);
+				}
+			"});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::TypeMistmatch,
+			DiagnosticCode::TypeMistmatch,
+			DiagnosticCode::TypeMistmatch,
+			DiagnosticCode::TypeMistmatch,
+		]);
+	}
+
+	#[test]
 	fn a_load_reads_a_stack_value() {
 		let case = TestCase::new(indoc! {"
 				memory heap: u32;

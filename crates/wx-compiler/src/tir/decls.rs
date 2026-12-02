@@ -1386,10 +1386,11 @@ pub struct IntrinsicDefs {
 	pub array: Option<TraitIdx>,
 	/// `Slice`'s declaration of `Value`: a slice's or an array's element.
 	pub slice_value: Option<AliasIdx>,
-	/// `Slice`'s bodiless `len` and `as_ref`, which lowering supplies from
-	/// the receiver's type. Its other functions, and `Array`'s, have bodies.
+	/// `Slice`'s bodiless `len`, `as_ref` and `as_mut`, which lowering supplies
+	/// from the receiver's type. Its other functions, and `Array`'s, have bodies.
 	pub slice_len: Option<FunctionIdx>,
 	pub slice_as_ref: Option<FunctionIdx>,
+	pub slice_as_mut: Option<FunctionIdx>,
 	/// `Array`'s declaration of `LEN`: an array's length.
 	pub array_len: Option<ConstIdx>,
 	/// `Memory`'s declaration of `DATA_END`: where a memory's static data
@@ -1411,15 +1412,16 @@ pub struct IntrinsicDefs {
 impl IntrinsicDefs {
 	/// Whether the compiler supplies `function`, a member of `trait_index`
 	/// for a type that trait is implemented for structurally: `Call` of a
-	/// function reference, and `Slice`'s bodiless `len` and `as_ref`. Any
-	/// other member of such a trait is its default body.
+	/// function reference, and `Slice`'s bodiless `len`, `as_ref` and `as_mut`.
+	/// Any other member of such a trait is its default body.
 	pub fn supplies(
 		&self,
 		trait_index: TraitIdx,
 		function: FunctionIdx,
 	) -> bool {
 		self.call == Some(trait_index)
-			|| [self.slice_len, self.slice_as_ref].contains(&Some(function))
+			|| [self.slice_len, self.slice_as_ref, self.slice_as_mut]
+				.contains(&Some(function))
 	}
 
 	/// Whether `alias` is a type the compiler provides, a primitive or a
@@ -4391,6 +4393,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 		file_id: FileId,
 		external_name: Spanned<SymbolU32>,
 		internal_name: Spanned<SymbolU32>,
+		pub_at: Option<TextOffset>,
 	) -> ImportIdx {
 		let index = ImportIdx::new(u32::try_from(self.imports.len()).unwrap());
 		let package_id = self.namespaces.scope(parent).package_id;
@@ -4399,7 +4402,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 			ItemDecl::new(
 				DeclKind::Import(index),
 				internal_name,
-				Visibility::Private,
+				Visibility::from(pub_at),
 			),
 		);
 		let scope = self.namespaces.push_scope(
@@ -5240,6 +5243,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 						};
 					self.intrinsics.slice_len = function("len");
 					self.intrinsics.slice_as_ref = function("as_ref");
+					self.intrinsics.slice_as_mut = function("as_mut");
 				} else if self.intrinsics.pointer == this {
 					self.intrinsics.pointer_memory = declared("Memory");
 					self.intrinsics.pointer_pointee = declared("Pointee");
@@ -5436,6 +5440,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				debug_assert_eq!(block_index, actual_index);
 			}
 			ast::Item::Import {
+				pub_at,
 				internal_name,
 				external_name,
 				entries,
@@ -5454,6 +5459,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					file_id,
 					external_name,
 					internal_name,
+					*pub_at,
 				);
 				let own_namespace =
 					self.imports[usize::from(import)].scope.into();
@@ -5461,7 +5467,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					namespace,
 					internal_name.inner,
 					self.imports[usize::from(import)].loc,
-					Visibility::Public,
+					Visibility::from(*pub_at),
 				) {
 					self.diagnostics.push(
 						DuplicateDefinitionDiagnostic {

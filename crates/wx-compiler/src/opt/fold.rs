@@ -1,0 +1,1161 @@
+//! Constant folding and sound algebraic simplification for `opt::Function`.
+//!
+//! Every fold preserves exact WebAssembly semantics:
+//! - `I32` constants stay sign-extended in `NodeKind::Int(i64)`.
+//! - `F32` constants keep their 32-bit IEEE 754 pattern zero-extended in
+//!   `NodeKind::Float(u64)`.
+//! - Integer shifts mask their shift count modulo bit width.
+//! - Trapping ops (`DivS`/`DivU`/`RemS`/`RemU`, `TruncS`/`TruncU`) only fold
+//!   when guaranteed not to trap; trapping cases stay as `Effect::Trapping`.
+//! - Floating-point folds respect `-0.0` and Wasm `min`/`max`/`nearest` rules
+//!   and avoid fabricating or altering NaN payloads.
+
+use super::{Function, NodeId, NodeKind};
+use crate::mir::{BinaryOp, CompareOp, ConvertOp, UnaryOp};
+use crate::wasm::ScalarType;
+
+impl Function {
+	/// Build and simplify a pure unary node.
+	pub(super) fn fold_unary(
+		&mut self,
+		op: UnaryOp,
+		value: NodeId,
+		ty: ScalarType,
+	) -> NodeId {
+		let value = self.resolve(value);
+		match (op, self.kind(value)) {
+			(UnaryOp::Eqz, NodeKind::Int(v)) => {
+				return self.node(NodeKind::Int(i64::from(v == 0)), ty);
+			}
+			(UnaryOp::Eqz, NodeKind::Compare(cmp, lhs, rhs)) => {
+				if let Some(inverted) = invert_compare(cmp, self.ty(lhs)) {
+					return self.fold_compare(inverted, lhs, rhs);
+				}
+			}
+			(UnaryOp::Eqz, NodeKind::Unary(UnaryOp::Eqz, inner))
+				if self.is_bool(inner) =>
+			{
+				return self.resolve(inner);
+			}
+			(UnaryOp::Neg, NodeKind::Float(bits)) => {
+				return self.node(NodeKind::Float(bits ^ sign_bit(ty)), ty);
+			}
+			(UnaryOp::Neg, NodeKind::Unary(UnaryOp::Neg, inner)) => {
+				return self.resolve(inner);
+			}
+			(UnaryOp::Abs, NodeKind::Float(bits)) => {
+				return self.node(NodeKind::Float(bits & !sign_bit(ty)), ty);
+			}
+			(UnaryOp::Abs, NodeKind::Unary(UnaryOp::Abs, _)) => {
+				return value;
+			}
+			(
+				UnaryOp::Sqrt
+				| UnaryOp::Floor
+				| UnaryOp::Ceil
+				| UnaryOp::Trunc
+				| UnaryOp::Nearest,
+				NodeKind::Float(bits),
+			) => {
+				if let Some(folded) = eval_float_unary(op, ty, bits) {
+					return self.node(NodeKind::Float(folded), ty);
+				}
+			}
+			_ => {}
+		}
+		self.node(NodeKind::Unary(op, value), ty)
+	}
+
+	/// Build and simplify a pure (non-trapping) binary node.
+	pub(super) fn fold_binary(
+		&mut self,
+		op: BinaryOp,
+		lhs: NodeId,
+		rhs: NodeId,
+		ty: ScalarType,
+	) -> NodeId {
+		debug_assert!(
+			!op.can_trap(),
+			"trapping ops go through fold_trapping_binary"
+		);
+		let lhs = self.resolve(lhs);
+		let rhs = self.resolve(rhs);
+		match (self.kind(lhs), self.kind(rhs)) {
+			(NodeKind::Int(a), NodeKind::Int(b)) => {
+				let folded = eval_int_binary(op, ty, a, b);
+				return self.node(NodeKind::Int(folded), ty);
+			}
+			(NodeKind::Float(a), NodeKind::Float(b)) => {
+				if let Some(folded) = eval_float_binary(op, ty, a, b) {
+					return self.node(NodeKind::Float(folded), ty);
+				}
+			}
+			_ => {}
+		}
+
+		if is_integer(ty) {
+			if let Some(simplified) = self.simplify_int_binary(op, lhs, rhs, ty)
+			{
+				return simplified;
+			}
+		} else if op == BinaryOp::Copysign && lhs == rhs {
+			return lhs;
+		}
+
+		self.node(NodeKind::Binary(op, lhs, rhs), ty)
+	}
+
+	/// Try to fold a trapping integer binary op (`DivS`/`DivU`/`RemS`/`RemU`)
+	/// into a pure value when guaranteed not to trap. Returns `None` if the
+	/// trapping effect must be kept.
+	pub(super) fn fold_trapping_binary(
+		&mut self,
+		op: BinaryOp,
+		lhs: NodeId,
+		rhs: NodeId,
+		ty: ScalarType,
+	) -> Option<NodeId> {
+		debug_assert!(op.can_trap());
+		let lhs = self.resolve(lhs);
+		let rhs = self.resolve(rhs);
+		match (self.kind(lhs), self.kind(rhs)) {
+			(NodeKind::Int(a), NodeKind::Int(b)) => {
+				let folded = eval_int_div_rem(op, ty, a, b)?;
+				Some(self.node(NodeKind::Int(folded), ty))
+			}
+			(_, NodeKind::Int(1)) => match op {
+				BinaryOp::DivS | BinaryOp::DivU => Some(lhs),
+				BinaryOp::RemS | BinaryOp::RemU => {
+					Some(self.node(NodeKind::Int(0), ty))
+				}
+				_ => None,
+			},
+			_ => None,
+		}
+	}
+
+	/// Build and simplify a comparison node (always `ScalarType::I32`).
+	pub(super) fn fold_compare(
+		&mut self,
+		op: CompareOp,
+		lhs: NodeId,
+		rhs: NodeId,
+	) -> NodeId {
+		let lhs = self.resolve(lhs);
+		let rhs = self.resolve(rhs);
+		let operand_ty = self.ty(lhs);
+		match (self.kind(lhs), self.kind(rhs)) {
+			(NodeKind::Int(a), NodeKind::Int(b)) => {
+				let result = eval_int_compare(op, operand_ty, a, b);
+				return self
+					.node(NodeKind::Int(i64::from(result)), ScalarType::I32);
+			}
+			(NodeKind::Float(a), NodeKind::Float(b)) => {
+				let result = eval_float_compare(op, operand_ty, a, b);
+				return self
+					.node(NodeKind::Int(i64::from(result)), ScalarType::I32);
+			}
+			_ => {}
+		}
+
+		if is_integer(operand_ty) && lhs == rhs {
+			let result = matches!(
+				op,
+				CompareOp::Eq
+					| CompareOp::LeS
+					| CompareOp::LeU
+					| CompareOp::GeS
+					| CompareOp::GeU
+			);
+			return self
+				.node(NodeKind::Int(i64::from(result)), ScalarType::I32);
+		}
+
+		// Simplify comparisons of known 0/1 boolean results against 0 or 1.
+		if operand_ty == ScalarType::I32
+			&& matches!(op, CompareOp::Eq | CompareOp::Ne)
+		{
+			let bool_const = match (self.kind(lhs), self.kind(rhs)) {
+				(_, NodeKind::Int(c @ (0 | 1))) if self.is_bool(lhs) => {
+					Some((lhs, c))
+				}
+				(NodeKind::Int(c @ (0 | 1)), _) if self.is_bool(rhs) => {
+					Some((rhs, c))
+				}
+				_ => None,
+			};
+			if let Some((b, c)) = bool_const {
+				let keep = (op == CompareOp::Ne && c == 0)
+					|| (op == CompareOp::Eq && c == 1);
+				return if keep {
+					b
+				} else {
+					self.fold_unary(UnaryOp::Eqz, b, ScalarType::I32)
+				};
+			}
+		}
+
+		self.node(NodeKind::Compare(op, lhs, rhs), ScalarType::I32)
+	}
+
+	/// Build and simplify a non-trapping conversion node.
+	pub(super) fn fold_convert(
+		&mut self,
+		op: ConvertOp,
+		value: NodeId,
+		ty: ScalarType,
+	) -> NodeId {
+		debug_assert!(
+			!op.can_trap(),
+			"trapping conversions go through fold_trapping_convert"
+		);
+		let value = self.resolve(value);
+		let from_ty = self.ty(value);
+		if op == ConvertOp::Reinterpret
+			&& let NodeKind::Convert(ConvertOp::Reinterpret, inner) =
+				self.kind(value)
+			&& self.ty(inner) == ty
+		{
+			return self.resolve(inner);
+		}
+		if let Some(kind) = eval_convert(op, from_ty, ty, self.kind(value)) {
+			return self.node(kind, ty);
+		}
+		self.node(NodeKind::Convert(op, value), ty)
+	}
+
+	/// Try to fold a trapping float-to-int conversion (`TruncS`/`TruncU`)
+	/// when the constant operand is strictly within Wasm's non-trapping range.
+	pub(super) fn fold_trapping_convert(
+		&mut self,
+		op: ConvertOp,
+		value: NodeId,
+		ty: ScalarType,
+	) -> Option<NodeId> {
+		debug_assert!(op.can_trap());
+		let value = self.resolve(value);
+		let NodeKind::Float(bits) = self.kind(value) else {
+			return None;
+		};
+		let folded = eval_float_trunc(op, self.ty(value), ty, bits)?;
+		Some(self.node(NodeKind::Int(folded), ty))
+	}
+
+	/// Whether `node` is statically guaranteed to produce `0` or `1` (`I32`).
+	fn is_bool(&self, node: NodeId) -> bool {
+		let node = self.resolve(node);
+		matches!(
+			self.kind(node),
+			NodeKind::Compare(..) | NodeKind::Unary(UnaryOp::Eqz, _)
+		)
+	}
+
+	fn simplify_int_binary(
+		&mut self,
+		op: BinaryOp,
+		lhs: NodeId,
+		rhs: NodeId,
+		ty: ScalarType,
+	) -> Option<NodeId> {
+		let lhs_const = match self.kind(lhs) {
+			NodeKind::Int(v) => Some(v),
+			_ => None,
+		};
+		let rhs_const = match self.kind(rhs) {
+			NodeKind::Int(v) => Some(v),
+			_ => None,
+		};
+		let shift_mask = if ty == ScalarType::I32 { 31 } else { 63 };
+		match op {
+			BinaryOp::Add => {
+				if rhs_const == Some(0) {
+					return Some(lhs);
+				}
+				if lhs_const == Some(0) {
+					return Some(rhs);
+				}
+			}
+			BinaryOp::Sub => {
+				if rhs_const == Some(0) {
+					return Some(lhs);
+				}
+				if lhs == rhs {
+					return Some(self.node(NodeKind::Int(0), ty));
+				}
+			}
+			BinaryOp::Mul => {
+				if rhs_const == Some(0) || lhs_const == Some(0) {
+					return Some(self.node(NodeKind::Int(0), ty));
+				}
+				if rhs_const == Some(1) {
+					return Some(lhs);
+				}
+				if lhs_const == Some(1) {
+					return Some(rhs);
+				}
+			}
+			BinaryOp::And => {
+				if rhs_const == Some(0) || lhs_const == Some(0) {
+					return Some(self.node(NodeKind::Int(0), ty));
+				}
+				if rhs_const == Some(-1) {
+					return Some(lhs);
+				}
+				if lhs_const == Some(-1) {
+					return Some(rhs);
+				}
+				if lhs == rhs {
+					return Some(lhs);
+				}
+			}
+			BinaryOp::Or => {
+				if rhs_const == Some(0) {
+					return Some(lhs);
+				}
+				if lhs_const == Some(0) {
+					return Some(rhs);
+				}
+				if rhs_const == Some(-1) || lhs_const == Some(-1) {
+					return Some(self.node(NodeKind::Int(-1), ty));
+				}
+				if lhs == rhs {
+					return Some(lhs);
+				}
+			}
+			BinaryOp::Xor => {
+				if rhs_const == Some(0) {
+					return Some(lhs);
+				}
+				if lhs_const == Some(0) {
+					return Some(rhs);
+				}
+				if lhs == rhs {
+					return Some(self.node(NodeKind::Int(0), ty));
+				}
+			}
+			BinaryOp::Shl | BinaryOp::ShrS | BinaryOp::ShrU => {
+				if let Some(b) = rhs_const
+					&& (b as u32 & shift_mask) == 0
+				{
+					return Some(lhs);
+				}
+				if lhs_const == Some(0) {
+					return Some(self.node(NodeKind::Int(0), ty));
+				}
+			}
+			_ => {}
+		}
+		None
+	}
+}
+
+fn is_integer(ty: ScalarType) -> bool {
+	matches!(ty, ScalarType::I32 | ScalarType::I64)
+}
+
+fn sign_bit(ty: ScalarType) -> u64 {
+	match ty {
+		ScalarType::F32 => 1u64 << 31,
+		ScalarType::F64 => 1u64 << 63,
+		_ => unreachable!("sign_bit requires float scalar type"),
+	}
+}
+
+fn invert_compare(op: CompareOp, operand_ty: ScalarType) -> Option<CompareOp> {
+	match op {
+		CompareOp::Eq => Some(CompareOp::Ne),
+		CompareOp::Ne => Some(CompareOp::Eq),
+		CompareOp::LtS if is_integer(operand_ty) => Some(CompareOp::GeS),
+		CompareOp::GeS if is_integer(operand_ty) => Some(CompareOp::LtS),
+		CompareOp::LtU if is_integer(operand_ty) => Some(CompareOp::GeU),
+		CompareOp::GeU if is_integer(operand_ty) => Some(CompareOp::LtU),
+		CompareOp::LeS if is_integer(operand_ty) => Some(CompareOp::GtS),
+		CompareOp::GtS if is_integer(operand_ty) => Some(CompareOp::LeS),
+		CompareOp::LeU if is_integer(operand_ty) => Some(CompareOp::GtU),
+		CompareOp::GtU if is_integer(operand_ty) => Some(CompareOp::LeU),
+		// Never invert ordered float comparisons because of NaN.
+		_ => None,
+	}
+}
+
+fn eval_int_binary(op: BinaryOp, ty: ScalarType, a: i64, b: i64) -> i64 {
+	match ty {
+		ScalarType::I32 => {
+			let (a, b) = (a as i32, b as i32);
+			let result = match op {
+				BinaryOp::Add => a.wrapping_add(b),
+				BinaryOp::Sub => a.wrapping_sub(b),
+				BinaryOp::Mul => a.wrapping_mul(b),
+				BinaryOp::And => a & b,
+				BinaryOp::Or => a | b,
+				BinaryOp::Xor => a ^ b,
+				BinaryOp::Shl => a.wrapping_shl(b as u32),
+				BinaryOp::ShrS => a.wrapping_shr(b as u32),
+				BinaryOp::ShrU => (a as u32).wrapping_shr(b as u32) as i32,
+				_ => unreachable!("non-integer or trapping binary op"),
+			};
+			i64::from(result)
+		}
+		ScalarType::I64 => match op {
+			BinaryOp::Add => a.wrapping_add(b),
+			BinaryOp::Sub => a.wrapping_sub(b),
+			BinaryOp::Mul => a.wrapping_mul(b),
+			BinaryOp::And => a & b,
+			BinaryOp::Or => a | b,
+			BinaryOp::Xor => a ^ b,
+			BinaryOp::Shl => a.wrapping_shl(b as u32),
+			BinaryOp::ShrS => a.wrapping_shr(b as u32),
+			BinaryOp::ShrU => (a as u64).wrapping_shr(b as u32) as i64,
+			_ => unreachable!("non-integer or trapping binary op"),
+		},
+		_ => unreachable!("integer binary op requires integer scalar type"),
+	}
+}
+
+fn eval_int_div_rem(
+	op: BinaryOp,
+	ty: ScalarType,
+	a: i64,
+	b: i64,
+) -> Option<i64> {
+	match ty {
+		ScalarType::I32 => {
+			let (a, b) = (a as i32, b as i32);
+			if b == 0 {
+				return None;
+			}
+			let result = match op {
+				BinaryOp::DivS => {
+					if a == i32::MIN && b == -1 {
+						return None;
+					}
+					a.wrapping_div(b)
+				}
+				BinaryOp::DivU => ((a as u32) / (b as u32)) as i32,
+				// Wasm `i32.rem_s(MIN, -1)` is 0 and does not trap.
+				BinaryOp::RemS => a.wrapping_rem(b),
+				BinaryOp::RemU => ((a as u32) % (b as u32)) as i32,
+				_ => unreachable!("expected div/rem op"),
+			};
+			Some(i64::from(result))
+		}
+		ScalarType::I64 => {
+			if b == 0 {
+				return None;
+			}
+			let result = match op {
+				BinaryOp::DivS => {
+					if a == i64::MIN && b == -1 {
+						return None;
+					}
+					a.wrapping_div(b)
+				}
+				BinaryOp::DivU => ((a as u64) / (b as u64)) as i64,
+				// Wasm `i64.rem_s(MIN, -1)` is 0 and does not trap.
+				BinaryOp::RemS => a.wrapping_rem(b),
+				BinaryOp::RemU => ((a as u64) % (b as u64)) as i64,
+				_ => unreachable!("expected div/rem op"),
+			};
+			Some(result)
+		}
+		_ => unreachable!("div/rem requires integer scalar type"),
+	}
+}
+
+fn eval_float_unary(op: UnaryOp, ty: ScalarType, bits: u64) -> Option<u64> {
+	match ty {
+		ScalarType::F32 => {
+			let f = f32::from_bits(bits as u32);
+			if f.is_nan() {
+				return None;
+			}
+			let r = match op {
+				UnaryOp::Sqrt => f.sqrt(),
+				UnaryOp::Floor => f.floor(),
+				UnaryOp::Ceil => f.ceil(),
+				UnaryOp::Trunc => f.trunc(),
+				UnaryOp::Nearest => f.round_ties_even(),
+				_ => unreachable!(),
+			};
+			(!r.is_nan()).then(|| u64::from(r.to_bits()))
+		}
+		ScalarType::F64 => {
+			let f = f64::from_bits(bits);
+			if f.is_nan() {
+				return None;
+			}
+			let r = match op {
+				UnaryOp::Sqrt => f.sqrt(),
+				UnaryOp::Floor => f.floor(),
+				UnaryOp::Ceil => f.ceil(),
+				UnaryOp::Trunc => f.trunc(),
+				UnaryOp::Nearest => f.round_ties_even(),
+				_ => unreachable!(),
+			};
+			(!r.is_nan()).then(|| r.to_bits())
+		}
+		_ => unreachable!(),
+	}
+}
+
+fn eval_float_binary(
+	op: BinaryOp,
+	ty: ScalarType,
+	a: u64,
+	b: u64,
+) -> Option<u64> {
+	if op == BinaryOp::Copysign {
+		let sign = sign_bit(ty);
+		return Some((a & !sign) | (b & sign));
+	}
+	match ty {
+		ScalarType::F32 => {
+			let (fa, fb) = (f32::from_bits(a as u32), f32::from_bits(b as u32));
+			if fa.is_nan() || fb.is_nan() {
+				return None;
+			}
+			let r = match op {
+				BinaryOp::Add => fa + fb,
+				BinaryOp::Sub => fa - fb,
+				BinaryOp::Mul => fa * fb,
+				BinaryOp::Div => fa / fb,
+				BinaryOp::Min => {
+					if fa == 0.0 && fb == 0.0 {
+						if fa.is_sign_negative() || fb.is_sign_negative() {
+							-0.0_f32
+						} else {
+							0.0_f32
+						}
+					} else if fa < fb {
+						fa
+					} else {
+						fb
+					}
+				}
+				BinaryOp::Max => {
+					if fa == 0.0 && fb == 0.0 {
+						if fa.is_sign_positive() || fb.is_sign_positive() {
+							0.0_f32
+						} else {
+							-0.0_f32
+						}
+					} else if fa > fb {
+						fa
+					} else {
+						fb
+					}
+				}
+				_ => unreachable!(),
+			};
+			(!r.is_nan()).then(|| u64::from(r.to_bits()))
+		}
+		ScalarType::F64 => {
+			let (fa, fb) = (f64::from_bits(a), f64::from_bits(b));
+			if fa.is_nan() || fb.is_nan() {
+				return None;
+			}
+			let r = match op {
+				BinaryOp::Add => fa + fb,
+				BinaryOp::Sub => fa - fb,
+				BinaryOp::Mul => fa * fb,
+				BinaryOp::Div => fa / fb,
+				BinaryOp::Min => {
+					if fa == 0.0 && fb == 0.0 {
+						if fa.is_sign_negative() || fb.is_sign_negative() {
+							-0.0_f64
+						} else {
+							0.0_f64
+						}
+					} else if fa < fb {
+						fa
+					} else {
+						fb
+					}
+				}
+				BinaryOp::Max => {
+					if fa == 0.0 && fb == 0.0 {
+						if fa.is_sign_positive() || fb.is_sign_positive() {
+							0.0_f64
+						} else {
+							-0.0_f64
+						}
+					} else if fa > fb {
+						fa
+					} else {
+						fb
+					}
+				}
+				_ => unreachable!(),
+			};
+			(!r.is_nan()).then(|| r.to_bits())
+		}
+		_ => unreachable!(),
+	}
+}
+
+fn eval_int_compare(op: CompareOp, ty: ScalarType, a: i64, b: i64) -> bool {
+	match ty {
+		ScalarType::I32 => {
+			let (a, b) = (a as i32, b as i32);
+			match op {
+				CompareOp::Eq => a == b,
+				CompareOp::Ne => a != b,
+				CompareOp::LtS => a < b,
+				CompareOp::LtU => (a as u32) < (b as u32),
+				CompareOp::LeS => a <= b,
+				CompareOp::LeU => (a as u32) <= (b as u32),
+				CompareOp::GtS => a > b,
+				CompareOp::GtU => (a as u32) > (b as u32),
+				CompareOp::GeS => a >= b,
+				CompareOp::GeU => (a as u32) >= (b as u32),
+				_ => unreachable!("float compare on integer"),
+			}
+		}
+		ScalarType::I64 => match op {
+			CompareOp::Eq => a == b,
+			CompareOp::Ne => a != b,
+			CompareOp::LtS => a < b,
+			CompareOp::LtU => (a as u64) < (b as u64),
+			CompareOp::LeS => a <= b,
+			CompareOp::LeU => (a as u64) <= (b as u64),
+			CompareOp::GtS => a > b,
+			CompareOp::GtU => (a as u64) > (b as u64),
+			CompareOp::GeS => a >= b,
+			CompareOp::GeU => (a as u64) >= (b as u64),
+			_ => unreachable!("float compare on integer"),
+		},
+		_ => unreachable!("integer compare requires integer operand type"),
+	}
+}
+
+fn eval_float_compare(op: CompareOp, ty: ScalarType, a: u64, b: u64) -> bool {
+	match ty {
+		ScalarType::F32 => {
+			let (fa, fb) = (f32::from_bits(a as u32), f32::from_bits(b as u32));
+			match op {
+				CompareOp::Eq => fa == fb,
+				CompareOp::Ne => fa != fb,
+				CompareOp::Lt => fa < fb,
+				CompareOp::Le => fa <= fb,
+				CompareOp::Gt => fa > fb,
+				CompareOp::Ge => fa >= fb,
+				_ => unreachable!("integer compare on float"),
+			}
+		}
+		ScalarType::F64 => {
+			let (fa, fb) = (f64::from_bits(a), f64::from_bits(b));
+			match op {
+				CompareOp::Eq => fa == fb,
+				CompareOp::Ne => fa != fb,
+				CompareOp::Lt => fa < fb,
+				CompareOp::Le => fa <= fb,
+				CompareOp::Gt => fa > fb,
+				CompareOp::Ge => fa >= fb,
+				_ => unreachable!("integer compare on float"),
+			}
+		}
+		_ => unreachable!("float compare requires float operand type"),
+	}
+}
+
+fn eval_convert(
+	op: ConvertOp,
+	from: ScalarType,
+	to: ScalarType,
+	kind: NodeKind,
+) -> Option<NodeKind> {
+	match (op, from, to, kind) {
+		(
+			ConvertOp::ExtendS,
+			ScalarType::I32,
+			ScalarType::I64,
+			NodeKind::Int(v),
+		) => Some(NodeKind::Int(i64::from(v as i32))),
+		(
+			ConvertOp::ExtendU,
+			ScalarType::I32,
+			ScalarType::I64,
+			NodeKind::Int(v),
+		) => Some(NodeKind::Int(i64::from(v as u32))),
+		(
+			ConvertOp::Wrap,
+			ScalarType::I64,
+			ScalarType::I32,
+			NodeKind::Int(v),
+		) => Some(NodeKind::Int(i64::from(v as i32))),
+		(
+			ConvertOp::ConvertS,
+			ScalarType::I32,
+			ScalarType::F32,
+			NodeKind::Int(v),
+		) => Some(NodeKind::Float(u64::from(((v as i32) as f32).to_bits()))),
+		(
+			ConvertOp::ConvertS,
+			ScalarType::I32,
+			ScalarType::F64,
+			NodeKind::Int(v),
+		) => Some(NodeKind::Float(((v as i32) as f64).to_bits())),
+		(
+			ConvertOp::ConvertS,
+			ScalarType::I64,
+			ScalarType::F32,
+			NodeKind::Int(v),
+		) => Some(NodeKind::Float(u64::from((v as f32).to_bits()))),
+		(
+			ConvertOp::ConvertS,
+			ScalarType::I64,
+			ScalarType::F64,
+			NodeKind::Int(v),
+		) => Some(NodeKind::Float((v as f64).to_bits())),
+		(
+			ConvertOp::ConvertU,
+			ScalarType::I32,
+			ScalarType::F32,
+			NodeKind::Int(v),
+		) => Some(NodeKind::Float(u64::from(((v as u32) as f32).to_bits()))),
+		(
+			ConvertOp::ConvertU,
+			ScalarType::I32,
+			ScalarType::F64,
+			NodeKind::Int(v),
+		) => Some(NodeKind::Float(((v as u32) as f64).to_bits())),
+		(
+			ConvertOp::ConvertU,
+			ScalarType::I64,
+			ScalarType::F32,
+			NodeKind::Int(v),
+		) => Some(NodeKind::Float(u64::from(((v as u64) as f32).to_bits()))),
+		(
+			ConvertOp::ConvertU,
+			ScalarType::I64,
+			ScalarType::F64,
+			NodeKind::Int(v),
+		) => Some(NodeKind::Float(((v as u64) as f64).to_bits())),
+		(
+			ConvertOp::Promote,
+			ScalarType::F32,
+			ScalarType::F64,
+			NodeKind::Float(b),
+		) => {
+			let f = f32::from_bits(b as u32);
+			(!f.is_nan()).then(|| NodeKind::Float(f64::from(f).to_bits()))
+		}
+		(
+			ConvertOp::Demote,
+			ScalarType::F64,
+			ScalarType::F32,
+			NodeKind::Float(b),
+		) => {
+			let f = f64::from_bits(b);
+			(!f.is_nan())
+				.then(|| NodeKind::Float(u64::from((f as f32).to_bits())))
+		}
+		(
+			ConvertOp::Reinterpret,
+			ScalarType::I32,
+			ScalarType::F32,
+			NodeKind::Int(v),
+		) => Some(NodeKind::Float(u64::from(v as u32))),
+		(
+			ConvertOp::Reinterpret,
+			ScalarType::F32,
+			ScalarType::I32,
+			NodeKind::Float(b),
+		) => Some(NodeKind::Int(i64::from(b as i32))),
+		(
+			ConvertOp::Reinterpret,
+			ScalarType::I64,
+			ScalarType::F64,
+			NodeKind::Int(v),
+		) => Some(NodeKind::Float(v as u64)),
+		(
+			ConvertOp::Reinterpret,
+			ScalarType::F64,
+			ScalarType::I64,
+			NodeKind::Float(b),
+		) => Some(NodeKind::Int(b as i64)),
+		_ => None,
+	}
+}
+
+fn eval_float_trunc(
+	op: ConvertOp,
+	from: ScalarType,
+	to: ScalarType,
+	bits: u64,
+) -> Option<i64> {
+	match (op, from, to) {
+		(ConvertOp::TruncS, ScalarType::F32, ScalarType::I32) => {
+			let f = f32::from_bits(bits as u32);
+			(-2_147_483_648.0_f32..2_147_483_648.0_f32)
+				.contains(&f)
+				.then(|| i64::from(f.trunc() as i32))
+		}
+		(ConvertOp::TruncU, ScalarType::F32, ScalarType::I32) => {
+			let f = f32::from_bits(bits as u32);
+			(f > -1.0_f32 && f < 4_294_967_296.0_f32)
+				.then(|| i64::from((f.trunc() as u32) as i32))
+		}
+		(ConvertOp::TruncS, ScalarType::F64, ScalarType::I32) => {
+			let f = f64::from_bits(bits);
+			(f > -2_147_483_649.0_f64 && f < 2_147_483_648.0_f64)
+				.then(|| i64::from(f.trunc() as i32))
+		}
+		(ConvertOp::TruncU, ScalarType::F64, ScalarType::I32) => {
+			let f = f64::from_bits(bits);
+			(f > -1.0_f64 && f < 4_294_967_296.0_f64)
+				.then(|| i64::from((f.trunc() as u32) as i32))
+		}
+		(ConvertOp::TruncS, ScalarType::F32, ScalarType::I64) => {
+			let f = f32::from_bits(bits as u32);
+			(-9_223_372_036_854_775_808.0_f32..9_223_372_036_854_775_808.0_f32)
+				.contains(&f)
+				.then(|| f.trunc() as i64)
+		}
+		(ConvertOp::TruncU, ScalarType::F32, ScalarType::I64) => {
+			let f = f32::from_bits(bits as u32);
+			(f > -1.0_f32 && f < 18_446_744_073_709_551_616.0_f32)
+				.then(|| (f.trunc() as u64) as i64)
+		}
+		(ConvertOp::TruncS, ScalarType::F64, ScalarType::I64) => {
+			let f = f64::from_bits(bits);
+			(-9_223_372_036_854_775_808.0_f64..9_223_372_036_854_775_808.0_f64)
+				.contains(&f)
+				.then(|| f.trunc() as i64)
+		}
+		(ConvertOp::TruncU, ScalarType::F64, ScalarType::I64) => {
+			let f = f64::from_bits(bits);
+			(f > -1.0_f64 && f < 18_446_744_073_709_551_616.0_f64)
+				.then(|| (f.trunc() as u64) as i64)
+		}
+		_ => None,
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::super::{Effect, NodeKind, RegionKind, build};
+	use crate::ast::StringInterner;
+	use crate::backend;
+	use crate::mir::{CompareOp, MIR};
+	use crate::opt::inline::Policy;
+	use crate::testing::DiagnosticView;
+	use crate::vfs;
+
+	fn lower_source(source: &str) -> (MIR, StringInterner) {
+		let mut strings = crate::symbols::Keyword::create_interner();
+		let mut builder = vfs::CompilationUnitBuilder::new(&mut strings);
+		builder.load_core();
+		let root = builder
+			.load_package(
+				vfs::AbsolutePath::new("/main.wx"),
+				&vfs::VirtualFileSource::from_relative(
+					std::collections::HashMap::from([(
+						"main.wx".to_string(),
+						source.to_string(),
+					)]),
+				),
+			)
+			.unwrap();
+		let graph = builder.build(root);
+		DiagnosticView::new(
+			"parse",
+			&graph.collect_diagnostics(),
+			&graph.files,
+		)
+		.assert_no_errors();
+		let mut sema = crate::tir::check(&graph, &mut strings);
+		let mir = crate::tir::lower(&mut sema, &strings);
+		DiagnosticView::new("check", sema.diagnostics(), &graph.files)
+			.assert_no_errors();
+		(mir.expect("lowers"), strings)
+	}
+
+	fn emit_and_instantiate(
+		source: &str,
+	) -> (wasmtime::Module, wasmtime::Store<()>, wasmtime::Instance) {
+		let (mut mir, strings) = lower_source(source);
+		let bytes = backend::emit(&mut mir, &strings, Some(Policy::DEFAULT))
+			.expect("emits")
+			.encode();
+		let engine = wasmtime::Engine::default();
+		let module = wasmtime::Module::new(&engine, &bytes).unwrap();
+		let mut store = wasmtime::Store::new(&engine, ());
+		let instance =
+			wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
+		(module, store, instance)
+	}
+
+	fn graph_of(source: &str, export: &str) -> super::super::Function {
+		let (mut mir, strings) = lower_source(source);
+		crate::opt::inline::run(&mut mir, Policy::DEFAULT);
+		let id = mir
+			.exports
+			.iter()
+			.find_map(|e| {
+				(strings.resolve(e.name) == Some(export)).then_some(
+					match e.item {
+						crate::mir::Item::Function(id) => id,
+						_ => panic!("not a function"),
+					},
+				)
+			})
+			.expect("export");
+		build(&mir, id)
+	}
+
+	#[test]
+	fn constant_integer_ops_and_trapping_edge_cases_match_wasm() {
+		let source = r#"
+			func math() -> i32 {
+				local a: i32 = (10 + 32) * 2 - 4;
+				local b: i32 = a / 4;
+				local u: u32 = 0x8000_0000;
+				local c: i32 = (1 << 33) + transmute::<u32, i32>(u >> 31);
+				b + c
+			}
+			func rem_min_neg1() -> i32 {
+				local m: i32 = -2147483648;
+				local n: i32 = -1;
+				m % n
+			}
+			func div_by_zero() -> i32 {
+				local a: i32 = 1;
+				local b: i32 = 0;
+				a / b
+			}
+			func div_min_neg1() -> i32 {
+				local m: i32 = -2147483648;
+				local n: i32 = -1;
+				m / n
+			}
+			export { math, rem_min_neg1, div_by_zero, div_min_neg1 }
+		"#;
+
+		// `math` and `rem_min_neg1` fold completely with zero Trapping effects.
+		for name in ["math", "rem_min_neg1"] {
+			let g = graph_of(source, name);
+			assert!(
+				!g.effects.iter().any(|e| matches!(e, Effect::Trapping(_))),
+				"{name} should have no trapping effects left"
+			);
+		}
+		// `div_by_zero` and `div_min_neg1` must preserve their traps.
+		for name in ["div_by_zero", "div_min_neg1"] {
+			let g = graph_of(source, name);
+			assert!(
+				g.effects.iter().any(|e| matches!(e, Effect::Trapping(_))),
+				"{name} must preserve its trapping op"
+			);
+		}
+
+		let (_, mut store, inst) = emit_and_instantiate(source);
+		let math = inst.get_typed_func::<(), i32>(&mut store, "math").unwrap();
+		assert_eq!(math.call(&mut store, ()).unwrap(), 20 + 2 + 1);
+
+		let rem = inst
+			.get_typed_func::<(), i32>(&mut store, "rem_min_neg1")
+			.unwrap();
+		assert_eq!(rem.call(&mut store, ()).unwrap(), 0);
+
+		for trap_fn in ["div_by_zero", "div_min_neg1"] {
+			let f =
+				inst.get_typed_func::<(), i32>(&mut store, trap_fn).unwrap();
+			assert!(f.call(&mut store, ()).is_err(), "{trap_fn} must trap");
+		}
+	}
+
+	#[test]
+	fn constant_float_folding_preserves_wasm_signed_zero_and_trunc_traps() {
+		let source = r#"
+			func min_neg_zero() -> i32 {
+				local a: f32 = -0.0;
+				local b: f32 = 0.0;
+				core::intrinsics::i32_reinterpret_f32(
+					core::intrinsics::f32_min(a, b)
+				)
+			}
+			func max_pos_zero() -> i32 {
+				local a: f32 = -0.0;
+				local b: f32 = 0.0;
+				core::intrinsics::i32_reinterpret_f32(
+					core::intrinsics::f32_max(a, b)
+				)
+			}
+			func nearest_ties_even() -> i32 {
+				local a: f32 = 2.5;
+				local b: f32 = 3.5;
+				(core::intrinsics::f32_nearest(a)
+					+ core::intrinsics::f32_nearest(b)).to_i32()
+			}
+			func trunc_u_neg_frac() -> u32 {
+				local a: f32 = -0.5;
+				core::intrinsics::u32_trunc_f32(a)
+			}
+			func trunc_overflow() -> i32 {
+				local a: f32 = 2147483648.0;
+				a.to_i32()
+			}
+			export {
+				min_neg_zero,
+				max_pos_zero,
+				nearest_ties_even,
+				trunc_u_neg_frac,
+				trunc_overflow,
+			}
+		"#;
+
+		let g = graph_of(source, "nearest_ties_even");
+		assert!(
+			!g.effects.iter().any(|e| matches!(e, Effect::Trapping(_))),
+			"in-range float trunc should fold"
+		);
+
+		let (_, mut store, inst) = emit_and_instantiate(source);
+		let min_z = inst
+			.get_typed_func::<(), i32>(&mut store, "min_neg_zero")
+			.unwrap();
+		assert_eq!(
+			min_z.call(&mut store, ()).unwrap(),
+			(-0.0_f32).to_bits() as i32
+		);
+
+		let max_z = inst
+			.get_typed_func::<(), i32>(&mut store, "max_pos_zero")
+			.unwrap();
+		assert_eq!(max_z.call(&mut store, ()).unwrap(), 0);
+
+		let nearest = inst
+			.get_typed_func::<(), i32>(&mut store, "nearest_ties_even")
+			.unwrap();
+		assert_eq!(nearest.call(&mut store, ()).unwrap(), 6);
+
+		let trunc_u = inst
+			.get_typed_func::<(), i32>(&mut store, "trunc_u_neg_frac")
+			.unwrap();
+		assert_eq!(trunc_u.call(&mut store, ()).unwrap(), 0);
+
+		let trunc_ovf = inst
+			.get_typed_func::<(), i32>(&mut store, "trunc_overflow")
+			.unwrap();
+		assert!(trunc_ovf.call(&mut store, ()).is_err());
+	}
+
+	#[test]
+	fn algebraic_identities_and_boolean_inversion_simplify() {
+		let source = r#"
+			func identities(x: i32) -> i32 {
+				local a = (x + 0) * 1;
+				local b = (a - 0) | 0;
+				local c = (b ^ 0) & -1;
+				local d = c / 1;
+				d + (x - x) + (x * 0) + (x % 1)
+			}
+			func not_lt_int(a: i32, b: i32) -> Bool {
+				!(a < b)
+			}
+			func not_lt_float(a: f32, b: f32) -> Bool {
+				!(a < b)
+			}
+			export { identities, not_lt_int, not_lt_float }
+		"#;
+
+		let id_graph = graph_of(source, "identities");
+		assert!(
+			!id_graph
+				.effects
+				.iter()
+				.any(|e| matches!(e, Effect::Trapping(_))),
+			"division and remainder by 1 must not stay trapping"
+		);
+		// The return operand simplifies all the way down to Param(0).
+		let returned = id_graph.effects.iter().find_map(|e| match *e {
+			Effect::Return { values } => {
+				Some(id_graph.resolve(id_graph.operands[values.range()][0]))
+			}
+			_ => None,
+		});
+		assert_eq!(id_graph.kind(returned.unwrap()), NodeKind::Param(0));
+
+		// `!(a < b)` on ints folds directly into `CompareOp::GeS`.
+		let int_cmp = graph_of(source, "not_lt_int");
+		let int_ret = int_cmp.effects.iter().find_map(|e| match *e {
+			Effect::Return { values } => {
+				Some(int_cmp.resolve(int_cmp.operands[values.range()][0]))
+			}
+			_ => None,
+		});
+		assert!(matches!(
+			int_cmp.kind(int_ret.unwrap()),
+			NodeKind::Compare(CompareOp::GeS, _, _)
+		));
+
+		// Float `!(NaN < 1.0)` must remain `True` (not inverted to `NaN >= 1.0`).
+		let (_, mut store, inst) = emit_and_instantiate(source);
+		let f = inst
+			.get_typed_func::<(f32, f32), i32>(&mut store, "not_lt_float")
+			.unwrap();
+		assert_eq!(f.call(&mut store, (f32::NAN, 1.0)).unwrap(), 1);
+		assert_eq!(f.call(&mut store, (1.0, 2.0)).unwrap(), 0);
+	}
+
+	#[test]
+	fn constant_if_and_switch_fold_dead_arms_and_drop_dead_imports() {
+		let source = r#"
+			import "host" as host {
+				func dead_if_call() -> i32;
+				func dead_switch_call() -> i32;
+			}
+			func folded_if(x: i32) -> i32 {
+				local sum: i32 = 1 + 2;
+				if (sum == 4) {
+					host::dead_if_call()
+				} else {
+					x + 10
+				}
+			}
+			func folded_switch(x: i32) -> i32 {
+				local tag: i32 = 2;
+				match (tag) {
+					0 => host::dead_switch_call(),
+					1 => x + 1,
+					2 => x + 2,
+					_ => x + 3,
+				}
+			}
+			export { folded_if, folded_switch }
+		"#;
+
+		let if_graph = graph_of(source, "folded_if");
+		assert!(
+			!if_graph
+				.regions
+				.iter()
+				.any(|r| matches!(r.kind, RegionKind::If { .. })),
+			"constant if should be folded away"
+		);
+
+		let sw_graph = graph_of(source, "folded_switch");
+		assert!(
+			!sw_graph
+				.regions
+				.iter()
+				.any(|r| matches!(r.kind, RegionKind::Switch { .. })),
+			"constant switch should be folded away"
+		);
+
+		// Neither dead host import may survive into the emitted Wasm module.
+		let (module, mut store, inst) = emit_and_instantiate(source);
+		assert_eq!(module.imports().count(), 0);
+
+		let fi = inst
+			.get_typed_func::<i32, i32>(&mut store, "folded_if")
+			.unwrap();
+		assert_eq!(fi.call(&mut store, 5).unwrap(), 15);
+
+		let fs = inst
+			.get_typed_func::<i32, i32>(&mut store, "folded_switch")
+			.unwrap();
+		assert_eq!(fs.call(&mut store, 5).unwrap(), 7);
+	}
+}

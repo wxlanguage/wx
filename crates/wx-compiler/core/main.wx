@@ -223,17 +223,13 @@ pub func slice_from_parts_mut<Mem: Memory, T: Sized>(
 
 /// The array of the one value `data` points at.
 #[inline]
-pub func array_from_ref<Mem: Memory, T: Sized>(
-    data: Mem::&T,
-) -> Mem::&[T; 1] {
+pub func array_from_ref<Mem: Memory, T: Sized>(data: Mem::&T) -> Mem::&[T; 1] {
     transmute(data)
 }
 
 /// The exclusive array of the one value `data` points at.
 #[inline]
-pub func array_from_mut<Mem: Memory, T: Sized>(
-    data: Mem::*T,
-) -> Mem::*[T; 1] {
+pub func array_from_mut<Mem: Memory, T: Sized>(data: Mem::*T) -> Mem::*[T; 1] {
     transmute(data)
 }
 
@@ -246,6 +242,7 @@ pub trait Slice {
 
     func len<M: Memory>(self: M::&Self) -> M::Size;
     func as_ref<M: Memory>(self: M::&Self) -> M::&Self::Value;
+    func as_mut<M: Memory>(self: M::*Self) -> M::*Self::Value;
 
     #[inline]
     func first<M: Memory>(self: M::&Self) -> M::&Self::Value {
@@ -257,6 +254,28 @@ pub trait Slice {
     func last<M: Memory>(self: M::&Self) -> M::&Self::Value {
         if (self.len() == 0) { trap() };
         self[self.len() - 1].&
+    }
+
+    /// The `length` values of `self` starting at `start`. Traps if out of bounds.
+    #[inline]
+    func subslice<
+        Self: Slice where { Value: Sized where { const SIZE: M::Size } },
+        M: Memory,
+    >(self: M::&Self, start: M::Size, length: M::Size) -> M::&[Self::Value] {
+        if (start > self.len() || length > self.len() - start) { trap() };
+        local ptr = RawPtr::from_ref(self.as_ref()).add(start);
+        slice_from_parts(ptr.as_ref(), length)
+    }
+
+    /// The exclusive `length` values of `self` starting at `start`. Traps if out of bounds.
+    #[inline]
+    func subslice_mut<
+        Self: Slice where { Value: Sized where { const SIZE: M::Size } },
+        M: Memory,
+    >(self: M::*Self, start: M::Size, length: M::Size) -> M::*[Self::Value] {
+        if (start > self.len() || length > self.len() - start) { trap() };
+        local ptr = RawPtr::from_ptr(self.as_mut()).add(start);
+        slice_from_parts_mut(ptr.as_ptr(), length)
     }
 }
 
@@ -1937,9 +1956,11 @@ pub typeset StackScalar { i32, i64, f32, f64, funcref }
 /// pointer's structure. `Metadata` is what the pointer carries beside its
 /// address, each count a `Memory::Size`: `()` for a pointer to a value or an
 /// array, the length for a pointer to a slice.
-pub trait Pointer: Sized + StackValue where {
-    Repr = <(Self::Memory::Size, Self::Metadata) as StackValue>::Repr,
-} {
+pub trait Pointer:
+    + Sized
+    + StackValue where {
+        Repr = <(Self::Memory::Size, Self::Metadata) as StackValue>::Repr,
+    } {
     type Memory: Memory;
     type Pointee;
     type Metadata: StackValue;
@@ -2081,14 +2102,13 @@ pub trait Allocator {
 
     #[inline]
     func allocate_value<
-        T: StackValue + Sized where {
-            const SIZE: Self::Mem::Size,
-            const ALIGN: Self::Mem::Size,
-        },
-    >(
-        self: Self::Mem::*Self,
-        value: T,
-    ) -> Self::Mem::*T {
+        T:
+            + StackValue
+            + Sized where {
+                const SIZE: Self::Mem::Size,
+                const ALIGN: Self::Mem::Size,
+            },
+    >(self: Self::Mem::*Self, value: T) -> Self::Mem::*T {
         local ptr: Self::Mem::*T = transmute(self.allocate(Layout::of::<T>()));
         ptr.* = value;
         ptr
@@ -2100,10 +2120,7 @@ pub trait Allocator {
             const SIZE: Self::Mem::Size,
             const ALIGN: Self::Mem::Size,
         },
-    >(
-        self: Self::Mem::*Self,
-        len: Self::Mem::Size,
-    ) -> Self::Mem::*[T] {
+    >(self: Self::Mem::*Self, len: Self::Mem::Size) -> Self::Mem::*[T] {
         slice_from_parts_mut(
             transmute::<_, Self::Mem::*T>(
                 self.allocate(Layout::array::<T>(len)),

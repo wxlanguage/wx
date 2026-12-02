@@ -332,8 +332,8 @@ impl Lowerer<'_> {
 	/// A call of a function the compiler supplies, `callee` the
 	/// declaration's instance (`[Self, M]` for `Slice`'s), on the value of
 	/// `receiver`, evaluated once: `len` is the sequence's length and
-	/// `as_ref` its address, as `sequence_length` and `sequence_base` read
-	/// them.
+	/// `as_ref` and `as_mut` its address, as `sequence_length` and
+	/// `sequence_base` read them.
 	pub(super) fn lower_supplied(
 		&mut self,
 		body: &Body,
@@ -347,7 +347,9 @@ impl Lowerer<'_> {
 		let intrinsics = &self.sema.decls.intrinsics;
 		let function = Some(callee.function);
 		let is_len = function == intrinsics.slice_len;
-		if !is_len && function != intrinsics.slice_as_ref {
+		let is_base = function == intrinsics.slice_as_ref
+			|| function == intrinsics.slice_as_mut;
+		if !is_len && !is_base {
 			self.unsupported(
 				file_id,
 				span,

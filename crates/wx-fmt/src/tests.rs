@@ -227,6 +227,10 @@ fn test_format_uses_and_reexports_in_import_blocks() {
 			memory io: Width;
 			func send(bytes: io::&[Message]);
 		}
+
+		pub import "env" as env {
+			func ping(x: i32) -> i32;
+		}
 	"#};
 	let expected = source.replace('\t', "    ");
 	for input in [source, expected.as_str()] {

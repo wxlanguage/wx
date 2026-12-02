@@ -247,8 +247,12 @@ pub(crate) fn is_compiler_provided(
 		_ => return false,
 	};
 	decls.is_intrinsic(function)
-		|| [decls.intrinsics.slice_len, decls.intrinsics.slice_as_ref]
-			.contains(&Some(function))
+		|| [
+			decls.intrinsics.slice_len,
+			decls.intrinsics.slice_as_ref,
+			decls.intrinsics.slice_as_mut,
+		]
+		.contains(&Some(function))
 }
 
 /// Every declared name that has a written name, with where it is written. A

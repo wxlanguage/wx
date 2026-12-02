@@ -1173,6 +1173,7 @@ pub enum Item {
 		entries: List<ExportEntry>,
 	},
 	Import {
+		pub_at: Option<TextOffset>,
 		external_name: TextSpan,
 		internal_name: Spanned<SymbolU32>,
 		entries: List<ImportEntry>,

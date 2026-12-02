@@ -25,9 +25,8 @@ impl Reachability {
 		}
 	}
 
-	/// Retain references in original MIR for the direct execution oracle.
-	#[cfg(test)]
-	pub(crate) fn collect_for_tests(mir: &MIR) -> Self {
+	/// Mark every item reached from exports and start without optimizing bodies.
+	pub fn collect(mir: &MIR) -> Self {
 		let mut reached = Self::empty(mir);
 		let mut pending = Vec::new();
 		mir.roots(|reference| reached.enqueue(reference, &mut pending));
@@ -37,6 +36,12 @@ impl Reachability {
 			});
 		}
 		reached
+	}
+
+	/// Retain references in original MIR for the direct execution oracle.
+	#[cfg(test)]
+	pub(crate) fn collect_for_tests(mir: &MIR) -> Self {
+		Self::collect(mir)
 	}
 
 	pub fn is_reachable(&self, reference: Reference) -> bool {

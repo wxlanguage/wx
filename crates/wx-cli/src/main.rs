@@ -410,7 +410,7 @@ fn cmd_build(
 		lowered.expect("lowering without an error diagnostic produces MIR");
 
 	let Ok(module) =
-		backend::emit(&mut mir, &strings, Some(mir::inline::Policy::DEFAULT))
+		backend::emit(&mut mir, &strings, Some(opt::inline::Policy::DEFAULT))
 	else {
 		eprintln!("error: WebAssembly code generation failed");
 		std::process::exit(1);

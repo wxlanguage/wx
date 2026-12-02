@@ -1995,6 +1995,31 @@ mod tests {
 	}
 
 	#[test]
+	fn pub_import_block_is_visible_and_private_import_block_is_not() {
+		let case = TestCase::new(indoc! {r#"
+			mod inner {
+				pub import "env" as exposed {
+					func ping();
+				}
+				import "env" as hidden {
+					func secret();
+				}
+				pub use hidden::*;
+			}
+			use inner::exposed::ping;
+			use inner::secret;
+			use inner::hidden::secret as leak;
+		"#});
+
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::PrivateItem]);
+
+		let root = case.root_namespace();
+		case.expect_direct_decl(root, Tier::Value, "ping");
+		case.expect_direct_decl(root, Tier::Value, "secret");
+	}
+
+	#[test]
 	fn path_prefix_forward_reference_still_resolves() {
 		// `alias` is a `use`-created module alias, not a direct `mod` —
 		// unlike a direct declaration (already in place before any `use`

@@ -1,0 +1,79 @@
+// Allocation-free, typed WX SDK for writing Myrmic WebAssembly cells.
+//
+// An alternative to Rust's `myrmic-sdk` covering the full `myrmic-wasm-host`
+// interface (12 import namespaces, 65 host functions) plus Postcard wire
+// encoding/decoding and cell handler metadata helpers.
+//
+// Instantiate with your cell's 32-bit linear memory and export it as `"memory"`:
+//
+//   package "myrmic" as myrmic { M = heap }
+//
+//   #[memory_limits{ min_pages: 1 }]
+//   memory heap: u32;
+//
+//   func init(meta: myrmic::Metadata, arg_size: u32) -> myrmic::HandlerResult { ... }
+//
+//   export {
+//       heap as "memory",
+//       init as "init_cell",
+//       increment as "command_increment",
+//   }
+//
+// Operations never allocate or retain buffers; callers supply scratch slices
+// from static storage or an allocator of their choice. `host` exposes the
+// typed 1-to-1 Wasm imports and ABI types directly.
+
+/// Myrmic's Wasm ABI uses 32-bit addresses into the cell's exported `"memory"`.
+pub package type M: Memory where { Size = u32 };
+
+pub mod host;
+pub mod postcard;
+pub mod metadata;
+pub mod logging;
+pub mod time;
+pub mod runtime;
+pub mod gpio;
+pub mod tap;
+pub mod outlet;
+pub mod cell;
+pub mod db;
+pub mod gateway;
+pub mod ble;
+
+pub use host::{
+    ConnectionId, Edge, Level, LogLevel, Option, OutletHandle, Passkey, Pin,
+    Result, Status, SubscriptionId, TapHandle, TapKind, TimerHandle,
+};
+pub use metadata::{HandlerResult, Metadata, Sri, fail};
+pub use logging::{debug, info, log, trace, warn};
+pub use time::{Duration, now, uptime, wait};
+pub use cell::{
+    CellLost, LostReasonKind, create_delay, create_interval, name_of,
+    publish_event, publish_event_void, send_command, send_command_void,
+    spawn_by_hash, spawn_by_name, spawn_cell_raw, stop_self, terminate_cell,
+    terminate_cell_str,
+};
+pub use db::{Kv, Scope};
+pub use tap::{Tap, fnv1a_32};
+pub use outlet::Outlet;
+
+/// Copies the payload of the command, event, or init call into `buffer`,
+/// returning a readonly slice of the initialized prefix.
+pub func get_arguments(buffer: M::*[u8]) -> Result<M::&[u8]> {
+    local res = host::arguments::get_arguments(buffer).into_result();
+    if (res.is_err()) { return Result::err(res.status(), "") };
+    local len = res.unwrap();
+    if (len > buffer.len()) { return Result::err(Status::ENOMEM, "") };
+    Result::ok(buffer.subslice(0, len))
+}
+
+/// Verifies that a void handler received zero argument bytes.
+/// Returns `Status::SUCCESS` if `arg_size == 0`, `Status::EINVAL` otherwise.
+pub func expect_void_args(arg_size: u32) -> Status {
+    if (arg_size == 0) { Status::SUCCESS } else { Status::EINVAL }
+}
+
+/// Records a UTF-8 error message in the host's error queue for this cell.
+pub func report_error(message: M::&[u8]) -> Status {
+    host::error::report_error(message)
+}

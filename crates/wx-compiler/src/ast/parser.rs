@@ -4474,10 +4474,10 @@ impl<'ctx> Parser<'ctx> {
 			| Item::Memory { pub_at: span, .. }
 			| Item::TypeAlias { pub_at: span, .. }
 			| Item::PackageInstance { pub_at: span, .. }
+			| Item::Import { pub_at: span, .. }
 			| Item::Use { pub_at: span, .. } => *span = Some(pub_span.start),
 			Item::Export { .. }
 			| Item::ExportBlock { .. }
-			| Item::Import { .. }
 			| Item::InherentImpl { .. }
 			| Item::TraitImpl { .. } => {
 				parser.diagnostics.push(
@@ -5068,6 +5068,7 @@ impl<'ctx> Parser<'ctx> {
 
 		Ok(Spanned {
 			inner: Item::Import {
+				pub_at: None,
 				external_name,
 				internal_name,
 				entries: items.inner,
