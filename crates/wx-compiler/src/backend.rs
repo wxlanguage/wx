@@ -21,6 +21,7 @@ pub fn emit(
 		}
 		None => opt::optimize_reachable(mir),
 	};
+	let reached = opt::prune::run(mir, reached);
 	codegen::Builder::build(mir, strings, &reached)
 }
 

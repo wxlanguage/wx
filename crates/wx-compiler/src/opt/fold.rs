@@ -242,7 +242,7 @@ impl Function {
 	}
 
 	/// Whether `node` is statically guaranteed to produce `0` or `1` (`I32`).
-	fn is_bool(&self, node: NodeId) -> bool {
+	pub(super) fn is_bool(&self, node: NodeId) -> bool {
 		let node = self.resolve(node);
 		matches!(
 			self.kind(node),
@@ -361,7 +361,10 @@ fn sign_bit(ty: ScalarType) -> u64 {
 	}
 }
 
-fn invert_compare(op: CompareOp, operand_ty: ScalarType) -> Option<CompareOp> {
+pub(super) fn invert_compare(
+	op: CompareOp,
+	operand_ty: ScalarType,
+) -> Option<CompareOp> {
 	match op {
 		CompareOp::Eq => Some(CompareOp::Ne),
 		CompareOp::Ne => Some(CompareOp::Eq),

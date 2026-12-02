@@ -25,6 +25,7 @@ mod function;
 pub mod inline;
 mod locations;
 mod placement;
+pub mod prune;
 mod reachability;
 mod uses;
 #[cfg(test)]

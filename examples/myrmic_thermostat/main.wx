@@ -45,6 +45,13 @@ const STATUS_LED_PIN: u32 = 2;
 
 /// Non-overlapping scratch slots carved once right after `heap::DATA_END`.
 /// Total footprint: 528 bytes, reused across every handler invocation.
+///
+/// Ideally this would be a single contiguous struct with inline arrays (e.g.
+/// `req_buf: [u8; 256]`) passed around as one `heap::*Workspace` pointer via
+/// `Layout::of::<Workspace>()`. WX currently only provides shared place
+/// address-of (`.&` -> `heap::&T`), not safe exclusive field projection
+/// (`heap::*T`), so each mutable scratch region is carved out explicitly here
+/// instead of using `RawPtr::from_ref(...).as_ptr()`.
 struct Workspace(
     ts_slot: heap::*u64,
     id_slot: heap::*u32,
