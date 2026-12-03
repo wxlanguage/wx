@@ -83,9 +83,9 @@ pub(crate) enum Command {
 pub(crate) struct StateHandle(mpsc::UnboundedSender<Command>);
 
 impl StateHandle {
-	pub(crate) fn spawn(client: Client) -> Self {
+	pub(crate) fn spawn_with_state(client: Client, state: ServerState) -> Self {
 		let (tx, rx) = mpsc::unbounded_channel();
-		crate::task::spawn(run_actor(rx, client));
+		crate::task::spawn(run_actor(rx, client, state));
 		StateHandle(tx)
 	}
 
@@ -109,8 +109,11 @@ impl StateHandle {
 	}
 }
 
-async fn run_actor(mut rx: mpsc::UnboundedReceiver<Command>, client: Client) {
-	let mut state = ServerState::default();
+async fn run_actor(
+	mut rx: mpsc::UnboundedReceiver<Command>,
+	client: Client,
+	mut state: ServerState,
+) {
 	while let Some(command) = rx.recv().await {
 		handle_command(command, &mut state, &client).await;
 	}

@@ -15,6 +15,7 @@ use crate::diagnostics::{
 };
 use crate::documents::OpenDocument;
 use crate::documents::OverlayFileSource;
+use crate::incremental::IncrementalWorkspace;
 use crate::projects::{Manifest, ProjectState, discover_package_root};
 use crate::snapshot::Snapshot;
 use crate::trace::Trace;
@@ -41,7 +42,15 @@ pub(crate) struct CompletionSupport {
 }
 
 #[derive(Default)]
+pub(crate) enum AnalysisEngine {
+	#[default]
+	Legacy,
+	Incremental(Box<IncrementalWorkspace>),
+}
+
+#[derive(Default)]
 pub(crate) struct ServerState {
+	pub(crate) engine: AnalysisEngine,
 	pub(crate) client: ClientConfig,
 	pub(crate) open_documents: HashMap<PathBuf, OpenDocument>,
 	/// One snapshot per package root, rebuilt whole on every event that can
@@ -284,21 +293,33 @@ pub(crate) fn analyze_root(
 	trace: &mut Trace,
 ) -> AnalysisResult {
 	trace.step(root.display().to_string(), |trace| {
-		let snapshot = Snapshot::build(
-			&state.open_documents,
-			&mut state.projects,
-			root,
-			trace,
-		);
-		match snapshot {
-			Ok(snapshot) => {
-				let result = trace.step("diagnostics", |_| snapshot.analysis());
-				state.cached.insert(root.to_path_buf(), snapshot);
-				result
+		match &mut state.engine {
+			AnalysisEngine::Legacy => {
+				let snapshot = Snapshot::build(
+					&state.open_documents,
+					&mut state.projects,
+					root,
+					trace,
+				);
+				match snapshot {
+					Ok(snapshot) => {
+						let result =
+							trace.step("diagnostics", |_| snapshot.analysis());
+						state.cached.insert(root.to_path_buf(), snapshot);
+						result
+					}
+					Err(()) => {
+						state.cached.remove(root);
+						analysis_from_missing_entry_file(root)
+					}
+				}
 			}
-			Err(()) => {
-				state.cached.remove(root);
-				analysis_from_missing_entry_file(root)
+			AnalysisEngine::Incremental(workspace) => {
+				match workspace.analyze_root(&state.open_documents, root, trace)
+				{
+					Ok(result) => result,
+					Err(()) => analysis_from_missing_entry_file(root),
+				}
 			}
 		}
 	})

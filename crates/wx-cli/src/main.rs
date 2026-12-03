@@ -11,6 +11,7 @@ use wx_compiler::vfs::FileSource as _;
 use wx_compiler::*;
 
 mod format;
+mod incremental;
 
 fn main() {
 	let message_format = clap::Arg::new("message-format")
@@ -27,6 +28,24 @@ fn main() {
 		.value_name("LEVEL")
 		.value_parser(["off", "warn", "error"])
 		.help("Report no lint above this level");
+	let incremental_arg = clap::Arg::new("incremental")
+		.long("incremental")
+		.action(clap::ArgAction::SetTrue)
+		.help("Use the experimental item-level incremental compiler");
+	let cache_arg = clap::Arg::new("cache")
+		.long("cache")
+		.value_name("PATH")
+		.help(
+			"Path to the single-file incremental cache (used with \
+			 --incremental)",
+		);
+	let stats_arg = clap::Arg::new("stats")
+		.long("stats")
+		.action(clap::ArgAction::SetTrue)
+		.help(
+			"Print incremental query and cache statistics to stderr (used \
+			 with --incremental)",
+		);
 
 	let matches = clap::Command::new("wx")
 		.name("wx")
@@ -53,7 +72,10 @@ fn main() {
 						),
 				)
 				.arg(message_format.clone())
-				.arg(cap_lints.clone()),
+				.arg(cap_lints.clone())
+				.arg(incremental_arg.clone())
+				.arg(cache_arg.clone())
+				.arg(stats_arg.clone()),
 		)
 		.subcommand(
 			clap::Command::new("check")
@@ -64,7 +86,10 @@ fn main() {
 						.default_value("."),
 				)
 				.arg(message_format)
-				.arg(cap_lints),
+				.arg(cap_lints)
+				.arg(incremental_arg)
+				.arg(cache_arg)
+				.arg(stats_arg),
 		)
 		.subcommand(
 			clap::Command::new("format")
@@ -97,7 +122,16 @@ fn main() {
 		)
 		.subcommand(
 			clap::Command::new("lsp")
-				.about("Start the WX language server over stdio"),
+				.about("Start the WX language server over stdio")
+				.arg(
+					clap::Arg::new("legacy")
+						.long("legacy")
+						.action(clap::ArgAction::SetTrue)
+						.help(
+							"Use the legacy whole-program engine instead of \
+							 the incremental engine",
+						),
+				),
 		)
 		.subcommand(clap::Command::new("mcp").about(
 			"Start the Model Context Protocol server over stdio, for agents \
@@ -109,6 +143,20 @@ fn main() {
 		Some(("build", sub)) => {
 			let path = sub.get_one::<String>("path").unwrap();
 			let output = sub.get_one::<String>("output").map(String::as_str);
+			if sub.get_flag("incremental") {
+				let project_dir = resolve_cli_path(path);
+				let stem = output_stem(path);
+				let cache = sub.get_one::<String>("cache").map(String::as_str);
+				let show_stats = sub.get_flag("stats");
+				incremental::cmd_build_incremental(
+					&project_dir,
+					output,
+					&stem,
+					cache,
+					show_stats,
+				);
+				return;
+			}
 			let format = parse_message_format(
 				sub.get_one::<String>("message-format").unwrap(),
 			);
@@ -116,6 +164,17 @@ fn main() {
 		}
 		Some(("check", sub)) => {
 			let path = sub.get_one::<String>("path").unwrap();
+			if sub.get_flag("incremental") {
+				let project_dir = resolve_cli_path(path);
+				let cache = sub.get_one::<String>("cache").map(String::as_str);
+				let show_stats = sub.get_flag("stats");
+				incremental::cmd_check_incremental(
+					&project_dir,
+					cache,
+					show_stats,
+				);
+				return;
+			}
 			let format = parse_message_format(
 				sub.get_one::<String>("message-format").unwrap(),
 			);
@@ -129,7 +188,7 @@ fn main() {
 			let check = sub.get_flag("check");
 			cmd_format(path, files.as_deref(), check);
 		}
-		Some(("lsp", _)) => cmd_lsp(),
+		Some(("lsp", sub)) => cmd_lsp(!sub.get_flag("legacy")),
 		Some(("mcp", _)) => cmd_mcp(),
 		_ => unreachable!(),
 	}
@@ -151,11 +210,21 @@ fn cmd_mcp() {
 
 /// Serves the language server over stdio. A current-thread runtime is enough:
 /// the server's state lives on one task, and checking is synchronous.
-fn cmd_lsp() {
-	tokio::runtime::Builder::new_current_thread()
+fn cmd_lsp(incremental: bool) {
+	let runtime = tokio::runtime::Builder::new_current_thread()
 		.build()
-		.unwrap()
-		.block_on(wx_lsp::run_stdio(tokio::io::stdin(), tokio::io::stdout()));
+		.unwrap();
+	if incremental {
+		runtime.block_on(wx_lsp::run_stdio_incremental(
+			tokio::io::stdin(),
+			tokio::io::stdout(),
+		));
+	} else {
+		runtime.block_on(wx_lsp::run_stdio(
+			tokio::io::stdin(),
+			tokio::io::stdout(),
+		));
+	}
 }
 
 #[derive(Clone)]

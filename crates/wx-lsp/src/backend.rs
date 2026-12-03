@@ -451,8 +451,31 @@ fn request_failed(message: String) -> JsonRpcError {
 /// over `postMessage` — but the server construction itself doesn't change.
 pub fn build_service() -> (LspService<Backend>, tower_lsp_server::ClientSocket)
 {
-	LspService::build(|client| Backend {
-		state: StateHandle::spawn(client.clone()),
+	build_service_with_state(crate::state::ServerState::default())
+}
+
+/// Builds a `Backend`/`LspService` pair backed by the experimental item-level
+/// incremental `Database`.
+pub fn build_service_incremental()
+-> (LspService<Backend>, tower_lsp_server::ClientSocket) {
+	let state = crate::state::ServerState {
+		engine: crate::state::AnalysisEngine::Incremental(Box::new(
+			crate::incremental::IncrementalWorkspace::new(),
+		)),
+		..Default::default()
+	};
+	build_service_with_state(state)
+}
+
+fn build_service_with_state(
+	state: crate::state::ServerState,
+) -> (LspService<Backend>, tower_lsp_server::ClientSocket) {
+	let mut state = Some(state);
+	LspService::build(move |client| Backend {
+		state: StateHandle::spawn_with_state(
+			client.clone(),
+			state.take().unwrap_or_default(),
+		),
 		client,
 		supports_dynamic_registration: AtomicBool::new(false),
 	})
@@ -484,6 +507,20 @@ where
 	O: tokio::io::AsyncWrite,
 {
 	let (service, socket) = build_service();
+	tower_lsp_server::Server::new(stdin, stdout, socket)
+		.serve(service)
+		.await;
+}
+
+/// Serves the language server over stdio using the experimental item-level
+/// incremental engine.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn run_stdio_incremental<I, O>(stdin: I, stdout: O)
+where
+	I: tokio::io::AsyncRead + Unpin,
+	O: tokio::io::AsyncWrite,
+{
+	let (service, socket) = build_service_incremental();
 	tower_lsp_server::Server::new(stdin, stdout, socket)
 		.serve(service)
 		.await;

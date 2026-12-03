@@ -2,7 +2,7 @@
 //! checker and the formatter read. The lexer and the parser are its two
 //! submodules.
 
-use codespan_reporting::diagnostic::Diagnostic;
+use codespan_reporting::diagnostic::{Diagnostic, Label};
 use string_interner::symbol::SymbolU32;
 
 // Compatibility exports for existing compiler consumers.
@@ -45,10 +45,45 @@ pub struct CommentMap(pub Box<[Comment]>);
 /// What parsing a file gives, kept apart by who reads it: the tree, which
 /// the checker reads; the comments, which only the formatter and the editor
 /// do; and what the parser reported.
-pub struct Parsed {
+///
+/// Generic over the diagnostic file id `F` (defaulting to [`FileId`]) so
+/// standalone and incremental callers can parse a `&str` without a `vfs::Files`
+/// table and stamp their own file id afterwards via [`Parsed::with_file_id`].
+pub struct Parsed<F = FileId> {
 	pub ast: AST,
 	pub comments: CommentMap,
-	pub diagnostics: Vec<Diagnostic<FileId>>,
+	pub diagnostics: Vec<Diagnostic<F>>,
+}
+
+impl<F> Parsed<F> {
+	/// Stamps every parse diagnostic's labels with `file_id`.
+	pub fn with_file_id<G: Copy>(self, file_id: G) -> Parsed<G> {
+		let diagnostics = self
+			.diagnostics
+			.into_iter()
+			.map(|diag| Diagnostic {
+				severity: diag.severity,
+				code: diag.code,
+				message: diag.message,
+				labels: diag
+					.labels
+					.into_iter()
+					.map(|label| Label {
+						style: label.style,
+						file_id,
+						range: label.range,
+						message: label.message,
+					})
+					.collect(),
+				notes: diag.notes,
+			})
+			.collect();
+		Parsed {
+			ast: self.ast,
+			comments: self.comments,
+			diagnostics,
+		}
+	}
 }
 
 impl CommentMap {
