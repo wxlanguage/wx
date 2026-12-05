@@ -10,6 +10,8 @@
 //   │  static data │  alloc 0 │  alloc 1 │  alloc 2 │  (free)   │
 //   └──────────────┴──────────┴──────────┴──────────┴────── ·· ─┘
 //   0          DATA_END                            bump      heap end
+use ptr::RawPtr;
+
 #[memory_limits{ min_pages: 1 }]
 memory heap: u32; // start with one 64 KiB page
 

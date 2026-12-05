@@ -1,0 +1,201 @@
+// WX port of `peeriot/myrmic/examples/site-control/site`.
+//
+// Maintains the canonical `Site` state in private KV storage under `"site"`
+// and publishes `"site_state"` whenever temperature, heating state, or target
+// bounds change.
+
+package "myrmic" as myrmic { M = heap }
+
+use ptr::RawPtr;
+use myrmic::{HandlerResult, Kv, Metadata, Option, Result, Status};
+use myrmic::postcard::{Decoder, Encoder};
+
+#[memory_limits{ min_pages: 1, max_pages: 1 }]
+memory heap: u32;
+
+const KEY_SITE: heap::&[u8] = "site";
+const EVT_SITE_STATE: heap::&[u8] = "site_state";
+
+struct Site(temperature: f32, heating: Bool, target_low: f32, target_high: f32);
+
+impl Site {
+    const DEFAULT: Self = Self{
+        temperature: 0.0,
+        heating: False,
+        target_low: 26.0,
+        target_high: 30.0,
+    };
+
+    func encode(self: Self, buf: heap::*[u8]) -> Result<heap::&[u8]> {
+        Encoder::new(buf)
+            .write_f32(self.temperature)
+            .write_bool(self.heating)
+            .write_f32(self.target_low)
+            .write_f32(self.target_high)
+            .finish()
+    }
+
+    func decode(bytes: heap::&[u8]) -> Result<Self> {
+        local d0 = Decoder::new(bytes).read_f32();
+        if (d0.is_err()) { return Result::err(d0.status, Self::DEFAULT) };
+        local d1 = d0.next.read_bool();
+        if (d1.is_err()) { return Result::err(d1.status, Self::DEFAULT) };
+        local d2 = d1.next.read_f32();
+        if (d2.is_err()) { return Result::err(d2.status, Self::DEFAULT) };
+        local d3 = d2.next.read_f32();
+        if (d3.is_err() || !d3.next.is_eof()) {
+            return Result::err(Status::ERR_SERIALISATION, Self::DEFAULT)
+        }
+        Result::ok(Self{
+            temperature: d0.value,
+            heating: d1.value,
+            target_low: d2.value,
+            target_high: d3.value,
+        })
+    }
+}
+
+struct Scratch(
+    req_buf: heap::*[u8],
+    rsp_buf: heap::*[u8],
+    val_buf: heap::*[u8],
+    arg_buf: heap::*[u8],
+);
+
+func scratch() -> Scratch {
+    local end = RawPtr::from_ptr(heap::DATA_END).addr();
+    local start = if (end == 0) { 8 } else { end };
+    local base = RawPtr::<heap, u8>::from_addr(start).align_up(8);
+    Scratch{
+        req_buf: ptr::slice_from_parts_mut(base.as_ptr(), 128),
+        rsp_buf: ptr::slice_from_parts_mut(base.add(128).as_ptr(), 64),
+        val_buf: ptr::slice_from_parts_mut(base.add(192).as_ptr(), 32),
+        arg_buf: ptr::slice_from_parts_mut(base.add(224).as_ptr(), 32),
+    }
+}
+
+func load_site(sc: Scratch) -> Result<Site> {
+    local raw = Kv::private().get(KEY_SITE, sc.req_buf, sc.rsp_buf);
+    if (raw.is_err()) { return Result::err(raw.status(), Site::DEFAULT) };
+    local opt = raw.unwrap();
+    if (opt.is_none()) { return Result::ok(Site::DEFAULT) };
+    Site::decode(opt.unwrap())
+}
+
+func save_and_publish(
+    site: Site,
+    sc: Scratch,
+    do_publish: Bool,
+) -> HandlerResult {
+    local encoded = site.encode(sc.val_buf);
+    if (encoded.is_err()) { return myrmic::fail("encode failed") };
+    local payload = encoded.unwrap();
+    if (Kv::private().put(KEY_SITE, payload, sc.req_buf).is_err()) {
+        return myrmic::fail("kv put failed")
+    }
+    if (do_publish) {
+        if (myrmic::publish_event(
+            EVT_SITE_STATE,
+            Option::some(payload),
+            sc.req_buf,
+        )
+            .is_err()) {
+            return myrmic::fail("publish failed")
+        }
+    }
+    HandlerResult::Ok
+}
+
+func init_cell(meta: Metadata, arg_size: u32) -> HandlerResult {
+    _ = meta;
+    _ = arg_size;
+    local sc = scratch();
+    local loaded = load_site(sc);
+    if (loaded.is_err()) { return myrmic::fail("kv load failed") };
+    save_and_publish(loaded.unwrap(), sc, False)
+}
+
+func event_temperature(meta: Metadata, arg_size: u32) -> HandlerResult {
+    _ = meta;
+    _ = arg_size;
+    local sc = scratch();
+    local raw = myrmic::get_arguments(sc.arg_buf);
+    if (raw.is_err()) { return myrmic::fail("read args failed") };
+    local dec = Decoder::new(raw.unwrap()).read_f32();
+    if (dec.is_err() || !dec.next.is_eof()) {
+        return myrmic::fail("invalid temperature")
+    }
+    local loaded = load_site(sc);
+    if (loaded.is_err()) { return myrmic::fail("kv load failed") };
+    local s = loaded.unwrap();
+    save_and_publish(
+        Site{
+            temperature: dec.value,
+            heating: s.heating,
+            target_low: s.target_low,
+            target_high: s.target_high,
+        },
+        sc,
+        True,
+    )
+}
+
+func event_heating_state(meta: Metadata, arg_size: u32) -> HandlerResult {
+    _ = meta;
+    _ = arg_size;
+    local sc = scratch();
+    local raw = myrmic::get_arguments(sc.arg_buf);
+    if (raw.is_err()) { return myrmic::fail("read args failed") };
+    local dec = Decoder::new(raw.unwrap()).read_bool();
+    if (dec.is_err() || !dec.next.is_eof()) {
+        return myrmic::fail("invalid heating_state")
+    }
+    local loaded = load_site(sc);
+    if (loaded.is_err()) { return myrmic::fail("kv load failed") };
+    local s = loaded.unwrap();
+    save_and_publish(
+        Site{
+            temperature: s.temperature,
+            heating: dec.value,
+            target_low: s.target_low,
+            target_high: s.target_high,
+        },
+        sc,
+        True,
+    )
+}
+
+func command_set_target(meta: Metadata, arg_size: u32) -> HandlerResult {
+    _ = meta;
+    _ = arg_size;
+    local sc = scratch();
+    local raw = myrmic::get_arguments(sc.arg_buf);
+    if (raw.is_err()) { return myrmic::fail("read args failed") };
+    local d0 = Decoder::new(raw.unwrap()).read_f32();
+    if (d0.is_err()) { return myrmic::fail("invalid target low") };
+    local d1 = d0.next.read_f32();
+    if (d1.is_err() || !d1.next.is_eof()) {
+        return myrmic::fail("invalid target high")
+    }
+    local loaded = load_site(sc);
+    if (loaded.is_err()) { return myrmic::fail("kv load failed") };
+    local s = loaded.unwrap();
+    save_and_publish(
+        Site{
+            temperature: s.temperature,
+            heating: s.heating,
+            target_low: d0.value,
+            target_high: d1.value,
+        },
+        sc,
+        True,
+    )
+}
+
+export {
+    heap as "memory",
+    init_cell,
+    event_temperature,
+    event_heating_state,
+    command_set_target,
+}

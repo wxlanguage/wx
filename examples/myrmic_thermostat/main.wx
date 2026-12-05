@@ -15,6 +15,7 @@ package "myrmic" as myrmic { M = heap }
 
 mod config;
 
+use ptr::RawPtr;
 use config::{
     Config, Mode, OVERHEAT_DELTA_C, State, decide, encode_mode_changed,
     encode_overheat_alert,
@@ -68,10 +69,10 @@ func workspace() -> Workspace {
     Workspace{
         ts_slot: base.cast::<u64>().as_ptr(),
         id_slot: base.add(8).cast::<u32>().as_ptr(),
-        req_buf: slice_from_parts_mut(base.add(16).as_ptr(), 256),
-        rsp_buf: slice_from_parts_mut(base.add(272).as_ptr(), 128),
-        val_buf: slice_from_parts_mut(base.add(400).as_ptr(), 64),
-        arg_buf: slice_from_parts_mut(base.add(464).as_ptr(), 64),
+        req_buf: ptr::slice_from_parts_mut(base.add(16).as_ptr(), 256),
+        rsp_buf: ptr::slice_from_parts_mut(base.add(272).as_ptr(), 128),
+        val_buf: ptr::slice_from_parts_mut(base.add(400).as_ptr(), 64),
+        arg_buf: ptr::slice_from_parts_mut(base.add(464).as_ptr(), 64),
     }
 }
 

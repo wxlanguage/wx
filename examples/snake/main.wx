@@ -1,3 +1,5 @@
+use ptr::RawPtr;
+
 memory heap: u32;
 
 import "host" as host {
@@ -12,8 +14,9 @@ import "host" as host {
 // It starts one word past 0, so no allocation is ever `RawPtr::null()`.
 global mut bump: u32 = 4;
 
-func alloc<T: Sized where { const SIZE: heap::Size, const ALIGN: heap::Size }>(
-) -> heap::*T {
+func alloc<
+    T: Sized where { const SIZE: heap::Size, const ALIGN: heap::Size },
+>() -> heap::*T {
     local ptr = RawPtr::<heap, T>::from_addr(bump.get()).align_up(T::ALIGN);
 
     local new_end = ptr.addr() + T::SIZE;

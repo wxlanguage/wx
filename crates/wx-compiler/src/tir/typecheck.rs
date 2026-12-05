@@ -14,8 +14,8 @@
 //!
 //! Untyped literals keep the pseudo-types `Integer`/`Float`/`String` until
 //! context gives them one (`coerce`), which rewrites the subtree in place. A
-//! string literal becomes a shared byte slice or a shared byte array of its
-//! length, in the memory its context names.
+//! string literal becomes a shared byte slice, a shared byte array of its
+//! length or a shared core `String`, in the memory its context names.
 //!
 //! A struct's name is a value only to be called: calling it constructs the
 //! struct (`StructConstructor`). It is not a function, and naming it without a call is
@@ -54,7 +54,7 @@ use super::decls::{
 };
 use super::imports::report_private_identifier;
 use super::literals::{
-	ConcreteType, ExactValue, Integer, RepresentMiss, Represented,
+	ConcreteType, ExactValue, Integer, NotRepresentable, Represented,
 	parse_char_literal, unescape_string_literal,
 };
 use super::members::{TraitImplLookup, TraitMemberSelection};
@@ -317,8 +317,8 @@ impl<'a> BodyContext<'a> {
 	}
 
 	/// What a string or array literal can become, read off `target`: a
-	/// shared pointer to an array or a slice, or an array in no memory (a
-	/// constant's type).
+	/// shared pointer to an array, a slice or core's `String`, or an array in
+	/// no memory (a constant's type).
 	fn static_target(&self, target: TypeIndex) -> Option<StaticTarget> {
 		let (to, memory) = match *self.sema.types.resolve(target) {
 			Type::Pointer {
@@ -332,13 +332,24 @@ impl<'a> BodyContext<'a> {
 			Type::Array { of, length } => Some(StaticTarget {
 				of,
 				memory,
-				length: Some(length),
+				shape: StaticShape::Array { length },
 			}),
 			Type::Slice { of } if memory.is_some() => Some(StaticTarget {
 				of,
 				memory,
-				length: None,
+				shape: StaticShape::Slice,
 			}),
+			Type::Struct { struct_index, .. }
+				if memory.is_some()
+					&& Some(struct_index)
+						== self.sema.decls.intrinsics.string =>
+			{
+				Some(StaticTarget {
+					of: TypeIndex::U8,
+					memory,
+					shape: StaticShape::Text,
+				})
+			}
 			_ => None,
 		}
 	}
@@ -2564,8 +2575,8 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 				);
 			if pointer_equality {
 				diagnostic = diagnostic.with_note(
-					"help: compare `address(a) == address(b)` for the same \
-					 place, or `a.* == b.*` for equal contents",
+					"compare `ptr::address(a) == ptr::address(b)` for the \
+					 same place, or `a.* == b.*` for equal contents",
 				);
 			}
 			self.sema.diagnostics.push(diagnostic);
@@ -2874,8 +2885,8 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			at,
 		) {
 			Ok(()) => return true,
-			Err(RepresentMiss::Report(diagnostic)) => diagnostic,
-			Err(RepresentMiss::WrongKind) => {
+			Err(NotRepresentable::Report(diagnostic)) => diagnostic,
+			Err(NotRepresentable::WrongKind) => {
 				self.context().report_found_mismatch(expr, target)
 			}
 		};
@@ -2944,7 +2955,9 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 
 	/// Places a string or array literal, data in no memory: it becomes a
 	/// shared pointer to an array of its length or to a slice, in whatever
-	/// memory `target` names, abstract ones included. The data is read-only,
+	/// memory `target` names, abstract ones included. A string literal can
+	/// also become a pointer to core's `String`, whose bytes it holds: its
+	/// contents are UTF-8, as no escape writes a lone byte. The data is read-only,
 	/// so an exclusive pointer is not one it can become. In a constant's
 	/// type it stays in no memory, as the array `target` is. A string's
 	/// elements are bytes; an array literal's are checked against the
@@ -2969,8 +2982,9 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			return self.body.set_ty(expr, TypeIndex::ERROR);
 		}
 		let kind = self.body.kind(expr);
-		let fits = parts.filter(|parts| {
-			!matches!(kind, ExprKind::String(_)) || parts.of == TypeIndex::U8
+		let fits = parts.filter(|parts| match kind {
+			ExprKind::String(_) => parts.of == TypeIndex::U8,
+			_ => parts.shape != StaticShape::Text,
 		});
 		let Some(parts) = fits else {
 			let note = match kind {
@@ -3000,8 +3014,10 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 				}
 				// `[value; _]` is as long as the array it becomes.
 				if count.is_none() {
-					return match parts.length {
-						Some(length) if length != TypeIndex::INFER => {
+					return match parts.shape {
+						StaticShape::Array { length }
+							if length != TypeIndex::INFER =>
+						{
 							self.body.set_ty(expr, target)
 						}
 						_ => {
@@ -3058,7 +3074,12 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			self.sema.diagnostics.push(diagnostic);
 			return self.body.set_ty(expr, TypeIndex::ERROR);
 		};
-		let Some(parts) = self.context().static_target(target) else {
+		// A constant's bytes are not known to be UTF-8, so it is no `String`.
+		let parts = self
+			.context()
+			.static_target(target)
+			.filter(|parts| parts.shape != StaticShape::Text);
+		let Some(parts) = parts else {
 			let diagnostic = self
 				.context()
 				.report_found_mismatch(expr, target)
@@ -3095,7 +3116,10 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		parts: StaticTarget,
 		length: TypeIndex,
 	) {
-		let Some(target_length) = parts.length else {
+		let StaticShape::Array {
+			length: target_length,
+		} = parts.shape
+		else {
 			return self.body.set_ty(expr, target);
 		};
 		if target_length == TypeIndex::INFER {
@@ -3124,7 +3148,9 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		length: TypeIndex,
 	) {
 		let Some(StaticTarget {
-			length: Some(target_length),
+			shape: StaticShape::Array {
+				length: target_length,
+			},
 			..
 		}) = self.context().static_target(target)
 		else {
@@ -3180,14 +3206,25 @@ struct StaticTarget {
 	of: TypeIndex,
 	/// The memory it is placed in; `None` for an array in no memory.
 	memory: Option<TypeIndex>,
-	/// The length; `None` for a slice.
-	length: Option<TypeIndex>,
+	shape: StaticShape,
+}
+
+/// What a literal's data becomes behind its pointer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StaticShape {
+	/// An array of `length` elements.
+	Array {
+		length: TypeIndex,
+	},
+	Slice,
+	/// core's `String`: a string literal's bytes, which are UTF-8.
+	Text,
 }
 
 /// What a string literal can become, for the notes that reject one.
 pub(super) const STRING_TARGETS_NOTE: &str = "a string literal is placed in \
-	a memory as a shared byte slice or byte array: `heap::&[u8]` or \
-	`heap::&[u8; N]`";
+	a memory as a shared string, byte slice or byte array: `heap::&String`, \
+	`heap::&[u8]` or `heap::&[u8; N]`";
 
 pub(super) const ARRAY_TARGETS_NOTE: &str = "an array literal is placed in a \
 	memory as a shared array or slice: `heap::&[T; N]` or `heap::&[T]`";
@@ -5748,6 +5785,38 @@ mod tests {
 		assert!(case.body("none").statics().is_empty());
 	}
 
+	/// A string literal's contents are UTF-8, as no escape writes a lone
+	/// byte, so it can become a shared pointer to core's `String` in any
+	/// memory. An array literal, an exclusive pointer and a byte constant's
+	/// data cannot: none is known to be text the program cannot change.
+	#[test]
+	fn a_string_literal_becomes_a_string_its_context_names() {
+		let case = TestCase::new(indoc! {r#"
+				memory heap: u32;
+				const BYTES: [u8; 2] = "ab";
+				func returned() -> heap::&String { "héllo" }
+				func annotated() { local s: heap::&String = "abc"; }
+				func passed(s: heap::&String) -> heap::&String { s }
+				func argument() -> heap::&String { passed("abc") }
+				func any_memory<Mem: Memory>() -> Mem::&String { "abstract" }
+				func array() -> heap::&String { [0x61] }
+				func exclusive() -> heap::*String { "x" }
+				func constant() -> heap::&String { BYTES }
+			"#});
+		assert_eq!(case.body_type("returned"), "heap::&String");
+		assert_eq!(
+			case.locals("annotated"),
+			[("s".into(), "heap::&String".into())]
+		);
+		assert_eq!(case.body_type("argument"), "heap::&String");
+		assert_eq!(case.body_type("any_memory"), "Mem::&String");
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::TypeMistmatch,
+			DiagnosticCode::TypeMistmatch,
+			DiagnosticCode::TypeMistmatch,
+		]);
+	}
+
 	#[test]
 	fn a_string_literal_waits_for_a_generic_call_to_learn_its_memory() {
 		let case = TestCase::new(indoc! {r#"
@@ -6988,7 +7057,7 @@ mod tests {
 		assert_eq!(case.shape("less"), "(block => (== o#0 Less))");
 	}
 
-	/// A pointer has no `==`: identity is `address(..)`, contents `.*`.
+	/// A pointer has no `==`: identity is `ptr::address(..)`, contents `.*`.
 	#[test]
 	fn a_pointer_has_no_equality() {
 		let case = TestCase::new(indoc! {"
@@ -7000,7 +7069,7 @@ mod tests {
 		assert_eq!(
 			case.sema.diagnostics[0].notes,
 			[
-				"help: compare `address(a) == address(b)` for the same place, \
+				"compare `ptr::address(a) == ptr::address(b)` for the same place, \
 			  or `a.* == b.*` for equal contents"
 			]
 		);
@@ -9190,16 +9259,16 @@ mod tests {
 		let case = TestCase::new(indoc! {"
 				memory heap: u32;
 				struct Is<
-					P: Pointer where { Memory = M, Pointee = T },
+					P: ptr::Pointer where { Memory = M, Pointee = T },
 					M: Memory,
 					T,
 				>();
-				struct Needs<P: Pointer>();
+				struct Needs<P: ptr::Pointer>();
 				func concrete(a: Is<heap::&u8, heap, u8>, b: Is<heap::*(u8, u64), heap, (u8, u64)>) {}
 				func generic<M: Memory, T>(p: Is<M::*T, M, T>) {}
-				func pointee<M: Memory, T: StackValue>(x: <M::&T as Pointer>::Pointee) -> T { x }
-				func size<P: Pointer>(n: <P::Memory as Memory>::Size) {}
-				func element<M: Memory, S: Slice>(p: M::&<M::*S as Pointer>::Pointee) -> M::&S::Value { p[0].& }
+				func pointee<M: Memory, T: StackValue>(x: <M::&T as ptr::Pointer>::Pointee) -> T { x }
+				func size<P: ptr::Pointer>(n: <P::Memory as Memory>::Size) {}
+				func element<M: Memory, S: Slice>(p: M::&<M::*S as ptr::Pointer>::Pointee) -> M::&S::Value { p[0].& }
 				func not_pointers(a: Needs<u32>, b: Needs<(heap::&u8, u8)>) {}
 			"});
 		case.diagnostics().assert_codes(&[
@@ -9215,8 +9284,8 @@ mod tests {
 				trait Tr { type Item; }
 				func direct<T: Tr where { Item = [T::Item] }>(
 					p: heap::&T::Item,
-				) -> <heap::&T::Item as Pointer>::Metadata {
-					metadata(p)
+				) -> <heap::&T::Item as ptr::Pointer>::Metadata {
+					ptr::metadata(p)
 				}
 				func mutual<
 					T: Tr where { Item = [U::Item] },
@@ -9224,8 +9293,8 @@ mod tests {
 				>(p: heap::*T::Item) -> heap::&T::Item { transmute(p) }
 				func nested<T: Tr where { Item = [[T::Item]] }>(
 					p: heap::&[T::Item],
-				) -> <heap::&[T::Item] as Pointer>::Metadata {
-					metadata(p)
+				) -> <heap::&[T::Item] as ptr::Pointer>::Metadata {
+					ptr::metadata(p)
 				}
 				func not_thin<T: Tr where { Item = [T::Item] }>(
 					p: heap::&T::Item,
@@ -9239,7 +9308,7 @@ mod tests {
 	fn a_pointer_carries_its_pointee_counts_as_metadata() {
 		let case = TestCase::new(indoc! {"
 				memory heap: u32;
-				struct Is<P: Pointer where { Metadata = X }, X: StackValue>();
+				struct Is<P: ptr::Pointer where { Metadata = X }, X: StackValue>();
 				func concrete(
 					a: Is<heap::&u8, ()>,
 					b: Is<heap::&[u8], u32>,
@@ -9252,13 +9321,13 @@ mod tests {
 					a: Is<M::&T, ()>,
 					b: Is<M::*A, ()>,
 				) {}
-				func unknown<M: Memory, T>(x: <M::&T as Pointer>::Metadata) -> () { x }
+				func unknown<M: Memory, T>(x: <M::&T as ptr::Pointer>::Metadata) -> () { x }
 				func rigid<M: Memory, S: Slice>(
-					x: <M::*S as Pointer>::Metadata,
-				) -> <M::&S as Pointer>::Metadata {
+					x: <M::*S as ptr::Pointer>::Metadata,
+				) -> <M::&S as ptr::Pointer>::Metadata {
 					x
 				}
-				func not_thin<M: Memory, S: Slice>(x: <M::&S as Pointer>::Metadata) -> () { x }
+				func not_thin<M: Memory, S: Slice>(x: <M::&S as ptr::Pointer>::Metadata) -> () { x }
 			"});
 		// Neither an unbounded `T` nor a `Slice` that may not be an array is
 		// known to be thin.
@@ -9266,6 +9335,101 @@ mod tests {
 			DiagnosticCode::TypeMistmatch,
 			DiagnosticCode::TypeMistmatch,
 		]);
+	}
+
+	/// One part per field in declaration order, `()` for a sized one; a
+	/// pointer whose parts are all `()` is thin.
+	#[test]
+	fn a_pointer_to_a_struct_carries_its_fields_metadata() {
+		let case = TestCase::new(indoc! {"
+				memory heap: u32;
+				struct Is<P: ptr::Pointer where { Metadata = X }, X: StackValue>();
+				struct String(bytes: [u8]);
+				struct Message(header: u32, payload: [u8], checksum: [u8]);
+				struct Image(pixels: [[u8]], palette: [u32]);
+				struct Doc(title: String, body: Message);
+				struct Point(x: u32, y: u32);
+				func concrete(
+					a: Is<heap::&String, u32>,
+					b: Is<heap::&Message, ((), u32, u32)>,
+					c: Is<heap::&Image, ((u32, u32), u32)>,
+					d: Is<heap::&Doc, (u32, ((), u32, u32))>,
+					e: Is<heap::&Point, ()>,
+					f: Is<heap::&(u32, [u8]), ((), u32)>,
+					g: Is<heap::&[String; 3], u32>,
+					h: Is<heap::&[Point], u32>,
+				) {}
+				func abstract_memory<M: Memory>(
+					a: Is<M::&Message, ((), M::Size, M::Size)>,
+				) {}
+			"});
+		case.diagnostics().assert_none();
+	}
+
+	/// A field's part stays where it is whatever another field's type is, so
+	/// a struct over a sized parameter is known, and over an unknown one is
+	/// rigid rather than thin.
+	#[test]
+	fn a_struct_over_a_parameter_is_known_only_when_its_fields_are() {
+		let case = TestCase::new(indoc! {"
+				memory heap: u32;
+				struct Is<P: ptr::Pointer where { Metadata = X }, X: StackValue>();
+				struct Tagged<T>(value: T, name: [u8]);
+				struct Wrap<T>(value: T);
+				func sized<M: Memory, T: Sized>(
+					a: Is<M::&Tagged<T>, ((), M::Size)>,
+					b: Is<M::&Wrap<T>, ()>,
+				) {}
+				func substituted(a: Is<heap::&Tagged<[u8]>, (u32, u32)>) {}
+				func unknown<M: Memory, T>(x: <M::&Wrap<T> as ptr::Pointer>::Metadata) -> () {
+					x
+				}
+			"});
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::TypeMistmatch]);
+	}
+
+	/// A place through a pointer to an unsized struct is formed, since its
+	/// bytes are laid out over the pointer's counts; only loading the whole
+	/// is refused, naming the field that makes it no value.
+	#[test]
+	fn an_unsized_struct_is_reached_through_its_fields_and_never_loaded() {
+		let case = TestCase::new(indoc! {"
+				memory heap: u32;
+				struct Message(header: u32, payload: [u8]);
+				func fields(p: heap::&Message) -> (u32, u8, heap::&[u8]) {
+					(p.header, p.payload[0], p.*.payload.&)
+				}
+				func whole(p: heap::&Message) { local m = p.*; }
+				func unknown<M: Memory, T>(p: M::&T) { local x = p.*.&; }
+			"});
+		let diagnostics = case.diagnostics();
+		diagnostics.assert_codes(&[
+			DiagnosticCode::NotStackValue,
+			DiagnosticCode::TraitBoundViolation,
+		]);
+		diagnostics.assert_error_saying(
+			"`Message` cannot be held by value, since it holds `[u8]`",
+		);
+	}
+
+	/// A struct whose one unsized field is first is held as that field, so a
+	/// pointer to it converts into one to the field.
+	#[test]
+	fn a_pointer_to_a_wrapper_is_held_as_one_to_its_field() {
+		let case = TestCase::new(indoc! {"
+				memory heap: u32;
+				struct String(bytes: [u8]);
+				struct Message(header: u32, payload: [u8]);
+				func into_bytes<M: Memory>(s: M::*String) -> M::*[u8] { transmute(s) }
+				func held(s: heap::&Message) -> (u32, u32) { transmute(s) }
+				func counts(
+					m: <heap::&Message as ptr::Pointer>::Metadata,
+				) -> <<heap::&Message as ptr::Pointer>::Metadata as StackValue>::Flat {
+					transmute(m)
+				}
+			"});
+		case.diagnostics().assert_none();
 	}
 
 	#[test]
@@ -9288,22 +9452,22 @@ mod tests {
 		let case = TestCase::new(indoc! {"
 				memory heap: u32;
 				func slice(address: u32, len: u32) -> heap::&[u8] {
-					from_raw_parts(address, len)
+					ptr::from_raw_parts(address, len)
 				}
-				func value(address: u32) -> heap::*u64 { from_raw_parts(address, ()) }
-				func len(s: heap::&[u8]) -> u32 { metadata(s) }
-				func start(s: heap::&[u8]) -> u32 { address(s) }
-				func generic_address<M: Memory, T>(p: M::*T) -> M::Size { address(p) }
-				func thin(p: heap::*[u8; 4]) -> () { metadata(p) }
+				func value(address: u32) -> heap::*u64 { ptr::from_raw_parts(address, ()) }
+				func len(s: heap::&[u8]) -> u32 { ptr::metadata(s) }
+				func start(s: heap::&[u8]) -> u32 { ptr::address(s) }
+				func generic_address<M: Memory, T>(p: M::*T) -> M::Size { ptr::address(p) }
+				func thin(p: heap::*[u8; 4]) -> () { ptr::metadata(p) }
 				func generic_len<M: Memory, T: Sized>(s: M::&[T]) -> M::Size {
-					metadata(s)
+					ptr::metadata(s)
 				}
-				func rebuild<P: Pointer>(p: P, at: <P::Memory as Memory>::Size) -> P {
-					from_raw_parts::<P>(at, metadata(p))
+				func rebuild<P: ptr::Pointer>(p: P, at: <P::Memory as Memory>::Size) -> P {
+					ptr::from_raw_parts::<P>(at, ptr::metadata(p))
 				}
-				func round_trip<P: Pointer>(p: P) -> P { from_raw_parts(address(p), metadata(p)) }
-				func passed<P: Pointer>(p: P) -> P { transmute(p) }
-				func no_length(address: u32) -> heap::&[u8] { from_raw_parts(address, ()) }
+				func round_trip<P: ptr::Pointer>(p: P) -> P { ptr::from_raw_parts(ptr::address(p), ptr::metadata(p)) }
+				func passed<P: ptr::Pointer>(p: P) -> P { transmute(p) }
+				func no_length(address: u32) -> heap::&[u8] { ptr::from_raw_parts(address, ()) }
 			"});
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::TypeMistmatch]);

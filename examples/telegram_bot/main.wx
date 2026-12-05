@@ -11,8 +11,8 @@
 // bootstrap step.
 
 package "telegram" as telegram;
-package "utf8" as utf8;
 
+use ptr::RawPtr;
 use telegram::{Command, Input, Response, Text};
 
 // Private: the chat table. String literals live in the framework's `text`.
@@ -34,6 +34,12 @@ struct ChatSlot(
 );
 
 struct Roll(count: u32, sides: u32);
+
+impl Default for Roll {
+    func default() -> Self {
+        Roll{ count: 0, sides: 0 }
+    }
+}
 
 struct Question(prompt: Text, one: Text, two: Text, three: Text, answer: u8);
 
@@ -94,7 +100,7 @@ const COMMANDS: telegram::text::&[Command<Action>] = [
 func chats() -> quiz::*[ChatSlot] {
     local base = RawPtr::<quiz, u8>::from_ptr(quiz::DATA_END)
         .align_up(<ChatSlot as Sized>::ALIGN);
-    slice_from_parts_mut(
+    ptr::slice_from_parts_mut(
         transmute::<_, quiz::*ChatSlot>(base.as_ptr()),
         MAX_CHATS,
     )
@@ -176,25 +182,25 @@ func codepoint_width(value: u32) -> u32 {
 }
 
 func reverse_utf8(res: Response, text: Input) -> Response {
-    local (valid, message) = utf8::Str::from_bytes(text);
-    if (!valid) { return res.text("That is not valid UTF-8.") };
-    local bytes = message.as_bytes();
-    loop (o = res, at = bytes.len()) {
-        if (at == 0) { break o };
-        local start = utf8::previous_start(bytes, at);
-        local next = o.input(slice_from_parts(bytes[start].&, at - start));
-        (next, start)
+    if (!String::is_utf8(text)) { return res.text("That is not valid UTF-8.") };
+    // Each character's own bytes: what `next_back` takes off the end.
+    loop (o = res, it = String::from_utf8_unchecked(text).chars()) {
+        local before = it.rest().len();
+        local (it, step) = it.next_back();
+        if (step.is_none()) { break o };
+        local after = it.rest().len();
+        continue (o.input(text.subslice(after, before - after)), it);
     }
 }
 
 func show_utf8(res: Response, text: Input) -> Response {
-    local (valid, message) = utf8::Str::from_bytes(text);
+    local valid = String::is_utf8(text);
     local o = res.text("bytes: ")
-        .decimal(message.byte_len())
+        .decimal(text.len())
         .newline()
         .text("scalar values: ");
     local o = if (valid) {
-        o.decimal(message.char_count())
+        o.decimal(String::from_utf8_unchecked(text).char_count())
     } else {
         o.text("?")
     };
@@ -203,47 +209,46 @@ func show_utf8(res: Response, text: Input) -> Response {
 }
 
 func show_codepoints(res: Response, text: Input) -> Response {
-    local (valid, message) = utf8::Str::from_bytes(text);
-    if (!valid) { return res.text("That is not valid UTF-8.") };
-    local bytes = message.as_bytes();
+    if (!String::is_utf8(text)) { return res.text("That is not valid UTF-8.") };
+    local message = String::from_utf8_unchecked(text);
     local total = message.char_count();
     local limit = if (total > 32) { 32 } else { total };
-    local o = res;
-    local o = loop (o = o, at: u32 = 0, shown: u32 = 0) {
+    local o = loop (o = res, it = message.chars(), shown: u32 = 0) {
         if (shown == limit) { break o };
-        local (value, size) = utf8::decode_at(bytes, at);
+        local (it, step) = it.next();
+        local value: u32 = transmute(step.unwrap());
         local next = o.text("U+").hex_width(value, codepoint_width(value));
         local spaced = if (shown + 1 == limit) { next } else { next.space() };
-        (spaced, at + size, shown + 1)
+        (spaced, it, shown + 1)
     };
     if (total > limit) { o.text(" ...") } else { o }
 }
 
-func parse_roll(args: Input) -> (Bool, Roll) {
+func parse_roll(args: Input) -> Option<Roll> {
     local text = telegram::trim(args);
-    if (text.len() == 0) { return (True, Roll{ count: 1, sides: 6 }) };
+    if (text.len() == 0) { return Some(Roll{ count: 1, sides: 6 }) };
     local at = telegram::find_char(text, 'd');
-    if (at == text.len()) {
-        local (ok, sides) = telegram::parse_u32(text);
-        if (!ok || sides < 2 || sides > 1000000) {
-            return (False, Roll{ count: 0, sides: 0 })
-        }
-        return (True, Roll{ count: 1, sides })
-    }
-    local (ok_count, count) = telegram::parse_u32(telegram::prefix(text, at));
-    local (ok_sides, sides) = telegram::parse_u32(telegram::tail(text, at + 1));
-    if (!ok_count || !ok_sides) { return (False, Roll{ count: 0, sides: 0 }) };
+    // A count or side that is not a number is 0, which the bounds reject.
+    local (count, sides) = if (at == text.len()) {
+        (1, telegram::parse_u32(text).unwrap_or(0))
+    } else {
+        (
+            telegram::parse_u32(telegram::prefix(text, at)).unwrap_or(0),
+            telegram::parse_u32(telegram::tail(text, at + 1)).unwrap_or(0),
+        )
+    };
     if (count < 1 || count > 100 || sides < 2 || sides > 1000000) {
-        return (False, Roll{ count: 0, sides: 0 })
+        return None()
     }
-    (True, Roll{ count, sides })
+    Some(Roll{ count, sides })
 }
 
 func show_roll(res: Response, args: Input) -> Response {
-    local (ok, roll) = parse_roll(args);
-    if (!ok) {
+    local parsed = parse_roll(args);
+    if (parsed.is_none()) {
         return res.text("Usage: /roll [NdM], with 1<=N<=100 and 2<=M<=1000000.")
     }
+    local roll = parsed.unwrap();
     local o = res.decimal(roll.count).text("d").decimal(roll.sides).text(": ");
     local (o, total) = loop (o = o, i: u32 = 0, total: u64 = 0) {
         if (i == roll.count) { break (o, total) };
@@ -428,10 +433,8 @@ func answer_quiz(res: Response, chat_id: i64, answer: Input) -> Response {
     if (slots[index].active == 0) {
         return res.text("No quiz is running. Send /quiz to start one.")
     }
-    local (ok, choice) = telegram::parse_u32(telegram::trim(answer));
-    if (!ok || choice < 1 || choice > 3) {
-        return res.text("Reply with 1, 2 or 3.")
-    }
+    local choice = telegram::parse_u32(telegram::trim(answer)).unwrap_or(0);
+    if (choice < 1 || choice > 3) { return res.text("Reply with 1, 2 or 3.") };
     local q = question_at(slots[index].question);
     local correct = choice == transmute::<u8, u32>(q.answer);
     if (correct) { slots[index].score = slots[index].score + 1 };

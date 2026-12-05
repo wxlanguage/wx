@@ -2515,10 +2515,14 @@ fn completion_of_a_use_path_starts_in_its_scope_and_the_prelude() {
 		"Bool",
 		"Ordering",
 		"core",
+		"fmt",
 		"intrinsics",
+		"iter",
 		"package",
+		"ptr",
 		"self",
 		"shapes",
+		"string",
 	];
 	for source in [
 		"use $0;\n",
@@ -2535,9 +2539,13 @@ fn completion_of_a_use_path_starts_in_its_scope_and_the_prelude() {
 			"Bool",
 			"Ordering",
 			"core",
+			"fmt",
 			"intrinsics",
+			"iter",
 			"package",
+			"ptr",
 			"self",
+			"string",
 			"super"
 		]
 	);
@@ -2547,9 +2555,13 @@ fn completion_of_a_use_path_starts_in_its_scope_and_the_prelude() {
 			"Bool",
 			"Ordering",
 			"core",
+			"fmt",
 			"intrinsics",
+			"iter",
 			"package",
+			"ptr",
 			"self",
+			"string",
 			"super"
 		]
 	);
@@ -3677,6 +3689,7 @@ fn completion_of_a_where_entry_offers_associated_types_and_constants() {
 		[
 			"ALIGN",
 			"DATA_END",
+			"Flat",
 			"PAGE_SIZE",
 			"Repr",
 			"SELF",
@@ -3726,6 +3739,7 @@ fn completion_of_a_where_entry_lists_the_nearest_trait_first() {
 			own("SELF"),
 			own("DATA_END"),
 			own("PAGE_SIZE"),
+			from("Flat", "StackValue"),
 			from("Repr", "StackValue"),
 			from("SIZE", "Sized"),
 			from("ALIGN", "Sized"),

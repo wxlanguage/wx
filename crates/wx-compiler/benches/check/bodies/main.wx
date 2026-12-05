@@ -85,7 +85,7 @@ pub func mix(seed: u32, rounds: u32) -> u32 {
 }
 
 pub func checksum(base: u32, len: u32) -> u32 {
-    local data: heap::*[u32] = slice_from_parts_mut(transmute(base), len);
+    local data: heap::*[u32] = ptr::slice_from_parts_mut(transmute(base), len);
     loop (i: u32 = 0) {
         if (i == len) { break };
         data[i] = mix(i, 4) ^ (i * 2654435761);
@@ -100,7 +100,7 @@ pub func checksum(base: u32, len: u32) -> u32 {
 }
 
 pub func sort(base: u32, len: u32) {
-    local data: heap::*[i64] = slice_from_parts_mut(transmute(base), len);
+    local data: heap::*[i64] = ptr::slice_from_parts_mut(transmute(base), len);
     loop (i: u32 = 1) {
         if (i >= len) { break };
         local key = data[i];
@@ -149,7 +149,7 @@ pub func clamp_all(lo: i32, hi: i32, n: i32) -> i32 {
 }
 
 pub func parse_digits(base: u32, len: u32) -> i64 {
-    local text: heap::&[u8] = slice_from_parts(transmute(base), len);
+    local text: heap::&[u8] = ptr::slice_from_parts(transmute(base), len);
     loop (value: i64 = 0, sign: i64 = 1, i: u32 = 0) {
         if (i == len) { break value * sign };
         local byte = text[i];

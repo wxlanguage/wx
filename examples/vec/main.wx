@@ -10,6 +10,8 @@
 //   └──────────────┴───────────┴─────────────┴─────────────────┴──── ·· ─┘
 //   0          DATA_END                                     next    heap end
 
+use ptr::RawPtr;
+
 #[memory_limits{ min_pages: 1 }]
 memory heap: u32;
 
@@ -42,10 +44,9 @@ pub struct Vec<T>(
 );
 
 impl<
-    T: StackValue + Sized where {
-        const SIZE: heap::Size,
-        const ALIGN: heap::Size,
-    },
+    T:
+        + StackValue
+        + Sized where { const SIZE: heap::Size, const ALIGN: heap::Size },
 > Vec<T> {
     #[inline]
     pub func new(alloc: heap::*BumpAllocator) -> Self {
@@ -94,7 +95,7 @@ impl<
 
     #[inline]
     pub func as_slice(self: heap::*Self) -> heap::&[T] {
-        slice_from_parts(self.buf.as_ref(), self.len)
+        ptr::slice_from_parts(self.buf.as_ref(), self.len)
     }
 }
 

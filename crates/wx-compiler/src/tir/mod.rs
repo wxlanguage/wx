@@ -39,9 +39,10 @@ pub use self::body::{
 use self::decls::Declarations;
 pub use self::decls::{
 	AliasIdx, ConstIdx, DeclKind, Declared, EnumIdx, FieldIdx, FieldOwner,
-	FunctionIdx, GlobalIdx, InherentImplIdx, ItemLoc, MemberKind, MemberOwner,
-	MemoryIdx, NameUse, NamespaceIdx, NamespaceOwner, Scope, StructIdx, Tier,
-	TraitIdx, TraitImplIdx, TypeRole, TypesetIdx, UseItemIndex, Visibility,
+	FunctionIdx, GlobalIdx, InherentImplIdx, ItemLoc, ItemPath, MemberKind,
+	MemberOwner, MemoryIdx, NameUse, NamespaceIdx, NamespaceOwner, Scope,
+	StructIdx, Tier, TraitIdx, TraitImplIdx, TypeRole, TypesetIdx,
+	UseItemIndex, Visibility,
 };
 pub use self::eval::{AllocIdx, ConstScalar, Val};
 pub use self::format::{BoundFormatter, DefinitionFormatter, TypeFormatter};
@@ -49,11 +50,12 @@ use self::impls::ImplDispatch;
 pub use self::literals::{
 	StringLiteralError, StringLiteralErrorKind, unescape_string_literal,
 };
+pub use self::paths::ItemReach;
 pub use self::resolutions::{
 	BindingName, Definition, NameResolutions, Reference, Route, Site,
 };
 use self::signatures::SemanticsBuilder;
-pub use self::signatures::{AliasSignature, ItemPath, Semantics};
+pub use self::signatures::{AliasSignature, Semantics};
 pub use self::typecheck::{FieldListShape, positional_pattern_gap};
 pub use self::types::{
 	GenericArgs, GenericFrameIdx, GenericFrameOwner, ParamKind, Primitive,

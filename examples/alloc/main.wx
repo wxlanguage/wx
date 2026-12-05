@@ -16,6 +16,8 @@
 // `bootstrap` places the allocator right after static data and is idempotent,
 // so helpers can call `allocator()` instead of threading a pointer around.
 
+use ptr::RawPtr;
+
 /// A monotonic bump allocator over any memory.
 ///
 /// The state is the `next` free address. `Mem` itself is zero-sized, so the

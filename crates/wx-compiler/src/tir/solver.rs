@@ -1589,6 +1589,9 @@ impl Semantics {
 		if member == intrinsics.stack_value_repr {
 			return self.compute_stack_value_repr(strings, request);
 		}
+		if member == intrinsics.stack_value_flat {
+			return self.compute_stack_value_flat(strings, request);
+		}
 		let value = match *self.types.resolve(base) {
 			Type::Slice { of } | Type::Array { of, .. }
 				if member == intrinsics.slice_value =>
@@ -2190,32 +2193,6 @@ impl Semantics {
 		)
 	}
 
-	/// How a value of `ty` sits on the Wasm stack, as `StackValue` judges it:
-	/// its parts in declaration order, flattened, zero-sized ones dropped.
-	/// Each element is a scalar (`is_stack_scalar`) or an abstract part
-	/// assumed `StackValue`, standing for its own `Repr`. A type containing
-	/// `!` is uninhabited and its one element is `!`: no Wasm value is ever
-	/// held for it, since the code that would hold one is unreachable. `None`
-	/// when `ty` is no `StackValue`: it holds a slice or an array, or an
-	/// abstract part not assumed one.
-	fn stack_elements(
-		&mut self,
-		strings: &StringInterner,
-		assumption_context: AssumptionEnvIdx,
-		ty: TypeIndex,
-	) -> Result<Option<Vec<TypeIndex>>, SolverError> {
-		let mut elements = Vec::new();
-		let ty = self.finite(strings, assumption_context, ty)?;
-		if !self.push_stack_elements(strings, ty, &mut elements)? {
-			return Ok(None);
-		}
-		if elements.contains(&TypeIndex::NEVER) {
-			elements.clear();
-			elements.push(TypeIndex::NEVER);
-		}
-		Ok(Some(elements))
-	}
-
 	/// Finds the offending part only after the representation query failed.
 	/// Successful children use that same query; the diagnostic walk needs no
 	/// element vector. Solver errors remain the responsibility of their owner.
@@ -2328,34 +2305,13 @@ impl Semantics {
 				Err(SolverError::Poisoned)
 			};
 		}
-		let Some(parts) =
-			self.stack_elements(strings, assumption_context, ty)?
-		else {
+		let ty = self.finite(strings, assumption_context, ty)?;
+		let mut elements = Vec::new();
+		if !self.push_opened_elements(strings, ty, &mut elements)? {
 			return Err(SolverError::Poisoned);
-		};
-		if parts == [TypeIndex::NEVER] {
-			return Ok(TypeIndex::NEVER);
 		}
-		let mut elements = Vec::with_capacity(parts.len());
-		for part in parts {
-			if is_stack_scalar(part) {
-				elements.push(part);
-				continue;
-			}
-			// An equality in scope may say what the part is held as.
-			let repr = self.types.intern_projection(assoc_type_index, part);
-			let value = self.normalize(
-				strings,
-				assumption_context,
-				repr,
-				NormalizationDepth::Deep,
-				RewriteMode::TypesAndValues,
-			)?;
-			let start = elements.len();
-			if !self.splice_repr(value, &mut elements) {
-				elements.truncate(start);
-				elements.push(part);
-			}
+		if elements.contains(&TypeIndex::NEVER) {
+			return Ok(TypeIndex::NEVER);
 		}
 		let base = self.types.intern_tuple(&elements);
 		if elements.iter().copied().all(is_stack_scalar) {
@@ -2401,57 +2357,123 @@ impl Semantics {
 		}
 	}
 
-	/// Appends `ty`'s elements to `out`; false when it has no representation.
-	/// Offending parts are located separately, only when reporting an error.
-	fn push_stack_elements(
+	/// `<ty as StackValue>::Flat`, through the normalization cache as `Repr`.
+	fn stack_value_flat(
+		&mut self,
+		strings: &StringInterner,
+		assumption_context: AssumptionEnvIdx,
+		ty: TypeIndex,
+	) -> Result<TypeIndex, SolverError> {
+		let assoc_type_index = self
+			.decls
+			.intrinsics
+			.stack_value_flat
+			.expect("`StackValue` declares `Flat`");
+		let projection = self.types.intern_projection(assoc_type_index, ty);
+		self.normalize(
+			strings,
+			assumption_context,
+			projection,
+			NormalizationDepth::Deep,
+			RewriteMode::TypesAndValues,
+		)
+	}
+
+	/// Computes `<ty as StackValue>::Flat`: `ty` with its tuples spliced in
+	/// place, so `()` adds nothing, and every other type kept whole. Being a
+	/// `StackValue` is `Repr`'s judgement. An abstract part that may be a
+	/// tuple keeps the answer symbolic, over the flat tuple of the parts
+	/// found, as `Repr` does: `(T, (u32, u32))` gives
+	/// `<(T, u32, u32) as StackValue>::Flat`.
+	fn compute_stack_value_flat(
+		&mut self,
+		strings: &StringInterner,
+		request: Normalization,
+	) -> Result<TypeIndex, SolverError> {
+		let Some(Projection {
+			declaration: assoc_type_index,
+			base: ty,
+		}) = self.types.projection(request.ty)
+		else {
+			unreachable!("the request names StackValue::Flat")
+		};
+		let env = request.env;
+		self.stack_value_repr(strings, env, ty)?;
+		// Unless a bound says what it flattens to, it may be a tuple.
+		if self.types.is_param_or_projection(ty) {
+			return Ok(request.ty);
+		}
+		let ty = self.finite(strings, env, ty)?;
+		let mut elements = Vec::new();
+		let symbolic = self.push_flat(strings, ty, &mut elements)?;
+		let base = self.types.intern_tuple(&elements);
+		if symbolic {
+			return Ok(self.types.intern_projection(assoc_type_index, base));
+		}
+		Ok(base)
+	}
+
+	/// Appends `ty` with its tuples spliced in place; true when an abstract
+	/// part stayed symbolic.
+	fn push_flat(
 		&mut self,
 		strings: &StringInterner,
 		ty: FiniteType,
 		out: &mut Vec<TypeIndex>,
 	) -> Result<bool, SolverError> {
-		// Deep, as a declaration's other checks read it: a loop through an
-		// equality stays the projection it is, not unfolded a step at a time.
+		let ty =
+			self.normalize_finite(strings, ty, NormalizationDepth::Deep)?;
+		match *self.types.resolve(ty.ty()) {
+			Type::Tuple { .. } => {
+				let mut symbolic = false;
+				for part in self.parts(ty) {
+					symbolic |= self.push_flat(strings, part, out)?;
+				}
+				Ok(symbolic)
+			}
+			Type::GenericParam { .. } | Type::Alias { .. } => {
+				let flat = self.stack_value_flat(strings, ty.env(), ty.ty())?;
+				let symbolic =
+					self.types.projection(flat).filter(|projection| {
+						Some(projection.declaration)
+							== self.decls.intrinsics.stack_value_flat
+					});
+				let spliced =
+					symbolic.map_or(flat, |projection| projection.base);
+				match *self.types.resolve(spliced) {
+					Type::Tuple { elements } => {
+						out.extend_from_slice(self.types.list(elements));
+					}
+					_ => out.push(spliced),
+				}
+				Ok(symbolic.is_some())
+			}
+			_ => {
+				out.push(ty.ty());
+				Ok(false)
+			}
+		}
+	}
+
+	/// Appends the elements of `ty` opened one step: a struct's fields, an
+	/// enum's repr, a pointer's address and metadata, each as
+	/// `push_elements` gives it. Any other type is its own elements.
+	fn push_opened_elements(
+		&mut self,
+		strings: &StringInterner,
+		ty: FiniteType,
+		out: &mut Vec<TypeIndex>,
+	) -> Result<bool, SolverError> {
 		let ty =
 			self.normalize_finite(strings, ty, NormalizationDepth::Deep)?;
 		let env = ty.env();
 		match *self.types.resolve(ty.ty()) {
-			// A constant is no value's type; lowering puts one only where a
-			// constant is expected.
-			Type::Error
-			| Type::Infer
-			| Type::ConstInt
-			| Type::ConstFloat
-			| Type::ConstChar
-			| Type::Value { .. }
-			| Type::ConstRef { .. } => Err(SolverError::Poisoned),
-			// Uninhabited: `stack_elements` makes it the whole type's one
-			// element.
-			Type::Never => {
-				out.push(TypeIndex::NEVER);
-				Ok(true)
-			}
-			Type::Function { .. }
-			| Type::Memory { .. }
-			| Type::Global { .. } => Ok(true),
-			Type::U8
-			| Type::I8
-			| Type::U16
-			| Type::I16
-			| Type::U32
-			| Type::I32 => {
-				out.push(TypeIndex::I32);
-				Ok(true)
-			}
-			Type::U64 | Type::I64 => {
-				out.push(TypeIndex::I64);
-				Ok(true)
-			}
-			Type::F32 | Type::F64 | Type::Funcref => {
-				out.push(ty.ty());
-				Ok(true)
-			}
-			Type::TypedFuncref { .. } => {
-				out.push(TypeIndex::FUNCREF);
+			Type::Struct { .. } | Type::Enum { .. } => {
+				for part in self.parts(ty) {
+					if !self.push_elements(strings, part, out)? {
+						return Ok(false);
+					}
+				}
 				Ok(true)
 			}
 			// An address, as wide as its memory's `Size`, then the pointee's
@@ -2462,36 +2484,100 @@ impl Semantics {
 					self.pointer_metadata_value(strings, env, to, memory)?;
 				for part in [size, metadata] {
 					let part = self.finite(strings, env, part)?;
-					if !self.push_stack_elements(strings, part, out)? {
+					if !self.push_elements(strings, part, out)? {
 						return Ok(false);
 					}
 				}
 				Ok(true)
 			}
-			// A slice or an array is never a value: only a pointer holds one.
-			Type::Slice { .. } | Type::Array { .. } => Ok(false),
-			Type::Enum { .. } | Type::Tuple { .. } | Type::Struct { .. } => {
-				for part in self.parts(ty) {
-					if !self.push_stack_elements(strings, part, out)? {
-						return Ok(false);
-					}
-				}
-				Ok(true)
-			}
-			Type::GenericParam { .. } | Type::Alias { .. } => {
-				let stack_value = self
-					.decls
-					.intrinsics
-					.stack_value
-					.expect("core declares `StackValue`");
-				if self.assumes(env, ty.ty(), stack_value)? {
-					out.push(ty.ty());
-					Ok(true)
-				} else {
-					Ok(false)
-				}
-			}
+			_ => self.push_elements(strings, ty, out),
 		}
+	}
+
+	/// Appends `ty`'s elements to `out`: a tuple spliced in place, a scalar
+	/// lowered, and any other type as its own `Repr` gives it. False when it
+	/// has no representation; offending parts are located separately, only
+	/// when reporting an error.
+	fn push_elements(
+		&mut self,
+		strings: &StringInterner,
+		ty: FiniteType,
+		out: &mut Vec<TypeIndex>,
+	) -> Result<bool, SolverError> {
+		// Deep, as a declaration's other checks read it: a loop through an
+		// equality stays the projection it is, not unfolded a step at a time.
+		let ty =
+			self.normalize_finite(strings, ty, NormalizationDepth::Deep)?;
+		let lowered = match *self.types.resolve(ty.ty()) {
+			// A constant is no value's type; lowering puts one only where a
+			// constant is expected.
+			Type::Error
+			| Type::Infer
+			| Type::ConstInt
+			| Type::ConstFloat
+			| Type::ConstChar
+			| Type::Value { .. }
+			| Type::ConstRef { .. } => return Err(SolverError::Poisoned),
+			// Uninhabited: the whole type's one element.
+			Type::Never => TypeIndex::NEVER,
+			Type::Function { .. }
+			| Type::Memory { .. }
+			| Type::Global { .. } => return Ok(true),
+			Type::U8
+			| Type::I8
+			| Type::U16
+			| Type::I16
+			| Type::U32
+			| Type::I32 => TypeIndex::I32,
+			Type::U64 | Type::I64 => TypeIndex::I64,
+			Type::F32 | Type::F64 | Type::Funcref => ty.ty(),
+			Type::TypedFuncref { .. } => TypeIndex::FUNCREF,
+			// A slice or an array is never a value: only a pointer holds one.
+			Type::Slice { .. } | Type::Array { .. } => return Ok(false),
+			Type::Tuple { .. } => {
+				for part in self.parts(ty) {
+					if !self.push_elements(strings, part, out)? {
+						return Ok(false);
+					}
+				}
+				return Ok(true);
+			}
+			Type::Struct { .. }
+			| Type::Enum { .. }
+			| Type::Pointer { .. }
+			| Type::GenericParam { .. }
+			| Type::Alias { .. } => {
+				return self.push_repr_of(strings, ty, out);
+			}
+		};
+		out.push(lowered);
+		Ok(true)
+	}
+
+	/// Appends the elements of `ty`'s own `Repr`, asked of the cached query:
+	/// an abstract part stands for itself unless an equality in scope says
+	/// what it is held as.
+	fn push_repr_of(
+		&mut self,
+		strings: &StringInterner,
+		ty: FiniteType,
+		out: &mut Vec<TypeIndex>,
+	) -> Result<bool, SolverError> {
+		let repr = match self.stack_value_repr(strings, ty.env(), ty.ty()) {
+			Ok(repr) => repr,
+			Err(SolverError::Poisoned) => return Ok(false),
+			Err(error) => return Err(error),
+		};
+		if repr == TypeIndex::NEVER {
+			out.push(TypeIndex::NEVER);
+			return Ok(true);
+		}
+		let start = out.len();
+		if !self.splice_repr(repr, out) {
+			out.truncate(start);
+			out.push(ty.ty());
+		}
+		Ok(true)
 	}
 
 	/// The type of an address into `memory`: a declared memory's `Size`, or
@@ -2665,8 +2751,9 @@ impl Semantics {
 	}
 
 	/// The builtin reduction, called with a metadata projection on the solver
-	/// stack. A slice adds its length to its element's metadata; an abstract
-	/// pointee is thin only when assumed `Sized`.
+	/// stack. A slice adds its length to its element's metadata, an array
+	/// carries its element's, and a struct or tuple the tuple of its fields';
+	/// an abstract pointee is thin only when assumed `Sized`.
 	fn compute_pointer_metadata(
 		&mut self,
 		strings: &StringInterner,
@@ -2687,15 +2774,13 @@ impl Semantics {
 		)?;
 		match *self.types.resolve(pointee) {
 			Type::Slice { of } => {
-				let projection = self.pointer_metadata_projection(of, memory);
-				let metadata = self.normalize(
+				let Some(element) = self.part_metadata(
 					strings,
 					assumption_context,
-					projection,
-					NormalizationDepth::Deep,
+					of,
+					memory,
 					facts,
-				)?;
-				let Some(element) = self.known_pointer_metadata(metadata)
+				)?
 				else {
 					return Ok(None);
 				};
@@ -2704,6 +2789,39 @@ impl Semantics {
 				} else {
 					self.types.intern_tuple(&[size, element])
 				}))
+			}
+			// Every element shares the one metadata, as a slice's do.
+			Type::Array { of, .. } => self.part_metadata(
+				strings,
+				assumption_context,
+				of,
+				memory,
+				facts,
+			),
+			// One part per field in declaration order, `()` included, so a
+			// field's part does not move when another's type is substituted;
+			// all `()` is a thin pointer.
+			Type::Struct { .. } | Type::Tuple { .. } => {
+				let pointee =
+					self.finite(strings, assumption_context, pointee)?;
+				let mut parts = SmallVec::<[TypeIndex; 4]>::new();
+				for field in self.parts(pointee) {
+					let Some(part) = self.part_metadata(
+						strings,
+						assumption_context,
+						field.ty(),
+						memory,
+						facts,
+					)?
+					else {
+						return Ok(None);
+					};
+					parts.push(part);
+				}
+				if parts.iter().all(|&part| part == TypeIndex::UNIT) {
+					return Ok(Some(TypeIndex::UNIT));
+				}
+				Ok(Some(self.types.intern_tuple(&parts)))
 			}
 			Type::GenericParam { .. } | Type::Alias { .. } => {
 				let Some(sized) = self.decls.intrinsics.sized else {
@@ -2717,6 +2835,27 @@ impl Semantics {
 			}
 			_ => Ok(Some(TypeIndex::UNIT)),
 		}
+	}
+
+	/// The metadata a pointer to `part` carries, through the same query, so
+	/// caching, cycles and the budget apply; `None` while it is unknown.
+	fn part_metadata(
+		&mut self,
+		strings: &StringInterner,
+		assumption_context: AssumptionEnvIdx,
+		part: TypeIndex,
+		memory: TypeIndex,
+		facts: RewriteMode,
+	) -> Result<Option<TypeIndex>, SolverError> {
+		let projection = self.pointer_metadata_projection(part, memory);
+		let metadata = self.normalize(
+			strings,
+			assumption_context,
+			projection,
+			NormalizationDepth::Deep,
+			facts,
+		)?;
+		Ok(self.known_pointer_metadata(metadata))
 	}
 
 	/// Whether the facts in scope prove `ty: required` (`states_trait`);

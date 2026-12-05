@@ -1,5 +1,7 @@
 //! Namespace-graph path resolution: walks a `::`-separated sequence of name
-//! segments to the `ItemLoc` the last one names.
+//! segments to the `ItemLoc` the last one names. The reverse query,
+//! [`Declarations::import_path`], finds the path a `use` in a scope can name
+//! an item by, checked with the same lookups.
 //!
 //! Matches rustc: an unqualified name is looked up only in the namespace it
 //! was written in (its own direct declarations, its own `use`/glob
@@ -59,14 +61,15 @@ use smallvec::SmallVec;
 use string_interner::symbol::SymbolU32;
 
 use crate::{
-	ast::{self, PathSegment, StringInterner},
+	ast::{self, Keyword, PathSegment, StringInterner},
 	diagnostics::{DiagnosticCode, SourceSpan, TextSpan},
-	vfs::FileId,
+	vfs::{FileId, PackageId},
 };
 
 use super::decls::{
 	BindingKey, BindingLookup, BindingTarget, DeclKind, Declarations, ItemLoc,
-	Namespace, PackageChainIdx, PackageInstanceIdx, Scope, Tier,
+	ItemPath, Namespace, NotFoundReason, PackageChainIdx, PackageInstanceIdx,
+	Scope, Tier,
 };
 use super::imports::{
 	report_ambiguous_identifier, report_cannot_use_as_namespace,
@@ -406,31 +409,27 @@ impl<'r> PathResolver<'r> {
 					None => target,
 				}
 			}
-			BindingLookup::NotFound { skipped } => {
+			BindingLookup::NotFound { reason } => {
 				// No name is written (`a::` unfinished): the parser
 				// reported it.
 				if !segments[stopped_at as usize].is_missing() {
 					let name = segments[stopped_at as usize].ident.inner;
-					let mut diagnostic = report_not_found(
+					let diagnostic = report_not_found(
 						self.strings,
 						file_id,
 						span,
 						seg_tier,
 						name,
 					);
-					if let Some(skipped) = skipped {
-						let namespaces = &self.decls.namespaces;
-						let glob = namespaces
-							.glob_span(&self.decls.use_items, skipped.glob);
-						let noun = namespaces.kind(skipped.loc).noun();
-						let name = self.strings.resolve(name).unwrap();
-						diagnostic = diagnostic.with_label(
-							glob.secondary_label().with_message(format!(
-								"{noun} `{name}` is private to the module this \
-								 glob names, so it is not brought in"
-							)),
-						);
-					}
+					let diagnostic = explain_not_found(
+						self.decls,
+						self.strings,
+						accessor,
+						name,
+						seg_tier,
+						reason,
+						diagnostic,
+					);
 					self.diagnostics.push(diagnostic);
 				}
 				BindingTarget::Error
@@ -508,6 +507,165 @@ impl<'r> PathResolver<'r> {
 			));
 		}
 		target.loc().ok_or(())
+	}
+}
+
+/// How code written in a scope can name an item.
+#[derive(Clone, PartialEq, Eq)]
+#[cfg_attr(any(debug_assertions, test), derive(Debug))]
+pub enum ItemReach {
+	/// Its own name already names it there: nothing to import.
+	InScope,
+	/// A `use` of this path brings it in ([`Declarations::use_path_text`]).
+	Importable(ItemPath),
+	/// No path this query builds names it there.
+	Unreachable,
+}
+
+impl Declarations {
+	/// How code written in `accessor` can name `item`, used as `tier` says.
+	///
+	/// The path is `item`'s declared path ([`Self::declared_path`]): from
+	/// `package` for an item of `accessor`'s own package, from the prelude
+	/// for an item of core. Each step is looked up as a path written in
+	/// `accessor` would be, and must be visible there and name the
+	/// declaration it stands for. An item of another package is
+	/// `Unreachable`, as is one only a re-export would make visible.
+	pub fn import_path(
+		&self,
+		accessor: Scope,
+		item: ItemLoc,
+		tier: Tier,
+	) -> ItemReach {
+		let name = BindingKey::new(tier, self.item(item).name.inner);
+		if self
+			.is_usable_binding_of(self.lookup_unqualified(accessor, name), item)
+		{
+			return ItemReach::InScope;
+		}
+
+		let path = self.declared_path(item);
+
+		let mut base = if path.package == self.accessor_package(accessor) {
+			let root = BindingKey::ty(Keyword::Package.symbol());
+			let BindingLookup::Found { target, .. } =
+				self.lookup_unqualified(accessor, root)
+			else {
+				unreachable!("every scope binds `package`")
+			};
+			target.loc().and_then(|loc| self.entered_by(loc))
+		} else if path.package == self.namespaces.core_package() {
+			None
+		} else {
+			return ItemReach::Unreachable;
+		};
+
+		for (index, &step) in path.steps.iter().enumerate() {
+			let tier = if index + 1 == path.steps.len() {
+				tier
+			} else {
+				Tier::Type
+			};
+			let key = BindingKey::new(tier, self.item(step).name.inner);
+			let found = match base {
+				None => self.lookup_unqualified(accessor, key),
+				Some(base) => {
+					self.namespaces.lookup(&self.use_items, accessor, base, key)
+				}
+			};
+			if !self.is_usable_binding_of(found, step) {
+				return ItemReach::Unreachable;
+			}
+			base = self.entered_by(step);
+		}
+		ItemReach::Importable(path)
+	}
+
+	fn lookup_unqualified(
+		&self,
+		accessor: Scope,
+		key: BindingKey,
+	) -> BindingLookup {
+		self.namespaces
+			.lookup_unqualified(&self.use_items, accessor, key)
+	}
+
+	/// `path`, which [`Self::import_path`] found for `accessor`, as a `use`
+	/// written there spells it. Its package is named as `accessor` names it:
+	/// `package` for its own (`package::shapes::Circle`), and not at all for
+	/// core, whose root is the prelude (`ptr::RawPtr`).
+	pub fn use_path_text(
+		&self,
+		accessor: Scope,
+		path: &ItemPath,
+		strings: &StringInterner,
+	) -> String {
+		let steps = self.path_text(path, strings);
+		if path.package == self.accessor_package(accessor) {
+			let package = strings.resolve(Keyword::Package.symbol()).unwrap();
+			format!("{package}::{steps}")
+		} else {
+			steps
+		}
+	}
+
+	fn accessor_package(&self, accessor: Scope) -> PackageId {
+		self.namespaces.scope(accessor).package_id
+	}
+
+	/// Whether `found` binds `item` in a way its accessor can use.
+	fn is_usable_binding_of(
+		&self,
+		found: BindingLookup,
+		item: ItemLoc,
+	) -> bool {
+		matches!(
+			found,
+			BindingLookup::Found {
+				target: BindingTarget::Accessible(loc),
+				reachable: true,
+				..
+			} if loc == item
+		)
+	}
+}
+
+/// `diagnostic`, which says nothing visible binds `name` in `accessor` as
+/// `tier` looks it up, with what `reason` explains: the private binding a
+/// glob passed over, or where an item core binds privately can be imported
+/// from.
+pub(super) fn explain_not_found(
+	decls: &Declarations,
+	strings: &StringInterner,
+	accessor: Scope,
+	name: SymbolU32,
+	tier: Tier,
+	reason: NotFoundReason,
+	diagnostic: Diagnostic<FileId>,
+) -> Diagnostic<FileId> {
+	let name = strings.resolve(name).unwrap();
+	match reason {
+		NotFoundReason::Unbound => diagnostic,
+		NotFoundReason::SkippedByGlob(skipped) => {
+			let namespaces = &decls.namespaces;
+			let glob = namespaces.glob_span(&decls.use_items, skipped.glob);
+			let noun = namespaces.kind(skipped.loc).noun();
+			diagnostic.with_label(glob.secondary_label().with_message(format!(
+				"{noun} `{name}` is private to the module this glob names, so \
+				 it is not brought in"
+			)))
+		}
+		NotFoundReason::PrivateInCoreRoot(item) => {
+			let ItemReach::Importable(path) =
+				decls.import_path(accessor, item, tier)
+			else {
+				return diagnostic;
+			};
+			let path = decls.use_path_text(accessor, &path, strings);
+			diagnostic.with_note(format!(
+				"`{name}` is not in the prelude; import it with `use {path};`"
+			))
+		}
 	}
 }
 
@@ -792,6 +950,144 @@ mod tests {
 	}
 
 	#[test]
+	fn a_private_binding_of_core_is_not_in_the_prelude() {
+		let mut case = TestCase::new("");
+		case.diagnostics().assert_none();
+		let root = case.root_namespace();
+
+		// Core imports `RawPtr` privately: outside core the name is not
+		// there, and the error says where the item is public.
+		let result = case.resolve(root, Tier::Type, "RawPtr");
+		assert!(matches!(result.target(), BindingTarget::Error));
+		let diagnostics = result.diagnostics();
+		diagnostics.assert_codes(&[DiagnosticCode::UndeclaredIdentifier]);
+		diagnostics.assert_error_with(
+			DiagnosticCode::UndeclaredIdentifier,
+			|diagnostic| {
+				assert_eq!(
+					diagnostic.message,
+					"cannot find type `RawPtr` in this scope"
+				);
+				assert_eq!(
+					diagnostic.notes,
+					["`RawPtr` is not in the prelude; import it with \
+					  `use ptr::RawPtr;`"]
+				);
+			},
+		);
+
+		// A private declaration of core's root has no public path to suggest.
+		let result = case.resolve(root, Tier::Value, "ASCII_CASE_MASK");
+		let diagnostics = result.diagnostics();
+		diagnostics.assert_codes(&[DiagnosticCode::UndeclaredIdentifier]);
+		diagnostics.assert_error_with(
+			DiagnosticCode::UndeclaredIdentifier,
+			|diagnostic| assert!(diagnostic.notes.is_empty()),
+		);
+
+		// Naming core's root explicitly still finds the private binding.
+		let result = case.resolve(root, Tier::Type, "core::RawPtr");
+		assert!(matches!(result.target(), BindingTarget::Inaccessible(_)));
+
+		// Inside core, its root's private names are still in reach.
+		let core = case
+			.decls
+			.namespaces
+			.package_scope(case.decls.namespaces.core_package());
+		let string = case.resolve(core, Tier::Type, "string").expect_success();
+		let string = case
+			.decls
+			.namespaces
+			.as_scope(case.decls.entered_by(string).unwrap())
+			.unwrap();
+		case.resolve(string, Tier::Value, "ASCII_CASE_MASK")
+			.expect_success();
+		case.resolve(string, Tier::Type, "RawPtr").expect_success();
+	}
+
+	impl TestCase {
+		fn core_namespace(&self) -> Scope {
+			self.decls
+				.namespaces
+				.package_scope(self.decls.namespaces.core_package())
+		}
+
+		fn module_scope(&mut self, from: Scope, path: &str) -> Scope {
+			let loc = self.resolve(from, Tier::Type, path).expect_success();
+			let namespace = self.decls.entered_by(loc).unwrap();
+			self.decls.namespaces.as_scope(namespace).unwrap()
+		}
+
+		/// How `accessor` can name `item`, as a test reads it.
+		fn reach(&self, accessor: Scope, item: ItemLoc, tier: Tier) -> String {
+			match self.decls.import_path(accessor, item, tier) {
+				ItemReach::InScope => "in scope".to_string(),
+				ItemReach::Importable(path) => {
+					self.decls.use_path_text(accessor, &path, &self.strings)
+				}
+				ItemReach::Unreachable => "unreachable".to_string(),
+			}
+		}
+	}
+
+	#[test]
+	fn a_core_item_is_imported_from_the_prelude_or_already_in_scope() {
+		let mut case = TestCase::new("");
+		let (root, core) = (case.root_namespace(), case.core_namespace());
+		let raw_ptr = case
+			.resolve(core, Tier::Type, "ptr::RawPtr")
+			.expect_success();
+		assert_eq!(case.reach(root, raw_ptr, Tier::Type), "ptr::RawPtr");
+
+		let option = case.resolve(core, Tier::Type, "Option").expect_success();
+		assert_eq!(case.reach(root, option, Tier::Type), "in scope");
+	}
+
+	#[test]
+	fn an_item_of_the_own_package_is_imported_from_its_root() {
+		let mut case = TestCase::new(
+			"mod shapes { pub mod round { pub struct Circle(); } }
+			 mod user {}
+			 struct Local();",
+		);
+		let root = case.root_namespace();
+		let circle = case
+			.resolve(root, Tier::Type, "shapes::round::Circle")
+			.expect_success();
+		let user = case.module_scope(root, "user");
+		for accessor in [root, user] {
+			assert_eq!(
+				case.reach(accessor, circle, Tier::Type),
+				"package::shapes::round::Circle"
+			);
+		}
+
+		let local = case.resolve(root, Tier::Type, "Local").expect_success();
+		assert_eq!(case.reach(root, local, Tier::Type), "in scope");
+		assert_eq!(case.reach(user, local, Tier::Type), "package::Local");
+	}
+
+	#[test]
+	fn a_path_through_a_private_or_hidden_module_is_unreachable() {
+		let mut case = TestCase::new(
+			"mod shapes { mod hidden { pub struct Square(); } }
+			 mod ptr {}",
+		);
+		let (root, core) = (case.root_namespace(), case.core_namespace());
+		let shapes = case.module_scope(root, "shapes");
+		let square = case
+			.resolve(shapes, Tier::Type, "hidden::Square")
+			.expect_success();
+		assert_eq!(case.reach(root, square, Tier::Type), "unreachable");
+
+		// The program's own `ptr` hides core's from the prelude.
+		let raw_ptr = case
+			.resolve(core, Tier::Type, "ptr::RawPtr")
+			.expect_success();
+		assert_eq!(case.reach(root, raw_ptr, Tier::Type), "unreachable");
+	}
+
+	#[test]
 	fn resolves_through_a_child_module() {
 		let mut case = TestCase::new(indoc! {"
 			mod inner {
@@ -1038,6 +1334,54 @@ mod tests {
 		result
 			.diagnostics()
 			.assert_codes(&[DiagnosticCode::CannotUseAsNamespace]);
+	}
+
+	#[test]
+	fn a_use_of_a_private_core_binding_says_where_it_is_public() {
+		// A leaf, the first segment of a longer path, and a leaf in a child
+		// module: each names `RawPtr` as core's root binds it, privately.
+		// Each is in a scope of its own, as an unresolved `use` binds its name
+		// to an error that keeps a later one from reporting it again.
+		let case = TestCase::new(indoc! {"
+			use RawPtr;
+			mod prefix { use RawPtr::from_addr; }
+			mod inner { use RawPtr; }
+		"});
+		let diagnostics = case.diagnostics();
+		diagnostics.assert_codes(&[
+			DiagnosticCode::UnresolvedImport,
+			DiagnosticCode::UnresolvedImport,
+			DiagnosticCode::UnresolvedImport,
+		]);
+		for diagnostic in diagnostics.all() {
+			assert_eq!(
+				diagnostic.notes,
+				["`RawPtr` is not in the prelude; import it with \
+				  `use ptr::RawPtr;`"],
+				"{}",
+				diagnostic.message
+			);
+		}
+	}
+
+	#[test]
+	fn a_use_a_glob_skipped_says_what_the_glob_passed_over() {
+		let case = TestCase::new(indoc! {"
+			mod shapes { struct Hidden(); }
+			mod user { use super::shapes::*; use Hidden; }
+		"});
+		let diagnostics = case.diagnostics();
+		diagnostics.assert_codes(&[DiagnosticCode::UnresolvedImport]);
+		diagnostics.assert_error_with(
+			DiagnosticCode::UnresolvedImport,
+			|diagnostic| {
+				assert_eq!(
+					diagnostic.labels[1].message,
+					"struct `Hidden` is private to the module this glob \
+					 names, so it is not brought in"
+				);
+			},
+		);
 	}
 
 	#[test]

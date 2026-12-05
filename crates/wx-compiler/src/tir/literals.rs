@@ -438,8 +438,9 @@ pub(super) enum Represented<'a> {
 	Named(&'a str),
 }
 
-/// A value a type does not hold (`Semantics::check_representable`).
-pub(super) enum RepresentMiss {
+/// Why a value is not representable as a type
+/// (`Semantics::check_representable`).
+pub(super) enum NotRepresentable {
 	/// Reported as a value that type cannot represent.
 	Report(Diagnostic<FileId>),
 	/// The type is of another kind (a `Bool` for an integer): the caller's
@@ -447,9 +448,9 @@ pub(super) enum RepresentMiss {
 	WrongKind,
 }
 
-/// Why a concrete type does not hold a value of any kind.
+/// Why a concrete type cannot represent a value, of whichever kind it is.
 #[derive(Clone, Copy)]
-enum ValueMiss {
+enum UnrepresentableValue {
 	/// Outside an integer type's range.
 	OutOfRange,
 	/// Not exactly a value of a float type.
@@ -462,9 +463,9 @@ enum ValueMiss {
 	WrongKind,
 }
 
-/// Why a concrete type does not hold an integer.
+/// Why a concrete type cannot represent an integer.
 #[derive(Clone, Copy)]
-pub(super) enum IntegerMiss {
+pub(super) enum UnrepresentableInteger {
 	/// Outside an integer type's range.
 	OutOfRange,
 	/// Not exactly a value of a float type.
@@ -473,19 +474,19 @@ pub(super) enum IntegerMiss {
 	WrongKind,
 }
 
-/// Why a concrete type does not hold a character.
+/// Why a concrete type cannot represent a character.
 #[derive(Clone, Copy)]
-pub(super) enum CharMiss {
+pub(super) enum UnrepresentableChar {
 	/// A code point outside an integer type's range.
 	OutOfRange,
 	/// Neither `Char` nor an integer type.
 	WrongKind,
 }
 
-/// Why a concrete type does not hold a float literal.
+/// Why a concrete type cannot represent a float literal.
 #[derive(Clone, Copy)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug))]
-pub(super) enum FloatMiss {
+pub(super) enum UnrepresentableFloat {
 	/// It reads as infinity at the concrete type's width.
 	TooLarge,
 	/// It is nonzero but rounds to zero at the concrete type's width.
@@ -503,32 +504,38 @@ impl ConcreteType {
 	}
 
 	/// An integer: an integer type's value, or a float type's exactly.
-	pub(super) fn holds_integer(&self, value: i128) -> Result<(), IntegerMiss> {
+	pub(super) fn holds_integer(
+		&self,
+		value: i128,
+	) -> Result<(), UnrepresentableInteger> {
 		if let Some(integer) = Integer::from_type(self.ty()) {
 			integer
 				.contains(value)
 				.then_some(())
-				.ok_or(IntegerMiss::OutOfRange)
+				.ok_or(UnrepresentableInteger::OutOfRange)
 		} else if let Some(float) = Float::from_type(self.ty()) {
 			float
 				.holds_exactly(value)
 				.then_some(())
-				.ok_or(IntegerMiss::Inexact)
+				.ok_or(UnrepresentableInteger::Inexact)
 		} else {
-			Err(IntegerMiss::WrongKind)
+			Err(UnrepresentableInteger::WrongKind)
 		}
 	}
 
 	/// A character: a `Char`, or an integer type its code point is a value
 	/// of.
-	pub(super) fn holds_char(&self, code_point: u32) -> Result<(), CharMiss> {
+	pub(super) fn holds_char(
+		&self,
+		code_point: u32,
+	) -> Result<(), UnrepresentableChar> {
 		if self.ty() == TypeIndex::CHAR {
 			return Ok(());
 		}
 		match Integer::from_type(self.ty()) {
 			Some(integer) if integer.contains(i128::from(code_point)) => Ok(()),
-			Some(_) => Err(CharMiss::OutOfRange),
-			None => Err(CharMiss::WrongKind),
+			Some(_) => Err(UnrepresentableChar::OutOfRange),
+			None => Err(UnrepresentableChar::WrongKind),
 		}
 	}
 
@@ -563,15 +570,15 @@ impl Semantics {
 		&self,
 		literal: DecimalFloat,
 		concrete: ConcreteType,
-	) -> Result<f64, FloatMiss> {
+	) -> Result<f64, UnrepresentableFloat> {
 		let read = match Float::from_type(concrete.ty()) {
 			Some(Float::F32) => self.numbers.to_f32(literal).map(f64::from),
 			Some(Float::F64) => self.numbers.to_f64(literal),
-			None => return Err(FloatMiss::WrongKind),
+			None => return Err(UnrepresentableFloat::WrongKind),
 		};
-		read.map_err(|miss| match miss {
-			FloatRangeError::TooLarge => FloatMiss::TooLarge,
-			FloatRangeError::TooSmall => FloatMiss::TooSmall,
+		read.map_err(|error| match error {
+			FloatRangeError::TooLarge => UnrepresentableFloat::TooLarge,
+			FloatRangeError::TooSmall => UnrepresentableFloat::TooSmall,
 		})
 	}
 
@@ -814,11 +821,12 @@ impl Semantics {
 
 	/// Whether `value` is representable as `target`: as `target`, or as every
 	/// member of the typesets an abstract `target` is bounded by. The first
-	/// miss is reported, `value` named as `what` says, the same wherever a
-	/// constant meets a type, written as its value or by its name: in a body,
-	/// as an array's length, as a constant argument, as a pattern. A concrete type of another
-	/// kind (a `Bool` for an integer) is `WrongKind`, for the caller to report
-	/// as its own mismatch.
+	/// type that cannot represent it is reported, `value` named as `what`
+	/// says, the same wherever a constant meets a type, written as its value
+	/// or by its name: in a body, as an array's length, as a constant
+	/// argument, as a pattern. A concrete type of another kind (a `Bool` for
+	/// an integer) is `WrongKind`, for the caller to report as its own
+	/// mismatch.
 	pub(super) fn check_representable(
 		&self,
 		strings: &StringInterner,
@@ -827,17 +835,17 @@ impl Semantics {
 		value: ExactValue,
 		what: Represented<'_>,
 		at: SourceSpan,
-	) -> Result<(), RepresentMiss> {
+	) -> Result<(), NotRepresentable> {
 		for concrete in self.concrete_types(env, target) {
-			let Err(miss) = self.holds(concrete, value) else {
+			let Err(reason) = self.holds(concrete, value) else {
 				continue;
 			};
-			return Err(match (concrete, miss) {
-				(ConcreteType::Target(_), ValueMiss::WrongKind) => {
-					RepresentMiss::WrongKind
+			return Err(match (concrete, reason) {
+				(ConcreteType::Target(_), UnrepresentableValue::WrongKind) => {
+					NotRepresentable::WrongKind
 				}
-				_ => RepresentMiss::Report(self.report_unrepresentable(
-					strings, value, what, concrete, miss, at,
+				_ => NotRepresentable::Report(self.report_unrepresentable(
+					strings, value, what, concrete, reason, at,
 				)),
 			});
 		}
@@ -852,7 +860,7 @@ impl Semantics {
 		value: ExactValue,
 		what: Represented<'_>,
 		concrete: ConcreteType,
-		miss: ValueMiss,
+		reason: UnrepresentableValue,
 		at: SourceSpan,
 	) -> Diagnostic<FileId> {
 		// "constant `300`", "constant `BIG = 300`".
@@ -881,26 +889,26 @@ impl Semantics {
 				self.type_formatter(strings).display_type(ty)
 			}
 		};
-		let (code, predicate, label) = match miss {
-			ValueMiss::OutOfRange => (
+		let (code, predicate, label) = match reason {
+			UnrepresentableValue::OutOfRange => (
 				DiagnosticCode::ConstantOutOfRange,
 				"cannot be represented as",
 				Some(format!("out of range for `{ty}`")),
 			),
-			ValueMiss::Inexact => (
+			UnrepresentableValue::Inexact => (
 				DiagnosticCode::ConstantNotExact,
 				"cannot be represented exactly as",
 				None,
 			),
-			ValueMiss::TooLarge => {
+			UnrepresentableValue::TooLarge => {
 				(DiagnosticCode::ConstantTooLarge, "is too large for", None)
 			}
-			ValueMiss::TooSmall => (
+			UnrepresentableValue::TooSmall => (
 				DiagnosticCode::ConstantTooSmall,
 				"is too small to represent in",
 				None,
 			),
-			ValueMiss::WrongKind => {
+			UnrepresentableValue::WrongKind => {
 				unreachable!("a value of another kind is its caller's mismatch")
 			}
 		};
@@ -916,33 +924,49 @@ impl Semantics {
 			.with_label(label)
 	}
 
-	/// Why `concrete` does not hold `value`, of whichever kind it is.
+	/// Why `concrete` cannot represent `value`, of whichever kind it is.
 	fn holds(
 		&self,
 		concrete: ConcreteType,
 		value: ExactValue,
-	) -> Result<(), ValueMiss> {
+	) -> Result<(), UnrepresentableValue> {
 		match value {
-			ExactValue::Integer(value) => {
-				concrete.holds_integer(value).map_err(|miss| match miss {
-					IntegerMiss::OutOfRange => ValueMiss::OutOfRange,
-					IntegerMiss::Inexact => ValueMiss::Inexact,
-					IntegerMiss::WrongKind => ValueMiss::WrongKind,
-				})
-			}
+			ExactValue::Integer(value) => concrete
+				.holds_integer(value)
+				.map_err(|reason| match reason {
+					UnrepresentableInteger::OutOfRange => {
+						UnrepresentableValue::OutOfRange
+					}
+					UnrepresentableInteger::Inexact => {
+						UnrepresentableValue::Inexact
+					}
+					UnrepresentableInteger::WrongKind => {
+						UnrepresentableValue::WrongKind
+					}
+				}),
 			ExactValue::Char(value) => concrete
 				.holds_char(u32::from(value))
-				.map_err(|miss| match miss {
-					CharMiss::OutOfRange => ValueMiss::OutOfRange,
-					CharMiss::WrongKind => ValueMiss::WrongKind,
+				.map_err(|reason| match reason {
+					UnrepresentableChar::OutOfRange => {
+						UnrepresentableValue::OutOfRange
+					}
+					UnrepresentableChar::WrongKind => {
+						UnrepresentableValue::WrongKind
+					}
 				}),
 			ExactValue::Float(value) => self
 				.read_float_literal(value, concrete)
 				.map(|_| ())
-				.map_err(|miss| match miss {
-					FloatMiss::TooLarge => ValueMiss::TooLarge,
-					FloatMiss::TooSmall => ValueMiss::TooSmall,
-					FloatMiss::WrongKind => ValueMiss::WrongKind,
+				.map_err(|reason| match reason {
+					UnrepresentableFloat::TooLarge => {
+						UnrepresentableValue::TooLarge
+					}
+					UnrepresentableFloat::TooSmall => {
+						UnrepresentableValue::TooSmall
+					}
+					UnrepresentableFloat::WrongKind => {
+						UnrepresentableValue::WrongKind
+					}
 				}),
 		}
 	}

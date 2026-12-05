@@ -1,0 +1,104 @@
+//! Writing text and bytes: the sinks `WriteStr` and `WriteBytes`, and
+//! `Format`, how a value writes itself into a text sink.
+//!
+//! A sink is passed by value: each write returns the sink that holds what
+//! was written. A sink knows only what it accepts, text or bytes; how a
+//! value becomes text is the value's `Format`.
+
+/// A sink for text, which only ever receives well-formed UTF-8.
+pub trait WriteStr: StackValue {
+    /// `self` with `text` written after what it holds. `text` may be in any
+    /// memory.
+    func write_str<N: Memory>(self: Self, text: N::&String) -> Self;
+
+    /// `self` with `c` written after what it holds.
+    // NOTE: required rather than a default over `write_str`, since a
+    // default has no memory to encode `c` into.
+    func write_char(self: Self, c: Char) -> Self;
+
+    /// `self` with `value` written after what it holds, as its `Format`
+    /// writes it.
+    #[inline]
+    func write<T: Format>(self: Self, value: T) -> Self {
+        value.format(self)
+    }
+}
+
+/// A sink for bytes. Text is bytes, so a byte sink is a text sink too.
+pub trait WriteBytes: WriteStr {
+    /// `self` with `bytes` written after what it holds. `bytes` may be in
+    /// any memory.
+    func write_bytes<N: Memory>(self: Self, bytes: N::&[u8]) -> Self;
+}
+
+/// A value that writes itself as text.
+// NOTE: `M::&String` has no impl, since a pointer type cannot be the target
+// of an impl; it is written with `write_str`. `Bool` has none either: its
+// text would be a literal, and a literal's memory cannot be inferred where
+// `write_str` takes text from any memory.
+pub trait Format: StackValue {
+    func format<W: WriteStr>(self: Self, w: W) -> W;
+}
+
+impl Format for Char {
+    #[inline]
+    func format<W: WriteStr>(self: Self, w: W) -> W {
+        w.write_char(self)
+    }
+}
+
+impl Format for u64 {
+    /// In decimal, without leading zeros.
+    func format<W: WriteStr>(self: Self, w: W) -> W {
+        // The largest power of ten not above `self`, then each digit from it.
+        local start = loop (power: u64 = 1) {
+            if (self / power < 10) { break power };
+            continue power * 10;
+        };
+        loop (w = w, power = start) {
+            local digit = i32_wrap_i64(transmute(self / power % 10));
+            local w = w.write_char(
+                Char::from_u32_unchecked(0x30 + transmute::<i32, u32>(digit)),
+            );
+            if (power == 1) { break w };
+            continue (w, power / 10);
+        }
+    }
+}
+
+impl Format for u32 {
+    #[inline]
+    func format<W: WriteStr>(self: Self, w: W) -> W {
+        u64_extend_u32(self).format(w)
+    }
+}
+
+impl Format for u16 {
+    #[inline]
+    func format<W: WriteStr>(self: Self, w: W) -> W {
+        transmute::<u16, u32>(self).format(w)
+    }
+}
+
+impl Format for u8 {
+    #[inline]
+    func format<W: WriteStr>(self: Self, w: W) -> W {
+        transmute::<u8, u32>(self).format(w)
+    }
+}
+
+impl Format for i64 {
+    /// In decimal, with `-` before a negative value.
+    func format<W: WriteStr>(self: Self, w: W) -> W {
+        if (self >= 0) { return transmute::<i64, u64>(self).format(w) };
+        // `0 - self` wraps for `i64::MIN`, to the magnitude as a `u64`.
+        transmute::<i64, u64>(0 - self).format(w.write_char('-'))
+    }
+}
+
+impl Format for i32 {
+    #[inline]
+    func format<W: WriteStr>(self: Self, w: W) -> W {
+        i64_extend_i32(self).format(w)
+    }
+}

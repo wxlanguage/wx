@@ -21,7 +21,7 @@ use string_interner::symbol::SymbolU32;
 use super::decls::{BindingKey, DeclKind, Declarations, Tier, TraitIdx};
 use super::eval::const_param_bits;
 use super::impls::ImplTarget;
-use super::literals::{ExactValue, RepresentMiss, Represented};
+use super::literals::{ExactValue, NotRepresentable, Represented};
 use super::members::{MemberLookup, report_no_such_type_member};
 use super::obligations::{BoundRequirements, TypeObligation};
 use super::signatures::{LexicalScope, Semantics};
@@ -327,7 +327,7 @@ impl Semantics {
 			ExactValue::Float(_) => false,
 		};
 		let checked = match kind_fits {
-			false => Err(RepresentMiss::WrongKind),
+			false => Err(NotRepresentable::WrongKind),
 			true => self.check_representable(
 				strings,
 				AssumptionEnvIdx::ROOT,
@@ -339,11 +339,11 @@ impl Semantics {
 		};
 		match checked {
 			Ok(()) => {}
-			Err(RepresentMiss::Report(diagnostic)) => {
+			Err(NotRepresentable::Report(diagnostic)) => {
 				self.diagnostics.push(diagnostic);
 				return false;
 			}
-			Err(RepresentMiss::WrongKind) => {
+			Err(NotRepresentable::WrongKind) => {
 				self.diagnostics
 					.push(self.report_mismatch(strings, site, ty, found));
 				return false;

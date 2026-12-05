@@ -6,6 +6,8 @@
 // storage regions and lifetimes. Operations never allocate or retain buffers;
 // only explicitly requested new_in conveniences allocate their scratch cells.
 // `raw` is the unchecked ABI escape hatch, not the everyday interface.
+use ptr::RawPtr;
+
 pub mod raw;
 package "slices" as slices;
 
@@ -279,7 +281,7 @@ impl ArgsScratch {
         }
         Result{
             error: Errno::SUCCESS,
-            value: slice_from_parts(views.as_ref(), required.count),
+            value: ptr::slice_from_parts(views.as_ref(), required.count),
         }
     }
 }

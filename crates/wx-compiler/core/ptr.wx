@@ -1,0 +1,162 @@
+//! Pointers: the `Pointer` trait every pointer type implements, and the
+//! functions that take pointers apart and put them together.
+
+/// Every pointer type, `M::&T` and `M::*T`; the compiler answers it from the
+/// pointer's structure. `Metadata` is what the pointer carries beside its
+/// address, each count a `Memory::Size`: `()` for a pointer to a `Sized`
+/// value, the length and then the element's metadata for a slice, the
+/// element's for an array, and one part per field for a struct or a tuple,
+/// `()` for a sized field (`((), Size, Size)` for
+/// `Message(header: u32, payload: [u8], checksum: [u8])`).
+pub trait Pointer:
+    + Sized
+    + StackValue where {
+        Repr = <(Self::Memory::Size, Self::Metadata) as StackValue>::Repr,
+    } {
+    type Memory: Memory;
+    type Pointee;
+    type Metadata: StackValue;
+}
+
+/// The pointer of type `P` at `address`, carrying `metadata` beside it.
+#[inline]
+pub func from_raw_parts<P: Pointer>(
+    address: P::Memory::Size,
+    metadata: P::Metadata,
+) -> P {
+    transmute(address, metadata)
+}
+
+/// The metadata of `P` from its counts alone, without the `()` of its sized
+/// parts: `metadata_from::<heap::&Message>(3, 4)` is `((), 3, 4)`.
+#[inline]
+pub func metadata_from<P: Pointer>(counts: P::Metadata::Flat) -> P::Metadata {
+    transmute(counts)
+}
+
+#[inline]
+pub func into_raw_parts<P: Pointer>(pointer: P) -> (
+    P::Memory::Size,
+    P::Metadata,
+) {
+    transmute(pointer)
+}
+
+/// What `pointer` carries beside its address: a slice's length, or `()`.
+#[inline]
+pub func metadata<P: Pointer>(pointer: P) -> P::Metadata {
+    local (_, metadata) =
+        transmute::<P, (P::Memory::Size, P::Metadata)>(pointer);
+    metadata
+}
+
+/// Where `pointer` points: its address in its memory.
+#[inline]
+pub func address<P: Pointer>(pointer: P) -> P::Memory::Size {
+    local (address, _) =
+        transmute::<P, (P::Memory::Size, P::Metadata)>(pointer);
+    address
+}
+
+/// The slice of `len` values starting at `data`.
+#[inline]
+pub func slice_from_parts<Mem: Memory, T: Sized>(
+    data: Mem::&T,
+    len: Mem::Size,
+) -> Mem::&[T] {
+    transmute(data, len)
+}
+
+/// The exclusive slice of `len` values starting at `data`.
+#[inline]
+pub func slice_from_parts_mut<Mem: Memory, T: Sized>(
+    data: Mem::*T,
+    len: Mem::Size,
+) -> Mem::*[T] {
+    transmute(data, len)
+}
+
+/// The array of the one value `data` points at.
+#[inline]
+pub func array_from_ref<Mem: Memory, T: Sized>(data: Mem::&T) -> Mem::&[T; 1] {
+    transmute(data)
+}
+
+/// The exclusive array of the one value `data` points at.
+#[inline]
+pub func array_from_mut<Mem: Memory, T: Sized>(data: Mem::*T) -> Mem::*[T; 1] {
+    transmute(data)
+}
+
+/// A thin pointer as a plain address in `Mem`, for arithmetic and alignment
+/// that `Mem::&T` and `Mem::*T` do not offer.
+pub struct RawPtr<Mem: Memory, T>(addr: Mem::Size);
+
+impl<Mem: Memory, T> RawPtr<Mem, T> {
+    #[inline]
+    pub func addr(self: Self) -> Mem::Size {
+        self.addr
+    }
+
+    #[inline]
+    pub func null() -> Self {
+        Self{ addr: 0 }
+    }
+
+    #[inline]
+    pub func from_addr(addr: Mem::Size) -> Self {
+        Self{ addr }
+    }
+
+    #[inline]
+    pub func is_null(self: Self) -> Bool {
+        self.addr == 0
+    }
+
+    #[inline]
+    pub func cast<U>(self: Self) -> RawPtr<Mem, U> {
+        RawPtr{ addr: self.addr }
+    }
+
+    /// Rounds `addr` up to the next multiple of `align`.
+    /// **`align` must be a power of two.**
+    #[inline]
+    pub func align_up(self: Self, align: Mem::Size) -> Self {
+        Self{ addr: (self.addr + align - 1) & ^(align - 1) }
+    }
+}
+
+/// What needs `T`'s pointers thin: an address and nothing else.
+impl<Mem: Memory, T: Sized> RawPtr<Mem, T> {
+    #[inline]
+    pub func from_ref(ref: Mem::&T) -> Self {
+        Self{ addr: transmute(ref) }
+    }
+
+    #[inline]
+    pub func from_ptr(ptr: Mem::*T) -> Self {
+        Self{ addr: transmute(ptr) }
+    }
+
+    #[inline]
+    pub func as_ref(self: Self) -> Mem::&T {
+        transmute(self.addr)
+    }
+
+    #[inline]
+    pub func as_ptr(self: Self) -> Mem::*T {
+        transmute(self.addr)
+    }
+}
+
+impl<Mem: Memory, T: Sized where { const SIZE: Mem::Size }> RawPtr<Mem, T> {
+    #[inline]
+    pub func sub(self: Self, count: Mem::Size) -> Self {
+        Self{ addr: self.addr - count * T::SIZE }
+    }
+
+    #[inline]
+    pub func add(self: Self, count: Mem::Size) -> Self {
+        Self{ addr: self.addr + count * T::SIZE }
+    }
+}

@@ -1,0 +1,119 @@
+// Text: core's `String`, walked with `Chars` and written with a `Builder`.
+//
+// The host writes UTF-8 into `heap`, calls an export with the input and an
+// output buffer, and reads back as many bytes as the export returns. Every
+// function traps on input that is not UTF-8.
+
+use fmt::WriteStr;
+
+#[memory_limits{ min_pages: 1 }]
+memory heap: u32;
+
+type Text = heap::&String;
+type Buffer = heap::*[u8];
+
+func is_vowel(c: Char) -> Bool {
+    local c = c.to_ascii_lowercase();
+    c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u'
+}
+
+/// How many items of `it` the predicate `P` holds for: any iterator of
+/// characters, any named function.
+func count_where<
+    I: Iterator where { Item = Char },
+    P: Function where { Args = Char, Result = Bool },
+>(it: I) -> u32 {
+    loop (it = it, count: u32 = 0) {
+        local (it, step) = it.next();
+        if (step.is_none()) { break count };
+        continue (
+            it,
+            if (P::SELF.call(step.unwrap())) { count + 1 } else { count },
+        );
+    }
+}
+
+/// The characters, words and vowels of `input`. A word is a run of
+/// characters that are not ASCII whitespace.
+func stats(input: heap::&[u8]) -> (u32, u32, u32) {
+    local text = String::from_utf8(input);
+    local words = loop (it = text.chars(), words: u32 = 0, in_word = False) {
+        local (it, step) = it.next();
+        if (step.is_none()) { break words };
+        if (step.unwrap().is_ascii_whitespace()) {
+            continue (it, words, False)
+        }
+        continue (it, if (in_word) { words } else { words + 1 }, True);
+    };
+    (text.char_count(), words, count_where::<_, is_vowel>(text.chars()))
+}
+
+/// `input` as a URL slug: ASCII letters lowercased, other letters kept,
+/// and every run of anything else one `-`, none at either end.
+/// `"  Hello, Wörld!  "` is `"hello-wörld"`.
+func slug(input: heap::&[u8], out: Buffer) -> u32 {
+    local text = String::from_utf8(input).trim_ascii();
+    local built = loop (
+        it = text.chars(),
+        b = string::Builder::new(out),
+        gap = False,
+    ) {
+        local (it, step) = it.next();
+        if (step.is_none()) { break b };
+        local c = step.unwrap();
+        local kept = c.is_ascii_alphanumeric() || !c.is_ascii();
+        if (!kept) { continue (it, b, True) };
+        local b = if (gap && b.len() != 0) { b.write_char('-') } else { b };
+        continue (it, b.write_char(c.to_ascii_lowercase()), False);
+    };
+    built.len()
+}
+
+/// `input` with the first character of each word uppercased, if ASCII.
+func title(input: heap::&[u8], out: Buffer) -> u32 {
+    local text = String::from_utf8(input);
+    local built = loop (
+        it = text.chars(),
+        b = string::Builder::new(out),
+        start = True,
+    ) {
+        local (it, step) = it.next();
+        if (step.is_none()) { break b };
+        local c = step.unwrap();
+        local c = if (start) { c.to_ascii_uppercase() } else { c };
+        continue (it, b.write_char(c), c.is_ascii_whitespace());
+    };
+    built.len()
+}
+
+/// `input` between `[` and `]`, with its surrounding whitespace trimmed and
+/// its ASCII letters uppercased: `" wörld "` is `"[WöRLD]"`.
+func shout(input: heap::&[u8], out: Buffer) -> u32 {
+    local text = String::from_utf8(input).trim_ascii();
+    string::Builder::new(out)
+        .write_char('[')
+        .push_ascii_uppercase(text)
+        .write_char(']')
+        .finish()
+        .len()
+}
+
+/// The `stats` of `input` as a sentence: `"17 characters, 4 words"`.
+func describe(input: heap::&[u8], out: Buffer) -> u32 {
+    local (chars, words, _) = stats(input);
+    string::Builder::new(out)
+        .write(chars)
+        .write_str::<heap>(" characters, ")
+        .write(words)
+        .write_str::<heap>(" words")
+        .len()
+}
+
+export {
+    stats,
+    slug,
+    title,
+    shout,
+    describe,
+    heap as "memory",
+}

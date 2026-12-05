@@ -374,10 +374,7 @@ impl DefinitionFormatter<'_> {
 	/// Its package is not named; a caller writes the prefix its view of the
 	/// package gives it.
 	pub fn path(&self, path: &ItemPath) -> String {
-		(path.steps.iter())
-			.map(|&step| self.name(self.sema.decls.item(step).name))
-			.collect::<Vec<_>>()
-			.join("::")
+		self.sema.decls.path_text(path, self.strings)
 	}
 
 	/// The trait or impl enclosing a member (a function, a constant or an
@@ -405,7 +402,9 @@ impl DefinitionFormatter<'_> {
 	}
 
 	fn symbol(&self, symbol: SymbolU32) -> &str {
-		self.strings.resolve(symbol).unwrap_or("?")
+		self.strings.resolve(symbol).expect(
+			"a declared name is interned by the interner its declarations were built with",
+		)
 	}
 
 	fn ty(&self, ty: TypeIndex) -> String {

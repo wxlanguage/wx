@@ -22,9 +22,9 @@ func fibonacci_iterative(n: i32) -> i32 {
 func binary_search<M: Memory, T: Ord>(
     arr: M::&[T],
     target: T,
-) -> (Bool, M::Size) {
+) -> Option<M::Size> {
     loop (low: M::Size = 0, high = arr.len()) {
-        if (low == high) { return (False, 0) };
+        if (low == high) { return None() };
 
         local mid = low + (high - low) / 2;
         match (arr[mid].cmp(target)) {
@@ -36,14 +36,13 @@ func binary_search<M: Memory, T: Ord>(
                 low,
                 high: mid,
             },
-            Ordering::Equal => return (True, mid),
+            Ordering::Equal => return Some(mid),
         }
     }
 }
 
 func contains(arr: heap::&[u32], target: u32) -> Bool {
-    local (found, _) = binary_search{ arr, target };
-    found
+    binary_search{ arr, target }.is_some()
 }
 
 func main() {

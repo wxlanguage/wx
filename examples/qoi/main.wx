@@ -3,6 +3,7 @@
 // WX keeps their pointer types separate; the host owns the import contract.
 package "binary" as binary;
 
+use ptr::RawPtr;
 use binary::Reader;
 
 import "host" as host {
@@ -104,7 +105,7 @@ func decode(src: host::encoded::&[u8], dst: host::pixels::*[u32]) -> Decoded {
 
     local index = RawPtr::<scratch, u32>::from_addr(0);
     memory_fill{ dst: index.cast::<u8>().as_ptr(), val: 0, len: 256 };
-    local table = slice_from_parts_mut(index.as_ptr(), 64);
+    local table = ptr::slice_from_parts_mut(index.as_ptr(), 64);
 
     local (status, written) = loop (
         pixel = Pixel{ r: 0, g: 0, b: 0, a: 255 },

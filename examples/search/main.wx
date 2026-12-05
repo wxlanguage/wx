@@ -1,18 +1,18 @@
 // Naive substring search over bytes, generic over the memory they are in.
 //
-// Two nested loops and an early exit with a value: `find` returns whether
-// `pattern` occurs in `text` and the first position where it does.
+// Two nested loops and an early exit with a value: `find` returns the first
+// position where `pattern` occurs in `text`, or none.
 // Positions are the memory's own address type, so the same code searches a
 // 32-bit and a 64-bit memory.
 import "host" as host {
     memory data: u32;
 }
 
-func find<M: Memory>(text: M::&[u8], pattern: M::&[u8]) -> (Bool, M::Size) {
+func find<M: Memory>(text: M::&[u8], pattern: M::&[u8]) -> Option<M::Size> {
     loop :outer (start: M::Size = 0) {
-        if (start + pattern.len() > text.len()) { break (False, 0) };
+        if (start + pattern.len() > text.len()) { break None() };
         loop (k: M::Size = 0) {
-            if (k == pattern.len()) { break :outer (True, start) };
+            if (k == pattern.len()) { break :outer Some(start) };
             if (text[start + k] != pattern[k]) { continue :outer start + 1 };
             continue k + 1;
         }
@@ -20,10 +20,11 @@ func find<M: Memory>(text: M::&[u8], pattern: M::&[u8]) -> (Bool, M::Size) {
 }
 
 // An export is monomorphic: this instance searches the host's memory.
-func find_in_data(text: host::data::&[u8], pattern: host::data::&[u8]) -> (
-    Bool,
-    u32,
-) {
+// `Option<u32>` crosses the boundary as `(found, position)`.
+func find_in_data(
+    text: host::data::&[u8],
+    pattern: host::data::&[u8],
+) -> Option<u32> {
     find(text, pattern)
 }
 

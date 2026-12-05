@@ -36,7 +36,7 @@ use crate::tir::decls::{
 };
 use crate::tir::imports::report_private_identifier;
 use crate::tir::literals::{
-	ExactValue, RepresentMiss, Represented, parse_char_literal,
+	ExactValue, NotRepresentable, Represented, parse_char_literal,
 };
 use crate::tir::resolutions::{Definition, Reference, Site};
 use crate::tir::signatures::Semantics;
@@ -1317,7 +1317,7 @@ impl BodyBuilder<'_, '_> {
 							)
 						}
 						Some(_) => {
-							let Err(RepresentMiss::Report(diagnostic)) =
+							let Err(NotRepresentable::Report(diagnostic)) =
 								self.sema.check_representable(
 									self.builder.strings,
 									AssumptionEnvIdx::ROOT,
@@ -1383,7 +1383,7 @@ impl BodyBuilder<'_, '_> {
 		} else {
 			i128::from(magnitude)
 		};
-		if let Err(RepresentMiss::Report(diagnostic)) =
+		if let Err(NotRepresentable::Report(diagnostic)) =
 			self.sema.check_representable(
 				self.builder.strings,
 				AssumptionEnvIdx::ROOT,

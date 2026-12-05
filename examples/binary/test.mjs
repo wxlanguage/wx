@@ -41,6 +41,7 @@ func write_${name}(bytes: target::*[u8], value: ${type}) -> (u32, ${size}, ${siz
     await writeFile(join(dir, "main.wx"), `
 package "binary" as binary;
 use binary::{Reader, Writer};
+use ptr::address;
 #[memory_limits{ min_pages: 1 }]
 memory source: ${size};
 #[memory_limits{ min_pages: 1 }]

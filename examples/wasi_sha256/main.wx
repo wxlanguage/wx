@@ -45,8 +45,10 @@ func hash_stream(
 ) {
     local mark = arena.mark();
 
-    local chunk =
-        slice_from_parts_mut(arena.allocate(Layout::array::<u8>(CHUNK)), CHUNK);
+    local chunk = ptr::slice_from_parts_mut(
+        arena.allocate(Layout::array::<u8>(CHUNK)),
+        CHUNK,
+    );
     // The hash stream owns its partial-chunk buffer; it is not hidden in a
     // global, so the caller decides where this state lives.
     local buffer =
@@ -74,7 +76,7 @@ func hash_stream(
     copy_into(name, line, 66);
     line[66 + name.len()] = '\n';
     Fd::STDOUT
-        .write_all(scratch, slice_from_parts(line[0].&, line.len()))
+        .write_all(scratch, ptr::slice_from_parts(line[0].&, line.len()))
         .or_exit();
     arena.release(mark);
 }

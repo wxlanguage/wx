@@ -18,7 +18,7 @@ use crate::{
 	index::index_newtype,
 	tir::{
 		body::BodyOwner,
-		imports::ImportResolver,
+		imports::{ImportResolver, report_unresolved_imports},
 		literals::unescape_string_literal,
 		resolutions::{NameResolutions, Reference, Route, Site},
 	},
@@ -1287,7 +1287,7 @@ pub struct Declarations {
 	pub package_params: Vec<PackageParamDecl>,
 	/// Each package's unique `package type` / `package const` parameters,
 	/// indexed by `PackageId`, in declaration order.
-	pub package_param_lists: Vec<Box<[PackageParamIdx]>>,
+	pub package_param_lists: Vec<Vec<PackageParamIdx>>,
 	pub use_items: Vec<UseItemDecl>,
 	/// The `ItemLoc` of every language builtin recognized by name in the
 	/// core package — primitive types (`u8`, `funcref`, ...), `Bool`, `Char` and
@@ -1327,6 +1327,8 @@ pub struct IntrinsicDefs {
 	/// are typed with.
 	pub bool: Option<EnumIdx>,
 	pub char: Option<StructIdx>,
+	/// core's `String`, which a string literal can become a pointer to.
+	pub string: Option<StructIdx>,
 	pub funcref: Option<AliasIdx>,
 	/// core's `Integer` typeset, whose members are the integer primitives.
 	/// Enum representations are checked against it.
@@ -1369,6 +1371,8 @@ pub struct IntrinsicDefs {
 	/// `StackValue`'s declaration of `Repr`, which every type answers by a
 	/// compiler rule.
 	pub stack_value_repr: Option<AliasIdx>,
+	/// `StackValue`'s declaration of `Flat`, answered by a compiler rule too.
+	pub stack_value_flat: Option<AliasIdx>,
 	/// `Sized`, which the compiler answers from a type's linear-memory layout,
 	/// and its untyped `SIZE` and `ALIGN` constants.
 	pub sized: Option<TraitIdx>,
@@ -1460,6 +1464,19 @@ impl IntrinsicDefs {
 			"const_int" => &mut self.integer_kind,
 			"const_float" => &mut self.float_kind,
 			"const_char" => &mut self.char_kind,
+			_ => return None,
+		})
+	}
+
+	/// The mutable slot for `name` if it's one of the structs core declares
+	/// for the compiler — the one place that list is written.
+	fn struct_slot_mut(
+		&mut self,
+		name: &str,
+	) -> Option<&mut Option<StructIdx>> {
+		Some(match name {
+			"Char" => &mut self.char,
+			"String" => &mut self.string,
 			_ => return None,
 		})
 	}
@@ -2009,10 +2026,9 @@ impl NamespaceDeclarations<'_> {
 /// reachable from the accessor: `CandidateMerge` lets only those compete.
 #[cfg_attr(any(debug_assertions, test), derive(Debug))]
 pub(super) enum BindingLookup {
-	/// Nothing binds the name; `skipped` is what a glob passed over as
-	/// private to the namespace it names, which explains the failure.
+	/// No binding of the name is visible to the accessor; `reason` says why.
 	NotFound {
-		skipped: Option<SkippedBinding>,
+		reason: NotFoundReason,
 	},
 	Found {
 		target: BindingTarget,
@@ -2028,6 +2044,19 @@ pub(super) enum BindingLookup {
 		chain: PackageChainIdx,
 	},
 	Ambiguous(Box<[GlobCandidate]>),
+}
+
+/// Why a [`BindingLookup`] found no binding of the name.
+#[derive(Clone, Copy)]
+#[cfg_attr(any(debug_assertions, test), derive(Debug))]
+pub(super) enum NotFoundReason {
+	/// No namespace looked up binds the name.
+	Unbound,
+	/// A glob passed over a binding private to the namespace it names.
+	SkippedByGlob(SkippedBinding),
+	/// Core's root binds the name to this item, but privately, so the
+	/// prelude, which is what that root makes public, does not have it.
+	PrivateInCoreRoot(ItemLoc),
 }
 
 /// A binding a glob did not bring in, being private to the namespace the glob
@@ -2194,7 +2223,10 @@ impl CandidateMerge {
 	fn finish(self) -> BindingLookup {
 		match self.candidates {
 			Candidates::Empty => BindingLookup::NotFound {
-				skipped: self.skipped,
+				reason: self.skipped.map_or(
+					NotFoundReason::Unbound,
+					NotFoundReason::SkippedByGlob,
+				),
 			},
 			Candidates::Error(found) | Candidates::One(found) => {
 				BindingLookup::Found {
@@ -2752,14 +2784,28 @@ fn lookup_unqualified_in(
 ) -> BindingLookup {
 	let own = Namespace::from(accessor);
 	match lookup_in(entries, use_items, chains, accessor, own, key) {
-		BindingLookup::NotFound { skipped } => {
+		BindingLookup::NotFound { reason } => {
 			let prelude = packages[core_package.as_usize()].into();
 			match lookup_in(entries, use_items, chains, accessor, prelude, key)
 			{
-				// What the scope's own globs skipped explains the miss.
+				// What the scope's own globs skipped explains the failure.
 				BindingLookup::NotFound { .. } => {
-					BindingLookup::NotFound { skipped }
+					BindingLookup::NotFound { reason }
 				}
+				// The prelude is what core's root lets the accessor see: a
+				// private binding there is core's own, outside core.
+				BindingLookup::Found {
+					target,
+					reachable: false,
+					..
+				} => BindingLookup::NotFound {
+					reason: match (reason, target.loc()) {
+						(NotFoundReason::Unbound, Some(loc)) => {
+							NotFoundReason::PrivateInCoreRoot(loc)
+						}
+						_ => reason,
+					},
+				},
 				found => found,
 			}
 		}
@@ -2809,7 +2855,9 @@ fn indirect_lookup_in(
 	key: BindingKey,
 ) -> BindingLookup {
 	let Some(target) = entry_as_scope(entries, target) else {
-		return BindingLookup::NotFound { skipped: None };
+		return BindingLookup::NotFound {
+			reason: NotFoundReason::Unbound,
+		};
 	};
 	let mut candidates = CandidateMerge::new();
 
@@ -2834,8 +2882,8 @@ fn indirect_lookup_in(
 			glob.namespace,
 			key,
 		) {
-			BindingLookup::NotFound { skipped } => {
-				if let Some(skipped) = skipped {
+			BindingLookup::NotFound { reason } => {
+				if let NotFoundReason::SkippedByGlob(skipped) = reason {
 					candidates.skip(skipped);
 				}
 			}
@@ -3226,6 +3274,70 @@ impl DuplicateDefinitionDiagnostic<'_> {
 	}
 }
 
+/// How an item is reached from its package's root: the declarations passed
+/// through, outermost first, the item itself last ([`Semantics::item_path`],
+/// [`Declarations::declared_path`]). Each step is a row with a name of its own
+/// (a module, an import block, an enum, a trait, a type, or the item). A
+/// package has no name of its own, only the key each dependent gives it, so
+/// naming it is left to whoever displays the path.
+///
+/// [`Semantics::item_path`]: super::Semantics::item_path
+#[derive(Clone, PartialEq, Eq)]
+#[cfg_attr(any(debug_assertions, test), derive(Debug))]
+pub struct ItemPath {
+	pub package: PackageId,
+	pub steps: Vec<ItemLoc>,
+}
+
+impl Declarations {
+	/// The path to `item`, declared in a namespace rather than as a member of
+	/// a trait or an impl, through the namespaces it is in: modules, enums
+	/// and import blocks.
+	pub fn declared_path(&self, item: ItemLoc) -> ItemPath {
+		let mut steps = vec![item];
+		loop {
+			let enclosing =
+				match self.namespaces.owner(steps.last().unwrap().namespace) {
+					NamespaceOwner::Package(package) => {
+						steps.reverse();
+						return ItemPath { package, steps };
+					}
+					NamespaceOwner::Module(index) => {
+						self.modules[usize::from(index)].loc
+					}
+					NamespaceOwner::Enum(index) => {
+						self.enums[usize::from(index)].loc
+					}
+					NamespaceOwner::Import(index) => {
+						self.imports[usize::from(index)].loc
+					}
+				};
+			steps.push(enclosing);
+		}
+	}
+
+	/// The names of `path`'s steps, joined by `::`: `shapes::Point::origin`.
+	/// Its package is not named; a caller writes the prefix its view of the
+	/// package gives it.
+	pub fn path_text(
+		&self,
+		path: &ItemPath,
+		strings: &StringInterner,
+	) -> String {
+		let mut text = String::new();
+		for &step in &path.steps {
+			if !text.is_empty() {
+				text.push_str("::");
+			}
+			let name = self.item(step).name.inner;
+			text.push_str(strings.resolve(name).expect(
+				"a declared name is interned by the interner its declarations were built with",
+			));
+		}
+		text
+	}
+}
+
 impl Declarations {
 	/// The namespace a path through this declaration enters.
 	pub(super) fn entered_by(&self, loc: ItemLoc) -> Option<NamespaceIdx> {
@@ -3449,7 +3561,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 			);
 		}
 
-		ImportResolver::resolve_imports(
+		let unresolved_imports = ImportResolver::resolve_imports(
 			builder.diagnostics,
 			resolutions,
 			builder.strings,
@@ -3486,15 +3598,18 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 			globals: builder.globals,
 			constants: builder.constants,
 			package_params: builder.package_params,
-			package_param_lists: builder
-				.package_param_lists
-				.into_iter()
-				.map(Vec::into_boxed_slice)
-				.collect(),
+			package_param_lists: builder.package_param_lists,
 			use_items: builder.use_items,
 			intrinsics: builder.intrinsics,
 			aliases: builder.aliases,
 		};
+		report_unresolved_imports(
+			&decls,
+			builder.strings,
+			&builder.use_paths,
+			unresolved_imports,
+			builder.diagnostics,
+		);
 
 		(decls, builder.ast_nodes)
 	}
@@ -4655,9 +4770,10 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 
 				if self.namespaces.scope(namespace).package_id
 					== self.namespaces.core_package
-					&& self.strings.resolve(name.inner) == Some("Char")
-				{
-					self.intrinsics.char = Some(struct_index);
+					&& let Some(slot) = self.intrinsics.struct_slot_mut(
+						self.strings.resolve(name.inner).unwrap(),
+					) {
+					*slot = Some(struct_index);
 				}
 				self.structs.push(StructDecl {
 					loc,
@@ -5199,6 +5315,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					self.intrinsics.call_result = declared("Result");
 				} else if self.intrinsics.stack_value == this {
 					self.intrinsics.stack_value_repr = declared("Repr");
+					self.intrinsics.stack_value_flat = declared("Flat");
 				} else if self.intrinsics.sized == this {
 					self.intrinsics.sized_size = constant("SIZE");
 					self.intrinsics.sized_align = constant("ALIGN");

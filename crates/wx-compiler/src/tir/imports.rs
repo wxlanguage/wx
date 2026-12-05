@@ -16,12 +16,13 @@ use crate::{
 };
 
 use super::decls::{
-	Binding, BindingKey, BindingLookup, BindingTarget, DeclKind,
+	Binding, BindingKey, BindingLookup, BindingTarget, DeclKind, Declarations,
 	DuplicateDefinitionDiagnostic, GlobCandidate, GlobImport, ItemLoc,
-	Namespace, NamespaceDeclarations, Namespaces, PackageChainIdx, Scope,
-	UseItemDecl, UseItemIndex, UseItemKind, UsePathIndex, UsePathSegment,
-	Visibility,
+	Namespace, NamespaceDeclarations, Namespaces, NotFoundReason,
+	PackageChainIdx, Scope, Tier, UseItemDecl, UseItemIndex, UseItemKind,
+	UsePathIndex, UsePathSegment, Visibility,
 };
+use super::paths::explain_not_found;
 use super::resolutions::{NameResolutions, Reference, Site};
 
 /// Outcome of looking up one `BindingKey` slot for a `use` leaf's target
@@ -33,8 +34,9 @@ use super::resolutions::{NameResolutions, Reference, Site};
 enum ImportSlot {
 	Accessible(ItemLoc, Visibility, PackageChainIdx),
 	Inaccessible(ItemLoc, Visibility, PackageChainIdx),
-	/// No binding for this key at all — genuinely nothing by this name.
-	Absent,
+	/// No binding for this key at all — genuinely nothing by this name;
+	/// `NotFoundReason` says why.
+	Absent(NotFoundReason),
 	/// A binding exists, but it's an `Error`-recovery placeholder from an
 	/// earlier failure already diagnosed elsewhere. Kept distinct from
 	/// `Absent` so a consulting `use` item knows not to report "not
@@ -63,7 +65,7 @@ impl ImportSlot {
 				Visibility::Public,
 				PackageChainIdx::EMPTY,
 			)),
-			Self::Absent => None,
+			Self::Absent(_) => None,
 		}
 	}
 
@@ -77,6 +79,22 @@ impl ImportSlot {
 			slot => slot,
 		}
 	}
+}
+
+/// A segment of a `use` path that nothing visible binds. It is reported
+/// once every import is resolved ([`report_unresolved_imports`]): what
+/// explains it, such as where the item can be imported from instead, depends
+/// on what other imports bind.
+pub(super) struct UnresolvedImport {
+	/// The scope the `use` is written in.
+	accessor: Scope,
+	/// The path before the segment; `None` for a path's first segment.
+	prefix: Option<UsePathIndex>,
+	name: SymbolU32,
+	span: SourceSpan,
+	/// The tier `reason` was found in.
+	tier: Tier,
+	reason: NotFoundReason,
 }
 
 #[derive(Clone, Copy)]
@@ -156,6 +174,7 @@ pub(super) struct ImportResolver<'r> {
 	/// preserves the actual call chain, so `resolve_stack[pos..]` can name
 	/// a whole loop, not just report that one exists.
 	resolve_stack: Vec<UseItemIndex>,
+	unresolved_imports: Vec<UnresolvedImport>,
 }
 
 impl<'r> ImportResolver<'r> {
@@ -175,7 +194,7 @@ impl<'r> ImportResolver<'r> {
 			SmallVec<[UseItemIndex; 1]>,
 		>,
 		pending_glob_targets: &FxHashMap<Scope, SmallVec<[UseItemIndex; 1]>>,
-	) {
+	) -> Vec<UnresolvedImport> {
 		let mut path_state = vec![ResolveStatus::Pending; use_paths.len()];
 		let mut item_state = vec![ResolveStatus::Pending; use_items.len()];
 		let mut resolver = ImportResolver {
@@ -191,6 +210,7 @@ impl<'r> ImportResolver<'r> {
 			path_state: &mut path_state,
 			item_state: &mut item_state,
 			resolve_stack: Vec::new(),
+			unresolved_imports: Vec::new(),
 		};
 
 		// A named leaf installs a real binding; a glob only ever records a
@@ -203,6 +223,7 @@ impl<'r> ImportResolver<'r> {
 			));
 		}
 		resolver.namespaces.precompute_package_chain_concats();
+		resolver.unresolved_imports
 	}
 
 	/// What `key` binds for `accessor` in `target`, or, for a path's first
@@ -543,19 +564,30 @@ impl<'r> ImportResolver<'r> {
 		// `Errored` too and stays silent, however many hops deep the
 		// chain goes, instead of hitting genuine `Absent` again and
 		// reporting the same underlying problem a second time.
-		if matches!(type_decl, ImportSlot::Absent | ImportSlot::Poisoned)
-			&& matches!(value_decl, ImportSlot::Absent | ImportSlot::Poisoned)
-		{
-			if matches!(type_decl, ImportSlot::Absent)
-				&& matches!(value_decl, ImportSlot::Absent)
+		if matches!(type_decl, ImportSlot::Absent(_) | ImportSlot::Poisoned)
+			&& matches!(
+				value_decl,
+				ImportSlot::Absent(_) | ImportSlot::Poisoned
+			) {
+			if let (
+				ImportSlot::Absent(type_reason),
+				ImportSlot::Absent(value_reason),
+			) = (type_decl, value_decl)
 			{
+				// The type tier's reason, unless only the value tier has one.
+				let (tier, reason) = match type_reason {
+					NotFoundReason::Unbound => (Tier::Value, value_reason),
+					_ => (Tier::Type, type_reason),
+				};
 				let file_id = self.namespaces.file_id(namespace.into());
-				let diagnostic = self.report_unresolved_import(
+				self.unresolved_imports.push(UnresolvedImport {
+					accessor: namespace,
 					prefix,
-					name.inner,
-					SourceSpan::new(file_id, name.span),
-				);
-				self.diagnostics.push(diagnostic);
+					name: name.inner,
+					span: SourceSpan::new(file_id, name.span),
+					tier,
+					reason,
+				});
 			}
 			let binding = Binding::import(
 				BindingTarget::Error,
@@ -751,8 +783,8 @@ impl<'r> ImportResolver<'r> {
 
 		let (target, visibility, reachable, member_chain) =
 			match self.lookup(accessor, scope, key, current) {
-				BindingLookup::NotFound { .. } => {
-					return (ImportSlot::Absent, None);
+				BindingLookup::NotFound { reason } => {
+					return (ImportSlot::Absent(reason), None);
 				}
 				BindingLookup::Found {
 					target,
@@ -907,13 +939,15 @@ impl<'r> ImportResolver<'r> {
 
 		let (target, reachable, lookup_chain) =
 			match self.lookup(accessor, target_namespace, key, current_item) {
-				BindingLookup::NotFound { .. } => {
-					let diagnostic = self.report_unresolved_import(
-						segment.parent,
-						segment.segment.inner,
-						source_span,
-					);
-					self.diagnostics.push(diagnostic);
+				BindingLookup::NotFound { reason } => {
+					self.unresolved_imports.push(UnresolvedImport {
+						accessor,
+						prefix: segment.parent,
+						name: segment.segment.inner,
+						span: source_span,
+						tier: Tier::Type,
+						reason,
+					});
 					return Err(());
 				}
 				BindingLookup::Found {
@@ -999,38 +1033,7 @@ impl<'r> ImportResolver<'r> {
 	/// at all has no `path` to pass here — callers handle that `None` case
 	/// themselves, since an empty path has nothing for this to walk.
 	fn format_import_path(&self, path: UsePathIndex) -> String {
-		let mut segments = Vec::new();
-		let mut current = Some(path);
-		while let Some(index) = current {
-			let segment = self.use_paths[usize::from(index)];
-			segments.push(self.strings.resolve(segment.segment.inner).unwrap());
-			current = segment.parent;
-		}
-		segments.reverse();
-		segments.join("::")
-	}
-
-	fn report_unresolved_import(
-		&self,
-		prefix: Option<UsePathIndex>,
-		name: SymbolU32,
-		span: SourceSpan,
-	) -> Diagnostic<FileId> {
-		let name = self.strings.resolve(name).unwrap();
-		let (full_path, label_message) = match prefix {
-			Some(prefix) => {
-				let prefix_text = self.format_import_path(prefix);
-				(
-					format!("{prefix_text}::{name}"),
-					format!("no `{name}` in `{prefix_text}`"),
-				)
-			}
-			None => (name.to_string(), "not found in this module".to_string()),
-		};
-		Diagnostic::error()
-			.with_code(DiagnosticCode::UnresolvedImport.code())
-			.with_message(format!("unresolved import `{full_path}`"))
-			.with_label(span.primary_label().with_message(label_message))
+		written_use_path(self.strings, self.use_paths, path)
 	}
 
 	/// The label for one frame of a reported cycle: the source path it's
@@ -1170,6 +1173,63 @@ pub(super) fn report_ambiguous_identifier(
 	diagnostic.with_note(format!(
 		"consider adding an explicit import of `{resolved_name}` to disambiguate"
 	))
+}
+
+/// Reports each `use` path segment nothing visible binds, explained as a
+/// path's own is ([`explain_not_found`]), now that every import is resolved.
+pub(super) fn report_unresolved_imports(
+	decls: &Declarations,
+	strings: &StringInterner,
+	use_paths: &[UsePathSegment],
+	unresolved: Vec<UnresolvedImport>,
+	diagnostics: &mut Vec<Diagnostic<FileId>>,
+) {
+	for import in unresolved {
+		let name = strings.resolve(import.name).unwrap();
+		let (full_path, label_message) = match import.prefix {
+			Some(prefix) => {
+				let prefix_text = written_use_path(strings, use_paths, prefix);
+				(
+					format!("{prefix_text}::{name}"),
+					format!("no `{name}` in `{prefix_text}`"),
+				)
+			}
+			None => (name.to_string(), "not found in this module".to_string()),
+		};
+		let diagnostic = Diagnostic::error()
+			.with_code(DiagnosticCode::UnresolvedImport.code())
+			.with_message(format!("unresolved import `{full_path}`"))
+			.with_label(
+				import.span.primary_label().with_message(label_message),
+			);
+		diagnostics.push(explain_not_found(
+			decls,
+			strings,
+			import.accessor,
+			import.name,
+			import.tier,
+			import.reason,
+			diagnostic,
+		));
+	}
+}
+
+/// The `::`-joined text of a `use` path, as written, from its root down to
+/// `path`: what a diagnostic names as searched.
+fn written_use_path(
+	strings: &StringInterner,
+	use_paths: &[UsePathSegment],
+	path: UsePathIndex,
+) -> String {
+	let mut segments = Vec::new();
+	let mut current = Some(path);
+	while let Some(index) = current {
+		let segment = use_paths[usize::from(index)];
+		segments.push(strings.resolve(segment.segment.inner).unwrap());
+		current = segment.parent;
+	}
+	segments.reverse();
+	segments.join("::")
 }
 
 /// A free function for the same reason `report_ambiguous_identifier` is:

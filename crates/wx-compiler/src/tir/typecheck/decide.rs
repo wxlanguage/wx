@@ -4,12 +4,12 @@
 //! exists, so its obligations are decided after every constant body is built;
 //! a function's or global's are decided right after it is built.
 
-use super::{BodyContext, StaticTarget, TypeEquality};
+use super::{BodyContext, StaticShape, StaticTarget, TypeEquality};
 use crate::diagnostics::DiagnosticCode;
 use crate::tir::body::{ExprIdx, ExprKind, ExprObligation, Obligations};
 use crate::tir::decls::ConstIdx;
 use crate::tir::literals::{
-	ExactValue, RepresentMiss, Represented, UntypedValue,
+	ExactValue, NotRepresentable, Represented, UntypedValue,
 };
 use crate::tir::numbers::DecimalFloat;
 use crate::tir::solver::RewriteMode;
@@ -124,10 +124,10 @@ impl BodyContext<'_> {
 			at,
 		) {
 			Ok(()) => return,
-			Err(RepresentMiss::Report(diagnostic)) => diagnostic,
+			Err(NotRepresentable::Report(diagnostic)) => diagnostic,
 			// `expr` has `target` as its type already: the constant's own is
 			// its kind.
-			Err(RepresentMiss::WrongKind) => self.report_type_mismatch(
+			Err(NotRepresentable::WrongKind) => self.report_type_mismatch(
 				target,
 				self.sema.constants[usize::from(constant)].ty,
 				expr,
@@ -200,7 +200,9 @@ impl BodyContext<'_> {
 		length: TypeIndex,
 	) {
 		let Some(StaticTarget {
-			length: Some(target_length),
+			shape: StaticShape::Array {
+				length: target_length,
+			},
 			..
 		}) = self.static_target(target)
 		else {

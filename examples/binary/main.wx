@@ -1,5 +1,7 @@
 // Bounded binary I/O over caller-owned memory. Cursors are stack values:
 // keep the returned `next` cursor to advance, or keep the old one to retry.
+use ptr::RawPtr;
+
 pub enum Status(pub value: u32) {
     Ok = 0,
     Insufficient = 1,
@@ -42,14 +44,14 @@ impl<M: Memory> Reader<M> {
             return Read{
                 status: Status::Insufficient,
                 next: self,
-                value: slice_from_parts(self.bytes.as_ref(), 0),
+                value: ptr::slice_from_parts(self.bytes.as_ref(), 0),
             }
         }
         local ptr = RawPtr::from_ref(self.bytes.as_ref()).add(self.at);
         Read{
             status: Status::Ok,
             next: Self{ bytes: self.bytes, at: self.at + length },
-            value: slice_from_parts(ptr.as_ref(), length),
+            value: ptr::slice_from_parts(ptr.as_ref(), length),
         }
     }
 

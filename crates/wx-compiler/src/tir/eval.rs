@@ -2014,8 +2014,8 @@ impl Semantics {
 		to
 	}
 
-	/// The memory static data of type `ty` (a shared pointer to an array or
-	/// a slice) is placed in, and the scalar its address is held as. In a
+	/// The memory static data of type `ty` (a shared pointer to an array, a
+	/// slice or a `String`) is placed in, and the scalar its address is held as. In a
 	/// memory not known yet there is nowhere to place it.
 	fn static_memory(
 		&mut self,
@@ -2045,7 +2045,7 @@ impl Semantics {
 	}
 
 	/// Stores `allocation` and pushes its address, followed by `len` for a
-	/// slice (`ty`).
+	/// slice or a `String` (`ty`), which carries its bytes' length.
 	fn push_static(
 		&mut self,
 		allocation: Allocation,
@@ -2062,8 +2062,15 @@ impl Semantics {
 			val: Val::MemoryOffset { alloc, offset: 0 },
 			scalar: width,
 		});
-		if let Type::Slice { .. } = self.types.resolve(self.static_pointee(ty))
+		let carries_length = match *self.types.resolve(self.static_pointee(ty))
 		{
+			Type::Slice { .. } => true,
+			Type::Struct { struct_index, .. } => {
+				Some(struct_index) == self.decls.intrinsics.string
+			}
+			_ => false,
+		};
+		if carries_length {
 			stack.push(match width {
 				Primitive::U32 => ConstScalar::u32(u32::try_from(len).unwrap()),
 				Primitive::U64 => ConstScalar::u64(len),

@@ -638,12 +638,16 @@ superseded by the steps above.
 
 ## State of the code (2026-11-25)
 
-- `compute_pointer_metadata` (`solver.rs`) handles only `[T]`. Structs,
-  tuples and arrays of unsized types fall into `_ => UNIT`, so
-  `heap::&Message` is a thin pointer, unlike the table in "Unsized fields".
-- `p[1][0]` on `heap::&[[u8]]` checks, and `wx build` reports E2085 "lowering
-  a slice that is a field", which misnames the case. A struct field of
-  slice type hits the same E2085.
+- `compute_pointer_metadata` (`solver.rs`) handles slices, arrays, structs
+  and tuples as in "Unsized fields" (structs, tuples and arrays since
+  2026-12-05).
+- Places through a pointer to an unsized pointee are formed when its bytes
+  have a layout over the counts (`require_pointee`, since 2026-12-05); only
+  a load of the whole needs a `StackValue`. An unsized type's layout is a
+  `Size` expression over its counts (`unsized_layout`, "Layouts are
+  expressions"). Lowering's `Address` carries the place's counts in locals,
+  a field taking its run; a field's offset and an unsized element's stride
+  are constants or arithmetic on them.
 - `size_of` is replaced inline during lowering (`lower/intrinsics.rs`) and
   cannot be evaluated in a constant (E2042). Constant evaluation computes
   layouts only to place static data (`eval.rs`, `place_static`).

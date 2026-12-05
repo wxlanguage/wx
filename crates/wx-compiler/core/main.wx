@@ -12,6 +12,21 @@ pub use intrinsics::{
     u64_extend_u32,
 };
 
+/// Pointers and the functions over them, reached as `ptr::address(p)`.
+pub mod ptr;
+use ptr::{RawPtr, slice_from_parts, slice_from_parts_mut};
+
+/// UTF-8 text.
+pub mod string;
+pub use string::String;
+
+/// Writing text and bytes.
+pub mod fmt;
+
+/// Iteration.
+pub mod iter;
+pub use iter::{DoubleEndedIterator, Iterator};
+
 pub type i8;
 pub type u8;
 pub type i16;
@@ -188,6 +203,148 @@ impl Ordering {
     }
 }
 
+/// A value of the type made from nothing else: zero, `False`, or the
+/// character U+0000.
+// NOTE: tuples, `()` and pointers have no impl. A tuple is not a type an
+// impl can be written for (`ImplTarget` has no tuple), and a pointer has no
+// address it could hold without pointing somewhere.
+pub trait Default: StackValue {
+    func default() -> Self;
+}
+
+impl Default for i8 {
+    func default() -> Self {
+        0
+    }
+}
+
+impl Default for u8 {
+    func default() -> Self {
+        0
+    }
+}
+
+impl Default for i16 {
+    func default() -> Self {
+        0
+    }
+}
+
+impl Default for u16 {
+    func default() -> Self {
+        0
+    }
+}
+
+impl Default for i32 {
+    func default() -> Self {
+        0
+    }
+}
+
+impl Default for u32 {
+    func default() -> Self {
+        0
+    }
+}
+
+impl Default for i64 {
+    func default() -> Self {
+        0
+    }
+}
+
+impl Default for u64 {
+    func default() -> Self {
+        0
+    }
+}
+
+impl Default for f32 {
+    func default() -> Self {
+        0.0
+    }
+}
+
+impl Default for f64 {
+    func default() -> Self {
+        0.0
+    }
+}
+
+impl Default for Bool {
+    func default() -> Self {
+        False
+    }
+}
+
+impl Default for Char {
+    func default() -> Self {
+        '\0'
+    }
+}
+
+/// A value of `T`, or none. `none` still holds a value, `T::default()`,
+/// since a struct holds every field; both fields are private and `unwrap`
+/// traps on none, so that value is never read.
+// NOTE: an enum with a payload (`Some(T)`, `None`) would hold no value when
+// none and need no `Default`; it replaces this struct with the same methods.
+// Until then `none` needs `T: Default`, which pointers and tuples cannot
+// meet (see `Default`), so `Option<M::&T>` has no `none`.
+pub struct Option<T: StackValue>(is_some: Bool, value: T);
+
+impl<T: StackValue> Option<T> {
+    /// The value `value`.
+    #[inline]
+    pub func some(value: T) -> Self {
+        Option{ is_some: True, value }
+    }
+
+    #[inline]
+    pub func is_some(self: Self) -> Bool {
+        self.is_some
+    }
+
+    #[inline]
+    pub func is_none(self: Self) -> Bool {
+        !self.is_some
+    }
+
+    /// The value. Traps on none.
+    #[inline]
+    pub func unwrap(self: Self) -> T {
+        if (!self.is_some) { trap() };
+        self.value
+    }
+
+    /// The value, or `fallback` on none.
+    #[inline]
+    pub func unwrap_or(self: Self, fallback: T) -> T {
+        if (self.is_some) { self.value } else { fallback }
+    }
+}
+
+impl<T: Default> Option<T> {
+    /// No value.
+    #[inline]
+    pub func none() -> Self {
+        Option{ is_some: False, value: T::default() }
+    }
+}
+
+/// The value `value`: `Option::some`, named as the variant it becomes.
+#[inline]
+pub func Some<T: StackValue>(value: T) -> Option<T> {
+    Option::some(value)
+}
+
+/// No value: `Option::none`, named as the variant it becomes.
+// NOTE: the variant will be `None`, without the call.
+#[inline]
+pub func None<T: Default>() -> Option<T> {
+    Option::none()
+}
+
 pub trait Ord: PartialOrd + Eq {
     func cmp(self: Self, other: Self) -> Ordering;
 
@@ -208,36 +365,6 @@ pub trait Ord: PartialOrd + Eq {
         if (self > max) { return max };
         self
     }
-}
-
-/// The slice of `len` values starting at `data`.
-#[inline]
-pub func slice_from_parts<Mem: Memory, T: Sized>(
-    data: Mem::&T,
-    len: Mem::Size,
-) -> Mem::&[T] {
-    transmute(data, len)
-}
-
-/// The exclusive slice of `len` values starting at `data`.
-#[inline]
-pub func slice_from_parts_mut<Mem: Memory, T: Sized>(
-    data: Mem::*T,
-    len: Mem::Size,
-) -> Mem::*[T] {
-    transmute(data, len)
-}
-
-/// The array of the one value `data` points at.
-#[inline]
-pub func array_from_ref<Mem: Memory, T: Sized>(data: Mem::&T) -> Mem::&[T; 1] {
-    transmute(data)
-}
-
-/// The exclusive array of the one value `data` points at.
-#[inline]
-pub func array_from_mut<Mem: Memory, T: Sized>(data: Mem::*T) -> Mem::*[T; 1] {
-    transmute(data)
 }
 
 /// A run of values in no memory, `[T]` or `[T; N]`, which only a pointer
@@ -1813,7 +1940,8 @@ pub typeset PointerSize:
     + PartialEq
     + PartialOrd
     + UnsignedInt
-    + StackValue
+    + Default
+    + StackValue where { Flat = Self }
     + Sized where { const SIZE: Self, const ALIGN: Self } { u32, u64 }
 
 /// How a value sits on the Wasm stack; the compiler answers it from the type's
@@ -1822,7 +1950,12 @@ pub typeset PointerSize:
 /// `Point(u32, u32)` and `(u8, u8)` are both `(i32, i32)`, `Meters(u32)` is
 /// `i32`, `()` is `()`. A type containing `!` has no value and is held as `!`,
 /// which no other type is, so `transmute` never makes one.
+///
+/// `Flat` is the value with its tuples spliced in place and `()` dropped;
+/// any other type stays whole: `((), u32, (u32, Char))` is
+/// `(u32, u32, Char)`. It is held as the value is.
 pub trait StackValue {
+    type Flat: StackValue where { Repr = Self::Repr };
     type Repr;
 }
 
@@ -1836,53 +1969,6 @@ pub trait Sized {
 
 /// The types of a single Wasm value.
 pub typeset StackScalar { i32, i64, f32, f64, funcref }
-
-/// Every pointer type, `M::&T` and `M::*T`; the compiler answers it from the
-/// pointer's structure. `Metadata` is what the pointer carries beside its
-/// address, each count a `Memory::Size`: `()` for a pointer to a value or an
-/// array, the length for a pointer to a slice.
-pub trait Pointer:
-    + Sized
-    + StackValue where {
-        Repr = <(Self::Memory::Size, Self::Metadata) as StackValue>::Repr,
-    } {
-    type Memory: Memory;
-    type Pointee;
-    type Metadata: StackValue;
-}
-
-/// The pointer of type `P` at `address`, carrying `metadata` beside it.
-#[inline]
-pub func from_raw_parts<P: Pointer>(
-    address: P::Memory::Size,
-    metadata: P::Metadata,
-) -> P {
-    transmute(address, metadata)
-}
-
-#[inline]
-pub func into_raw_parts<P: Pointer>(pointer: P) -> (
-    P::Memory::Size,
-    P::Metadata,
-) {
-    transmute(pointer)
-}
-
-/// What `pointer` carries beside its address: a slice's length, or `()`.
-#[inline]
-pub func metadata<P: Pointer>(pointer: P) -> P::Metadata {
-    local (_, metadata) =
-        transmute::<P, (P::Memory::Size, P::Metadata)>(pointer);
-    metadata
-}
-
-/// Where `pointer` points: its address in its memory.
-#[inline]
-pub func address<P: Pointer>(pointer: P) -> P::Memory::Size {
-    local (address, _) =
-        transmute::<P, (P::Memory::Size, P::Metadata)>(pointer);
-    address
-}
 
 pub trait Global: StackValue + Sized {
     type Value: StackValue where { Repr: StackScalar };
@@ -2015,77 +2101,6 @@ pub trait Allocator {
     }
 }
 
-pub struct RawPtr<Mem: Memory, T>(addr: Mem::Size);
-
-impl<Mem: Memory, T> RawPtr<Mem, T> {
-    #[inline]
-    pub func addr(self: Self) -> Mem::Size {
-        self.addr
-    }
-
-    #[inline]
-    pub func null() -> Self {
-        Self{ addr: 0 }
-    }
-
-    #[inline]
-    pub func from_addr(addr: Mem::Size) -> Self {
-        Self{ addr }
-    }
-
-    #[inline]
-    pub func is_null(self: Self) -> Bool {
-        self.addr == 0
-    }
-
-    #[inline]
-    pub func cast<U>(self: Self) -> RawPtr<Mem, U> {
-        RawPtr{ addr: self.addr }
-    }
-
-    /// Rounds `addr` up to the next multiple of `align`.
-    /// **`align` must be a power of two.**
-    #[inline]
-    pub func align_up(self: Self, align: Mem::Size) -> Self {
-        Self{ addr: (self.addr + align - 1) & ^(align - 1) }
-    }
-}
-
-/// What needs `T`'s pointers thin: an address and nothing else.
-impl<Mem: Memory, T: Sized> RawPtr<Mem, T> {
-    #[inline]
-    pub func from_ref(ref: Mem::&T) -> Self {
-        Self{ addr: transmute(ref) }
-    }
-
-    #[inline]
-    pub func from_ptr(ptr: Mem::*T) -> Self {
-        Self{ addr: transmute(ptr) }
-    }
-
-    #[inline]
-    pub func as_ref(self: Self) -> Mem::&T {
-        transmute(self.addr)
-    }
-
-    #[inline]
-    pub func as_ptr(self: Self) -> Mem::*T {
-        transmute(self.addr)
-    }
-}
-
-impl<Mem: Memory, T: Sized where { const SIZE: Mem::Size }> RawPtr<Mem, T> {
-    #[inline]
-    pub func sub(self: Self, count: Mem::Size) -> Self {
-        Self{ addr: self.addr - count * T::SIZE }
-    }
-
-    #[inline]
-    pub func add(self: Self, count: Mem::Size) -> Self {
-        Self{ addr: self.addr + count * T::SIZE }
-    }
-}
-
 const ASCII_CASE_MASK: u32 = 0b0010_0000;
 
 impl Char {
@@ -2115,6 +2130,15 @@ impl Char {
     #[inline]
     pub func is_ascii(self: Self) -> Bool {
         self.value <= 0x7F
+    }
+
+    /// The number of bytes `self` takes in UTF-8.
+    #[inline]
+    pub func len_utf8(self: Self) -> u32 {
+        if (self.value < 0x80) { return 1 };
+        if (self.value < 0x800) { return 2 };
+        if (self.value < 0x10000) { return 3 };
+        4
     }
 
     #[inline]

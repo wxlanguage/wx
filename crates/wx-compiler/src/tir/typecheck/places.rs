@@ -99,7 +99,7 @@ impl BodyBuilder<'_, '_> {
 				memory,
 				ownership,
 			} => {
-				let to = self.require_sized(to, span);
+				let to = self.require_pointee(to, memory, span);
 				if to == TypeIndex::ERROR {
 					return Operand::Value(self.body.push(
 						ExprKind::Error,
@@ -176,7 +176,7 @@ impl BodyBuilder<'_, '_> {
 			ownership,
 		} = *self.sema.types.resolve(object_ty)
 		{
-			let to = self.require_sized(to, span);
+			let to = self.require_pointee(to, memory, span);
 			if to == TypeIndex::ERROR {
 				return Operand::Value(self.body.push(
 					ExprKind::Error,
@@ -443,10 +443,17 @@ impl BodyBuilder<'_, '_> {
 		}
 	}
 
-	/// `ty`, dereferenced through a pointer at `span`: itself when it is
-	/// `Sized` (or a slice or array, which indexing steps into), else `ERROR`,
-	/// reported.
-	fn require_sized(&mut self, ty: TypeIndex, span: TextSpan) -> TypeIndex {
+	/// `ty`, dereferenced through a pointer into `memory` at `span`: itself
+	/// when its bytes have a layout, which a `Sized` type has and an unsized
+	/// one has over the counts the pointer carries (a slice or an array,
+	/// which indexing steps into, or a struct holding one), else `ERROR`,
+	/// reported. Only a load needs the value itself to be one.
+	fn require_pointee(
+		&mut self,
+		ty: TypeIndex,
+		memory: TypeIndex,
+		span: TextSpan,
+	) -> TypeIndex {
 		if ty == TypeIndex::ERROR {
 			return ty;
 		}
@@ -458,11 +465,7 @@ impl BodyBuilder<'_, '_> {
 			return ty;
 		}
 		let site = SourceSpan::new(self.scope.file_id, span);
-		match self.sema.is_sized(
-			self.builder.strings,
-			self.assumption_env,
-			normalized,
-		) {
+		match self.has_layout(normalized, memory) {
 			Ok(true) => return ty,
 			Ok(false) => {
 				let found = self
@@ -497,6 +500,26 @@ impl BodyBuilder<'_, '_> {
 			}
 		}
 		TypeIndex::ERROR
+	}
+
+	/// Whether `ty`'s bytes have a layout through a pointer into `memory`:
+	/// it is `Sized`, or the pointer carries counts.
+	fn has_layout(
+		&mut self,
+		ty: TypeIndex,
+		memory: TypeIndex,
+	) -> Result<bool, SolverError> {
+		let strings = &*self.builder.strings;
+		if self.sema.is_sized(strings, self.assumption_env, ty)? {
+			return Ok(true);
+		}
+		let metadata = self.sema.pointer_metadata(
+			strings,
+			self.assumption_env,
+			ty,
+			memory,
+		)?;
+		Ok(metadata.is_some_and(|metadata| metadata != TypeIndex::UNIT))
 	}
 
 	/// `ty`, made at `span` as a value: itself when it is a `StackValue`, else

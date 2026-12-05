@@ -13,6 +13,9 @@ Linked changes:
    `T: Array where { const LEN: u8 }`.
 5. Array and string literals are arrays (`[const_int; 3]`, `[u8; 5]`),
    placed in a memory when coerced to a pointer; `{array}` and `{string}` go.
+   A string literal can also become a shared pointer to core's `String`
+   (`M::&String`), since its contents are always UTF-8: no escape writes a
+   lone byte (added 2026-12-05).
 6. `Sized`, a compiler-answered trait with untyped `SIZE` and `ALIGN`: a
    type's layout in linear memory. It replaces `size_of`/`align_of`, and
    `Array::SIZE` becomes `Array::LEN`.
@@ -318,7 +321,7 @@ field that makes it so.
 
 ```wx
 struct Message(header: u32, payload: [u8], checksum: [u8]);
-// metadata (count, count): payload's length, checksum's length
+// metadata ((), count, count): payload's length, checksum's length
 
 struct Image(pixels: [[u8]], palette: [u32]);
 // metadata ((count, count), count)
@@ -347,27 +350,35 @@ fn pointer_metadata(
 |---|---|
 | a `Sized` type | `()` |
 | `[T]` | `(size, metadata(T))` |
-| a struct, a tuple | the tuple of its fields' metadata in declaration order, `()` skipped |
+| `[T; N]` | `metadata(T)` |
+| a struct, a tuple | one part per field in declaration order, `()` for a sized one; all `()` is `()` |
 | an abstract type not assumed `Sized`, or a type holding one (`Wrap<T>`) | `None` |
 
-Interning does the collapsing: an empty tuple is `UNIT` and a tuple of one
-is its element, so `[u8]` gives `(Size, ())`, which is `Size`. Skipping `()`
-fields inside a longer tuple is explicit. In `heap` (`Size = u32`):
+A slice whose element is `Sized` gives `Size` alone, and interning makes a
+tuple of one its element, so `String(bytes: [u8])` gives `Size` as `[u8]`
+does. A struct keeps a `()` part for each sized field (decided 2026-12-05,
+replacing skipping them): a field's part then stays where it is whatever
+another field's type is, so in `Tagged<T>(value: T, name: [u8])` `name`'s
+metadata is part 1 even while `T`'s is unknown. Code that wants the counts
+without the `()`s reads `<P::Metadata as StackValue>::Flat`
+(`((), u32, u32)` flattens to `(u32, u32)`), which is held as the metadata
+is. In `heap` (`Size = u32`):
 
 | Pointee | Metadata |
 |---|---|
 | `u32`, `[u8; 4]` | `()` |
 | `[u8]` | `u32` |
 | `[[f32]]` | `(u32, u32)`: rows, columns |
-| `Message(header: u32, payload: [u8], checksum: [u8])` | `(u32, u32)` |
+| `Message(header: u32, payload: [u8], checksum: [u8])` | `((), u32, u32)` |
 | `Image(pixels: [[u8]], palette: [u32])` | `((u32, u32), u32)` |
 
 and in an abstract memory each `u32` is `M::Size`. A slice of slices is
 rectangular: every element shares the one inner metadata.
 
 - A pointer's representation is its address, then
-  `push_stack_elements(metadata)`, which already flattens nested tuples;
-  `push_stack_elements`, `layout.rs`'s pointer piece and `eval.rs` read it
+  the metadata's elements, nested tuples flattened (`push_opened_elements`
+  in `solver.rs`); the representation, `layout.rs`'s pointer piece and
+  `eval.rs` read it
   (`pointer_metadata`; `is_fat_pointee` is gone).
 - A layout's `Count(i)` (see "Layouts are expressions") is the i-th element
   of the flattened metadata, the order the representation uses.
@@ -795,6 +806,22 @@ are the same expressions (see "Unsized fields"), and MIR lowers the ones
 that read a count to arithmetic on the metadata the pointer carries. A type
 with no layout (a reference, an abstract type of unknown shape) is no
 expression at all.
+Implemented on 2026-12-05 for unsized types only (`layout.rs`): a `Sized`
+type keeps its numeric `Layout`, and an unsized one has an `UnsizedLayout`,
+a size and field offsets as interned `Size` nodes over its own counts, an
+alignment and its count, cached per concrete type. Decided with it:
+
+- Two representations, so every reader of a sized layout stays numeric; one
+  may replace both later if it costs the same.
+- Unsized fields are placed in declaration order after the sized ones, which
+  `placement` orders as for a sized aggregate; sorting them may come later.
+- A part's counts are its own: embedding its size shifts its `Count`s to
+  where its run starts in the whole's.
+- Nodes fold as they are built, including an `AlignUp` the expression already
+  guarantees, so `[u32]` tails emit no masking.
+- Lowering emits the arithmetic unchecked: an overflowing size wraps, until
+  build profiles add traps.
+
 - Not on a pointer type: `M::&T` for a `T` not `Sized` is well-formed, as in
   Rust, or every trait with a `self: M::&Self` method (`Allocator`) would need
   `Sized` as a supertrait. If a useless `heap::&funcref` should be refused,

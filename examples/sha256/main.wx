@@ -7,6 +7,8 @@
 // so a host cannot observe or corrupt it. Static data (the round constants) is
 // placed first; the working area starts at `scratch::DATA_END`. A streaming
 // hasher keeps its partial block in a buffer the caller supplies.
+use ptr::RawPtr;
+
 #[memory_limits{ min_pages: 1, max_pages: 1 }]
 memory scratch: u32;
 
@@ -107,13 +109,13 @@ func base() -> u32 {
 #[inline]
 func at_u8(offset: u32, len: u32) -> scratch::*[u8] {
     local ptr = RawPtr::<scratch, u8>::from_addr(base() + offset);
-    slice_from_parts_mut(ptr.as_ptr(), len)
+    ptr::slice_from_parts_mut(ptr.as_ptr(), len)
 }
 
 #[inline]
 func at_u32(offset: u32, len: u32) -> scratch::*[u32] {
     local ptr = RawPtr::<scratch, u32>::from_addr(base() + offset);
-    slice_from_parts_mut(ptr.as_ptr(), len)
+    ptr::slice_from_parts_mut(ptr.as_ptr(), len)
 }
 
 /// Views the 64 bytes at `ptr` as the block buffer `Sha256::new` expects.
@@ -284,7 +286,7 @@ impl<Buf: Memory where { Size: SizeExt }> Sha256<Buf> {
             if (state.buffered == 64) {
                 state = compress(
                     state,
-                    slice_from_parts(chunk[0].&, Buf::Size::from_u32(64)),
+                    ptr::slice_from_parts(chunk[0].&, Buf::Size::from_u32(64)),
                 );
                 state.buffered = 0;
             }
@@ -293,7 +295,8 @@ impl<Buf: Memory where { Size: SizeExt }> Sha256<Buf> {
         // Every full chunk can be hashed in place, without a copy.
         loop {
             if (len - pos < M::Size::from_u32(64)) { break };
-            local next = slice_from_parts(data[pos].&, M::Size::from_u32(64));
+            local next =
+                ptr::slice_from_parts(data[pos].&, M::Size::from_u32(64));
             state = compress(state, next);
             pos += M::Size::from_u32(64);
         }
@@ -328,7 +331,7 @@ impl<Buf: Memory where { Size: SizeExt }> Sha256<Buf> {
             store64_in_chunk(chunk, 56, state.total * 8);
             state = compress(
                 state,
-                slice_from_parts(chunk[0].&, Buf::Size::from_u32(64)),
+                ptr::slice_from_parts(chunk[0].&, Buf::Size::from_u32(64)),
             );
         } else {
             loop (at = n + 1) {
@@ -338,7 +341,7 @@ impl<Buf: Memory where { Size: SizeExt }> Sha256<Buf> {
             }
             state = compress(
                 state,
-                slice_from_parts(chunk[0].&, Buf::Size::from_u32(64)),
+                ptr::slice_from_parts(chunk[0].&, Buf::Size::from_u32(64)),
             );
             loop (i: u32 = 0) {
                 if (i == 56) { break };
@@ -348,7 +351,7 @@ impl<Buf: Memory where { Size: SizeExt }> Sha256<Buf> {
             store64_in_chunk(chunk, 56, state.total * 8);
             state = compress(
                 state,
-                slice_from_parts(chunk[0].&, Buf::Size::from_u32(64)),
+                ptr::slice_from_parts(chunk[0].&, Buf::Size::from_u32(64)),
             );
         }
         Digest(
@@ -504,7 +507,7 @@ pub func hmac_parts<
     if (key.len() > Key::Size::from_u32(64)) {
         local long = at_u8(DIGEST_OFFSET, 32);
         Sha256::<scratch>::new(scratch_buffer()).update(key).finish(long);
-        copy(slice_from_parts(long[0].&, 32), chunk);
+        copy(ptr::slice_from_parts(long[0].&, 32), chunk);
     } else {
         copy(key, chunk);
     }
@@ -515,7 +518,7 @@ pub func hmac_parts<
         continue i + 1;
     }
     local inner = Sha256::<scratch>::new(scratch_buffer())
-        .update(slice_from_parts(chunk[0].&, 64))
+        .update(ptr::slice_from_parts(chunk[0].&, 64))
         .update(first)
         .update(second);
 
@@ -530,8 +533,8 @@ pub func hmac_parts<
         continue i + 1;
     }
     Sha256::<scratch>::new(scratch_buffer())
-        .update(slice_from_parts(chunk[0].&, 64))
-        .update(slice_from_parts(digest_bytes[0].&, 32))
+        .update(ptr::slice_from_parts(chunk[0].&, 64))
+        .update(ptr::slice_from_parts(digest_bytes[0].&, 32))
         .finish(out)
 }
 
@@ -548,15 +551,15 @@ pub func pbkdf2_sha256<
     loop (chunk: u32 = 1, written: u32 = 0) {
         if (written >= out.len().as_u32()) { break };
         store32(index, 0, chunk);
-        hmac_parts(password, salt, slice_from_parts(index[0].&, 4), u);
-        copy(slice_from_parts(u[0].&, 32), t);
+        hmac_parts(password, salt, ptr::slice_from_parts(index[0].&, 4), u);
+        copy(ptr::slice_from_parts(u[0].&, 32), t);
 
         loop (j: u32 = 1) {
             if (j == iterations) { break };
             // In place: HMAC consumes `u` before writing the next one.
             hmac_parts(
                 password,
-                slice_from_parts(u[0].&, 32),
+                ptr::slice_from_parts(u[0].&, 32),
                 []: scratch::&[u8],
                 u,
             );
@@ -617,16 +620,22 @@ memory wide: u64;
 /// Writes the 32-byte SHA-256 of `heap[addr .. addr + len]` at `heap[out]`.
 func hash(addr: u32, len: u32, out: u32) {
     sha256(
-        slice_from_parts(transmute::<u32, heap::&u8>(addr), len),
-        slice_from_parts_mut(transmute::<u32, heap::*u8>(out), 32),
+        ptr::slice_from_parts(transmute::<u32, heap::&u8>(addr), len),
+        ptr::slice_from_parts_mut(transmute::<u32, heap::*u8>(out), 32),
     )
 }
 
 /// Hashes a slice of the 64-bit `wide` memory; addresses are Wasm `i64`s.
 func hash_wide(addr: u64, len: u64, out: u64) {
     sha256(
-        slice_from_parts(RawPtr::<wide, u8>::from_addr(addr).as_ref(), len),
-        slice_from_parts_mut(RawPtr::<wide, u8>::from_addr(out).as_ptr(), 32),
+        ptr::slice_from_parts(
+            RawPtr::<wide, u8>::from_addr(addr).as_ref(),
+            len,
+        ),
+        ptr::slice_from_parts_mut(
+            RawPtr::<wide, u8>::from_addr(out).as_ptr(),
+            32,
+        ),
     )
 }
 
@@ -634,17 +643,20 @@ func hash_wide(addr: u64, len: u64, out: u64) {
 /// `heap`, showing that source and destination need not be the same memory.
 func hash_cross(addr: u64, len: u64, out: u32) {
     sha256(
-        slice_from_parts(RawPtr::<wide, u8>::from_addr(addr).as_ref(), len),
-        slice_from_parts_mut(transmute::<u32, heap::*u8>(out), 32),
+        ptr::slice_from_parts(
+            RawPtr::<wide, u8>::from_addr(addr).as_ref(),
+            len,
+        ),
+        ptr::slice_from_parts_mut(transmute::<u32, heap::*u8>(out), 32),
     )
 }
 
 /// Writes the 32-byte HMAC-SHA-256 of a key and message in `heap` at `out`.
 func hmac(key_addr: u32, key_len: u32, msg_addr: u32, msg_len: u32, out: u32) {
     hmac_sha256(
-        slice_from_parts(transmute::<u32, heap::&u8>(key_addr), key_len),
-        slice_from_parts(transmute::<u32, heap::&u8>(msg_addr), msg_len),
-        slice_from_parts_mut(transmute::<u32, heap::*u8>(out), 32),
+        ptr::slice_from_parts(transmute::<u32, heap::&u8>(key_addr), key_len),
+        ptr::slice_from_parts(transmute::<u32, heap::&u8>(msg_addr), msg_len),
+        ptr::slice_from_parts_mut(transmute::<u32, heap::*u8>(out), 32),
     )
 }
 
@@ -659,18 +671,18 @@ func pbkdf2(
     out_len: u32,
 ) {
     pbkdf2_sha256(
-        slice_from_parts(transmute::<u32, heap::&u8>(pass_addr), pass_len),
-        slice_from_parts(transmute::<u32, heap::&u8>(salt_addr), salt_len),
+        ptr::slice_from_parts(transmute::<u32, heap::&u8>(pass_addr), pass_len),
+        ptr::slice_from_parts(transmute::<u32, heap::&u8>(salt_addr), salt_len),
         iterations,
-        slice_from_parts_mut(transmute::<u32, heap::*u8>(out), out_len),
+        ptr::slice_from_parts_mut(transmute::<u32, heap::*u8>(out), out_len),
     )
 }
 
 /// Compares two byte runs in `heap` without an early exit on contents.
 func bytes_eq(a: u32, a_len: u32, b: u32, b_len: u32) -> Bool {
     constant_time_eq(
-        slice_from_parts(transmute::<u32, heap::&u8>(a), a_len),
-        slice_from_parts(transmute::<u32, heap::&u8>(b), b_len),
+        ptr::slice_from_parts(transmute::<u32, heap::&u8>(a), a_len),
+        ptr::slice_from_parts(transmute::<u32, heap::&u8>(b), b_len),
     )
 }
 

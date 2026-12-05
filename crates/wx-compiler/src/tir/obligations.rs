@@ -20,7 +20,9 @@ use string_interner::symbol::SymbolU32;
 use super::clauses::{AssumptionEnvIdx, PublishedClauses};
 use super::decls::{AliasIdx, BindingKey, ConstIdx, TraitIdx};
 use super::eval::{EvaluatedConst, ResolvedConstant};
-use super::literals::{ExactValue, RepresentMiss, Represented, UntypedValue};
+use super::literals::{
+	ExactValue, NotRepresentable, Represented, UntypedValue,
+};
 use super::members::report_type_does_not_implement_trait;
 use super::signatures::Semantics;
 use super::solver::{
@@ -573,11 +575,11 @@ impl Semantics {
 			reference,
 		) {
 			Ok(()) => Ok(()),
-			Err(RepresentMiss::Report(diagnostic)) => {
+			Err(NotRepresentable::Report(diagnostic)) => {
 				self.diagnostics.push(diagnostic);
 				Err(SolverError::Poisoned)
 			}
-			Err(RepresentMiss::WrongKind) => {
+			Err(NotRepresentable::WrongKind) => {
 				unreachable!("a length's size is an integer type")
 			}
 		}
@@ -1036,11 +1038,11 @@ impl Semantics {
 				reference,
 			) {
 				Ok(()) => Ok(()),
-				Err(RepresentMiss::Report(diagnostic)) => {
+				Err(NotRepresentable::Report(diagnostic)) => {
 					self.diagnostics.push(diagnostic);
 					Err(SolverError::Poisoned)
 				}
-				Err(RepresentMiss::WrongKind) => {
+				Err(NotRepresentable::WrongKind) => {
 					unreachable!("a constant parameter's type is an integer")
 				}
 			};

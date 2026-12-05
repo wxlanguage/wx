@@ -22,7 +22,7 @@
 //      the union compiles to instead of the union itself: a tag field
 //      followed by a payload field typed as the *largest* variant, with
 //      every other (smaller) variant read by reinterpreting the payload
-//      field's address (`address(u.clock.&)`) as a pointer to that variant
+//      field's address (`ptr::address(u.clock.&)`) as a pointer to that variant
 //      (`RawPtr::from_addr`) — valid because union members always share the
 //      payload's base address. See `SubscriptionU` below.
 //
@@ -42,6 +42,8 @@
 // natural C-style alignment padding, rather than wx's default
 // alignment-sorted layout) so that a WASI host writing raw struct bytes
 // through a pointer lines up with the fields wx code reads back.
+
+use ptr::RawPtr;
 
 package "alloc" as alloc;
 
@@ -342,7 +344,7 @@ struct SubscriptionU(tag: Eventtype, clock: SubscriptionClock);
 func subscription_u_as_fd_readwrite(
     u: heap::*SubscriptionU,
 ) -> heap::*SubscriptionFdReadwrite {
-    RawPtr::<heap, SubscriptionFdReadwrite>::from_addr(address(u.clock.&))
+    RawPtr::<heap, SubscriptionFdReadwrite>::from_addr(ptr::address(u.clock.&))
         .as_ptr()
 }
 
@@ -670,7 +672,7 @@ func write_decimal(fd: Fd, value: u32) {
         if (rest == 0) { break i };
         (i, rest)
     };
-    write_all(fd, slice_from_parts(buf[i].&, 10 - i));
+    write_all(fd, ptr::slice_from_parts(buf[i].&, 10 - i));
 }
 
 func main() {

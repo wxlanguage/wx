@@ -47,9 +47,9 @@ use super::clauses::{
 use super::decls::{
 	AliasIdx, AstEntry, AstNodeRef, BindingKey, BindingTarget, ConstIdx,
 	DeclKind, Declarations, Declared, EnumIdx, FunctionIdx, GlobalIdx,
-	InherentImplIdx, ItemLoc, MemberKind, MemberOwner, MemoryIdx,
-	NamespaceOwner, PackageInstanceIdx, PackageParamIdx, Scope, SignatureQuery,
-	StructIdx, Tier, TraitIdx, TraitImplIdx, TypesetIdx,
+	InherentImplIdx, ItemLoc, ItemPath, MemberKind, MemberOwner, MemoryIdx,
+	PackageInstanceIdx, PackageParamIdx, Scope, SignatureQuery, StructIdx,
+	Tier, TraitIdx, TraitImplIdx, TypesetIdx,
 };
 use super::impls::{ImplDispatch, ImplTarget};
 use super::imports::report_private_identifier;
@@ -236,19 +236,6 @@ pub struct ConstantSignature {
 	/// The type scope the constant is declared in, where its type and
 	/// initializer are read.
 	pub generic_params: GenericFrameIdx,
-}
-
-/// How an item is reached from its package's root: the declarations passed
-/// through, outermost first, the item itself last ([`Semantics::item_path`]).
-/// Each step is a row with a name of its own (a module, an import block, an
-/// enum, a trait, a type, or the item). A package has no name of its own,
-/// only the key each dependent gives it, so naming it is left to whoever
-/// displays the path.
-#[derive(Clone, PartialEq, Eq)]
-#[cfg_attr(any(debug_assertions, test), derive(Debug))]
-pub struct ItemPath {
-	pub package: PackageId,
-	pub steps: Vec<ItemLoc>,
 }
 
 /// The resolved header of `impl<...> Target { ... }`. Member signatures are
@@ -843,10 +830,11 @@ impl Semantics {
 	/// scope its trait or impl is written in, which is not the way to it.
 	pub fn item_path(&self, item: ItemLoc) -> Option<ItemPath> {
 		let decls = &self.decls;
-		let mut steps = vec![item];
-		let mut current = item;
+		// The members passed through, innermost first, down to the
+		// declaration a namespace holds.
+		let mut members = vec![item];
 		loop {
-			current = match self.member_owner(current) {
+			let owner = match self.member_owner(*members.last().unwrap()) {
 				MemberOwner::Trait(index) => {
 					decls.traits[usize::from(index)].loc
 				}
@@ -856,26 +844,13 @@ impl Semantics {
 				MemberOwner::TraitImpl(index) => {
 					self.trait_impl_target(index)?
 				}
-				MemberOwner::Free => {
-					match decls.namespaces.owner(current.namespace) {
-						NamespaceOwner::Package(package) => {
-							steps.reverse();
-							return Some(ItemPath { package, steps });
-						}
-						NamespaceOwner::Module(index) => {
-							decls.modules[usize::from(index)].loc
-						}
-						NamespaceOwner::Enum(index) => {
-							decls.enums[usize::from(index)].loc
-						}
-						NamespaceOwner::Import(index) => {
-							decls.imports[usize::from(index)].loc
-						}
-					}
-				}
+				MemberOwner::Free => break,
 			};
-			steps.push(current);
+			members.push(owner);
 		}
+		let mut path = decls.declared_path(members.pop().unwrap());
+		path.steps.extend(members.into_iter().rev());
+		Some(path)
 	}
 
 	pub(super) fn new(
@@ -1852,7 +1827,7 @@ fn report_pointer_without_memory(
 		.with_message("missing memory in pointer type")
 		.with_label(SourceSpan::new(file_id, span).primary_label())
 		.with_note(format!(
-			"help: write the memory before the pointer, like `heap::{written}`"
+			"write the memory before the pointer, like `heap::{written}`"
 		))
 }
 
@@ -20307,9 +20282,12 @@ pub(super) mod tests {
 				type funcref;
 				enum Bool(value: u8) { False = 0, True = 1 }
 				struct Char(value: u32);
-				trait StackValue { type Repr; }
+				trait StackValue {
+					type Flat: StackValue where { Repr = Self::Repr };
+					type Repr;
+				}
 				typeset StackScalar { i32, i64, f32, f64, funcref }
-				typeset PointerSize: StackValue { u32 }
+				typeset PointerSize: StackValue where { Flat = Self } { u32 }
 				trait Memory { type Size: PointerSize; }
 				trait Pointer: StackValue {
 					type Memory: Memory;
@@ -20323,9 +20301,88 @@ pub(super) mod tests {
 					U: StackValue where { Repr = T::Repr },
 				>(value: T) -> U;
 				struct Is<X: StackValue where { Repr = R }, R>();
+				struct IsFlat<X: StackValue where { Flat = F }, F>();
 				struct Needs<X: StackValue>();
 			"}
 			)
+		}
+
+		#[test]
+		fn a_flat_type_splices_tuples_and_keeps_other_types_whole() {
+			let source = with_stack_value(indoc! {"
+				struct Point(x: u32, y: u32);
+				struct S(x: !);
+				func f(
+					a: IsFlat<u32, u32>,
+					b: IsFlat<(), ()>,
+					c: IsFlat<((), u32, (u32, Char)), (u32, u32, Char)>,
+					d: IsFlat<((u32, u32), u32), (u32, u32, u32)>,
+					e: IsFlat<(Point, ((), ())), Point>,
+					f: IsFlat<(u32, ((), !)), (u32, !)>,
+					g: IsFlat<(u32, S), (u32, S)>,
+					h: IsFlat<heap::&[u8], heap::&[u8]>,
+					i: IsFlat<(<heap as Memory>::Size, ()), u32>,
+				) {}
+			"});
+			let case = TestCase::checked_core(&source);
+			case.diagnostics().assert_none();
+		}
+
+		#[test]
+		fn a_flat_type_is_held_as_the_value() {
+			let source = with_stack_value(indoc! {"
+				func into<T: StackValue>(x: T) -> T::Flat { transmute(x) }
+				func from<T: StackValue>(x: T::Flat) -> T { transmute(x) }
+				func nested(x: ((), u32, (u32, u64))) -> (u32, u32, u64) {
+					into(x)
+				}
+			"});
+			let case = TestCase::checked_core(&source);
+			case.diagnostics().assert_none();
+		}
+
+		/// An abstract part flattens whole only when a bound says it is its own
+		/// flat type, as `PointerSize` does; otherwise it may be a tuple.
+		#[test]
+		fn an_abstract_part_flattens_by_its_bounds() {
+			let source = with_stack_value(indoc! {"
+				func size<M: Memory>(
+					a: IsFlat<(M::Size, ((), M::Size)), (M::Size, M::Size)>,
+				) {}
+				func unknown<T: StackValue>(
+					a: IsFlat<(T, (u32, u32)), <(T, u32, u32) as StackValue>::Flat>,
+				) {}
+				func fixed<
+					T: StackValue where { Flat = (u32, u64), Repr = (i32, i64) },
+				>(a: IsFlat<((), T, u32), (u32, u64, u32)>) {}
+			"});
+			let case = TestCase::checked_core(&source);
+			case.diagnostics().assert_none();
+		}
+
+		/// `Flat` is held as `Self`, so a bound stating another flat type
+		/// contradicts `Self`'s `Repr`.
+		#[test]
+		fn a_flat_type_must_be_held_as_the_value() {
+			let source = with_stack_value(indoc! {"
+				func f<T: StackValue where { Flat = (u32, u64) }>() {}
+			"});
+			let case = TestCase::checked_core(&source);
+			case.diagnostics()
+				.assert_codes(&[DiagnosticCode::AssocTypeEqualityMismatch]);
+		}
+
+		#[test]
+		fn only_a_stack_value_has_a_flat_type() {
+			let source = with_stack_value(indoc! {"
+				struct HasFlat<X: StackValue where { Flat: StackValue }>();
+				func f<T>(a: HasFlat<(u32, [u8])>, b: HasFlat<(T, u32)>) {}
+			"});
+			let case = TestCase::checked_core(&source);
+			case.diagnostics().assert_codes(&[
+				DiagnosticCode::TraitBoundViolation,
+				DiagnosticCode::TraitBoundViolation,
+			]);
 		}
 
 		#[test]

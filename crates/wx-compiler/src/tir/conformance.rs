@@ -1252,7 +1252,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				);
 			if sema.types.is_param_or_projection(field_types[at]) {
 				diagnostic = diagnostic.with_note(format!(
-					"help: require it on the impl: `{field_ty}: Eq`"
+					"require it on the impl: `{field_ty}: Eq`"
 				));
 			}
 			sema.diagnostics.push(diagnostic);
@@ -1847,7 +1847,7 @@ mod tests {
 		);
 		assert_eq!(
 			case.sema.diagnostics[1].notes,
-			["help: require it on the impl: `T: Eq`"]
+			["require it on the impl: `T: Eq`"]
 		);
 	}
 

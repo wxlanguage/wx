@@ -13,6 +13,7 @@ const wx = process.env.WX || join(root, "target/debug/wx");
 const source = `
 import "host" as host { memory heap: u32; }
 use host::heap;
+use ptr::RawPtr;
 package "wasi" as wasi { M = heap }
 
 // Host-reserved cells, disjoint from the tested payload/storage regions.

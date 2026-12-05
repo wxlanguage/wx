@@ -121,7 +121,10 @@ func main() {
     if (wasi::fd_read(read_fd, io_vecs, nread) != Errno::Success) { trap() };
     if (wasi::fd_close(read_fd) != Errno::Success) { trap() };
 
-    write_all(FileDescriptor::Stdout, slice_from_parts(buf.as_ref(), nread.*));
+    write_all(
+        FileDescriptor::Stdout,
+        ptr::slice_from_parts(buf.as_ref(), nread.*),
+    );
 }
 
 export {

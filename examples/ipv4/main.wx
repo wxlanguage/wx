@@ -70,7 +70,7 @@ func format<M: Memory>(address: u32, output: M::*[u8; 15]) -> M::&[u8] {
         output[count] = transmute::<u32, u8>(octet % 10 + '0');
         (part + 1, count + 1)
     };
-    slice_from_parts(output.as_ref(), count)
+    ptr::slice_from_parts(output.as_ref(), count)
 }
 
 func format_bytes(value: u32, address: u32) -> u32 {

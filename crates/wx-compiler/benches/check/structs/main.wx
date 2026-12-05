@@ -159,7 +159,7 @@ func classify(c: Cell) -> u32 {
     }
 }
 
-func store<T: StackValue>(p: Ptr<T>, value: T) -> T {
+func store<T: StackValue + Sized>(p: Ptr<T>, value: T) -> T {
     p.at.* = value;
     p.at.*
 }

@@ -34,8 +34,8 @@
 //! resolved by codegen once the data is laid out. Indexing and the calls the
 //! compiler implements (`notes/static-data.md`) are lowered. Function
 //! references (`call_ref`, function types), constants of function or vector
-//! type, a slice that is a field (an unsized tail) and float constant patterns
-//! (floats have no total equality) are not lowered yet. Every other checked form is reported as
+//! type and float constant patterns (floats have no total equality) are not
+//! lowered yet. Every other checked form is reported as
 //! `UnsupportedExpression`; no unsupported form becomes `Noop` and no
 //! unsupported form disappears from the output.
 
@@ -4595,6 +4595,731 @@ mod tests {
 			assert_eq!(bytes[72..80], 2i64.to_le_bytes());
 			assert_eq!(bytes[80], 3);
 		});
+	}
+
+	/// A place through a pointer to an unsized struct takes the pointer's
+	/// counts: its sized fields first at constant offsets, then the slice,
+	/// whose length is the field's count, indexed and addressed.
+	#[test]
+	fn places_through_an_unsized_struct_reach_its_fields() {
+		let source = r#"
+			#[memory_limits{ min_pages: 1 }]
+			memory heap: u32;
+			struct Text(bytes: [u8]);
+			impl Text {
+				func as_bytes<M: Memory>(self: M::&Self) -> M::&[u8] {
+					self.bytes.&
+				}
+			}
+			struct Message(payload: [u8], header: u32);
+			func run() -> (u32, u8, u8, u32, u32) {
+				local data: heap::&[u8] = "hello";
+				local text = ptr::from_raw_parts::<heap::&Text>(
+					ptr::address(data),
+					ptr::metadata(data),
+				);
+				local message = ptr::from_raw_parts::<heap::&Message>(
+					ptr::address(data),
+					(1, ()),
+				);
+				(
+					text.as_bytes().len(),
+					text.bytes[1],
+					message.payload[0],
+					message.payload.&.len(),
+					message.header,
+				)
+			}
+			export { run }
+		"#;
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
+			let (mut store, instance) = instantiate_with_policy(source, policy);
+			let run = instance
+				.get_typed_func::<(), (u32, u32, u32, u32, u32)>(
+					&mut store, "run",
+				)
+				.unwrap();
+			assert_eq!(
+				run.call(&mut store, ()).unwrap(),
+				(
+					5,
+					u32::from(b'e'),
+					u32::from(b'o'),
+					1,
+					u32::from_le_bytes(*b"hell"),
+				)
+			);
+		}
+	}
+
+	/// Past the first unsized field an offset is read from the counts, as an
+	/// unsized element's stride is: `second` starts after `first`'s bytes,
+	/// aligned to `u32`, and a row of `[[u8]]` is its inner length long.
+	#[test]
+	fn runtime_offsets_and_strides_read_the_counts() {
+		let source = r#"
+			#[memory_limits{ min_pages: 1 }]
+			memory heap: u32;
+			struct Pair(first: [u8], second: [u32]);
+			struct Rows(tag: u8, rows: [[u8]]);
+			func run() -> (u8, u32, u32, u8, u8, u32) {
+				// `first` is 3 bytes, `second` starts at 4.
+				local data: heap::&[u8] = [7, 8, 9, 0, 1, 0, 0, 0, 2, 0, 0, 0];
+				local pair = ptr::from_raw_parts::<heap::&Pair>(ptr::address(data), (3, 2));
+				// `tag` at 0, then 3 rows of 2 bytes from offset 1.
+				local grid: heap::&[u8] = [5, 10, 11, 20, 21, 30, 31];
+				local rows = ptr::from_raw_parts::<heap::&Rows>(
+					ptr::address(grid),
+					((), (3, 2)),
+				);
+				(
+					pair.first[2],
+					pair.second[0],
+					pair.second[1],
+					rows.rows[1][0],
+					rows.rows[2][1],
+					rows.rows[2].&.len(),
+				)
+			}
+			export { run }
+		"#;
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
+			let (mut store, instance) = instantiate_with_policy(source, policy);
+			let run = instance
+				.get_typed_func::<(), (u32, u32, u32, u32, u32, u32)>(
+					&mut store, "run",
+				)
+				.unwrap();
+			assert_eq!(run.call(&mut store, ()).unwrap(), (9, 1, 2, 20, 31, 2));
+		}
+	}
+
+	/// Nested unsized structs read their counts where the metadata has them:
+	/// `body` starts after `title`'s bytes, aligned to `u32`, and its own
+	/// fields are laid out over its run; a slice of `Text` is rectangular,
+	/// each element as long as the inner count.
+	#[test]
+	fn nested_and_repeated_unsized_structs_read_their_counts() {
+		let source = r#"
+			#[memory_limits{ min_pages: 1 }]
+			memory heap: u32;
+			struct Text(bytes: [u8]);
+			struct Message(header: u32, payload: [u8]);
+			struct Doc(title: Text, body: Message);
+			func run() -> (u8, u32, u8, u32, u8, u8) {
+				// `title` is 2 bytes, `body` starts at 4: `header`, then
+				// `payload`'s 3 bytes.
+				local data: heap::&[u8] = [1, 2, 0, 0, 9, 0, 0, 0, 30, 31, 32];
+				local doc = ptr::from_raw_parts::<heap::&Doc>(ptr::address(data), (2, ((), 3)));
+				// Three texts of two bytes each.
+				local words: heap::&[u8] = [10, 11, 20, 21, 30, 31];
+				local texts = ptr::from_raw_parts::<heap::&[Text]>(ptr::address(words), (3, 2));
+				(
+					doc.title.bytes[1],
+					doc.body.header,
+					doc.body.payload[2],
+					doc.body.payload.&.len(),
+					texts[1].bytes[0],
+					texts[2].bytes[1],
+				)
+			}
+			export { run }
+		"#;
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
+			let (mut store, instance) = instantiate_with_policy(source, policy);
+			let run = instance
+				.get_typed_func::<(), (u32, u32, u32, u32, u32, u32)>(
+					&mut store, "run",
+				)
+				.unwrap();
+			assert_eq!(
+				run.call(&mut store, ()).unwrap(),
+				(2, 9, 32, 3, 20, 31)
+			);
+		}
+	}
+
+	/// Stores through an unsized struct take the same addresses as loads:
+	/// constant offsets for its sized fields, runtime offsets past the first
+	/// unsized one, and nested runs for an unsized field of an unsized field.
+	#[test]
+	fn stores_through_an_unsized_struct_reach_its_fields() {
+		let source = r#"
+			#[memory_limits{ min_pages: 1 }]
+			memory heap: u32;
+			struct Pair(mut first: [u8], mut second: [u32]);
+			struct Text(mut bytes: [u8]);
+			struct Message(mut header: u32, mut payload: [u8]);
+			struct Doc(mut title: Text, mut body: Message);
+			func write(at: u32) {
+				// `first` at 0, `second` at 4.
+				local pair = ptr::from_raw_parts::<heap::*Pair>(at, (3, 2));
+				pair.first[0] = 7;
+				pair.first[2] = 9;
+				pair.second[0] = 100;
+				pair.second[1] = 200;
+				pair.second[1] += 5;
+				// `header` at 16, `payload` from 20.
+				local message = ptr::from_raw_parts::<heap::*Message>(
+					at + 16,
+					ptr::metadata_from::<heap::*Message>(2),
+				);
+				message.header = 0x01020304;
+				message.payload[1] = 42;
+				// `title` at 32, `body` at 36: `header`, then `payload` from 40.
+				local doc = ptr::from_raw_parts::<heap::*Doc>(
+					at + 32,
+					ptr::metadata_from::<heap::*Doc>(2, 3),
+				);
+				doc.title.bytes[1] = 11;
+				doc.body.header = 0x0A0B0C0D;
+				doc.body.payload[2] = 33;
+			}
+			export { write as "write", heap as "heap" }
+		"#;
+		each_policy(source, |store, instance, memory| {
+			let write = instance
+				.get_typed_func::<u32, ()>(&mut *store, "write")
+				.unwrap();
+			write.call(&mut *store, 64).unwrap();
+			let bytes = &memory.data(&*store)[64..];
+			assert_eq!(bytes[0..3], [7, 0, 9]);
+			assert_eq!(bytes[4..8], 100u32.to_le_bytes());
+			assert_eq!(bytes[8..12], 205u32.to_le_bytes());
+			assert_eq!(bytes[16..20], 0x01020304u32.to_le_bytes());
+			assert_eq!(bytes[20..22], [0, 42]);
+			assert_eq!(bytes[32..34], [0, 11]);
+			assert_eq!(bytes[36..40], 0x0A0B0C0Du32.to_le_bytes());
+			assert_eq!(bytes[40..43], [0, 0, 33]);
+		});
+	}
+
+	/// A generic body reaches the fields of an unsized struct over its
+	/// parameter: each instance lays the struct out for its own `T`, so the
+	/// slice starts after a `u8` in one and after a `u64` in the other.
+	#[test]
+	fn a_generic_unsized_struct_is_laid_out_per_instance() {
+		let source = r#"
+			#[memory_limits{ min_pages: 1 }]
+			memory heap: u32;
+			struct Tagged<T>(value: T, name: [u8]);
+			func read<M: Memory, T: Sized + StackValue>(
+				tagged: M::&Tagged<T>,
+			) -> (T, M::Size, u8) {
+				(tagged.value, tagged.name.&.len(), tagged.name[1])
+			}
+			func run() -> (u8, u32, u8, u64, u32, u8) {
+				local small: heap::&[u8] = [3, 10, 11];
+				local wide: heap::&[u8] = [9, 0, 0, 0, 0, 0, 0, 0, 20, 21, 22];
+				local (a, b, c) = read(
+					ptr::from_raw_parts::<heap::&Tagged<u8>>(ptr::address(small), ((), 2)),
+				);
+				local (d, e, f) = read(
+					ptr::from_raw_parts::<heap::&Tagged<u64>>(ptr::address(wide), ((), 3)),
+				);
+				(a, b, c, d, e, f)
+			}
+			export { run }
+		"#;
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
+			let (mut store, instance) = instantiate_with_policy(source, policy);
+			let run = instance
+				.get_typed_func::<(), (u32, u32, u32, u64, u32, u32)>(
+					&mut store, "run",
+				)
+				.unwrap();
+			assert_eq!(run.call(&mut store, ()).unwrap(), (3, 2, 11, 9, 3, 21));
+		}
+	}
+
+	/// `Chars` walks from either end: `next_back` steps back over
+	/// continuation bytes to the last character's start, `rev` turns it
+	/// around, and the ends meet. `valid_up_to` is where validation stops.
+	#[test]
+	fn chars_walk_from_either_end_and_validation_says_where_it_stops() {
+		let source = r#"
+			#[memory_limits{ min_pages: 1 }]
+			memory heap: u32;
+			func code(c: Char) -> u32 { transmute(c) }
+			func valid_up_to(bytes: heap::&[u8]) -> u32 { String::valid_up_to(bytes) }
+			/// The code points of `bytes` from the end, folded as
+			/// `sum * 31 + c`, and how many there were.
+			func backwards(bytes: heap::&[u8]) -> (u32, u32) {
+				loop (it = String::from_utf8(bytes).chars().rev(), n: u32 = 0, sum: u32 = 0) {
+					local (it, step) = it.next();
+					if (step.is_none()) { break (n, sum) };
+					continue (it, n + 1, sum * 31 + code(step.unwrap()));
+				}
+			}
+			/// The first and last characters, then whether the iterator
+			/// left between them is done after one more from either end.
+			func ends(bytes: heap::&[u8]) -> (u32, u32, u32, u32) {
+				local it = String::from_utf8(bytes).chars();
+				local (it, first) = it.next();
+				local (it, last) = it.next_back();
+				local (it, middle) = it.next();
+				local (rest, back) = it.next_back();
+				local (_, after) = rest.next();
+				(
+					code(first.unwrap()),
+					code(last.unwrap()),
+					code(middle.unwrap()) * 10 + code(back.unwrap()),
+					if (after.is_none()) { 1 } else { 0 },
+				)
+			}
+			export { valid_up_to, backwards, ends, heap as "heap" }
+		"#;
+		let invalid: &[(&[u8], u32)] = &[
+			(&[0xC0, 0x80], 0),
+			(&[0xE0, 0x80, 0xAF], 0),
+			(&[0xED, 0xA0, 0x80], 0),
+			(&[0xF4, 0x90, 0x80, 0x80], 0),
+			(&[0x61, 0xC2], 1),
+			(&[0x61, 0x62, 0xE2, 0x82], 2),
+			(&[0xF0, 0x9F, 0x98], 0),
+			(&[0x80], 0),
+			(&[0xE2, 0x28, 0xA1], 0),
+			(&[0xF8, 0x88, 0x80, 0x80, 0x80], 0),
+			(&[0xC1, 0xBF], 0),
+			("aλ€🦀".as_bytes(), 10),
+		];
+		each_policy(source, |store, instance, memory| {
+			let place = |store: &mut wasmtime::Store<()>, bytes: &[u8]| {
+				memory.data_mut(&mut *store)[64..64 + bytes.len()]
+					.copy_from_slice(bytes);
+				(64u32, u32::try_from(bytes.len()).unwrap())
+			};
+			let valid_up_to = instance
+				.get_typed_func::<(u32, u32), u32>(&mut *store, "valid_up_to")
+				.unwrap();
+			for &(bytes, expected) in invalid {
+				let at = place(store, bytes);
+				assert_eq!(
+					valid_up_to.call(&mut *store, at).unwrap(),
+					expected,
+					"{bytes:x?}"
+				);
+			}
+			let backwards = instance
+				.get_typed_func::<(u32, u32), (u32, u32)>(
+					&mut *store,
+					"backwards",
+				)
+				.unwrap();
+			let text = "aλ€🦀";
+			let sum = text.chars().rev().fold(0u32, |sum, c| {
+				sum.wrapping_mul(31).wrapping_add(u32::from(c))
+			});
+			let at = place(store, text.as_bytes());
+			assert_eq!(backwards.call(&mut *store, at).unwrap(), (4, sum));
+			let ends = instance
+				.get_typed_func::<(u32, u32), (u32, u32, u32, u32)>(
+					&mut *store,
+					"ends",
+				)
+				.unwrap();
+			let at = place(store, "a€🦀b".as_bytes());
+			assert_eq!(
+				ends.call(&mut *store, at).unwrap(),
+				(0x61, 0x62, 0x20AC * 10 + 0x1F980, 1)
+			);
+		});
+	}
+
+	/// A `Builder` is a `WriteStr`: numbers write themselves in decimal
+	/// through `Format`, with `-` before a negative one, and `write_str`
+	/// copies text from a memory whose addresses are another width.
+	#[test]
+	fn a_builder_writes_formatted_values_and_text_from_any_memory() {
+		let source = r#"
+			use fmt::WriteStr;
+			#[memory_limits{ min_pages: 1 }]
+			memory heap: u32;
+			#[memory_limits{ min_pages: 1 }]
+			memory wide: u64;
+			func write(at: u32, capacity: u32) -> u32 {
+				local zero: u32 = 0;
+				local max: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+				local min: i64 = -0x7FFF_FFFF_FFFF_FFFF - 1;
+				local small: i32 = -42;
+				local byte: u8 = 255;
+				local accent: Char = 'é';
+				local far: wide::&[u8] = "|wide|";
+				string::Builder::new(ptr::from_raw_parts::<heap::*[u8]>(at, capacity))
+					.write(zero)
+					.write_char(' ')
+					.write(max)
+					.write_char(' ')
+					.write(min)
+					.write_char(' ')
+					.write(small)
+					.write_char(' ')
+					.write(byte)
+					.write(accent)
+					.write_str(String::from_utf8_unchecked(far))
+					.len()
+			}
+			export { write, heap as "heap" }
+		"#;
+		let expected =
+			"0 18446744073709551615 -9223372036854775808 -42 255é|wide|";
+		each_policy(source, |store, instance, memory| {
+			let write = instance
+				.get_typed_func::<(u32, u32), u32>(&mut *store, "write")
+				.unwrap();
+			let len = u32::try_from(expected.len()).unwrap();
+			assert_eq!(write.call(&mut *store, (64, 128)).unwrap(), len);
+			assert_eq!(
+				&memory.data(&*store)[64..64 + expected.len()],
+				expected.as_bytes()
+			);
+			// The text from the other memory no longer fits.
+			assert!(write.call(&mut *store, (64, len - 1)).is_err());
+		});
+	}
+
+	/// `encode_utf8` packs a character's bytes into one value, the first
+	/// lowest, across each length's boundaries; `byte` past them traps.
+	#[test]
+	fn a_char_encodes_its_utf8_bytes_into_one_value() {
+		let source = r#"
+			func encode(value: u32) -> (u32, u32, u32, u32, u32) {
+				local sequence = Char::from_u32_unchecked(value).encode_utf8();
+				(
+					sequence.len(),
+					byte(sequence, 0),
+					byte(sequence, 1),
+					byte(sequence, 2),
+					byte(sequence, 3),
+				)
+			}
+			func byte(sequence: string::Utf8Char, i: u32) -> u32 {
+				if (i < sequence.len()) { transmute(sequence.byte(i)) } else { 0 }
+			}
+			func past_the_end() -> u8 {
+				local a: Char = 'a';
+				a.encode_utf8().byte(1)
+			}
+			export { encode, past_the_end }
+		"#;
+		let (mut store, instance) = instantiate(source);
+		let encode = instance
+			.get_typed_func::<u32, (u32, u32, u32, u32, u32)>(
+				&mut store, "encode",
+			)
+			.unwrap();
+		for value in [
+			0, 0x41, 0x7F, 0x80, 0xE9, 0x7FF, 0x800, 0x20AC, 0xFFFF, 0x1_0000,
+			0x1_F980, 0x10_FFFF,
+		] {
+			let c = char::from_u32(value).unwrap();
+			let mut expected = [0u8; 4];
+			let len = c.encode_utf8(&mut expected).len();
+			let [a, b, c, d] = expected.map(u32::from);
+			assert_eq!(
+				encode.call(&mut store, value).unwrap(),
+				(u32::try_from(len).unwrap(), a, b, c, d),
+				"U+{value:04X}"
+			);
+		}
+		let past_the_end = instance
+			.get_typed_func::<(), u32>(&mut store, "past_the_end")
+			.unwrap();
+		assert!(past_the_end.call(&mut store, ()).is_err());
+	}
+
+	/// A string literal placed as a `String` is its bytes and their length,
+	/// in the memory its context names: returned, held, passed, named by a
+	/// constant, and in a memory a generic body is given.
+	#[test]
+	fn a_string_literal_is_placed_as_a_string() {
+		let source = r#"
+			#[memory_limits{ min_pages: 1 }]
+			memory heap: u32;
+			#[memory_limits{ min_pages: 1 }]
+			memory wide: u64;
+			const GREETING: heap::&String = "héllo";
+			func count<M: Memory>() -> M::Size { local s: M::&String = "wörld!"; s.char_count() }
+			func run() -> (u32, u32, u32, u64, u32) {
+				local (_, last) = GREETING.chars().rev().next();
+				(
+					GREETING.len(),
+					GREETING.char_count(),
+					count::<heap>(),
+					count::<wide>(),
+					transmute(last.unwrap()),
+				)
+			}
+			func greeting() -> heap::&String { GREETING }
+			export { run, greeting, heap as "heap" }
+		"#;
+		each_policy(source, |store, instance, memory| {
+			let run = instance
+				.get_typed_func::<(), (u32, u32, u32, u64, u32)>(
+					&mut *store,
+					"run",
+				)
+				.unwrap();
+			assert_eq!(
+				run.call(&mut *store, ()).unwrap(),
+				(6, 5, 6, 6, u32::from('o'))
+			);
+			let greeting = instance
+				.get_typed_func::<(), (u32, u32)>(&mut *store, "greeting")
+				.unwrap();
+			let (at, len) = greeting.call(&mut *store, ()).unwrap();
+			let (at, len) = (at as usize, len as usize);
+			assert_eq!(&memory.data(&*store)[at..at + len], "héllo".as_bytes());
+		});
+	}
+
+	/// An `Option` holds a value or none, made by `Some` and `None`:
+	/// `unwrap` returns the value and traps on none, `unwrap_or` falls back
+	/// instead.
+	#[test]
+	fn an_option_holds_a_value_or_none() {
+		let source = r#"
+			func n(b: Bool) -> u32 { if (b) { 1 } else { 0 } }
+			func run() -> (u32, u32, u32, u32, u64) {
+				local seven: u32 = 7;
+				local some = Some(seven);
+				local none: Option<u64> = None();
+				(
+					some.unwrap(),
+					n(some.is_some()) * 10 + n(some.is_none()),
+					n(none.is_some()) * 10 + n(none.is_none()),
+					some.unwrap_or(9),
+					none.unwrap_or(9),
+				)
+			}
+			func unwrap_none() -> u32 { Option::<u32>::none().unwrap() }
+			export { run, unwrap_none }
+		"#;
+		let (mut store, instance) = instantiate(source);
+		let run = instance
+			.get_typed_func::<(), (u32, u32, u32, u32, u64)>(&mut store, "run")
+			.unwrap();
+		assert_eq!(run.call(&mut store, ()).unwrap(), (7, 10, 1, 7, 9));
+		let unwrap_none = instance
+			.get_typed_func::<(), u32>(&mut store, "unwrap_none")
+			.unwrap();
+		assert!(unwrap_none.call(&mut store, ()).is_err());
+	}
+
+	/// Every primitive has a `Default` value made from nothing: zero,
+	/// `False`, or U+0000.
+	#[test]
+	fn primitives_have_a_default_value() {
+		let source = r#"
+			func run() -> (i32, u64, f64, u32, u32) {
+				(
+					i32::default(),
+					u64::default(),
+					f64::default(),
+					if (Bool::default()) { 1 } else { 0 },
+					transmute(Char::default()),
+				)
+			}
+			export { run }
+		"#;
+		let (mut store, instance) = instantiate(source);
+		let run = instance
+			.get_typed_func::<(), (i32, u64, f64, u32, u32)>(&mut store, "run")
+			.unwrap();
+		assert_eq!(run.call(&mut store, ()).unwrap(), (0, 0, 0.0, 0, 0));
+	}
+
+	/// `String` reads its UTF-8 bytes through the pointer: lengths in bytes
+	/// and characters, characters decoded at a boundary, substrings that keep
+	/// to boundaries, searches, trimming and ASCII case, and validation.
+	#[test]
+	fn a_string_reads_its_utf8_through_the_pointer() {
+		let source = r#"
+			#[memory_limits{ min_pages: 1 }]
+			memory heap: u32;
+			func text(bytes: heap::&[u8]) -> heap::&String {
+				String::from_utf8(bytes)
+			}
+			func n(b: Bool) -> u32 { if (b) { 1 } else { 0 } }
+			func code(c: Char) -> u32 { transmute(c) }
+			func measures() -> (u32, u32, u32, u32, u32, u32, u32) {
+				local s = text(" héllo wörld ");
+				local emoji = text("a😀");
+				(
+					s.len(),
+					s.char_count(),
+					code(s.char_at(2)),
+					n(s.is_char_boundary(3)),
+					code(emoji.char_at(1)),
+					emoji.char_count() * 10 + emoji.char_at(1).len_utf8(),
+					n(s.is_empty()),
+				)
+			}
+			func searches() -> (u32, u32, u32, u32, u32, u32, u32, u32) {
+				local s = text(" héllo wörld ");
+				local trimmed = s.trim_ascii();
+				local (left, right) = s.split_at(7);
+				(
+					trimmed.len(),
+					n(trimmed.starts_with(text("hé"))),
+					n(trimmed.ends_with(text("rld"))),
+					n(s.contains(text("wör"))),
+					n(s.contains(text("wor"))),
+					n(s.substring(1, 6).equals(text("héllo"))),
+					left.len() * 100 + right.len(),
+					n(text("HeLLo").eq_ignore_ascii_case(text("hello"))),
+				)
+			}
+			func checks() -> (u32, u32, u32, u32, u32) {
+				(
+					n(String::is_utf8::<heap>([0xC3, 0x28])),
+					n(String::is_utf8::<heap>([0xED, 0xA0, 0x80])),
+					n(String::is_utf8::<heap>([0xF0, 0x9F, 0x98, 0x80])),
+					n(String::is_utf8::<heap>([0xE2, 0x82])),
+					n(text("abc").is_ascii()) * 10 + n(text("é").is_ascii()),
+				)
+			}
+			func split_inside() -> u32 { text("é").substring(0, 1).len() }
+			func invalid() -> u32 { text([0xFF]).len() }
+			export { measures, searches, checks, split_inside, invalid }
+		"#;
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
+			let (mut store, instance) = instantiate_with_policy(source, policy);
+			let measures = instance
+				.get_typed_func::<(), (u32, u32, u32, u32, u32, u32, u32)>(
+					&mut store, "measures",
+				)
+				.unwrap();
+			assert_eq!(
+				measures.call(&mut store, ()).unwrap(),
+				(15, 13, 0xE9, 0, 0x1F600, 24, 0)
+			);
+			let searches = instance
+				.get_typed_func::<(), (u32, u32, u32, u32, u32, u32, u32, u32)>(
+					&mut store, "searches",
+				)
+				.unwrap();
+			assert_eq!(
+				searches.call(&mut store, ()).unwrap(),
+				(13, 1, 1, 1, 0, 1, 708, 1)
+			);
+			let checks = instance
+				.get_typed_func::<(), (u32, u32, u32, u32, u32)>(
+					&mut store, "checks",
+				)
+				.unwrap();
+			assert_eq!(checks.call(&mut store, ()).unwrap(), (0, 0, 1, 0, 10));
+			for trapping in ["split_inside", "invalid"] {
+				let run = instance
+					.get_typed_func::<(), u32>(&mut store, trapping)
+					.unwrap();
+				assert!(run.call(&mut store, ()).is_err(), "{trapping}");
+			}
+		}
+	}
+
+	/// `Chars` iterates a string, returning the iterator after each
+	/// character with the character, and none at the end, which traps on
+	/// `unwrap`; a `Builder` writes characters, strings and
+	/// ASCII case conversions after one another into the buffer it is given.
+	#[test]
+	fn strings_are_walked_by_chars_and_written_by_a_builder() {
+		let source = r#"
+			#[memory_limits{ min_pages: 1 }]
+			memory heap: u32;
+			func text(bytes: heap::&[u8]) -> heap::&String {
+				String::from_utf8(bytes)
+			}
+			use fmt::WriteStr;
+			func code(c: Char) -> u32 { transmute(c) }
+			func walk() -> (u32, u32, u32, u32) {
+				local first = text("hé😀!").chars();
+				local (count, sum) = loop (
+					it = first,
+					count: u32 = 0,
+					sum: u32 = 0,
+				) {
+					local (it, step) = it.next();
+					if (step.is_none()) { break (count, sum) };
+					continue (it, count + 1, sum + code(step.unwrap()));
+				};
+				local (after, _) = first.next();
+				local (empty, step) = text("").chars().next();
+				local (_, again) = empty.next();
+				local done: u32 = if (step.is_none() && again.is_none()) {
+					1
+				} else {
+					0
+				};
+				(count, sum, after.rest().len(), done)
+			}
+			func past_the_end() -> u32 {
+				local (_, step) = text("").chars().next();
+				code(step.unwrap())
+			}
+			func build(at: u32, capacity: u32) -> u32 {
+				local buffer = ptr::from_raw_parts::<heap::*[u8]>(at, capacity);
+				local built = string::Builder::new(buffer)
+					.write_char('[')
+					.write_str(text("wör"))
+					.write_char('😀')
+					.push_ascii_uppercase(text("ld é"))
+					.push_ascii_lowercase(text("!AB"))
+					.write_char(']')
+					.finish();
+				built.len()
+			}
+			export { walk, past_the_end, build, heap as "heap" }
+		"#;
+		let expected = "[wör😀LD é!ab]";
+		each_policy(source, |store, instance, memory| {
+			let walk = instance
+				.get_typed_func::<(), (u32, u32, u32, u32)>(&mut *store, "walk")
+				.unwrap();
+			let sum = ['h', 'é', '😀', '!'].iter().map(|&c| u32::from(c)).sum();
+			assert_eq!(walk.call(&mut *store, ()).unwrap(), (4, sum, 7, 1));
+			let past_the_end = instance
+				.get_typed_func::<(), u32>(&mut *store, "past_the_end")
+				.unwrap();
+			assert!(past_the_end.call(&mut *store, ()).is_err());
+			let build = instance
+				.get_typed_func::<(u32, u32), u32>(&mut *store, "build")
+				.unwrap();
+			let len = u32::try_from(expected.len()).unwrap();
+			assert_eq!(build.call(&mut *store, (64, len)).unwrap(), len);
+			assert_eq!(
+				&memory.data(&*store)[64..64 + expected.len()],
+				expected.as_bytes()
+			);
+			// One byte short: the last push does not fit.
+			assert!(build.call(&mut *store, (64, len - 1)).is_err());
+		});
+	}
+
+	/// A pointer to a struct whose one field is a slice carries the slice's
+	/// length, so converting it to a pointer to the field keeps every byte.
+	#[test]
+	fn a_pointer_to_a_wrapped_slice_keeps_its_length() {
+		let source = r#"
+			#[memory_limits{ min_pages: 1 }]
+			memory heap: u32;
+			struct String(bytes: [u8]);
+			func as_bytes<M: Memory>(s: M::&String) -> M::&[u8] { transmute(s) }
+			func run() -> (u32, u8) {
+				local data: heap::&[u8] = "hello";
+				local s = ptr::from_raw_parts::<heap::&String>(ptr::address(data), ptr::metadata(data));
+				local bytes = as_bytes(s);
+				(bytes.len(), bytes[4])
+			}
+			export { run }
+		"#;
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
+			let (mut store, instance) = instantiate_with_policy(source, policy);
+			let run = instance
+				.get_typed_func::<(), (u32, u32)>(&mut store, "run")
+				.unwrap();
+			assert_eq!(run.call(&mut store, ()).unwrap(), (5, u32::from(b'o')));
+		}
 	}
 
 	#[test]
@@ -11029,7 +11754,7 @@ mod tests {
 				l.size() * 1000 + l.align() * 100 + a.size()
 			}
 			func raw_ptr_step() -> u32 {
-				local p = RawPtr::<heap, Pair>::from_addr(32);
+				local p = ptr::RawPtr::<heap, Pair>::from_addr(32);
 				p.add(2).sub(1).addr()
 			}
 			func buf_len() -> u32 {
