@@ -115,8 +115,7 @@ impl<'a> Printer<'a> {
 	/// The file's items, in written order.
 	pub(super) fn file(&self) -> Vec<Sexp> {
 		self.ast
-			.list(self.ast.root)
-			.iter()
+			.ids(self.ast.root)
 			.map(|item| self.item(item))
 			.collect()
 	}
@@ -141,38 +140,24 @@ impl<'a> Printer<'a> {
 
 	// ── Items ───────────────────────────────────────────────────────────────
 
-	fn item(&self, item: &Item) -> Sexp {
-		match *item {
-			Item::Function {
-				pub_at,
-				attributes,
-				signature,
-				block,
-			} => self.function(
+	fn item(&self, id: ItemId) -> Sexp {
+		let ItemPrefix { attributes, pub_at } = self.ast.item_prefix(id);
+		match self.ast.item(id) {
+			Item::Function { signature, block } => self.function(
 				"func",
 				pub_at,
 				attributes,
 				self.ast.signature(signature),
 				Some(block),
 			),
-			Item::FunctionDeclaration {
-				pub_at,
-				attributes,
-				signature,
-			} => self.function(
+			Item::FunctionDeclaration { signature } => self.function(
 				"func",
 				pub_at,
 				attributes,
 				self.ast.signature(signature),
 				None,
 			),
-			Item::PackageConst {
-				pub_at,
-				attributes,
-				name,
-				ty,
-				..
-			} => Sexp::head(
+			Item::PackageConst { name, ty, .. } => Sexp::head(
 				"package-const",
 				self.visibility(pub_at)
 					.into_iter()
@@ -181,8 +166,6 @@ impl<'a> Printer<'a> {
 					.chain([Sexp::head("type", [Sexp::atom(self.ty(ty))])]),
 			),
 			Item::PackageType {
-				pub_at,
-				attributes,
 				name,
 				generic_params,
 				bounds,
@@ -197,12 +180,10 @@ impl<'a> Printer<'a> {
 					.chain(self.declared_bounds(bounds)),
 			),
 			Item::Global {
-				pub_at,
 				mut_at,
 				name,
 				ty,
 				value,
-				attributes,
 			} => Sexp::head(
 				"global",
 				self.visibility(pub_at)
@@ -213,7 +194,7 @@ impl<'a> Printer<'a> {
 					.chain(self.annotation(ty))
 					.chain([self.expr(value)]),
 			),
-			Item::Export { entry } => {
+			Item::Export { entry, .. } => {
 				Sexp::head("export", [self.export_entry(&entry)])
 			}
 			Item::ExportBlock { entries, .. } => Sexp::head(
@@ -224,7 +205,6 @@ impl<'a> Printer<'a> {
 					.map(|entry| self.export_entry(entry)),
 			),
 			Item::Import {
-				pub_at,
 				external_name,
 				internal_name,
 				entries,
@@ -245,11 +225,9 @@ impl<'a> Printer<'a> {
 					),
 			),
 			Item::Enum {
-				pub_at,
 				repr,
 				name,
 				variants,
-				attributes,
 			} => Sexp::head(
 				"enum",
 				self.visibility(pub_at)
@@ -322,8 +300,6 @@ impl<'a> Printer<'a> {
 				),
 			),
 			Item::Struct {
-				pub_at,
-				attributes,
 				name,
 				generic_params,
 				fields,
@@ -344,12 +320,7 @@ impl<'a> Printer<'a> {
 						)
 					})),
 			),
-			Item::Memory {
-				pub_at,
-				attributes,
-				name,
-				size,
-			} => Sexp::head(
+			Item::Memory { name, size } => Sexp::head(
 				"memory",
 				self.visibility(pub_at)
 					.into_iter()
@@ -357,13 +328,7 @@ impl<'a> Printer<'a> {
 					.chain(self.attributes(attributes))
 					.chain([Sexp::atom(self.ty(size))]),
 			),
-			Item::Const {
-				pub_at,
-				name,
-				ty,
-				value,
-				attributes,
-			} => Sexp::head(
+			Item::Const { name, ty, value } => Sexp::head(
 				"const",
 				self.visibility(pub_at)
 					.into_iter()
@@ -372,28 +337,20 @@ impl<'a> Printer<'a> {
 					.chain(self.annotation(ty))
 					.chain([self.expr(value)]),
 			),
-			Item::Module {
-				pub_at,
-				name,
-				items,
-				..
-			} => Sexp::head(
+			Item::Module { name, items, .. } => Sexp::head(
 				"mod",
 				self.visibility(pub_at)
 					.into_iter()
 					.chain([Sexp::atom(self.name(name.inner))])
-					.chain(
-						self.ast.list(items).iter().map(|item| self.item(item)),
-					),
+					.chain(self.ast.ids(items).map(|item| self.item(item))),
 			),
-			Item::ModuleDeclaration { pub_at, name } => Sexp::head(
+			Item::ModuleDeclaration { name } => Sexp::head(
 				"mod-decl",
 				self.visibility(pub_at)
 					.into_iter()
 					.chain([Sexp::atom(self.name(name.inner))]),
 			),
 			Item::PackageInstance {
-				pub_at,
 				package,
 				alias,
 				open_brace,
@@ -416,8 +373,6 @@ impl<'a> Printer<'a> {
 					})),
 			),
 			Item::Trait {
-				pub_at,
-				attributes,
 				name,
 				supertraits,
 				items,
@@ -441,8 +396,6 @@ impl<'a> Printer<'a> {
 					),
 			),
 			Item::TypeSet {
-				pub_at,
-				attributes,
 				name,
 				bounds,
 				members,
@@ -459,19 +412,17 @@ impl<'a> Printer<'a> {
 						Sexp::atom(self.type_path(member.segments))
 					})),
 			),
-			Item::Use { pub_at, tree } => Sexp::head(
+			Item::Use { tree } => Sexp::head(
 				"use",
 				self.visibility(pub_at)
 					.into_iter()
 					.chain([self.use_tree(String::new(), tree)]),
 			),
 			Item::TypeAlias {
-				pub_at,
 				name,
 				generic_params,
 				bounds,
 				body,
-				attributes,
 				..
 			} => Sexp::head(
 				"type",
@@ -545,6 +496,7 @@ impl<'a> Printer<'a> {
 				attributes,
 				signature,
 				body,
+				..
 			} => self.function(
 				"func",
 				None,
@@ -557,6 +509,7 @@ impl<'a> Printer<'a> {
 				attributes,
 				ty,
 				value,
+				..
 			} => Sexp::head(
 				"const",
 				[Sexp::atom(self.name(name.inner))]
@@ -570,6 +523,7 @@ impl<'a> Printer<'a> {
 				attributes,
 				bounds,
 				value,
+				..
 			} => Sexp::head(
 				"type",
 				[Sexp::atom(self.name(name.inner))]
@@ -697,6 +651,7 @@ impl<'a> Printer<'a> {
 			ImportEntry::Declaration {
 				external_name,
 				declaration,
+				..
 			} => {
 				let external =
 					external_name.map(|name| Sexp::atom(self.text(name)));

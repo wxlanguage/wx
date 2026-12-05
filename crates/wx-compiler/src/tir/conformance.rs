@@ -33,9 +33,11 @@ use super::clauses::{
 	TraitClause,
 };
 use super::decls::{
-	AstNodeRef, BindingKey, ConstIdx, DeclKind, FunctionIdx, MemberIdx,
-	MemberKind, SignatureQuery, Tier, TraitIdx, TraitImplIdx,
+	AstNodeRef, BindingKey, ConstIdx, DeclKind, FieldIdx, FieldOwner,
+	FunctionIdx, MemberIdx, MemberKind, SignatureQuery, Tier, TraitIdx,
+	TraitImplIdx,
 };
+use super::impls::ImplTarget;
 use super::members::TraitMemberSelection;
 use super::obligations::BoundRequirements;
 use super::resolutions::{Reference, Site};
@@ -44,6 +46,7 @@ use super::solver::{
 	ImplMember, NormalizationDepth, RewriteMode, SolverError, Subjects,
 	UnsatisfiedClause,
 };
+use super::types::ImplArgs;
 use super::types::{
 	GenericFrameIdx, GenericFrameOwner, Substitution, Type, TypeIndex, TypeList,
 };
@@ -510,6 +513,14 @@ impl Semantics {
 					.primary_label()
 					.with_message(format!("not a member of `{trait_name}`")),
 			);
+		let diagnostic = if Some(trait_index) == self.decls.intrinsics.eq {
+			diagnostic.with_note(
+				"`Eq` has no members: the compiler compares every field and \
+				 supplies `==`, so the impl is empty",
+			)
+		} else {
+			diagnostic
+		};
 		self.diagnostics.push(diagnostic);
 	}
 
@@ -1022,6 +1033,9 @@ impl<'ast> SemanticsBuilder<'ast> {
 			target.inner,
 			at_target,
 		)?;
+		if Some(trait_index) == sema.decls.intrinsics.eq {
+			self.check_structural_eq(sema, target.inner, frame, at_target)?;
+		}
 
 		// The supertraits are the clauses on the trait's `Self`; the target
 		// must satisfy them where the impl is written, with its parameters'
@@ -1108,6 +1122,140 @@ impl<'ast> SemanticsBuilder<'ast> {
 				owner,
 			);
 			sema.report_unfinished(self.strings, result, reference)?;
+		}
+		Ok(())
+	}
+
+	/// What an `Eq` impl owes beyond its trait, which has no members: the
+	/// compiler compares every field of the target, so each must be `Eq`
+	/// under the impl's bounds (that the impl is in the target's module is
+	/// checked with its locality); and it supplies the target's `PartialEq`,
+	/// so none may be written. A target without fields (an integer) owes
+	/// only the last.
+	fn check_structural_eq(
+		&mut self,
+		sema: &mut Semantics,
+		target: TypeIndex,
+		frame: GenericFrameIdx,
+		at_target: SourceSpan,
+	) -> Result<(), SolverError> {
+		if let Some(written) = ImplTarget::from_type(sema.types.resolve(target))
+			.and_then(|key| {
+				sema.impl_dispatch.trait_candidates(key).iter().find_map(
+					|&(trait_index, written)| {
+						(Some(trait_index) == sema.decls.intrinsics.partial_eq)
+							.then_some(written)
+					},
+				)
+			}) {
+			let file_id = sema.decls.trait_impls[usize::from(written)].file_id;
+			let span = sema.trait_impls[usize::from(written)]
+				.as_ref()
+				.expect("every signature exists when declarations are checked")
+				.target
+				.span;
+			let ty = sema.type_formatter(self.strings).display_type(target);
+			let diagnostic = Diagnostic::error()
+				.with_code(DiagnosticCode::DuplicateTraitImpl.code())
+				.with_message(format!(
+					"`{ty}` is `Eq`, so its `PartialEq` is the compiler's"
+				))
+				.with_label(
+					SourceSpan::new(file_id, span)
+						.primary_label()
+						.with_message("remove this impl"),
+				)
+				.with_label(
+					at_target
+						.secondary_label()
+						.with_message("`Eq` is implemented here"),
+				)
+				.with_note(
+					"the compiler supplies `==` for an `Eq` type, comparing \
+					 every field, so the type has one `==`",
+				);
+			sema.diagnostics.push(diagnostic);
+		}
+		let Type::Struct {
+			struct_index,
+			type_args,
+		} = *sema.types.resolve(target)
+		else {
+			return Ok(());
+		};
+		let signature = &sema.structs[usize::from(struct_index)];
+		let (struct_frame, fields) =
+			(signature.generic_params, signature.field_types);
+		let args = ImplArgs::from(sema.types.list(type_args));
+		// Read one field at a time: substituting may store more lists.
+		let field_types: Vec<TypeIndex> = (0..fields.len())
+			.map(|at| {
+				let field = sema.types.list(fields)[at];
+				sema.types.substitute(
+					field,
+					Substitution {
+						frames: &sema.generic_frames,
+						frame: struct_frame,
+						args: &args,
+					},
+				)
+			})
+			.collect();
+		let owner = FieldOwner::Struct(struct_index);
+		let field_range = owner.fields(&sema.decls);
+		let struct_file = sema.decls.file_id(owner.loc(&sema.decls));
+		let field_site = |sema: &Semantics, at: usize| {
+			let field = FieldIdx::new(at as u32);
+			let name = sema
+				.decls
+				.fields
+				.name(field_range, field)
+				.map(|name| self.strings.resolve(name).unwrap().to_owned());
+			let span = sema.decls.fields.name_span(field_range, field);
+			(name, SourceSpan::new(struct_file, span))
+		};
+		let normalized_env = sema.normalize_env(self.strings, frame);
+		let at = match sema.first_part_not_eq(
+			self.strings,
+			normalized_env,
+			&field_types,
+		) {
+			Ok(at) => at,
+			Err(error) => {
+				return sema.report_unfinished(
+					self.strings,
+					Err(error),
+					at_target,
+				);
+			}
+		};
+		if let Some(at) = at {
+			let (name, site) = field_site(sema, at);
+			let name = name.map_or("a field".to_owned(), |n| format!("`{n}`"));
+			let formatter = sema.type_formatter(self.strings);
+			let ty = formatter.display_type(target).to_string();
+			let field_ty = formatter.display_type(field_types[at]).to_string();
+			let mut diagnostic = Diagnostic::error()
+				.with_code(DiagnosticCode::TraitBoundViolation.code())
+				.with_message(format!(
+					"`Eq` for `{ty}` needs field {name} to be `Eq`, but \
+					 `{field_ty}` is not known to be"
+				))
+				.with_label(
+					site.primary_label()
+						.with_message(format!("`{field_ty}` is not `Eq`")),
+				)
+				.with_label(
+					at_target
+						.secondary_label()
+						.with_message("`Eq` is implemented here"),
+				);
+			if sema.types.is_param_or_projection(field_types[at]) {
+				diagnostic = diagnostic.with_note(format!(
+					"help: require it on the impl: `{field_ty}: Eq`"
+				));
+			}
+			sema.diagnostics.push(diagnostic);
 		}
 		Ok(())
 	}
@@ -1663,6 +1811,64 @@ mod tests {
 				&self.files,
 			)
 		}
+	}
+
+	/// An `Eq` impl is empty, written with a block or without one; every
+	/// field is `Eq` under its bounds, and the written bound on a generic
+	/// impl is what makes a parameter's field `Eq`.
+	#[test]
+	fn an_eq_impl_whose_fields_are_eq_reports_nothing() {
+		let case = TestCase::new(indoc! {"
+			enum Color(value: u8) { Red = 0 }
+			struct Errno(code: u16, color: Color, at: (u32, Char));
+			impl Eq for Errno {}
+			struct Pair<T>(a: T, b: T);
+			impl<T: Eq> Eq for Pair<T>;
+			func same(a: Pair<Errno>, b: Pair<Errno>) -> Bool { a == b }
+		"});
+		case.diagnostics().assert_none();
+	}
+
+	#[test]
+	fn an_eq_impl_needs_every_field_eq() {
+		let case = TestCase::new(indoc! {"
+			struct Reading(at: u32, value: f32);
+			impl Eq for Reading {}
+			struct Pair<T>(a: T, b: T);
+			impl<T: StackValue> Eq for Pair<T> {}
+		"});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::TraitBoundViolation,
+			DiagnosticCode::TraitBoundViolation,
+		]);
+		case.diagnostics().assert_error_saying(
+			"`Eq` for `Reading` needs field `value` to be `Eq`, but `f32` is \
+			 not known to be",
+		);
+		assert_eq!(
+			case.sema.diagnostics[1].notes,
+			["help: require it on the impl: `T: Eq`"]
+		);
+	}
+
+	#[test]
+	fn an_eq_impl_has_no_members_and_no_written_partial_eq() {
+		let case = TestCase::new(indoc! {"
+			struct Errno(code: u16);
+			impl PartialEq for Errno {
+				func eq(self: Self, other: Self) -> Bool { self.code == other.code }
+			}
+			impl Eq for Errno {
+				func eq(self: Self, other: Self) -> Bool { Bool::True }
+			}
+		"});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::NotATraitMember,
+			DiagnosticCode::DuplicateTraitImpl,
+		]);
+		case.diagnostics().assert_error_saying(
+			"`Errno` is `Eq`, so its `PartialEq` is the compiler's",
+		);
 	}
 
 	#[test]

@@ -585,9 +585,10 @@ const BLOCK: Delimiters = Delimiters {
 };
 
 /// A delimited list as parsed: its items, its span, delimiters included,
-/// and whether a separator follows the last item.
+/// and whether a separator follows the last item. Nearly every list has a
+/// few items, kept inline until they are pushed to their column.
 struct Delimited<T> {
-	items: Vec<Spanned<T>>,
+	items: SmallVec<[Spanned<T>; 4]>,
 	span: TextSpan,
 	trailing: bool,
 }
@@ -647,9 +648,9 @@ impl ListItem for MatchArm {
 	}
 }
 
-impl ListItem for Item {
+impl ListItem for ItemNode {
 	fn ends_in_block(&self, _ast: &AstBuilder) -> bool {
-		self.ends_in_brace()
+		self.item.ends_in_brace()
 	}
 }
 
@@ -696,7 +697,7 @@ impl<'ctx> Parser<'ctx> {
 			diagnostics: Vec::new(),
 		};
 
-		let mut items: Vec<Spanned<Item>> = Vec::new();
+		let mut items: Vec<Spanned<ItemNode>> = Vec::new();
 		loop {
 			let item_attrs = match Parser::parse_attributes(&mut parser) {
 				Ok(attrs) => attrs,
@@ -713,17 +714,14 @@ impl<'ctx> Parser<'ctx> {
 				continue;
 			}
 
-			let item_handler = match parser.get_item_handler(start_token) {
-				Ok(handler) => handler,
-				Err(_) => match parser.recover_from_invalid_item(start_token) {
-					Some(handler) => handler,
-					None => break,
-				},
-			};
+			if !parser.starts_item(start_token)
+				&& !parser.recover_from_invalid_item(start_token)
+			{
+				break;
+			}
 
-			match item_handler(&mut parser) {
-				Ok(mut item) => {
-					item.inner.set_attributes(item_attrs);
+			match parser.parse_item(item_attrs) {
+				Ok(item) => {
 					// TODO: report a missing semicolon
 					if !item.inner.ends_in_block(&parser.ast) {
 						parser.lexer.next_if(Token::SemiColon);
@@ -733,7 +731,7 @@ impl<'ctx> Parser<'ctx> {
 				Err(_) => continue,
 			}
 		}
-		let root = parser.ast.push_nodes(items);
+		let root = parser.ast.push_items(items);
 
 		let Parser {
 			lexer,
@@ -762,20 +760,17 @@ impl<'ctx> Parser<'ctx> {
 	fn recover_from_invalid_item(
 		&mut self,
 		start_token: Spanned<Token>,
-	) -> Option<fn(parser: &mut Parser) -> Result<Spanned<Item>, ()>> {
+	) -> bool {
 		let mut end_token = None;
-		let handler = loop {
+		let found = loop {
 			let token = self.lexer.peek();
 			if token.inner == Token::Eof {
-				break None;
+				break false;
 			}
-
-			match self.get_item_handler(token) {
-				Ok(handler) => break Some(handler),
-				Err(_) => {
-					end_token = Some(self.lexer.next());
-				}
+			if self.starts_item(token) {
+				break true;
 			}
+			end_token = Some(self.lexer.next());
 		};
 
 		self.diagnostics.push(report_invalid_item(
@@ -788,36 +783,67 @@ impl<'ctx> Parser<'ctx> {
 			},
 		));
 
-		handler
+		found
 	}
 
-	fn get_item_handler(
+	/// Whether `token` starts an item: its keyword, or the `pub` before it.
+	fn starts_item(&self, token: Spanned<Token>) -> bool {
+		token.inner == Token::Keyword(Keyword::Pub)
+			|| Self::item_handler(token).is_some()
+	}
+
+	/// An item, after the attributes written before it (`attributes`): the
+	/// `pub`, if one is written, and the item itself. Whether the `pub` is
+	/// allowed on the item is checking's question.
+	fn parse_item(
 		&mut self,
+		attributes: List<Attribute>,
+	) -> Result<Spanned<ItemNode>, ()> {
+		let pub_at = self
+			.lexer
+			.next_if(Token::Keyword(Keyword::Pub))
+			.map(|token| token.span.start);
+		let token = self.lexer.peek();
+		let Some(handler) = Self::item_handler(token) else {
+			self.diagnostics
+				.push(report_invalid_item(self.file_id, token.span));
+			return Err(());
+		};
+		let item = handler(self)?;
+		Ok(Spanned {
+			inner: ItemNode {
+				item: item.inner,
+				prefix: ItemPrefix { attributes, pub_at },
+			},
+			span: item.span,
+		})
+	}
+
+	fn item_handler(
 		token: Spanned<Token>,
-	) -> Result<fn(parser: &mut Parser) -> Result<Spanned<Item>, ()>, ()> {
+	) -> Option<fn(parser: &mut Parser) -> Result<Spanned<Item>, ()>> {
 		let keyword = match token.inner {
 			Token::Keyword(keyword) => Some(keyword),
 			_ => None,
 		};
 
 		match keyword {
-			Some(Keyword::Func) => Ok(Parser::parse_function_definition_item),
-			Some(Keyword::Global) => Ok(Parser::parse_global_definition_item),
-			Some(Keyword::Export) => Ok(Parser::parse_export_item),
-			Some(Keyword::Import) => Ok(Parser::parse_import_block),
-			Some(Keyword::Enum) => Ok(Parser::parse_enum_item),
-			Some(Keyword::Impl) => Ok(Parser::parse_impl_item),
-			Some(Keyword::Struct) => Ok(Parser::parse_struct_item),
-			Some(Keyword::Memory) => Ok(Parser::parse_memory_item),
-			Some(Keyword::Const) => Ok(Parser::parse_const_item),
-			Some(Keyword::Mod) => Ok(Parser::parse_module_item),
-			Some(Keyword::Use) => Ok(Parser::parse_use_item),
-			Some(Keyword::Package) => Ok(Parser::parse_crate_item),
-			Some(Keyword::Pub) => Ok(Parser::parse_pub_item),
-			Some(Keyword::Trait) => Ok(Parser::parse_trait_item),
-			Some(Keyword::Typeset) => Ok(Parser::parse_typeset_item),
-			Some(Keyword::Type) => Ok(Parser::parse_type_alias_item),
-			_ => Err(()),
+			Some(Keyword::Func) => Some(Parser::parse_function_definition_item),
+			Some(Keyword::Global) => Some(Parser::parse_global_definition_item),
+			Some(Keyword::Export) => Some(Parser::parse_export_item),
+			Some(Keyword::Import) => Some(Parser::parse_import_block),
+			Some(Keyword::Enum) => Some(Parser::parse_enum_item),
+			Some(Keyword::Impl) => Some(Parser::parse_impl_item),
+			Some(Keyword::Struct) => Some(Parser::parse_struct_item),
+			Some(Keyword::Memory) => Some(Parser::parse_memory_item),
+			Some(Keyword::Const) => Some(Parser::parse_const_item),
+			Some(Keyword::Mod) => Some(Parser::parse_module_item),
+			Some(Keyword::Use) => Some(Parser::parse_use_item),
+			Some(Keyword::Package) => Some(Parser::parse_crate_item),
+			Some(Keyword::Trait) => Some(Parser::parse_trait_item),
+			Some(Keyword::Typeset) => Some(Parser::parse_typeset_item),
+			Some(Keyword::Type) => Some(Parser::parse_type_alias_item),
+			_ => None,
 		}
 	}
 
@@ -845,7 +871,7 @@ impl<'ctx> Parser<'ctx> {
 		open: TextSpan,
 		item: ItemParser<T>,
 	) -> Delimited<T> {
-		let mut items: Vec<Spanned<T>> = Vec::new();
+		let mut items: SmallVec<[Spanned<T>; 4]> = SmallVec::new();
 		let mut trailing = false;
 		let close = loop {
 			let token = self.lexer.peek();
@@ -1542,7 +1568,8 @@ impl<'ctx> Parser<'ctx> {
 					.push(report_invalid_namespace(self.file_id, bad.span));
 				self.push_path(smallvec![PathSegment::missing(after)])
 			};
-			let span = TextSpan::new(open_span.start, path.span.end);
+			let span =
+				TextSpan::new(open_span.start, self.ast.path_span(path).end);
 			let segments = path.segments;
 			let kind = match root {
 				BracketedRoot::Qualified(root) => {
@@ -1786,14 +1813,10 @@ impl<'ctx> Parser<'ctx> {
 		Ok(Spanned {
 			inner: match block {
 				Some(block) => Item::Function {
-					pub_at: None,
-					attributes: List::EMPTY,
 					signature: parser.ast.push_signature(signature.inner),
 					block,
 				},
 				None => Item::FunctionDeclaration {
-					pub_at: None,
-					attributes: List::EMPTY,
 					signature: parser.ast.push_signature(signature.inner),
 				},
 			},
@@ -1804,10 +1827,8 @@ impl<'ctx> Parser<'ctx> {
 	/// A path written into the tree, spanned from its first name to its
 	/// last.
 	fn push_path(&mut self, segments: PathSegments) -> Path {
-		let span = AST::path_span(&segments);
 		Path {
 			segments: self.ast.push_list(segments),
-			span,
 		}
 	}
 
@@ -1855,29 +1876,37 @@ impl<'ctx> Parser<'ctx> {
 	/// parsed carried args — `Vec<T>::Item` is a plain path here, same as
 	/// `Vec::Item`.
 	fn parse_type_path(&mut self) -> Result<Path, ()> {
+		self.parse_type_path_ending().map(|(path, _)| path)
+	}
+
+	/// A type path and where it ends: after its last segment's type
+	/// arguments, which its span leaves out.
+	fn parse_type_path_ending(&mut self) -> Result<(Path, TextOffset), ()> {
 		let mut ident = self.parse_path_ident()?;
 		let mut segments = PathSegments::new();
-		loop {
+		let end = loop {
 			let mut segment = PathSegment::new(ident);
+			let mut end = ident.span.end;
 			if self.lexer.peek().inner == Token::LeftArrow {
-				let (args, _) = self.parse_type_args()?;
+				let (args, close_span) = self.parse_type_args()?;
 				segment.type_args = args;
+				end = close_span.end;
 			}
 			segments.push(segment);
 			if self.lexer.peek().inner != Token::ColonColon {
-				break;
+				break end;
 			}
 			self.lexer.next(); // consume `::`
 			ident = self.parse_path_ident()?;
-		}
+		};
 
-		Ok(self.push_path(segments))
+		Ok((self.push_path(segments), end))
 	}
 
 	/// Parse a single bound: a path optionally followed by `where { ... }` bindings.
 	fn parse_bound(&mut self) -> Result<BoundId, ()> {
 		let path = self.parse_type_path()?;
-		let path_span = path.span;
+		let path_span = self.ast.path_span(path);
 		let segments = path.segments;
 
 		if self.peek_keyword() == Some(Keyword::Where) {
@@ -2096,7 +2125,7 @@ impl<'ctx> Parser<'ctx> {
 				.push(report_invalid_namespace(self.file_id, bad.span));
 			self.push_path(smallvec![PathSegment::missing(after)])
 		};
-		let span = TextSpan::new(open_span.start, path.span.end);
+		let span = TextSpan::new(open_span.start, self.ast.path_span(path).end);
 		let segments = path.segments;
 		let kind = match root {
 			BracketedRoot::Qualified(root) => TypeExpression::QualifiedPath {
@@ -2491,7 +2520,7 @@ impl<'ctx> Parser<'ctx> {
 				.push(report_invalid_namespace(self.file_id, bad.span));
 			self.push_path(smallvec![PathSegment::missing(after)])
 		};
-		let span = TextSpan::new(open_span.start, path.span.end);
+		let span = TextSpan::new(open_span.start, self.ast.path_span(path).end);
 		let segments = path.segments;
 		let kind = match root {
 			BracketedRoot::Qualified(root) => Expression::QualifiedPath {
@@ -2970,7 +2999,7 @@ impl<'ctx> Parser<'ctx> {
 			}
 			_ => None,
 		};
-		let statements: Vec<StmtId> = list
+		let statements: SmallVec<[StmtId; 4]> = list
 			.items
 			.into_iter()
 			.map(|statement| {
@@ -3705,12 +3734,10 @@ impl<'ctx> Parser<'ctx> {
 		);
 		Ok(Spanned {
 			inner: Item::Global {
-				pub_at: None,
 				mut_at,
 				name,
 				ty,
 				value,
-				attributes: List::EMPTY,
 			},
 			span,
 		})
@@ -3738,14 +3765,12 @@ impl<'ctx> Parser<'ctx> {
 		);
 		Ok(Spanned {
 			inner: Item::Const {
-				pub_at: None,
 				name: Spanned {
 					inner: name_symbol,
 					span: name_span,
 				},
 				ty,
 				value,
-				attributes: List::EMPTY,
 			},
 			span,
 		})
@@ -3885,14 +3910,12 @@ impl<'ctx> Parser<'ctx> {
 
 		Ok(Spanned {
 			inner: Item::Enum {
-				pub_at: None,
 				repr,
 				name: Spanned {
 					inner: name_symbol,
 					span: name_span,
 				},
 				variants: variants.inner,
-				attributes: List::EMPTY,
 			},
 			span,
 		})
@@ -4018,80 +4041,53 @@ impl<'ctx> Parser<'ctx> {
 		}
 	}
 
+	/// `impl Target { ... }` or `impl Trait for Target { ... }`. The block
+	/// may be left out (`impl Eq for Errno;`), which means the same as an
+	/// empty one; the item then ends at its target, and a `;` follows it.
 	fn parse_impl_item(parser: &mut Parser) -> Result<Spanned<Item>, ()> {
 		let impl_span = parser.lexer.next().span;
 
 		let generic_params = parser.parse_optional_generic_params()?;
 
-		let first_path = parser.parse_type_path()?;
-		if let Some(Keyword::For) = parser.peek_keyword() {
-			parser.lexer.next(); // consume `for`
-			let target = parser.parse_type_path()?;
+		let (first_path, first_end) = parser.parse_type_path_ending()?;
+		let (trait_name, target, target_end) =
+			if let Some(Keyword::For) = parser.peek_keyword() {
+				parser.lexer.next(); // consume `for`
+				let (target, end) = parser.parse_type_path_ending()?;
+				(Some(first_path), target, end)
+			} else {
+				(None, first_path, first_end)
+			};
 
+		let (open_brace, items, end) = if parser.lexer.peek().inner
+			== Token::OpenBrace
+		{
 			let items = parser.separated(BLOCK, Parser::parse_impl_member)?;
-
-			// A trait impl's members are reachable exactly where the trait
-			// is, so `pub` on one decides nothing. `parse_impl_member` still
-			// accepts it — it is shared with inherent impls, whose members do
-			// carry visibility, and it has no way to tell which it is parsing
-			// — so the qualifier is judged here, where that is known, rather
-			// than by the member parser itself.
-			for item in &items.items {
-				let (ImplItem::Function { pub_at, .. }
-				| ImplItem::Constant { pub_at, .. }
-				| ImplItem::AssocType { pub_at, .. }) = item.inner;
-				let Some(pub_at) = pub_at else {
-					continue;
-				};
-				parser.diagnostics.push(
-					Diagnostic::error()
-						.with_code(
-							DiagnosticCode::VisibilityNotPermitted.code(),
-						)
-						.with_message(
-							"visibility qualifiers are not permitted here",
-						)
-						.with_label(
-							Label::primary(
-								parser.file_id,
-								Keyword::Pub.span_at(pub_at),
-							)
-							.with_message("remove the qualifier"),
-						)
-						.with_note(
-							"trait impl items always share the visibility of \
-							 the trait they implement",
-						),
-				);
-			}
-
 			let items = parser.push_delimited_nodes(items);
-			let span = TextSpan::new(impl_span.start, items.span.end);
-			return Ok(Spanned {
-				inner: Item::TraitImpl {
-					generic_params: generic_params.list,
-					generic_params_span: generic_params.span,
-					items: items.inner,
-					target,
-					trait_name: first_path,
-				},
-				span,
-			});
+			(Some(items.span.start), items.inner, items.span.end)
+		} else {
+			(None, List::EMPTY, target_end)
 		};
 
-		let items = parser.separated(BLOCK, Parser::parse_impl_member)?;
-		let items = parser.push_delimited_nodes(items);
-
-		let span = TextSpan::new(impl_span.start, items.span.end);
-		Ok(Spanned {
-			inner: Item::InherentImpl {
+		let span = TextSpan::new(impl_span.start, end);
+		let inner = match trait_name {
+			Some(trait_name) => Item::TraitImpl {
 				generic_params: generic_params.list,
 				generic_params_span: generic_params.span,
-				items: items.inner,
-				target: first_path,
+				trait_name,
+				target,
+				open_brace,
+				items,
 			},
-			span,
-		})
+			None => Item::InherentImpl {
+				generic_params: generic_params.list,
+				generic_params_span: generic_params.span,
+				target,
+				open_brace,
+				items,
+			},
+		};
+		Ok(Spanned { inner, span })
 	}
 
 	fn parse_trait_item(parser: &mut Parser) -> Result<Spanned<Item>, ()> {
@@ -4112,25 +4108,9 @@ impl<'ctx> Parser<'ctx> {
 			|parser: &mut Parser| -> Result<Spanned<TraitItem>, ()> {
 				let attributes = Parser::parse_attributes(parser)?;
 
-				if let Some(Keyword::Pub) = parser.peek_keyword() {
-					let pub_span = parser.lexer.next().span;
-					parser.diagnostics.push(
-						Diagnostic::error()
-							.with_code(
-								DiagnosticCode::VisibilityNotPermitted.code(),
-							)
-							.with_message(
-								"visibility qualifiers are not permitted here",
-							)
-							.with_label(
-								Label::primary(parser.file_id, pub_span)
-									.with_message("remove the qualifier"),
-							)
-							.with_note(
-								"trait items always share the visibility of their trait",
-							),
-					);
-				}
+				let pub_at =
+					matches!(parser.peek_keyword(), Some(Keyword::Pub))
+						.then(|| parser.lexer.next().span.start);
 
 				match parser.peek_keyword() {
 					Some(Keyword::Type) => {
@@ -4164,6 +4144,7 @@ impl<'ctx> Parser<'ctx> {
 						);
 						Ok(Spanned {
 							inner: TraitItem::AssociatedType {
+								pub_at,
 								name: Spanned {
 									inner: name_symbol,
 									span: name_span,
@@ -4206,6 +4187,7 @@ impl<'ctx> Parser<'ctx> {
 						);
 						Ok(Spanned {
 							inner: TraitItem::Const {
+								pub_at,
 								name: Spanned {
 									inner: name_symbol,
 									span: name_span,
@@ -4238,6 +4220,7 @@ impl<'ctx> Parser<'ctx> {
 
 						Ok(Spanned {
 							inner: TraitItem::Function {
+								pub_at,
 								attributes,
 								signature: parser
 									.ast
@@ -4264,8 +4247,6 @@ impl<'ctx> Parser<'ctx> {
 		let span = TextSpan::new(trait_span.start, items.span.end);
 		Ok(Spanned {
 			inner: Item::Trait {
-				pub_at: None,
-				attributes: List::EMPTY,
 				name,
 				supertraits,
 				items: items.inner,
@@ -4293,7 +4274,7 @@ impl<'ctx> Parser<'ctx> {
 
 		let members = parser.separated(BRACES, |parser: &mut Parser| {
 			let path = parser.parse_type_path()?;
-			let span = path.span;
+			let span = parser.ast.path_span(path);
 			Ok(Spanned { inner: path, span })
 		})?;
 		let members = parser.push_delimited(members);
@@ -4301,8 +4282,6 @@ impl<'ctx> Parser<'ctx> {
 		let span = TextSpan::new(typeset_span.start, members.span.end);
 		Ok(Spanned {
 			inner: Item::TypeSet {
-				pub_at: None,
-				attributes: List::EMPTY,
 				name,
 				bounds,
 				members: members.inner,
@@ -4364,8 +4343,6 @@ impl<'ctx> Parser<'ctx> {
 		let span = TextSpan::new(struct_span.start, fields.span.end);
 		Ok(Spanned {
 			inner: Item::Struct {
-				pub_at: None,
-				attributes: List::EMPTY,
 				name,
 				generic_params: generic_params.list,
 				generic_params_span: generic_params.span,
@@ -4429,7 +4406,6 @@ impl<'ctx> Parser<'ctx> {
 		let span = TextSpan::new(type_span.start, end);
 		Ok(Spanned {
 			inner: Item::TypeAlias {
-				pub_at: None,
 				name: Spanned {
 					inner: name_symbol,
 					span: name_span,
@@ -4438,65 +4414,9 @@ impl<'ctx> Parser<'ctx> {
 				generic_params_span: generic_params.span,
 				bounds,
 				body,
-				attributes: List::EMPTY,
 			},
 			span,
 		})
-	}
-
-	fn parse_pub_item(parser: &mut Parser) -> Result<Spanned<Item>, ()> {
-		let pub_span = parser.lexer.next().span; // consume `pub`
-		let token = parser.lexer.peek();
-		let handler = match parser.get_item_handler(token) {
-			Ok(handler) => handler,
-			Err(_) => {
-				parser
-					.diagnostics
-					.push(report_invalid_item(parser.file_id, token.span));
-				return Err(());
-			}
-		};
-
-		let mut item = handler(parser)?;
-		match &mut item.inner {
-			Item::Function { pub_at: span, .. }
-			| Item::FunctionDeclaration { pub_at: span, .. }
-			| Item::PackageConst { pub_at: span, .. }
-			| Item::PackageType { pub_at: span, .. }
-			| Item::Global { pub_at: span, .. }
-			| Item::Enum { pub_at: span, .. }
-			| Item::Struct { pub_at: span, .. }
-			| Item::Const { pub_at: span, .. }
-			| Item::Module { pub_at: span, .. }
-			| Item::ModuleDeclaration { pub_at: span, .. }
-			| Item::Trait { pub_at: span, .. }
-			| Item::TypeSet { pub_at: span, .. }
-			| Item::Memory { pub_at: span, .. }
-			| Item::TypeAlias { pub_at: span, .. }
-			| Item::PackageInstance { pub_at: span, .. }
-			| Item::Import { pub_at: span, .. }
-			| Item::Use { pub_at: span, .. } => *span = Some(pub_span.start),
-			Item::Export { .. }
-			| Item::ExportBlock { .. }
-			| Item::InherentImpl { .. }
-			| Item::TraitImpl { .. } => {
-				parser.diagnostics.push(
-					Diagnostic::error()
-						.with_code(
-							DiagnosticCode::VisibilityNotPermitted.code(),
-						)
-						.with_message(
-							"visibility qualifiers are not permitted here",
-						)
-						.with_label(
-							Label::primary(parser.file_id, pub_span)
-								.with_message("remove the qualifier"),
-						),
-				);
-			}
-		}
-
-		Ok(item)
 	}
 
 	fn parse_memory_item(parser: &mut Parser) -> Result<Spanned<Item>, ()> {
@@ -4512,12 +4432,7 @@ impl<'ctx> Parser<'ctx> {
 			parser.ast.types.spans[usize::from(size)].end,
 		);
 		Ok(Spanned {
-			inner: Item::Memory {
-				pub_at: None,
-				attributes: List::EMPTY,
-				name,
-				size,
-			},
+			inner: Item::Memory { name, size },
 			span,
 		})
 	}
@@ -4588,28 +4503,6 @@ impl<'ctx> Parser<'ctx> {
 		};
 		let token = parser.lexer.peek();
 		let keyword = parser.peek_keyword();
-		if let Some(at) = pub_at
-			&& !matches!(keyword, Some(Keyword::Use))
-		{
-			parser.diagnostics.push(
-				Diagnostic::error()
-					.with_code(DiagnosticCode::VisibilityNotPermitted.code())
-					.with_message(
-						"visibility qualifiers are not permitted on host import declarations",
-					)
-					.with_label(
-						SourceSpan::new(
-							parser.file_id,
-							Keyword::Pub.span_at(at),
-						)
-						.primary_label()
-						.with_message("remove `pub`"),
-					)
-					.with_note(
-						"inside an import block, `pub` is supported on `use` items only",
-					),
-			);
-		}
 		// An entry with a field name starts at it.
 		let entry_span = |span: TextSpan| match external_name {
 			Some(name) => TextSpan::new(name.start, span.end),
@@ -4639,6 +4532,7 @@ impl<'ctx> Parser<'ctx> {
 			Some(Keyword::Func) => {
 				parser.parse_function_signature().map(|signature| Spanned {
 					inner: ImportEntry::Declaration {
+						pub_at,
 						external_name,
 						declaration: ImportDeclaration::Function {
 							signature: parser
@@ -4653,6 +4547,7 @@ impl<'ctx> Parser<'ctx> {
 				.parse_global_import_declaration()
 				.map(|decl| Spanned {
 					inner: ImportEntry::Declaration {
+						pub_at,
 						external_name,
 						declaration: decl.inner,
 					},
@@ -4662,6 +4557,7 @@ impl<'ctx> Parser<'ctx> {
 				.parse_memory_import_declaration()
 				.map(|decl| Spanned {
 					inner: ImportEntry::Declaration {
+						pub_at,
 						external_name,
 						declaration: decl.inner,
 					},
@@ -4678,23 +4574,10 @@ impl<'ctx> Parser<'ctx> {
 
 	fn parse_module_body_item(
 		parser: &mut Parser,
-	) -> Result<Spanned<Item>, ()> {
-		let item_attrs =
+	) -> Result<Spanned<ItemNode>, ()> {
+		let attributes =
 			Parser::parse_attributes(parser).unwrap_or(List::EMPTY);
-		let token = parser.lexer.peek();
-		match parser.get_item_handler(token) {
-			Ok(handler) => {
-				let mut item = handler(parser)?;
-				item.inner.set_attributes(item_attrs);
-				Ok(item)
-			}
-			Err(()) => {
-				parser
-					.diagnostics
-					.push(report_invalid_item(parser.file_id, token.span));
-				Err(())
-			}
-		}
+		parser.parse_item(attributes)
 	}
 
 	fn parse_module_item(parser: &mut Parser) -> Result<Spanned<Item>, ()> {
@@ -4708,12 +4591,14 @@ impl<'ctx> Parser<'ctx> {
 		if parser.lexer.peek().inner == Token::OpenBrace {
 			let items =
 				parser.separated(BLOCK, Parser::parse_module_body_item)?;
-			let items = parser.push_delimited_nodes(items);
+			let items = Spanned {
+				inner: parser.ast.push_items(items.items),
+				span: items.span,
+			};
 
 			let span = TextSpan::new(module_span.start, items.span.end);
 			Ok(Spanned {
 				inner: Item::Module {
-					pub_at: None,
 					name: Spanned {
 						inner: name_symbol,
 						span: name_span,
@@ -4726,7 +4611,6 @@ impl<'ctx> Parser<'ctx> {
 		} else {
 			Ok(Spanned {
 				inner: Item::ModuleDeclaration {
-					pub_at: None,
 					name: Spanned {
 						inner: name_symbol,
 						span: name_span,
@@ -4748,7 +4632,7 @@ impl<'ctx> Parser<'ctx> {
 		let tree = parser.ast.push_node(tree.inner, tree.span);
 		Ok(Spanned {
 			span,
-			inner: Item::Use { pub_at: None, tree },
+			inner: Item::Use { tree },
 		})
 	}
 
@@ -4912,9 +4796,7 @@ impl<'ctx> Parser<'ctx> {
 				};
 				(
 					Item::PackageConst {
-						pub_at: None,
 						package_at: package_span.start,
-						attributes: List::EMPTY,
 						name,
 						ty,
 					},
@@ -4943,9 +4825,7 @@ impl<'ctx> Parser<'ctx> {
 				};
 				(
 					Item::PackageType {
-						pub_at: None,
 						package_at: package_span.start,
-						attributes: List::EMPTY,
 						name,
 						generic_params: generic_params.list,
 						generic_params_span: generic_params.span,
@@ -5021,7 +4901,6 @@ impl<'ctx> Parser<'ctx> {
 		Ok(Spanned {
 			span: TextSpan::new(package_span.start, end),
 			inner: Item::PackageInstance {
-				pub_at: None,
 				package,
 				alias,
 				open_brace,
@@ -5068,7 +4947,6 @@ impl<'ctx> Parser<'ctx> {
 
 		Ok(Spanned {
 			inner: Item::Import {
-				pub_at: None,
 				external_name,
 				internal_name,
 				entries: items.inner,

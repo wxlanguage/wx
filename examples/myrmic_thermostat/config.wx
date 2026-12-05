@@ -38,12 +38,6 @@ impl Mode {
     }
 }
 
-impl PartialEq for Mode {
-    func eq(self: Self, other: Self) -> Bool {
-        self.value == other.value
-    }
-}
-
 impl Eq for Mode {}
 
 /// Thermostat configuration persisted under private KV key `"config"`.

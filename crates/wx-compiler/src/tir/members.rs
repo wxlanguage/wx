@@ -388,22 +388,34 @@ impl Semantics {
 
 	/// The traits some type of `target`'s may have: those its impls
 	/// implement, and those the compiler implements for typed function
-	/// references, slices and arrays.
+	/// references, slices and arrays, for enums (`Eq` and `PartialEq`), and
+	/// `PartialEq` for a target with an `Eq` impl.
 	pub(super) fn trait_candidates(
 		&self,
 		target: ImplTarget,
 	) -> impl Iterator<Item = TraitIdx> + use<'_> {
 		let intrinsics = &self.decls.intrinsics;
+		let written = self.impl_dispatch.trait_candidates(target);
 		let callable =
 			(target == ImplTarget::TypedFuncref).then_some(intrinsics.call);
 		let sequence = matches!(target, ImplTarget::Slice | ImplTarget::Array)
 			.then_some([intrinsics.slice, intrinsics.array]);
-		self.impl_dispatch
-			.trait_candidates(target)
+		let is_enum = matches!(target, ImplTarget::Enum(_));
+		let has_eq = written
+			.iter()
+			.any(|&(trait_index, _)| Some(trait_index) == intrinsics.eq);
+		let equality = [
+			is_enum.then_some(intrinsics.eq).flatten(),
+			(is_enum || has_eq)
+				.then_some(intrinsics.partial_eq)
+				.flatten(),
+		];
+		written
 			.iter()
 			.map(|&(trait_index, _)| trait_index)
 			.chain(callable.flatten())
 			.chain(sequence.into_iter().flatten().flatten())
+			.chain(equality.into_iter().flatten())
 	}
 
 	/// The member a type-position `lookup` of `segment` off `current` found,
@@ -2636,6 +2648,7 @@ mod tests {
 		);
 		assert_eq!(names(&mut case, "T::show"), ["show", "make"]);
 		assert_eq!(names(&mut case, "W::wrap"), ["wrap"]);
-		assert_eq!(names(&mut case, "Kind::of"), ["of"]);
+		// An enum is `PartialEq` by the compiler's rule.
+		assert_eq!(names(&mut case, "Kind::of"), ["of", "eq", "ne"]);
 	}
 }

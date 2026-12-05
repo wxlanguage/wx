@@ -127,12 +127,6 @@ impl Sri {
     }
 }
 
-impl PartialEq for Sri {
-    func eq(self: Self, other: Self) -> Bool {
-        self.hi == other.hi && self.lo == other.lo
-    }
-}
-
 impl Eq for Sri {}
 
 /// Per-invocation context passed to every Myrmic cell handler.

@@ -544,31 +544,24 @@ impl AttributeTarget {
 		}
 	}
 
-	/// The attributes written on an item, and what they are written on.
-	fn of_item(item: &ast::Item) -> Option<(Self, ast::List<ast::Attribute>)> {
+	/// What an item's attributes are written on; `None` for the kinds that
+	/// take none.
+	fn of_item(item: &ast::Item) -> Option<Self> {
 		Some(match item {
-			ast::Item::Function { attributes, .. } => {
-				(Self::Function, *attributes)
+			ast::Item::Function { .. } => Self::Function,
+			ast::Item::FunctionDeclaration { .. } => Self::FunctionDeclaration,
+			ast::Item::Struct { .. } => Self::Struct,
+			ast::Item::Memory { .. } => Self::Memory,
+			ast::Item::Enum { .. } => Self::Enum,
+			ast::Item::Const { .. } | ast::Item::PackageConst { .. } => {
+				Self::Constant
 			}
-			ast::Item::FunctionDeclaration { attributes, .. } => {
-				(Self::FunctionDeclaration, *attributes)
+			ast::Item::Global { .. } => Self::Global,
+			ast::Item::TypeAlias { .. } | ast::Item::PackageType { .. } => {
+				Self::TypeAlias
 			}
-			ast::Item::Struct { attributes, .. } => (Self::Struct, *attributes),
-			ast::Item::Memory { attributes, .. } => (Self::Memory, *attributes),
-			ast::Item::Enum { attributes, .. } => (Self::Enum, *attributes),
-			ast::Item::Const { attributes, .. }
-			| ast::Item::PackageConst { attributes, .. } => {
-				(Self::Constant, *attributes)
-			}
-			ast::Item::Global { attributes, .. } => (Self::Global, *attributes),
-			ast::Item::TypeAlias { attributes, .. }
-			| ast::Item::PackageType { attributes, .. } => {
-				(Self::TypeAlias, *attributes)
-			}
-			ast::Item::Trait { attributes, .. } => (Self::Trait, *attributes),
-			ast::Item::TypeSet { attributes, .. } => {
-				(Self::Typeset, *attributes)
-			}
+			ast::Item::Trait { .. } => Self::Trait,
+			ast::Item::TypeSet { .. } => Self::Typeset,
 			ast::Item::Export { .. }
 			| ast::Item::ExportBlock { .. }
 			| ast::Item::Import { .. }
@@ -1358,7 +1351,8 @@ pub struct IntrinsicDefs {
 	pub not: Option<TraitIdx>,
 	pub partial_eq: Option<TraitIdx>,
 	pub partial_ord: Option<TraitIdx>,
-	/// core's `Eq`, the total-equality marker used by pattern tests.
+	/// core's `Eq`, structural equality: the compiler implements it and,
+	/// for a type that has it, supplies `PartialEq`.
 	pub eq: Option<TraitIdx>,
 	pub memory: Option<TraitIdx>,
 	/// `Memory`'s declaration of `Size`.
@@ -1412,14 +1406,16 @@ pub struct IntrinsicDefs {
 impl IntrinsicDefs {
 	/// Whether the compiler supplies `function`, a member of `trait_index`
 	/// for a type that trait is implemented for structurally: `Call` of a
-	/// function reference, and `Slice`'s bodiless `len`, `as_ref` and `as_mut`.
-	/// Any other member of such a trait is its default body.
+	/// function reference, `PartialEq`'s `eq` and `ne` of a structurally
+	/// equal type, and `Slice`'s bodiless `len`, `as_ref` and `as_mut`. Any
+	/// other member of such a trait is its default body.
 	pub fn supplies(
 		&self,
 		trait_index: TraitIdx,
 		function: FunctionIdx,
 	) -> bool {
 		self.call == Some(trait_index)
+			|| self.partial_eq == Some(trait_index)
 			|| [self.slice_len, self.slice_as_ref, self.slice_as_mut]
 				.contains(&Some(function))
 	}
@@ -4509,8 +4505,12 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 	) {
 		let ast = self.ast(file_id);
 		let item = &ast.item(id);
+		let ast::ItemPrefix {
+			attributes: written,
+			pub_at,
+		} = ast.item_prefix(id);
 		let attributes = match AttributeTarget::of_item(item) {
-			Some((target, written)) => {
+			Some(target) => {
 				let mut attributes =
 					self.scan_attributes(file_id, target, written);
 				if attributes.contains(Attributes::INTRINSIC)
@@ -4525,12 +4525,8 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 			None => Attributes::empty(),
 		};
 		match item {
-			ast::Item::Function {
-				signature, pub_at, ..
-			}
-			| ast::Item::FunctionDeclaration {
-				signature, pub_at, ..
-			} => {
+			ast::Item::Function { signature, .. }
+			| ast::Item::FunctionDeclaration { signature, .. } => {
 				let signature = ast.signature(*signature);
 				let func_index = FunctionIdx::new(
 					u32::try_from(self.functions.len()).unwrap(),
@@ -4540,13 +4536,13 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					ItemDecl::new(
 						DeclKind::Function(func_index),
 						signature.name,
-						Visibility::from(*pub_at),
+						Visibility::from(pub_at),
 					),
 				);
 				// A function is a value and, like a struct, its own type: each
 				// one is a zero-sized type of its own (`foo<i32>`).
 				let binding =
-					Binding::definition(loc, Visibility::from(*pub_at));
+					Binding::definition(loc, Visibility::from(pub_at));
 				self.insert_type_and_value(
 					Namespace::from(namespace),
 					signature.name.inner,
@@ -4579,12 +4575,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					},
 				});
 			}
-			ast::Item::Global {
-				pub_at,
-				mut_at,
-				name,
-				..
-			} => {
+			ast::Item::Global { mut_at, name, .. } => {
 				let global_index =
 					GlobalIdx::new(u32::try_from(self.globals.len()).unwrap());
 				let (
@@ -4602,7 +4593,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					ItemDecl::new(
 						DeclKind::Global(global_index),
 						*name,
-						Visibility::from(*pub_at),
+						Visibility::from(pub_at),
 					),
 				);
 				self.globals.push(GlobalDecl {
@@ -4614,7 +4605,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				// The name is the global's zero-sized value and its own
 				// type, the one `Global` is implemented for.
 				let binding =
-					Binding::definition(loc, Visibility::from(*pub_at));
+					Binding::definition(loc, Visibility::from(pub_at));
 				self.insert_type_and_value(
 					Namespace::from(namespace),
 					name.inner,
@@ -4631,12 +4622,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					},
 				});
 			}
-			ast::Item::Struct {
-				pub_at,
-				name,
-				fields,
-				..
-			} => {
+			ast::Item::Struct { name, fields, .. } => {
 				let struct_index =
 					StructIdx::new(u32::try_from(self.structs.len()).unwrap());
 				let loc = self.push_decl(
@@ -4644,7 +4630,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					ItemDecl::new(
 						DeclKind::Struct(struct_index),
 						*name,
-						Visibility::from(*pub_at),
+						Visibility::from(pub_at),
 					),
 				);
 				// The name is also the struct's constructor, called like a
@@ -4654,13 +4640,13 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				let fields = ast.list(*fields);
 				let constructor_visibility = fields
 					.iter()
-					.fold(Visibility::from(*pub_at), |visibility, f| {
+					.fold(Visibility::from(pub_at), |visibility, f| {
 						visibility.cap(Visibility::from(f.pub_at))
 					});
 				self.insert_type_and_value(
 					Namespace::from(namespace),
 					name.inner,
-					Binding::definition(loc, Visibility::from(*pub_at)),
+					Binding::definition(loc, Visibility::from(pub_at)),
 					Binding::definition(loc, constructor_visibility),
 					name.span,
 				);
@@ -4692,7 +4678,6 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				});
 			}
 			ast::Item::Enum {
-				pub_at,
 				repr,
 				name,
 				variants,
@@ -4712,7 +4697,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					ItemDecl::new(
 						DeclKind::Enum(enum_index),
 						*name,
-						Visibility::from(*pub_at),
+						Visibility::from(pub_at),
 					),
 				);
 				self.namespaces.entries.push(NamespaceData {
@@ -4766,7 +4751,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				// is a pattern over its repr, and `Ordering(5)` is reported as
 				// a construction, which an enum never allows.
 				let binding =
-					Binding::definition(loc, Visibility::from(*pub_at));
+					Binding::definition(loc, Visibility::from(pub_at));
 				self.insert_type_and_value(
 					Namespace::from(namespace),
 					name.inner,
@@ -4810,7 +4795,6 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				}
 			}
 			ast::Item::PackageType {
-				pub_at,
 				name,
 				generic_params_span,
 				..
@@ -4819,16 +4803,14 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					id,
 					file_id,
 					namespace,
-					*pub_at,
+					pub_at,
 					*name,
 					*generic_params_span,
 					BindingKey::ty(name.inner),
 					PackageParamKind::Type,
 				);
 			}
-			ast::Item::TypeAlias {
-				pub_at, name, body, ..
-			} => {
+			ast::Item::TypeAlias { name, body, .. } => {
 				let bodyless = body.is_none();
 				let type_alias_index =
 					AliasIdx::new(u32::try_from(self.aliases.len()).unwrap());
@@ -4837,13 +4819,13 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					ItemDecl::new(
 						DeclKind::TypeAlias(type_alias_index),
 						*name,
-						Visibility::from(*pub_at),
+						Visibility::from(pub_at),
 					),
 				);
 				self.insert_binding(
 					Namespace::from(namespace),
 					BindingKey::ty(name.inner),
-					Binding::definition(loc, Visibility::from(*pub_at)),
+					Binding::definition(loc, Visibility::from(pub_at)),
 					name.span,
 				);
 				if bodyless
@@ -4867,23 +4849,18 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					},
 				});
 			}
-			ast::Item::Memory {
-				pub_at,
-				name,
-				attributes: written,
-				..
-			} => {
+			ast::Item::Memory { name, .. } => {
 				let memory_index =
 					MemoryIdx::new(u32::try_from(self.memories.len()).unwrap());
 				let (trait_impl_index, size_assoc_type_index) =
 					self.synthesize_memory_impl(file_id, namespace, name.span);
-				let limits = self.resolve_memory_limits(file_id, *written);
+				let limits = self.resolve_memory_limits(file_id, written);
 				let loc = self.push_decl(
 					Namespace::from(namespace),
 					ItemDecl::new(
 						DeclKind::Memory(memory_index),
 						*name,
-						Visibility::from(*pub_at),
+						Visibility::from(pub_at),
 					),
 				);
 				self.memories.push(MemoryDecl {
@@ -4893,7 +4870,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					limits,
 				});
 				let binding =
-					Binding::definition(loc, Visibility::from(*pub_at));
+					Binding::definition(loc, Visibility::from(pub_at));
 				self.insert_type_and_value(
 					Namespace::from(namespace),
 					name.inner,
@@ -4910,19 +4887,19 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					},
 				});
 			}
-			ast::Item::PackageConst { pub_at, name, .. } => {
+			ast::Item::PackageConst { name, .. } => {
 				self.scan_package_param(
 					id,
 					file_id,
 					namespace,
-					*pub_at,
+					pub_at,
 					*name,
 					None,
 					BindingKey::value(name.inner),
 					PackageParamKind::Const,
 				);
 			}
-			ast::Item::Const { pub_at, name, .. } => {
+			ast::Item::Const { name, .. } => {
 				let const_index =
 					ConstIdx::new(u32::try_from(self.constants.len()).unwrap());
 				let loc = self.push_decl(
@@ -4930,7 +4907,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					ItemDecl::new(
 						DeclKind::Const(const_index),
 						*name,
-						Visibility::from(*pub_at),
+						Visibility::from(pub_at),
 					),
 				);
 				self.constants.push(ConstDecl {
@@ -4940,7 +4917,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				self.insert_binding(
 					Namespace::from(namespace),
 					BindingKey::value(name.inner),
-					Binding::definition(loc, Visibility::from(*pub_at)),
+					Binding::definition(loc, Visibility::from(pub_at)),
 					name.span,
 				);
 				self.ast_nodes.push(AstEntry {
@@ -4952,19 +4929,14 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					},
 				});
 			}
-			ast::Item::Module {
-				name,
-				items,
-				pub_at,
-				..
-			} => {
+			ast::Item::Module { name, items, .. } => {
 				let module =
-					self.push_module(namespace, file_id, *name, *pub_at);
+					self.push_module(namespace, file_id, *name, pub_at);
 				if let Err(collision) = self.bind_child(
 					namespace,
 					name.inner,
 					self.modules[usize::from(module)].loc,
-					Visibility::from(*pub_at),
+					Visibility::from(pub_at),
 				) {
 					self.diagnostics.push(
 						DuplicateDefinitionDiagnostic {
@@ -4991,12 +4963,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 			// namespace (and its row) directly from vfs's
 			// `SourceModule` tree, before any file's items were scanned.
 			ast::Item::ModuleDeclaration { .. } => {}
-			ast::Item::Trait {
-				name,
-				items,
-				pub_at,
-				..
-			} => {
+			ast::Item::Trait { name, items, .. } => {
 				let trait_index =
 					TraitIdx(u32::try_from(self.traits.len()).unwrap());
 				let loc = self.push_decl(
@@ -5004,13 +4971,13 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					ItemDecl::new(
 						DeclKind::Trait(trait_index),
 						*name,
-						Visibility::from(*pub_at),
+						Visibility::from(pub_at),
 					),
 				);
 				self.insert_binding(
 					Namespace::from(namespace),
 					BindingKey::ty(name.inner),
-					Binding::definition(loc, Visibility::from(*pub_at)),
+					Binding::definition(loc, Visibility::from(pub_at)),
 					name.span,
 				);
 				if self.namespaces.scope(namespace).package_id
@@ -5033,6 +5000,18 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				let mut bindings: FxHashMap<BindingKey, MemberIdx> =
 					FxHashMap::default();
 				for (member_id, item) in ast.ids(*items).zip(ast.list(*items)) {
+					let (ast::TraitItem::Function { pub_at, .. }
+					| ast::TraitItem::Const { pub_at, .. }
+					| ast::TraitItem::AssociatedType { pub_at, .. }) = *item;
+					if let Some(pub_at) = pub_at {
+						self.diagnostics.push(
+							report_visibility_not_permitted(file_id, pub_at)
+								.with_note(
+									"trait items always share the visibility \
+									 of their trait",
+								),
+						);
+					}
 					let member_index =
 						MemberIdx::new(u32::try_from(members.len()).unwrap());
 					let (target, attributes) =
@@ -5260,6 +5239,14 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				debug_assert_eq!(trait_index, actual_index);
 			}
 			ast::Item::InherentImpl { items, .. } => {
+				if let Some(pub_at) = pub_at {
+					self.diagnostics.push(
+						report_visibility_not_permitted(file_id, pub_at)
+							.with_note(
+								"an impl's members carry their own visibility",
+							),
+					);
+				}
 				let mut members: Vec<InherentMemberDecl> = Vec::new();
 				let mut bindings: FxHashMap<BindingKey, MemberIdx> =
 					FxHashMap::default();
@@ -5440,7 +5427,6 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				debug_assert_eq!(block_index, actual_index);
 			}
 			ast::Item::Import {
-				pub_at,
 				internal_name,
 				external_name,
 				entries,
@@ -5459,7 +5445,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					file_id,
 					external_name,
 					internal_name,
-					*pub_at,
+					pub_at,
 				);
 				let own_namespace =
 					self.imports[usize::from(import)].scope.into();
@@ -5467,7 +5453,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					namespace,
 					internal_name.inner,
 					self.imports[usize::from(import)].loc,
-					Visibility::from(*pub_at),
+					Visibility::from(pub_at),
 				) {
 					self.diagnostics.push(
 						DuplicateDefinitionDiagnostic {
@@ -5498,9 +5484,23 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 							continue;
 						}
 						ast::ImportEntry::Declaration {
+							pub_at,
 							declaration,
 							external_name,
-						} => (declaration, *external_name),
+						} => {
+							if let Some(pub_at) = *pub_at {
+								self.diagnostics.push(
+									report_visibility_not_permitted(
+										file_id, pub_at,
+									)
+									.with_note(
+										"inside an import block, `pub` is \
+										 supported on `use` items only",
+									),
+								);
+							}
+							(declaration, *external_name)
+						}
 					};
 					match import_block {
 						ast::ImportDeclaration::Memory { name, .. } => {
@@ -5667,33 +5667,31 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					}
 				}
 			}
-			ast::Item::Use { tree, pub_at } => {
-				self.scan_use_tree(file_id, namespace, *tree, None, *pub_at);
+			ast::Item::Use { tree } => {
+				self.scan_use_tree(file_id, namespace, *tree, None, pub_at);
 			}
-			ast::Item::PackageInstance {
-				pub_at,
-				package,
-				alias,
-				..
-			} => {
+			ast::Item::PackageInstance { package, alias, .. } => {
 				self.scan_package_instance(
-					file_id, namespace, id, *pub_at, *package, *alias,
+					file_id, namespace, id, pub_at, *package, *alias,
 				);
 			}
 			ast::Item::Export { entry } => {
+				if let Some(pub_at) = pub_at {
+					self.diagnostics
+						.push(report_visibility_not_permitted(file_id, pub_at));
+				}
 				self.scan_export_entry(file_id, namespace, entry);
 			}
 			ast::Item::ExportBlock { entries, .. } => {
+				if let Some(pub_at) = pub_at {
+					self.diagnostics
+						.push(report_visibility_not_permitted(file_id, pub_at));
+				}
 				for entry in ast.list(*entries) {
 					self.scan_export_entry(file_id, namespace, entry);
 				}
 			}
-			ast::Item::TypeSet {
-				name,
-				pub_at,
-				members,
-				..
-			} => {
+			ast::Item::TypeSet { name, members, .. } => {
 				let typeset_index = TypesetIdx::new(
 					u32::try_from(self.typesets.len()).unwrap(),
 				);
@@ -5710,13 +5708,13 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					ItemDecl::new(
 						DeclKind::TypeSet(typeset_index),
 						*name,
-						Visibility::from(*pub_at),
+						Visibility::from(pub_at),
 					),
 				);
 				self.insert_binding(
 					Namespace::from(namespace),
 					BindingKey::ty(name.inner),
-					Binding::definition(loc, Visibility::from(*pub_at)),
+					Binding::definition(loc, Visibility::from(pub_at)),
 					name.span,
 				);
 				// Its trait is generated: a row of its own, with the typeset's
@@ -5734,7 +5732,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 								name.span.start,
 							),
 						},
-						Visibility::from(*pub_at),
+						Visibility::from(pub_at),
 					),
 				);
 				let actual_index = self.push_trait(TraitDecl {
@@ -5771,6 +5769,23 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				});
 			}
 			ast::Item::TraitImpl { items, .. } => {
+				// A trait impl and its members are reachable exactly where the
+				// trait is, so a `pub` on either decides nothing.
+				let member_pubs = ast.list(*items).iter().filter_map(|item| {
+					let (ast::ImplItem::Function { pub_at, .. }
+					| ast::ImplItem::Constant { pub_at, .. }
+					| ast::ImplItem::AssocType { pub_at, .. }) = *item;
+					pub_at
+				});
+				for pub_at in pub_at.iter().copied().chain(member_pubs) {
+					self.diagnostics.push(
+						report_visibility_not_permitted(file_id, pub_at)
+							.with_note(
+								"a trait impl and its items share the \
+								 visibility of the trait they implement",
+							),
+					);
+				}
 				let mut members: Vec<TraitMemberDecl> = Vec::new();
 				let mut bindings: FxHashMap<BindingKey, MemberIdx> =
 					FxHashMap::default();
@@ -6232,6 +6247,22 @@ pub(super) fn report_duplicate_parameter(
 		)
 }
 
+/// A `pub` where visibility decides nothing: on an impl, an export, a
+/// trait impl's member or a host import declaration.
+fn report_visibility_not_permitted(
+	file_id: FileId,
+	pub_at: TextOffset,
+) -> Diagnostic<FileId> {
+	Diagnostic::error()
+		.with_code(DiagnosticCode::VisibilityNotPermitted.code())
+		.with_message("visibility qualifiers are not permitted here")
+		.with_label(
+			SourceSpan::new(file_id, Keyword::Pub.span_at(pub_at))
+				.primary_label()
+				.with_message("remove the qualifier"),
+		)
+}
+
 fn report_self_param_position(
 	file_id: FileId,
 	span: TextSpan,
@@ -6372,6 +6403,50 @@ mod tests {
 				.len(),
 			1
 		);
+	}
+
+	/// The parser keeps a `pub` wherever one is written; checking rejects it
+	/// where visibility decides nothing, and keeps reading the item.
+	#[test]
+	fn pub_is_rejected_where_it_decides_nothing() {
+		let case = TestCase::new(indoc! {r#"
+			trait Widget {
+				pub const SIZE: u32;
+				pub type Assoc;
+				pub func render(self: Self);
+			}
+			struct Button();
+			pub impl Widget for Button {
+				pub const SIZE: u32 = 1;
+				pub type Assoc = u32;
+				pub func render(self: Self) {}
+			}
+			pub impl Button {
+				pub func area(self: Self) -> u32 { 1 }
+			}
+			import "host" as host { pub func send(); func next(); }
+			func run() {}
+			pub export { run }
+			pub export run as "go";
+		"#});
+		case.diagnostics().assert_codes(&[
+			// The trait's members.
+			DiagnosticCode::VisibilityNotPermitted,
+			DiagnosticCode::VisibilityNotPermitted,
+			DiagnosticCode::VisibilityNotPermitted,
+			// The trait impl and its members; the inherent impl, whose
+			// member keeps its `pub`.
+			DiagnosticCode::VisibilityNotPermitted,
+			DiagnosticCode::VisibilityNotPermitted,
+			DiagnosticCode::VisibilityNotPermitted,
+			DiagnosticCode::VisibilityNotPermitted,
+			DiagnosticCode::VisibilityNotPermitted,
+			// The host import declaration and both exports.
+			DiagnosticCode::VisibilityNotPermitted,
+			DiagnosticCode::VisibilityNotPermitted,
+			DiagnosticCode::VisibilityNotPermitted,
+		]);
+		assert_eq!(case.decls.traits.last().unwrap().members.len(), 3);
 	}
 
 	#[test]

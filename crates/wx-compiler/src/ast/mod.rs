@@ -491,9 +491,14 @@ impl PathSegment {
 #[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
 pub struct Path {
 	pub segments: List<PathSegment>,
-	/// From its first segment's name to its last's, not including any
-	/// trailing type arguments ([`AST::path_span`]).
-	pub span: TextSpan,
+}
+
+impl Path {
+	/// Where the path is written, from its first segment's name to its
+	/// last's, not including any trailing type arguments.
+	pub fn span(self, ast: &AST) -> TextSpan {
+		AST::path_span(ast.list(self.segments))
+	}
 }
 
 /// The `<Type as Trait>` clause of a qualified path (`<Type as
@@ -954,6 +959,9 @@ pub enum ImplItem {
 pub enum TraitItem {
 	/// A method with an optional default body.
 	Function {
+		/// A `pub` written before it, which checking rejects: trait items
+		/// share their trait's visibility. Likewise on the other kinds.
+		pub_at: Option<TextOffset>,
 		attributes: List<Attribute>,
 		signature: SignatureId,
 		/// `None` = abstract (must be provided by impl); `Some` = default
@@ -964,6 +972,7 @@ pub enum TraitItem {
 	/// `None` = abstract (must be provided by every impl); `Some` = a
 	/// default value impls may omit and inherit as-is.
 	Const {
+		pub_at: Option<TextOffset>,
 		name: Spanned<SymbolU32>,
 		attributes: List<Attribute>,
 		ty: TypeId,
@@ -971,6 +980,7 @@ pub enum TraitItem {
 	},
 	/// An associated type declaration, optionally with a default value.
 	AssociatedType {
+		pub_at: Option<TextOffset>,
 		name: Spanned<SymbolU32>,
 		attributes: List<Attribute>,
 		/// Trait bounds the concrete type must satisfy. `None` = unconstrained.
@@ -1105,6 +1115,9 @@ pub enum ImportDeclaration {
 #[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
 pub enum ImportEntry {
 	Declaration {
+		/// A `pub` written before it, which checking rejects: only a `use`
+		/// in an import block re-exports.
+		pub_at: Option<TextOffset>,
 		/// The field the host provides it as, a string literal as written
 		/// (`"Log": func log(..)`); its own name when left out.
 		external_name: Option<TextSpan>,
@@ -1128,27 +1141,19 @@ pub struct EnumVariant {
 #[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
 pub enum Item {
 	Function {
-		pub_at: Option<TextOffset>,
-		attributes: List<Attribute>,
 		signature: SignatureId,
 		block: BlockId,
 	},
 	FunctionDeclaration {
-		pub_at: Option<TextOffset>,
-		attributes: List<Attribute>,
 		signature: SignatureId,
 	},
 	PackageConst {
-		pub_at: Option<TextOffset>,
 		package_at: TextOffset,
-		attributes: List<Attribute>,
 		name: Spanned<SymbolU32>,
 		ty: TypeId,
 	},
 	PackageType {
-		pub_at: Option<TextOffset>,
 		package_at: TextOffset,
-		attributes: List<Attribute>,
 		name: Spanned<SymbolU32>,
 		generic_params: List<GenericParam>,
 		/// `<` through `>`, when written.
@@ -1157,12 +1162,10 @@ pub enum Item {
 		bounds: Option<BoundId>,
 	},
 	Global {
-		pub_at: Option<TextOffset>,
 		mut_at: Option<TextOffset>,
 		name: Spanned<SymbolU32>,
 		ty: Option<TypeId>,
 		value: ExprId,
-		attributes: List<Attribute>,
 	},
 	Export {
 		entry: ExportEntry,
@@ -1173,7 +1176,6 @@ pub enum Item {
 		entries: List<ExportEntry>,
 	},
 	Import {
-		pub_at: Option<TextOffset>,
 		external_name: TextSpan,
 		internal_name: Spanned<SymbolU32>,
 		entries: List<ImportEntry>,
@@ -1181,24 +1183,27 @@ pub enum Item {
 		braces: TextSpan,
 	},
 	Enum {
-		pub_at: Option<TextOffset>,
 		/// The repr, written as a struct's fields: `(i8)`, `(pub value: i8)`.
 		/// Empty when no parentheses are written. Several fields are a wider
 		/// repr, parsed for the day it is implemented.
 		repr: List<StructField>,
 		name: Spanned<SymbolU32>,
 		variants: List<EnumVariant>,
-		attributes: List<Attribute>,
 	},
-	/// `impl Type { ... }`
+	/// `impl Type { ... }`, or `impl Type;`
 	InherentImpl {
 		generic_params: List<GenericParam>,
 		/// `<` through `>`, when written.
 		generic_params_span: Option<TextSpan>,
 		target: Path,
+		/// Where `{` starts when the block is written (even if empty); the
+		/// item's span ends at `}`. `None` for `impl Type;`, which has no
+		/// members, as an empty block.
+		open_brace: Option<TextOffset>,
 		items: List<ImplItem>,
 	},
-	/// `impl Trait for Type { ... }` / `impl<T> Trait for Type<T> { ... }`
+	/// `impl Trait for Type { ... }` / `impl<T> Trait for Type<T> { ... }`,
+	/// or `impl Eq for Type;`
 	TraitImpl {
 		generic_params: List<GenericParam>,
 		/// `<` through `>`, when written.
@@ -1206,6 +1211,8 @@ pub enum Item {
 		/// Plain path to the trait, e.g. `module::Trait`.
 		trait_name: Path,
 		target: Path,
+		/// As for an inherent impl: `None` when the block is left out.
+		open_brace: Option<TextOffset>,
 		items: List<ImplItem>,
 	},
 	/// `struct Point(x: i32, y: i32);`, `struct Pair(i32, i32);` — one form
@@ -1213,8 +1220,6 @@ pub enum Item {
 	/// `pub`; a struct is constructed by a call, by position always and by
 	/// name when every field has one.
 	Struct {
-		pub_at: Option<TextOffset>,
-		attributes: List<Attribute>,
 		name: Spanned<SymbolU32>,
 		generic_params: List<GenericParam>,
 		/// `<` through `>`, when written.
@@ -1222,27 +1227,21 @@ pub enum Item {
 		fields: List<StructField>,
 	},
 	Memory {
-		pub_at: Option<TextOffset>,
-		attributes: List<Attribute>,
 		name: Spanned<SymbolU32>,
 		size: TypeId,
 	},
 	Const {
-		pub_at: Option<TextOffset>,
 		name: Spanned<SymbolU32>,
 		ty: Option<TypeId>,
 		value: ExprId,
-		attributes: List<Attribute>,
 	},
 	Module {
-		pub_at: Option<TextOffset>,
 		name: Spanned<SymbolU32>,
 		items: List<Item>,
 		/// The braces, `{` through `}`.
 		braces: TextSpan,
 	},
 	ModuleDeclaration {
-		pub_at: Option<TextOffset>,
 		name: Spanned<SymbolU32>,
 	},
 	/// A package instance, `package "math" as math;` or
@@ -1251,7 +1250,6 @@ pub enum Item {
 	/// `alias`. With `pub`, whoever can see this module can also name the
 	/// package through it. Allowed in any module, not just a package's root.
 	PackageInstance {
-		pub_at: Option<TextOffset>,
 		/// The raw quoted manifest key, decoded where it is resolved.
 		package: TextSpan,
 		alias: Spanned<SymbolU32>,
@@ -1262,8 +1260,6 @@ pub enum Item {
 		arguments: List<GenericBinding>,
 	},
 	Trait {
-		pub_at: Option<TextOffset>,
-		attributes: List<Attribute>,
 		name: Spanned<SymbolU32>,
 		/// Supertrait bounds: `trait X: Y + Z { ... }`.  `None` = no bounds.
 		supertraits: Option<BoundId>,
@@ -1274,8 +1270,6 @@ pub enum Item {
 	/// member: each member must satisfy `A + B`, and a body generic over the
 	/// typeset may rely on those bounds. `None` = no bounds required.
 	TypeSet {
-		pub_at: Option<TextOffset>,
-		attributes: List<Attribute>,
 		name: Spanned<SymbolU32>,
 		bounds: Option<BoundId>,
 		members: List<Path>,
@@ -1283,14 +1277,12 @@ pub enum Item {
 	/// `use math::add;`, `use math::*;`, `use math::{trig::sin, ops::*};` —
 	/// brings names from another namespace into this one.
 	Use {
-		pub_at: Option<TextOffset>,
 		tree: UseTreeId,
 	},
 	/// `type Name = TypeExpr;` or `type Name<T> = TypeExpr;` — a transparent
 	/// alias. `body` is `None` only for a bodiless `#[intrinsic] type Name;`
 	/// declaration (primitives).
 	TypeAlias {
-		pub_at: Option<TextOffset>,
 		name: Spanned<SymbolU32>,
 		generic_params: List<GenericParam>,
 		/// `<` through `>`, when written.
@@ -1299,7 +1291,6 @@ pub enum Item {
 		/// where the alias is declared. The alias stays transparent.
 		bounds: Option<BoundId>,
 		body: Option<TypeId>,
-		attributes: List<Attribute>,
 	},
 }
 
@@ -1324,8 +1315,6 @@ impl Item {
 			| Item::ExportBlock { .. }
 			| Item::Import { .. }
 			| Item::Enum { .. }
-			| Item::InherentImpl { .. }
-			| Item::TraitImpl { .. }
 			| Item::Module { .. }
 			| Item::Trait { .. }
 			| Item::TypeSet { .. } => true,
@@ -1340,64 +1329,9 @@ impl Item {
 			| Item::TypeAlias { .. }
 			| Item::Struct { .. }
 			| Item::Use { .. } => false,
-			Item::PackageInstance { open_brace, .. } => open_brace.is_some(),
-		}
-	}
-
-	/// The item's attributes; empty for kinds that carry none.
-	pub fn attributes(&self) -> List<Attribute> {
-		match *self {
-			Item::Function { attributes, .. }
-			| Item::FunctionDeclaration { attributes, .. }
-			| Item::PackageConst { attributes, .. }
-			| Item::PackageType { attributes, .. }
-			| Item::Trait { attributes, .. }
-			| Item::TypeSet { attributes, .. }
-			| Item::Const { attributes, .. }
-			| Item::Global { attributes, .. }
-			| Item::Enum { attributes, .. }
-			| Item::TypeAlias { attributes, .. }
-			| Item::Memory { attributes, .. }
-			| Item::Struct { attributes, .. } => attributes,
-			Item::Export { .. }
-			| Item::ExportBlock { .. }
-			| Item::Import { .. }
-			| Item::InherentImpl { .. }
-			| Item::TraitImpl { .. }
-			| Item::Module { .. }
-			| Item::ModuleDeclaration { .. }
-			| Item::PackageInstance { .. }
-			| Item::Use { .. } => List::EMPTY,
-		}
-	}
-
-	/// Backfills the attributes parsed ahead of an item onto whichever item
-	/// kinds carry an `attributes` field. No-op for kinds that don't.
-	pub fn set_attributes(&mut self, attrs: List<Attribute>) {
-		match self {
-			Item::Function { attributes, .. }
-			| Item::FunctionDeclaration { attributes, .. }
-			| Item::PackageConst { attributes, .. }
-			| Item::PackageType { attributes, .. }
-			| Item::Trait { attributes, .. }
-			| Item::TypeSet { attributes, .. }
-			| Item::Const { attributes, .. }
-			| Item::Global { attributes, .. }
-			| Item::Enum { attributes, .. }
-			| Item::TypeAlias { attributes, .. }
-			| Item::Memory { attributes, .. }
-			| Item::Struct { attributes, .. } => {
-				*attributes = attrs;
-			}
-			Item::Export { .. }
-			| Item::ExportBlock { .. }
-			| Item::Import { .. }
-			| Item::InherentImpl { .. }
-			| Item::TraitImpl { .. }
-			| Item::Module { .. }
-			| Item::ModuleDeclaration { .. }
-			| Item::PackageInstance { .. }
-			| Item::Use { .. } => {}
+			Item::PackageInstance { open_brace, .. }
+			| Item::InherentImpl { open_brace, .. }
+			| Item::TraitImpl { open_brace, .. } => open_brace.is_some(),
 		}
 	}
 }
@@ -1603,7 +1537,6 @@ listed! {
 }
 
 columns! {
-	Item => items,
 	ImplItem => impl_items,
 	TraitItem => trait_items,
 	UseTree => use_trees,
@@ -1616,6 +1549,18 @@ columns! {
 	Attribute => attributes,
 }
 
+impl Listed for Item {
+	fn store(ast: &AST) -> &[Self] {
+		&ast.items.kinds
+	}
+}
+
+impl InColumn for Item {
+	fn spans(ast: &AST) -> &[TextSpan] {
+		&ast.items.spans
+	}
+}
+
 identified! {
 	Item => ItemId,
 	ImplItem => ImplItemId,
@@ -1623,6 +1568,69 @@ identified! {
 	UseTree => UseTreeId,
 	EnumVariant => EnumVariantId,
 	ImportEntry => ImportEntryId,
+}
+
+/// What is written before an item, which every kind of item may have: its
+/// attributes and its `pub`. Whether either is allowed on the item is
+/// checking's question.
+#[derive(Clone, Copy)]
+#[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
+pub struct ItemPrefix {
+	pub attributes: List<Attribute>,
+	/// Where the `pub` starts, if one is written.
+	pub pub_at: Option<TextOffset>,
+}
+
+/// An item as the parser reads it, with its prefix.
+struct ItemNode {
+	item: Item,
+	prefix: ItemPrefix,
+}
+
+/// The items, as a [`Column`] with one more column of their prefixes, so no
+/// kind of item carries its own.
+struct ItemColumn {
+	kinds: Box<[Item]>,
+	spans: Box<[TextSpan]>,
+	prefixes: Box<[ItemPrefix]>,
+}
+
+/// An [`ItemColumn`] while the parser writes it.
+#[derive(Default)]
+struct ItemColumnBuilder {
+	kinds: Vec<Item>,
+	spans: Vec<TextSpan>,
+	prefixes: Vec<ItemPrefix>,
+}
+
+impl ItemColumnBuilder {
+	/// Appends a list of items, each column grown at most once for it: the
+	/// list's length is exactly how many entries each gains.
+	fn extend(
+		&mut self,
+		nodes: impl IntoIterator<
+			Item = Spanned<ItemNode>,
+			IntoIter: ExactSizeIterator,
+		>,
+	) {
+		let nodes = nodes.into_iter();
+		self.kinds.reserve(nodes.len());
+		self.spans.reserve(nodes.len());
+		self.prefixes.reserve(nodes.len());
+		for node in nodes {
+			self.kinds.push(node.inner.item);
+			self.spans.push(node.span);
+			self.prefixes.push(node.inner.prefix);
+		}
+	}
+
+	fn finish(self) -> ItemColumn {
+		ItemColumn {
+			kinds: self.kinds.into_boxed_slice(),
+			spans: self.spans.into_boxed_slice(),
+			prefixes: self.prefixes.into_boxed_slice(),
+		}
+	}
 }
 
 /// A column of nodes of one kind, each with its span; a node's id is its
@@ -1693,7 +1701,7 @@ pub struct AST {
 	stmt_lists: Box<[StmtId]>,
 	named_arguments: Box<[NamedArgument]>,
 	arms: Box<[MatchArm]>,
-	items: Column<Item>,
+	items: ItemColumn,
 	impl_items: Column<ImplItem>,
 	trait_items: Column<TraitItem>,
 	use_trees: Column<UseTree>,
@@ -1733,7 +1741,7 @@ struct AstBuilder {
 	stmt_lists: Vec<StmtId>,
 	named_arguments: Vec<NamedArgument>,
 	arms: Vec<MatchArm>,
-	items: ColumnBuilder<Item>,
+	items: ItemColumnBuilder,
 	impl_items: ColumnBuilder<ImplItem>,
 	trait_items: ColumnBuilder<TraitItem>,
 	use_trees: ColumnBuilder<UseTree>,
@@ -1749,6 +1757,11 @@ struct AstBuilder {
 }
 
 impl AstBuilder {
+	/// Where `path` is written, as [`Path::span`] reads it from the tree.
+	fn path_span(&self, path: Path) -> TextSpan {
+		AST::path_span(&self.segments[path.segments.range()])
+	}
+
 	fn finish(self, root: List<Item>) -> AST {
 		AST {
 			root,
@@ -1868,6 +1881,25 @@ impl AstBuilder {
 	}
 
 	/// [`AstBuilder::push_list`], for nodes kept with their spans.
+	/// The items of a file or a module's block, each with what is written
+	/// before it.
+	fn push_items(
+		&mut self,
+		nodes: impl IntoIterator<
+			Item = Spanned<ItemNode>,
+			IntoIter: ExactSizeIterator,
+		>,
+	) -> List<Item> {
+		let start = u32::try_from(self.items.kinds.len()).unwrap();
+		self.items.extend(nodes);
+		let len = u32::try_from(self.items.kinds.len()).unwrap() - start;
+		List {
+			start,
+			len,
+			of: PhantomData,
+		}
+	}
+
 	fn push_nodes<T: BuildColumn>(
 		&mut self,
 		nodes: impl IntoIterator<Item = Spanned<T>>,
@@ -2059,6 +2091,11 @@ impl AST {
 
 	pub fn item_span(&self, id: ItemId) -> TextSpan {
 		self.items.spans[usize::from(id)]
+	}
+
+	/// What is written before the item: its attributes and its `pub`.
+	pub fn item_prefix(&self, id: ItemId) -> ItemPrefix {
+		self.items.prefixes[usize::from(id)]
 	}
 
 	pub fn impl_item(&self, id: ImplItemId) -> ImplItem {

@@ -4557,13 +4557,16 @@ impl<'ast> SemanticsBuilder<'ast> {
 						generic_params: frame,
 						target: Spanned {
 							inner: target_type,
-							span: target.span,
+							span: target.span(self.ast(file_id)),
 						},
 					});
 				if !sema.generic_frames.param_types(frame).is_empty() {
 					obligations.push(TypeObligation::ImplRequirements {
 						impl_kind: ImplKind::Inherent(block_index),
-						reference: SourceSpan::new(file_id, target.span),
+						reference: SourceSpan::new(
+							file_id,
+							target.span(self.ast(file_id)),
+						),
 					});
 				}
 				SignatureLocation::InherentImpl(block_index)
@@ -4683,7 +4686,10 @@ impl<'ast> SemanticsBuilder<'ast> {
 								impl_scope,
 								trait_segments,
 								Tier::Type,
-								SourceSpan::new(file_id, trait_name.span),
+								SourceSpan::new(
+									file_id,
+									trait_name.span(self.ast(file_id)),
+								),
 							) {
 								Some(instances) => {
 									let args = sema.compose_package_args(
@@ -4717,13 +4723,16 @@ impl<'ast> SemanticsBuilder<'ast> {
 						trait_args,
 						target: Spanned {
 							inner: target_type,
-							span: target.span,
+							span: target.span(self.ast(file_id)),
 						},
 					});
 				if !sema.generic_frames.param_types(frame).is_empty() {
 					obligations.push(TypeObligation::ImplRequirements {
 						impl_kind: ImplKind::Trait(block_index),
-						reference: SourceSpan::new(file_id, target.span),
+						reference: SourceSpan::new(
+							file_id,
+							target.span(self.ast(file_id)),
+						),
 					});
 				}
 				// A default this impl inherits means something here that it
@@ -4750,7 +4759,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 								},
 								reference: SourceSpan::new(
 									file_id,
-									target.span,
+									target.span(self.ast(file_id)),
 								),
 							});
 						}
@@ -4975,7 +4984,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					);
 					let target_spanned = Spanned {
 						inner: member_ty,
-						span: m.span,
+						span: m.span(self.ast(file_id)),
 					};
 					// No frame of its own: a typeset member is a concrete type
 					// (or depends only on enclosing package parameters), and the
@@ -7694,7 +7703,7 @@ pub(super) mod tests {
 	fn primitive_operators_match_the_core_impls() {
 		use crate::tir::operators::{is_primitive_binary, is_primitive_unary};
 		// The compiler builds `PrimitiveBinary`/`PrimitiveUnary` exactly where the core has a
-		// primitive impl, so the two must name the same pairs.
+		// primitive impl (for `==`, its `Eq` impl), so the two must name the same pairs.
 		let case = TestCase::embedded_core();
 		let primitives = [
 			TypeIndex::U8,
@@ -7740,8 +7749,14 @@ pub(super) mod tests {
 					panic!("`{}` has no method", op.as_str())
 				});
 			for ty in primitives {
+				// An integer's `==` is supplied from its `Eq` impl; a
+				// float's `PartialEq` is written.
+				let intrinsics = &case.sema.decls.intrinsics;
+				let structural = Some(method.trait_index)
+					== intrinsics.partial_eq
+					&& implements(intrinsics.eq.unwrap(), ty);
 				assert_eq!(
-					implements(method.trait_index, ty),
+					implements(method.trait_index, ty) || structural,
 					is_primitive_binary(op, ty),
 					"`{}` on {ty:?}",
 					op.as_str()

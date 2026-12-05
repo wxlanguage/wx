@@ -63,12 +63,6 @@ impl Duration {
     }
 }
 
-impl PartialEq for Duration {
-    func eq(self: Self, other: Self) -> Bool {
-        self.secs == other.secs && self.nanos == other.nanos
-    }
-}
-
 impl Eq for Duration {}
 
 /// Pauses the cell for `duration`. `scratch` must be at least

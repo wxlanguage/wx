@@ -597,12 +597,6 @@ impl<T> Node for Spanned<T> {
 	}
 }
 
-impl Node for Path {
-	fn span(&self) -> TextSpan {
-		self.span
-	}
-}
-
 impl Node for FunctionTypeParam {
 	fn span(&self) -> TextSpan {
 		self.span
@@ -747,7 +741,10 @@ impl Cursor<'_> {
 					.as_ref()
 					.and_then(|bounds| self.bound(*bounds))
 					.or_else(|| {
-						let member = self.child(self.ast.list(*members))?;
+						let member = self
+							.child_by(self.ast.list(*members), |path| {
+								path.span(self.ast)
+							})?;
 						self.path(self.ast.list(member.segments), NameUse::Type)
 					}),
 			),
@@ -987,7 +984,8 @@ impl Cursor<'_> {
 		target: &Path,
 		items: List<ImplItem>,
 	) -> Option<Position> {
-		let header = Within::Signature(Anchor::ImplTarget(target.span));
+		let header =
+			Within::Signature(Anchor::ImplTarget(target.span(self.ast)));
 		let site = self
 			.generic_params(generic_params)
 			.or_else(|| {

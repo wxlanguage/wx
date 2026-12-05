@@ -752,18 +752,25 @@ impl<'a> Builder<'a> {
 		// top of a file the break it emits has nothing in front of it and
 		// disappears.
 		let mut previous: Option<(TextOffset, bool)> = None;
-		for item in ast.spanned(items) {
+		for (id, item) in ast.ids(items).zip(ast.spanned(items)) {
 			let ends_in_brace = item.inner.ends_in_brace();
-			let attributes = item.inner.attributes();
+			let prefix = ast.item_prefix(id);
 			self.push_between(
 				&mut nodes,
 				Before::declaration(span.start, previous, ends_in_brace),
 				After::Entry {
-					start: self.entry_start(attributes, item.span),
+					start: self.entry_start(prefix.attributes, item.span),
 				},
 			);
-			self.build_attributes(&mut nodes, attributes, item.span.start);
-			nodes.push(self.build_item(&item.inner, item.span));
+			self.build_attributes(
+				&mut nodes,
+				prefix.attributes,
+				item.span.start,
+			);
+			// A `pub` checking rejects is kept too: the formatter never drops
+			// what was written.
+			let node = self.build_item(&item.inner, item.span);
+			nodes.push(self.with_pub(prefix.pub_at, node));
 			previous = Some((item.span.end, ends_in_brace));
 		}
 		// Comments after the last item, before the closing `}` or the end of
@@ -781,15 +788,9 @@ impl<'a> Builder<'a> {
 	fn build_item(&mut self, item: &ast::Item, span: TextSpan) -> NodeId {
 		match item {
 			ast::Item::Function {
-				signature,
-				block,
-				pub_at,
-				..
+				signature, block, ..
 			} => {
 				let mut items: Vec<NodeId> = Vec::new();
-				if pub_at.is_some() {
-					items.push(self.text(Text::Pub));
-				}
 				self.build_function_signature(&mut items, *signature);
 				items.push(self.text(Text::Space));
 				let body = self.build_fn_body(*block);
@@ -797,34 +798,24 @@ impl<'a> Builder<'a> {
 				let concat = self.arena.concat(&items);
 				self.arena.group(concat)
 			}
-			ast::Item::FunctionDeclaration {
-				pub_at, signature, ..
-			} => {
+			ast::Item::FunctionDeclaration { signature, .. } => {
 				let mut items: Vec<NodeId> = Vec::new();
-				if pub_at.is_some() {
-					items.push(self.text(Text::Pub));
-				}
 				self.build_function_signature(&mut items, *signature);
 				items.push(self.text(Text::Semi));
 				self.arena.concat(&items)
 			}
-			ast::Item::PackageConst {
-				pub_at, name, ty, ..
-			} => {
-				let mut items = Vec::new();
-				if pub_at.is_some() {
-					items.push(self.text(Text::Pub));
-				}
-				items.push(self.text(Text::Package));
-				items.push(self.text(Text::Const));
-				items.push(self.symbol(name.inner));
-				items.push(self.text(Text::ColonSp));
-				items.push(self.build_type_expression(*ty));
-				items.push(self.text(Text::Semi));
+			ast::Item::PackageConst { name, ty, .. } => {
+				let items = [
+					self.text(Text::Package),
+					self.text(Text::Const),
+					self.symbol(name.inner),
+					self.text(Text::ColonSp),
+					self.build_type_expression(*ty),
+					self.text(Text::Semi),
+				];
 				self.arena.concat(&items)
 			}
 			ast::Item::PackageType {
-				pub_at,
 				name,
 				generic_params,
 				generic_params_span,
@@ -832,9 +823,6 @@ impl<'a> Builder<'a> {
 				..
 			} => {
 				let mut items = Vec::new();
-				if pub_at.is_some() {
-					items.push(self.text(Text::Pub));
-				}
 				items.push(self.text(Text::Package));
 				items.push(self.text(Text::TypeKw));
 				items.push(self.symbol(name.inner));
@@ -847,129 +835,116 @@ impl<'a> Builder<'a> {
 				self.arena.concat(&items)
 			}
 			ast::Item::Global {
-				pub_at,
 				mut_at,
 				name,
 				ty: type_annotation,
 				value,
 				..
 			} => self.build_global_definition(
-				*pub_at,
 				*mut_at,
 				name,
 				*type_annotation,
 				*value,
 			),
 			ast::Item::Export { entry } => {
-				let mut parts: Vec<NodeId> = vec![self.text(Text::Export)];
-				parts.push(self.build_export_entry(entry));
-				parts.push(self.text(Text::Semi));
+				let parts = [
+					self.text(Text::Export),
+					self.build_export_entry(entry),
+					self.text(Text::Semi),
+				];
 				self.arena.concat(&parts)
 			}
 			ast::Item::ExportBlock { entries, .. } => {
 				self.build_export_definition(span, *entries)
 			}
 			ast::Item::Import {
-				pub_at,
 				external_name,
 				internal_name,
 				entries,
 				..
 			} => self.build_import_definition(
 				span,
-				*pub_at,
 				external_name,
 				Some(internal_name),
 				*entries,
 			),
-			ast::Item::Memory {
-				pub_at, name, size, ..
-			} => {
-				let mut parts: Vec<NodeId> = Vec::new();
-				if pub_at.is_some() {
-					parts.push(self.text(Text::Pub));
-				}
-				parts.push(self.text(Text::Memory));
-				parts.push(self.symbol(name.inner));
-				parts.push(self.text(Text::ColonSp));
-				parts.push(self.build_type_expression(*size));
-				parts.push(self.text(Text::Semi));
+			ast::Item::Memory { name, size, .. } => {
+				let parts = [
+					self.text(Text::Memory),
+					self.symbol(name.inner),
+					self.text(Text::ColonSp),
+					self.build_type_expression(*size),
+					self.text(Text::Semi),
+				];
 				self.arena.concat(&parts)
 			}
 			ast::Item::Enum {
-				pub_at,
 				repr,
 				name,
 				variants,
 				..
-			} => self
-				.build_enum_definition(span, *pub_at, *repr, name, *variants),
+			} => self.build_enum_definition(span, *repr, name, *variants),
 			ast::Item::InherentImpl {
 				generic_params,
 				generic_params_span,
 				target,
+				open_brace,
 				items,
 			} => {
 				let generic_params = self.build_generic_params(
 					*generic_params,
 					*generic_params_span,
 				);
-				self.build_impl_definition(span, generic_params, target, *items)
+				self.build_impl_definition(
+					span,
+					generic_params,
+					None,
+					target,
+					open_brace.is_some(),
+					*items,
+				)
 			}
 			ast::Item::TraitImpl {
 				generic_params,
 				generic_params_span,
 				trait_name,
 				target,
+				open_brace,
 				items,
 			} => {
 				let generic_params = self.build_generic_params(
 					*generic_params,
 					*generic_params_span,
 				);
-				self.build_impl_trait_definition(
+				self.build_impl_definition(
 					span,
 					generic_params,
-					trait_name,
+					Some(trait_name),
 					target,
+					open_brace.is_some(),
 					*items,
 				)
 			}
 			ast::Item::Const {
-				pub_at,
-				name,
-				ty,
-				value,
-				..
-			} => self.build_const_definition(*pub_at, name, *ty, *value),
-			ast::Item::Module {
-				pub_at,
-				name,
-				items,
-				..
-			} => self.build_module_definition(span, *pub_at, name, *items),
-			ast::Item::ModuleDeclaration { pub_at, name } => {
-				self.build_module_declaration(*pub_at, name)
+				name, ty, value, ..
+			} => self.build_const_definition(name, *ty, *value),
+			ast::Item::Module { name, items, .. } => {
+				self.build_module_definition(span, name, *items)
+			}
+			ast::Item::ModuleDeclaration { name } => {
+				self.build_module_declaration(name)
 			}
 			ast::Item::Trait {
-				pub_at,
 				name,
 				supertraits,
 				items,
 				..
-			} => self.build_trait_definition(
-				span,
-				*pub_at,
-				name,
-				*supertraits,
-				*items,
-			),
+			} => self.build_trait_definition(span, name, *supertraits, *items),
 			ast::Item::Struct {
 				name,
 				generic_params,
 				generic_params_span,
 				fields,
-				pub_at,
 				..
 			} => {
 				let generic_params = self.build_generic_params(
@@ -981,20 +956,15 @@ impl<'a> Builder<'a> {
 					name,
 					generic_params,
 					*fields,
-					*pub_at,
 				)
 			}
 			ast::Item::TypeSet {
-				pub_at,
 				name,
 				bounds,
 				members,
 				..
-			} => self.build_typeset_definition(
-				span, *pub_at, name, *bounds, *members,
-			),
+			} => self.build_typeset_definition(span, name, *bounds, *members),
 			ast::Item::TypeAlias {
-				pub_at,
 				name,
 				generic_params,
 				generic_params_span,
@@ -1007,7 +977,6 @@ impl<'a> Builder<'a> {
 					*generic_params_span,
 				);
 				self.build_type_alias_definition(
-					*pub_at,
 					name,
 					generic_params,
 					*bounds,
@@ -1015,20 +984,17 @@ impl<'a> Builder<'a> {
 				)
 			}
 			ast::Item::PackageInstance {
-				pub_at,
 				package,
 				alias,
 				open_brace,
 				arguments,
 			} => {
-				let mut parts: Vec<NodeId> = Vec::new();
-				if pub_at.is_some() {
-					parts.push(self.text(Text::Pub));
-				}
-				parts.push(self.text(Text::Package));
-				parts.push(self.source_text(*package));
-				parts.push(self.text(Text::As));
-				parts.push(self.symbol(alias.inner));
+				let mut parts = vec![
+					self.text(Text::Package),
+					self.source_text(*package),
+					self.text(Text::As),
+					self.symbol(alias.inner),
+				];
 				match *open_brace {
 					Some(open_brace) => {
 						parts.push(self.text(Text::Space));
@@ -1041,11 +1007,8 @@ impl<'a> Builder<'a> {
 				}
 				self.arena.concat(&parts)
 			}
-			ast::Item::Use { tree, pub_at } => {
+			ast::Item::Use { tree } => {
 				let mut items: Vec<NodeId> = Vec::new();
-				if pub_at.is_some() {
-					items.push(self.text(Text::Pub));
-				}
 				items.push(self.text(Text::Use));
 				let tree = self.build_use_tree(self.ast.use_tree(*tree));
 				items.push(tree);
@@ -1113,16 +1076,12 @@ impl<'a> Builder<'a> {
 	fn build_import_definition(
 		&mut self,
 		span: TextSpan,
-		pub_at: Option<TextOffset>,
 		module: &TextSpan,
 		alias: Option<&ast::Spanned<SymbolU32>>,
 		entries: ast::List<ast::ImportEntry>,
 	) -> NodeId {
 		let ast = self.ast;
 		let mut items: Vec<NodeId> = Vec::new();
-		if pub_at.is_some() {
-			items.push(self.text(Text::Pub));
-		}
 		items.push(self.text(Text::Import));
 		items.push(self.source_text(*module));
 
@@ -1163,9 +1122,13 @@ impl<'a> Builder<'a> {
 						);
 					}
 					ast::ImportEntry::Declaration {
+						pub_at,
 						external_name,
 						declaration,
 					} => {
+						if pub_at.is_some() {
+							entry_nodes.push(self.text(Text::Pub));
+						}
 						// A field that is the entry's own name says nothing
 						// (`"log": func log(..)`), so it is dropped.
 						let name = match declaration {
@@ -1254,14 +1217,10 @@ impl<'a> Builder<'a> {
 	fn build_module_definition(
 		&mut self,
 		span: TextSpan,
-		pub_at: Option<TextOffset>,
 		name: &ast::Spanned<SymbolU32>,
 		items: ast::List<ast::Item>,
 	) -> NodeId {
 		let mut nodes: Vec<NodeId> = Vec::new();
-		if pub_at.is_some() {
-			nodes.push(self.text(Text::Pub));
-		}
 		nodes.push(self.text(Text::Module));
 		nodes.push(self.symbol(name.inner));
 		nodes.push(self.text(Text::SpaceLBrace));
@@ -1280,62 +1239,53 @@ impl<'a> Builder<'a> {
 
 	fn build_module_declaration(
 		&mut self,
-		pub_at: Option<TextOffset>,
 		name: &ast::Spanned<SymbolU32>,
 	) -> NodeId {
-		let mut nodes: Vec<NodeId> = Vec::new();
-		if pub_at.is_some() {
-			nodes.push(self.text(Text::Pub));
-		}
-		nodes.push(self.text(Text::Module));
-		nodes.push(self.symbol(name.inner));
-		nodes.push(self.text(Text::Semi));
+		let nodes = [
+			self.text(Text::Module),
+			self.symbol(name.inner),
+			self.text(Text::Semi),
+		];
 		self.arena.concat(&nodes)
 	}
 
+	/// `node` after the `pub` written before it, if any: one checking may
+	/// reject, which formatting keeps as written.
+	fn with_pub(&mut self, pub_at: Option<TextOffset>, node: NodeId) -> NodeId {
+		match pub_at {
+			Some(_) => {
+				let pub_kw = self.text(Text::Pub);
+				self.arena.concat(&[pub_kw, node])
+			}
+			None => node,
+		}
+	}
+
+	/// `impl Target { ... }` or `impl Trait for Target { ... }`, or, with no
+	/// block written, the same header and `;`.
 	fn build_impl_definition(
 		&mut self,
 		span: TextSpan,
 		generic_params: Option<NodeId>,
+		trait_name: Option<&ast::Path>,
 		target: &ast::Path,
+		has_block: bool,
 		items: ast::List<ast::ImplItem>,
 	) -> NodeId {
 		let mut nodes: Vec<NodeId> = vec![self.text(Text::Impl)];
 		nodes.extend(generic_params);
 		nodes.push(self.text(Text::Space));
-		nodes.push(self.build_type_path(self.ast.list(target.segments)));
-		nodes.push(self.text(Text::SpaceLBrace));
-
-		if !items.is_empty() {
-			// The body opens its own line, so a comment after `{` trails it.
-			let body = self.build_impl_item_list(span, items);
-			nodes.push(self.arena.indent(body));
-			nodes.push(self.hard_line());
-		} else {
-			self.build_empty_braced_comments(&mut nodes, span);
+		if let Some(trait_name) = trait_name {
+			nodes
+				.push(self.build_type_path(self.ast.list(trait_name.segments)));
+			nodes.push(self.text(Text::ForKw));
 		}
-
-		nodes.push(self.text(Text::RBrace));
-		let concat = self.arena.concat(&nodes);
-		self.arena.group(concat)
-	}
-
-	fn build_impl_trait_definition(
-		&mut self,
-		span: TextSpan,
-		generic_params: Option<NodeId>,
-		trait_name: &ast::Path,
-		target: &ast::Path,
-		items: ast::List<ast::ImplItem>,
-	) -> NodeId {
-		let mut nodes: Vec<NodeId> = vec![self.text(Text::Impl)];
-		nodes.extend(generic_params);
-		nodes.push(self.text(Text::Space));
-		let trait_id = self.build_type_path(self.ast.list(trait_name.segments));
-		let for_kw = self.text(Text::ForKw);
-		let target_id = self.build_type_path(self.ast.list(target.segments));
-		let brace = self.text(Text::SpaceLBrace);
-		nodes.extend([trait_id, for_kw, target_id, brace]);
+		nodes.push(self.build_type_path(self.ast.list(target.segments)));
+		if !has_block {
+			nodes.push(self.text(Text::Semi));
+			return self.arena.concat(&nodes);
+		}
+		nodes.push(self.text(Text::SpaceLBrace));
 
 		if !items.is_empty() {
 			// The body opens its own line, so a comment after `{` trails it.
@@ -1449,15 +1399,11 @@ impl<'a> Builder<'a> {
 	fn build_trait_definition(
 		&mut self,
 		span: TextSpan,
-		pub_at: Option<TextOffset>,
 		name: &ast::Spanned<SymbolU32>,
 		supertraits: Option<ast::BoundId>,
 		items: ast::List<ast::TraitItem>,
 	) -> NodeId {
 		let mut nodes: Vec<NodeId> = Vec::new();
-		if pub_at.is_some() {
-			nodes.push(self.text(Text::Pub));
-		}
 		nodes.push(self.text(Text::Trait));
 		nodes.push(self.symbol(name.inner));
 
@@ -1516,6 +1462,14 @@ impl<'a> Builder<'a> {
 	}
 
 	fn build_trait_item(&mut self, item: &ast::TraitItem) -> NodeId {
+		let (ast::TraitItem::Function { pub_at, .. }
+		| ast::TraitItem::Const { pub_at, .. }
+		| ast::TraitItem::AssociatedType { pub_at, .. }) = *item;
+		let node = self.build_trait_item_body(item);
+		self.with_pub(pub_at, node)
+	}
+
+	fn build_trait_item_body(&mut self, item: &ast::TraitItem) -> NodeId {
 		match item {
 			ast::TraitItem::Function {
 				signature, body, ..
@@ -1572,15 +1526,11 @@ impl<'a> Builder<'a> {
 
 	fn build_const_definition(
 		&mut self,
-		pub_at: Option<TextOffset>,
 		name: &ast::Spanned<SymbolU32>,
 		ty: Option<ast::TypeId>,
 		value: ast::ExprId,
 	) -> NodeId {
 		let mut nodes: Vec<NodeId> = Vec::new();
-		if pub_at.is_some() {
-			nodes.push(self.text(Text::Pub));
-		}
 		nodes.push(self.text(Text::Const));
 		nodes.push(self.symbol(name.inner));
 		if let Some(ty) = ty {
@@ -1607,16 +1557,12 @@ impl<'a> Builder<'a> {
 
 	fn build_type_alias_definition(
 		&mut self,
-		pub_at: Option<TextOffset>,
 		name: &ast::Spanned<SymbolU32>,
 		generic_params: Option<NodeId>,
 		bounds: Option<ast::BoundId>,
 		body: Option<ast::TypeId>,
 	) -> NodeId {
 		let mut nodes: Vec<NodeId> = Vec::new();
-		if pub_at.is_some() {
-			nodes.push(self.text(Text::Pub));
-		}
 		nodes.push(self.text(Text::TypeKw));
 		nodes.push(self.symbol(name.inner));
 		nodes.extend(generic_params);
@@ -1702,16 +1648,12 @@ impl<'a> Builder<'a> {
 	fn build_enum_definition(
 		&mut self,
 		span: TextSpan,
-		pub_at: Option<TextOffset>,
 		repr: ast::List<ast::StructField>,
 		name: &ast::Spanned<SymbolU32>,
 		variants: ast::List<ast::EnumVariant>,
 	) -> NodeId {
 		let ast = self.ast;
 		let mut nodes: Vec<NodeId> = Vec::new();
-		if pub_at.is_some() {
-			nodes.push(self.text(Text::Pub));
-		}
 		nodes.push(self.text(Text::Enum));
 		nodes.push(self.symbol(name.inner));
 		// The repr is printed as a struct's fields are.
@@ -1786,16 +1728,12 @@ impl<'a> Builder<'a> {
 	fn build_typeset_definition(
 		&mut self,
 		span: TextSpan,
-		pub_at: Option<TextOffset>,
 		name: &ast::Spanned<SymbolU32>,
 		bounds: Option<ast::BoundId>,
 		members: ast::List<ast::Path>,
 	) -> NodeId {
 		let ast = self.ast;
 		let mut items: Vec<NodeId> = Vec::new();
-		if pub_at.is_some() {
-			items.push(self.text(Text::Pub));
-		}
 		items.push(self.text(Text::Typeset));
 		items.push(self.symbol(name.inner));
 		if let Some(bounds) = bounds {
@@ -1807,7 +1745,7 @@ impl<'a> Builder<'a> {
 			.iter()
 			.map(|member| {
 				let path = self.build_type_path(ast.list(member.segments));
-				(member.span, path)
+				(member.span(ast), path)
 			})
 			.collect();
 		items.push(self.build_delimited_list(
@@ -1850,12 +1788,8 @@ impl<'a> Builder<'a> {
 		name: &ast::Spanned<SymbolU32>,
 		generic_params: Option<NodeId>,
 		fields: ast::List<ast::StructField>,
-		pub_at: Option<TextOffset>,
 	) -> NodeId {
 		let mut items: Vec<NodeId> = Vec::new();
-		if pub_at.is_some() {
-			items.push(self.text(Text::Pub));
-		}
 		items.push(self.text(Text::Struct));
 		items.push(self.symbol(name.inner));
 		items.extend(generic_params);
@@ -2251,16 +2185,12 @@ impl<'a> Builder<'a> {
 
 	fn build_global_definition(
 		&mut self,
-		pub_at: Option<TextOffset>,
 		mut_at: Option<TextOffset>,
 		name: &ast::Spanned<SymbolU32>,
 		type_annotation: Option<ast::TypeId>,
 		value: ast::ExprId,
 	) -> NodeId {
 		let mut items: Vec<NodeId> = Vec::new();
-		if pub_at.is_some() {
-			items.push(self.text(Text::Pub));
-		}
 		items.push(self.text(Text::Global));
 		if mut_at.is_some() {
 			items.push(self.text(Text::Mut));

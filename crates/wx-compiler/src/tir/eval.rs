@@ -1398,6 +1398,24 @@ impl Semantics {
 		let own = |kind| Halt::Own(EvalError { span, kind });
 		match kind {
 			ExprKind::Error => return Err(Halt::Silent),
+			// `==` and `!=` of a structurally equal type, which the compiler
+			// supplies: equal exactly when every scalar is.
+			ExprKind::AbstractMethodCall {
+				method: function,
+				receiver,
+				args,
+				..
+			} if let Some(ne) =
+				self.supplied_equality(strings, owner, function, receiver) =>
+			{
+				let start = stack.len();
+				self.eval(strings, owner, receiver, stack)?;
+				let len = stack.len() - start;
+				self.eval(strings, owner, args, stack)?;
+				let equal = stack[start..start + len] == stack[start + len..];
+				stack.truncate(start);
+				stack.push(ConstScalar::bool(equal != ne));
+			}
 			// Locals, calls, control flow and memory are not evaluated (yet).
 			ExprKind::AbstractCall { .. }
 			| ExprKind::Local(_)
@@ -1596,6 +1614,37 @@ impl Semantics {
 			}
 		}
 		Ok(())
+	}
+
+	/// Whether a call of `function` on `receiver` is `PartialEq`'s `ne`
+	/// (`Some(true)`) or `eq` (`Some(false)`) of a structurally equal type,
+	/// which the compiler supplies; `None` for any other call.
+	fn supplied_equality(
+		&mut self,
+		strings: &StringInterner,
+		owner: Owner<'_>,
+		function: FunctionIdx,
+		receiver: ExprIdx,
+	) -> Option<bool> {
+		let operators = &self.operators;
+		let method = |op| operators.binary(op);
+		let (ne, method) = [(false, BinaryOp::Eq), (true, BinaryOp::NotEq)]
+			.into_iter()
+			.find_map(|(ne, op)| {
+				method(op).filter(|m| m.method == function).map(|m| (ne, m))
+			})?;
+		let ty = body_of(self, owner).ty(receiver);
+		let ty = self.instance_type(strings, owner, ty);
+		matches!(
+			self.find_trait_impl_query(
+				strings,
+				AssumptionEnvIdx::ROOT,
+				ty,
+				method.trait_index,
+			),
+			Ok(Some(TraitImplLookup::Builtin))
+		)
+		.then_some(ne)
 	}
 
 	/// Preserve a floating literal through references and sign changes.

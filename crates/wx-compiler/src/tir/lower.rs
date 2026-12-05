@@ -1496,6 +1496,116 @@ impl<'a> Lowerer<'a> {
 		)
 	}
 
+	/// Whether `function` is `PartialEq`'s `ne` (`Some(true)`) or `eq`
+	/// (`Some(false)`), which the compiler supplies for a structurally equal
+	/// type; `None` for any other function.
+	fn supplied_equality(&self, function: FunctionIdx) -> Option<bool> {
+		let operators = &self.sema.operators;
+		let is = |op| operators.binary(op).map(|m| m.method) == Some(function);
+		if is(BinaryOp::Eq) {
+			Some(false)
+		} else if is(BinaryOp::NotEq) {
+			Some(true)
+		} else {
+			None
+		}
+	}
+
+	/// `PartialEq::eq`, or `ne` when `ne`, of a structurally equal type,
+	/// which the compiler supplies: both operands evaluated once, in order,
+	/// then compared scalar by scalar, the results joined by `and` (`or` for
+	/// `ne`). Every scalar of a structurally equal value is an integer, so
+	/// bit equality is its equality; a zero-sized one is always equal.
+	fn lower_supplied_equality(
+		&mut self,
+		body: &Body,
+		state: &mut FunctionState,
+		receiver: Option<ExprIdx>,
+		args: ExprIdx,
+		ne: bool,
+		ty: mir::ValueType,
+	) -> Result<mir::ExprId, ()> {
+		let mut prefix = Vec::new();
+		let (lhs, rhs) = match receiver {
+			Some(receiver) => {
+				let lhs = self.lower_expr(body, state, receiver)?;
+				if state.ty(lhs) == mir::ValueType::Never {
+					return Ok(lhs);
+				}
+				let (set, lhs) = self.temporary(state, lhs);
+				prefix.push(set);
+				let rhs = self.lower_expr(body, state, args)?;
+				if state.ty(rhs) == mir::ValueType::Never {
+					return Ok(self.sequence(state, prefix, rhs));
+				}
+				let (set, rhs) = self.temporary(state, rhs);
+				prefix.push(set);
+				(lhs, rhs)
+			}
+			// Named by path (`PartialEq::eq(a, b)`): `args` holds both
+			// operands, the scalars of one after the other's.
+			None => {
+				let both = self.lower_expr(body, state, args)?;
+				if state.ty(both) == mir::ValueType::Never {
+					return Ok(both);
+				}
+				let (set, both) = self.temporary(state, both);
+				prefix.push(set);
+				let len = both.len / 2;
+				let lhs = LocalRun {
+					start: both.start,
+					len,
+				};
+				let rhs = LocalRun {
+					start: both.start + len,
+					len,
+				};
+				(lhs, rhs)
+			}
+		};
+		let (compare, join) = if ne {
+			(mir::CompareOp::Ne, mir::BinaryOp::Or)
+		} else {
+			(mir::CompareOp::Eq, mir::BinaryOp::And)
+		};
+		let mut value = None;
+		for (left, right) in lhs.locals().zip(rhs.locals()) {
+			let scalar = state.locals[usize::from(left)].ty;
+			let lhs =
+				state.push(mir::ExprKind::LocalGet { local: left }, scalar);
+			let rhs =
+				state.push(mir::ExprKind::LocalGet { local: right }, scalar);
+			let test = state.push(
+				mir::ExprKind::Compare {
+					op: compare,
+					lhs,
+					rhs,
+				},
+				ty,
+			);
+			value = Some(match value {
+				None => test,
+				Some(lhs) => state.push(
+					mir::ExprKind::Binary {
+						op: join,
+						lhs,
+						rhs: test,
+					},
+					ty,
+				),
+			});
+		}
+		let value = value.unwrap_or_else(|| {
+			state.push(
+				mir::ExprKind::Int {
+					value: i64::from(!ne),
+				},
+				ty,
+			)
+		});
+		Ok(self.sequence(state, prefix, value))
+	}
+
 	/// A call of `function` with `type_args`, as `Call`/`AbstractCall` hold
 	/// it, or, with a `receiver`, as `MethodCall`/`AbstractMethodCall` do.
 	/// `args` is the value of the parameters after the receiver.
@@ -1513,6 +1623,12 @@ impl<'a> Lowerer<'a> {
 		let span = body.span(expr);
 		let (callee, dispatch) =
 			self.resolve_call(state, function, type_args, span)?;
+		if matches!(dispatch, Dispatch::Supplied)
+			&& let Some(ne) = self.supplied_equality(callee.function)
+		{
+			return self
+				.lower_supplied_equality(body, state, receiver, args, ne, ty);
+		}
 		let mut prefix = Vec::new();
 		let receiver = match (receiver, dispatch) {
 			(Some(receiver), Dispatch::Direct) => {
@@ -2772,13 +2888,6 @@ mod tests {
 			impl Errno {
 				pub const SUCCESS: Self = Self(0);
 				pub const BADF: Self = Self(8);
-			}
-			impl PartialEq for Errno {
-				func eq(self: Self, other: Self) -> Bool {
-					local Errno(a) = self;
-					local Errno(b) = other;
-					a == b
-				}
 			}
 			impl Eq for Errno {}
 			func f(x: u16) -> u32 {
@@ -6484,6 +6593,71 @@ mod tests {
 		);
 	}
 
+	/// `==` on a structurally equal type is the compiler's comparison, scalar
+	/// by scalar: on a struct with an `Eq` impl, a tuple and `Char`, and
+	/// through a generic `T: PartialEq` instantiated with an integer, an
+	/// enum and an `Eq` struct, which nothing supplied before.
+	#[test]
+	fn structural_equality_compares_every_scalar() {
+		let source = r#"
+            enum Color(value: u8) { Red = 0, Green = 1 }
+            struct P(x: i32, y: u64);
+            impl Eq for P {}
+            struct Pair<T>(a: T, b: T);
+            impl<T: Eq> Eq for Pair<T> {}
+            struct Unit();
+            impl Eq for Unit {}
+            func same<T: PartialEq>(a: T, b: T) -> Bool { a == b }
+            func structs(x: i32) -> Bool { P(1, 2) == P(x, 2) && P(1, 2) != P(1, 3) }
+            func tuples(x: i32) -> Bool { (x, x) == (1, 1) }
+            func chars(x: Char) -> Bool { x == 'a' }
+            func generic_int(x: i32) -> Bool { same(x, 7) }
+            func generic_enum(x: i32) -> Bool {
+                local c = if (x == 0) { Color::Red } else { Color::Green };
+                same(c, Color::Green)
+            }
+            func generic_struct(x: u32) -> Bool { same(Pair(1, x), Pair(1, 2)) }
+            func by_path(x: i32) -> Bool { <P as PartialEq>::eq(P(x, 0), P(4, 0)) }
+            func units() -> Bool { Unit() == Unit() }
+            export {
+                structs as "structs", tuples as "tuples", chars as "chars",
+                generic_int as "generic_int", generic_enum as "generic_enum",
+                generic_struct as "generic_struct", by_path as "by_path",
+                units as "units",
+            }
+        "#;
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
+			let (mut store, instance) = instantiate_with_policy(source, policy);
+			let mut call = |name: &str, args: (i32, i32)| -> i32 {
+				let func = instance.get_func(&mut store, name).unwrap();
+				let ty = func.ty(&store);
+				let params: Vec<_> = [args.0, args.1]
+					.into_iter()
+					.take(ty.params().len())
+					.map(wasmtime::Val::I32)
+					.collect();
+				let mut results = [wasmtime::Val::I32(0)];
+				func.call(&mut store, &params, &mut results).unwrap();
+				results[0].unwrap_i32()
+			};
+			assert_eq!(call("structs", (1, 0)), 1);
+			assert_eq!(call("structs", (2, 0)), 0);
+			assert_eq!(call("tuples", (1, 0)), 1);
+			assert_eq!(call("tuples", (2, 0)), 0);
+			assert_eq!(call("chars", ('a' as i32, 0)), 1);
+			assert_eq!(call("chars", ('b' as i32, 0)), 0);
+			assert_eq!(call("generic_int", (7, 0)), 1);
+			assert_eq!(call("generic_int", (8, 0)), 0);
+			assert_eq!(call("generic_enum", (1, 0)), 1);
+			assert_eq!(call("generic_enum", (0, 0)), 0);
+			assert_eq!(call("generic_struct", (2, 0)), 1);
+			assert_eq!(call("generic_struct", (3, 0)), 0);
+			assert_eq!(call("by_path", (4, 0)), 1);
+			assert_eq!(call("by_path", (5, 0)), 0);
+			assert_eq!(call("units", (0, 0)), 1);
+		}
+	}
+
 	/// A diverging receiver prevents the method from running.
 	#[test]
 	fn a_diverging_receiver_never_calls_the_method() {
@@ -7003,22 +7177,16 @@ mod tests {
 		assert_eq!(run.call(&mut store, 'z' as i32).unwrap(), 3);
 	}
 
-	/// An aggregate constant pattern dispatches to the type's own `Eq` impl,
-	/// not to a field-by-field comparison. Here `10` equals `20` because the
-	/// impl compares only the last digit.
+	/// A struct constant pattern compares the subject's structure with the
+	/// constant's, field by field: an `Eq` type's equality is its fields'.
 	#[test]
-	fn an_aggregate_constant_pattern_uses_the_types_equality() {
+	fn a_struct_constant_pattern_compares_its_fields() {
 		let source = r#"
-            struct P(x: i32);
-            impl PartialEq for P {
-                func eq(self: Self, other: Self) -> Bool {
-                    self.x % 10 == other.x % 10
-                }
-            }
+            struct P(x: i32, y: u64);
             impl Eq for P {}
-            const TEN: P = P(10);
-            func run(p: P) -> i32 {
-                match (p) {
+            const TEN: P = P(10, 1);
+            func run(x: i32) -> i32 {
+                match (P(x, 1)) {
                     const TEN => 1,
                     _ => 2,
                 }
@@ -7029,8 +7197,8 @@ mod tests {
 		let run = instance
 			.get_typed_func::<i32, i32>(&mut store, "run")
 			.unwrap();
-		assert_eq!(run.call(&mut store, 20).unwrap(), 1);
-		assert_eq!(run.call(&mut store, 21).unwrap(), 2);
+		assert_eq!(run.call(&mut store, 10).unwrap(), 1);
+		assert_eq!(run.call(&mut store, 20).unwrap(), 2);
 	}
 
 	/// A multi-scalar aggregate constant is materialized flat and passed to
@@ -7039,11 +7207,6 @@ mod tests {
 	fn a_multi_field_aggregate_constant_matches_through_eq() {
 		let source = r#"
             struct Pair(a: i32, b: i32);
-            impl PartialEq for Pair {
-                func eq(self: Self, other: Self) -> Bool {
-                    self.a == other.a && self.b == other.b
-                }
-            }
             impl Eq for Pair {}
             const ORIGIN: Pair = Pair(0, 0);
             func run(p: Pair) -> i32 {

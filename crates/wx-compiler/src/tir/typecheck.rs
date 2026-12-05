@@ -2442,12 +2442,10 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		rhs: ExprIdx,
 		ty: TypeIndex,
 	) -> (ExprKind, TypeIndex) {
-		// Enums and pointers compare natively, by discriminant and address.
+		// Enums compare natively, by their repr.
 		if is_comparison(op.inner)
-			&& matches!(
-				self.sema.types.resolve(ty),
-				Type::Enum { .. } | Type::Pointer { .. }
-			) {
+			&& matches!(self.sema.types.resolve(ty), Type::Enum { .. })
+		{
 			let kind = ExprKind::PrimitiveBinary {
 				op: op.inner,
 				lhs,
@@ -2527,6 +2525,14 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			None => None,
 		};
 		if found.is_none() {
+			// A pointer could mean either of two comparisons, so it has
+			// neither: the help names both spellings.
+			let pointer_equality =
+				matches!(self.sema.types.resolve(ty), Type::Pointer { .. })
+					&& method.is_some_and(|method| {
+						Some(method.trait_index)
+							== self.sema.decls.intrinsics.partial_eq
+					});
 			let ty = self
 				.sema
 				.type_formatter(self.builder.strings)
@@ -2548,16 +2554,21 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 				}
 				None => (format!("cannot apply `{op}` to `{ty}`"), label),
 			};
-			self.sema.diagnostics.push(
-				Diagnostic::error()
-					.with_code(DiagnosticCode::TraitBoundViolation.code())
-					.with_message(message)
-					.with_label(label)
-					.with_label(
-						Label::secondary(self.scope.file_id, op_span)
-							.with_message(format!("required by `{op}`")),
-					),
-			);
+			let mut diagnostic = Diagnostic::error()
+				.with_code(DiagnosticCode::TraitBoundViolation.code())
+				.with_message(message)
+				.with_label(label)
+				.with_label(
+					Label::secondary(self.scope.file_id, op_span)
+						.with_message(format!("required by `{op}`")),
+				);
+			if pointer_equality {
+				diagnostic = diagnostic.with_note(
+					"help: compare `address(a) == address(b)` for the same \
+					 place, or `a.* == b.*` for equal contents",
+				);
+			}
+			self.sema.diagnostics.push(diagnostic);
 		}
 		found
 	}
@@ -6969,14 +6980,30 @@ mod tests {
 	}
 
 	#[test]
-	fn enums_and_pointers_compare_natively() {
-		let case = TestCase::new(indoc! {"
-				memory heap: u32;
-				func less(o: Ordering) -> Bool { o == Ordering::Less }
-				func same(a: heap::&u8, b: heap::&u8) -> Bool { a != b }
-			"});
+	fn enums_compare_natively() {
+		let case = TestCase::new(
+			"func less(o: Ordering) -> Bool { o == Ordering::Less }",
+		);
 		case.diagnostics().assert_none();
 		assert_eq!(case.shape("less"), "(block => (== o#0 Less))");
+	}
+
+	/// A pointer has no `==`: identity is `address(..)`, contents `.*`.
+	#[test]
+	fn a_pointer_has_no_equality() {
+		let case = TestCase::new(indoc! {"
+				memory heap: u32;
+				func same(a: heap::&u8, b: heap::&u8) -> Bool { a != b }
+			"});
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::TraitBoundViolation]);
+		assert_eq!(
+			case.sema.diagnostics[0].notes,
+			[
+				"help: compare `address(a) == address(b)` for the same place, \
+			  or `a.* == b.*` for equal contents"
+			]
+		);
 	}
 
 	#[test]
@@ -6994,6 +7021,35 @@ mod tests {
 				ConstScalar::bool(false)
 			])))
 		);
+	}
+
+	/// `==` of an `Eq` struct and of a tuple is evaluated as at run time:
+	/// equal exactly when every field is.
+	#[test]
+	fn a_constant_comparing_structures_is_evaluated() {
+		let case = TestCase::new(indoc! {"
+				struct P(x: i32, y: u8);
+				impl Eq for P {}
+				const T: (u32, u64) = (1, 2);
+				const SAME: Bool = P(1, 2) == P(1, 2) && T == T;
+				const DIFFERENT: Bool = P(1, 2) != P(1, 3);
+				const EQUAL: Bool = P(1, 2) == P(2, 2);
+			"});
+		case.diagnostics().assert_none();
+		for (name, expected) in
+			[("SAME", true), ("DIFFERENT", true), ("EQUAL", false)]
+		{
+			let DeclKind::Const(index) = case.resolve(name) else {
+				panic!("expected a constant");
+			};
+			assert_eq!(
+				case.sema.solver.const_values[usize::from(index)],
+				ConstValueState::Evaluated(EvaluatedConst::Scalars(Box::new(
+					[ConstScalar::bool(expected)]
+				))),
+				"{name}"
+			);
+		}
 	}
 
 	#[test]
@@ -8220,13 +8276,6 @@ mod tests {
 					pub const SUCCESS: Self = Self(0);
 					pub const BADF: Self = Self(8);
 				}
-				impl PartialEq for Errno {
-					func eq(self: Self, other: Self) -> Bool {
-						local Errno(a) = self;
-						local Errno(b) = other;
-						a == b
-					}
-				}
 		"};
 		let eq = "impl Eq for Errno {}\n";
 		let case = TestCase::new(&format!(
@@ -8499,13 +8548,6 @@ mod tests {
 					pub const ALSO_BADF: Self = Self(8);
 					pub const PIPE: Self = Self(64);
 				}
-				impl PartialEq for Errno {
-					func eq(self: Self, other: Self) -> Bool {
-						local Errno(a) = self;
-						local Errno(b) = other;
-						a == b
-					}
-				}
 				impl Eq for Errno {}
 				func f(e: Errno) {
 					match (e) {
@@ -8534,13 +8576,6 @@ mod tests {
 		let case = TestCase::new(indoc! {"
 				struct Errno(pub code: u16);
 				impl Errno { pub const BADF: Self = Self(8); }
-				impl PartialEq for Errno {
-					func eq(self: Self, other: Self) -> Bool {
-						local Errno(a) = self;
-						local Errno(b) = other;
-						a == b
-					}
-				}
 				impl Eq for Errno {}
 				func f(e: Errno) {
 					match (e) {

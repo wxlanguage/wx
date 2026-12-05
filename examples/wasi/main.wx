@@ -30,12 +30,6 @@ impl Errno {
     }
 }
 
-impl PartialEq for Errno {
-    func eq(self: Self, other: Self) -> Bool {
-        self.code == other.code
-    }
-}
-
 impl Eq for Errno {}
 
 /// A checked operation result. WX does not yet have payload-carrying enums.

@@ -485,6 +485,66 @@ fn test_format_trait_items() {
 }
 
 #[test]
+fn a_pub_checking_rejects_is_kept() {
+	// Whether a `pub` is allowed is checking's question; the formatter keeps
+	// every one that was written.
+	let source = indoc! {r#"
+        trait Widget {
+            pub func render(self: Self);
+        }
+        pub impl Widget for Button {}
+        pub impl Eq for Button;
+        import "host" as host {
+            pub func send();
+        }
+        pub export run as "go";
+    "#};
+	assert_eq!(
+		checked_format(source, 80, 4),
+		indoc! {r#"
+            trait Widget {
+                pub func render(self: Self);
+            }
+
+            pub impl Widget for Button {}
+
+            pub impl Eq for Button;
+
+            import "host" as host {
+                pub func send();
+            }
+
+            pub export run as "go";
+        "#}
+	);
+}
+
+#[test]
+fn an_impl_without_a_block_keeps_its_form_and_gets_its_semicolon() {
+	// `impl Eq for T;` and `impl Eq for T {}` mean the same, and each keeps
+	// the form it was written in. Without a block, the impl ends in `;` and
+	// keeps the author's grouping, as a `struct` does.
+	let source = indoc! {"
+        struct Errno(code: u16);
+        impl Eq for Errno
+        struct Pair<T>(a: T, b: T);
+        impl<T: Eq>  Eq for Pair<T>;
+        impl Eq for Char {}
+    "};
+	assert_eq!(
+		checked_format(source, 80, 4),
+		indoc! {"
+            struct Errno(code: u16);
+            impl Eq for Errno;
+            struct Pair<T>(a: T, b: T);
+            impl<T: Eq> Eq for Pair<T>;
+
+            impl Eq for Char {}
+        "}
+	);
+}
+
+#[test]
 fn a_declaration_ending_in_a_brace_stands_apart_and_others_keep_their_grouping()
 {
 	// An impl's constants keep the author's grouping (at most one blank line);

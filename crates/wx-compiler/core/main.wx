@@ -108,6 +108,12 @@ pub trait PartialEq: StackValue {
     }
 }
 
+/// Equality of a type's structure: two values are equal exactly when their
+/// fields are, down to integers compared bit for bit, so equal values are
+/// indistinguishable. The compiler implements it: an empty impl (`impl Eq
+/// for S {}`) asks for it, and every field must be `Eq`; an enum is `Eq` by
+/// rule when its repr is, and a tuple when its elements are. For an `Eq`
+/// type the compiler also supplies `PartialEq`, so `==` is this comparison.
 pub trait Eq: PartialEq {}
 
 pub trait PartialOrd: PartialEq {
@@ -1363,102 +1369,6 @@ impl Not for Bool {
     }
 }
 
-impl PartialEq for i32 {
-    #[inline]
-    func eq(self: Self, other: Self) -> Bool {
-        i32_eq(self, other)
-    }
-
-    #[inline]
-    func ne(self: Self, other: Self) -> Bool {
-        i32_ne(self, other)
-    }
-}
-
-impl PartialEq for u32 {
-    #[inline]
-    func eq(self: Self, other: Self) -> Bool {
-        i32_eq(transmute(self), transmute(other))
-    }
-
-    #[inline]
-    func ne(self: Self, other: Self) -> Bool {
-        i32_ne(transmute(self), transmute(other))
-    }
-}
-
-impl PartialEq for i64 {
-    #[inline]
-    func eq(self: Self, other: Self) -> Bool {
-        i64_eq(self, other)
-    }
-
-    #[inline]
-    func ne(self: Self, other: Self) -> Bool {
-        i64_ne(self, other)
-    }
-}
-
-impl PartialEq for u64 {
-    #[inline]
-    func eq(self: Self, other: Self) -> Bool {
-        i64_eq(transmute(self), transmute(other))
-    }
-
-    #[inline]
-    func ne(self: Self, other: Self) -> Bool {
-        i64_ne(transmute(self), transmute(other))
-    }
-}
-
-impl PartialEq for i8 {
-    #[inline]
-    func eq(self: Self, other: Self) -> Bool {
-        i32_eq(transmute(self), transmute(other))
-    }
-
-    #[inline]
-    func ne(self: Self, other: Self) -> Bool {
-        i32_ne(transmute(self), transmute(other))
-    }
-}
-
-impl PartialEq for u8 {
-    #[inline]
-    func eq(self: Self, other: Self) -> Bool {
-        i32_eq(transmute(self), transmute(other))
-    }
-
-    #[inline]
-    func ne(self: Self, other: Self) -> Bool {
-        i32_ne(transmute(self), transmute(other))
-    }
-}
-
-impl PartialEq for i16 {
-    #[inline]
-    func eq(self: Self, other: Self) -> Bool {
-        i32_eq(transmute(self), transmute(other))
-    }
-
-    #[inline]
-    func ne(self: Self, other: Self) -> Bool {
-        i32_ne(transmute(self), transmute(other))
-    }
-}
-
-impl PartialEq for u16 {
-    #[inline]
-    func eq(self: Self, other: Self) -> Bool {
-        i32_eq(transmute(self), transmute(other))
-    }
-
-    #[inline]
-    func ne(self: Self, other: Self) -> Bool {
-        i32_ne(transmute(self), transmute(other))
-    }
-}
-
 impl PartialEq for f32 {
     #[inline]
     func eq(self: Self, other: Self) -> Bool {
@@ -1480,30 +1390,6 @@ impl PartialEq for f64 {
     #[inline]
     func ne(self: Self, other: Self) -> Bool {
         f64_ne(self, other)
-    }
-}
-
-impl PartialEq for Bool {
-    #[inline]
-    func eq(self: Self, other: Self) -> Bool {
-        i32_eq(transmute(self), transmute(other))
-    }
-
-    #[inline]
-    func ne(self: Self, other: Self) -> Bool {
-        i32_ne(transmute(self), transmute(other))
-    }
-}
-
-impl PartialEq for Char {
-    #[inline]
-    func eq(self: Self, other: Self) -> Bool {
-        self.value == other.value
-    }
-
-    #[inline]
-    func ne(self: Self, other: Self) -> Bool {
-        self.value != other.value
     }
 }
 
@@ -1786,8 +1672,6 @@ impl Eq for i16 {}
 impl Eq for i32 {}
 
 impl Eq for i64 {}
-
-impl Eq for Bool {}
 
 impl Eq for Char {}
 

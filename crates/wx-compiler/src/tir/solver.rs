@@ -2048,6 +2048,14 @@ impl Semantics {
 		) {
 			return Ok(holds.then_some(TraitImplLookup::Builtin));
 		}
+		if let Some(holds) = self.structural_equality(
+			strings,
+			assumption_context,
+			normalized,
+			required_trait,
+		)? {
+			return Ok(holds.then_some(TraitImplLookup::Builtin));
+		}
 		if let Some(target) =
 			ImplTarget::from_type(self.types.resolve(normalized))
 		{
@@ -2085,6 +2093,77 @@ impl Semantics {
 			Assumption::Unproven => Ok(None),
 			Assumption::Pending => Err(SolverError::Pending),
 		}
+	}
+
+	/// Whether `ty`, normalized, has `required_trait` by the rule of
+	/// structural equality: an enum is `Eq` and `PartialEq` when its repr is
+	/// `Eq`, a tuple when every element is, and any other type is
+	/// `PartialEq` when its `Eq` impl applies (`impl Eq for u8 {}`, `impl Eq
+	/// for S {}`), since the compiler then supplies its `==`. `None` when the
+	/// rule says nothing: any other trait, `Eq` of a type that is neither an
+	/// enum nor a tuple (its impl decides), and `PartialEq` of a type with no
+	/// `Eq`, such as a float with its written impl.
+	fn structural_equality(
+		&mut self,
+		strings: &StringInterner,
+		assumption_context: AssumptionEnvIdx,
+		ty: TypeIndex,
+		required_trait: TraitIdx,
+	) -> Result<Option<bool>, SolverError> {
+		let intrinsics = &self.decls.intrinsics;
+		let partial_eq = intrinsics.partial_eq == Some(required_trait);
+		if !partial_eq && intrinsics.eq != Some(required_trait) {
+			return Ok(None);
+		}
+		let eq = intrinsics.eq.expect("core declares `Eq`");
+		match *self.types.resolve(ty) {
+			// An enum holds one of its variants' values, so it is equal to
+			// another exactly when their reprs are.
+			Type::Enum { enum_index, .. } => {
+				let repr = self.enums[usize::from(enum_index)].repr;
+				if repr == TypeIndex::ERROR {
+					return Err(SolverError::Poisoned);
+				}
+				self.first_part_not_eq(strings, assumption_context, &[repr])
+					.map(|part| Some(part.is_none()))
+			}
+			Type::Tuple { elements } => {
+				let elements: SmallVec<[TypeIndex; 4]> =
+					self.types.list(elements).into();
+				self.first_part_not_eq(strings, assumption_context, &elements)
+					.map(|part| Some(part.is_none()))
+			}
+			// Any other type is `Eq` through its impl (a struct's, an
+			// integer's), and with it `PartialEq`, whose `==` the compiler
+			// supplies; without one, a written `PartialEq` decides.
+			_ if partial_eq => Ok(self
+				.find_trait_impl_query(strings, assumption_context, ty, eq)?
+				.is_some()
+				.then_some(true)),
+			_ => Ok(None),
+		}
+	}
+
+	/// The first of `parts` that is not `Eq` under `assumption_context`, by
+	/// position; `None` when every one is. The one check structural
+	/// equality makes of what a value holds: a tuple's elements, an enum's
+	/// repr, and the fields an `Eq` impl must cover.
+	pub(super) fn first_part_not_eq(
+		&mut self,
+		strings: &StringInterner,
+		assumption_context: AssumptionEnvIdx,
+		parts: &[TypeIndex],
+	) -> Result<Option<usize>, SolverError> {
+		let eq = self.decls.intrinsics.eq.expect("core declares `Eq`");
+		for (position, &part) in parts.iter().enumerate() {
+			if self
+				.find_trait_impl_query(strings, assumption_context, part, eq)?
+				.is_none()
+			{
+				return Ok(Some(position));
+			}
+		}
+		Ok(None)
 	}
 
 	/// The representation is also the proof that `ty` is a `StackValue`.

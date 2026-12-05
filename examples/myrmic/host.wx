@@ -74,12 +74,6 @@ impl Status {
     }
 }
 
-impl PartialEq for Status {
-    func eq(self: Self, other: Self) -> Bool {
-        self.code == other.code
-    }
-}
-
 impl Eq for Status {}
 
 /// A checked operation result whose payload is private until verified.
@@ -161,24 +155,12 @@ pub enum LogLevel(pub value: i32) {
     Error = 4,
 }
 
-impl PartialEq for LogLevel {
-    func eq(self: Self, other: Self) -> Bool {
-        self.value == other.value
-    }
-}
-
 impl Eq for LogLevel {}
 
 /// Digital GPIO pin logic level.
 pub enum Level(pub value: i32) {
     Low = 0,
     High = 1,
-}
-
-impl PartialEq for Level {
-    func eq(self: Self, other: Self) -> Bool {
-        self.value == other.value
-    }
 }
 
 impl Eq for Level {}
@@ -188,12 +170,6 @@ pub enum Edge(pub value: i32) {
     Rising = 0,
     Falling = 1,
     Any = 2,
-}
-
-impl PartialEq for Edge {
-    func eq(self: Self, other: Self) -> Bool {
-        self.value == other.value
-    }
 }
 
 impl Eq for Edge {}
@@ -212,22 +188,10 @@ impl Pin {
     }
 }
 
-impl PartialEq for Pin {
-    func eq(self: Self, other: Self) -> Bool {
-        self.pin == other.pin
-    }
-}
-
 impl Eq for Pin {}
 
 /// Distinct host handle for a resolved Signal Layer tap.
 pub struct TapHandle(pub id: u32);
-
-impl PartialEq for TapHandle {
-    func eq(self: Self, other: Self) -> Bool {
-        self.id == other.id
-    }
-}
 
 impl Eq for TapHandle {}
 
@@ -240,22 +204,10 @@ impl TapKind {
     pub const BATCH: Self = Self(2);
 }
 
-impl PartialEq for TapKind {
-    func eq(self: Self, other: Self) -> Bool {
-        self.raw == other.raw
-    }
-}
-
 impl Eq for TapKind {}
 
 /// Distinct host handle for a resolved Signal Layer outlet.
 pub struct OutletHandle(pub id: u32);
-
-impl PartialEq for OutletHandle {
-    func eq(self: Self, other: Self) -> Bool {
-        self.id == other.id
-    }
-}
 
 impl Eq for OutletHandle {}
 
@@ -264,33 +216,15 @@ impl Eq for OutletHandle {}
 /// cancel it in a later invocation.
 pub struct TimerHandle(pub id: u32);
 
-impl PartialEq for TimerHandle {
-    func eq(self: Self, other: Self) -> Bool {
-        self.id == other.id
-    }
-}
-
 impl Eq for TimerHandle {}
 
 /// Distinct handle for an established BLE connection.
 pub struct ConnectionId(pub id: u32);
 
-impl PartialEq for ConnectionId {
-    func eq(self: Self, other: Self) -> Bool {
-        self.id == other.id
-    }
-}
-
 impl Eq for ConnectionId {}
 
 /// Distinct handle for an active GATT characteristic notification subscription.
 pub struct SubscriptionId(pub id: u32);
-
-impl PartialEq for SubscriptionId {
-    func eq(self: Self, other: Self) -> Bool {
-        self.id == other.id
-    }
-}
 
 impl Eq for SubscriptionId {}
 
@@ -308,12 +242,6 @@ impl Passkey {
 
     pub func code(self: Self) -> u32 {
         self.code
-    }
-}
-
-impl PartialEq for Passkey {
-    func eq(self: Self, other: Self) -> Bool {
-        self.code == other.code
     }
 }
 

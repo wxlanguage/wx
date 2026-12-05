@@ -166,9 +166,9 @@ impl IntrinsicDefs {
 	/// Whether `ty` has `trait_index` by the compiler's rule: a typed
 	/// function reference is a `Call`; every pointer is a `Pointer`; every
 	/// slice and array (`[T]`, `[T; N]`) is a `Slice`, and an array an
-	/// `Array`; every enum is `Eq` and `PartialEq` because its repr is an
-	/// `Integer` typeset member. `None` when the rule says nothing about the
-	/// pair.
+	/// `Array`. `None` when the rule says nothing about the pair. `Eq` and
+	/// `PartialEq` are the solver's (`structural_equality`), since a tuple's
+	/// answer depends on its elements'.
 	pub(super) fn implements_structurally(
 		&self,
 		ty: &Type,
@@ -178,10 +178,6 @@ impl IntrinsicDefs {
 		let is_array = match *ty {
 			Type::TypedFuncref { .. } => {
 				return (this == self.call).then_some(true);
-			}
-			Type::Enum { .. } => {
-				return (this == self.eq || this == self.partial_eq)
-					.then_some(true);
 			}
 			Type::Pointer { .. } => {
 				return (this == self.pointer).then_some(true);
@@ -306,7 +302,7 @@ impl<'a, 'ast> ImplDispatchBuilder<'a, 'ast> {
 					};
 					let target = Spanned {
 						inner: target,
-						span: target_path.span,
+						span: target_path.span(ast),
 					};
 					self.inherent_targets[usize::from(*block_index)] =
 						Some(target);
@@ -336,7 +332,7 @@ impl<'a, 'ast> ImplDispatchBuilder<'a, 'ast> {
 						)
 						.ok()
 						.map(|(inner, bucket)| {
-							let span = target_path.span;
+							let span = target_path.span(ast);
 							(Spanned { inner, span }, bucket)
 						});
 					let trait_idx = self.resolve_trait(
@@ -348,7 +344,7 @@ impl<'a, 'ast> ImplDispatchBuilder<'a, 'ast> {
 						TraitImplHead {
 							trait_decl: trait_idx.map(|idx| Spanned {
 								inner: idx,
-								span: trait_name.span,
+								span: trait_name.span(ast),
 							}),
 							target: target.map(|(target, _)| target),
 						};
@@ -360,7 +356,7 @@ impl<'a, 'ast> ImplDispatchBuilder<'a, 'ast> {
 							entry.namespace,
 							Spanned {
 								inner: trait_idx,
-								span: trait_name.span,
+								span: trait_name.span(ast),
 							},
 							target,
 						);
@@ -401,14 +397,14 @@ impl<'a, 'ast> ImplDispatchBuilder<'a, 'ast> {
 							)
 							.ok()
 							.map(|(inner, bucket)| {
-								let span = member.span;
+								let span = member.span(ast);
 								(Spanned { inner, span }, bucket)
 							});
 						self.trait_headers[usize::from(impl_index)] =
 							TraitImplHead {
 								trait_decl: Some(Spanned {
 									inner: decl.trait_index,
-									span: member.span,
+									span: member.span(ast),
 								}),
 								target: target.map(|(target, _)| target),
 							};
@@ -831,6 +827,30 @@ impl<'a, 'ast> ImplDispatchBuilder<'a, 'ast> {
 		target: Spanned<ItemLoc>,
 	) {
 		let decls = self.decls;
+		// The compiler compares every field of an `Eq` type, private ones
+		// included, so only the module that declares the type may ask for
+		// it.
+		if Some(trait_decl.inner) == decls.intrinsics.eq
+			&& decls.scope(target.inner) != namespace
+		{
+			self.diagnostics.push(
+				Diagnostic::error()
+					.with_code(DiagnosticCode::ForeignTraitImpl.code())
+					.with_message(
+						"`Eq` must be implemented in the module that declares the type",
+					)
+					.with_label(
+						SourceSpan::new(file_id, target.span)
+							.primary_label()
+							.with_message("type declared in another module"),
+					)
+					.with_note(
+						"the compiler compares every field, private ones \
+						 included; move the impl next to the type",
+					),
+			);
+			return;
+		}
 		let package = decls.namespaces.scope(namespace).package_id;
 		let trait_loc = decls.traits[usize::from(trait_decl.inner)].loc;
 		if decls.package_id(trait_loc) == package
@@ -881,7 +901,8 @@ impl<'a, 'ast> ImplDispatchBuilder<'a, 'ast> {
 						"cannot use a type parameter as an impl target",
 					)
 					.with_label(
-						SourceSpan::new(file_id, path.span).primary_label(),
+						SourceSpan::new(file_id, path.span(ast))
+							.primary_label(),
 					),
 			);
 			return Err(());
@@ -915,7 +936,8 @@ impl<'a, 'ast> ImplDispatchBuilder<'a, 'ast> {
 						kind.noun()
 					))
 					.with_label(
-						SourceSpan::new(file_id, path.span).primary_label(),
+						SourceSpan::new(file_id, path.span(ast))
+							.primary_label(),
 					),
 			);
 		})?;
@@ -1097,6 +1119,26 @@ mod tests {
 		}
 	}
 
+	/// The compiler compares every field of an `Eq` type, so only the
+	/// module declaring the type implements it, private fields or not.
+	#[test]
+	fn an_eq_impl_is_written_in_the_types_module() {
+		let source = indoc! {"
+			mod inner {
+				pub struct Token(pub id: u32);
+				pub struct Local(pub id: u32);
+				impl Eq for Local {}
+			}
+			impl Eq for inner::Token {}
+		"};
+		let case = TestCase::new(source);
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::ForeignTraitImpl]);
+		case.diagnostics().assert_error_saying(
+			"`Eq` must be implemented in the module that declares the type",
+		);
+	}
+
 	#[test]
 	fn trait_impl_locality_requires_a_local_trait_or_outer_constructor() {
 		const DEPENDENCY: &str = indoc! {"
@@ -1226,8 +1268,10 @@ mod tests {
 				"mod definitions;
 					 use definitions::LocalTrait as Imported;
 					 impl Imported for i32 {}
-					 impl core::Eq for definitions::LocalType {}"
-					.to_string(),
+					 impl core::PartialEq for definitions::LocalType {
+						 func eq(self: Self, other: Self) -> Bool { Bool::True }
+					 }"
+				.to_string(),
 			),
 			(
 				"definitions.wx".to_string(),
