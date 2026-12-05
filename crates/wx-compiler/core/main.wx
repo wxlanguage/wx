@@ -110,10 +110,11 @@ pub trait PartialEq: StackValue {
 
 /// Equality of a type's structure: two values are equal exactly when their
 /// fields are, down to integers compared bit for bit, so equal values are
-/// indistinguishable. The compiler implements it: an empty impl (`impl Eq
-/// for S {}`) asks for it, and every field must be `Eq`; an enum is `Eq` by
-/// rule when its repr is, and a tuple when its elements are. For an `Eq`
-/// type the compiler also supplies `PartialEq`, so `==` is this comparison.
+/// indistinguishable. The compiler implements it: an impl with no members
+/// (`impl Eq for S;`) asks for it, and every field must be `Eq`; an enum is
+/// `Eq` by rule when its repr is, and a tuple when its elements are. For an
+/// `Eq` type the compiler also supplies `PartialEq`, so `==` is this
+/// comparison.
 pub trait Eq: PartialEq {}
 
 pub trait PartialOrd: PartialEq {
@@ -1657,23 +1658,23 @@ impl PartialOrd for Char {
     }
 }
 
-impl Eq for u8 {}
+impl Eq for u8;
 
-impl Eq for u16 {}
+impl Eq for u16;
 
-impl Eq for u32 {}
+impl Eq for u32;
 
-impl Eq for u64 {}
+impl Eq for u64;
 
-impl Eq for i8 {}
+impl Eq for i8;
 
-impl Eq for i16 {}
+impl Eq for i16;
 
-impl Eq for i32 {}
+impl Eq for i32;
 
-impl Eq for i64 {}
+impl Eq for i64;
 
-impl Eq for Char {}
+impl Eq for Char;
 
 impl Ord for u8 {
     #[inline]

@@ -63,7 +63,7 @@ impl Duration {
     }
 }
 
-impl Eq for Duration {}
+impl Eq for Duration;
 
 /// Pauses the cell for `duration`. `scratch` must be at least
 /// `Duration::POSTCARD_MAX_SIZE` (15) bytes.

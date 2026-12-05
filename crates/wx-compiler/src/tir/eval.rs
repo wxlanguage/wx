@@ -1076,20 +1076,6 @@ impl Solver {
 }
 
 impl Semantics {
-	/// A constant's memoized value, read without evaluating anything: `None`
-	/// until `const_value` has evaluated it, and for one that has no value.
-	pub(super) fn evaluated_value(
-		&self,
-		const_index: ConstIdx,
-	) -> Option<&[ConstScalar]> {
-		match &self.solver.const_values[usize::from(const_index)] {
-			ConstValueState::Evaluated(EvaluatedConst::Scalars(value)) => {
-				Some(value)
-			}
-			_ => None,
-		}
-	}
-
 	/// The memoized value of a constant, evaluated on first use. The
 	/// evaluation is a frame on the solver's own stack, with a budget of its
 	/// own, as an impl member's judgement is: reaching the constant again

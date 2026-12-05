@@ -2,7 +2,7 @@
 
 Status: decided 2026-11-14, revised 2026-12-04 (integers keep their empty
 impls; an impl only in the type's module; slice contents deferred);
-implemented except usefulness (step 5). It changes what a
+implemented (2026-12-05). It changes what a
 constant pattern means, so `notes/open-enums.md` builds on it.
 
 ## Problem
@@ -36,7 +36,8 @@ Part of this is already in place:
   type's written `eq` (`equality_test`, `tir/lower/patterns.rs`).
 - `==` on a primitive or an enum lowers to a primitive comparison, not through
   core's written impls.
-- Usefulness still treats a struct constant as opaque.
+- Usefulness treated a struct constant as opaque; it is now its value's
+  constructor pattern (step 5).
 
 And one bug follows from the gap: an enum is `PartialEq` by rule, but nothing
 supplies its `eq`, so generic code fails to lower:
@@ -282,7 +283,7 @@ nearly always be canonical.
 
 ## Implementation
 
-Steps 1–4, 6 and 7 are done (2026-12-04); step 5 remains.
+Steps 1–4, 6 and 7 are done (2026-12-04), step 5 on 2026-12-05.
 
 1. **Core** (done): `Eq`'s doc comment says what it is; the written
    `PartialEq` impls of the integers, `Bool` and `Char` are gone, and so is
@@ -303,8 +304,13 @@ Steps 1–4, 6 and 7 are done (2026-12-04); step 5 remains.
    impl's bounds is E2046, naming the field, with a help for a parameter; a
    written `PartialEq` beside an `Eq` impl is E2044. No new codes. An impl
    outside the type's module is E2121, with the orphan rule.
-5. **Patterns** (open): one of an `Eq` type with a value lowers in usefulness
-   as its value's constructor pattern; `Ctor::Opaque` only without a value.
+5. **Patterns** (done, `constant_pattern` in
+   `tir/typecheck/exhaustiveness.rs`): a constant with a value lowers in
+   usefulness as its value's pattern, walking its type over the value's
+   scalars: an integer or an enum is `Ctor::Value`, a struct or a tuple
+   `Ctor::Single` over its fields. Witnesses name concrete values
+   (`Errno(1)`). `Ctor::Opaque`, with an identity of constant and type
+   arguments, is left for constants with no value here.
 6. **Diagnostics** (done): E2046's help for `==` on a pointer names
    `address(..)` and `.*`. `==` on a pointer no longer compares addresses.
 7. **Examples** (done): the written `PartialEq` of every type with an `Eq`

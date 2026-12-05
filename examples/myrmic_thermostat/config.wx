@@ -38,7 +38,7 @@ impl Mode {
     }
 }
 
-impl Eq for Mode {}
+impl Eq for Mode;
 
 /// Thermostat configuration persisted under private KV key `"config"`.
 pub struct Config(pub target_c: f32, pub hysteresis_c: f32, pub poll_ms: u64);

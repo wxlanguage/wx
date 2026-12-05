@@ -8297,7 +8297,10 @@ mod tests {
 				}
 			"}
 		));
+		// The constants are the values 0 and 8; the others are too many to
+		// name, so the struct's arm is a catch-all.
 		case.diagnostics().assert_error_saying("pattern `Errno(_)`");
+		case.diagnostics().print();
 
 		// A constant is a pattern only for a type with `Eq`.
 		let case = TestCase::new(&format!(
@@ -8536,11 +8539,11 @@ mod tests {
 	}
 
 	#[test]
-	fn an_opaque_constant_written_again_is_unreachable() {
-		// A struct's constant is compared by its `Eq`, so it is opaque to the
-		// match. The same constant again, or another of the same value, runs
-		// the same `eq` on the same value; one of another value may still
-		// match, whatever `eq` says, and none of them completes the struct.
+	fn a_struct_constant_is_the_pattern_of_its_value() {
+		// `Eq` compares the fields, so a constant is its value's pattern:
+		// `Errno::BADF` is `Errno(8)`. The same constant again, or another of
+		// the same value, matches nothing new, and the values no constant
+		// names are missing.
 		let case = TestCase::new(indoc! {"
 				struct Errno(pub code: u16);
 				impl Errno {
@@ -8568,11 +8571,10 @@ mod tests {
 	}
 
 	#[test]
-	fn a_constant_after_a_struct_of_wildcards_is_unreachable() {
-		// `Errno(_)` and `Errno(code)` match every `Errno`, whatever `eq`
-		// says, so a constant after either is never compared. `Errno(8)`
-		// matches only some: whether the constant's arm is reachable after it
-		// depends on what `eq` compares, so it is not reported.
+	fn a_constant_after_a_pattern_of_its_value_is_unreachable() {
+		// `Errno(_)` and `Errno(code)` match every `Errno`, and `Errno(8)`
+		// matches exactly the value `Errno::BADF` is, so a constant after any
+		// of them matches nothing new.
 		let case = TestCase::new(indoc! {"
 				struct Errno(pub code: u16);
 				impl Errno { pub const BADF: Self = Self(8); }
@@ -8596,7 +8598,45 @@ mod tests {
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::UnreachableMatchArm,
 			DiagnosticCode::UnreachableMatchArm,
+			DiagnosticCode::UnreachableMatchArm,
 		]);
+	}
+
+	#[test]
+	fn constants_naming_every_value_are_exhaustive() {
+		// A constant is its value, through nested structs and tuples, so the
+		// constants of a type with few values may complete it.
+		let case = TestCase::new(indoc! {"
+				struct Switch(pub on: Bool);
+				impl Switch {
+					pub const ON: Self = Self(True);
+					pub const OFF: Self = Self(False);
+				}
+				impl Eq for Switch {}
+				struct Pair(a: Switch, b: Bool);
+				impl Eq for Pair {}
+				const FIRST: Pair = Pair(Switch::ON, False);
+				const BOTH: (Switch, Bool) = (Switch::ON, True);
+				func toggle(s: Switch) -> Switch {
+					match (s) { Switch::ON => Switch::OFF, Switch::OFF => Switch::ON }
+				}
+				func pairs(p: Pair) -> u8 {
+					match (p) {
+						const FIRST => 0,
+						Pair(Switch(Bool::True), Bool::True) => 1,
+						Pair(Switch::OFF, _) => 2,
+					}
+				}
+				func tuples(t: (Switch, Bool)) -> u8 {
+					match (t) {
+						const BOTH => 0,
+						(Switch::ON, Bool::True) => 1,
+						_ => 2,
+					}
+				}
+			"});
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::UnreachableMatchArm]);
 	}
 
 	#[test]
@@ -9029,7 +9069,7 @@ mod tests {
 			 covered",
 		);
 		case.diagnostics().assert_error_saying(
-			"non-exhaustive match: pattern `2` not covered",
+			"non-exhaustive match: pattern `_` not covered",
 		);
 		case.diagnostics().assert_error_saying(
 			"non-exhaustive match: pattern `P(Bool::False, Bool::False)` not \

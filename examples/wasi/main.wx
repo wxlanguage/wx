@@ -30,7 +30,7 @@ impl Errno {
     }
 }
 
-impl Eq for Errno {}
+impl Eq for Errno;
 
 /// A checked operation result. WX does not yet have payload-carrying enums.
 /// The payload is private: extraction checks success, rather than exposing a

@@ -47,14 +47,12 @@ pub(super) enum Ctor {
 	/// A value of a type with many: an integer (its bits), a `Char` (its code
 	/// point), or an enum's variant (its discriminant's bits).
 	Value(u64),
-	/// A constant compared by its type's `Eq` (a struct's value, a trait's
-	/// declaration, one with no value here): it matches some values, never a
-	/// known set, so it covers nothing but itself, and only a wildcard covers
-	/// it. Two with the same identity are the same test, run on the same
-	/// value: once one has failed, the other fails too (trusting `eq` to
-	/// answer the same question the same way, as the `Eq` contract says). The
-	/// identity is the checker's to assign: what makes two constants the same
-	/// is not this module's concern.
+	/// A constant with no value here (a trait's constant over an abstract
+	/// type): it matches some value, never a known one, so it covers nothing
+	/// but itself, and only a wildcard covers it. Two with the same identity
+	/// are the same constant, so the same test: once one has failed, the
+	/// other fails too. The identity is the checker's to assign: what makes
+	/// two constants the same is not this module's concern.
 	Opaque(u32),
 }
 
@@ -389,8 +387,9 @@ impl CtorSet {
 	}
 
 	/// The constructors of type `ty` that none of the `present` values is,
-	/// as witnesses: `_` when no value is present, or when they cannot be
-	/// listed.
+	/// as witnesses: each missing variant of a listed set, else `_`. An
+	/// integer's missing values are too many to name one by one, and no
+	/// pattern names a range of them, so the arm they need is a catch-all.
 	fn missing(&self, present: &[u64], ty: TypeIndex) -> Vec<Witness> {
 		if present.is_empty() {
 			return vec![Witness::Wild];
@@ -401,10 +400,6 @@ impl CtorSet {
 				.filter(|c| !present.contains(c))
 				.map(|&v| Witness::value(v, ty))
 				.collect(),
-			Self::Counted { .. } => (0..)
-				.find(|v| !present.contains(v))
-				.map(|v| vec![Witness::value(v, ty)])
-				.unwrap_or_else(|| vec![Witness::Wild]),
 			_ => vec![Witness::Wild],
 		}
 	}
@@ -781,7 +776,8 @@ mod tests {
 	fn a_counted_set_needs_every_value_or_a_wildcard() {
 		let mut p = Patterns::new();
 		let all: Vec<PatId> = (0..4).map(|v| value(&mut p, v)).collect();
-		assert_eq!(missing(&p, &[all[0], all[2]], NIBBLE), ["1"]);
+		// Too many values to name one by one: the catch-all they need.
+		assert_eq!(missing(&p, &[all[0], all[2]], NIBBLE), ["_"]);
 		assert!(missing(&p, &all, NIBBLE).is_empty());
 	}
 

@@ -506,8 +506,7 @@ fn a_pub_checking_rejects_is_kept() {
                 pub func render(self: Self);
             }
 
-            pub impl Widget for Button {}
-
+            pub impl Widget for Button;
             pub impl Eq for Button;
 
             import "host" as host {
@@ -520,16 +519,18 @@ fn a_pub_checking_rejects_is_kept() {
 }
 
 #[test]
-fn an_impl_without_a_block_keeps_its_form_and_gets_its_semicolon() {
-	// `impl Eq for T;` and `impl Eq for T {}` mean the same, and each keeps
-	// the form it was written in. Without a block, the impl ends in `;` and
-	// keeps the author's grouping, as a `struct` does.
+fn an_impl_with_no_members_is_written_without_a_block() {
+	// `impl Eq for T;` and `impl Eq for T {}` mean the same, and the first is
+	// how an impl with no members is written. Without a block, the impl ends
+	// in `;` and keeps the author's grouping, as a `struct` does.
 	let source = indoc! {"
         struct Errno(code: u16);
         impl Eq for Errno
         struct Pair<T>(a: T, b: T);
         impl<T: Eq>  Eq for Pair<T>;
         impl Eq for Char {}
+        impl Eq for Bool {
+        }
     "};
 	assert_eq!(
 		checked_format(source, 80, 4),
@@ -538,8 +539,33 @@ fn an_impl_without_a_block_keeps_its_form_and_gets_its_semicolon() {
             impl Eq for Errno;
             struct Pair<T>(a: T, b: T);
             impl<T: Eq> Eq for Pair<T>;
+            impl Eq for Char;
+            impl Eq for Bool;
+        "}
+	);
+}
 
-            impl Eq for Char {}
+#[test]
+fn an_empty_impl_holding_a_comment_keeps_its_block() {
+	// Only a block can hold the comment, so it stays, and the impl stands
+	// apart as one ending in `}` does.
+	let source = indoc! {"
+        struct Errno(code: u16);
+        impl Errno {
+            // Constants come with the errno table.
+        }
+        impl Eq for Errno {} // structural
+    "};
+	assert_eq!(
+		checked_format(source, 80, 4),
+		indoc! {"
+            struct Errno(code: u16);
+
+            impl Errno {
+                // Constants come with the errno table.
+            }
+
+            impl Eq for Errno; // structural
         "}
 	);
 }

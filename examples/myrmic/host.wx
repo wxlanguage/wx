@@ -74,7 +74,7 @@ impl Status {
     }
 }
 
-impl Eq for Status {}
+impl Eq for Status;
 
 /// A checked operation result whose payload is private until verified.
 pub struct Result<T: StackValue>(status: Status, value: T);
@@ -155,7 +155,7 @@ pub enum LogLevel(pub value: i32) {
     Error = 4,
 }
 
-impl Eq for LogLevel {}
+impl Eq for LogLevel;
 
 /// Digital GPIO pin logic level.
 pub enum Level(pub value: i32) {
@@ -163,7 +163,7 @@ pub enum Level(pub value: i32) {
     High = 1,
 }
 
-impl Eq for Level {}
+impl Eq for Level;
 
 /// Digital GPIO pin transition edge for `wait_for_edge`.
 pub enum Edge(pub value: i32) {
@@ -172,7 +172,7 @@ pub enum Edge(pub value: i32) {
     Any = 2,
 }
 
-impl Eq for Edge {}
+impl Eq for Edge;
 
 /// Handle to a host-exposed GPIO pin.
 pub struct Pin(pin: u32);
@@ -188,12 +188,12 @@ impl Pin {
     }
 }
 
-impl Eq for Pin {}
+impl Eq for Pin;
 
 /// Distinct host handle for a resolved Signal Layer tap.
 pub struct TapHandle(pub id: u32);
 
-impl Eq for TapHandle {}
+impl Eq for TapHandle;
 
 /// Kind of a Signal Layer tap or outlet slot.
 pub struct TapKind(pub raw: i32);
@@ -204,29 +204,29 @@ impl TapKind {
     pub const BATCH: Self = Self(2);
 }
 
-impl Eq for TapKind {}
+impl Eq for TapKind;
 
 /// Distinct host handle for a resolved Signal Layer outlet.
 pub struct OutletHandle(pub id: u32);
 
-impl Eq for OutletHandle {}
+impl Eq for OutletHandle;
 
 /// Handle to an active timer created via `create_timer`.
 /// Dropping this handle does NOT cancel the timer; persist `id` if you need to
 /// cancel it in a later invocation.
 pub struct TimerHandle(pub id: u32);
 
-impl Eq for TimerHandle {}
+impl Eq for TimerHandle;
 
 /// Distinct handle for an established BLE connection.
 pub struct ConnectionId(pub id: u32);
 
-impl Eq for ConnectionId {}
+impl Eq for ConnectionId;
 
 /// Distinct handle for an active GATT characteristic notification subscription.
 pub struct SubscriptionId(pub id: u32);
 
-impl Eq for SubscriptionId {}
+impl Eq for SubscriptionId;
 
 /// Static 6-digit BLE pairing passkey (`0..=999_999`).
 pub struct Passkey(code: u32);
@@ -245,7 +245,7 @@ impl Passkey {
     }
 }
 
-impl Eq for Passkey {}
+impl Eq for Passkey;
 
 // ── ABI boundary wrappers ────────────────────────────────────────────────────
 

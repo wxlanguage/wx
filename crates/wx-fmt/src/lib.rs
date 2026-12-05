@@ -753,7 +753,7 @@ impl<'a> Builder<'a> {
 		// disappears.
 		let mut previous: Option<(TextOffset, bool)> = None;
 		for (id, item) in ast.ids(items).zip(ast.spanned(items)) {
-			let ends_in_brace = item.inner.ends_in_brace();
+			let ends_in_brace = self.item_ends_in_brace(&item.inner, item.span);
 			let prefix = ast.item_prefix(id);
 			self.push_between(
 				&mut nodes,
@@ -900,7 +900,7 @@ impl<'a> Builder<'a> {
 					generic_params,
 					None,
 					target,
-					open_brace.is_some(),
+					self.impl_keeps_block(*open_brace, *items, span),
 					*items,
 				)
 			}
@@ -921,7 +921,7 @@ impl<'a> Builder<'a> {
 					generic_params,
 					Some(trait_name),
 					target,
-					open_brace.is_some(),
+					self.impl_keeps_block(*open_brace, *items, span),
 					*items,
 				)
 			}
@@ -1263,6 +1263,36 @@ impl<'a> Builder<'a> {
 
 	/// `impl Target { ... }` or `impl Trait for Target { ... }`, or, with no
 	/// block written, the same header and `;`.
+	/// Whether an impl written with a block keeps it: an empty one is
+	/// written `impl X;`, the same impl, unless it holds a comment, which
+	/// only a block can.
+	fn impl_keeps_block(
+		&self,
+		open_brace: Option<TextOffset>,
+		items: ast::List<ast::ImplItem>,
+		span: TextSpan,
+	) -> bool {
+		open_brace.is_some_and(|open| {
+			!items.is_empty()
+				|| !self.comments.between(open, span.end).is_empty()
+		})
+	}
+
+	/// Whether an item ends in `}` as it is formatted, which decides how it
+	/// is spaced from its neighbours: an impl whose block is dropped
+	/// ([`Self::impl_keeps_block`]) ends in `;`.
+	fn item_ends_in_brace(&self, item: &ast::Item, span: TextSpan) -> bool {
+		match *item {
+			ast::Item::InherentImpl {
+				open_brace, items, ..
+			}
+			| ast::Item::TraitImpl {
+				open_brace, items, ..
+			} => self.impl_keeps_block(open_brace, items, span),
+			_ => item.ends_in_brace(),
+		}
+	}
+
 	fn build_impl_definition(
 		&mut self,
 		span: TextSpan,
