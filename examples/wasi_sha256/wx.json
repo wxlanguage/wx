@@ -1,6 +1,7 @@
 {
     "entry": "main.wx",
     "dependencies": {
+        "alloc": { "type": "local", "path": "../alloc" },
         "wasi": { "type": "local", "path": "../wasi" },
         "sha256": { "type": "local", "path": "../sha256" }
     }

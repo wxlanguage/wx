@@ -1,0 +1,29 @@
+// Host logging wrappers (`logging` namespace).
+use super::{M, host};
+use super::host::Status;
+pub use super::host::LogLevel;
+
+/// Logs a UTF-8 message at `level`.
+pub func log(message: M::&[u8], level: LogLevel) -> Status {
+    host::logging::log_host(message, level)
+}
+
+pub func trace(message: M::&[u8]) -> Status {
+    log(message, LogLevel::Trace)
+}
+
+pub func debug(message: M::&[u8]) -> Status {
+    log(message, LogLevel::Debug)
+}
+
+pub func info(message: M::&[u8]) -> Status {
+    log(message, LogLevel::Info)
+}
+
+pub func warn(message: M::&[u8]) -> Status {
+    log(message, LogLevel::Warn)
+}
+
+pub func error(message: M::&[u8]) -> Status {
+    log(message, LogLevel::Error)
+}

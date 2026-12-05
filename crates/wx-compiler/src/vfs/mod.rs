@@ -704,14 +704,13 @@ impl<'ctx, 'src, 'strings, Source: FileSource>
 
 		let module_id = ModuleId(self.modules.len() as u32);
 		let child_decls: Box<[ModuleDeclaration]> = ast
-			.list(ast.root)
-			.iter()
-			.filter_map(|item| match *item {
-				ast::Item::ModuleDeclaration { name, pub_at } => {
+			.ids(ast.root)
+			.filter_map(|id| match ast.item(id) {
+				ast::Item::ModuleDeclaration { name } => {
 					Some(ModuleDeclaration {
 						parent: module_id,
 						name,
-						pub_at,
+						pub_at: ast.item_prefix(id).pub_at,
 					})
 				}
 				ast::Item::Module { items, .. } => {

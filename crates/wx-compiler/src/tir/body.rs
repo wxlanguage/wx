@@ -20,12 +20,14 @@
 //! and resolved: the mode it was written in is gone, and destructuring has
 //! one child per element or field of its type, in declaration order.
 
+use rustc_hash::FxHashSet;
 use string_interner::symbol::SymbolU32;
 
 use super::decls::{
 	ConstIdx, FieldIdx, FieldOwner, FunctionIdx, GlobalIdx, ImportIdx,
 	MemoryIdx, StructIdx,
 };
+use super::intrinsics::Intrinsic;
 use super::numbers::DecimalFloat;
 use super::obligations::TypeObligation;
 use super::signatures::Semantics;
@@ -72,9 +74,8 @@ pub(super) enum FunctionImplementation {
 	/// Its checked block, in `Semantics::bodies`.
 	Defined(BodyIdx),
 	Imported(ImportIdx),
-	/// A package function parameter: whoever instantiates its package
-	/// supplies it (for core, the compiler, when lowering).
-	Parameter,
+	/// Implemented by the compiler: a core `#[intrinsic]`.
+	Intrinsic(Intrinsic),
 	Declaration,
 }
 
@@ -82,7 +83,7 @@ impl FunctionImplementation {
 	pub(super) fn body(self) -> Option<BodyIdx> {
 		match self {
 			Self::Defined(body) => Some(body),
-			Self::Imported(_) | Self::Parameter | Self::Declaration => None,
+			Self::Imported(_) | Self::Intrinsic(_) | Self::Declaration => None,
 		}
 	}
 }
@@ -290,6 +291,11 @@ pub enum ExprKind {
 	AbstractConst {
 		constant: ConstIdx,
 		type_args: GenericArgs,
+	},
+	/// A constant parameter's value: `param` is its `Type::GenericParam`, which
+	/// an instance's arguments replace with the constant they give.
+	ConstParam {
+		param: TypeIndex,
 	},
 	/// An enum variant written without a value: the value of the variant
 	/// before it, plus one, in the enum's repr.
@@ -845,13 +851,13 @@ impl Body {
 	/// in the body.
 	pub fn locals_at(&self, offset: TextOffset) -> Vec<LocalIdx> {
 		let mut found: Vec<LocalIdx> = Vec::new();
+		let mut seen = FxHashSet::default();
 		for (scope, locals) in self.scopes_from(offset) {
 			for local in locals {
 				let name = self.local(local).name.inner;
-				if !found
-					.iter()
-					.any(|&kept| self.local(kept).name.inner == name)
-				{
+				// Lookup order chooses the binding; the set only records
+				// names already chosen, without rescanning the output.
+				if seen.insert(name) {
 					found.push(local);
 				}
 			}
@@ -1230,7 +1236,7 @@ mod tests {
 	use crate::diagnostics::{DiagnosticCode, SourceSpan};
 	use crate::symbols::{Keyword, StringInterner};
 	use crate::testing::DiagnosticView;
-	use crate::tir::decls::{FunctionIdx, Scope};
+	use crate::tir::decls::FunctionIdx;
 	use crate::tir::resolutions::{Reference, Site};
 	use crate::tir::signatures::Semantics;
 	use crate::tir::signatures::tests::source_graph;
@@ -1278,10 +1284,12 @@ mod tests {
 			mut strings: StringInterner,
 		) -> Self {
 			let sema = crate::tir::check(&graph, &mut strings);
-			let file = sema
-				.decls
-				.namespaces
-				.file_id(Scope::Package(sema.decls.root_package).into());
+			let file = sema.decls.namespaces.file_id(
+				sema.decls
+					.namespaces
+					.package_scope(sema.decls.root_package)
+					.into(),
+			);
 			Self {
 				source,
 				file,
@@ -1420,6 +1428,39 @@ mod tests {
 			checked += 1;
 		}
 		assert!(checked > 20, "only {checked} uses checked");
+	}
+
+	#[test]
+	fn many_visible_locals_keep_lookup_order_and_the_nearest_binding() {
+		let mut source = String::from("func f() {\n");
+		for index in 0..128 {
+			source.push_str(&format!("local v{index}: u32 = 1;\n"));
+		}
+		source.push_str("local v64: u32 = 2;\n// cursor\n}\n");
+		let case = Case::new(&source);
+		DiagnosticView::new(
+			"checking",
+			case.sema.diagnostics(),
+			&case.graph.files,
+		)
+		.assert_none();
+		let body = case.body("f");
+		let offset = TextOffset::from(source.find("// cursor").unwrap() as u32);
+		let expected: Vec<_> = (0..129)
+			.rev()
+			.filter(|&index| index != 64)
+			.map(LocalIdx::new)
+			.collect();
+		for _ in 0..3 {
+			let found = body.locals_at(offset);
+			assert_eq!(found, expected);
+			for local in found {
+				assert_eq!(
+					body.local_named_at(offset, body.local(local).name.inner),
+					Some(local),
+				);
+			}
+		}
 	}
 
 	/// What `operand_with_span` finds in `function` at `object`, which
@@ -2006,7 +2047,7 @@ mod tests {
 			case.sema.diagnostics(),
 			&case.graph.files,
 		)
-		.assert_codes(&[DiagnosticCode::IntegerLiteralOutOfRange]);
+		.assert_codes(&[DiagnosticCode::ConstantOutOfRange]);
 		assert_eq!(error_pattern_types(&case, "999"), ["u8"]);
 		let mut sema = case.sema;
 		assert!(crate::tir::lower(&mut sema, &case.strings).is_err());

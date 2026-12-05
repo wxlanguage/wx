@@ -1,0 +1,6 @@
+{
+    "entry": "main.wx",
+    "dependencies": {
+        "leaf": { "type": "local", "path": "../leaf" }
+    }
+}

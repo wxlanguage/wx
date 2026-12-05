@@ -71,6 +71,32 @@ fn empty_files_have_no_document_content() {
 }
 
 #[test]
+fn expression_buffers_preserve_short_and_spilled_lists() {
+	for count in [1, 2, 3, 4, 5, 8, 9, 16] {
+		let names: Vec<_> = (0..count).map(|i| format!("v{i}")).collect();
+		let arguments = names.join(", ");
+		let path = names.join("::");
+		let chain = format!("root{}", ".step()".repeat(count));
+		let binary = names.join(" + ");
+		for expression in [
+			format!("call({arguments})"),
+			format!("make::<{arguments}>()"),
+			path,
+			chain,
+			binary,
+		] {
+			let source = format!("func f() {{ {expression} }}");
+			assert_eq!(
+				checked_format(&source, 4096, 4),
+				format!("func f() {{\n    {expression}\n}}\n"),
+			);
+			// Also exercise broken layouts on both sides of inline capacity.
+			checked_format(&source, 24, 4);
+		}
+	}
+}
+
+#[test]
 fn test_format_simple_function() {
 	let case = TestCase::new(indoc! {"
         func add(a: i32, b: i32) -> i32 {
@@ -107,11 +133,41 @@ fn test_format_simple_function() {
 }
 
 #[test]
+fn test_format_declared_type_bounds() {
+	let source = indoc! {"
+        type A: Ord = u32;
+
+        type B<T: Ord>: Ord + Eq = T;
+
+        pub package type P: Memory where { Size = u32 };
+
+        impl Tr for S {
+            type Item: Ord = u32;
+        }
+    "};
+	let case = TestCase::new(source);
+	assert!(case.diagnostics.is_empty());
+	let output = format(
+		&case.ast,
+		&case.comments,
+		&case.interner,
+		&case.files.get(case.file_id).unwrap().source,
+		RendererConfig {
+			max_line_width: 80,
+			indent_width: 4,
+			line_ending: LineEnding::Lf,
+		},
+	);
+	assert_eq!(output, source);
+}
+
+#[test]
 fn test_format_crate_contract_items() {
 	let source = indoc! {"
         pub package type Word;
         package const LIMIT: Word;
-        pub package func choose<T>(value: T) -> T;
+        #[intrinsic]
+        pub func choose<T>(value: T) -> T;
         package \"math\" as math;
     "};
 	let case = TestCase::new(source);
@@ -170,6 +226,10 @@ fn test_format_uses_and_reexports_in_import_blocks() {
 
 			memory io: Width;
 			func send(bytes: io::&[Message]);
+		}
+
+		pub import "env" as env {
+			func ping(x: i32) -> i32;
 		}
 	"#};
 	let expected = source.replace('\t', "    ");
@@ -420,6 +480,92 @@ fn test_format_trait_items() {
                     delta
                 }
             }
+        "}
+	);
+}
+
+#[test]
+fn a_pub_checking_rejects_is_kept() {
+	// Whether a `pub` is allowed is checking's question; the formatter keeps
+	// every one that was written.
+	let source = indoc! {r#"
+        trait Widget {
+            pub func render(self: Self);
+        }
+        pub impl Widget for Button {}
+        pub impl Eq for Button;
+        import "host" as host {
+            pub func send();
+        }
+        pub export run as "go";
+    "#};
+	assert_eq!(
+		checked_format(source, 80, 4),
+		indoc! {r#"
+            trait Widget {
+                pub func render(self: Self);
+            }
+
+            pub impl Widget for Button;
+            pub impl Eq for Button;
+
+            import "host" as host {
+                pub func send();
+            }
+
+            pub export run as "go";
+        "#}
+	);
+}
+
+#[test]
+fn an_impl_with_no_members_is_written_without_a_block() {
+	// `impl Eq for T;` and `impl Eq for T {}` mean the same, and the first is
+	// how an impl with no members is written. Without a block, the impl ends
+	// in `;` and keeps the author's grouping, as a `struct` does.
+	let source = indoc! {"
+        struct Errno(code: u16);
+        impl Eq for Errno
+        struct Pair<T>(a: T, b: T);
+        impl<T: Eq>  Eq for Pair<T>;
+        impl Eq for Char {}
+        impl Eq for Bool {
+        }
+    "};
+	assert_eq!(
+		checked_format(source, 80, 4),
+		indoc! {"
+            struct Errno(code: u16);
+            impl Eq for Errno;
+            struct Pair<T>(a: T, b: T);
+            impl<T: Eq> Eq for Pair<T>;
+            impl Eq for Char;
+            impl Eq for Bool;
+        "}
+	);
+}
+
+#[test]
+fn an_empty_impl_holding_a_comment_keeps_its_block() {
+	// Only a block can hold the comment, so it stays, and the impl stands
+	// apart as one ending in `}` does.
+	let source = indoc! {"
+        struct Errno(code: u16);
+        impl Errno {
+            // Constants come with the errno table.
+        }
+        impl Eq for Errno {} // structural
+    "};
+	assert_eq!(
+		checked_format(source, 80, 4),
+		indoc! {"
+            struct Errno(code: u16);
+
+            impl Errno {
+                // Constants come with the errno table.
+            }
+
+            impl Eq for Errno; // structural
         "}
 	);
 }
@@ -2349,7 +2495,7 @@ fn test_format_impl_trait_multi_segment() {
 #[test]
 fn test_format_impl_trait_generic_type_params() {
 	// Regression test: build_impl_trait_definition previously dropped the
-	// impl's own type_params (e.g. `impl<T> Trait for Type<T>` lost `<T>`),
+	// impl's own generic_params (e.g. `impl<T> Trait for Type<T>` lost `<T>`),
 	// silently changing the code's meaning.
 	let case = TestCase::new(indoc! {"
         impl<T> Trait for Wrapper<T> {
@@ -5134,5 +5280,51 @@ fn a_filled_line_counts_the_trailing_comma() {
 			    40000,
 			];
 		"},
+	);
+}
+
+#[test]
+fn formats_package_instance_with_named_generic_args() {
+	assert_eq!(
+		checked_format(
+			indoc! {"
+				package \"dep\" as dep;
+				package \"alloc\" as alloc { M = heap, const CAP = 64 }
+				pub package \"empty\" as empty {}
+			"},
+			80,
+			4,
+		),
+		indoc! {"
+			package \"dep\" as dep;
+
+			package \"alloc\" as alloc { M = heap, const CAP = 64 }
+
+			pub package \"empty\" as empty {}
+		"},
+	);
+
+	assert_eq!(
+		checked_format(
+			"package \"alloc\" as alloc { M = heap, const CAP = 64, const MAX = LIMIT }",
+			40,
+			4,
+		),
+		indoc! {"
+			package \"alloc\" as alloc {
+			    M = heap,
+			    const CAP = 64,
+			    const MAX = LIMIT,
+			}
+		"},
+	);
+
+	assert_eq!(
+		checked_format(
+			"func f<M: Memory where { Size: UnsignedInt = u32, const ALIGN: u32 = 8 }>() {}",
+			80,
+			4,
+		),
+		"func f<M: Memory where { Size: UnsignedInt = u32, const ALIGN: u32 = 8 }>() {}\n",
 	);
 }

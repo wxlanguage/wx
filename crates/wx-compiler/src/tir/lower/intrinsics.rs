@@ -1,7 +1,9 @@
 //! Expand compiler-provided function implementations, never source names.
 
-use super::{Body, ExprIdx, FunctionInstance, FunctionState, Lowerer, mir};
-use crate::tir::bounds::AssumptionEnvIdx;
+use super::{
+	Body, ExprIdx, FunctionInstance, FunctionState, GlobalInstance, Lowerer,
+	mir,
+};
 use crate::tir::intrinsics::Intrinsic;
 use crate::tir::types::Type;
 
@@ -10,45 +12,12 @@ impl Lowerer<'_> {
 		&mut self,
 		body: &Body,
 		state: &mut FunctionState,
-		expr: ExprIdx,
+		_expr: ExprIdx,
 		callee: FunctionInstance,
 		intrinsic: Intrinsic,
 		args: ExprIdx,
 		ty: mir::ValueType,
 	) -> Result<mir::ExprId, ()> {
-		// `size_of<T, Mem>()`/`align_of<T, Mem>()` are `T`'s layout, a
-		// constant of `Mem::Size`; they take no arguments.
-		if let Intrinsic::SizeOf | Intrinsic::AlignOf = intrinsic {
-			let [value_type, _] = *self.sema.types.list(callee.args) else {
-				unreachable!("`size_of` and `align_of` take `T` and `Mem`")
-			};
-			let Ok(Some(layout)) = self.sema.memory_layout(
-				self.strings,
-				AssumptionEnvIdx::ROOT,
-				value_type,
-			) else {
-				self.unsupported(
-					state.file_id,
-					body.span(expr),
-					"the layout of a type with no linear-memory layout",
-				)?;
-				unreachable!()
-			};
-			let value = match intrinsic {
-				Intrinsic::SizeOf => layout.size,
-				_ => layout.align,
-			};
-			let value = state.push(
-				mir::ExprKind::Int {
-					value: i64::from(value),
-				},
-				ty,
-			);
-			// The arguments are `()`; they still run.
-			let args = self.lower_expr(body, state, args)?;
-			return Ok(self.sequence(state, vec![args], value));
-		}
-
 		let mut prefix = Vec::new();
 		// A lone argument is its parameter's value, so it must not be
 		// unpacked even when that value is itself a tuple (`transmute((a, b))`).
@@ -140,33 +109,9 @@ impl Lowerer<'_> {
 				}
 			};
 		}
-		// Wasm has no integer negation or bitwise not: `0 - x`, `x ^ -1`.
-		macro_rules! with_constant {
-			($op:ident, $constant:expr, $first:expr) => {{
-				let value = operand!();
-				let constant =
-					state.push(mir::ExprKind::Int { value: $constant }, ty);
-				let (lhs, rhs) = if $first {
-					(constant, value)
-				} else {
-					(value, constant)
-				};
-				mir::ExprKind::Binary {
-					op: mir::BinaryOp::$op,
-					lhs,
-					rhs,
-				}
-			}};
-		}
 		let kind = match intrinsic {
 			Intrinsic::Trap => mir::ExprKind::Unreachable,
-			Intrinsic::I32Neg | Intrinsic::I64Neg => {
-				with_constant!(Sub, 0, true)
-			}
 			Intrinsic::F32Neg | Intrinsic::F64Neg => unary!(Neg),
-			Intrinsic::I32BitNot | Intrinsic::I64BitNot => {
-				with_constant!(Xor, -1, false)
-			}
 			Intrinsic::I32Eqz => unary!(Eqz),
 			Intrinsic::F32Sqrt | Intrinsic::F64Sqrt => unary!(Sqrt),
 			Intrinsic::F32Abs | Intrinsic::F64Abs => unary!(Abs),
@@ -311,12 +256,6 @@ impl Lowerer<'_> {
 				src: operand!(),
 				len: operand!(),
 			},
-			Intrinsic::SizeOf | Intrinsic::AlignOf => {
-				unreachable!(
-					"lowered by its call site before its arguments, and \
-					 generic, so it has no function of its own"
-				)
-			}
 		};
 		assert!(arguments.next().is_none(), "core intrinsic operand count");
 		let value = state.push(kind, ty);
@@ -343,10 +282,16 @@ impl Lowerer<'_> {
 		let [handle] = *self.sema.types.list(callee.args) else {
 			unreachable!("`global_get` and `global_set` take one type argument")
 		};
-		let Type::Global { global_index } = *self.sema.types.resolve(handle)
+		let Type::Global {
+			global_index,
+			type_args,
+		} = *self.sema.types.resolve(handle)
 		else {
 			unreachable!("an instance's `G: Global` is a global's handle type")
 		};
-		self.global(global_index)
+		self.global(GlobalInstance {
+			global: global_index,
+			args: type_args,
+		})
 	}
 }

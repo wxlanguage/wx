@@ -1,9 +1,9 @@
-//! Compiler implementations of core's function parameters.
+//! Compiler implementations of core's `#[intrinsic]` functions.
 //!
-//! Names are interpreted only when binding core's package contract. Checked
-//! calls retain their ordinary `FunctionIdx`; its implementation then names
-//! one of these operations, without further name or package checks. Core is
-//! maintained with the compiler: an unknown provided function is an invariant
+//! Names are interpreted only when an intrinsic's signature is built.
+//! Checked calls retain their ordinary `FunctionIdx`; its implementation then
+//! names one of these operations, without further name or package checks.
+//! Core is maintained with the compiler: an unknown intrinsic is an invariant
 //! failure, not a user-facing signature validation error.
 //! Scalar variants identify individual supplied operations, including width
 //! and signedness; they are not type-erased arithmetic categories.
@@ -11,12 +11,8 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Intrinsic {
 	Trap,
-	I32Neg,
-	I64Neg,
 	F32Neg,
 	F64Neg,
-	I32BitNot,
-	I64BitNot,
 	I32Eqz,
 	F32Sqrt,
 	F64Sqrt,
@@ -134,22 +130,16 @@ pub(super) enum Intrinsic {
 	GlobalGet,
 	GlobalSet,
 	Transmute,
-	SizeOf,
-	AlignOf,
 }
 
 impl Intrinsic {
-	/// Only core contract members are eligible. Callers must not use this to
-	/// classify ordinary declarations or another package's parameters.
+	/// Only for a core function marked `#[intrinsic]`; never to classify
+	/// an ordinary declaration by its name.
 	pub(super) fn from_core_name(name: &str) -> Option<Self> {
 		Some(match name {
 			"trap" => Self::Trap,
-			"i32_neg" => Self::I32Neg,
-			"i64_neg" => Self::I64Neg,
 			"f32_neg" => Self::F32Neg,
 			"f64_neg" => Self::F64Neg,
-			"i32_bitnot" => Self::I32BitNot,
-			"i64_bitnot" => Self::I64BitNot,
 			"i32_eqz" => Self::I32Eqz,
 			"f32_sqrt" => Self::F32Sqrt,
 			"f64_sqrt" => Self::F64Sqrt,
@@ -267,8 +257,6 @@ impl Intrinsic {
 			"global_get" => Self::GlobalGet,
 			"global_set" => Self::GlobalSet,
 			"transmute" => Self::Transmute,
-			"size_of" => Self::SizeOf,
-			"align_of" => Self::AlignOf,
 			_ => return None,
 		})
 	}
@@ -277,11 +265,11 @@ impl Intrinsic {
 #[cfg(test)]
 mod tests {
 	use super::Intrinsic;
-	use crate::tir::decls::{Declarations, PackageMemberItem, Tier};
+	use crate::tir::decls::{Declarations, FunctionIdx};
 	use crate::tir::resolutions::NameResolutions;
 
 	#[test]
-	fn core_function_parameters_have_distinct_intrinsics() {
+	fn core_intrinsics_have_distinct_operations() {
 		let mut strings = crate::symbols::Keyword::create_interner();
 		let graph =
 			crate::tir::signatures::tests::source_graph("", &mut strings);
@@ -299,23 +287,24 @@ mod tests {
 		);
 		assert!(diagnostics.is_empty(), "{diagnostics:#?}");
 		let mut seen = Vec::new();
-		for (key, member) in
-			&decls.package_contracts[graph.core_package.as_usize()].members
-		{
-			if key.tier != Tier::Value
-				|| !matches!(member.item, PackageMemberItem::Function(_))
-			{
+		for index in 0..decls.functions.len() {
+			let function = FunctionIdx::new(u32::try_from(index).unwrap());
+			if !decls.is_intrinsic(function) {
 				continue;
 			}
-			let name = strings.resolve(key.symbol).unwrap();
+			assert_eq!(
+				decls.package_id(decls.functions[index].loc),
+				graph.core_package
+			);
+			let name = strings.resolve(decls.name(function).inner).unwrap();
 			let intrinsic = Intrinsic::from_core_name(name)
-				.unwrap_or_else(|| panic!("unmapped core function `{name}`"));
+				.unwrap_or_else(|| panic!("unmapped intrinsic `{name}`"));
 			assert!(
 				!seen.contains(&intrinsic),
-				"core function `{name}` shares its intrinsic {intrinsic:?}"
+				"intrinsic `{name}` shares its operation {intrinsic:?}"
 			);
 			seen.push(intrinsic);
 		}
-		assert!(!seen.is_empty(), "the core contract must have functions");
+		assert!(!seen.is_empty(), "core must declare intrinsics");
 	}
 }

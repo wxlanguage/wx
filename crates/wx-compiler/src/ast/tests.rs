@@ -131,6 +131,25 @@ impl TestCase {
 		&self.ast.list(self.ast.root)[index]
 	}
 
+	/// Where the `pub` before item `index` starts, if one is written.
+	fn item_pub_at(&self, index: usize) -> Option<TextOffset> {
+		let id = self.ast.ids(self.ast.root).nth(index).unwrap();
+		self.ast.item_prefix(id).pub_at
+	}
+
+	/// The attributes written before item `index`.
+	fn item_attributes(&self, index: usize) -> &[Attribute] {
+		let id = self.ast.ids(self.ast.root).nth(index).unwrap();
+		self.ast.list(self.ast.item_prefix(id).attributes)
+	}
+
+	/// The source text item `index`'s span covers.
+	fn item_source(&self, index: usize) -> &str {
+		let span = self.ast.spans(self.ast.root)[index];
+		let source = &self.files.get(self.file_id).unwrap().source;
+		&source[u32::from(span.start) as usize..u32::from(span.end) as usize]
+	}
+
 	/// The entries of function `index`'s block; see [`TestCase::entries`].
 	fn function_block(&self, index: usize) -> Vec<Entry> {
 		let Item::Function { block, .. } = self.item(index) else {
@@ -214,7 +233,6 @@ fn item_kind(item: &Item) -> &'static str {
 	match item {
 		Item::Function { .. } => "a function",
 		Item::FunctionDeclaration { .. } => "a function declaration",
-		Item::PackageFunction { .. } => "a package function",
 		Item::PackageConst { .. } => "a package constant",
 		Item::PackageType { .. } => "a package type",
 		Item::Global { .. } => "a global",
@@ -237,10 +255,10 @@ fn item_kind(item: &Item) -> &'static str {
 	}
 }
 
-fn bounds(param: &TypeParam) -> Option<BoundId> {
+fn bounds(param: &GenericParam) -> Option<BoundId> {
 	match *param {
-		TypeParam::Type { bounds, .. } => bounds,
-		TypeParam::Const { .. } => None,
+		GenericParam::Type { bounds, .. } => bounds,
+		GenericParam::Const { .. } => None,
 	}
 }
 
@@ -259,8 +277,8 @@ fn call_type_args(case: &TestCase, index: usize) -> Vec<String> {
 		.list(case.ast.list(segments)[0].type_args)
 		.iter()
 		.map(|&arg| match arg {
-			TypeArgument::Type(_) => "type".to_string(),
-			TypeArgument::Const(constant) => {
+			GenericArgument::Type(_) => "type".to_string(),
+			GenericArgument::Const(constant) => {
 				match case.ast.constant(constant) {
 					ConstArgument::Literal(_) => "literal".to_string(),
 					ConstArgument::Infer => "_".to_string(),
@@ -331,7 +349,8 @@ fn test_top_level_items() {
             a + b * 2
         }
         func declared(a: heap::&[u8]) -> !;
-        pub package func clz(value: u32) -> u32;
+        #[intrinsic]
+        pub func clz(value: u32) -> u32;
         package const SIZE: u32;
         pub package type Pointer<M>;
         #[memory_limits{ min_pages: 1, max_pages: 10 }]
@@ -606,6 +625,51 @@ fn test_impl_trait_for_type() {
 }
 
 #[test]
+fn an_impl_may_leave_out_its_block() {
+	// `impl Eq for Errno;` is an impl without members, as `{}` is; it ends at
+	// its target, type arguments included, and a `;` follows it.
+	let case = TestCase::new(indoc! {"
+        impl<T: Eq> Eq for Pair<T>;
+        impl Errno;
+        impl Eq for Errno {}
+    "});
+	case.diagnostics().assert_none();
+	let Item::TraitImpl {
+		open_brace, items, ..
+	} = case.item(0)
+	else {
+		panic!("item 0 is {}, not a trait impl", item_kind(case.item(0)))
+	};
+	assert_eq!((*open_brace, items.len()), (None, 0));
+	assert_eq!(
+		case.item_source(0),
+		"impl<T: Eq> Eq for Pair<T>",
+		"the item ends at its target's type arguments"
+	);
+	let Item::InherentImpl { open_brace, .. } = case.item(1) else {
+		panic!("item 1 is {}, not an impl", item_kind(case.item(1)))
+	};
+	assert_eq!(*open_brace, None);
+	let Item::TraitImpl { open_brace, .. } = case.item(2) else {
+		panic!("item 2 is {}, not a trait impl", item_kind(case.item(2)))
+	};
+	assert!(open_brace.is_some());
+}
+
+#[test]
+fn an_impl_without_a_block_wants_a_semicolon() {
+	// Like any item that does not end in `}`: the next item still starts
+	// without its `;`, which a module's block warns about.
+	let case = TestCase::new("impl Eq for Errno\nstruct Errno(code: u16);");
+	case.diagnostics().assert_none();
+	assert!(matches!(case.item(1), Item::Struct { .. }));
+	let case =
+		TestCase::new("mod m { impl Eq for Errno\nstruct Errno(code: u16); }");
+	case.diagnostics()
+		.assert_codes(&[DiagnosticCode::MissingSemicolon]);
+}
+
+#[test]
 fn test_function_name_cannot_be_a_keyword() {
 	// A function's name is a name like any other item's: a keyword is
 	// reported as reserved, once, and the rest of the function is still read.
@@ -713,55 +777,6 @@ fn test_trait_items() {
 	assert_eq!(attributes.len(), 1);
 }
 
-#[test]
-fn test_pub_not_permitted_in_trait_items() {
-	let case = TestCase::new(indoc! {"
-        trait Widget {
-            pub const SIZE: u32;
-            pub type Assoc;
-            pub func render(self: Self);
-        }
-    "});
-
-	case.diagnostics().assert_codes(&[
-		DiagnosticCode::VisibilityNotPermitted,
-		DiagnosticCode::VisibilityNotPermitted,
-		DiagnosticCode::VisibilityNotPermitted,
-	]);
-	let Item::Trait { items, .. } = case.item(0) else {
-		panic!("expected trait item")
-	};
-	assert_eq!(items.len(), 3);
-}
-
-#[test]
-fn test_pub_not_permitted_in_trait_impl_items() {
-	// The inherent-impl counterpart below keeps its `pub`: the same member
-	// parser produces both, so the qualifier is judged by the impl, not by
-	// the member.
-	let case = TestCase::new(indoc! {"
-        impl Widget for Button {
-            pub const SIZE: u32 = 1;
-            pub type Assoc = u32;
-            pub func render(self: Self) {}
-        }
-
-        impl Button {
-            pub func area(self: Self) -> u32 { 1 }
-        }
-    "});
-
-	case.diagnostics().assert_codes(&[
-		DiagnosticCode::VisibilityNotPermitted,
-		DiagnosticCode::VisibilityNotPermitted,
-		DiagnosticCode::VisibilityNotPermitted,
-	]);
-	let Item::TraitImpl { items, .. } = case.item(0) else {
-		panic!("expected trait impl item")
-	};
-	assert_eq!(items.len(), 3);
-}
-
 /// The `pub` has to survive parsing even where it is an error, or the
 /// formatter — which rebuilds source from the AST alone — deletes it.
 #[test]
@@ -790,18 +805,50 @@ fn test_pub_memory_and_global_record_pub() {
     "});
 
 	case.diagnostics().assert_none();
-	let Item::Memory { pub_at, .. } = case.item(0) else {
-		panic!("item 0 is {}, not a memory", item_kind(case.item(0)))
-	};
-	assert!(pub_at.is_some());
-	let Item::Global { pub_at, .. } = case.item(1) else {
-		panic!("item 1 is {}, not a global", item_kind(case.item(1)))
-	};
-	assert!(pub_at.is_some());
-	let Item::Memory { pub_at, .. } = case.item(2) else {
-		panic!("item 2 is {}, not a memory", item_kind(case.item(2)))
-	};
-	assert!(pub_at.is_none());
+	assert!(
+		matches!(case.item(0), Item::Memory { .. }),
+		"item 0 is {}, not a memory",
+		item_kind(case.item(0))
+	);
+	assert!(case.item_pub_at(0).is_some());
+	assert!(
+		matches!(case.item(1), Item::Global { .. }),
+		"item 1 is {}, not a global",
+		item_kind(case.item(1))
+	);
+	assert!(case.item_pub_at(1).is_some());
+	assert!(
+		matches!(case.item(2), Item::Memory { .. }),
+		"item 2 is {}, not a memory",
+		item_kind(case.item(2))
+	);
+	assert!(case.item_pub_at(2).is_none());
+}
+
+#[test]
+fn test_pub_import_records_pub() {
+	let case = TestCase::new(indoc! {r#"
+        pub import "env" as public_env {
+            func ping();
+        }
+        import "env" as private_env {
+            func secret();
+        }
+    "#});
+
+	case.diagnostics().assert_none();
+	assert!(
+		matches!(case.item(0), Item::Import { .. }),
+		"item 0 is {}, not an import block",
+		item_kind(case.item(0))
+	);
+	assert!(case.item_pub_at(0).is_some());
+	assert!(
+		matches!(case.item(1), Item::Import { .. }),
+		"item 1 is {}, not an import block",
+		item_kind(case.item(1))
+	);
+	assert!(case.item_pub_at(1).is_none());
 }
 
 #[test]
@@ -825,10 +872,11 @@ fn test_pub_use_reexports_without_diagnostic() {
     "});
 
 	case.diagnostics().assert_none();
-	let Item::Use { pub_at, .. } = case.item(0) else {
-		panic!("expected use item")
-	};
-	assert!(pub_at.is_some());
+	assert!(
+		matches!(case.item(0), Item::Use { .. }),
+		"expected use item"
+	);
+	assert!(case.item_pub_at(0).is_some());
 }
 
 /// Every `use` form the grammar accepts, in one snapshot — the tree shape
@@ -888,7 +936,7 @@ fn single_exports_preserve_raw_aliases_and_use_item_separators() {
 	assert!(case.strings.get("line\n").is_none());
 
 	for (index, item) in case.ast.spanned(case.ast.root).take(4).enumerate() {
-		let Item::Export { entry } = item.inner else {
+		let Item::Export { entry, .. } = item.inner else {
 			panic!("expected single export");
 		};
 		assert_eq!(case.name(entry.name.inner), "foo");
@@ -2140,6 +2188,76 @@ fn test_address_of_through_field() {
 }
 
 #[test]
+fn short_and_long_paths_preserve_every_segment() {
+	for path in ["a", "a::b", "a::b::c", "a::b::c::d::e"] {
+		let source = format!("func f() {{ local n = {path}; }}");
+		let case = TestCase::new(&source);
+		case.diagnostics().assert_none();
+		let statements = case.function_block(0);
+		let Expression::Path(segments) =
+			case.local_definition_value(&statements, 0)
+		else {
+			panic!("expected a path");
+		};
+		let actual: Vec<_> = case
+			.ast
+			.list(segments)
+			.iter()
+			.map(|segment| case.name(segment.ident.inner))
+			.collect();
+		assert_eq!(actual.join("::"), path);
+
+		let source = format!("func f(p: {path}::&u8) {{}}");
+		let case = TestCase::new(&source);
+		case.diagnostics().assert_none();
+		let memory = case
+			.ast
+			.types
+			.kinds
+			.iter()
+			.find_map(|ty| match ty {
+				TypeExpression::Pointer { memory, .. } => *memory,
+				_ => None,
+			})
+			.expect("a memory-tagged pointer");
+		let actual: Vec<_> = case
+			.ast
+			.list(memory)
+			.iter()
+			.map(|segment| case.name(segment.ident.inner))
+			.collect();
+		assert_eq!(actual.join("::"), path);
+	}
+}
+
+#[test]
+fn integer_separators_preserve_values_in_every_radix() {
+	for (plain, separated, expected) in [
+		("1000000", "1_000_000", 1_000_000),
+		("0xdeadbeef", "0xde_ad_be_ef", 0xdead_beef),
+		("0XFFFFFFFFFFFFFFFF", "0XFFFF_FFFF_FFFF_FFFF", u64::MAX),
+		("0b10100101", "0b1010_0101", 0b1010_0101),
+		("0B11110000", "0B1111_0000", 0b1111_0000),
+		(
+			"18446744073709551615",
+			"18_446_744_073_709_551_615",
+			u64::MAX,
+		),
+	] {
+		for literal in [plain, separated] {
+			let source = format!("func f() {{ local n = {literal}; }}");
+			let case = TestCase::new(&source);
+			case.diagnostics().assert_none();
+			let statements = case.function_block(0);
+			assert!(matches!(
+				case.local_definition_value(&statements, 0),
+				Expression::Int { value } if value == expected
+			));
+		}
+	}
+}
+
+#[test]
 fn test_numeric_literal_forms() {
 	let case = TestCase::new(indoc! {"
         func f() {
@@ -2223,6 +2341,54 @@ fn test_line_comments_end_before_crlf() {
 		assert!(comment.kind == kind, "{src:?}");
 		assert_eq!(u32::from(comment.span.end), end, "{src:?}");
 	}
+}
+
+/// The doc comment of the declaration whose name is the first `name` in
+/// `source`.
+fn documentation(source: &str, name: &str) -> Option<String> {
+	let mut strings = Keyword::create_interner();
+	let mut files = Files::new();
+	let file_id = files
+		.add("main.wx".to_string(), source.to_string(), FileOrigin::Local)
+		.unwrap();
+	let parsed = Parser::parse(file_id, &files, &mut strings);
+	let at = source.find(name).expect("the name is in the source");
+	parsed
+		.comments
+		.documentation(source, TextOffset::from(at as u32))
+}
+
+#[test]
+fn documentation_joins_the_doc_lines_above_skipping_attributes() {
+	let source = indoc! {"
+        // Not documentation: a line comment ends the block.
+        /// Adds two numbers.
+        ///
+        ///  Keeps a second space.
+        #[inline]
+            pub func add(a: i32, b: i32) -> i32 { a + b }
+    "};
+	assert_eq!(
+		documentation(source, "add").as_deref(),
+		Some("Adds two numbers.\n\n Keeps a second space.")
+	);
+}
+
+#[test]
+fn documentation_ends_at_a_blank_line_and_reads_crlf_lines() {
+	let blank = "/// Detached.\n\nfunc f() {}\n";
+	assert_eq!(documentation(blank, "f()"), None);
+	let crlf = "/// One.\r\n/// Two.\r\nfunc f() {}\r\n";
+	assert_eq!(documentation(crlf, "f()").as_deref(), Some("One.\nTwo."));
+}
+
+#[test]
+fn documentation_is_only_a_comment_the_lexer_recorded() {
+	// The line above `T` starts with `///`, but it ends a string literal
+	// that spans lines, so `T` has no documentation.
+	let source =
+		"const S: [u8; 15] = \"first\n/// inner\";\nconst T: u8 = 0;\n";
+	assert_eq!(documentation(source, "T:"), None);
 }
 
 // ── Patterns ─────────────────────────────────────────────────────────────────
@@ -2706,32 +2872,27 @@ fn test_module_pub_items_and_associated_types() {
 
 	case.diagnostics().assert_none();
 
-	let Item::Module { pub_at, items, .. } = case.item(0) else {
+	let Item::Module { items, .. } = case.item(0) else {
 		panic!("expected public module")
 	};
-	assert!(pub_at.is_some());
-	assert!(matches!(
-		case.ast.list(*items)[0],
-		Item::Function {
-			pub_at: Some(_),
-			..
-		}
-	));
+	assert!(case.item_pub_at(0).is_some());
+	let function = case.ast.ids(*items).next().unwrap();
+	assert!(matches!(case.ast.item(function), Item::Function { .. }));
+	assert!(case.ast.item_prefix(function).pub_at.is_some());
 
-	let Item::Struct { pub_at, .. } = case.item(1) else {
-		panic!("expected public struct")
-	};
-	assert!(pub_at.is_some());
+	assert!(
+		matches!(case.item(1), Item::Struct { .. }),
+		"expected public struct"
+	);
+	assert!(case.item_pub_at(1).is_some());
 
 	let Item::Trait {
-		pub_at,
-		items: trait_items,
-		..
+		items: trait_items, ..
 	} = case.item(2)
 	else {
 		panic!("expected public trait")
 	};
-	assert!(pub_at.is_some());
+	assert!(case.item_pub_at(2).is_some());
 	assert!(matches!(
 		case.ast.list(*trait_items)[0],
 		TraitItem::AssociatedType { ref bounds, .. }
@@ -2759,11 +2920,11 @@ fn test_external_module_item() {
 
 	case.diagnostics().assert_none();
 
-	let Item::ModuleDeclaration { pub_at, name, .. } = case.item(0) else {
+	let Item::ModuleDeclaration { name, .. } = case.item(0) else {
 		panic!("expected external module")
 	};
 
-	assert!(pub_at.is_none());
+	assert!(case.item_pub_at(0).is_none());
 	assert_eq!(case.strings.resolve(name.inner), Some("math"));
 }
 
@@ -2777,9 +2938,10 @@ fn test_package_instances() {
 	case.diagnostics().assert_none();
 
 	let Item::PackageInstance {
-		pub_at,
 		package,
 		alias,
+		open_brace,
+		arguments,
 	} = case.item(0)
 	else {
 		panic!(
@@ -2787,7 +2949,10 @@ fn test_package_instances() {
 			item_kind(case.item(0))
 		)
 	};
-	assert!(pub_at.is_none());
+	assert!(case.item_pub_at(0).is_none());
+	assert!(open_brace.is_none());
+	assert!(arguments.is_empty());
+	assert!(!case.item(0).ends_in_brace());
 	assert_eq!(
 		package.extract_str(&case.files.get(case.file_id).unwrap().source),
 		"\"math\"",
@@ -2795,14 +2960,247 @@ fn test_package_instances() {
 	);
 	assert_eq!(case.strings.resolve(alias.inner), Some("math"));
 
-	let Item::PackageInstance { pub_at, alias, .. } = case.item(1) else {
+	let Item::PackageInstance {
+		alias,
+		open_brace,
+		arguments,
+		..
+	} = case.item(1)
+	else {
 		panic!(
 			"expected a package instance, got {}",
 			item_kind(case.item(1))
 		)
 	};
-	assert!(pub_at.is_some());
+	assert!(case.item_pub_at(1).is_some());
+	assert!(open_brace.is_none());
+	assert!(arguments.is_empty());
 	assert_eq!(case.strings.resolve(alias.inner), Some("math2"));
+}
+
+#[test]
+fn test_package_instance_with_named_generic_args() {
+	let case = TestCase::new(indoc! {"
+        package \"alloc\" as alloc {
+            M = heap,
+            const CAP = 64,
+            const MAX = LIMIT,
+            Slice = heap::&[u8; 4],
+        }
+        pub package \"empty\" as empty {}
+        func after() {}
+    "});
+
+	case.diagnostics().assert_none();
+
+	let Item::PackageInstance {
+		alias,
+		open_brace: Some(open_brace),
+		arguments,
+		..
+	} = *case.item(0)
+	else {
+		panic!(
+			"expected a package instance with arguments, got {}",
+			item_kind(case.item(0))
+		)
+	};
+	assert!(case.item_pub_at(0).is_none());
+	assert!(case.item(0).ends_in_brace());
+	assert_eq!(case.strings.resolve(alias.inner), Some("alloc"));
+
+	let source = &case.files.get(case.file_id).unwrap().source;
+	let item_span = case.ast.spans(case.ast.root)[0];
+	let braces = TextSpan::new(open_brace, item_span.end);
+	assert!(braces.extract_str(source).starts_with('{'));
+	assert!(braces.extract_str(source).ends_with('}'));
+
+	let entries: Vec<_> = case.ast.spanned(arguments).collect();
+	assert_eq!(entries.len(), 4);
+
+	assert_eq!(case.strings.resolve(entries[0].inner.name.inner), Some("M"));
+	assert!(matches!(
+		entries[0].inner.kind,
+		GenericBindingKind::TypeEquals(_)
+	));
+	assert_eq!(entries[0].span.extract_str(source), "M = heap");
+
+	assert_eq!(
+		case.strings.resolve(entries[1].inner.name.inner),
+		Some("CAP")
+	);
+	assert!(matches!(
+		entries[1].inner.kind,
+		GenericBindingKind::ConstEquals(_)
+	));
+	assert_eq!(entries[1].span.extract_str(source), "const CAP = 64");
+
+	assert_eq!(
+		case.strings.resolve(entries[2].inner.name.inner),
+		Some("MAX")
+	);
+	let GenericBindingKind::ConstEquals(max_const) = entries[2].inner.kind
+	else {
+		panic!("expected const argument for MAX");
+	};
+	assert!(matches!(
+		case.ast.constant(max_const),
+		ConstArgument::Path(_)
+	));
+	assert_eq!(entries[2].span.extract_str(source), "const MAX = LIMIT");
+
+	assert_eq!(
+		case.strings.resolve(entries[3].inner.name.inner),
+		Some("Slice")
+	);
+	assert!(matches!(
+		entries[3].inner.kind,
+		GenericBindingKind::TypeEquals(_)
+	));
+	assert_eq!(
+		entries[3].span.extract_str(source),
+		"Slice = heap::&[u8; 4]"
+	);
+
+	let Item::PackageInstance {
+		alias,
+		open_brace: Some(_),
+		arguments: empty_args,
+		..
+	} = *case.item(1)
+	else {
+		panic!("expected empty-block package instance")
+	};
+	assert!(case.item_pub_at(1).is_some());
+	assert!(case.item(1).ends_in_brace());
+	assert_eq!(case.strings.resolve(alias.inner), Some("empty"));
+	assert!(empty_args.is_empty());
+
+	assert!(matches!(case.item(2), Item::Function { .. }));
+}
+
+#[test]
+fn test_package_instance_named_args_error_recovery() {
+	// Missing alias still parses the argument block.
+	let missing_alias = TestCase::new("package \"alloc\" { M = heap }");
+	missing_alias
+		.diagnostics()
+		.assert_codes(&[DiagnosticCode::MissingPackageAlias]);
+	let Item::PackageInstance {
+		open_brace: Some(_),
+		arguments,
+		..
+	} = *missing_alias.item(0)
+	else {
+		panic!("expected package instance with recovered arguments");
+	};
+	assert_eq!(missing_alias.ast.list(arguments).len(), 1);
+
+	// Incomplete entries are preserved with error nodes so completion still
+	// sees the names.
+	let incomplete = TestCase::new(indoc! {"
+        package \"alloc\" as alloc {
+            M,
+            N =,
+            const,
+            const CAP,
+            const MAX =,
+        }
+    "});
+	assert!(!incomplete.diagnostics.is_empty());
+	let Item::PackageInstance {
+		open_brace: Some(_),
+		arguments,
+		..
+	} = *incomplete.item(0)
+	else {
+		panic!("expected package instance");
+	};
+	let args = incomplete.ast.list(arguments);
+	assert_eq!(args.len(), 5);
+	assert_eq!(incomplete.strings.resolve(args[0].name.inner), Some("M"));
+	assert!(matches!(
+		args[0].kind,
+		GenericBindingKind::TypeEquals(ty) if matches!(incomplete.ast.ty(ty), TypeExpression::Error)
+	));
+	assert_eq!(incomplete.strings.resolve(args[1].name.inner), Some("N"));
+	assert!(matches!(
+		args[1].kind,
+		GenericBindingKind::TypeEquals(ty) if matches!(incomplete.ast.ty(ty), TypeExpression::Error)
+	));
+	assert_eq!(args[2].name.inner, Keyword::Error.symbol());
+	assert!(matches!(
+		args[2].kind,
+		GenericBindingKind::ConstType(ty) if matches!(incomplete.ast.ty(ty), TypeExpression::Error)
+	));
+	assert_eq!(incomplete.strings.resolve(args[3].name.inner), Some("CAP"));
+	assert!(matches!(
+		args[3].kind,
+		GenericBindingKind::ConstType(ty) if matches!(incomplete.ast.ty(ty), TypeExpression::Error)
+	));
+	assert_eq!(incomplete.strings.resolve(args[4].name.inner), Some("MAX"));
+	assert!(matches!(
+		args[4].kind,
+		GenericBindingKind::ConstEquals(c) if matches!(incomplete.ast.constant(c), ConstArgument::Error)
+	));
+
+	// `:` is syntactically valid in the unified binding grammar (rejected
+	// semantically in TIR for package instances), so both entries parse cleanly.
+	let with_bound = TestCase::new(
+		"package \"alloc\" as alloc { M: Memory, const CAP = 8 }",
+	);
+	with_bound.diagnostics().assert_none();
+	let Item::PackageInstance {
+		open_brace: Some(_),
+		arguments,
+		..
+	} = *with_bound.item(0)
+	else {
+		panic!("expected package instance");
+	};
+	let args = with_bound.ast.list(arguments);
+	assert_eq!(args.len(), 2);
+	assert!(matches!(args[0].kind, GenericBindingKind::TypeBound(_)));
+	assert!(matches!(args[1].kind, GenericBindingKind::ConstEquals(_)));
+
+	// Unclosed `{` reports unclosed delimiter.
+	let unclosed = TestCase::new("package \"alloc\" as alloc { M = heap");
+	unclosed
+		.diagnostics()
+		.assert_codes(&[DiagnosticCode::UnclosedDelimiter]);
+}
+
+#[test]
+fn generic_binding_supports_combined_constraint_and_value() {
+	let case = TestCase::new(
+		"func f<M: Memory where { Size: UnsignedInt = u32, const ALIGN: u32 = 8 }>() {}",
+	);
+	case.diagnostics().assert_none();
+	let Item::Function { signature, .. } = case.item(0) else {
+		panic!("expected function");
+	};
+	let sig = case.ast.signature(*signature);
+	let GenericParam::Type {
+		bounds: Some(bound),
+		..
+	} = case.ast.list(sig.generic_params)[0]
+	else {
+		panic!("expected bounded type param");
+	};
+	let BoundExpression::WithBindings { bindings, .. } = case.ast.bound(bound)
+	else {
+		panic!("expected WithBindings");
+	};
+	let entries = case.ast.list(bindings);
+	assert_eq!(entries.len(), 2);
+	assert!(matches!(
+		entries[0].kind,
+		GenericBindingKind::TypeBoundEquals(_, _)
+	));
+	assert!(matches!(
+		entries[1].kind,
+		GenericBindingKind::ConstTypeEquals(_, _)
+	));
 }
 
 /// A package instance is an item like any other, so it is not limited to the
@@ -2824,13 +3222,12 @@ fn test_package_instance_in_a_nested_module() {
 	let Item::Module { items, .. } = &case.ast.list(*items)[0] else {
 		panic!("expected a nested module")
 	};
+	let instance = case.ast.ids(*items).next().unwrap();
 	assert!(matches!(
-		case.ast.list(*items)[0],
-		Item::PackageInstance {
-			pub_at: Some(_),
-			..
-		}
+		case.ast.item(instance),
+		Item::PackageInstance { .. }
 	));
+	assert!(case.ast.item_prefix(instance).pub_at.is_some());
 }
 
 #[test]
@@ -2904,7 +3301,7 @@ fn test_generic_signatures() {
 	let signature = case.function_signature(0);
 	let params: Vec<&str> = case
 		.ast
-		.list(signature.type_params)
+		.list(signature.generic_params)
 		.iter()
 		.map(|param| case.name(param.name().inner))
 		.collect();
@@ -2912,7 +3309,7 @@ fn test_generic_signatures() {
 	// only the bounded ones carry a bound expression
 	let bounded: Vec<bool> = case
 		.ast
-		.list(signature.type_params)
+		.list(signature.generic_params)
 		.iter()
 		.map(|param| bounds(param).is_some())
 		.collect();
@@ -2927,9 +3324,9 @@ fn a_type_parameter_and_a_binding_span_what_is_written() {
 	let case = TestCase::new(source);
 	case.diagnostics().assert_none();
 	let text = |span: TextSpan| span.extract_str(source);
-	let type_params = case.function_signature(0).type_params;
-	let params = case.ast.list(type_params);
-	let spans = case.ast.spans(type_params);
+	let generic_params = case.function_signature(0).generic_params;
+	let params = case.ast.list(generic_params);
+	let spans = case.ast.spans(generic_params);
 	assert_eq!(text(spans[0]), "T: Memory where { Size = u32 }");
 	assert_eq!(text(spans[1]), "const N: u8");
 	let Some(BoundExpression::WithBindings { bindings, .. }) =
@@ -2937,25 +3334,26 @@ fn a_type_parameter_and_a_binding_span_what_is_written() {
 	else {
 		panic!("expected a bound with bindings")
 	};
-	assert_eq!(text(case.ast.list(bindings)[0].span), "Size = u32");
+	assert_eq!(text(case.ast.spans(bindings)[0]), "Size = u32");
 }
 
 #[test]
 fn a_constant_parameter_is_marked_and_typed() {
 	let case = TestCase::new("func f<T: Add, const N: u32>() {}");
 	case.diagnostics().assert_none();
-	let [first, second] = case.ast.list(case.function_signature(0).type_params)
+	let [first, second] =
+		case.ast.list(case.function_signature(0).generic_params)
 	else {
 		panic!("expected two parameters")
 	};
 	assert!(matches!(
 		*first,
-		TypeParam::Type {
+		GenericParam::Type {
 			bounds: Some(_),
 			..
 		}
 	));
-	let TypeParam::Const { name, ty, .. } = second else {
+	let GenericParam::Const { name, ty, .. } = second else {
 		panic!("expected a constant parameter")
 	};
 	assert_eq!(case.name(name.inner), "N");
@@ -3008,9 +3406,9 @@ fn a_type_path_takes_constant_arguments() {
 	assert!(matches!(
 		case.ast.list(segments[0].type_args),
 		&[
-			TypeArgument::Type(_),
-			TypeArgument::Const(path),
-			TypeArgument::Const(literal),
+			GenericArgument::Type(_),
+			GenericArgument::Const(path),
+			GenericArgument::Const(literal),
 		] if matches!(case.ast.constant(path), ConstArgument::Path(_))
 			&& matches!(
 				case.ast.constant(literal),
@@ -3088,7 +3486,7 @@ fn a_constant_path_may_start_from_a_bracketed_type() {
 	};
 	assert!(matches!(
 		case.ast.list(case.ast.list(segments)[0].type_args),
-		&[TypeArgument::Const(constant)]
+		&[GenericArgument::Const(constant)]
 			if matches!(
 				case.ast.constant(constant),
 				ConstArgument::QualifiedPath { .. }
@@ -3143,7 +3541,7 @@ fn test_generic_struct() {
 	case.diagnostics().assert_none();
 	let Item::Struct {
 		name,
-		type_params,
+		generic_params,
 		fields,
 		..
 	} = case.item(0)
@@ -3151,19 +3549,19 @@ fn test_generic_struct() {
 		panic!("expected struct item")
 	};
 	assert_eq!(case.strings.resolve(name.inner), Some("Pair"));
-	assert_eq!(type_params.len(), 2);
+	assert_eq!(generic_params.len(), 2);
 	assert_eq!(
 		case.strings
-			.resolve(case.ast.list(*type_params)[0].name().inner),
+			.resolve(case.ast.list(*generic_params)[0].name().inner),
 		Some("T")
 	);
-	assert!(bounds(&case.ast.list(*type_params)[0]).is_none());
+	assert!(bounds(&case.ast.list(*generic_params)[0]).is_none());
 	assert_eq!(
 		case.strings
-			.resolve(case.ast.list(*type_params)[1].name().inner),
+			.resolve(case.ast.list(*generic_params)[1].name().inner),
 		Some("U")
 	);
-	assert!(bounds(&case.ast.list(*type_params)[1]).is_none());
+	assert!(bounds(&case.ast.list(*generic_params)[1]).is_none());
 	assert_eq!(fields.len(), 2);
 }
 
@@ -3175,12 +3573,12 @@ fn test_generic_struct_with_bounds() {
         );
     "});
 	case.diagnostics().assert_none();
-	let Item::Struct { type_params, .. } = case.item(0) else {
+	let Item::Struct { generic_params, .. } = case.item(0) else {
 		panic!("expected struct item")
 	};
-	assert_eq!(type_params.len(), 1);
+	assert_eq!(generic_params.len(), 1);
 	assert!(matches!(
-		bounds(&case.ast.list(*type_params)[0]).map(|b| case.ast.bound(b)),
+		bounds(&case.ast.list(*generic_params)[0]).map(|b| case.ast.bound(b)),
 		Some(BoundExpression::BoundList(list)) if list.len() == 2
 	));
 }
@@ -3344,15 +3742,6 @@ fn a_use_in_an_import_block_takes_no_host_field_name() {
 }
 
 #[test]
-fn import_declarations_still_reject_visibility_qualifiers() {
-	let case = TestCase::new(
-		r#"import "host" as host { pub func send(); func next(); }"#,
-	);
-	case.diagnostics()
-		.assert_error(DiagnosticCode::VisibilityNotPermitted);
-}
-
-#[test]
 fn test_turbofish_call() {
 	let case = TestCase::new(indoc! {"
         func main() {
@@ -3430,7 +3819,7 @@ fn test_generic_application_type_args() {
 	for &argument in type_args {
 		assert!(matches!(
 			argument,
-			TypeArgument::Type(ty)
+			GenericArgument::Type(ty)
 				if matches!(case.ast.ty(ty), TypeExpression::Path(_))
 		));
 	}
@@ -3481,7 +3870,7 @@ fn test_where_binding_parses_as_bound_with_bindings() {
 		panic!("expected function")
 	};
 	let signature = case.ast.signature(*signature);
-	let bounds = bounds(&case.ast.list(signature.type_params)[0])
+	let bounds = bounds(&case.ast.list(signature.generic_params)[0])
 		.expect("expected bounds");
 	let BoundExpression::WithBindings { path, bindings, .. } =
 		case.ast.bound(bounds)
@@ -3504,7 +3893,7 @@ fn a_constant_binding_is_marked_const() {
 	let signature = case.ast.signature(*signature);
 	let kinds: Vec<_> = case
 		.ast
-		.list(signature.type_params)
+		.list(signature.generic_params)
 		.iter()
 		.map(|param| {
 			let bounds = bounds(param).expect("expected bounds");
@@ -3516,13 +3905,10 @@ fn a_constant_binding_is_marked_const() {
 			case.ast.list(bindings)[0].kind
 		})
 		.collect();
-	assert!(matches!(
-		kinds[0],
-		AssocBindingKind::ConstRepresentable { .. }
-	));
+	assert!(matches!(kinds[0], GenericBindingKind::ConstType(_)));
 	assert!(matches!(
 		kinds[1],
-		AssocBindingKind::ConstEquals { value, .. }
+		GenericBindingKind::ConstEquals(value)
 			if matches!(case.ast.constant(value), ConstArgument::Literal(_))
 	));
 }
@@ -3542,10 +3928,10 @@ fn self_is_a_type_parameter_name() {
 		panic!("expected function")
 	};
 	let signature = case.ast.signature(*signature);
-	assert_eq!(signature.type_params.len(), 2);
+	assert_eq!(signature.generic_params.len(), 2);
 	assert_eq!(
 		case.strings
-			.resolve(case.ast.list(signature.type_params)[0].name().inner),
+			.resolve(case.ast.list(signature.generic_params)[0].name().inner),
 		Some("Self")
 	);
 }
@@ -3576,10 +3962,12 @@ fn test_typeset_attributes_parsed() {
         typeset Foo { u32, u64 }
     "});
 	case.diagnostics().assert_none();
-	let Item::TypeSet { attributes, .. } = case.item(0) else {
-		panic!("expected TypeSet")
-	};
-	assert_eq!(attributes.len(), 1, "expected one attribute on the typeset");
+	assert!(matches!(case.item(0), Item::TypeSet { .. }));
+	assert_eq!(
+		case.item_attributes(0).len(),
+		1,
+		"expected one attribute on the typeset"
+	);
 }
 
 #[test]
@@ -3693,12 +4081,12 @@ fn a_missing_bound_keeps_its_owner_and_spans_the_gap() {
 			}
 			Item::Function { signature, .. } => {
 				let signature = case.ast.signature(*signature);
-				let bound =
-					bounds(&case.ast.list(signature.type_params)[0]).unwrap();
+				let bound = bounds(&case.ast.list(signature.generic_params)[0])
+					.unwrap();
 				if let BoundExpression::WithBindings { bindings, .. } =
 					case.ast.bound(bound)
 				{
-					let AssocBindingKind::Bound(bound) =
+					let GenericBindingKind::TypeBound(bound) =
 						case.ast.list(bindings)[0].kind
 					else {
 						panic!("expected an associated bound")
@@ -3749,9 +4137,10 @@ fn a_binding_with_nothing_after_its_name_or_its_eq_keeps_the_bound() {
 		let case = TestCase::new(source);
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::UnexpectedToken]);
-		let bound =
-			bounds(&case.ast.list(case.function_signature(0).type_params)[0])
-				.unwrap();
+		let bound = bounds(
+			&case.ast.list(case.function_signature(0).generic_params)[0],
+		)
+		.unwrap();
 		let BoundExpression::WithBindings {
 			bindings,
 			open_brace,
@@ -3762,8 +4151,8 @@ fn a_binding_with_nothing_after_its_name_or_its_eq_keeps_the_bound() {
 		};
 		assert_eq!(source.as_bytes()[usize::from(open_brace)], b'{');
 		let first = case.ast.list(bindings)[0];
-		let (AssocBindingKind::Equals(ty)
-		| AssocBindingKind::ConstRepresentable { ty, .. }) = first.kind
+		let (GenericBindingKind::TypeEquals(ty)
+		| GenericBindingKind::ConstType(ty)) = first.kind
 		else {
 			panic!("expected a type entry in {source:?}")
 		};
@@ -4234,13 +4623,15 @@ fn test_type_alias_item() {
 	assert_eq!(case.name(name.inner), "Id");
 
 	let Item::TypeAlias {
-		name, type_params, ..
+		name,
+		generic_params,
+		..
 	} = case.item(1)
 	else {
 		panic!("item 1 is {}, not a type alias", item_kind(case.item(1)))
 	};
 	assert_eq!(case.name(name.inner), "Pair");
-	assert_eq!(type_params.len(), 1);
+	assert_eq!(generic_params.len(), 1);
 }
 
 #[test]
@@ -4280,12 +4671,7 @@ fn test_bodyless_function_is_a_declaration() {
     "});
 	case.diagnostics().assert_none();
 
-	let Item::FunctionDeclaration {
-		signature,
-		attributes,
-		..
-	} = case.item(0)
-	else {
+	let Item::FunctionDeclaration { signature } = case.item(0) else {
 		panic!(
 			"item 0 is {}, not a function declaration",
 			item_kind(case.item(0))
@@ -4294,7 +4680,7 @@ fn test_bodyless_function_is_a_declaration() {
 	let signature = case.ast.signature(*signature);
 	assert_eq!(case.name(signature.name.inner), "raw_load");
 	assert_eq!(
-		case.name(case.ast.list(*attributes)[0].name.inner),
+		case.name(case.item_attributes(0)[0].name.inner),
 		"intrinsic"
 	);
 
@@ -4303,39 +4689,74 @@ fn test_bodyless_function_is_a_declaration() {
 }
 
 #[test]
+fn test_declared_types_parse_their_bounds() {
+	let case = TestCase::new(indoc! {"
+        type A: Ord = u32;
+        type B<T: Ord>: Ord + Eq = T;
+        package type P: Memory where { Size = u32 };
+        type Plain = u32;
+        impl Tr for S { type Item: Ord = u32; }
+    "});
+	case.diagnostics().assert_none();
+	let bounds = |at| match case.item(at) {
+		Item::TypeAlias { bounds, .. } | Item::PackageType { bounds, .. } => {
+			*bounds
+		}
+		_ => panic!("expected a declared type"),
+	};
+	assert!(bounds(0).is_some());
+	assert!(bounds(1).is_some());
+	assert!(bounds(2).is_some());
+	assert!(bounds(3).is_none());
+	let Item::TraitImpl { items, .. } = case.item(4) else {
+		panic!("expected an impl");
+	};
+	assert!(matches!(
+		case.ast.list(*items)[0],
+		ImplItem::AssocType {
+			bounds: Some(_),
+			..
+		}
+	));
+}
+
+#[test]
 fn test_crate_contract_items_parse_and_keep_visibility() {
 	let case = TestCase::new(indoc! {"
         pub package type Word;
         package const LIMIT: Word;
-        pub package func choose<T>(value: T) -> T;
         package \"math\" as math;
     "});
 	case.diagnostics().assert_none();
 	assert!(matches!(
 		case.item(0),
-		Item::PackageType { pub_at: Some(_), name, .. }
-			if case.name(name.inner) == "Word"
+		Item::PackageType { name, .. } if case.name(name.inner) == "Word"
 	));
+	assert!(case.item_pub_at(0).is_some());
 	assert!(matches!(
 		case.item(1),
-		Item::PackageConst { pub_at: None, name, .. }
-			if case.name(name.inner) == "LIMIT"
+		Item::PackageConst { name, .. } if case.name(name.inner) == "LIMIT"
 	));
-	assert!(matches!(
-		case.item(2),
-		Item::PackageFunction { pub_at: Some(_), signature, .. }
-			if case.name(case.ast.signature(*signature).name.inner) == "choose"
-	));
-	assert!(matches!(case.item(3), Item::PackageInstance { .. }));
+	assert!(case.item_pub_at(1).is_none());
+	assert!(matches!(case.item(2), Item::PackageInstance { .. }));
+}
+
+#[test]
+fn test_package_func_is_not_an_item() {
+	let case = TestCase::new("package func f();");
+	assert!(
+		case.diagnostics.iter().any(|diagnostic| {
+			diagnostic.code.as_deref()
+				== Some(DiagnosticCode::InvalidItem.code())
+		}),
+		"{:?}",
+		case.diagnostics
+	);
 }
 
 #[test]
 fn test_crate_contract_items_reject_bodies() {
-	for source in [
-		"package func f() {}",
-		"package const N: i32 = 1;",
-		"package type T = i32;",
-	] {
+	for source in ["package const N: i32 = 1;", "package type T = i32;"] {
 		let case = TestCase::new(source);
 		assert!(
 			case.diagnostics.iter().any(|diagnostic| {
@@ -4376,15 +4797,14 @@ fn test_attribute_with_arguments() {
     "});
 	case.diagnostics().assert_none();
 
-	let Item::Memory { attributes, .. } = case.item(0) else {
-		panic!("item 0 is {}, not a memory", item_kind(case.item(0)))
-	};
-	assert_eq!(
-		case.name(case.ast.list(*attributes)[0].name.inner),
-		"memory_limits"
+	assert!(
+		matches!(case.item(0), Item::Memory { .. }),
+		"item 0 is {}, not a memory",
+		item_kind(case.item(0))
 	);
-	let AttributeValue::Named(args) = &case.ast.list(*attributes)[0].value
-	else {
+	let attributes = case.item_attributes(0);
+	assert_eq!(case.name(attributes[0].name.inner), "memory_limits");
+	let AttributeValue::Named(args) = &attributes[0].value else {
 		panic!("expected named attribute arguments")
 	};
 	let arguments: Vec<(&str, u64)> = case
@@ -4421,10 +4841,8 @@ fn attributes_share_named_argument_syntax_and_keep_their_spans() {
 	let source = "#[inline]\n#[empty{}]\n#[other { value: Point{ x: (1: u8) }, shorthand, }]\nfunc f() {}";
 	let case = TestCase::new(source);
 	case.diagnostics().assert_none();
-	let Item::Function { attributes, .. } = case.item(0) else {
-		panic!("expected a function");
-	};
-	let written = case.ast.list(*attributes);
+	assert!(matches!(case.item(0), Item::Function { .. }));
+	let written = case.item_attributes(0);
 	assert!(matches!(written[0].value, AttributeValue::Word));
 	assert!(
 		matches!(written[1].value, AttributeValue::Named(args) if args.is_empty())
@@ -4442,9 +4860,10 @@ fn attributes_share_named_argument_syntax_and_keep_their_spans() {
 	);
 	assert_eq!(case.name(shorthand.name.inner), "shorthand");
 	assert!(shorthand.value.is_none());
+	let function = case.ast.ids(case.ast.root).next().unwrap();
 	let spans: Vec<_> = case
 		.ast
-		.spans(*attributes)
+		.spans(case.ast.item_prefix(function).attributes)
 		.iter()
 		.map(|span| span.extract_str(source))
 		.collect();
@@ -4568,11 +4987,8 @@ fn string_contexts_preserve_raw_spans_without_interning_contents() {
 	case.diagnostics().assert_none();
 	assert!(case.strings.get("line\nslash\\n").is_none());
 	assert!(case.strings.get(r#""line\nslash\\n""#).is_none());
-	let Item::Function { attributes, .. } = case.item(0) else {
-		panic!("expected function");
-	};
-	let AttributeValue::Named(args) = &case.ast.list(*attributes)[0].value
-	else {
+	assert!(matches!(case.item(0), Item::Function { .. }));
+	let AttributeValue::Named(args) = &case.item_attributes(0)[0].value else {
 		panic!("expected attribute args");
 	};
 	let Some(value) = case.ast.list(*args)[0].value else {
@@ -4658,7 +5074,7 @@ fn a_type_argument_list_may_open_with_a_qualified_type() {
 		panic!("expected one segment, got {}", segments.len())
 	};
 	assert_eq!(case.name(segment.ident.inner), "Is");
-	let &[TypeArgument::Type(first), TypeArgument::Type(_)] =
+	let &[GenericArgument::Type(first), GenericArgument::Type(_)] =
 		case.ast.list(segment.type_args)
 	else {
 		panic!("expected two type arguments, got {:?}", segment.type_args)

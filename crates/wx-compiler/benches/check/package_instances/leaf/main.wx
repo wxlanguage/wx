@@ -1,0 +1,11 @@
+package type T: StackValue;
+package const N: u32;
+
+pub struct Wrap<U>(pub value: U, pub tag: T);
+pub enum Flag(value: u8) { On = 1 }
+pub memory heap: u32;
+pub global state: u32 = N;
+
+pub func identity<U: StackValue>(value: U) -> U {
+    value
+}

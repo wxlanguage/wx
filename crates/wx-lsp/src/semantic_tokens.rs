@@ -23,7 +23,8 @@ use tower_lsp_server::ls_types::{
 use wx_compiler::diagnostics::TextSpan;
 use wx_compiler::symbols::Keyword;
 use wx_compiler::tir::{
-	BodyOwner, DeclKind, Definition, FunctionIdx, MemberKind, Reference,
+	BodyOwner, DeclKind, Definition, FunctionIdx, MemberKind, ParamKind,
+	Reference,
 };
 use wx_compiler::vfs::{FileId, Files};
 
@@ -262,10 +263,17 @@ fn classify(
 	};
 	let (kind, modifiers) = match definition {
 		Definition::Item(key) => match sema.declaration_kind(key) {
-			DeclKind::Package(_) => return None,
-			DeclKind::Module(_)
-			| DeclKind::Import(_)
-			| DeclKind::PackageInstance(_) => (TokenType::Namespace, 0),
+			DeclKind::Module(_) | DeclKind::Import(_) => {
+				(TokenType::Namespace, 0)
+			}
+			DeclKind::PackageInstance(index) => {
+				if sema.decls.namespaces.package_instances()[usize::from(index)]
+					.is_self_package()
+				{
+					return None;
+				}
+				(TokenType::Namespace, 0)
+			}
 			DeclKind::Enum(_) => (TokenType::Enum, 0),
 			DeclKind::EnumVariant(_) => (TokenType::EnumMember, 0),
 			DeclKind::Struct(_) => (TokenType::Struct, 0),
@@ -284,10 +292,13 @@ fn classify(
 				(TokenType::Variable, STATIC | readonly)
 			}
 			DeclKind::Function(index) => (function(snapshot, index), 0),
-			DeclKind::Const(_) => (TokenType::Variable, READONLY),
+			DeclKind::Const(_) | DeclKind::PackageConst(_) => {
+				(TokenType::Variable, READONLY)
+			}
 			DeclKind::AssocType(_) | DeclKind::TypeAlias(_) => {
 				(TokenType::Type, 0)
 			}
+			DeclKind::PackageType(_) => (TokenType::TypeParameter, 0),
 		},
 		Definition::Member(
 			MemberKind::Function(index) | MemberKind::Method(index),
@@ -320,7 +331,12 @@ fn classify(
 			(TokenType::Property, mutable)
 		}
 		Definition::Parameter { .. } => (TokenType::Parameter, 0),
-		Definition::TypeParam { .. } => (TokenType::TypeParameter, 0),
+		Definition::GenericParam { frame, index } => {
+			match sema.generic_frames.param_kind(frame, index) {
+				ParamKind::Type => (TokenType::TypeParameter, 0),
+				ParamKind::Const { .. } => (TokenType::Variable, READONLY),
+			}
+		}
 		// Only `Self` names an impl's target, and it is a keyword.
 		Definition::InherentImplTarget(_) | Definition::TraitImplTarget(_) => {
 			(TokenType::Keyword, 0)

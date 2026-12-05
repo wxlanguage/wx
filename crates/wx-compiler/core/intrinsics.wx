@@ -1,0 +1,611 @@
+/// Aborts execution by trapping: normal control flow never continues past a
+/// call to `trap`, so it has the bottom type `!`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Control_flow/unreachable
+#[intrinsic]
+pub func trap() -> !;
+
+/// Sign-extends a 32-bit signed integer to 64 bits (for example, `-1: i32` becomes `-1: i64`). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/extend
+#[intrinsic]
+pub func i64_extend_i32(value: i32) -> i64;
+
+/// Zero-extends a 32-bit unsigned integer to 64 bits (for example, `0xFFFF_FFFF: u32` becomes `0x0000_0000_FFFF_FFFF: u64`). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/extend
+#[intrinsic]
+pub func u64_extend_u32(value: u32) -> u64;
+
+/// Wraps a 64-bit integer to 32 bits by discarding the high 32 bits (modulo $2^{32}$). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/wrap_i64
+#[intrinsic]
+pub func i32_wrap_i64(value: i64) -> i32;
+
+/// Returns the square root of `value`, or `NaN` if `value` is negative. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/sqrt
+#[intrinsic]
+pub func f32_sqrt(value: f32) -> f32;
+
+/// Returns the square root of `value`, or `NaN` if `value` is negative. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/sqrt
+#[intrinsic]
+pub func f64_sqrt(value: f64) -> f64;
+
+/// Clears the sign bit of `value`, returning its absolute value (including for `-0.0`, `-infinity`, and `NaN`). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/abs
+#[intrinsic]
+pub func f32_abs(value: f32) -> f32;
+
+/// Clears the sign bit of `value`, returning its absolute value (including for `-0.0`, `-infinity`, and `NaN`). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/abs
+#[intrinsic]
+pub func f64_abs(value: f64) -> f64;
+
+/// Rounds `value` down toward $-\infty$ to the nearest integer value (for example, `-1.2` becomes `-2.0`). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/floor
+#[intrinsic]
+pub func f32_floor(value: f32) -> f32;
+
+/// Rounds `value` down toward $-\infty$ to the nearest integer value (for example, `-1.2` becomes `-2.0`). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/floor
+#[intrinsic]
+pub func f64_floor(value: f64) -> f64;
+
+/// Rounds `value` up toward $+\infty$ to the nearest integer value (for example, `-1.2` becomes `-1.0`). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/ceil
+#[intrinsic]
+pub func f32_ceil(value: f32) -> f32;
+
+/// Rounds `value` up toward $+\infty$ to the nearest integer value (for example, `-1.2` becomes `-1.0`). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/ceil
+#[intrinsic]
+pub func f64_ceil(value: f64) -> f64;
+
+/// Rounds `value` toward zero by discarding its fractional part (for example, `-1.8` becomes `-1.0`). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/trunc
+#[intrinsic]
+pub func f32_trunc(value: f32) -> f32;
+
+/// Rounds `value` toward zero by discarding its fractional part (for example, `-1.8` becomes `-1.0`). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/trunc
+#[intrinsic]
+pub func f64_trunc(value: f64) -> f64;
+
+/// Rounds `value` to the nearest integer value, with halfway cases rounding to the even integer (for example, `1.5` and `2.5` both become `2.0`). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/nearest
+#[intrinsic]
+pub func f32_nearest(value: f32) -> f32;
+
+/// Rounds `value` to the nearest integer value, with halfway cases rounding to the even integer (for example, `1.5` and `2.5` both become `2.0`). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/nearest
+#[intrinsic]
+pub func f64_nearest(value: f64) -> f64;
+
+/// Returns the smaller of `a` and `b`. Propagates `NaN` if either operand is `NaN`, and orders `-0.0` below `+0.0`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/min
+#[intrinsic]
+pub func f32_min(a: f32, b: f32) -> f32;
+
+/// Returns the smaller of `a` and `b`. Propagates `NaN` if either operand is `NaN`, and orders `-0.0` below `+0.0`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/min
+#[intrinsic]
+pub func f64_min(a: f64, b: f64) -> f64;
+
+/// Returns the larger of `a` and `b`. Propagates `NaN` if either operand is `NaN`, and orders `+0.0` above `-0.0`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/max
+#[intrinsic]
+pub func f32_max(a: f32, b: f32) -> f32;
+
+/// Returns the larger of `a` and `b`. Propagates `NaN` if either operand is `NaN`, and orders `+0.0` above `-0.0`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/max
+#[intrinsic]
+pub func f64_max(a: f64, b: f64) -> f64;
+
+/// Returns a value with the magnitude of `a` and the sign bit of `b` (for example, `f32_copysign(3.0, -0.0)` is `-3.0`). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/copysign
+#[intrinsic]
+pub func f32_copysign(a: f32, b: f32) -> f32;
+
+/// Returns a value with the magnitude of `a` and the sign bit of `b` (for example, `f64_copysign(3.0, -0.0)` is `-3.0`). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/copysign
+#[intrinsic]
+pub func f64_copysign(a: f64, b: f64) -> f64;
+
+/// Flips the sign bit of `value` (including for `0.0` and `NaN`). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/neg
+#[intrinsic]
+pub func f32_neg(value: f32) -> f32;
+
+/// Flips the sign bit of `value` (including for `0.0` and `NaN`). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/neg
+#[intrinsic]
+pub func f64_neg(value: f64) -> f64;
+
+/// Adds `a` and `b` with two's-complement wrapping on overflow (modulo $2^{32}$). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/add
+#[intrinsic]
+pub func i32_add(a: i32, b: i32) -> i32;
+
+/// Adds `a` and `b` with two's-complement wrapping on overflow (modulo $2^{64}$). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/add
+#[intrinsic]
+pub func i64_add(a: i64, b: i64) -> i64;
+
+/// Returns the IEEE 754 sum of `a` and `b`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/add
+#[intrinsic]
+pub func f32_add(a: f32, b: f32) -> f32;
+
+/// Returns the IEEE 754 sum of `a` and `b`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/add
+#[intrinsic]
+pub func f64_add(a: f64, b: f64) -> f64;
+
+/// Subtracts `b` from `a` with two's-complement wrapping on overflow (modulo $2^{32}$). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/sub
+#[intrinsic]
+pub func i32_sub(a: i32, b: i32) -> i32;
+
+/// Subtracts `b` from `a` with two's-complement wrapping on overflow (modulo $2^{64}$). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/sub
+#[intrinsic]
+pub func i64_sub(a: i64, b: i64) -> i64;
+
+/// Returns the IEEE 754 difference `a - b`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/sub
+#[intrinsic]
+pub func f32_sub(a: f32, b: f32) -> f32;
+
+/// Returns the IEEE 754 difference `a - b`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/sub
+#[intrinsic]
+pub func f64_sub(a: f64, b: f64) -> f64;
+
+/// Multiplies `a` and `b` with two's-complement wrapping on overflow (modulo $2^{32}$). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/mul
+#[intrinsic]
+pub func i32_mul(a: i32, b: i32) -> i32;
+
+/// Multiplies `a` and `b` with two's-complement wrapping on overflow (modulo $2^{64}$). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/mul
+#[intrinsic]
+pub func i64_mul(a: i64, b: i64) -> i64;
+
+/// Returns the IEEE 754 product of `a` and `b`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/mul
+#[intrinsic]
+pub func f32_mul(a: f32, b: f32) -> f32;
+
+/// Returns the IEEE 754 product of `a` and `b`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/mul
+#[intrinsic]
+pub func f64_mul(a: f64, b: f64) -> f64;
+
+/// Signed integer division of `a` by `b`, truncated toward zero. Traps if `b == 0` or on signed overflow (`i32::MIN / -1`). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/div
+#[intrinsic]
+pub func i32_div(a: i32, b: i32) -> i32;
+
+/// Unsigned integer division of `a` by `b`, truncated toward zero. Traps if `b == 0`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/div
+#[intrinsic]
+pub func u32_div(a: u32, b: u32) -> u32;
+
+/// Signed integer division of `a` by `b`, truncated toward zero. Traps if `b == 0` or on signed overflow (`i64::MIN / -1`). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/div
+#[intrinsic]
+pub func i64_div(a: i64, b: i64) -> i64;
+
+/// Unsigned integer division of `a` by `b`, truncated toward zero. Traps if `b == 0`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/div
+#[intrinsic]
+pub func u64_div(a: u64, b: u64) -> u64;
+
+/// Returns the IEEE 754 quotient `a / b` (dividing by zero produces `±infinity` or `NaN` rather than trapping). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/div
+#[intrinsic]
+pub func f32_div(a: f32, b: f32) -> f32;
+
+/// Returns the IEEE 754 quotient `a / b` (dividing by zero produces `±infinity` or `NaN` rather than trapping). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/div
+#[intrinsic]
+pub func f64_div(a: f64, b: f64) -> f64;
+
+/// Remainder of signed division `a / b` with the sign of the dividend `a` (for example, `i32_rem(-7, 4)` is `-3`, and `i32_rem(i32::MIN, -1)` is `0`). Traps if `b == 0`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/rem
+#[intrinsic]
+pub func i32_rem(a: i32, b: i32) -> i32;
+
+/// Remainder of unsigned division `a / b`. Traps if `b == 0`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/rem
+#[intrinsic]
+pub func u32_rem(a: u32, b: u32) -> u32;
+
+/// Remainder of signed division `a / b` with the sign of the dividend `a` (for example, `i64_rem(-7, 4)` is `-3`, and `i64_rem(i64::MIN, -1)` is `0`). Traps if `b == 0`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/rem
+#[intrinsic]
+pub func i64_rem(a: i64, b: i64) -> i64;
+
+/// Remainder of unsigned division `a / b`. Traps if `b == 0`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/rem
+#[intrinsic]
+pub func u64_rem(a: u64, b: u64) -> u64;
+
+/// Bitwise AND of `a` and `b`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/and
+#[intrinsic]
+pub func i32_bitand(a: i32, b: i32) -> i32;
+
+/// Bitwise AND of `a` and `b`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/and
+#[intrinsic]
+pub func i64_bitand(a: i64, b: i64) -> i64;
+
+/// Bitwise inclusive OR of `a` and `b`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/or
+#[intrinsic]
+pub func i32_bitor(a: i32, b: i32) -> i32;
+
+/// Bitwise inclusive OR of `a` and `b`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/or
+#[intrinsic]
+pub func i64_bitor(a: i64, b: i64) -> i64;
+
+/// Bitwise exclusive OR (XOR) of `a` and `b`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/xor
+#[intrinsic]
+pub func i32_bitxor(a: i32, b: i32) -> i32;
+
+/// Bitwise exclusive OR (XOR) of `a` and `b`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/xor
+#[intrinsic]
+pub func i64_bitxor(a: i64, b: i64) -> i64;
+
+/// Shifts `a` left by `b & 31` bits, filling the low bits with zeros. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/shl
+#[intrinsic]
+pub func i32_shl(a: i32, b: i32) -> i32;
+
+/// Shifts `a` left by `b & 63` bits, filling the low bits with zeros. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/shl
+#[intrinsic]
+pub func i64_shl(a: i64, b: i64) -> i64;
+
+/// Arithmetic right shift of `a` by `b & 31` bits, replicating the sign bit into the high bits (for example, `i32_shr(-4, 1)` is `-2`). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/shr_s
+#[intrinsic]
+pub func i32_shr(a: i32, b: i32) -> i32;
+
+/// Logical right shift of `a` by `b & 31` bits, filling the high bits with zeros. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/shr_u
+#[intrinsic]
+pub func u32_shr(a: u32, b: u32) -> u32;
+
+/// Arithmetic right shift of `a` by `b & 63` bits, replicating the sign bit into the high bits (for example, `i64_shr(-4, 1)` is `-2`). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/shr_s
+#[intrinsic]
+pub func i64_shr(a: i64, b: i64) -> i64;
+
+/// Logical right shift of `a` by `b & 63` bits, filling the high bits with zeros. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/shr_u
+#[intrinsic]
+pub func u64_shr(a: u64, b: u64) -> u64;
+
+/// Returns `True` if `value == 0`, or `False` otherwise. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/eqz
+#[intrinsic]
+pub func i32_eqz(value: i32) -> Bool;
+
+/// Returns `True` if `a` and `b` have equal bit patterns. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/eq
+#[intrinsic]
+pub func i32_eq(a: i32, b: i32) -> Bool;
+
+/// Returns `True` if `a` and `b` have equal bit patterns. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/eq
+#[intrinsic]
+pub func i64_eq(a: i64, b: i64) -> Bool;
+
+/// Returns `True` if `a` and `b` are equal under IEEE 754 (`-0.0 == +0.0` is `True`, and `NaN == NaN` is `False`). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/eq
+#[intrinsic]
+pub func f32_eq(a: f32, b: f32) -> Bool;
+
+/// Returns `True` if `a` and `b` are equal under IEEE 754 (`-0.0 == +0.0` is `True`, and `NaN == NaN` is `False`). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/eq
+#[intrinsic]
+pub func f64_eq(a: f64, b: f64) -> Bool;
+
+/// Returns `True` if `a` and `b` have different bit patterns. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/ne
+#[intrinsic]
+pub func i32_ne(a: i32, b: i32) -> Bool;
+
+/// Returns `True` if `a` and `b` have different bit patterns. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/ne
+#[intrinsic]
+pub func i64_ne(a: i64, b: i64) -> Bool;
+
+/// Returns `True` if `a` and `b` are not equal under IEEE 754 (including when either operand is `NaN`). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/ne
+#[intrinsic]
+pub func f32_ne(a: f32, b: f32) -> Bool;
+
+/// Returns `True` if `a` and `b` are not equal under IEEE 754 (including when either operand is `NaN`). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/ne
+#[intrinsic]
+pub func f64_ne(a: f64, b: f64) -> Bool;
+
+/// Signed comparison `a < b`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/lt_s
+#[intrinsic]
+pub func i32_lt(a: i32, b: i32) -> Bool;
+
+/// Unsigned comparison `a < b`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/lt_u
+#[intrinsic]
+pub func u32_lt(a: u32, b: u32) -> Bool;
+
+/// Signed comparison `a < b`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/lt_s
+#[intrinsic]
+pub func i64_lt(a: i64, b: i64) -> Bool;
+
+/// Unsigned comparison `a < b`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/lt_u
+#[intrinsic]
+pub func u64_lt(a: u64, b: u64) -> Bool;
+
+/// IEEE 754 comparison `a < b` (`False` if either operand is `NaN`). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/lt
+#[intrinsic]
+pub func f32_lt(a: f32, b: f32) -> Bool;
+
+/// IEEE 754 comparison `a < b` (`False` if either operand is `NaN`). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/lt
+#[intrinsic]
+pub func f64_lt(a: f64, b: f64) -> Bool;
+
+/// Signed comparison `a <= b`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/le_s
+#[intrinsic]
+pub func i32_le(a: i32, b: i32) -> Bool;
+
+/// Unsigned comparison `a <= b`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/le_u
+#[intrinsic]
+pub func u32_le(a: u32, b: u32) -> Bool;
+
+/// Signed comparison `a <= b`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/le_s
+#[intrinsic]
+pub func i64_le(a: i64, b: i64) -> Bool;
+
+/// Unsigned comparison `a <= b`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/le_u
+#[intrinsic]
+pub func u64_le(a: u64, b: u64) -> Bool;
+
+/// IEEE 754 comparison `a <= b` (`False` if either operand is `NaN`). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/le
+#[intrinsic]
+pub func f32_le(a: f32, b: f32) -> Bool;
+
+/// IEEE 754 comparison `a <= b` (`False` if either operand is `NaN`). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/le
+#[intrinsic]
+pub func f64_le(a: f64, b: f64) -> Bool;
+
+/// Signed comparison `a > b`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/gt_s
+#[intrinsic]
+pub func i32_gt(a: i32, b: i32) -> Bool;
+
+/// Unsigned comparison `a > b`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/gt_u
+#[intrinsic]
+pub func u32_gt(a: u32, b: u32) -> Bool;
+
+/// Signed comparison `a > b`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/gt_s
+#[intrinsic]
+pub func i64_gt(a: i64, b: i64) -> Bool;
+
+/// Unsigned comparison `a > b`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/gt_u
+#[intrinsic]
+pub func u64_gt(a: u64, b: u64) -> Bool;
+
+/// IEEE 754 comparison `a > b` (`False` if either operand is `NaN`). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/gt
+#[intrinsic]
+pub func f32_gt(a: f32, b: f32) -> Bool;
+
+/// IEEE 754 comparison `a > b` (`False` if either operand is `NaN`). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/gt
+#[intrinsic]
+pub func f64_gt(a: f64, b: f64) -> Bool;
+
+/// Signed comparison `a >= b`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/ge_s
+#[intrinsic]
+pub func i32_ge(a: i32, b: i32) -> Bool;
+
+/// Unsigned comparison `a >= b`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/ge_u
+#[intrinsic]
+pub func u32_ge(a: u32, b: u32) -> Bool;
+
+/// Signed comparison `a >= b`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/ge_s
+#[intrinsic]
+pub func i64_ge(a: i64, b: i64) -> Bool;
+
+/// Unsigned comparison `a >= b`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/ge_u
+#[intrinsic]
+pub func u64_ge(a: u64, b: u64) -> Bool;
+
+/// IEEE 754 comparison `a >= b` (`False` if either operand is `NaN`). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/ge
+#[intrinsic]
+pub func f32_ge(a: f32, b: f32) -> Bool;
+
+/// IEEE 754 comparison `a >= b` (`False` if either operand is `NaN`). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/ge
+#[intrinsic]
+pub func f64_ge(a: f64, b: f64) -> Bool;
+
+/// Converts a 32-bit signed integer to `f32`, rounding to the nearest representable value if `value` exceeds `f32`'s 24-bit significand precision. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/convert
+#[intrinsic]
+pub func f32_convert_i32(value: i32) -> f32;
+
+/// Converts a 32-bit unsigned integer to `f32`, rounding to the nearest representable value if `value` exceeds `f32`'s 24-bit significand precision. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/convert
+#[intrinsic]
+pub func f32_convert_u32(value: u32) -> f32;
+
+/// Converts a 64-bit signed integer to `f32`, rounding to the nearest representable value if `value` exceeds `f32`'s 24-bit significand precision. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/convert
+#[intrinsic]
+pub func f32_convert_i64(value: i64) -> f32;
+
+/// Converts a 64-bit unsigned integer to `f32`, rounding to the nearest representable value if `value` exceeds `f32`'s 24-bit significand precision. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/convert
+#[intrinsic]
+pub func f32_convert_u64(value: u64) -> f32;
+
+/// Exact conversion of a 32-bit signed integer to `f64`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/convert
+#[intrinsic]
+pub func f64_convert_i32(value: i32) -> f64;
+
+/// Exact conversion of a 32-bit unsigned integer to `f64`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/convert
+#[intrinsic]
+pub func f64_convert_u32(value: u32) -> f64;
+
+/// Converts a 64-bit signed integer to `f64`, rounding to the nearest representable value if `value` exceeds `f64`'s 53-bit significand precision. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/convert
+#[intrinsic]
+pub func f64_convert_i64(value: i64) -> f64;
+
+/// Converts a 64-bit unsigned integer to `f64`, rounding to the nearest representable value if `value` exceeds `f64`'s 53-bit significand precision. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/convert
+#[intrinsic]
+pub func f64_convert_u64(value: u64) -> f64;
+
+/// Truncates `value` toward zero to a signed 32-bit integer. Traps if `value` is `NaN`, `±infinity`, or outside the `i32` range after truncation. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/trunc_f32_s
+#[intrinsic]
+pub func i32_trunc_f32(value: f32) -> i32;
+
+/// Truncates `value` toward zero to an unsigned 32-bit integer. Traps if `value` is `NaN`, `±infinity`, or outside the `u32` range after truncation. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/trunc_f32_u
+#[intrinsic]
+pub func u32_trunc_f32(value: f32) -> u32;
+
+/// Truncates `value` toward zero to a signed 32-bit integer. Traps if `value` is `NaN`, `±infinity`, or outside the `i32` range after truncation. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/trunc_f64_s
+#[intrinsic]
+pub func i32_trunc_f64(value: f64) -> i32;
+
+/// Truncates `value` toward zero to an unsigned 32-bit integer. Traps if `value` is `NaN`, `±infinity`, or outside the `u32` range after truncation. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/trunc_f64_u
+#[intrinsic]
+pub func u32_trunc_f64(value: f64) -> u32;
+
+/// Truncates `value` toward zero to a signed 64-bit integer. Traps if `value` is `NaN`, `±infinity`, or outside the `i64` range after truncation. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/trunc_f32_s
+#[intrinsic]
+pub func i64_trunc_f32(value: f32) -> i64;
+
+/// Truncates `value` toward zero to an unsigned 64-bit integer. Traps if `value` is `NaN`, `±infinity`, or outside the `u64` range after truncation. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/trunc_f32_u
+#[intrinsic]
+pub func u64_trunc_f32(value: f32) -> u64;
+
+/// Truncates `value` toward zero to a signed 64-bit integer. Traps if `value` is `NaN`, `±infinity`, or outside the `i64` range after truncation. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/trunc_f64_s
+#[intrinsic]
+pub func i64_trunc_f64(value: f64) -> i64;
+
+/// Truncates `value` toward zero to an unsigned 64-bit integer. Traps if `value` is `NaN`, `±infinity`, or outside the `u64` range after truncation. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/trunc_f64_u
+#[intrinsic]
+pub func u64_trunc_f64(value: f64) -> u64;
+
+/// Promotes a 32-bit float to a 64-bit float while preserving its exact numerical value. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/promote_32
+#[intrinsic]
+pub func f64_promote_f32(value: f32) -> f64;
+
+/// Demotes a 64-bit float to the nearest representable 32-bit float (overflowing magnitudes become `±infinity`). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/demote
+#[intrinsic]
+pub func f32_demote_f64(value: f64) -> f32;
+
+/// Reinterprets the 32-bit IEEE 754 bit pattern of `value` as an `i32` without changing its bits (for example, `1.0: f32` becomes `0x3F80_0000: i32`). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/reinterpret
+#[intrinsic]
+pub func i32_reinterpret_f32(value: f32) -> i32;
+
+/// Reinterprets the 32-bit pattern of `value` as an IEEE 754 `f32` without changing its bits (for example, `0x3F80_0000: i32` becomes `1.0: f32`). \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/reinterpret
+#[intrinsic]
+pub func f32_reinterpret_i32(value: i32) -> f32;
+
+/// Reinterprets the 64-bit IEEE 754 bit pattern of `value` as an `i64` without changing its bits. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/reinterpret
+#[intrinsic]
+pub func i64_reinterpret_f64(value: f64) -> i64;
+
+/// Reinterprets the 64-bit pattern of `value` as an IEEE 754 `f64` without changing its bits. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Numeric/reinterpret
+#[intrinsic]
+pub func f64_reinterpret_i64(value: i64) -> f64;
+
+/// Grows `mem` by `delta` pages; returns the previous size in pages, or `-1` on failure. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Memory/grow
+#[intrinsic]
+pub func memory_grow<Mem: Memory>(
+    mem: Mem,
+    delta: Mem::Size,
+) -> Mem::Size::Signed;
+
+/// Returns the current size of `mem` in pages. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Memory/size
+#[intrinsic]
+pub func memory_size<Mem: Memory>(mem: Mem) -> Mem::Size;
+
+/// This is analogous to `memset` in C. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Memory/fill
+#[intrinsic]
+pub func memory_fill<Mem: Memory>(dst: Mem::*u8, val: u8, len: Mem::Size);
+
+/// Can copy across two different memories as long as they have the same pointer size.
+/// This is analogous to `memmove` in C. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Memory/copy
+#[intrinsic]
+pub func memory_copy<
+    Size: PointerSize,
+    SrcMem: Memory where { Size = Size },
+    DstMem: Memory where { Size = Size },
+>(dst: DstMem::*u8, src: SrcMem::&u8, len: Size);
+
+/// Reads the current value of the WebAssembly global `g`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Variables/global.get
+#[intrinsic]
+pub func global_get<G: Global>(g: G) -> G::Value;
+
+/// Writes `value` to the mutable WebAssembly global `g`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Variables/global.set
+#[intrinsic]
+pub func global_set<G: GlobalMut>(g: G, value: G::Value);
+
+/// Reinterprets a value as another type held the same way on the stack. Changing
+/// a value's representation (`i32` to `i64`, an integer to a float) is an
+/// instruction's job.
+#[intrinsic]
+pub func transmute<T: StackValue, U: StackValue where { Repr = T::Repr }>(
+    value: T,
+) -> U;

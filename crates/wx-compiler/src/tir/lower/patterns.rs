@@ -23,14 +23,13 @@ use std::collections::HashSet;
 use super::{
 	Body, ExprIdx, FunctionState, LocalRun, Lowerer, ScalarRange, mir,
 };
-use crate::ast::BinaryOp;
-use crate::diagnostics::TextSpan;
+use crate::diagnostics::{SourceSpan, TextSpan};
 use crate::tir::body::{
 	Arm, ArmRange, ExprKind, PatIdx, PatternKind, PatternRange,
 };
-use crate::tir::bounds::AssumptionEnvIdx;
-use crate::tir::decls::{ConstIdx, FieldIdx, MemberKind};
-use crate::tir::members::{TraitImplLookup, TraitMemberSelection};
+use crate::tir::clauses::AssumptionEnvIdx;
+use crate::tir::decls::{ConstIdx, FieldIdx};
+use crate::tir::eval::{EvaluatedConst, ResolvedConstant};
 use crate::tir::types::Primitive;
 use crate::tir::types::{GenericArgs, Type, TypeIndex};
 
@@ -587,23 +586,60 @@ impl Lowerer<'_> {
 		type_args: GenericArgs,
 	) -> Result<Option<mir::ExprId>, ()> {
 		let span = body.pattern_span(pattern);
-		if !type_args.is_empty() {
-			self.unsupported(
-				state.file_id,
-				span,
-				"an associated or generic constant pattern",
-			)?;
-			unreachable!()
-		}
-		let value = match self.sema.const_value(self.strings, constant) {
-			Ok(value) => value.to_vec(),
-			Err(_) => {
-				self.unsupported(
-					state.file_id,
-					span,
-					"a constant pattern with no value",
-				)?;
-				unreachable!()
+		let file_id = state.file_id;
+		let value = if type_args.is_empty() {
+			match self.sema.const_value(self.strings, constant) {
+				Ok(value) => value.to_vec(),
+				Err(_) => {
+					self.unsupported(
+						file_id,
+						span,
+						"a constant pattern with no value",
+					)?;
+					unreachable!()
+				}
+			}
+		} else {
+			let written: Vec<TypeIndex> =
+				self.sema.generic_args.types(type_args).to_vec();
+			let args = written
+				.into_iter()
+				.map(|arg| {
+					let arg = self.substitute(arg, state.frame, &state.args);
+					self.normalize_type(arg, file_id, span)
+				})
+				.collect::<Result<Vec<TypeIndex>, ()>>()?;
+			let instance = match self.sema.resolve_constant(
+				self.strings,
+				AssumptionEnvIdx::ROOT,
+				constant,
+				&args,
+			) {
+				Ok(ResolvedConstant::Instance(instance)) => instance,
+				_ => {
+					self.unsupported(
+						file_id,
+						span,
+						"an associated or generic constant pattern",
+					)?;
+					unreachable!()
+				}
+			};
+			let used_at = SourceSpan::new(file_id, span);
+			match self
+				.sema
+				.instance_value(self.strings, instance, Some(used_at))
+				.and_then(EvaluatedConst::as_scalars)
+			{
+				Ok(value) => value.to_vec(),
+				Err(_) => {
+					self.unsupported(
+						file_id,
+						span,
+						"a constant pattern with no value",
+					)?;
+					unreachable!()
+				}
 			}
 		};
 		if subject.ty == mir::ValueType::Unit {
@@ -617,18 +653,6 @@ impl Lowerer<'_> {
 			)?;
 			unreachable!()
 		}
-		// A struct or a tuple compares by its type's `PartialEq`, however
-		// many scalars it is: `P(x: i32)`'s may compare less than `x`.
-		if matches!(
-			self.sema.types.resolve(subject.tir_ty),
-			Type::Struct { .. } | Type::Tuple { .. }
-		) {
-			let file_id = state.file_id;
-			let value = self.materialize_constant(
-				state, file_id, span, subject.ty, &value,
-			)?;
-			return Ok(Some(self.equality_test(state, subject, value, span)?));
-		}
 		if matches!(subject.ty, mir::ValueType::F32 | mir::ValueType::F64) {
 			self.unsupported(
 				state.file_id,
@@ -637,124 +661,45 @@ impl Lowerer<'_> {
 			)?;
 			unreachable!()
 		}
-		let [scalar] = value.as_slice() else {
+		// The pattern's type is `Eq`, so it is equal to the constant exactly
+		// when every scalar is: a struct's or a tuple's equality is its
+		// structure's, whatever scalars it has.
+		let run = subject.root.slice(subject.range);
+		if value.len() != run.len as usize {
 			self.unsupported(
 				state.file_id,
 				span,
-				"a scalar constant pattern with several values",
-			)?;
-			unreachable!()
-		};
-		let file_id = state.file_id;
-		let constant =
-			self.constant_scalar(state, file_id, span, subject.ty, *scalar)?;
-		let left = self.projection_value(state, subject);
-		Ok(Some(state.push(
-			mir::ExprKind::Compare {
-				op: mir::CompareOp::Eq,
-				lhs: left,
-				rhs: constant,
-			},
-			mir::ValueType::I32,
-		)))
-	}
-
-	/// `subject == value` through the concrete `PartialEq::eq` impl that the
-	/// pattern's checked `Eq` bound requires. An aggregate's equality is its
-	/// impl's, not a field-by-field comparison, so a type may define equality
-	/// that differs from its representation.
-	fn equality_test(
-		&mut self,
-		state: &mut FunctionState,
-		subject: Projection,
-		value: mir::ExprId,
-		span: TextSpan,
-	) -> Result<mir::ExprId, ()> {
-		let Some(method) = self.sema.operators.binary(BinaryOp::Eq) else {
-			self.unsupported(
-				state.file_id,
-				span,
-				"an aggregate pattern without the `PartialEq` operator",
-			)?;
-			unreachable!()
-		};
-		// The subject's type is concrete, so no assumption can apply.
-		let lookup = match self.sema.find_trait_impl_query(
-			self.strings,
-			AssumptionEnvIdx::ROOT,
-			subject.tir_ty,
-			method.trait_index,
-		) {
-			Ok(Some(lookup)) => lookup,
-			Ok(None) => {
-				self.unsupported(
-					state.file_id,
-					span,
-					"an aggregate pattern whose type implements no `PartialEq`",
-				)?;
-				unreachable!()
-			}
-			Err(_) => {
-				self.unsupported(
-					state.file_id,
-					span,
-					"an aggregate pattern whose equality impl cannot be resolved",
-				)?;
-				unreachable!()
-			}
-		};
-		let TraitImplLookup::Concrete { impl_index } = lookup else {
-			self.unsupported(
-				state.file_id,
-				span,
-				"an aggregate pattern without a concrete equality impl",
-			)?;
-			unreachable!()
-		};
-		let TraitMemberSelection::Impl(
-			MemberKind::Method(function) | MemberKind::Function(function),
-		) = self
-			.sema
-			.decls
-			.select_trait_member(impl_index, MemberKind::Method(method.method))
-		else {
-			self.unsupported(
-				state.file_id,
-				span,
-				"an equality method that the impl does not provide",
-			)?;
-			unreachable!()
-		};
-		// `eq` has no parameters of its own, so the impl's arguments, concrete
-		// because the subject is, are the method's.
-		let args = self.sema.trait_impl_args(
-			self.strings,
-			AssumptionEnvIdx::ROOT,
-			impl_index,
-			subject.tir_ty,
-		);
-		let callee = self.instance(function, &args);
-		let callee_id = self.enqueue_from(state, callee, span)?;
-		// The checked signature's count; nothing about the callee is
-		// lowered for it.
-		let param_count = self.sema.functions[usize::from(callee.function)]
-			.param_types
-			.len();
-		if param_count != 2 {
-			self.unsupported(
-				state.file_id,
-				span,
-				"an equality method that is not a binary function",
+				"a constant pattern whose value does not match its type",
 			)?;
 			unreachable!()
 		}
-		let left = self.projection_value(state, subject);
-		Ok(self.build_call(
-			state,
-			callee_id,
-			vec![left, value],
-			mir::ValueType::I32,
-		))
+		let file_id = state.file_id;
+		let mut test = None;
+		for (local, &scalar) in run.locals().zip(&value) {
+			let ty = state.locals[usize::from(local)].ty;
+			let lhs = state.push(mir::ExprKind::LocalGet { local }, ty);
+			let rhs = self.constant_scalar(state, file_id, span, ty, scalar)?;
+			let compare = state.push(
+				mir::ExprKind::Compare {
+					op: mir::CompareOp::Eq,
+					lhs,
+					rhs,
+				},
+				mir::ValueType::I32,
+			);
+			test = Some(match test {
+				None => compare,
+				Some(lhs) => state.push(
+					mir::ExprKind::Binary {
+						op: mir::BinaryOp::And,
+						lhs,
+						rhs: compare,
+					},
+					mir::ValueType::I32,
+				),
+			});
+		}
+		Ok(test)
 	}
 
 	/// The actions that bind a pattern's names, in pattern order. Shared by

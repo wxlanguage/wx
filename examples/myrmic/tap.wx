@@ -1,0 +1,159 @@
+// Signal Layer tap discovery and reading (`tap` namespace) plus WireType FNV-1a ids.
+use super::{M, host};
+use super::host::{Option, OutBuf, Result, Status};
+pub use super::host::{TapHandle, TapKind};
+use super::postcard::Decoder;
+
+/// 32-bit FNV-1a hash matching `signal_layer_types::fnv1a_32` for `WireType::TYPE_ID`.
+pub func fnv1a_32(bytes: M::&[u8]) -> u32 {
+    loop (i: u32 = 0, hash: u32 = 0x811c_9dc5) {
+        if (i == bytes.len()) { break hash };
+        local next = (hash ^ transmute::<u8, u32>(bytes[i])) * 0x0100_0193;
+        continue (i + 1, next);
+    }
+}
+
+/// A retained tap reading: borrowed payload slice plus host timestamp (ms since boot).
+pub struct RetainedSample(pub payload: M::&[u8], pub timestamp_ms: u64);
+
+/// Entry returned by `list_entry`.
+pub struct ListEntry(pub name: M::&[u8], pub kind: TapKind);
+
+/// Resolved Signal Layer tap handle paired with its declared `WireType::TYPE_ID`.
+pub struct Tap(handle: TapHandle, type_id: u32);
+
+impl Tap {
+    /// Resolves `name` to a `Tap`, using `id_slot` to receive its wire type id.
+    /// Returns `Ok(Option::none)` if `name` is not registered.
+    pub func resolve(name: M::&[u8], id_slot: M::*u32) -> Result<Option<Self>> {
+        local zero = Self{ handle: TapHandle(0), type_id: 0 };
+        local resolved = host::tap::tap_resolve(name).into_result();
+        if (resolved.is_err()) {
+            return Result::err(resolved.status(), Option::none(zero))
+        }
+        local opt = resolved.unwrap();
+        if (opt.is_none()) { return Result::ok(Option::none(zero)) };
+        local handle = opt.unwrap();
+        local status = host::tap::tap_type_id(handle, OutBuf::new(id_slot));
+        if (status.is_err()) { return Result::err(status, Option::none(zero)) };
+        Result::ok(Option::some(Self{ handle, type_id: id_slot.* }))
+    }
+
+    pub func raw_handle(self: Self) -> TapHandle {
+        self.handle
+    }
+
+    /// Declared wire type id (`fnv1a_32` of the canonical pipeline YAML type name).
+    pub func wire_type_id(self: Self) -> u32 {
+        self.type_id
+    }
+
+    /// Reads the latest retained sample into `buf`, writing the host timestamp
+    /// (ms since boot) into `ts_slot`.
+    /// Returns `Ok(Option::none)` when no value has been stored yet.
+    pub func read_retained(
+        self: Self,
+        buf: M::*[u8],
+        ts_slot: M::*u64,
+    ) -> Result<Option<RetainedSample>> {
+        local empty = RetainedSample{ payload: "", timestamp_ms: 0 };
+        local res = host::tap::tap_read_retained(
+            self.handle,
+            buf,
+            OutBuf::new(ts_slot),
+        )
+            .into_result();
+        if (res.is_err()) {
+            local status = if (res.status() == Status::EINVAL) {
+                Status::ENOMEM
+            } else {
+                res.status()
+            };
+            return Result::err(status, Option::none(empty))
+        }
+        local opt = res.unwrap();
+        if (opt.is_none()) { return Result::ok(Option::none(empty)) };
+        local len = opt.unwrap();
+        if (len > buf.len()) {
+            return Result::err(Status::GENERIC_ERROR, Option::none(empty))
+        }
+        Result::ok(Option::some(RetainedSample{
+            payload: buf.subslice(0, len),
+            timestamp_ms: ts_slot.*,
+        }))
+    }
+
+    /// Reads a retained `f32` value, verifying `wire_type_id == fnv1a_32("f32")`.
+    /// `buf` must hold at least 4 bytes.
+    pub func read_f32(
+        self: Self,
+        buf: M::*[u8],
+        ts_slot: M::*u64,
+    ) -> Result<Option<f32>> {
+        if (self.type_id != fnv1a_32("f32")) {
+            return Result::err(Status::TYPE_MISMATCH, Option::none(0.0))
+        }
+        local sample = self.read_retained(buf, ts_slot);
+        if (sample.is_err()) {
+            return Result::err(sample.status(), Option::none(0.0))
+        }
+        local opt = sample.unwrap();
+        if (opt.is_none()) { return Result::ok(Option::none(0.0)) };
+        local dec = Decoder::new(opt.unwrap().payload).read_f32();
+        if (dec.is_err() || !dec.next.is_eof()) {
+            return Result::err(Status::ERR_SERIALISATION, Option::none(0.0))
+        }
+        Result::ok(Option::some(dec.value))
+    }
+
+    /// Takes the next pending event into `buf`.
+    /// Returns `Ok(Option::none)` when the queue is empty.
+    pub func take_event(self: Self, buf: M::*[u8]) -> Result<Option<M::&[u8]>> {
+        local res = host::tap::tap_take_event(self.handle, buf).into_result();
+        if (res.is_err()) {
+            local status = if (res.status() == Status::EINVAL) {
+                Status::ENOMEM
+            } else {
+                res.status()
+            };
+            return Result::err(status, Option::none(""))
+        }
+        local opt = res.unwrap();
+        if (opt.is_none()) { return Result::ok(Option::none("")) };
+        local len = opt.unwrap();
+        if (len > buf.len()) {
+            return Result::err(Status::GENERIC_ERROR, Option::none(""))
+        }
+        Result::ok(Option::some(buf.subslice(0, len)))
+    }
+}
+
+/// Returns the number of registered taps.
+pub func list_len() -> Result<u32> {
+    host::tap::tap_list_len().into_result()
+}
+
+/// Reads the name and kind of the tap at `index`.
+/// Returns `Ok(Option::none)` if `index` is out of bounds.
+pub func list_entry(
+    index: u32,
+    name_buf: M::*[u8],
+    kind_slot: M::*TapKind,
+) -> Result<Option<ListEntry>> {
+    local empty = ListEntry{ name: "", kind: TapKind::RETAINED };
+    local res = host::tap::tap_list_entry(
+        index,
+        name_buf,
+        OutBuf::new(kind_slot),
+    )
+        .into_result();
+    if (res.is_err()) { return Result::err(res.status(), Option::none(empty)) };
+    local opt = res.unwrap();
+    if (opt.is_none()) { return Result::ok(Option::none(empty)) };
+    local len = opt.unwrap();
+    local clamped = if (len > name_buf.len()) { name_buf.len() } else { len };
+    Result::ok(Option::some(ListEntry{
+        name: name_buf.subslice(0, clamped),
+        kind: kind_slot.*,
+    }))
+}

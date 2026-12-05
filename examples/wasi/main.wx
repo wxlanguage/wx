@@ -1,44 +1,18 @@
-// A typed layer over WASI Preview 1.
+// Allocation-free, typed WASI Preview 1 operations over application-owned memory.
 //
-// What belongs here is what WASI is: descriptors, error codes, and the calls
-// that cross to the host. Everything else is a package of its own: `fmt`
-// turns numbers into text and `slices` cuts slices, and neither knows about
-// WASI.
+//   package "wasi" as wasi { M = heap }
 //
-// WASI Preview 1 has a single memory and the host reads and writes it through
-// raw addresses, so the memory belongs here with the imports: `heap` is the
-// memory every pointer below points into. A program that uses this package
-// exports it (`use wasi::heap;`, then `heap as "memory"`).
-//
-// A call passes the host a few cells of memory (a list of buffers, a count).
-// WX has no addressable locals, so they come from an `Arena`: a call takes
-// them, calls the host and gives them back, so nothing accumulates. The
-// caller owns every buffer, and nothing is kept between calls.
-//
-// A call that can fail comes in two forms. `try_write` returns the `Errno`,
-// for a program that handles it; `write` ends the program with it as the exit
-// status, for a command that has nothing better to do.
-package "alloc" as alloc;
+// The application exports M as "memory" for the host. It chooses the allocator,
+// storage regions and lifetimes. Operations never allocate or retain buffers;
+// only explicitly requested new_in conveniences allocate their scratch cells.
+// `raw` is the unchecked ABI escape hatch, not the everyday interface.
+pub mod raw;
 package "slices" as slices;
 
-// A program's static data may be empty, which would give a memory of no
-// pages, and the allocator places its state in the memory it manages.
-#[memory_limits{ min_pages: 1 }]
-pub memory heap: u32;
+/// Preview 1 uses 32-bit addresses.
+pub package type M: Memory where { Size = u32 };
 
-/// The allocator of `heap`, which the calls below take their cells from.
-pub type Arena = alloc::BumpAllocator<heap>;
-
-/// The arena of `heap`: placed after the static data on first use, and the
-/// same one on every later call.
-pub func arena() -> heap::*Arena {
-    Arena::bootstrap(heap)
-}
-
-/// A WASI error code. The host may return any `u16`, so this is a struct
-/// holding the number, not an enum, and a `match` on an `Errno` needs a
-/// catch-all arm. The codes a stream program can meet are named; the full
-/// list is in `examples/wasi_preview1_port`.
+/// WASI can return any u16, including errors not named here.
 pub struct Errno(pub code: u16);
 
 impl Errno {
@@ -50,50 +24,73 @@ impl Errno {
     pub const IO: Self = Self(29);
     pub const PIPE: Self = Self(64);
 
-    /// Ends the program, with the code as its exit status, unless this is
-    /// `SUCCESS`.
+    /// Explicit command-line policy: terminate on error.
     pub func or_exit(self: Self) {
-        match (self) {
-            Errno::SUCCESS => (),
-            Errno(code) => sys::proc_exit(transmute(code)),
-        }
+        if (self != Self::SUCCESS) { exit(transmute(self.code)) };
     }
 }
 
-impl PartialEq for Errno {
-    #[inline]
-    func eq(self: Self, other: Self) -> Bool {
-        local Errno(a) = self;
-        local Errno(b) = other;
-        a == b
+impl Eq for Errno;
+
+/// A checked operation result. WX does not yet have payload-carrying enums.
+/// The payload is private: extraction checks success, rather than exposing a
+/// meaningless value alongside an error. Operations themselves never exit.
+pub struct Result<T: StackValue>(error: Errno, value: T);
+
+impl<T: StackValue> Result<T> {
+    pub func error(self: Self) -> Errno {
+        self.error
+    }
+
+    /// Traps on error. Use error() first when handling failure.
+    pub func unwrap(self: Self) -> T {
+        if (self.error != Errno::SUCCESS) { trap() };
+        self.value
+    }
+
+    /// Explicit command-line policy: terminate with the errno on failure.
+    pub func or_exit(self: Self) -> T {
+        self.error.or_exit();
+        self.value
     }
 }
 
-impl Eq for Errno {}
+/// Non-owning access to a descriptor, not ownership of an open file.
+/// Copying this value does not duplicate the host descriptor. It must remain
+/// open throughout every call; another alias must not close or renumber it.
+/// There is deliberately no automatic close or pretend linear ownership.
+pub struct Fd(raw: u32);
 
-/// A file descriptor. The three every program starts with are named; the host
-/// hands out others (from `path_open`, say), so this is a struct holding the
-/// number, not an enum.
-pub struct Fd(pub raw: u32);
+/// Reusable addressable ABI cells, not a buffer owner or allocator.
+/// Self::new_in() places the cells in a caller-selected allocator. Self::new()
+/// instead borrows cells supplied by the application, including static storage.
+///
+/// The workspace borrows its cells for its lifetime; each operation reborrows
+/// them exclusively for the duration of the call. Do not copy/use an alias
+/// concurrently or reentrantly. WX cannot yet enforce these borrowing rules;
+/// passing Self by value is not a transfer of ownership. No buffer pointer is
+/// retained after the call, and returned views never borrow the scratch.
+pub struct IoScratch(iovec: M::*raw::Iovec, count: M::*u32);
 
-import "wasi_snapshot_preview1" as sys {
-    use super::*;
-    func fd_read(
-        fd: Fd,
-        io_vecs: heap::&[heap::*[u8]],
-        bytes_read: heap::*u32,
-    ) -> Errno;
-    func fd_write(
-        fd: Fd,
-        io_vecs: heap::&[heap::&[u8]],
-        bytes_written: heap::*u32,
-    ) -> Errno;
-    // The host writes through `argv` and `argv_buf`, and the arguments are
-    // read from the text alone, so they are given as the first element of the
-    // slices that hold them (a slice has a length too, which is not passed).
-    func args_sizes_get(argc: heap::*u32, argv_buf_size: heap::*u32) -> Errno;
-    func args_get(argv: heap::&heap::&u8, argv_buf: heap::&u8) -> Errno;
-    func proc_exit(code: u32) -> !;
+impl IoScratch {
+    /// Both cells must be valid, disjoint and exclusively borrowed for the
+    /// lifetime of this workspace. They must not overlap any I/O buffer.
+    pub func new(iovec: M::*raw::Iovec, count: M::*u32) -> Self {
+        Self{ iovec, count }
+    }
+
+    /// Explicit allocation convenience, with no global allocator or policy.
+    pub func new_in<A: Allocator where { Mem = M }>(allocator: M::*A) -> Self {
+        Self::new(
+            allocator.allocate_value(raw::Iovec{ address: 0, length: 0 }),
+            allocator.allocate_value::<u32>(0),
+        )
+    }
+
+    func reset(self: Self) {
+        self.iovec.* = raw::Iovec{ address: 0, length: 0 };
+        self.count.* = 0;
+    }
 }
 
 impl Fd {
@@ -101,113 +98,201 @@ impl Fd {
     pub const STDOUT: Self = Self(1);
     pub const STDERR: Self = Self(2);
 
-    /// The descriptor the host numbered `raw`.
-    pub func from_raw(raw: u32) -> Self {
+    /// Escape hatch: the caller establishes validity and keeps the descriptor
+    /// open. This neither adopts ownership nor duplicates the descriptor.
+    pub func from_raw_unchecked(raw: u32) -> Self {
         Self(raw)
     }
 
-    /// Writes all of `bytes`, retrying after a partial write.
-    pub func try_write(
+    pub func as_raw(self: Self) -> u32 {
+        self.raw
+    }
+
+    /// Performs one write, returning its byte count, including partial writes.
+    /// Borrows bytes readonly and scratch exclusively, only during this call.
+    pub func write(
         self: Self,
-        arena: heap::*Arena,
-        bytes: heap::&[u8],
-    ) -> Errno {
-        local mark = arena.mark();
-        local io_vecs = arena.allocate_slice_uninit::<heap::&[u8]>(1);
-        local count = arena.allocate_value::<u32>(0);
-        local error = loop (rest = bytes) {
-            if (rest.len() == 0) { break Errno::SUCCESS };
-            io_vecs[0] = rest;
-            local error = sys::fd_write(self, io_vecs, count);
-            if (error != Errno::SUCCESS) { break error };
-            continue slices::slice_at(rest, count.*, rest.len() - count.*);
+        scratch: IoScratch,
+        bytes: M::&[u8],
+    ) -> Result<u32> {
+        scratch.reset();
+        if (bytes.len() == 0) {
+            return Result{ error: Errno::SUCCESS, value: 0 }
+        }
+        scratch.iovec.* = raw::Iovec{
+            address: RawPtr::from_ref(bytes.as_ref()).addr(),
+            length: bytes.len(),
         };
-        arena.release(mark);
-        error
+        local error = raw::fd_write(self.raw, scratch.iovec, 1, scratch.count);
+        // Never read a host output cell on failure.
+        local count = if (error == Errno::SUCCESS) {
+            scratch.count.*
+        } else {
+            0
+        };
+        scratch.reset();
+        if (count > bytes.len()) {
+            return Result{ error: Errno::IO, value: 0 }
+        }
+        Result{ error, value: count }
     }
 
-    pub func write(self: Self, arena: heap::*Arena, bytes: heap::&[u8]) {
-        self.try_write(arena, bytes).or_exit();
+    /// Retries partial writes and interrupted calls. A successful zero-byte
+    /// write on nonempty input is IO, not an infinite loop. On failure a prefix
+    /// may already have been written; AGAIN is returned without busy-waiting.
+    pub func write_all(
+        self: Self,
+        scratch: IoScratch,
+        bytes: M::&[u8],
+    ) -> Errno {
+        loop (rest = bytes) {
+            if (rest.len() == 0) { return Errno::SUCCESS };
+            local result = self.write(scratch, rest);
+            local error = result.error();
+            if (error == Errno::INTR) { continue rest };
+            if (error != Errno::SUCCESS) { return error };
+            local count = result.unwrap();
+            if (count == 0) { return Errno::IO };
+            continue slices::slice_at(rest, count, rest.len() - count);
+        }
     }
 
-    /// Reads into `buffer` and returns the bytes read, a view of its start.
-    /// An empty view with `Success` means end of input. An empty `buffer` is
-    /// `Inval`.
-    pub func try_read(self: Self, arena: heap::*Arena, buffer: heap::*[u8]) -> (
-        Errno,
-        heap::&[u8],
-    ) {
-        if (buffer.len() == 0) { return (Errno::INVAL, "") };
-        local mark = arena.mark();
-        local io_vecs = arena.allocate_slice_uninit::<heap::*[u8]>(1);
-        local count = arena.allocate_value::<u32>(0);
-        io_vecs[0] = buffer;
-        local error = sys::fd_read(self, io_vecs, count);
-        local read = count.*;
-        arena.release(mark);
-        if (error != Errno::SUCCESS) { return (error, "") };
-        (Errno::SUCCESS, slices::slice_at(buffer, 0, read))
-    }
-
+    /// Performs one read. Returns only the initialized prefix, as a readonly
+    /// view borrowing buffer (not scratch). No mutable alias to buffer may be
+    /// used while this view is live. An empty buffer succeeds without a host
+    /// call; an empty result from a nonempty buffer means EOF.
     pub func read(
         self: Self,
-        arena: heap::*Arena,
-        buffer: heap::*[u8],
-    ) -> heap::&[u8] {
-        local (error, bytes) = self.try_read(arena, buffer);
-        error.or_exit();
-        bytes
-    }
-}
-
-/// Prints `message` and a newline to standard error, then ends the program
-/// with status 1. A failure to print is not reported: there is nowhere left
-/// to report it.
-pub func panic(arena: heap::*Arena, message: heap::&[u8]) -> ! {
-    _ = Fd::STDERR.try_write(arena, message);
-    _ = Fd::STDERR.try_write(arena, "\n");
-    sys::proc_exit(1)
-}
-
-/// Ends the program with `code` as its exit status.
-pub func exit(code: u32) -> ! {
-    sys::proc_exit(code)
-}
-
-/// The program's arguments, the first being its name. They are placed in
-/// `arena` and kept, so the views are valid for the life of the program.
-pub func try_args(arena: heap::*Arena) -> (Errno, heap::&[heap::&[u8]]) {
-    // Only the sizes need freeing: the arguments stay.
-    local mark = arena.mark();
-    local count = arena.allocate_value::<u32>(0);
-    local size = arena.allocate_value::<u32>(0);
-    local mut error = sys::args_sizes_get(count, size);
-    local total = count.*;
-    local text_size = size.*;
-    arena.release(mark);
-    if (error != Errno::SUCCESS || total == 0) { return (error, []) };
-
-    // The host also fills in a pointer to each argument. They are not needed:
-    // the arguments follow one another in the text, each ending in a NUL.
-    local pointers = arena.allocate_slice_uninit::<heap::&u8>(total);
-    local text = arena.allocate_slice_uninit::<u8>(text_size);
-    error = sys::args_get(pointers[0].&, text[0].&);
-    if (error != Errno::SUCCESS) { return (error, []) };
-    local arguments = arena.allocate_slice_uninit::<heap::&[u8]>(total);
-
-    loop (next: u32 = 0, start: u32 = 0, at: u32 = 0) {
-        if (at == text.len()) { break };
-        if (text[at] == '\0') {
-            arguments[next] = slices::slice_at(text, start, at - start);
-            continue (next + 1, at + 1, at + 1);
+        scratch: IoScratch,
+        buffer: M::*[u8],
+    ) -> Result<M::&[u8]> {
+        scratch.reset();
+        if (buffer.len() == 0) {
+            return Result{ error: Errno::SUCCESS, value: "" }
         }
-        (next, start, at + 1)
+        scratch.iovec.* = raw::Iovec{
+            address: RawPtr::from_ref(buffer.as_ref()).addr(),
+            length: buffer.len(),
+        };
+        local error = raw::fd_read(self.raw, scratch.iovec, 1, scratch.count);
+        local count = if (error == Errno::SUCCESS) {
+            scratch.count.*
+        } else {
+            0
+        };
+        scratch.reset();
+        if (error != Errno::SUCCESS) { return Result{ error, value: "" } };
+        if (count > buffer.len()) {
+            return Result{ error: Errno::IO, value: "" }
+        }
+        Result{ error, value: slices::slice_at(buffer, 0, count) }
     }
-    (Errno::SUCCESS, arguments)
 }
 
-pub func args(arena: heap::*Arena) -> heap::&[heap::&[u8]] {
-    local (error, arguments) = try_args(arena);
-    error.or_exit();
-    arguments
+/// Sizes reported by the host; storage is still chosen by the application.
+pub struct ArgSizes(pub count: u32, pub text_bytes: u32);
+
+/// Addressable size-query cells. Exclusively borrowed during each operation.
+/// Contains no pointers into argument storage.
+pub struct ArgsScratch(count: M::*u32, text_bytes: M::*u32);
+
+impl ArgsScratch {
+    /// The two cells must be valid, disjoint and exclusively borrowed for the
+    /// workspace's lifetime. They must not overlap argument storage.
+    pub func new(count: M::*u32, text_bytes: M::*u32) -> Self {
+        Self{ count, text_bytes }
+    }
+
+    pub func new_in<A: Allocator where { Mem = M }>(allocator: M::*A) -> Self {
+        Self::new(
+            allocator.allocate_value::<u32>(0),
+            allocator.allocate_value::<u32>(0),
+        )
+    }
+
+    pub func sizes(self: Self) -> Result<ArgSizes> {
+        self.count.* = 0;
+        self.text_bytes.* = 0;
+        local error = raw::args_sizes_get(self.count, self.text_bytes);
+        if (error != Errno::SUCCESS) {
+            return Result{ error, value: ArgSizes{ count: 0, text_bytes: 0 } }
+        }
+        Result{
+            error,
+            value: ArgSizes{
+                count: self.count.*,
+                text_bytes: self.text_bytes.*,
+            },
+        }
+    }
+
+    /// Fills caller-owned storage, checking capacities before calling args_get.
+    /// Sizes are queried again rather than trusting a possibly stale size token.
+    ///
+    /// All writable regions (including self's cells) must be disjoint during this call.
+    /// The returned outer view borrows views; its strings borrow text. Neither
+    /// region may be mutated/released while the result is in use. pointers and
+    /// self's cells are temporary scratch and may be reused after returning.
+    /// On failure storage contents are unspecified and no argument view is returned.
+    pub func read(
+        self: Self,
+        pointers: M::*[u32],
+        text: M::*[u8],
+        views: M::*[M::&[u8]],
+    ) -> Result<M::&[M::&[u8]]> {
+        local sizes = self.sizes();
+        if (sizes.error() != Errno::SUCCESS) {
+            return Result{ error: sizes.error(), value: [] }
+        }
+        local required = sizes.unwrap();
+        if (pointers.len() < required.count
+            || views.len() < required.count
+            || text.len() < required.text_bytes) {
+            return Result{ error: Errno::INVAL, value: [] }
+        }
+        if (required.count == 0) {
+            return Result{ error: Errno::SUCCESS, value: [] }
+        }
+        if (required.text_bytes == 0) {
+            return Result{ error: Errno::IO, value: [] }
+        }
+        local error =
+            raw::args_get(slice_start_mut(pointers), slice_start_mut(text));
+        if (error != Errno::SUCCESS) { return Result{ error, value: [] } };
+        local base = RawPtr::from_ref(text.as_ref()).addr();
+        loop (i: u32 = 0) {
+            if (i == required.count) { break };
+            local address = pointers[i];
+            if (address < base || address - base >= required.text_bytes) {
+                return Result{ error: Errno::IO, value: [] }
+            }
+            local start = address - base;
+            local end = loop (at = start) {
+                if (at == required.text_bytes) {
+                    return Result{ error: Errno::IO, value: [] }
+                }
+                if (text[at] == '\0') { break at };
+                continue at + 1;
+            };
+            views[i] = slices::slice_at(text, start, end - start);
+            continue i + 1;
+        }
+        Result{
+            error: Errno::SUCCESS,
+            value: slice_from_parts(views.as_ref(), required.count),
+        }
+    }
+}
+
+/// Explicit process termination; ordinary I/O operations never call this.
+pub func exit(code: u32) -> ! {
+    raw::proc_exit(code)
+}
+
+// WX currently exposes only Slice::as_ref, even for a mutable slice. This raw
+// projection is restricted to an already-writable slice, never an arbitrary
+// readonly reference. With borrowing it must preserve that slice's exclusive
+// borrow; replace with the typed mutable-slice projection when available.
+func slice_start_mut<T: Sized>(slice: M::*[T]) -> M::*T {
+    RawPtr::from_ref(slice.as_ref()).as_ptr()
 }

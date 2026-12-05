@@ -4,18 +4,16 @@
 //! exists, so its obligations are decided after every constant body is built;
 //! a function's or global's are decided right after it is built.
 
-use codespan_reporting::diagnostic::Diagnostic;
-
 use super::{BodyContext, StaticTarget, TypeEquality};
 use crate::diagnostics::DiagnosticCode;
 use crate::tir::body::{ExprIdx, ExprKind, ExprObligation, Obligations};
 use crate::tir::decls::ConstIdx;
 use crate::tir::literals::{
-	CharMiss, ConcreteType, FloatMiss, IntegerMiss, UntypedValue,
+	ExactValue, RepresentMiss, Represented, UntypedValue,
 };
 use crate::tir::numbers::DecimalFloat;
-use crate::tir::solver::{NormalizationDepth, RewriteFlags};
-use crate::tir::types::{Type, TypeIndex};
+use crate::tir::solver::RewriteMode;
+use crate::tir::types::TypeIndex;
 
 impl BodyContext<'_> {
 	/// Decides what building the body left open, once every constant body is
@@ -51,7 +49,8 @@ impl BodyContext<'_> {
 	fn decide_equal(&mut self, expr: ExprIdx, expected: TypeIndex) {
 		let actual = self.body.ty(expr);
 		let span = self.body.span(expr);
-		match self.equality(expected, actual, RewriteFlags::ALL, span) {
+		match self.equality(expected, actual, RewriteMode::TypesAndValues, span)
+		{
 			Ok(TypeEquality::Equal) => {}
 			Ok(_) => self.report_mismatch(expr, expected),
 			Err(()) => self.body.set_ty(expr, TypeIndex::ERROR),
@@ -75,72 +74,17 @@ impl BodyContext<'_> {
 			UntypedValue::Abstract | UntypedValue::Failed => return,
 		};
 		let kind = self.sema.constants[usize::from(constant)].ty;
-		let name = self.sema.decls.name(constant).inner;
-		let name = self.strings.resolve(name).unwrap().to_owned();
-		let at = self.source_span(expr);
-		for concrete in
-			self.sema.concrete_types(self.scope.assumption_env, target)
-		{
-			let held = if kind == TypeIndex::CONST_CHAR {
-				u32::try_from(value)
-					.map_err(|_| CharMiss::OutOfRange)
-					.and_then(|code_point| concrete.holds_char(code_point))
-					.map_err(|miss| match miss {
-						CharMiss::OutOfRange => IntegerMiss::OutOfRange,
-						CharMiss::WrongKind => IntegerMiss::WrongKind,
-					})
-			} else {
-				concrete.holds_integer(value)
-			};
-			let Err(miss) = held else {
-				continue;
-			};
-			let ty =
-				self.sema.type_formatter(self.strings).display_type(target);
-			let diagnostic = match (concrete, miss) {
-				(ConcreteType::Member(typeset, member), _) => {
-					self.sema.report_typeset_member(
-						self.strings,
-						format_args!("constant `{name}`"),
-						typeset,
-						member,
-						at,
-					)
+		let value = match kind {
+			TypeIndex::CONST_CHAR => {
+				match u32::try_from(value).ok().and_then(char::from_u32) {
+					Some(value) => ExactValue::Char(value),
+					// Reported where the constant is.
+					None => return,
 				}
-				(ConcreteType::Target(_), IntegerMiss::OutOfRange) => {
-					Diagnostic::error()
-						.with_code(
-							DiagnosticCode::IntegerLiteralOutOfRange.code(),
-						)
-						.with_message(format!(
-							"constant `{name}` cannot be represented as `{ty}`"
-						))
-						.with_label(at.primary_label().with_message(format!(
-							"its value `{value}` is out of range for `{ty}`"
-						)))
-				}
-				(ConcreteType::Target(_), IntegerMiss::Inexact) => {
-					Diagnostic::error()
-						.with_code(
-							DiagnosticCode::IntegerLiteralNotRepresentable
-								.code(),
-						)
-						.with_message(format!(
-							"constant `{name}` cannot be represented exactly \
-							 as `{ty}`"
-						))
-						.with_label(
-							at.primary_label().with_message(format!(
-								"its value is `{value}`"
-							)),
-						)
-				}
-				(ConcreteType::Target(_), IntegerMiss::WrongKind) => {
-					self.report_unable_to_coerce(expr, target)
-				}
-			};
-			return self.reject(expr, diagnostic);
-		}
+			}
+			_ => ExactValue::Integer(value),
+		};
+		self.check_constant_value(expr, target, constant, value);
 	}
 
 	fn decide_float_representable(
@@ -150,61 +94,46 @@ impl BodyContext<'_> {
 		constant: ConstIdx,
 		value: DecimalFloat,
 	) {
-		let name = self
-			.strings
-			.resolve(self.sema.decls.name(constant).inner)
-			.unwrap()
-			.to_owned();
+		self.check_constant_value(
+			expr,
+			target,
+			constant,
+			ExactValue::Float(value),
+		);
+	}
+
+	/// Whether the untyped `constant` that `expr` names, of `value`, is
+	/// representable as `target`; when not, reports it and leaves `expr` at
+	/// `ERROR`.
+	fn check_constant_value(
+		&mut self,
+		expr: ExprIdx,
+		target: TypeIndex,
+		constant: ConstIdx,
+		value: ExactValue,
+	) {
+		let name = self.sema.decls.name(constant).inner;
+		let name = self.strings.resolve(name).unwrap();
 		let at = self.source_span(expr);
-		for concrete in
-			self.sema.concrete_types(self.scope.assumption_env, target)
-		{
-			let Err(miss) = self.sema.read_float_literal(value, concrete)
-			else {
-				continue;
-			};
-			let ty = self
-				.sema
-				.type_formatter(self.strings)
-				.display_type(concrete.ty());
-			let diagnostic = match miss {
-				FloatMiss::TooLarge | FloatMiss::TooSmall => {
-					let (code, description) = match miss {
-						FloatMiss::TooLarge => {
-							(DiagnosticCode::FloatLiteralOverflow, "large")
-						}
-						FloatMiss::TooSmall => {
-							(DiagnosticCode::FloatLiteralUnderflow, "small")
-						}
-						FloatMiss::WrongKind => unreachable!(),
-					};
-					Diagnostic::error()
-						.with_code(code.code())
-						.with_message(format!(
-							"constant `{name}` is too {description} to represent in `{ty}`"
-						))
-						.with_label(at.primary_label().with_message(format!(
-							"its value is `{}`",
-							self.sema.numbers.decimal_text(value)
-						)))
-				}
-				FloatMiss::WrongKind => match concrete {
-					ConcreteType::Target(_) => {
-						self.report_unable_to_coerce(expr, target)
-					}
-					ConcreteType::Member(typeset, member) => {
-						self.sema.report_typeset_member(
-							self.strings,
-							format_args!("constant `{name}`"),
-							typeset,
-							member,
-							at,
-						)
-					}
-				},
-			};
-			return self.reject(expr, diagnostic);
-		}
+		let diagnostic = match self.sema.check_representable(
+			self.strings,
+			self.assumption_env,
+			target,
+			value,
+			Represented::Named(name),
+			at,
+		) {
+			Ok(()) => return,
+			Err(RepresentMiss::Report(diagnostic)) => diagnostic,
+			// `expr` has `target` as its type already: the constant's own is
+			// its kind.
+			Err(RepresentMiss::WrongKind) => self.report_type_mismatch(
+				target,
+				self.sema.constants[usize::from(constant)].ty,
+				expr,
+			),
+		};
+		self.reject(expr, diagnostic);
 	}
 
 	/// The constant an untyped `expr` names, and its value. `None` when it has
@@ -224,7 +153,7 @@ impl BodyContext<'_> {
 			} => (constant, self.sema.generic_args.types(type_args).to_vec()),
 			_ => unreachable!("only a constant's representability is decided"),
 		};
-		let env = self.scope.assumption_env;
+		let env = self.assumption_env;
 		match self
 			.sema
 			.untyped_value(self.strings, env, constant, &args)
@@ -277,29 +206,12 @@ impl BodyContext<'_> {
 		else {
 			unreachable!("a literal with a length becomes an array")
 		};
-		let scope = self.scope.assumption_env;
-		let target_now = self.sema.normalize(
-			self.strings,
-			scope,
-			target_length,
-			NormalizationDepth::Deep,
-			RewriteFlags::ALL,
-		);
-		let length_now = self.sema.normalize(
-			self.strings,
-			scope,
-			length,
-			NormalizationDepth::Deep,
-			RewriteFlags::ALL,
-		);
-		let (expected, actual) = match (target_now, length_now) {
-			(Ok(expected), Ok(actual)) => (expected, actual),
-			// Reported where the constant is.
-			_ => return,
-		};
-		let (Type::Value { bits }, Type::Value { bits: length }) = (
-			*self.sema.types.resolve(expected),
-			*self.sema.types.resolve(actual),
+		let scope = self.assumption_env;
+		// A length that is negative, not an integer, or not known here was
+		// reported where it is written, or is checked per instance.
+		let (Some(bits), Some(length)) = (
+			self.sema.known_length(self.strings, scope, target_length),
+			self.sema.known_length(self.strings, scope, length),
 		) else {
 			return;
 		};

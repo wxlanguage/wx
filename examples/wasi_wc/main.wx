@@ -2,26 +2,34 @@
 //
 // A line is a byte 10. A word is a maximal run of bytes that are not ASCII
 // whitespace (9 to 13 and 32). There is no Unicode handling.
-package "wasi" as wasi;
+package "wasi" as wasi { M = heap }
+
 package "fmt" as fmt;
-use wasi::{Fd, heap};
+use wasi::Fd;
+package "alloc" as alloc;
+
+#[memory_limits{ min_pages: 1 }]
+memory heap: u32;
 
 func is_space(byte: u8) -> Bool {
     byte == ' ' || (byte >= '\t' && byte <= '\r')
 }
 
 func print(
-    arena: heap::*wasi::Arena,
+    scratch: wasi::IoScratch,
     digits: heap::*[u8],
     value: u32,
     separator: heap::&[u8],
 ) {
-    Fd::STDOUT.write(arena, fmt::decimal::<heap>(digits, value));
-    Fd::STDOUT.write(arena, separator);
+    Fd::STDOUT
+        .write_all(scratch, fmt::decimal::<heap>(digits, value))
+        .or_exit();
+    Fd::STDOUT.write_all(scratch, separator).or_exit();
 }
 
 func main() {
-    local arena = wasi::arena();
+    local arena = alloc::BumpAllocator::<heap>::bootstrap(heap);
+    local scratch = wasi::IoScratch::new_in(arena);
     local buffer = arena.allocate_slice_uninit::<u8>(4096);
     local digits = arena.allocate_slice_uninit::<u8>(fmt::DECIMAL_LEN);
     // `in_word`: whether the previous byte, in this chunk or an earlier one,
@@ -32,7 +40,7 @@ func main() {
         bytes: u32 = 0,
         in_word = False,
     ) {
-        local chunk = Fd::STDIN.read(arena, buffer);
+        local chunk = Fd::STDIN.read(scratch, buffer).or_exit();
         if (chunk.len() == 0) { break (lines, words, bytes) };
         local (lines, words, in_word) = loop (
             i: u32 = 0,
@@ -48,9 +56,9 @@ func main() {
         };
         (lines, words, bytes + chunk.len(), in_word)
     };
-    print(arena, digits, lines, " ");
-    print(arena, digits, words, " ");
-    print(arena, digits, bytes, "\n");
+    print(scratch, digits, lines, " ");
+    print(scratch, digits, words, " ");
+    print(scratch, digits, bytes, "\n");
 }
 
 export {

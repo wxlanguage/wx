@@ -17,18 +17,19 @@
 use codespan_reporting::diagnostic::Diagnostic;
 use string_interner::symbol::SymbolU32;
 
-use super::bounds::{AssumptionEnvIdx, BoundClauses};
-use super::decls::{AssocTypeIdx, TraitIdx};
-use super::literals::ConcreteType;
+use super::clauses::{AssumptionEnvIdx, PublishedClauses};
+use super::decls::{AliasIdx, BindingKey, ConstIdx, TraitIdx};
+use super::eval::{EvaluatedConst, ResolvedConstant};
+use super::literals::{ExactValue, RepresentMiss, Represented, UntypedValue};
 use super::members::report_type_does_not_implement_trait;
 use super::signatures::Semantics;
 use super::solver::{
-	Definition, ImplMember, NormalizationDepth, ProjectionCycle, RewriteFlags,
+	Definition, ImplMember, NormalizationDepth, ProjectionCycle, RewriteMode,
 	SolverError, Verdict,
 };
 use super::types::{
-	GenericArgs, GenericEnvIdx, GenericEnvOwner, ImplKind, Substitution, Type,
-	TypeIndex,
+	GenericArgs, GenericFrameIdx, GenericFrameOwner, ImplKind, ParamKind,
+	Substitution, Type, TypeIndex,
 };
 use crate::ast::StringInterner;
 use crate::diagnostics::{DiagnosticCode, SourceSpan};
@@ -43,13 +44,20 @@ pub(super) enum BoundRequirements {
 	/// written in the declaration, so it may name any of them. A failure is
 	/// reported where the argument its clause is about is given.
 	Frame {
-		env: GenericEnvIdx,
+		frame: GenericFrameIdx,
 		args: GenericArgs,
+	},
+	/// What a declaration claims about a type it gives, proven in `frame`'s
+	/// own env: `type X: Ord = u32;` claims `u32: Ord`. The claim is written
+	/// about the type itself, so it needs no substitution.
+	Claimed {
+		frame: GenericFrameIdx,
+		clauses: PublishedClauses,
 	},
 	/// The declared bounds of `declaration`, a member of `trait_index`, whose
 	/// `Self` is `receiver`.
 	AssociatedType {
-		declaration: AssocTypeIdx,
+		declaration: AliasIdx,
 		trait_index: TraitIdx,
 		receiver: TypeIndex,
 		/// The value checked against them.
@@ -62,20 +70,20 @@ pub(super) enum TypeObligation {
 	/// A method receives its enclosing `Self` by value or through exactly
 	/// one pointer. Compare after signatures exist so aliases and associated
 	/// types have their meaning, rather than inspecting the written syntax.
-	CheckReceiverType {
-		frame: GenericEnvIdx,
+	ReceiverType {
+		frame: GenericFrameIdx,
 		ty: TypeIndex,
 		self_type: TypeIndex,
 		reference: SourceSpan,
 	},
-	CheckBounds {
-		frame: GenericEnvIdx,
+	Bounds {
+		frame: GenericFrameIdx,
 		requirements: BoundRequirements,
 		reference: SourceSpan,
-		owner: GenericEnvOwner,
+		owner: GenericFrameOwner,
 	},
-	CheckTraitMembership {
-		frame: GenericEnvIdx,
+	TraitMembership {
+		frame: GenericFrameIdx,
 		subject: TypeIndex,
 		required: TraitIdx,
 		reference: SourceSpan,
@@ -83,80 +91,75 @@ pub(super) enum TypeObligation {
 	/// A written type is normalized once, so a cycle or an exhausted budget
 	/// inside it is found even if nothing ever reads the type. The result is
 	/// discarded: the stored type stays as written.
-	CheckWellFormed {
-		frame: GenericEnvIdx,
+	WellFormed {
+		frame: GenericFrameIdx,
 		ty: TypeIndex,
 		reference: SourceSpan,
 	},
 	/// An impl member's value (its own, or the trait default it inherits) has a
-	/// meaning. Unlike `CheckWellFormed`, the judgement is the solver's, made
+	/// meaning. Unlike `TypeObligation::WellFormed`, the judgement is the solver's, made
 	/// once whoever asks first (`Verdict`); this check reports the failure
 	/// the member owns, so a loop through definitions is reported once, where
 	/// it is defined, and readers of a poisoned value stay silent. `reference`
 	/// is the written value, or the impl's target for an inherited default.
-	CheckAssocValue {
+	AssocValue {
 		member: ImplMember,
 		reference: SourceSpan,
 	},
 	/// A generic impl's requirements have a meaning: proving them for its own
 	/// parameters in its own scope does not need the impl itself. Like
-	/// `CheckAssocValue`, the judgement is the solver's, made once whoever
+	/// `TypeObligation::AssocValue`, the judgement is the solver's, made once whoever
 	/// asks first; this check reports a loop the impl owns, once, at the bound
 	/// it closed in, and every selection of the impl stays silent.
 	/// `reference` is the impl's target, for a judgement that ran out of
 	/// budget.
-	CheckImplRequirements {
+	ImplRequirements {
 		impl_kind: ImplKind,
 		reference: SourceSpan,
 	},
-	/// A constant written in a type is representable as its type `ty`, as
-	/// written: an array's length as its memory's `Size`. An abstract type is
-	/// any member of the typesets its bounds name, so the value must be
-	/// representable as every one of them, and the type works with each.
-	CheckConstantRepresentable {
-		frame: GenericEnvIdx,
-		ty: TypeIndex,
-		bits: u64,
+	/// An array's `length` (a `Value`, a `ConstRef` or a constant parameter)
+	/// is a non-negative integer `size` holds: `u64` for an array in no
+	/// memory, the memory's `Size` for one a pointer holds. A length has no
+	/// type of its own: an untyped constant's value is checked, and a typed
+	/// constant's or a constant parameter's type, every value of which must
+	/// fit. An abstract `size` is every member of the typesets its bounds
+	/// name.
+	LengthFits {
+		frame: GenericFrameIdx,
+		length: TypeIndex,
+		size: TypeIndex,
 		reference: SourceSpan,
 	},
-	/// A constant named in a type (an array's length) has exactly the type its
-	/// position needs, `expected` as written: a constant of another type is a
-	/// mismatch, even one whose value would be representable. Both types are
-	/// compared normalized with every fact, so a constant either names is read;
-	/// a constant's body therefore records it for after the values exist.
-	CheckConstantType {
-		frame: GenericEnvIdx,
-		/// The `Type::ConstRef` the length names.
-		length: TypeIndex,
+	/// A named constant given for a constant parameter (a `ConstRef`, or
+	/// another constant parameter) has exactly its type `expected`: a constant of another type is a mismatch, even one whose
+	/// value would be representable; an untyped one is representable as it.
+	/// Both types are compared normalized with every fact, so a constant
+	/// either names is read; a constant's body therefore records it for after
+	/// the values exist.
+	ConstantType {
+		frame: GenericFrameIdx,
+		constant: TypeIndex,
 		expected: TypeIndex,
 		reference: SourceSpan,
 	},
 	/// A type held by value (a parameter's, a result's, a function type's
 	/// part, a local's) is a `StackValue`. A field, a tuple's element and a
 	/// type argument need nothing: their container states what it needs.
-	CheckValueType {
-		frame: GenericEnvIdx,
+	ValueType {
+		frame: GenericFrameIdx,
 		ty: TypeIndex,
 		reference: SourceSpan,
 	},
 	/// `Projection::name` was written, and the projection's declared bounds do
-	/// not name `name`. Whether its *value* has such a member depends on impls,
-	/// which construction cannot read, so the type was lowered to `ERROR` and
-	/// this decides what to say: a plain "no such member", or, when the value
-	/// does have one, that the trait must be named (with the spelling).
-	CheckProjectionMember {
-		frame: GenericEnvIdx,
+	/// not name `key`. A member is never selected through the projection's
+	/// value, so the type was lowered to `ERROR`; what its value has depends
+	/// on equalities and impls, which construction does not read, so this
+	/// decides what to say: a plain "no such member", or, when the value does
+	/// have one, how to write it.
+	ProjectionMember {
+		frame: GenericFrameIdx,
 		projection: TypeIndex,
-		name: SymbolU32,
-		reference: SourceSpan,
-	},
-	/// A trait impl function's `Self` entry, `clauses` about the impl's
-	/// target, is normalized into what the function assumes
-	/// (`normalize_self_entry`). First in the function's run, so its other
-	/// checks read the completed env; `reference` is the entry's `Self`.
-	NormalizeSelfEntry {
-		frame: GenericEnvIdx,
-		clauses: BoundClauses,
+		key: BindingKey,
 		reference: SourceSpan,
 	},
 }
@@ -209,27 +212,27 @@ impl Semantics {
 		obligation: &TypeObligation,
 	) -> Result<(), ()> {
 		match *obligation {
-			TypeObligation::CheckReceiverType {
+			TypeObligation::ReceiverType {
 				frame,
 				ty,
 				self_type,
 				reference,
 			} => {
-				let env = self.assumption_envs.of_frame(frame);
+				let env = self.normalize_env(strings, frame);
 				let normalized = (|| {
 					let ty = self.normalize(
 						strings,
 						env,
 						ty,
 						NormalizationDepth::Deep,
-						RewriteFlags::ALL,
+						RewriteMode::TypesAndValues,
 					)?;
 					let self_type = self.normalize(
 						strings,
 						env,
 						self_type,
 						NormalizationDepth::Deep,
-						RewriteFlags::ALL,
+						RewriteMode::TypesAndValues,
 					)?;
 					Ok((ty, self_type))
 				})();
@@ -261,44 +264,46 @@ impl Semantics {
 				}
 				Ok(())
 			}
-			TypeObligation::CheckBounds {
+			TypeObligation::Bounds {
 				frame,
 				requirements,
 				reference,
 				owner,
-			} => match self.check_bound_requirements(
-				strings,
-				self.assumption_envs.of_frame(frame),
-				requirements,
-				reference,
-				owner,
-			) {
-				Ok(_) => Ok(()),
-				Err(SolverError::Cycle(cycle)) => {
-					let diagnostic =
-						self.cycle_diagnostic(strings, &cycle, reference);
-					self.diagnostics.push(diagnostic);
-					Ok(())
+			} => {
+				let env = self.normalize_env(strings, frame);
+				match self.check_bound_requirements(
+					strings,
+					env,
+					requirements,
+					reference,
+					owner,
+				) {
+					Ok(_) => Ok(()),
+					Err(SolverError::Cycle(cycle)) => {
+						let diagnostic =
+							self.cycle_diagnostic(strings, &cycle, reference);
+						self.diagnostics.push(diagnostic);
+						Ok(())
+					}
+					Err(SolverError::Overflow) => {
+						self.diagnostics
+							.push(self.overflow_diagnostic(reference));
+						Ok(())
+					}
+					Err(SolverError::Poisoned) => Ok(()),
+					Err(SolverError::Pending) => Err(()),
 				}
-				Err(SolverError::Overflow) => {
-					self.diagnostics.push(self.overflow_diagnostic(reference));
-					Ok(())
-				}
-				Err(SolverError::Poisoned) => Ok(()),
-				Err(SolverError::Pending) => Err(()),
-			},
-			TypeObligation::CheckTraitMembership {
+			}
+			TypeObligation::TraitMembership {
 				frame,
 				subject,
 				required,
 				reference,
 			} => {
-				match self.find_trait_impl_query(
-					strings,
-					self.assumption_envs.of_frame(frame),
-					subject,
-					required,
-				) {
+				let env = self.normalize_env(strings, frame);
+				match self
+					.find_trait_impl_query(strings, env, subject, required)
+				{
 					Ok(Some(_)) => Ok(()),
 					Ok(None) => {
 						let diagnostic = report_type_does_not_implement_trait(
@@ -326,17 +331,18 @@ impl Semantics {
 					Err(SolverError::Pending) => Err(()),
 				}
 			}
-			TypeObligation::CheckWellFormed {
+			TypeObligation::WellFormed {
 				frame,
 				ty,
 				reference,
 			} => {
+				let env = self.normalize_env(strings, frame);
 				match self.normalize(
 					strings,
-					self.assumption_envs.of_frame(frame),
+					env,
 					ty,
 					NormalizationDepth::Deep,
-					RewriteFlags::ALL,
+					RewriteMode::TypesAndValues,
 				) {
 					Ok(_) => Ok(()),
 					Err(SolverError::Cycle(cycle)) => {
@@ -356,7 +362,7 @@ impl Semantics {
 			}
 			// A judgement the definition owns: its verdict holds the failure,
 			// whoever asked first.
-			TypeObligation::CheckAssocValue { member, reference } => {
+			TypeObligation::AssocValue { member, reference } => {
 				// This check owns the judgement, so it asks once (which computes
 				// and memoizes the verdict) and reports the failure the verdict
 				// kept for it. A failure another definition owns was reported
@@ -368,6 +374,8 @@ impl Semantics {
 					Err(_) => {
 						match self.solver.verdict(Definition::Member(member)) {
 							Verdict::Resolved => Ok(()),
+							// Reported by finiteness, where the cycle closed.
+							Verdict::Infinite => Ok(()),
 							Verdict::Overflowed => {
 								self.diagnostics
 									.push(self.overflow_diagnostic(reference));
@@ -390,11 +398,11 @@ impl Semantics {
 					}
 				}
 			}
-			TypeObligation::CheckImplRequirements {
+			TypeObligation::ImplRequirements {
 				impl_kind,
 				reference,
 			} => {
-				// Like `CheckAssocValue`: ask once, then report the failure the
+				// Like `TypeObligation::AssocValue`: ask once, then report the failure the
 				// impl's own verdict holds. Every selection of a failed impl
 				// stays silent.
 				match self.requirements_verdict(strings, impl_kind) {
@@ -419,12 +427,17 @@ impl Semantics {
 								let diagnostic = self.cycle_diagnostic(
 									strings,
 									cycle,
-									self.bounds.span(bound),
+									self.source_clauses.span(bound),
 								);
 								self.diagnostics.push(diagnostic);
 								Ok(())
 							}
 							Verdict::Poisoned => Ok(()),
+							Verdict::Infinite => {
+								unreachable!(
+									"only a member's value is judged finite"
+								)
+							}
 							Verdict::Unchecked | Verdict::InProgress => {
 								unreachable!(
 									"a finished judgement has a verdict"
@@ -434,68 +447,41 @@ impl Semantics {
 					}
 				}
 			}
-			TypeObligation::CheckConstantRepresentable {
-				frame,
-				ty,
-				bits,
-				reference,
-			} => match self.check_constant_representable(
-				strings,
-				self.assumption_envs.of_frame(frame),
-				ty,
-				bits,
-				reference,
-			) {
-				Ok(_) => Ok(()),
-				Err(SolverError::Cycle(cycle)) => {
-					let diagnostic =
-						self.cycle_diagnostic(strings, &cycle, reference);
-					self.diagnostics.push(diagnostic);
-					Ok(())
-				}
-				Err(SolverError::Overflow) => {
-					self.diagnostics.push(self.overflow_diagnostic(reference));
-					Ok(())
-				}
-				Err(SolverError::Poisoned) => Ok(()),
-				Err(SolverError::Pending) => Err(()),
-			},
-			TypeObligation::CheckConstantType {
+			TypeObligation::LengthFits {
 				frame,
 				length,
-				expected,
-				reference,
-			} => match self.check_constant_type(
-				strings,
-				self.assumption_envs.of_frame(frame),
-				length,
-				expected,
-				reference,
-			) {
-				Ok(_) => Ok(()),
-				Err(SolverError::Cycle(cycle)) => {
-					let diagnostic =
-						self.cycle_diagnostic(strings, &cycle, reference);
-					self.diagnostics.push(diagnostic);
-					Ok(())
-				}
-				Err(SolverError::Overflow) => {
-					self.diagnostics.push(self.overflow_diagnostic(reference));
-					Ok(())
-				}
-				Err(SolverError::Poisoned) => Ok(()),
-				Err(SolverError::Pending) => Err(()),
-			},
-			TypeObligation::CheckValueType {
-				frame,
-				ty,
+				size,
 				reference,
 			} => {
-				match self.check_value_type(
-					strings,
-					self.assumption_envs.of_frame(frame),
-					ty,
-					reference,
+				let env = self.normalize_env(strings, frame);
+				match self
+					.check_length_fits(strings, env, length, size, reference)
+				{
+					Ok(_) => Ok(()),
+					Err(SolverError::Cycle(cycle)) => {
+						let diagnostic =
+							self.cycle_diagnostic(strings, &cycle, reference);
+						self.diagnostics.push(diagnostic);
+						Ok(())
+					}
+					Err(SolverError::Overflow) => {
+						self.diagnostics
+							.push(self.overflow_diagnostic(reference));
+						Ok(())
+					}
+					Err(SolverError::Poisoned) => Ok(()),
+					Err(SolverError::Pending) => Err(()),
+				}
+			}
+			TypeObligation::ConstantType {
+				frame,
+				constant,
+				expected,
+				reference,
+			} => {
+				let env = self.normalize_env(strings, frame);
+				match self.check_constant_type(
+					strings, env, constant, expected, reference,
 				) {
 					Ok(_) => Ok(()),
 					Err(SolverError::Cycle(cycle)) => {
@@ -513,99 +499,88 @@ impl Semantics {
 					Err(SolverError::Pending) => Err(()),
 				}
 			}
-			TypeObligation::NormalizeSelfEntry {
+			TypeObligation::ValueType {
 				frame,
-				clauses,
+				ty,
 				reference,
-			} => match self.normalize_self_entry(strings, frame, clauses) {
-				Ok(()) => Ok(()),
-				Err(SolverError::Cycle(cycle)) => {
-					let diagnostic =
-						self.cycle_diagnostic(strings, &cycle, reference);
-					self.diagnostics.push(diagnostic);
-					Ok(())
+			} => {
+				let env = self.normalize_env(strings, frame);
+				match self.check_value_type(strings, env, ty, reference) {
+					Ok(_) => Ok(()),
+					Err(SolverError::Cycle(cycle)) => {
+						let diagnostic =
+							self.cycle_diagnostic(strings, &cycle, reference);
+						self.diagnostics.push(diagnostic);
+						Ok(())
+					}
+					Err(SolverError::Overflow) => {
+						self.diagnostics
+							.push(self.overflow_diagnostic(reference));
+						Ok(())
+					}
+					Err(SolverError::Poisoned) => Ok(()),
+					Err(SolverError::Pending) => Err(()),
 				}
-				Err(SolverError::Overflow) => {
-					self.diagnostics.push(self.overflow_diagnostic(reference));
-					Ok(())
-				}
-				Err(SolverError::Poisoned) => Ok(()),
-				Err(SolverError::Pending) => Err(()),
-			},
-			TypeObligation::CheckProjectionMember {
+			}
+			TypeObligation::ProjectionMember {
 				frame,
 				projection,
-				name,
+				key,
 				reference,
-			} => match self.check_projection_member(
-				strings,
-				self.assumption_envs.of_frame(frame),
-				projection,
-				name,
-				reference,
-			) {
-				Ok(_) => Ok(()),
-				Err(SolverError::Cycle(cycle)) => {
-					let diagnostic =
-						self.cycle_diagnostic(strings, &cycle, reference);
-					self.diagnostics.push(diagnostic);
-					Ok(())
+			} => {
+				let env = self.normalize_env(strings, frame);
+				match self.check_projection_member(
+					strings, env, projection, key, reference,
+				) {
+					Ok(_) => Ok(()),
+					Err(SolverError::Cycle(cycle)) => {
+						let diagnostic =
+							self.cycle_diagnostic(strings, &cycle, reference);
+						self.diagnostics.push(diagnostic);
+						Ok(())
+					}
+					Err(SolverError::Overflow) => {
+						self.diagnostics
+							.push(self.overflow_diagnostic(reference));
+						Ok(())
+					}
+					Err(SolverError::Poisoned) => Ok(()),
+					Err(SolverError::Pending) => Err(()),
 				}
-				Err(SolverError::Overflow) => {
-					self.diagnostics.push(self.overflow_diagnostic(reference));
-					Ok(())
-				}
-				Err(SolverError::Poisoned) => Ok(()),
-				Err(SolverError::Pending) => Err(()),
-			},
+			}
 		}
 	}
 }
 
 impl Semantics {
-	/// `bits` is representable as `ty`: an integer type, or every member of
-	/// every typeset an abstract one is bounded by.
-	fn check_constant_representable(
+	/// The length `value`, named as `what` says, is representable as `size`
+	/// (`Semantics::check_representable`).
+	fn check_length_value(
 		&mut self,
 		strings: &StringInterner,
 		assumption_context: AssumptionEnvIdx,
-		ty: TypeIndex,
-		bits: u64,
+		size: TypeIndex,
+		value: i128,
+		what: Represented<'_>,
 		reference: SourceSpan,
 	) -> Result<(), SolverError> {
-		let ty = self.normalize(
+		match self.check_representable(
 			strings,
 			assumption_context,
-			ty,
-			NormalizationDepth::Deep,
-			RewriteFlags::ALL,
-		)?;
-		for concrete in self.concrete_types(assumption_context, ty) {
-			if concrete.holds_integer(i128::from(bits)).is_ok() {
-				continue;
+			size,
+			ExactValue::Integer(value),
+			what,
+			reference,
+		) {
+			Ok(()) => Ok(()),
+			Err(RepresentMiss::Report(diagnostic)) => {
+				self.diagnostics.push(diagnostic);
+				Err(SolverError::Poisoned)
 			}
-			// A length's type is a memory's `Size`: an integer type, or the
-			// members of `PointerSize`.
-			let diagnostic = match concrete {
-				ConcreteType::Member(typeset, member) => self
-					.report_typeset_member(
-						strings,
-						format_args!("`{bits}`"),
-						typeset,
-						member,
-						reference,
-					),
-				ConcreteType::Target(_) => self.report_out_of_range(
-					strings,
-					format_args!("`{bits}`"),
-					ty,
-					reference,
-				),
-			};
-			self.diagnostics.push(diagnostic);
-			return Err(SolverError::Poisoned);
+			Err(RepresentMiss::WrongKind) => {
+				unreachable!("a length's size is an integer type")
+			}
 		}
-		Ok(())
 	}
 
 	/// `ty` may be held by value: it is a `StackValue`.
@@ -682,52 +657,360 @@ impl Semantics {
 			.with_note(note)
 	}
 
-	/// The constant's type, in its own scope, is `expected`, in the scope
-	/// the constant is named in.
-	fn check_constant_type(
+	/// The array `length` is a non-negative integer `size` holds
+	/// (`TypeObligation::LengthFits`): a literal's or an untyped constant's
+	/// value, a typed constant's or a constant parameter's every value. An
+	/// untyped constant is read from its own value, before it becomes a type's
+	/// bits, which hold no sign.
+	fn check_length_fits(
 		&mut self,
 		strings: &StringInterner,
 		assumption_context: AssumptionEnvIdx,
 		length: TypeIndex,
+		size: TypeIndex,
+		reference: SourceSpan,
+	) -> Result<(), SolverError> {
+		let size = self.normalize(
+			strings,
+			assumption_context,
+			size,
+			NormalizationDepth::Deep,
+			RewriteMode::TypesAndValues,
+		)?;
+		if size == TypeIndex::ERROR {
+			return Ok(());
+		}
+		let (known, named) = match *self.types.resolve(length) {
+			Type::Value { bits } => {
+				return self.check_length_value(
+					strings,
+					assumption_context,
+					size,
+					i128::from(bits),
+					Represented::Unnamed,
+					reference,
+				);
+			}
+			Type::ConstRef { .. } | Type::GenericParam { .. } => {
+				let Some(named) = self.named_constant(length) else {
+					return Ok(());
+				};
+				(
+					self.named_length(strings, assumption_context, length)?,
+					named,
+				)
+			}
+			// Inferred, or reported where it was written.
+			_ => return Ok(()),
+		};
+		let name = self.named_constant_name(strings, named);
+		match known {
+			NamedLength::Known(value) => self.check_length_value(
+				strings,
+				assumption_context,
+				size,
+				value,
+				Represented::Named(name),
+				reference,
+			),
+			NamedLength::Range(ty) => {
+				if self.representable_implies(assumption_context, ty, size) {
+					return Ok(());
+				}
+				// A type wider than the length's, or signed: every value of it
+				// must fit, so it is a type the length does not take.
+				self.diagnostics
+					.push(self.report_mismatch(strings, reference, size, ty));
+				Err(SolverError::Poisoned)
+			}
+			NamedLength::Assumed { subject, constant } => {
+				if self.assumed_representable(
+					strings,
+					assumption_context,
+					subject,
+					constant,
+					size,
+				)? {
+					return Ok(());
+				}
+				let diagnostic = self.report_unrepresentable_constant(
+					strings,
+					reference,
+					(subject, constant),
+					size,
+					None,
+					None,
+				);
+				self.diagnostics.push(diagnostic);
+				Err(SolverError::Poisoned)
+			}
+			NamedLength::NotInteger(ty) => {
+				self.diagnostics
+					.push(self.report_mismatch(strings, reference, size, ty));
+				Err(SolverError::Poisoned)
+			}
+			// Reported where the constant fails.
+			NamedLength::Failed => Ok(()),
+		}
+	}
+
+	/// The value of the array `length` when it is known here and is one: a
+	/// constant that is no length (negative, not an integer) has none, its
+	/// failure reported by `LengthFits`.
+	pub(super) fn known_length(
+		&mut self,
+		strings: &StringInterner,
+		assumption_context: AssumptionEnvIdx,
+		length: TypeIndex,
+	) -> Option<u64> {
+		let length = match *self.types.resolve(length) {
+			Type::ConstRef { .. } | Type::GenericParam { .. } => length,
+			_ => self
+				.normalize(
+					strings,
+					assumption_context,
+					length,
+					NormalizationDepth::Deep,
+					RewriteMode::TypesAndValues,
+				)
+				.ok()?,
+		};
+		match *self.types.resolve(length) {
+			Type::Value { bits } => Some(bits),
+			Type::ConstRef {
+				constant,
+				type_args,
+			} => {
+				let args: Box<[TypeIndex]> = self.types.list(type_args).into();
+				let value = self.named_constant_value(
+					strings,
+					assumption_context,
+					constant,
+					&args,
+				)?;
+				u64::try_from(value).ok()
+			}
+			_ => None,
+		}
+	}
+
+	/// A named integer constant's value, when it is known here: an untyped
+	/// one's exact value, a typed one's scalar read as signed or not as its
+	/// type is. Only a length's value reads it; whether a typed constant fits
+	/// a length is decided by its type (`named_length`).
+	fn named_constant_value(
+		&mut self,
+		strings: &StringInterner,
+		assumption_context: AssumptionEnvIdx,
+		constant: ConstIdx,
+		args: &[TypeIndex],
+	) -> Option<i128> {
+		let ty = self
+			.declared_constant_type(strings, assumption_context, constant, args)
+			.ok()?;
+		if ty == TypeIndex::CONST_INT {
+			return match self
+				.untyped_value(strings, assumption_context, constant, args)
+				.ok()?
+			{
+				UntypedValue::Known(value) => Some(value),
+				_ => None,
+			};
+		}
+		if !ty.is_integer() {
+			return None;
+		}
+		let ResolvedConstant::Instance(instance) = self
+			.resolve_constant(strings, assumption_context, constant, args)
+			.ok()?
+		else {
+			return None;
+		};
+		match self.instance_value(strings, instance, None).ok()? {
+			EvaluatedConst::Scalars(scalars) => match &scalars[..] {
+				[scalar] => scalar.exact_integer(),
+				_ => None,
+			},
+			EvaluatedConst::Int(value) => Some(*value),
+			EvaluatedConst::Float(_) => None,
+		}
+	}
+
+	/// What a named constant used as an array length is known to be: an
+	/// untyped one's value, read from its own value, never from a type's bits;
+	/// a typed one's or a parameter's type.
+	fn named_length(
+		&mut self,
+		strings: &StringInterner,
+		assumption_context: AssumptionEnvIdx,
+		length: TypeIndex,
+	) -> Result<NamedLength, SolverError> {
+		let (constant, type_args) = match *self.types.resolve(length) {
+			Type::ConstRef {
+				constant,
+				type_args,
+			} => (constant, type_args),
+			Type::GenericParam { frame, param_index } => {
+				let ParamKind::Const { ty } =
+					self.generic_frames.param_kind(frame, param_index)
+				else {
+					unreachable!("a type parameter is no constant")
+				};
+				return Ok(match ty {
+					TypeIndex::ERROR => NamedLength::Failed,
+					_ if ty.is_integer() => NamedLength::Range(ty),
+					_ => NamedLength::NotInteger(ty),
+				});
+			}
+			_ => unreachable!("a named length is a constant or a parameter"),
+		};
+		let args: Box<[TypeIndex]> = self.types.list(type_args).into();
+		let ty = self.declared_constant_type(
+			strings,
+			assumption_context,
+			constant,
+			&args,
+		)?;
+		if ty == TypeIndex::ERROR {
+			return Ok(NamedLength::Failed);
+		}
+		if ty == TypeIndex::CONST_INT {
+			return Ok(
+				match self.untyped_value(
+					strings,
+					assumption_context,
+					constant,
+					&args,
+				)? {
+					UntypedValue::Known(value) => NamedLength::Known(value),
+					UntypedValue::Abstract => NamedLength::Assumed {
+						subject: args[0],
+						constant,
+					},
+					UntypedValue::KnownFloat(_) => {
+						NamedLength::NotInteger(TypeIndex::CONST_FLOAT)
+					}
+					UntypedValue::Failed => NamedLength::Failed,
+				},
+			);
+		}
+		// A typed constant's type is its contract: every value of it must
+		// fit, whatever value it holds now, so changing that value within its
+		// type never breaks a use.
+		Ok(match ty.is_integer() {
+			true => NamedLength::Range(ty),
+			false => NamedLength::NotInteger(ty),
+		})
+	}
+
+	/// A named constant's declared type, read where it is named: with its
+	/// arguments substituted.
+	fn declared_constant_type(
+		&mut self,
+		strings: &StringInterner,
+		assumption_context: AssumptionEnvIdx,
+		constant: ConstIdx,
+		args: &[TypeIndex],
+	) -> Result<TypeIndex, SolverError> {
+		let signature = &self.constants[usize::from(constant)];
+		let (ty, frame) = (signature.ty, signature.generic_params);
+		if args.is_empty() {
+			let env = self.normalize_env(strings, frame);
+			return self.normalize(
+				strings,
+				env,
+				ty,
+				NormalizationDepth::Deep,
+				RewriteMode::TypesAndValues,
+			);
+		}
+		let ty = self.types.substitute(
+			ty,
+			Substitution {
+				frames: &self.generic_frames,
+				frame,
+				args,
+			},
+		);
+		self.normalize(
+			strings,
+			assumption_context,
+			ty,
+			NormalizationDepth::Deep,
+			RewriteMode::TypesAndValues,
+		)
+	}
+
+	/// The constant a `ConstRef` or a constant parameter names.
+	fn named_constant(&self, ty: TypeIndex) -> Option<NamedConstant> {
+		match *self.types.resolve(ty) {
+			Type::ConstRef { constant, .. } => {
+				Some(NamedConstant::Item(constant))
+			}
+			Type::GenericParam { frame, param_index } => {
+				Some(NamedConstant::Param(
+					self.generic_frames.params(frame)[param_index as usize]
+						.name
+						.inner,
+				))
+			}
+			_ => None,
+		}
+	}
+
+	fn named_constant_name<'s>(
+		&self,
+		strings: &'s StringInterner,
+		named: NamedConstant,
+	) -> &'s str {
+		strings
+			.resolve(match named {
+				NamedConstant::Item(constant) => {
+					self.decls.name(constant).inner
+				}
+				NamedConstant::Param(name) => name,
+			})
+			.unwrap()
+	}
+
+	/// The named constant `constant`, given for a constant parameter, has
+	/// exactly its type `expected`, or is untyped and representable as it
+	/// (`TypeObligation::ConstantType`).
+	fn check_constant_type(
+		&mut self,
+		strings: &StringInterner,
+		assumption_context: AssumptionEnvIdx,
+		constant: TypeIndex,
 		expected: TypeIndex,
 		reference: SourceSpan,
 	) -> Result<(), SolverError> {
-		let Type::ConstRef {
-			constant,
-			type_args,
-		} = *self.types.resolve(length)
-		else {
-			unreachable!("a length checked for its type names a constant")
+		let Some(named) = self.named_constant(constant) else {
+			unreachable!("a constant checked for its type is named")
 		};
-		let signature = &self.constants[usize::from(constant)];
-		let (mut ty, frame) = (signature.ty, signature.env);
-		let mut env = self.assumption_envs.of_frame(frame);
-		// With its arguments, the declared type is read where it is named.
-		if !type_args.is_empty() {
-			let args: Box<[TypeIndex]> = self.types.list(type_args).into();
-			ty = self.types.substitute(
-				ty,
-				Substitution {
-					envs: &self.generic_envs,
-					env: frame,
-					args: &args,
-				},
-			);
-			env = assumption_context;
-		}
-		let found = self.normalize(
-			strings,
-			env,
-			ty,
-			NormalizationDepth::Deep,
-			RewriteFlags::ALL,
-		)?;
+		let found = match *self.types.resolve(constant) {
+			Type::ConstRef {
+				constant,
+				type_args,
+			} => {
+				let args: Box<[TypeIndex]> = self.types.list(type_args).into();
+				self.declared_constant_type(
+					strings,
+					assumption_context,
+					constant,
+					&args,
+				)?
+			}
+			_ => self
+				.generic_frames
+				.const_param_type(&self.types, constant)
+				.expect("a named constant is an item or a parameter"),
+		};
 		let expected = self.normalize(
 			strings,
 			assumption_context,
 			expected,
 			NormalizationDepth::Deep,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		)?;
 		if found == expected
 			|| found == TypeIndex::ERROR
@@ -735,60 +1018,64 @@ impl Semantics {
 		{
 			return Ok(());
 		}
-		// An untyped integer constant is a count: its value is representable as
-		// the length's type, as a literal length's does.
-		if found == TypeIndex::CONST_INT {
+		let name = self.named_constant_name(strings, named);
+		// An untyped integer constant takes the parameter's type, if its value
+		// is representable as it.
+		if found == TypeIndex::CONST_INT
+			&& let NamedConstant::Item(constant) = named
+		{
 			let Ok(value) = self.exact_value(strings, constant) else {
 				return Ok(());
 			};
-			return match u64::try_from(value) {
-				Ok(bits) => self.check_constant_representable(
-					strings,
-					assumption_context,
-					expected,
-					bits,
-					reference,
-				),
-				Err(_) => {
-					let message = format!(
-						"an array's length is a count, but `{}` is `{value}`",
-						strings
-							.resolve(self.decls.name(constant).inner)
-							.unwrap()
-					);
-					self.diagnostics.push(
-						Diagnostic::error()
-							.with_code(
-								DiagnosticCode::IntegerLiteralOutOfRange.code(),
-							)
-							.with_message(message)
-							.with_label(reference.primary_label()),
-					);
+			return match self.check_representable(
+				strings,
+				assumption_context,
+				expected,
+				ExactValue::Integer(value),
+				Represented::Named(name),
+				reference,
+			) {
+				Ok(()) => Ok(()),
+				Err(RepresentMiss::Report(diagnostic)) => {
+					self.diagnostics.push(diagnostic);
 					Err(SolverError::Poisoned)
+				}
+				Err(RepresentMiss::WrongKind) => {
+					unreachable!("a constant parameter's type is an integer")
 				}
 			};
 		}
-		let formatter = self.type_formatter(strings);
-		let (expected, found) = (
-			formatter.display_type(expected),
-			formatter.display_type(found),
-		);
-		let name = self.decls.name(constant).inner;
-		let name = strings.resolve(name).unwrap();
-		self.diagnostics.push(
-			Diagnostic::error()
-				.with_code(DiagnosticCode::TypeMistmatch.code())
-				.with_message(format!(
-					"an array's length is a `{expected}`, but `{name}` is a \
-					 `{found}`"
-				))
-				.with_label(reference.primary_label().with_message(format!(
-					"expected `{expected}`, found `{found}`"
-				)))
-				.with_note("an array's length is of its memory's `Size`"),
-		);
+		self.diagnostics
+			.push(self.report_mismatch(strings, reference, expected, found));
 		Err(SolverError::Poisoned)
 	}
+}
+
+/// What a named constant used as an array length is known to be.
+enum NamedLength {
+	/// An untyped constant's value, known here.
+	Known(i128),
+	/// A typed constant or a constant parameter, of this integer type: any of
+	/// its values.
+	Range(TypeIndex),
+	/// An untyped trait constant over a `Self` not known here: only a
+	/// representability clause says what it fits.
+	Assumed {
+		subject: TypeIndex,
+		constant: ConstIdx,
+	},
+	/// Not an integer: no length.
+	NotInteger(TypeIndex),
+	/// It has no value; why was reported where it is.
+	Failed,
+}
+
+/// What a constant named in a type names.
+#[derive(Clone, Copy)]
+enum NamedConstant {
+	Item(ConstIdx),
+	/// A constant parameter, by its name.
+	Param(SymbolU32),
 }
 #[cfg(test)]
 mod tests {

@@ -554,7 +554,10 @@ impl<'a> Linearizer<'a> {
 					expression: expr,
 					count: 1,
 				});
-				if let Some(otherwise) = otherwise {
+				if let Some(otherwise) = otherwise
+					&& !(ty == ValueType::Unit
+						&& matches!(self.body.kind(otherwise), ExprKind::Noop))
+				{
 					self.tasks.push(Task::Expr(otherwise));
 					self.tasks.push(Task::Else);
 				}
@@ -739,4 +742,60 @@ impl<'a> Linearizer<'a> {
 
 fn scalar(ty: ValueType) -> ScalarType {
 	ScalarType::try_from(ty).expect("a value of one scalar")
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::testing::DiagnosticView;
+	use crate::vfs;
+
+	/// A `Unit` `IfElse` whose `otherwise` is `Noop` omits `Instruction::Else`.
+	#[test]
+	fn empty_else_noop_omits_else_instruction() {
+		let source = r#"
+			func check(x: i32) -> i32 {
+				if (x < 0) { return 0; };
+				x + 1
+			}
+			export { check as "check" }
+		"#;
+		let mut strings = crate::symbols::Keyword::create_interner();
+		let mut builder = vfs::CompilationUnitBuilder::new(&mut strings);
+		builder.load_core();
+		let root = builder
+			.load_package(
+				vfs::AbsolutePath::new("/main.wx"),
+				&vfs::VirtualFileSource::from_relative(
+					std::collections::HashMap::from([(
+						"main.wx".to_string(),
+						source.to_string(),
+					)]),
+				),
+			)
+			.unwrap();
+		let graph = builder.build(root);
+		DiagnosticView::new(
+			"parse",
+			&graph.collect_diagnostics(),
+			&graph.files,
+		)
+		.assert_no_errors();
+		let mut sema = crate::tir::check(&graph, &mut strings);
+		let mut mir = crate::tir::lower(&mut sema, &strings).expect("lowers");
+		let _ = crate::backend::emit(
+			&mut mir,
+			&strings,
+			Some(crate::opt::inline::Policy::DEFAULT),
+		)
+		.expect("emits");
+		let wasm_fn = linearize(&mir, mir.code(mir::FunctionId::new(0)));
+		assert!(
+			!wasm_fn
+				.body
+				.iter()
+				.any(|ins| matches!(ins, Instruction::Else)),
+			"empty else branch should not emit an `else` instruction"
+		);
+	}
 }

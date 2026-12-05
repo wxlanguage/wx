@@ -7,28 +7,18 @@
 // each argument is a path relative to the preopened directory, or `-` for
 // standard input. The hash itself is the generic `sha256` package: this file
 // only moves bytes and formats the result.
-package "wasi" as wasi;
+package "wasi" as wasi { M = heap }
+
 package "sha256" as sha256;
-use wasi::{Errno, Fd, heap};
+use wasi::{Errno, Fd};
+package "alloc" as alloc;
+type Arena = alloc::BumpAllocator<heap>;
 
-// `path_open` and `fd_close` are not part of the small `wasi` wrapper; the
-// command needs them to accept file arguments. fd 3 is the first preopened
-// directory (the working directory in run.mjs).
-import "wasi_snapshot_preview1" as sys {
-    use super::{Errno, Fd, heap};
-    func path_open(
-        dir_fd: Fd,
-        dir_flags: u32,
-        path: heap::&[u8],
-        o_flags: u32,
-        fs_rights_base: u64,
-        fs_rights_inheriting: u64,
-        fd_flags: u32,
-        opened_fd: heap::*u32,
-    ) -> Errno;
-    func fd_close(fd: Fd) -> Errno;
-}
+#[memory_limits{ min_pages: 1 }]
+memory heap: u32;
 
+// Descriptor ownership is explicit here: each successful raw path_open is
+// paired with fd_close. fd 3 is the preopened directory in run.mjs.
 const PREOPENED_DIR: u32 = 3;
 const FD_READ_RIGHT: u64 = 0x2;
 const CHUNK: u32 = 65536;
@@ -47,8 +37,12 @@ func copy_into(src: heap::&[u8], dst: heap::*[u8], at: u32) {
 
 /// Streams one descriptor through the hasher and prints sha256sum's line.
 /// Memory use is constant: a 64 KiB input chunk and a 64-byte hash buffer.
-func hash_stream(fd: Fd, name: heap::&[u8]) {
-    local arena = wasi::arena();
+func hash_stream(
+    arena: heap::*Arena,
+    scratch: wasi::IoScratch,
+    fd: Fd,
+    name: heap::&[u8],
+) {
     local mark = arena.mark();
 
     local chunk =
@@ -59,7 +53,7 @@ func hash_stream(fd: Fd, name: heap::&[u8]) {
         sha256::buffer_from_ptr(arena.allocate(Layout::array::<u8>(64)));
     local mut hasher = sha256::Sha256::<heap>::new(buffer);
     loop {
-        local read = fd.read(arena, chunk);
+        local read = fd.read(scratch, chunk).or_exit();
         if (read.len() == 0) { break };
         hasher = hasher.update(read);
     }
@@ -79,14 +73,21 @@ func hash_stream(fd: Fd, name: heap::&[u8]) {
     line[65] = ' ';
     copy_into(name, line, 66);
     line[66 + name.len()] = '\n';
-    Fd::STDOUT.write(arena, slice_from_parts(line[0].&, line.len()));
+    Fd::STDOUT
+        .write_all(scratch, slice_from_parts(line[0].&, line.len()))
+        .or_exit();
     arena.release(mark);
 }
 
-func hash_path(arena: heap::*wasi::Arena, path: heap::&[u8]) {
+func hash_path(
+    arena: heap::*Arena,
+    scratch: wasi::IoScratch,
+    path: heap::&[u8],
+) {
+    local mark = arena.mark();
     local opened = arena.allocate_value::<u32>(0);
-    local error = sys::path_open(
-        Fd::from_raw(PREOPENED_DIR),
+    local error = wasi::raw::path_open(
+        PREOPENED_DIR,
         0,
         path,
         0,
@@ -96,28 +97,35 @@ func hash_path(arena: heap::*wasi::Arena, path: heap::&[u8]) {
         opened,
     );
     if (error != Errno::SUCCESS) {
-        Fd::STDERR.write(arena, "wx-sha256: cannot open input\n");
+        _ = Fd::STDERR.write_all(scratch, "wx-sha256: cannot open input\n");
         wasi::exit(1);
     }
-    local fd = Fd::from_raw(opened.*);
-    hash_stream(fd, path);
-    _ = sys::fd_close(fd);
+    local fd = Fd::from_raw_unchecked(opened.*);
+    hash_stream(arena, scratch, fd, path);
+    wasi::raw::fd_close(fd.as_raw()).or_exit();
+    arena.release(mark);
 }
 
 func main() {
-    local arena = wasi::arena();
-    local arguments = wasi::args(arena);
+    local arena = Arena::bootstrap(heap);
+    local scratch = wasi::IoScratch::new_in(arena);
+    local args = wasi::ArgsScratch::new_in(arena);
+    local sizes = args.sizes().or_exit();
+    local pointers = arena.allocate_slice_uninit::<u32>(sizes.count);
+    local text = arena.allocate_slice_uninit::<u8>(sizes.text_bytes);
+    local views = arena.allocate_slice_uninit::<heap::&[u8]>(sizes.count);
+    local arguments = args.read(pointers, text, views).or_exit();
     if (arguments.len() < 2) {
-        hash_stream(Fd::STDIN, "-");
+        hash_stream(arena, scratch, Fd::STDIN, "-");
         return;
     }
     loop (i: u32 = 1) {
         if (i == arguments.len()) { break };
         local path = arguments[i];
         if (path.len() == 1 && path[0] == '-') {
-            hash_stream(Fd::STDIN, path);
+            hash_stream(arena, scratch, Fd::STDIN, path);
         } else {
-            hash_path(arena, path);
+            hash_path(arena, scratch, path);
         }
         continue i + 1;
     }

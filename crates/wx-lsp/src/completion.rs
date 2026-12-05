@@ -22,17 +22,18 @@ use tower_lsp_server::ls_types::{
 	MarkupContent, MarkupKind, TextEdit,
 };
 use wx_compiler::ast::{
-	AST, AssocBinding, AssocBindingKind, Block, BlockId, BoundExpression,
-	BoundId, Branch, Comment, CommentMap, ConstArgument, ConstId, Destructure,
-	EnumVariant, ExprId, Expression, FunctionTypeParam, ImplItem,
-	ImportDeclaration, ImportEntry, InColumn, Item, List, NamedArgument, PatId,
-	Path, PathSegment, Pattern, PatternElement, PatternFieldItem,
-	QualifiedPathRoot, SignatureId, Spanned, Statement, TraitItem,
-	TypeArgument, TypeExpression, TypeId, TypeParam, UseTree, rest_span,
+	AST, Block, BlockId, BoundExpression, BoundId, Branch, Comment, CommentMap,
+	ConstArgument, ConstId, Destructure, EnumVariant, ExprId, Expression,
+	FunctionTypeParam, GenericArgument, GenericBinding, GenericBindingKind,
+	GenericParam, ImplItem, ImportDeclaration, ImportEntry, InColumn, Item,
+	List, NamedArgument, PatId, Path, PathSegment, Pattern, PatternElement,
+	PatternFieldItem, QualifiedPathRoot, SignatureId, Spanned, Statement,
+	TraitItem, TypeExpression, TypeId, UseTree, rest_span,
 };
 use wx_compiler::diagnostics::{SourceSpan, TextOffset, TextSpan};
 use wx_compiler::tir::{
-	DeclKind, Definition, MemberKind, NameUse, Scope, Tier, TraitIdx, TypeIndex,
+	DeclKind, Definition, MemberKind, NameUse, ParamKind, Scope, Tier,
+	TraitIdx, TypeIndex,
 };
 use wx_compiler::vfs::FileId;
 
@@ -209,7 +210,12 @@ fn candidate(
 		.to_string();
 	let (kind, rank) = match definition {
 		Definition::Local { .. } => (CompletionItemKind::VARIABLE, 0),
-		Definition::TypeParam { .. } => (CompletionItemKind::TYPE_PARAMETER, 0),
+		Definition::GenericParam { frame, index } => {
+			match snapshot.sema.generic_frames.param_kind(frame, index) {
+				ParamKind::Type => (CompletionItemKind::TYPE_PARAMETER, 0),
+				ParamKind::Const { .. } => (CompletionItemKind::CONSTANT, 0),
+			}
+		}
 		Definition::InherentImplTarget(_) | Definition::TraitImplTarget(_) => {
 			(CompletionItemKind::STRUCT, 0)
 		}
@@ -235,7 +241,6 @@ fn candidate(
 			let kind = match snapshot.sema.declaration_kind(loc) {
 				DeclKind::Module(_)
 				| DeclKind::Import(_)
-				| DeclKind::Package(_)
 				| DeclKind::PackageInstance(_) => CompletionItemKind::MODULE,
 				DeclKind::Enum(_) => CompletionItemKind::ENUM,
 				DeclKind::EnumVariant(_) => CompletionItemKind::ENUM_MEMBER,
@@ -243,12 +248,15 @@ fn candidate(
 				| DeclKind::Memory(_)
 				| DeclKind::AssocType(_)
 				| DeclKind::TypeAlias(_) => CompletionItemKind::STRUCT,
+				DeclKind::PackageType(_) => CompletionItemKind::TYPE_PARAMETER,
 				DeclKind::Trait(_) | DeclKind::TypeSet(_) => {
 					CompletionItemKind::INTERFACE
 				}
 				DeclKind::Global(_) => CompletionItemKind::VARIABLE,
 				DeclKind::Function(_) => CompletionItemKind::FUNCTION,
-				DeclKind::Const(_) => CompletionItemKind::CONSTANT,
+				DeclKind::Const(_) | DeclKind::PackageConst(_) => {
+					CompletionItemKind::CONSTANT
+				}
 			};
 			(kind, 1)
 		}
@@ -258,10 +266,11 @@ fn candidate(
 			Order::ByName => format!("{rank}{label}"),
 			Order::Listed(at) => format!("{at:04}"),
 		}),
-		detail: hover::signature(&snapshot.sema, &snapshot.strings, definition),
+		detail: (snapshot.sema.definition_formatter(&snapshot.strings))
+			.signature(definition),
 		documentation: hover::documentation(
 			&snapshot.sema,
-			&snapshot.compilation.files,
+			&snapshot.compilation,
 			definition,
 		)
 		.map(|value| {
@@ -484,6 +493,15 @@ pub(crate) enum SlotSite {
 		entry: Entry,
 		written: Vec<(Tier, SymbolU32)>,
 	},
+	/// The name of a parameter in a `package "dep" as alias { .. }` block,
+	/// the `entry` at the cursor: a parameter of the target package of the
+	/// instance whose alias is written at `alias`, not among the `written`
+	/// ones (by tier).
+	PackageParam {
+		alias: TextSpan,
+		entry: Entry,
+		written: Vec<(Tier, SymbolU32)>,
+	},
 	/// The name of a field in the struct pattern `pattern`, with braces: one
 	/// of the fields of the struct or enum whose last name is written at
 	/// `owner`, not among the `written` ones.
@@ -579,18 +597,6 @@ impl<T> Node for Spanned<T> {
 	}
 }
 
-impl Node for Path {
-	fn span(&self) -> TextSpan {
-		self.span
-	}
-}
-
-impl Node for AssocBinding {
-	fn span(&self) -> TextSpan {
-		self.span
-	}
-}
-
 impl Node for FunctionTypeParam {
 	fn span(&self) -> TextSpan {
 		self.span
@@ -670,17 +676,23 @@ impl Cursor<'_> {
 			Item::Function {
 				signature, block, ..
 			} => self.function(*signature, Some(*block)),
-			Item::FunctionDeclaration { signature, .. }
-			| Item::PackageFunction { signature, .. } => self.function(*signature, None),
+			Item::FunctionDeclaration { signature, .. } => {
+				self.function(*signature, None)
+			}
 			Item::PackageConst { name, ty, .. }
 			| Item::Memory { name, size: ty, .. } => {
 				Within::Signature(Anchor::Name(name.span))
 					.position(self.ty(*ty))
 			}
 			Item::PackageType {
-				name, type_params, ..
-			} => Within::Signature(Anchor::Name(name.span))
-				.position(self.type_params(*type_params)),
+				name,
+				generic_params,
+				bounds,
+				..
+			} => Within::Signature(Anchor::Name(name.span)).position(
+				self.generic_params(*generic_params)
+					.or_else(|| self.bound((*bounds)?)),
+			),
 			Item::Global {
 				name, ty, value, ..
 			}
@@ -701,20 +713,23 @@ impl Cursor<'_> {
 				}),
 			Item::Struct {
 				name,
-				type_params,
+				generic_params,
 				fields,
 				..
 			} => Within::Signature(Anchor::Name(name.span)).position(
-				self.type_params(*type_params)
+				self.generic_params(*generic_params)
 					.or_else(|| self.ty(self.node(*fields)?.ty?)),
 			),
 			Item::TypeAlias {
 				name,
-				type_params,
+				generic_params,
+				bounds,
 				body,
 				..
 			} => Within::Signature(Anchor::Name(name.span)).position(
-				self.type_params(*type_params).or_else(|| self.ty((*body)?)),
+				self.generic_params(*generic_params)
+					.or_else(|| self.bound((*bounds)?))
+					.or_else(|| self.ty((*body)?)),
 			),
 			Item::TypeSet {
 				name,
@@ -726,7 +741,10 @@ impl Cursor<'_> {
 					.as_ref()
 					.and_then(|bounds| self.bound(*bounds))
 					.or_else(|| {
-						let member = self.child(self.ast.list(*members))?;
+						let member = self
+							.child_by(self.ast.list(*members), |path| {
+								path.span(self.ast)
+							})?;
 						self.path(self.ast.list(member.segments), NameUse::Type)
 					}),
 			),
@@ -763,18 +781,23 @@ impl Cursor<'_> {
 					})
 			}
 			Item::InherentImpl {
-				type_params,
+				generic_params,
 				target,
 				items,
 				..
-			} => self.impl_block(*type_params, None, target, *items),
+			} => self.impl_block(*generic_params, None, target, *items),
 			Item::TraitImpl {
-				type_params,
+				generic_params,
 				trait_name,
 				target,
 				items,
 				..
-			} => self.impl_block(*type_params, Some(trait_name), target, *items),
+			} => self.impl_block(
+				*generic_params,
+				Some(trait_name),
+				target,
+				*items,
+			),
 			Item::Import {
 				entries,
 				internal_name,
@@ -812,12 +835,23 @@ impl Cursor<'_> {
 			| Item::ExportBlock { .. }
 			| Item::ModuleDeclaration { .. } => None,
 			// Between the quotes, or after the opening one of a literal not
-			// closed yet.
-			Item::PackageInstance { package, .. } => {
-				(package.start < self.offset && self.offset <= package.end)
-					.then_some(())?;
-				Within::Use(scope)
-					.position(Some(Site::PackageKey { literal: *package }))
+			// closed yet; or inside the `{ .. }` argument block.
+			Item::PackageInstance {
+				package,
+				alias,
+				open_brace,
+				arguments,
+				..
+			} => {
+				if package.start < self.offset && self.offset <= package.end {
+					return Within::Use(scope).position(Some(
+						Site::PackageKey { literal: *package },
+					));
+				}
+				let open = (*open_brace)?;
+				Within::Use(scope).position(
+					self.package_bindings(alias.span, *arguments, open),
+				)
 			}
 		}
 	}
@@ -922,7 +956,7 @@ impl Cursor<'_> {
 		let signature = self.ast.signature(signature);
 		let name = signature.name.span;
 		let site = self
-			.type_params(signature.type_params)
+			.generic_params(signature.generic_params)
 			.or_else(|| self.ty(self.node(signature.params)?.ty?))
 			.or_else(|| self.ty(signature.result?));
 		Within::Signature(Anchor::Name(name))
@@ -945,14 +979,15 @@ impl Cursor<'_> {
 	/// An impl: its header, read in its own scope, and its members.
 	fn impl_block(
 		&self,
-		type_params: List<TypeParam>,
+		generic_params: List<GenericParam>,
 		trait_name: Option<&Path>,
 		target: &Path,
 		items: List<ImplItem>,
 	) -> Option<Position> {
-		let header = Within::Signature(Anchor::ImplTarget(target.span));
+		let header =
+			Within::Signature(Anchor::ImplTarget(target.span(self.ast)));
 		let site = self
-			.type_params(type_params)
+			.generic_params(generic_params)
 			.or_else(|| {
 				self.path(self.ast.list(trait_name?.segments), NameUse::Trait)
 			})
@@ -968,15 +1003,19 @@ impl Cursor<'_> {
 					name, ty, value, ..
 				} => self.constant(name.span, *ty, Some(*value)),
 				// Read in the impl's scope.
-				ImplItem::AssocType { ty, .. } => header.position(self.ty(*ty)),
+				ImplItem::AssocType { bounds, ty, .. } => header.position(
+					bounds
+						.and_then(|bounds| self.bound(bounds))
+						.or_else(|| self.ty(*ty)),
+				),
 			}
 		})
 	}
 
-	fn type_params(&self, params: List<TypeParam>) -> Option<Site> {
+	fn generic_params(&self, params: List<GenericParam>) -> Option<Site> {
 		match self.node(params)? {
-			TypeParam::Type { bounds, .. } => self.bound(bounds?),
-			TypeParam::Const { ty, .. } => self.ty(ty),
+			GenericParam::Type { bounds, .. } => self.bound(bounds?),
+			GenericParam::Const { ty, .. } => self.ty(ty),
 		}
 	}
 
@@ -1003,7 +1042,7 @@ impl Cursor<'_> {
 			} => self.path(ast.list(path), NameUse::Bound).or_else(|| {
 				self.bindings(
 					ast.list(path).last()?.ident.span,
-					ast.list(bindings),
+					bindings,
 					TextSpan::new(open_brace, span.end),
 				)
 			}),
@@ -1011,6 +1050,57 @@ impl Cursor<'_> {
 				*self.child_by(ast.list(bounds), |&b| ast.bound_span(b))?,
 			),
 		}
+	}
+
+	/// A `package "dep" as alias { .. }` argument list, in its braces:
+	/// parameter names on the left, types/constants on the right.
+	fn package_bindings(
+		&self,
+		alias: TextSpan,
+		bindings: List<GenericBinding>,
+		open_brace: TextOffset,
+	) -> Option<Site> {
+		if self.offset <= open_brace {
+			return None;
+		}
+		let list = self.ast.list(bindings);
+		let spans = self.ast.spans(bindings);
+		let at = self.child_index_by(spans, |&span| span);
+		let mut entry = Entry::Unmarked;
+		if let Some(at) = at {
+			let binding = &list[at];
+			if !self.at(binding.name.span) {
+				return match binding.kind {
+					GenericBindingKind::TypeEquals(ty)
+					| GenericBindingKind::ConstType(ty) => self.ty(ty),
+					GenericBindingKind::TypeBound(bound) => self.bound(bound),
+					GenericBindingKind::TypeBoundEquals(bound, ty) => {
+						self.bound(bound).or_else(|| self.ty(ty))
+					}
+					GenericBindingKind::ConstEquals(value) => {
+						self.const_argument(value)
+					}
+					GenericBindingKind::ConstTypeEquals(ty, value) => {
+						self.ty(ty).or_else(|| self.const_argument(value))
+					}
+				};
+			}
+			entry = self.entry(binding);
+		}
+		Some(Site::Slot(SlotSite::PackageParam {
+			alias,
+			entry,
+			written: (list.iter().enumerate())
+				.filter(|&(index, _)| Some(index) != at)
+				.map(|(_, binding)| {
+					let tier = match self.entry(binding) {
+						Entry::Constant => Tier::Value,
+						Entry::Unmarked | Entry::Type => Tier::Type,
+					};
+					(tier, binding.name.inner)
+				})
+				.collect(),
+		}))
 	}
 
 	/// A bound's `where { .. }` entries, in their braces: the name of the
@@ -1021,23 +1111,31 @@ impl Cursor<'_> {
 	fn bindings(
 		&self,
 		bound: TextSpan,
-		bindings: &[AssocBinding],
+		bindings: List<GenericBinding>,
 		braces: TextSpan,
 	) -> Option<Site> {
 		if !self.inside(braces) {
 			return None;
 		}
-		let at = self.child_index_by(bindings, |binding| binding.span);
+		let list = self.ast.list(bindings);
+		let spans = self.ast.spans(bindings);
+		let at = self.child_index_by(spans, |&span| span);
 		let mut entry = Entry::Unmarked;
 		if let Some(at) = at {
-			let binding = &bindings[at];
+			let binding = &list[at];
 			if !self.at(binding.name.span) {
 				return match binding.kind {
-					AssocBindingKind::Equals(ty)
-					| AssocBindingKind::ConstRepresentable { ty, .. } => self.ty(ty),
-					AssocBindingKind::Bound(bound) => self.bound(bound),
-					AssocBindingKind::ConstEquals { value, .. } => {
+					GenericBindingKind::TypeEquals(ty)
+					| GenericBindingKind::ConstType(ty) => self.ty(ty),
+					GenericBindingKind::TypeBound(bound) => self.bound(bound),
+					GenericBindingKind::TypeBoundEquals(bound, ty) => {
+						self.bound(bound).or_else(|| self.ty(ty))
+					}
+					GenericBindingKind::ConstEquals(value) => {
 						self.const_argument(value)
+					}
+					GenericBindingKind::ConstTypeEquals(ty, value) => {
+						self.ty(ty).or_else(|| self.const_argument(value))
 					}
 				};
 			}
@@ -1046,7 +1144,7 @@ impl Cursor<'_> {
 		Some(Site::Slot(SlotSite::Binding {
 			bound,
 			entry,
-			written: (bindings.iter().enumerate())
+			written: (list.iter().enumerate())
 				.filter(|&(index, _)| Some(index) != at)
 				.map(|(_, binding)| {
 					let tier = match self.entry(binding) {
@@ -1062,20 +1160,21 @@ impl Cursor<'_> {
 	/// What an entry of a `where` block is, by what is written around its
 	/// name. A name with nothing after it is kept with an error type that
 	/// starts right at its end, where its `=` would be (`{ Si }`).
-	fn entry(&self, binding: &AssocBinding) -> Entry {
+	fn entry(&self, binding: &GenericBinding) -> Entry {
 		match binding.kind {
-			AssocBindingKind::ConstRepresentable { .. }
-			| AssocBindingKind::ConstEquals { .. } => Entry::Constant,
-			AssocBindingKind::Equals(ty)
+			GenericBindingKind::ConstType(_)
+			| GenericBindingKind::ConstEquals(_)
+			| GenericBindingKind::ConstTypeEquals(_, _) => Entry::Constant,
+			GenericBindingKind::TypeEquals(ty)
 				if matches!(self.ast.ty(ty), TypeExpression::Error)
 					&& self.ast.type_span(ty).start
 						== binding.name.span.end =>
 			{
 				Entry::Unmarked
 			}
-			AssocBindingKind::Equals(_) | AssocBindingKind::Bound(_) => {
-				Entry::Type
-			}
+			GenericBindingKind::TypeEquals(_)
+			| GenericBindingKind::TypeBound(_)
+			| GenericBindingKind::TypeBoundEquals(_, _) => Entry::Type,
 		}
 	}
 
@@ -1649,11 +1748,11 @@ impl Cursor<'_> {
 		let ast = self.ast;
 		let argument = self
 			.child_by(ast.list(segment.type_args), |&argument| {
-				ast.type_argument_span(argument)
+				ast.generic_argument_span(argument)
 			})?;
 		match *argument {
-			TypeArgument::Type(ty) => self.ty(ty),
-			TypeArgument::Const(constant) => self.const_argument(constant),
+			GenericArgument::Type(ty) => self.ty(ty),
+			GenericArgument::Const(constant) => self.const_argument(constant),
 		}
 	}
 

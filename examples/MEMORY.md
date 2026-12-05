@@ -69,3 +69,83 @@ borrowing or pointer provenance, and explicit reinterpretation is an escape
 hatch. The guest can deliberately copy internal bytes into exchange memory;
 unexported memory is not a cryptographic confidentiality guarantee. The host
 must interpret offsets against the memory agreed by the interface.
+
+## 4. Application-owned WASI memory
+
+The [`wasi`](wasi/main.wx) package declares no memory. Applications instantiate
+it with their own 32-bit memory and export that memory for the Preview 1 host:
+
+```wx
+package "wasi" as wasi { M = heap }
+
+#[memory_limits{ min_pages: 1 }]
+memory heap: u32;
+```
+
+[`wasi_cat`](wasi_cat/main.wx), [`wasi_wc`](wasi_wc/main.wx),
+[`wasi_args`](wasi_args/main.wx), and [`wasi_sha256`](wasi_sha256/main.wx) use
+this pattern. These applications choose the bump allocator; the minimum page
+reserves space for its bootstrap state, including in programs without static
+data. WASI itself has no allocator dependency and creates no memory or arena.
+
+The runner also supplies an imported, host-created memory. It verifies there
+are no defined memories, exercises a second package forwarding its memory
+parameter to WASI, and checks that equal instances share `Fd` and `IoScratch`
+types. Wrong-memory slices, descriptors from a different instance, missing
+memory arguments, and 64-bit-address memories are rejected.
+
+Package instantiation does not change Preview 1's host contract: its imports
+operate on the exported `"memory"`. Instantiating this wrapper with two different
+memories does not make an ordinary Preview 1 host select between them.
+
+### Fallible I/O and caller-owned storage
+
+The application creates one reusable workspace using its chosen allocator:
+
+```wx
+local scratch = wasi::IoScratch::new_in(arena);
+local chunk = wasi::Fd::STDIN.read(scratch, buffer).or_exit();
+wasi::Fd::STDOUT.write_all(scratch, chunk).or_exit();
+```
+
+Only the explicitly named `new_in` convenience allocates. `IoScratch::new`
+instead accepts caller-provided descriptor and counter cells; the operations
+themselves allocate nothing. `write` performs one write and returns a checked
+byte count; `write_all` handles partial writes and interruptions, returning
+`IO` on zero progress and propagating `AGAIN` without busy-waiting. `read`
+returns a checked readonly view of the initialized prefix of the supplied
+buffer. Empty buffers succeed without a host call.
+
+`ArgsScratch::sizes` reports storage requirements. The application supplies a
+pointer table, text buffer and output-view table to `ArgsScratch::read`, which
+checks capacities before asking the host to fill them. It validates argument
+pointers and NUL terminators before returning views. The arguments example
+shows the complete allocation sequence.
+
+Results keep payloads private. `error()` inspects failure, `unwrap()` checks
+success (trapping on failure), and `or_exit()` explicitly selects a command's
+process-exit policy. Ordinary operations never terminate the process.
+
+`Fd` is deliberately a non-owning descriptor wrapper, not an owned-file claim
+that today's compiler cannot enforce. There is no implicit close. Adopting a
+raw number uses `from_raw_unchecked`; opening/closing descriptors remains in
+`wasi::raw`, with explicit pairing in the SHA-256 command.
+
+Borrowing contracts are documented, not yet enforced:
+
+- Workspaces exclusively borrow their cells for their lifetime; operations
+  reborrow those cells only for the call. Copies must not be used concurrently
+  or reentrantly.
+- All writable storage regions must be disjoint.
+- Read results borrow the input buffer, not the workspace; the buffer must not
+  be mutated/reclaimed while the view is live.
+- Argument views borrow the text and output-view tables. The temporary pointer
+  table and size-query cells can be reused after the call.
+- Descriptors must remain open throughout each operation.
+
+The raw host boundary assumes a conforming WASI implementation. Output checks
+do not sandbox a malicious host that can already write the application's memory.
+
+Run the controllable-host regressions with `node examples/wasi/test.mjs`.
+They exercise partial I/O, host failures and malformed output, scratch reuse,
+caller-provided storage, and the API's visibility/type boundaries.

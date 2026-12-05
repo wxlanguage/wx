@@ -48,21 +48,24 @@ struct DeclarationsBuilder<'ast, 'ctx> {
 	ast_nodes: Vec<AstEntry>,
 	exports: FxHashMap<SymbolU32, ExportEntrySource>,
 	import_entries: FxHashMap<ItemLoc, ImportEntry>,
-	package_contracts: Vec<PackageContract>,
+	/// Each package's `package type`/`package const` members by key,
+	/// indexed by `PackageId`, to report one key declared in two modules.
+	package_members: Vec<FxHashMap<BindingKey, PackageMember>>,
 	traits: Vec<TraitDecl>,
 	trait_impls: Vec<TraitImplDecl>,
 	inherent_impls: Vec<InherentImplDecl>,
 	structs: Vec<StructDecl>,
 	fields: FieldArena,
 	params: ParamArena,
-	type_aliases: Vec<TypeAliasDecl>,
+	aliases: Vec<AliasDecl>,
 	enums: Vec<EnumDecl>,
 	typesets: Vec<TypesetDecl>,
 	functions: Vec<FunctionDecl>,
 	memories: Vec<MemoryDecl>,
 	globals: Vec<GlobalDecl>,
 	constants: Vec<ConstDecl>,
-	assoc_types: Vec<AssocTypeDecl>,
+	package_params: Vec<PackageParamDecl>,
+	package_param_lists: Vec<Vec<PackageParamIdx>>,
 	use_items: Vec<UseItemDecl>,
 	use_paths: Vec<UsePathSegment>,
 	intrinsics: IntrinsicDefs,
@@ -85,26 +88,31 @@ struct DeclarationsBuilder<'ast, 'ctx> {
 index_newtype!(UsePathIndex);
 index_newtype!(UseItemIndex);
 index_newtype!(PackageInstanceIdx);
+index_newtype!(PackageChainIdx);
 
-/// One package instance, written `package "key" as alias;`: an instantiation of
-/// a package.
-///
-/// Every instance is its own instantiation site, so the same package named by
-/// two instances (`package "math" as a; package "math" as b;`) is instantiated
-/// twice. Resolution does not yet tell the instances apart: both aliases
-/// bind the package's one namespace. This list is what a stage that must
-/// (emitting a separate copy of the package per instance) walks instead.
+impl PackageChainIdx {
+	pub(super) const EMPTY: Self = Self(0);
+}
+
+/// One package instance: either the implicit self-instance of a package
+/// (`package` / `core`), or an explicit `package "key" as alias` site.
 #[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
 pub struct PackageInstanceDecl {
-	/// Its row, in the table of the scope it is written in.
+	/// Its row, in the table of the scope it is written in (or the package's
+	/// root table for a self-package instance).
 	pub loc: ItemLoc,
-	/// The manifest key, decoded; the span covers the literal as written.
-	pub package_name: Spanned<SymbolU32>,
-	/// The package `package_name` names, or `None` when the manifest
-	/// declares no such key (which is reported where the item is scanned).
-	/// Until instances are told apart, what the alias leads into is this
-	/// package's own namespace.
+	/// The manifest key, decoded; `None` for each package's implicit
+	/// `package` self-instance (`core` included).
+	pub package_name: Option<Spanned<SymbolU32>>,
+	/// The package this instance enters, or `None` when the manifest declares
+	/// no such dependency key (already reported where scanned).
 	pub package: Option<PackageId>,
+}
+
+impl PackageInstanceDecl {
+	pub fn is_self_package(&self) -> bool {
+		self.package_name.is_none()
+	}
 }
 
 #[derive(Clone, Copy)]
@@ -209,7 +217,12 @@ impl NameUse {
 		match (self, kind.type_role()) {
 			(NameUse::Value | NameUse::Import, _) => true,
 			(NameUse::Constant, _) => {
-				matches!(kind, DeclKind::Const(_) | DeclKind::EnumVariant(_))
+				matches!(
+					kind,
+					DeclKind::Const(_)
+						| DeclKind::EnumVariant(_)
+						| DeclKind::PackageConst(_)
+				)
 			}
 			(NameUse::Pattern, _) => matches!(
 				kind,
@@ -280,11 +293,17 @@ impl NameUse {
 				DeclKind::Struct(_)
 					| DeclKind::Enum(_)
 					| DeclKind::TypeAlias(_)
+					| DeclKind::PackageType(_)
 			),
 			// Constructors are listed from the value tier, where constructor
 			// accessibility is recorded. Listing their type bindings too
 			// would duplicate them or offer an inaccessible constructor.
-			NameUse::Pattern => matches!(kind, DeclKind::TypeAlias(_)),
+			NameUse::Pattern => {
+				matches!(
+					kind,
+					DeclKind::TypeAlias(_) | DeclKind::PackageType(_)
+				)
+			}
 			_ => false,
 		};
 		(self.looked_up_in(tier) && self.takes(kind))
@@ -397,8 +416,8 @@ pub enum FieldOrder {
 
 /// The attributes written on a declaration that the compiler acts on. The
 /// prescan admits only those that apply to the item they are written on,
-/// so a function's never holds `FIXED_ORDER`. An attribute is a hint to the
-/// compiler: none of them changes a type or an identity.
+/// so a function's never holds `FIXED_ORDER`. None of them changes a type or
+/// an identity.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
 pub struct Attributes(u8);
@@ -409,6 +428,9 @@ impl Attributes {
 	pub const INLINE: Self = Self(1 << 0);
 	/// `#[fixed_order]`: a struct's fields keep declaration order.
 	pub const FIXED_ORDER: Self = Self(1 << 1);
+	/// `#[intrinsic]`: a bodiless function of a core package that the
+	/// compiler implements, selected by its name. Never set outside core.
+	pub const INTRINSIC: Self = Self(1 << 2);
 
 	pub const fn empty() -> Self {
 		Self(0)
@@ -421,6 +443,10 @@ impl Attributes {
 	fn insert(&mut self, other: Self) {
 		self.0 |= other.0;
 	}
+
+	fn remove(&mut self, other: Self) {
+		self.0 &= !other.0;
+	}
 }
 
 /// An attribute the compiler knows. `#[memory_limits]` has arguments and
@@ -430,10 +456,16 @@ enum KnownAttribute {
 	Inline,
 	FixedOrder,
 	MemoryLimits,
+	Intrinsic,
 }
 
 impl KnownAttribute {
-	const ALL: [Self; 3] = [Self::Inline, Self::FixedOrder, Self::MemoryLimits];
+	const ALL: [Self; 4] = [
+		Self::Inline,
+		Self::FixedOrder,
+		Self::MemoryLimits,
+		Self::Intrinsic,
+	];
 
 	fn from_name(name: &str) -> Option<Self> {
 		Self::ALL.into_iter().find(|known| known.name() == name)
@@ -444,6 +476,7 @@ impl KnownAttribute {
 			Self::Inline => "inline",
 			Self::FixedOrder => "fixed_order",
 			Self::MemoryLimits => "memory_limits",
+			Self::Intrinsic => "intrinsic",
 		}
 	}
 
@@ -453,6 +486,7 @@ impl KnownAttribute {
 			Self::Inline => AttributeTarget::Function,
 			Self::FixedOrder => AttributeTarget::Struct,
 			Self::MemoryLimits => AttributeTarget::Memory,
+			Self::Intrinsic => AttributeTarget::FunctionDeclaration,
 		}
 	}
 
@@ -467,6 +501,7 @@ impl KnownAttribute {
 			Self::Inline => Attributes::INLINE,
 			Self::FixedOrder => Attributes::FIXED_ORDER,
 			Self::MemoryLimits => Attributes::empty(),
+			Self::Intrinsic => Attributes::INTRINSIC,
 		}
 	}
 }
@@ -476,9 +511,10 @@ impl KnownAttribute {
 enum AttributeTarget {
 	/// A function with a body: free, an impl's, or a trait's default.
 	Function,
-	/// A function declared without one: a trait's required function, a
-	/// bodiless declaration, a package contract's.
-	BodilessFunction,
+	/// A free function declared without one.
+	FunctionDeclaration,
+	/// A trait's function without a default body.
+	RequiredFunction,
 	Struct,
 	Memory,
 	Enum,
@@ -494,7 +530,8 @@ impl AttributeTarget {
 	fn description(self) -> &'static str {
 		match self {
 			Self::Function => "a function with a body",
-			Self::BodilessFunction => "a function without a body",
+			Self::FunctionDeclaration => "a function without a body",
+			Self::RequiredFunction => "a trait's required function",
 			Self::Struct => "a struct",
 			Self::Memory => "a memory",
 			Self::Enum => "an enum",
@@ -507,32 +544,24 @@ impl AttributeTarget {
 		}
 	}
 
-	/// The attributes written on an item, and what they are written on.
-	fn of_item(item: &ast::Item) -> Option<(Self, ast::List<ast::Attribute>)> {
+	/// What an item's attributes are written on; `None` for the kinds that
+	/// take none.
+	fn of_item(item: &ast::Item) -> Option<Self> {
 		Some(match item {
-			ast::Item::Function { attributes, .. } => {
-				(Self::Function, *attributes)
+			ast::Item::Function { .. } => Self::Function,
+			ast::Item::FunctionDeclaration { .. } => Self::FunctionDeclaration,
+			ast::Item::Struct { .. } => Self::Struct,
+			ast::Item::Memory { .. } => Self::Memory,
+			ast::Item::Enum { .. } => Self::Enum,
+			ast::Item::Const { .. } | ast::Item::PackageConst { .. } => {
+				Self::Constant
 			}
-			ast::Item::FunctionDeclaration { attributes, .. }
-			| ast::Item::PackageFunction { attributes, .. } => {
-				(Self::BodilessFunction, *attributes)
+			ast::Item::Global { .. } => Self::Global,
+			ast::Item::TypeAlias { .. } | ast::Item::PackageType { .. } => {
+				Self::TypeAlias
 			}
-			ast::Item::Struct { attributes, .. } => (Self::Struct, *attributes),
-			ast::Item::Memory { attributes, .. } => (Self::Memory, *attributes),
-			ast::Item::Enum { attributes, .. } => (Self::Enum, *attributes),
-			ast::Item::Const { attributes, .. }
-			| ast::Item::PackageConst { attributes, .. } => {
-				(Self::Constant, *attributes)
-			}
-			ast::Item::Global { attributes, .. } => (Self::Global, *attributes),
-			ast::Item::TypeAlias { attributes, .. }
-			| ast::Item::PackageType { attributes, .. } => {
-				(Self::TypeAlias, *attributes)
-			}
-			ast::Item::Trait { attributes, .. } => (Self::Trait, *attributes),
-			ast::Item::TypeSet { attributes, .. } => {
-				(Self::Typeset, *attributes)
-			}
+			ast::Item::Trait { .. } => Self::Trait,
+			ast::Item::TypeSet { .. } => Self::Typeset,
 			ast::Item::Export { .. }
 			| ast::Item::ExportBlock { .. }
 			| ast::Item::Import { .. }
@@ -558,7 +587,7 @@ impl AttributeTarget {
 				attributes,
 				body: None,
 				..
-			} => (Self::BodilessFunction, *attributes),
+			} => (Self::RequiredFunction, *attributes),
 			ast::TraitItem::Const { attributes, .. } => {
 				(Self::Constant, *attributes)
 			}
@@ -794,6 +823,7 @@ impl FieldOwner {
 pub struct EnumDecl {
 	/// Its row, in the table of the scope it is written in.
 	pub loc: ItemLoc,
+	pub namespace: NamespaceIdx,
 	/// The enum's variants, in written order, a duplicate name included: a
 	/// variant is a constant of the enum's type, and an enum's variants are
 	/// one run of `constants`, so a variant's position is what its implicit
@@ -809,12 +839,6 @@ pub struct EnumDecl {
 	/// Its value is always one of the variants, so it is never written or
 	/// constructed from, whatever its visibility.
 	pub fields: FieldRange,
-}
-
-#[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
-pub struct TypeAliasDecl {
-	/// Its row, in the table of the scope it is written in.
-	pub loc: ItemLoc,
 }
 
 /// `typeset X: A + B { m1, m2 }` — `trait_index` is a generated trait with
@@ -854,8 +878,8 @@ pub struct FunctionDecl {
 	pub attributes: Attributes,
 }
 
-/// Where a function or a constant is declared: directly in a scope (a free
-/// or imported one), or as a member of a trait or impl. A trait's
+/// Where a function, a constant or an alias is declared: directly in a scope
+/// (a free or imported one), or as a member of a trait or impl. A trait's
 /// declaration is reached through the impl its `Self` selects.
 #[derive(Clone, Copy)]
 #[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
@@ -874,8 +898,8 @@ pub enum MemberOwner {
 #[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
 pub struct FunctionImpls {
 	pub call_impl_index: TraitImplIdx,
-	pub args_assoc_type_index: AssocTypeIdx,
-	pub result_assoc_type_index: AssocTypeIdx,
+	pub args_assoc_type_index: AliasIdx,
+	pub result_assoc_type_index: AliasIdx,
 	pub function_impl_index: TraitImplIdx,
 }
 
@@ -897,7 +921,7 @@ pub struct MemoryDecl {
 	/// Its row, in the table of the scope it is written in.
 	pub loc: ItemLoc,
 	pub trait_impl_index: TraitImplIdx,
-	pub size_assoc_type_index: AssocTypeIdx,
+	pub size_assoc_type_index: AliasIdx,
 	/// What its `#[memory_limits]` says; both bounds `None` without one, and
 	/// for an imported memory, which takes the host's memory of any size.
 	pub limits: MemoryLimits,
@@ -932,7 +956,7 @@ pub struct GlobalDecl {
 	/// Its row, in the table of the scope it is written in.
 	pub loc: ItemLoc,
 	pub trait_impl_index: TraitImplIdx,
-	pub value_assoc_type_index: AssocTypeIdx,
+	pub value_assoc_type_index: AliasIdx,
 	pub mut_trait_impl_index: Option<TraitImplIdx>,
 }
 
@@ -947,13 +971,19 @@ pub struct ConstDecl {
 	pub owner: MemberOwner,
 }
 
-/// Each trait declaration and each impl definition has its own identity.
-/// Declared bounds and impl target types remain in the AST for resolution.
+/// A declared type that stands for another: a free type alias, a trait's
+/// associated type, or an impl's value for one. A trait's declaration and
+/// each impl's value have identities of their own; declared bounds and impl
+/// target types remain in the AST for resolution.
 #[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
-pub struct AssocTypeDecl {
-	/// Its row, in the table of the scope its trait or impl is written
-	/// in (or its generator, for a function's, memory's or global's impl).
+pub struct AliasDecl {
+	/// Its row, in the table of the scope it, or its trait or impl, is
+	/// written in (or its generator, for a function's, memory's or global's
+	/// impl).
 	pub loc: ItemLoc,
+	/// `Free` for a type alias, a primitive included; never an inherent
+	/// impl's yet.
+	pub owner: MemberOwner,
 }
 
 index_newtype!(DeclIdx);
@@ -967,12 +997,28 @@ index_newtype!(StructIdx);
 index_newtype!(FieldIdx);
 index_newtype!(EnumIdx);
 index_newtype!(TypesetIdx);
-index_newtype!(TypeAliasIdx);
+index_newtype!(AliasIdx);
 index_newtype!(FunctionIdx);
 index_newtype!(MemoryIdx);
 index_newtype!(GlobalIdx);
 index_newtype!(ConstIdx);
-index_newtype!(AssocTypeIdx);
+index_newtype!(PackageParamIdx);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
+pub enum PackageParamKind {
+	Type,
+	Const,
+}
+
+#[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
+pub struct PackageParamDecl {
+	pub loc: ItemLoc,
+	pub package: PackageId,
+	/// Parameter position within `package`'s parameter frame.
+	pub index: u32,
+	pub kind: PackageParamKind,
+}
 
 #[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
 pub struct TraitMemberDecl {
@@ -1036,7 +1082,7 @@ pub(super) enum AstNodeRef {
 	},
 	TypeAlias {
 		item: ast::ItemId,
-		type_alias_index: TypeAliasIdx,
+		type_alias_index: AliasIdx,
 	},
 	Trait {
 		trait_index: TraitIdx,
@@ -1058,7 +1104,7 @@ pub(super) enum AstNodeRef {
 		variant: ast::EnumVariantId,
 	},
 	TraitAssocType {
-		assoc_type_index: AssocTypeIdx,
+		assoc_type_index: AliasIdx,
 		trait_index: TraitIdx,
 		item: ast::TraitItemId,
 	},
@@ -1077,7 +1123,7 @@ pub(super) enum AstNodeRef {
 		block_index: TraitImplIdx,
 	},
 	TraitImplAssocType {
-		assoc_type_index: AssocTypeIdx,
+		assoc_type_index: AliasIdx,
 		item: ast::ImplItemId,
 		block_index: TraitImplIdx,
 	},
@@ -1097,7 +1143,6 @@ pub(super) enum AstNodeRef {
 	},
 	ImportedMemory {
 		memory_index: MemoryIdx,
-		import_index: ImportIdx,
 		import_entry: ast::ImportEntryId,
 	},
 	ImportedFunction {
@@ -1107,8 +1152,15 @@ pub(super) enum AstNodeRef {
 	},
 	ImportedGlobal {
 		global_index: GlobalIdx,
-		import_index: ImportIdx,
 		import_entry: ast::ImportEntryId,
+	},
+	PackageParam {
+		param_index: PackageParamIdx,
+		item: ast::ItemId,
+	},
+	PackageInstance {
+		instance: PackageInstanceIdx,
+		item: ast::ItemId,
 	},
 }
 
@@ -1149,7 +1201,7 @@ impl AstNodeRef {
 			}
 			Self::TypeAlias {
 				type_alias_index, ..
-			} => SignatureQuery::TypeAlias(type_alias_index),
+			} => SignatureQuery::Alias(type_alias_index),
 			Self::Trait { trait_index, .. } => {
 				SignatureQuery::Trait(trait_index)
 			}
@@ -1158,12 +1210,18 @@ impl AstNodeRef {
 			}
 			| Self::TraitImplAssocType {
 				assoc_type_index, ..
-			} => SignatureQuery::AssocType(assoc_type_index),
+			} => SignatureQuery::Alias(assoc_type_index),
 			Self::TraitImplBlock { block_index, .. } => {
 				SignatureQuery::TraitImpl(block_index)
 			}
 			Self::InherentImplBlock { block_index, .. } => {
 				SignatureQuery::InherentImpl(block_index)
+			}
+			Self::PackageParam { param_index, .. } => {
+				SignatureQuery::PackageParam(param_index)
+			}
+			Self::PackageInstance { instance, .. } => {
+				SignatureQuery::PackageInstance(instance)
 			}
 		}
 	}
@@ -1188,26 +1246,13 @@ pub struct ExportEntrySource {
 	pub external_span: SourceSpan,
 }
 
-/// One package's externally supplied declarations, independent of the
-/// modules in which their names are visible. A free function claims both
-/// tiers, as it does in its module's ordinary symbol table.
-#[derive(Default)]
-pub(super) struct PackageContract {
-	pub(super) members: FxHashMap<BindingKey, PackageMember>,
-}
-
+/// Where a package member is declared. Members are one package-wide
+/// namespace, whichever module declares them.
 #[derive(Clone, Copy)]
-pub(super) struct PackageMember {
-	pub(super) item: PackageMemberItem,
-	pub(super) namespace: Scope,
-	pub(super) source: SourceSpan,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum PackageMemberItem {
-	Function(FunctionIdx),
-	Constant(ConstIdx),
-	Type(TypeAliasIdx),
+struct PackageMember {
+	namespace: Scope,
+	source: SourceSpan,
+	slot: u32,
 }
 
 #[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
@@ -1224,9 +1269,6 @@ pub struct Declarations {
 	/// The entry each host-imported declaration is written in, by its row.
 	#[cfg_attr(any(debug_assertions, test), serde(skip))]
 	pub(super) import_entries: FxHashMap<ItemLoc, ImportEntry>,
-	/// Package-level contract keys, indexed by `PackageId`.
-	#[cfg_attr(any(debug_assertions, test), serde(skip))]
-	pub(super) package_contracts: Vec<PackageContract>,
 	pub traits: Vec<TraitDecl>,
 	pub trait_impls: Vec<TraitImplDecl>,
 	pub inherent_impls: Vec<InherentImplDecl>,
@@ -1241,10 +1283,12 @@ pub struct Declarations {
 	pub memories: Vec<MemoryDecl>,
 	pub globals: Vec<GlobalDecl>,
 	pub constants: Vec<ConstDecl>,
-	pub assoc_types: Vec<AssocTypeDecl>,
-	pub type_aliases: Vec<TypeAliasDecl>,
+	pub aliases: Vec<AliasDecl>,
+	pub package_params: Vec<PackageParamDecl>,
+	/// Each package's unique `package type` / `package const` parameters,
+	/// indexed by `PackageId`, in declaration order.
+	pub package_param_lists: Vec<Box<[PackageParamIdx]>>,
 	pub use_items: Vec<UseItemDecl>,
-	pub(super) use_paths: Vec<UsePathSegment>,
 	/// The `ItemLoc` of every language builtin recognized by name in the
 	/// core package — primitive types (`u8`, `funcref`, ...), `Bool`, `Char` and
 	/// operator traits (`Add`, `PartialEq`, ...) alike. `None` for any name
@@ -1269,29 +1313,29 @@ pub struct Declarations {
 #[derive(Default)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
 pub struct IntrinsicDefs {
-	pub u8: Option<TypeAliasIdx>,
-	pub i8: Option<TypeAliasIdx>,
-	pub u16: Option<TypeAliasIdx>,
-	pub i16: Option<TypeAliasIdx>,
-	pub u32: Option<TypeAliasIdx>,
-	pub i32: Option<TypeAliasIdx>,
-	pub u64: Option<TypeAliasIdx>,
-	pub i64: Option<TypeAliasIdx>,
-	pub f32: Option<TypeAliasIdx>,
-	pub f64: Option<TypeAliasIdx>,
+	pub u8: Option<AliasIdx>,
+	pub i8: Option<AliasIdx>,
+	pub u16: Option<AliasIdx>,
+	pub i16: Option<AliasIdx>,
+	pub u32: Option<AliasIdx>,
+	pub i32: Option<AliasIdx>,
+	pub u64: Option<AliasIdx>,
+	pub i64: Option<AliasIdx>,
+	pub f32: Option<AliasIdx>,
+	pub f64: Option<AliasIdx>,
 	/// core's `Bool` and `Char`, which the compiler's conditions and literals
 	/// are typed with.
 	pub bool: Option<EnumIdx>,
 	pub char: Option<StructIdx>,
-	pub funcref: Option<TypeAliasIdx>,
+	pub funcref: Option<AliasIdx>,
 	/// core's `Integer` typeset, whose members are the integer primitives.
 	/// Enum representations are checked against it.
 	pub integer: Option<TypesetIdx>,
 	/// Literal kinds: the types of literals that have no concrete type yet,
 	/// also used to annotate untyped constants.
-	pub integer_kind: Option<TypeAliasIdx>,
-	pub float_kind: Option<TypeAliasIdx>,
-	pub char_kind: Option<TypeAliasIdx>,
+	pub integer_kind: Option<AliasIdx>,
+	pub float_kind: Option<AliasIdx>,
+	pub char_kind: Option<AliasIdx>,
 	pub add: Option<TraitIdx>,
 	pub sub: Option<TraitIdx>,
 	pub mul: Option<TraitIdx>,
@@ -1307,50 +1351,63 @@ pub struct IntrinsicDefs {
 	pub not: Option<TraitIdx>,
 	pub partial_eq: Option<TraitIdx>,
 	pub partial_ord: Option<TraitIdx>,
-	/// core's `Eq`, the total-equality marker used by pattern tests.
+	/// core's `Eq`, structural equality: the compiler implements it and,
+	/// for a type that has it, supplies `PartialEq`.
 	pub eq: Option<TraitIdx>,
 	pub memory: Option<TraitIdx>,
 	/// `Memory`'s declaration of `Size`.
-	pub memory_size: Option<AssocTypeIdx>,
+	pub memory_size: Option<AliasIdx>,
 	pub global: Option<TraitIdx>,
 	pub global_mut: Option<TraitIdx>,
 	pub call: Option<TraitIdx>,
 	/// `Call`'s declarations of `Args` and `Result`, which a function
 	/// reference's type answers by a compiler rule.
-	pub call_args: Option<AssocTypeIdx>,
-	pub call_result: Option<AssocTypeIdx>,
+	pub call_args: Option<AliasIdx>,
+	pub call_result: Option<AliasIdx>,
 	pub function: Option<TraitIdx>,
 	pub stack_value: Option<TraitIdx>,
 	/// `StackValue`'s declaration of `Repr`, which every type answers by a
 	/// compiler rule.
-	pub stack_value_repr: Option<AssocTypeIdx>,
+	pub stack_value_repr: Option<AliasIdx>,
+	/// `Sized`, which the compiler answers from a type's linear-memory layout,
+	/// and its untyped `SIZE` and `ALIGN` constants.
+	pub sized: Option<TraitIdx>,
+	pub sized_size: Option<ConstIdx>,
+	pub sized_align: Option<ConstIdx>,
 	/// `Slice` and `Array`, which the compiler implements for the slices and
 	/// arrays `[T]` and `[T; N]`.
 	pub slice: Option<TraitIdx>,
 	pub array: Option<TraitIdx>,
 	/// `Slice`'s declaration of `Value`: a slice's or an array's element.
-	pub slice_value: Option<AssocTypeIdx>,
-	/// `Slice`'s bodiless `len` and `as_ref`, which lowering supplies from
-	/// the receiver's type. Its other functions, and `Array`'s, have bodies.
+	pub slice_value: Option<AliasIdx>,
+	/// `Slice`'s bodiless `len`, `as_ref` and `as_mut`, which lowering supplies
+	/// from the receiver's type. Its other functions, and `Array`'s, have bodies.
 	pub slice_len: Option<FunctionIdx>,
 	pub slice_as_ref: Option<FunctionIdx>,
+	pub slice_as_mut: Option<FunctionIdx>,
 	/// `Array`'s declaration of `LEN`: an array's length.
 	pub array_len: Option<ConstIdx>,
 	/// `Memory`'s declaration of `DATA_END`: where a memory's static data
 	/// ends, known once the program's data is laid out.
 	pub memory_data_end: Option<ConstIdx>,
+	/// The `SELF` declarations of `Memory`, `Global` and `Function`: an
+	/// item's own value, which its synthesized impl leaves to the compiler.
+	pub memory_self: Option<ConstIdx>,
+	pub global_self: Option<ConstIdx>,
+	pub function_self: Option<ConstIdx>,
 	/// `Pointer`, which the compiler implements for every pointer type, and
 	/// its declarations of `Memory`, `Pointee` and `Metadata`.
 	pub pointer: Option<TraitIdx>,
-	pub pointer_memory: Option<AssocTypeIdx>,
-	pub pointer_pointee: Option<AssocTypeIdx>,
-	pub pointer_metadata: Option<AssocTypeIdx>,
+	pub pointer_memory: Option<AliasIdx>,
+	pub pointer_pointee: Option<AliasIdx>,
+	pub pointer_metadata: Option<AliasIdx>,
 }
 
 impl IntrinsicDefs {
 	/// Whether the compiler supplies `function`, a member of `trait_index`
 	/// for a type that trait is implemented for structurally: `Call` of a
-	/// function reference, and `Slice`'s bodiless `len` and `as_ref`. Any
+	/// function reference, `PartialEq`'s `eq` and `ne` of a structurally
+	/// equal type, and `Slice`'s bodiless `len`, `as_ref` and `as_mut`. Any
 	/// other member of such a trait is its default body.
 	pub fn supplies(
 		&self,
@@ -1358,12 +1415,14 @@ impl IntrinsicDefs {
 		function: FunctionIdx,
 	) -> bool {
 		self.call == Some(trait_index)
-			|| [self.slice_len, self.slice_as_ref].contains(&Some(function))
+			|| self.partial_eq == Some(trait_index)
+			|| [self.slice_len, self.slice_as_ref, self.slice_as_mut]
+				.contains(&Some(function))
 	}
 
 	/// Whether `alias` is a type the compiler provides, a primitive or a
 	/// literal kind: one of the bodiless types `type_slot_mut` recognizes.
-	pub fn is_builtin_type(&self, alias: TypeAliasIdx) -> bool {
+	pub fn is_builtin_type(&self, alias: AliasIdx) -> bool {
 		[
 			self.u8,
 			self.i8,
@@ -1385,10 +1444,7 @@ impl IntrinsicDefs {
 
 	/// The mutable slot for `name` if it's one of the recognized primitive
 	/// type names — the one place that list is written.
-	fn type_slot_mut(
-		&mut self,
-		name: &str,
-	) -> Option<&mut Option<TypeAliasIdx>> {
+	fn type_slot_mut(&mut self, name: &str) -> Option<&mut Option<AliasIdx>> {
 		Some(match name {
 			"u8" => &mut self.u8,
 			"i8" => &mut self.i8,
@@ -1446,6 +1502,7 @@ impl IntrinsicDefs {
 			"Call" => &mut self.call,
 			"Function" => &mut self.function,
 			"StackValue" => &mut self.stack_value,
+			"Sized" => &mut self.sized,
 			"Slice" => &mut self.slice,
 			"Array" => &mut self.array,
 			"Pointer" => &mut self.pointer,
@@ -1499,14 +1556,15 @@ pub enum SignatureQuery {
 	Enum(EnumIdx),
 	Trait(TraitIdx),
 	Typeset(TypesetIdx),
-	TypeAlias(TypeAliasIdx),
+	Alias(AliasIdx),
 	Function(FunctionIdx),
 	Const(ConstIdx),
 	Memory(MemoryIdx),
 	Global(GlobalIdx),
-	AssocType(AssocTypeIdx),
 	TraitImpl(TraitImplIdx),
 	InherentImpl(InherentImplIdx),
+	PackageParam(PackageParamIdx),
+	PackageInstance(PackageInstanceIdx),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1514,10 +1572,8 @@ pub enum SignatureQuery {
 pub enum DeclKind {
 	Module(ModuleIdx),
 	Import(ImportIdx),
-	Package(PackageId),
-	/// A package instance, `package "key" as alias;`: the name it binds. What a path
-	/// continues into is the package it instantiates, which only
-	/// [`Namespaces::entered_by`] can say.
+	/// A package instance: `package "key" as alias`, a package's own
+	/// `package`, or `core`.
 	PackageInstance(PackageInstanceIdx),
 	Enum(EnumIdx),
 	EnumVariant(ConstIdx),
@@ -1528,8 +1584,10 @@ pub enum DeclKind {
 	Global(GlobalIdx),
 	Function(FunctionIdx),
 	Const(ConstIdx),
-	AssocType(AssocTypeIdx),
-	TypeAlias(TypeAliasIdx),
+	AssocType(AliasIdx),
+	TypeAlias(AliasIdx),
+	PackageType(PackageParamIdx),
+	PackageConst(PackageParamIdx),
 }
 
 impl DeclKind {
@@ -1541,6 +1599,7 @@ impl DeclKind {
 			DeclKind::Struct(_)
 			| DeclKind::Enum(_)
 			| DeclKind::TypeAlias(_)
+			| DeclKind::PackageType(_)
 			| DeclKind::Memory(_)
 			| DeclKind::Function(_)
 			| DeclKind::Global(_)
@@ -1548,10 +1607,11 @@ impl DeclKind {
 			DeclKind::Trait(_) => Some(TypeRole::Trait),
 			DeclKind::TypeSet(_) => Some(TypeRole::TypeSet),
 			DeclKind::Module(_)
-			| DeclKind::Package(_)
 			| DeclKind::PackageInstance(_)
 			| DeclKind::Import(_) => Some(TypeRole::Namespace),
-			DeclKind::EnumVariant(_) | DeclKind::Const(_) => None,
+			DeclKind::EnumVariant(_)
+			| DeclKind::Const(_)
+			| DeclKind::PackageConst(_) => None,
 		}
 	}
 
@@ -1560,8 +1620,7 @@ impl DeclKind {
 		match self {
 			DeclKind::Module(_) => "module",
 			DeclKind::Import(_) => "import block",
-			DeclKind::Package(_) => "package",
-			DeclKind::PackageInstance(_) => "package instance",
+			DeclKind::PackageInstance(_) => "package",
 			DeclKind::Enum(_) => "enum",
 			DeclKind::EnumVariant(_) => "enum variant",
 			DeclKind::Struct(_) => "struct",
@@ -1573,22 +1632,30 @@ impl DeclKind {
 			DeclKind::Const(_) => "constant",
 			DeclKind::AssocType(_) => "associated type",
 			DeclKind::TypeAlias(_) => "type alias",
+			DeclKind::PackageType(_) => "package type",
+			DeclKind::PackageConst(_) => "package constant",
 		}
 	}
 
-	/// Where the declaration's name is written, for diagnostics. A package,
-	/// module or import block has no declaration of its own to point at.
+	/// Where the declaration's name is written, for diagnostics. A package's
+	/// implicit self-instance, module or import block has no declaration of its
+	/// own to point at.
 	pub(super) fn declared_at(
 		self,
 		decls: &Declarations,
 	) -> Option<SourceSpan> {
 		let key = match self {
-			DeclKind::Module(_)
-			| DeclKind::Import(_)
-			| DeclKind::Package(_) => {
+			DeclKind::Module(_) | DeclKind::Import(_) => {
 				return None;
 			}
-			DeclKind::PackageInstance(index) => index.loc(decls),
+			DeclKind::PackageInstance(index) => {
+				if decls.namespaces.package_instances()[usize::from(index)]
+					.is_self_package()
+				{
+					return None;
+				}
+				index.loc(decls)
+			}
 			DeclKind::Enum(index) => index.loc(decls),
 			DeclKind::EnumVariant(index) | DeclKind::Const(index) => {
 				index.loc(decls)
@@ -1601,17 +1668,23 @@ impl DeclKind {
 			DeclKind::Function(index) => index.loc(decls),
 			DeclKind::AssocType(index) => index.loc(decls),
 			DeclKind::TypeAlias(index) => index.loc(decls),
+			DeclKind::PackageType(index) | DeclKind::PackageConst(index) => {
+				index.loc(decls)
+			}
 		};
 		Some(decls.declaration_span(key))
 	}
 }
 
-/// Something a path can continue into: what `a::` names when `a` is a
-/// package, a module, an enum or an import block. Each is addressed by its
-/// owner's own index, so the handle and the owner are one thing.
+index_newtype!(NamespaceIdx);
+
+/// A namespace's identity, independent of the declaration that owns it.
+pub use NamespaceIdx as Namespace;
+
+/// The declaration owning a namespace; not an index into namespace storage.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
-pub enum Namespace {
+pub enum NamespaceOwner {
 	Package(PackageId),
 	Module(ModuleIdx),
 	Enum(EnumIdx),
@@ -1624,31 +1697,12 @@ pub enum Namespace {
 /// names. Enums expose variants through paths and are not scopes.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
-pub enum Scope {
-	Package(PackageId),
-	Module(ModuleIdx),
-	Import(ImportIdx),
-}
+pub struct Scope(NamespaceIdx);
 
 impl From<Scope> for Namespace {
 	#[inline]
 	fn from(scope: Scope) -> Self {
-		match scope {
-			Scope::Package(package) => Self::Package(package),
-			Scope::Module(module) => Self::Module(module),
-			Scope::Import(import) => Self::Import(import),
-		}
-	}
-}
-
-impl Namespace {
-	pub(super) fn as_scope(self) -> Option<Scope> {
-		match self {
-			Self::Package(package) => Some(Scope::Package(package)),
-			Self::Module(module) => Some(Scope::Module(module)),
-			Self::Import(import) => Some(Scope::Import(import)),
-			Self::Enum(_) => None,
-		}
+		scope.0
 	}
 }
 
@@ -1711,11 +1765,12 @@ impl SymbolTable {
 	}
 }
 
-/// A scope's symbols, plus what only a scope has: a place in the lexical tree
-/// and the globs its `use path::*;` items brought in.
+/// Lexical metadata alongside a namespace's symbols: its owner, place in the
+/// lexical tree and the globs its `use path::*;` items brought in.
 #[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
 pub struct ScopeTable {
-	pub symbols: SymbolTable,
+	owner: ScopeOwner,
+	declaration: ItemLoc,
 	pub parent: Option<Scope>,
 	/// The package this scope belongs to — every scope is inside exactly
 	/// one, so it's stored rather than recovered by walking parents.
@@ -1727,35 +1782,16 @@ pub struct ScopeTable {
 }
 
 impl ScopeTable {
-	/// A module or import block has the same explicit scope qualifiers:
-	/// `self` names its own declaration `own`, `super` the one of the scope
-	/// it is written in, `parent_key`, and `package` its package's root.
-	/// `super` is private, so it is reached from the scope and its
-	/// descendants only (`super::super::x`): a glob from its parent does not
-	/// bring it in, and `shapes::super` is not a path.
+	/// Describe a child lexical scope; `push_scope` installs its qualifiers.
 	fn child(
-		mut symbols: SymbolTable,
+		owner: ScopeOwner,
 		own: ItemLoc,
 		parent: Scope,
-		parent_key: ItemLoc,
 		package_id: PackageId,
 	) -> Self {
-		for (name, target, visibility) in [
-			(Keyword::SelfLower, own, Visibility::Public),
-			(
-				Keyword::Package,
-				ItemLoc::new(Namespace::Package(package_id), DeclIdx::SELF),
-				Visibility::Public,
-			),
-			(Keyword::Super, parent_key, Visibility::Private),
-		] {
-			symbols.bindings.insert(
-				BindingKey::ty(name.symbol()),
-				Binding::definition(target, visibility),
-			);
-		}
 		Self {
-			symbols,
+			owner,
+			declaration: own,
 			parent: Some(parent),
 			package_id,
 			glob_imports: Vec::new(),
@@ -1763,24 +1799,202 @@ impl ScopeTable {
 	}
 }
 
-/// Every namespace's table, each list indexed by its owner's own index:
-/// `packages` by `PackageId`, `modules` by `ModuleIdx`, `enums` by `EnumIdx`
-/// and `imports` by `ImportIdx`. An owner and its table are pushed together,
-/// which is what keeps the two aligned.
+#[derive(Clone, Copy)]
+#[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
+enum ScopeOwner {
+	Package(PackageId),
+	Module(ModuleIdx),
+	Import(ImportIdx),
+}
+
+#[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
+enum NamespaceKind {
+	Scope(ScopeTable),
+	/// Variant expressions retain their enclosing lexical scope.
+	Enum {
+		owner: EnumIdx,
+		scope: Scope,
+	},
+}
+
+#[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
+struct NamespaceData {
+	symbols: SymbolTable,
+	kind: NamespaceKind,
+}
+
+/// One arena for every namespace. Owners and lexical scopes address the same
+/// entries; package IDs have a small root-handle mapping, not separate tables.
 #[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
 pub struct Namespaces {
 	/// The package that provides the core: its root is the prelude, the
 	/// last place an unqualified name is looked up, and a builtin name
 	/// (`u8`, `Add`, ...) is only recognized in it.
 	core_package: PackageId,
-	packages: Vec<ScopeTable>,
-	modules: Vec<ScopeTable>,
-	enums: Vec<SymbolTable>,
-	imports: Vec<ScopeTable>,
-	/// Every package instance, indexed by `PackageInstanceIdx`. Held here because what
-	/// a package instance's alias leads into is part of how a path walks, and the
-	/// item says which package that is.
+	entries: Vec<NamespaceData>,
+	packages: Vec<Scope>,
+	/// Every package instance (each package's implicit `package` self-instance
+	/// plus explicit `package "key" as alias` sites), indexed by
+	/// `PackageInstanceIdx`.
 	package_instances: Vec<PackageInstanceDecl>,
+	/// Interned package instance hop chains crossed by `use` bindings and
+	/// globs, plus precomputed concatenations across nested globs.
+	package_chains: PackageChainArena,
+}
+
+#[derive(Clone, Copy)]
+#[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
+struct ChainRange {
+	start: u32,
+	len: u32,
+}
+
+#[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
+pub(super) struct PackageChainArena {
+	elements: Vec<PackageInstanceIdx>,
+	ranges: Vec<ChainRange>,
+	#[cfg_attr(any(debug_assertions, test), serde(skip))]
+	step_intern:
+		FxHashMap<(PackageChainIdx, PackageInstanceIdx), PackageChainIdx>,
+	#[cfg_attr(any(debug_assertions, test), serde(skip))]
+	concat_pairs:
+		FxHashMap<(PackageChainIdx, PackageChainIdx), PackageChainIdx>,
+}
+
+impl PackageChainArena {
+	fn new() -> Self {
+		Self {
+			elements: Vec::new(),
+			ranges: vec![ChainRange { start: 0, len: 0 }],
+			step_intern: FxHashMap::default(),
+			concat_pairs: FxHashMap::default(),
+		}
+	}
+
+	fn is_empty(&self) -> bool {
+		self.ranges.len() <= 1
+	}
+
+	fn slice(&self, chain: PackageChainIdx) -> &[PackageInstanceIdx] {
+		let range = self.ranges[usize::from(chain)];
+		if range.len == 0 {
+			&[]
+		} else {
+			&self.elements[range.start as usize..][..range.len as usize]
+		}
+	}
+
+	fn append(
+		&mut self,
+		parent: PackageChainIdx,
+		instance: PackageInstanceIdx,
+	) -> PackageChainIdx {
+		if let Some(&existing) = self.step_intern.get(&(parent, instance)) {
+			return existing;
+		}
+		let id =
+			PackageChainIdx::new(u32::try_from(self.ranges.len()).unwrap());
+		let start = u32::try_from(self.elements.len()).unwrap();
+		let parent_range = self.ranges[usize::from(parent)];
+		let parent_start = parent_range.start as usize;
+		let parent_len = parent_range.len as usize;
+		self.elements
+			.extend_from_within(parent_start..parent_start + parent_len);
+		self.elements.push(instance);
+		let len = u32::try_from(parent_len + 1).unwrap();
+		self.ranges.push(ChainRange { start, len });
+		self.step_intern.insert((parent, instance), id);
+		id
+	}
+
+	fn concat_intern(
+		&mut self,
+		prefix: PackageChainIdx,
+		inner: PackageChainIdx,
+	) -> PackageChainIdx {
+		if prefix == PackageChainIdx::EMPTY {
+			return inner;
+		}
+		if inner == PackageChainIdx::EMPTY {
+			return prefix;
+		}
+		if let Some(&cached) = self.concat_pairs.get(&(prefix, inner)) {
+			return cached;
+		}
+		let inner_range = self.ranges[usize::from(inner)];
+		let inner_start = inner_range.start as usize;
+		let inner_len = inner_range.len as usize;
+		let mut combined = prefix;
+		for offset in 0..inner_len {
+			let instance = self.elements[inner_start + offset];
+			combined = self.append(combined, instance);
+		}
+		self.concat_pairs.insert((prefix, inner), combined);
+		combined
+	}
+
+	fn concat_readonly(
+		&self,
+		prefix: PackageChainIdx,
+		inner: PackageChainIdx,
+	) -> PackageChainIdx {
+		if prefix == PackageChainIdx::EMPTY {
+			return inner;
+		}
+		if inner == PackageChainIdx::EMPTY {
+			return prefix;
+		}
+		*self.concat_pairs.get(&(prefix, inner)).expect(
+			"nested glob package chains are precomputed during import resolution",
+		)
+	}
+}
+
+enum ChainSink<'a> {
+	ReadOnly(&'a PackageChainArena),
+	Intern(&'a mut PackageChainArena),
+}
+
+impl ChainSink<'_> {
+	fn concat(
+		&mut self,
+		prefix: PackageChainIdx,
+		inner: PackageChainIdx,
+	) -> PackageChainIdx {
+		match self {
+			Self::ReadOnly(arena) => arena.concat_readonly(prefix, inner),
+			Self::Intern(arena) => arena.concat_intern(prefix, inner),
+		}
+	}
+}
+
+/// Owner records borrowed by import resolution, which mutates namespace
+/// bindings but never these declarations.
+#[derive(Clone, Copy)]
+pub(super) struct NamespaceDeclarations<'a> {
+	pub(super) modules: &'a [ModuleDecl],
+	pub(super) enums: &'a [EnumDecl],
+	pub(super) imports: &'a [ImportDecl],
+}
+
+impl NamespaceDeclarations<'_> {
+	pub(super) fn entered_by(
+		self,
+		namespaces: &Namespaces,
+		loc: ItemLoc,
+	) -> Option<NamespaceIdx> {
+		Some(match namespaces.kind(loc) {
+			DeclKind::Module(id) => self.modules[usize::from(id)].scope.into(),
+			DeclKind::Enum(id) => self.enums[usize::from(id)].namespace,
+			DeclKind::Import(id) => self.imports[usize::from(id)].scope.into(),
+			DeclKind::PackageInstance(id) => namespaces
+				.package_scope(
+					namespaces.package_instances[usize::from(id)].package?,
+				)
+				.into(),
+			_ => return None,
+		})
+	}
 }
 
 /// The result of [`Namespaces::lookup`]/[`Namespaces::indirect_lookup`].
@@ -1809,6 +2023,9 @@ pub(super) enum BindingLookup {
 		/// visible there, a named import or a glob; `None` for a declaration
 		/// in that namespace.
 		import: Option<UseItemIndex>,
+		/// Explicit package instance chain crossed by this binding or glob
+		/// chain, outermost first (`PackageChainIdx::EMPTY` within a package).
+		chain: PackageChainIdx,
 	},
 	Ambiguous(Box<[GlobCandidate]>),
 }
@@ -1829,10 +2046,12 @@ pub(super) struct SkippedBinding {
 /// Two different kinds of "accessible" are in play here, at two different
 /// times. `BindingTarget::Accessible`/`Inaccessible` records whether *the
 /// edge that installed a binding* could see its def — baked in once. The
-/// same `ItemLoc` reached through two `pub` edges (e.g. a diamond re-export)
-/// isn't a conflict, and when the two edges disagree, `Accessible` wins
-/// silently, same as `try_insert_binding` resolves the same disagreement
-/// for a direct same-namespace collision.
+/// same `ItemLoc` reached through two `pub` edges in the same package instance
+/// (e.g. a diamond re-export) isn't a conflict, and when the two edges
+/// disagree, `Accessible` wins silently, same as `try_insert_binding` resolves
+/// the same disagreement for a direct same-namespace collision. Two globs
+/// reaching the same `ItemLoc` through different package instances are kept
+/// distinct and reported as ambiguous.
 ///
 /// Separately, a candidate's `reachable` says whether *this query's*
 /// accessor may name it. A lone real candidate is always kept as `One`,
@@ -1860,6 +2079,8 @@ pub(super) struct GlobCandidate {
 	pub(super) span: SourceSpan,
 	/// The glob's `use` item.
 	pub(super) glob: UseItemIndex,
+	/// Package instance chain crossed along this glob candidate.
+	pub(super) chain: PackageChainIdx,
 }
 
 enum Candidates {
@@ -1917,7 +2138,7 @@ impl CandidateMerge {
 					.loc()
 					.expect("a real candidate always carries a DefKey");
 
-				if first_key == loc {
+				if first_key == loc && first.chain == candidate.chain {
 					if matches!(candidate.target, BindingTarget::Accessible(_))
 						&& matches!(
 							first.target,
@@ -1947,9 +2168,10 @@ impl CandidateMerge {
 				if !candidate.reachable {
 					return;
 				}
-				let slot = items
-					.iter_mut()
-					.find(|item| item.target.loc() == Some(loc));
+				let slot = items.iter_mut().find(|item| {
+					item.target.loc() == Some(loc)
+						&& item.chain == candidate.chain
+				});
 				match slot {
 					Some(slot)
 						if matches!(
@@ -1980,6 +2202,7 @@ impl CandidateMerge {
 					visibility: found.visibility,
 					reachable: found.reachable,
 					import: Some(found.glob),
+					chain: found.chain,
 				}
 			}
 			Candidates::Many(items) => {
@@ -1993,11 +2216,93 @@ impl Namespaces {
 	fn new(core_package: PackageId) -> Self {
 		Self {
 			core_package,
+			entries: Vec::new(),
 			packages: Vec::new(),
-			modules: Vec::new(),
-			enums: Vec::new(),
-			imports: Vec::new(),
 			package_instances: Vec::new(),
+			package_chains: PackageChainArena::new(),
+		}
+	}
+
+	pub(super) fn package_chain(
+		&self,
+		chain: PackageChainIdx,
+	) -> &[PackageInstanceIdx] {
+		self.package_chains.slice(chain)
+	}
+
+	pub(super) fn append_package_chain(
+		&mut self,
+		parent: PackageChainIdx,
+		instance: PackageInstanceIdx,
+	) -> PackageChainIdx {
+		self.package_chains.append(parent, instance)
+	}
+
+	pub(super) fn concat_package_chains(
+		&mut self,
+		prefix: PackageChainIdx,
+		inner: PackageChainIdx,
+	) -> PackageChainIdx {
+		self.package_chains.concat_intern(prefix, inner)
+	}
+
+	/// Precomputes every `(glob.chain, inner.chain)` pair reachable across
+	/// nested `glob_imports` so post-prescan `&self` lookups stay O(1).
+	pub(super) fn precompute_package_chain_concats(&mut self) {
+		if self.package_chains.is_empty() {
+			return;
+		}
+		let mut reachable: Vec<Vec<PackageChainIdx>> =
+			vec![Vec::new(); self.entries.len()];
+		for (ns_idx, entry) in self.entries.iter().enumerate() {
+			let NamespaceKind::Scope(scope_table) = &entry.kind else {
+				continue;
+			};
+			for binding in entry.symbols.bindings.values() {
+				if let BindingSource::Import { chain, .. } = binding.source
+					&& chain != PackageChainIdx::EMPTY
+					&& !reachable[ns_idx].contains(&chain)
+				{
+					reachable[ns_idx].push(chain);
+				}
+			}
+			for glob in &scope_table.glob_imports {
+				if glob.chain != PackageChainIdx::EMPTY
+					&& !reachable[ns_idx].contains(&glob.chain)
+				{
+					reachable[ns_idx].push(glob.chain);
+				}
+			}
+		}
+		loop {
+			let mut changed = false;
+			for ns_idx in 0..self.entries.len() {
+				let NamespaceKind::Scope(scope_table) =
+					&self.entries[ns_idx].kind
+				else {
+					continue;
+				};
+				for &glob in &scope_table.glob_imports {
+					let target_idx = usize::from(glob.namespace);
+					if target_idx == ns_idx {
+						continue;
+					}
+					let len = reachable[target_idx].len();
+					for i in 0..len {
+						let inner = reachable[target_idx][i];
+						let combined = self
+							.package_chains
+							.concat_intern(glob.chain, inner);
+						if !reachable[ns_idx].contains(&combined) {
+							reachable[ns_idx].push(combined);
+							changed = true;
+						}
+					}
+				}
+			}
+			if !changed {
+				break;
+			}
 		}
 	}
 
@@ -2005,75 +2310,124 @@ impl Namespaces {
 		self.core_package
 	}
 
-	pub(super) fn symbols(&self, namespace: Namespace) -> &SymbolTable {
-		match namespace {
-			Namespace::Package(package) => {
-				&self.packages[package.as_usize()].symbols
-			}
-			Namespace::Module(module) => {
-				&self.modules[usize::from(module)].symbols
-			}
-			Namespace::Enum(enum_index) => &self.enums[usize::from(enum_index)],
-			Namespace::Import(import) => {
-				&self.imports[usize::from(import)].symbols
-			}
+	pub fn package_scope(&self, package: PackageId) -> Scope {
+		self.packages[package.as_usize()]
+	}
+
+	pub fn owner(&self, namespace: Namespace) -> NamespaceOwner {
+		match &self.entries[usize::from(namespace)].kind {
+			NamespaceKind::Scope(scope) => match scope.owner {
+				ScopeOwner::Package(id) => NamespaceOwner::Package(id),
+				ScopeOwner::Module(id) => NamespaceOwner::Module(id),
+				ScopeOwner::Import(id) => NamespaceOwner::Import(id),
+			},
+			NamespaceKind::Enum { owner, .. } => NamespaceOwner::Enum(*owner),
 		}
 	}
 
-	fn symbols_mut(&mut self, namespace: Namespace) -> &mut SymbolTable {
-		match namespace {
-			Namespace::Package(package) => {
-				&mut self.packages[package.as_usize()].symbols
-			}
-			Namespace::Module(module) => {
-				&mut self.modules[usize::from(module)].symbols
-			}
-			Namespace::Enum(enum_index) => {
-				&mut self.enums[usize::from(enum_index)]
-			}
-			Namespace::Import(import) => {
-				&mut self.imports[usize::from(import)].symbols
-			}
+	pub(super) fn as_scope(&self, namespace: Namespace) -> Option<Scope> {
+		match self.entries[usize::from(namespace)].kind {
+			NamespaceKind::Scope(_) => Some(Scope(namespace)),
+			NamespaceKind::Enum { .. } => None,
 		}
+	}
+
+	pub(super) fn lexical_scope(&self, namespace: Namespace) -> Scope {
+		match self.entries[usize::from(namespace)].kind {
+			NamespaceKind::Scope(_) => Scope(namespace),
+			NamespaceKind::Enum { scope, .. } => scope,
+		}
+	}
+
+	fn next_index(&self) -> NamespaceIdx {
+		NamespaceIdx::new(u32::try_from(self.entries.len()).unwrap())
+	}
+
+	/// `self` names the scope's declaration, `package` its package root, and
+	/// a child's private `super` its parent declaration. Private `super` is
+	/// not exposed through a parent's glob or a sibling's qualified path.
+	fn push_scope(
+		&mut self,
+		mut symbols: SymbolTable,
+		data: ScopeTable,
+	) -> Scope {
+		let scope = Scope(self.next_index());
+		let root = if data.parent.is_none() {
+			data.declaration
+		} else {
+			ItemLoc::new(
+				self.package_scope(data.package_id).into(),
+				DeclIdx::SELF,
+			)
+		};
+		for (name, target) in [
+			(Keyword::SelfLower, data.declaration),
+			(Keyword::Package, root),
+		] {
+			symbols.bindings.insert(
+				BindingKey::ty(name.symbol()),
+				Binding::definition(target, Visibility::Public),
+			);
+		}
+		if let Some(parent) = data.parent {
+			symbols.bindings.insert(
+				BindingKey::ty(Keyword::Super.symbol()),
+				Binding::definition(
+					self.scope(parent).declaration,
+					Visibility::Private,
+				),
+			);
+		}
+		self.entries.push(NamespaceData {
+			symbols,
+			kind: NamespaceKind::Scope(data),
+		});
+		scope
+	}
+
+	pub(super) fn symbols(&self, namespace: Namespace) -> &SymbolTable {
+		&self.entries[usize::from(namespace)].symbols
+	}
+
+	fn symbols_mut(&mut self, namespace: Namespace) -> &mut SymbolTable {
+		&mut self.entries[usize::from(namespace)].symbols
 	}
 
 	/// Every declaration of every namespace, in no particular order.
 	pub fn keys(&self) -> impl Iterator<Item = ItemLoc> + '_ {
-		let packages = self
-			.packages
-			.iter()
-			.map(|table| Namespace::Package(table.package_id));
-		let modules = (0..self.modules.len())
-			.map(|index| Namespace::Module(ModuleIdx::new(index as u32)));
-		let enums = (0..self.enums.len())
-			.map(|index| Namespace::Enum(EnumIdx::new(index as u32)));
-		let imports = (0..self.imports.len())
-			.map(|index| Namespace::Import(ImportIdx::new(index as u32)));
-		packages
-			.chain(modules)
-			.chain(enums)
-			.chain(imports)
-			.flat_map(move |namespace| {
-				(0..self.symbols(namespace).items.len()).map(move |index| {
-					ItemLoc::new(namespace, DeclIdx::new(index as u32))
-				})
+		self.indices().flat_map(move |namespace| {
+			(0..self.symbols(namespace).items.len()).map(move |index| {
+				ItemLoc::new(namespace, DeclIdx::new(index as u32))
 			})
+		})
+	}
+
+	pub(super) fn indices(&self) -> impl Iterator<Item = NamespaceIdx> + '_ {
+		(0..self.entries.len()).map(|index| NamespaceIdx::new(index as u32))
+	}
+
+	/// Every lexical namespace; enum tables are not writing scopes.
+	pub fn scopes(&self) -> impl Iterator<Item = Scope> + '_ {
+		self.indices()
+			.filter_map(|namespace| self.as_scope(namespace))
 	}
 
 	pub(super) fn scope(&self, scope: Scope) -> &ScopeTable {
-		match scope {
-			Scope::Package(package) => &self.packages[package.as_usize()],
-			Scope::Module(module) => &self.modules[usize::from(module)],
-			Scope::Import(import) => &self.imports[usize::from(import)],
-		}
+		let NamespaceKind::Scope(data) =
+			&self.entries[usize::from(scope.0)].kind
+		else {
+			unreachable!("Scope handles only address lexical scopes")
+		};
+		data
 	}
 
 	pub(super) fn scope_mut(&mut self, scope: Scope) -> &mut ScopeTable {
-		match scope {
-			Scope::Package(package) => &mut self.packages[package.as_usize()],
-			Scope::Module(module) => &mut self.modules[usize::from(module)],
-			Scope::Import(import) => &mut self.imports[usize::from(import)],
-		}
+		let NamespaceKind::Scope(data) =
+			&mut self.entries[usize::from(scope.0)].kind
+		else {
+			unreachable!("Scope handles only address lexical scopes")
+		};
+		data
 	}
 
 	pub(super) fn file_id(&self, namespace: Namespace) -> FileId {
@@ -2094,22 +2448,33 @@ impl Namespaces {
 		&self.package_instances
 	}
 
-	/// The namespace a path continues into after `loc`: what `a::` names
-	/// when `a` is a package, a module, an enum, an import block or a crate
-	/// item. `None` for anything a path cannot continue through.
-	pub(super) fn entered_by(&self, loc: ItemLoc) -> Option<Namespace> {
-		Some(match self.kind(loc) {
-			DeclKind::Package(package) => Namespace::Package(package),
-			DeclKind::Module(module) => Namespace::Module(module),
-			DeclKind::Enum(enum_index) => Namespace::Enum(enum_index),
-			DeclKind::Import(import) => Namespace::Import(import),
-			// Until instances are told apart, a package instance leads into its
-			// package's own namespace.
-			DeclKind::PackageInstance(index) => Namespace::Package(
-				self.package_instances[usize::from(index)].package?,
-			),
-			_ => return None,
-		})
+	/// Explicit `package "key" as alias` sites across all packages, in scan
+	/// order (excluding each package's implicit `package` self-instance).
+	pub fn package_sites(
+		&self,
+	) -> impl Iterator<Item = &PackageInstanceDecl> + '_ {
+		self.package_instances
+			.iter()
+			.filter(|instance| !instance.is_self_package())
+	}
+
+	/// The implicit self-instance (`package`) for `package`.
+	pub fn self_instance(&self, package: PackageId) -> PackageInstanceIdx {
+		PackageInstanceIdx::new(package.as_usize() as u32)
+	}
+
+	/// The rows of the explicit package instances that instantiate `package`,
+	/// in any package and scope, in the order they were scanned: what
+	/// `Declarations::entered_by` maps back to `package`.
+	pub fn instances_of(
+		&self,
+		package: PackageId,
+	) -> impl Iterator<Item = ItemLoc> + '_ {
+		(self.package_instances.iter())
+			.filter(move |instance| {
+				!instance.is_self_package() && instance.package == Some(package)
+			})
+			.map(|instance| instance.loc)
 	}
 
 	/// Whether `scope` is `ancestor` itself, or nested inside it.
@@ -2137,8 +2502,8 @@ impl Namespaces {
 			Visibility::Public => true,
 			// An enum has no lexical scope; import signatures do, and inherit
 			// access to private declarations in their enclosing module.
-			Visibility::Private => target
-				.as_scope()
+			Visibility::Private => self
+				.as_scope(target)
 				.is_some_and(|target| self.contains(target, accessor)),
 		}
 	}
@@ -2218,6 +2583,7 @@ impl Namespaces {
 	/// possible: a `HashMap` has at most one entry per key. Accessor-blind
 	/// by design — filtering happens one level up, once multiple
 	/// candidates are actually competing.
+	#[cfg(test)]
 	pub(super) fn direct_lookup(
 		&self,
 		namespace: Namespace,
@@ -2226,112 +2592,13 @@ impl Namespaces {
 		self.symbols(namespace).bindings.get(&key)
 	}
 
-	/// What `target` exposes through its `use path::*;` edges, filtered to
-	/// the ones `accessor` may actually see — a glob is just another
-	/// binding with a visibility, so a `pub` one is visible to anyone and a
-	/// private one only to `target` itself and its descendants, the same
-	/// rule `is_accessible_from` applies everywhere else. Recurses via
-	/// `lookup` at each hop, not into itself, so a re-export chain composes
-	/// through direct declarations and further re-exports alike. Terminates
-	/// because import resolution rejects any cycle that an accessor could
-	/// actually traverse. Only a scope has globs.
-	///
-	/// `accessor` also matters once two *distinct* candidates compete: a
-	/// candidate `accessor` could never legally choose is excluded right
-	/// then, rather than surviving into a misleading `Ambiguous`. A lone
-	/// candidate is always returned `Found`, visibility included,
-	/// regardless of whether `accessor` can see *that candidate* — deferred
-	/// to the caller, same as a direct (non-glob) hit already is.
-	fn indirect_lookup(
-		&self,
-		use_items: &[UseItemDecl],
-		accessor: Scope,
-		target: Namespace,
-		key: BindingKey,
-	) -> BindingLookup {
-		let Some(target) = target.as_scope() else {
-			return BindingLookup::NotFound { skipped: None };
-		};
-		let mut candidates = CandidateMerge::new();
-
-		for glob in self.scope(target).glob_imports.iter().copied() {
-			let item = &use_items[usize::from(glob.use_item)];
-			let glob_visibility = Visibility::from(item.pub_at);
-			if !self.is_accessible_from(
-				accessor,
-				target.into(),
-				glob_visibility,
-			) {
-				continue;
-			}
-			let edge_span = self.glob_span(use_items, glob.use_item);
-
-			match self.lookup(use_items, accessor, glob.namespace, key) {
-				BindingLookup::NotFound { skipped } => {
-					if let Some(skipped) = skipped {
-						candidates.skip(skipped);
-					}
-				}
-				// A glob brings in only what the scope it is written in can
-				// see in the namespace it names.
-				BindingLookup::Found {
-					target: found,
-					visibility,
-					..
-				} if !self.is_accessible_from(
-					target,
-					glob.namespace,
-					visibility,
-				) =>
-				{
-					if let Some(loc) = found.loc() {
-						candidates.skip(SkippedBinding {
-							loc,
-							glob: glob.use_item,
-						});
-					}
-				}
-				// Reachable as far as the binding is: the glob itself is
-				// visible to `accessor`, checked above.
-				BindingLookup::Found {
-					target,
-					visibility,
-					reachable,
-					..
-				} => {
-					candidates.push(GlobCandidate {
-						target,
-						visibility,
-						reachable,
-						span: edge_span,
-						glob: glob.use_item,
-					});
-				}
-				BindingLookup::Ambiguous(nested) => {
-					for candidate in nested {
-						candidates.push(GlobCandidate {
-							glob: glob.use_item,
-							..candidate
-						});
-					}
-				}
-			}
-		}
-
-		candidates.finish()
-	}
-
 	/// Where the glob `index` is written.
 	pub(super) fn glob_span(
 		&self,
 		use_items: &[UseItemDecl],
 		index: UseItemIndex,
 	) -> SourceSpan {
-		let item = &use_items[usize::from(index)];
-		let UseItemKind::Glob { span, .. } = item.kind else {
-			unreachable!("a glob edge is always produced by a glob item")
-		};
-		SourceSpan::new(self.file_id(item.namespace.into()), span)
+		glob_span_in(&self.entries, use_items, index)
 	}
 
 	/// What `target` exposes to `accessor` — `direct_lookup`, falling back
@@ -2346,22 +2613,33 @@ impl Namespaces {
 		target: Namespace,
 		key: BindingKey,
 	) -> BindingLookup {
-		match self.direct_lookup(target, key) {
-			Some(binding) => BindingLookup::Found {
-				target: binding.target,
-				visibility: binding.visibility,
-				reachable: self.is_accessible_from(
-					accessor,
-					target,
-					binding.visibility,
-				),
-				import: match binding.source {
-					BindingSource::Definition => None,
-					BindingSource::Import(import) => Some(import),
-				},
-			},
-			None => self.indirect_lookup(use_items, accessor, target, key),
-		}
+		lookup_in(
+			&self.entries,
+			use_items,
+			&mut ChainSink::ReadOnly(&self.package_chains),
+			accessor,
+			target,
+			key,
+		)
+	}
+
+	/// Variant of [`Self::lookup`] used during import resolution while nested
+	/// glob chain concatenations are still being discovered and interned.
+	pub(super) fn lookup_interning(
+		&mut self,
+		use_items: &[UseItemDecl],
+		accessor: Scope,
+		target: Namespace,
+		key: BindingKey,
+	) -> BindingLookup {
+		lookup_in(
+			&self.entries,
+			use_items,
+			&mut ChainSink::Intern(&mut self.package_chains),
+			accessor,
+			target,
+			key,
+		)
 	}
 
 	/// What an unqualified name `key` written in `accessor` binds: in the
@@ -2374,21 +2652,246 @@ impl Namespaces {
 		accessor: Scope,
 		key: BindingKey,
 	) -> BindingLookup {
-		let own = Namespace::from(accessor);
-		match self.lookup(use_items, accessor, own, key) {
+		lookup_unqualified_in(
+			&self.entries,
+			&self.packages,
+			self.core_package,
+			use_items,
+			&mut ChainSink::ReadOnly(&self.package_chains),
+			accessor,
+			key,
+		)
+	}
+
+	pub(super) fn lookup_unqualified_interning(
+		&mut self,
+		use_items: &[UseItemDecl],
+		accessor: Scope,
+		key: BindingKey,
+	) -> BindingLookup {
+		lookup_unqualified_in(
+			&self.entries,
+			&self.packages,
+			self.core_package,
+			use_items,
+			&mut ChainSink::Intern(&mut self.package_chains),
+			accessor,
+			key,
+		)
+	}
+}
+
+fn entry_as_scope(
+	entries: &[NamespaceData],
+	namespace: Namespace,
+) -> Option<Scope> {
+	match entries[usize::from(namespace)].kind {
+		NamespaceKind::Scope(_) => Some(Scope(namespace)),
+		NamespaceKind::Enum { .. } => None,
+	}
+}
+
+fn entry_scope(entries: &[NamespaceData], scope: Scope) -> &ScopeTable {
+	let NamespaceKind::Scope(data) = &entries[usize::from(scope.0)].kind else {
+		unreachable!("Scope handles only address lexical scopes")
+	};
+	data
+}
+
+fn entry_contains(
+	entries: &[NamespaceData],
+	ancestor: Scope,
+	scope: Scope,
+) -> bool {
+	let mut current = Some(scope);
+	while let Some(scope) = current {
+		if scope == ancestor {
+			return true;
+		}
+		current = entry_scope(entries, scope).parent;
+	}
+	false
+}
+
+fn entry_is_accessible_from(
+	entries: &[NamespaceData],
+	accessor: Scope,
+	target: Namespace,
+	visibility: Visibility,
+) -> bool {
+	match visibility {
+		Visibility::Public => true,
+		Visibility::Private => entry_as_scope(entries, target)
+			.is_some_and(|target| entry_contains(entries, target, accessor)),
+	}
+}
+
+fn glob_span_in(
+	entries: &[NamespaceData],
+	use_items: &[UseItemDecl],
+	index: UseItemIndex,
+) -> SourceSpan {
+	let item = &use_items[usize::from(index)];
+	let UseItemKind::Glob { span, .. } = item.kind else {
+		unreachable!("a glob edge is always produced by a glob item")
+	};
+	SourceSpan::new(
+		entries[usize::from(item.namespace.0)].symbols.file_id,
+		span,
+	)
+}
+
+fn lookup_unqualified_in(
+	entries: &[NamespaceData],
+	packages: &[Scope],
+	core_package: PackageId,
+	use_items: &[UseItemDecl],
+	chains: &mut ChainSink<'_>,
+	accessor: Scope,
+	key: BindingKey,
+) -> BindingLookup {
+	let own = Namespace::from(accessor);
+	match lookup_in(entries, use_items, chains, accessor, own, key) {
+		BindingLookup::NotFound { skipped } => {
+			let prelude = packages[core_package.as_usize()].into();
+			match lookup_in(entries, use_items, chains, accessor, prelude, key)
+			{
+				// What the scope's own globs skipped explains the miss.
+				BindingLookup::NotFound { .. } => {
+					BindingLookup::NotFound { skipped }
+				}
+				found => found,
+			}
+		}
+		found => found,
+	}
+}
+
+fn lookup_in(
+	entries: &[NamespaceData],
+	use_items: &[UseItemDecl],
+	chains: &mut ChainSink<'_>,
+	accessor: Scope,
+	target: Namespace,
+	key: BindingKey,
+) -> BindingLookup {
+	match entries[usize::from(target)].symbols.bindings.get(&key) {
+		Some(binding) => BindingLookup::Found {
+			target: binding.target,
+			visibility: binding.visibility,
+			reachable: entry_is_accessible_from(
+				entries,
+				accessor,
+				target,
+				binding.visibility,
+			),
+			import: match binding.source {
+				BindingSource::Definition => None,
+				BindingSource::Import { item, .. } => Some(item),
+			},
+			chain: match binding.source {
+				BindingSource::Definition => PackageChainIdx::EMPTY,
+				BindingSource::Import { chain, .. } => chain,
+			},
+		},
+		None => indirect_lookup_in(
+			entries, use_items, chains, accessor, target, key,
+		),
+	}
+}
+
+fn indirect_lookup_in(
+	entries: &[NamespaceData],
+	use_items: &[UseItemDecl],
+	chains: &mut ChainSink<'_>,
+	accessor: Scope,
+	target: Namespace,
+	key: BindingKey,
+) -> BindingLookup {
+	let Some(target) = entry_as_scope(entries, target) else {
+		return BindingLookup::NotFound { skipped: None };
+	};
+	let mut candidates = CandidateMerge::new();
+
+	for glob in entry_scope(entries, target).glob_imports.iter().copied() {
+		let item = &use_items[usize::from(glob.use_item)];
+		let glob_visibility = Visibility::from(item.pub_at);
+		if !entry_is_accessible_from(
+			entries,
+			accessor,
+			target.into(),
+			glob_visibility,
+		) {
+			continue;
+		}
+		let edge_span = glob_span_in(entries, use_items, glob.use_item);
+
+		match lookup_in(
+			entries,
+			use_items,
+			chains,
+			accessor,
+			glob.namespace,
+			key,
+		) {
 			BindingLookup::NotFound { skipped } => {
-				let prelude = Namespace::Package(self.core_package);
-				match self.lookup(use_items, accessor, prelude, key) {
-					// What the scope's own globs skipped explains the miss.
-					BindingLookup::NotFound { .. } => {
-						BindingLookup::NotFound { skipped }
-					}
-					found => found,
+				if let Some(skipped) = skipped {
+					candidates.skip(skipped);
 				}
 			}
-			found => found,
+			// A glob brings in only what the scope it is written in can
+			// see in the namespace it names.
+			BindingLookup::Found {
+				target: found,
+				visibility,
+				..
+			} if !entry_is_accessible_from(
+				entries,
+				target,
+				glob.namespace,
+				visibility,
+			) =>
+			{
+				if let Some(loc) = found.loc() {
+					candidates.skip(SkippedBinding {
+						loc,
+						glob: glob.use_item,
+					});
+				}
+			}
+			// Reachable as far as the binding is: the glob itself is
+			// visible to `accessor`, checked above.
+			BindingLookup::Found {
+				target,
+				visibility,
+				reachable,
+				chain: inner_chain,
+				..
+			} => {
+				let chain = chains.concat(glob.chain, inner_chain);
+				candidates.push(GlobCandidate {
+					target,
+					visibility,
+					reachable,
+					span: edge_span,
+					glob: glob.use_item,
+					chain,
+				});
+			}
+			BindingLookup::Ambiguous(nested) => {
+				for candidate in nested {
+					let chain = chains.concat(glob.chain, candidate.chain);
+					candidates.push(GlobCandidate {
+						glob: glob.use_item,
+						chain,
+						..candidate
+					});
+				}
+			}
 		}
 	}
+
+	candidates.finish()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2420,7 +2923,10 @@ impl BindingTarget {
 #[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
 enum BindingSource {
 	Definition,
-	Import(UseItemIndex),
+	Import {
+		item: UseItemIndex,
+		chain: PackageChainIdx,
+	},
 }
 
 #[derive(Clone)]
@@ -2457,11 +2963,12 @@ impl Binding {
 		target: BindingTarget,
 		visibility: Visibility,
 		index: UseItemIndex,
+		chain: PackageChainIdx,
 	) -> Self {
 		Self {
 			target,
 			visibility,
-			source: BindingSource::Import(index),
+			source: BindingSource::Import { item: index, chain },
 		}
 	}
 
@@ -2489,7 +2996,7 @@ impl Binding {
 				loc.source_span(namespaces)
 			}
 
-			BindingSource::Import(index) => {
+			BindingSource::Import { item: index, .. } => {
 				let item = &use_items[usize::from(index)];
 				let span = match item.kind {
 					UseItemKind::Name { name, alias, .. } => {
@@ -2508,6 +3015,7 @@ pub struct ModuleDecl {
 	/// Its row, in the table of the scope `mod foo` is written in, which is
 	/// where its name is bound and what `super` names inside it.
 	pub loc: ItemLoc,
+	pub scope: Scope,
 	/// The file that IS `foo`'s content: `foo.wx` for `mod foo;`, or the
 	/// file `mod foo { .. }` is written in, its row's
 	/// (`Declarations::file_id(decl)`), for an inline module.
@@ -2530,6 +3038,9 @@ pub struct ModuleDecl {
 pub struct GlobImport {
 	pub use_item: UseItemIndex,
 	pub namespace: Namespace,
+	/// Package instance chain crossed by `use path::*;` itself, outermost
+	/// first.
+	pub chain: PackageChainIdx,
 }
 
 /// An import block's entry: the field of the block's module the host
@@ -2550,6 +3061,7 @@ pub struct ImportDecl {
 	/// Its row, in the table of the scope the block is written in, where
 	/// its alias is bound.
 	pub loc: ItemLoc,
+	pub scope: Scope,
 	pub external_name: ast::Spanned<SymbolU32>,
 }
 
@@ -2559,7 +3071,7 @@ pub enum MemberKind {
 	Function(FunctionIdx),
 	Method(FunctionIdx),
 	Constant(ConstIdx),
-	AssociatedType(AssocTypeIdx),
+	AssociatedType(AliasIdx),
 }
 
 impl MemberKind {
@@ -2608,12 +3120,12 @@ declared! {
 	EnumIdx => enums,
 	TraitIdx => traits,
 	TypesetIdx => typesets,
-	TypeAliasIdx => type_aliases,
+	AliasIdx => aliases,
 	FunctionIdx => functions,
 	ConstIdx => constants,
 	MemoryIdx => memories,
 	GlobalIdx => globals,
-	AssocTypeIdx => assoc_types,
+	PackageParamIdx => package_params,
 }
 
 impl Declared for PackageInstanceIdx {
@@ -2715,6 +3227,16 @@ impl DuplicateDefinitionDiagnostic<'_> {
 }
 
 impl Declarations {
+	/// The namespace a path through this declaration enters.
+	pub(super) fn entered_by(&self, loc: ItemLoc) -> Option<NamespaceIdx> {
+		NamespaceDeclarations {
+			modules: &self.modules,
+			enums: &self.enums,
+			imports: &self.imports,
+		}
+		.entered_by(&self.namespaces, loc)
+	}
+
 	/// The declaration `loc` addresses, its row.
 	pub fn item(&self, loc: ItemLoc) -> &ItemDecl {
 		self.namespaces.item(loc)
@@ -2726,17 +3248,10 @@ impl Declarations {
 		self.import_entries.get(&loc)
 	}
 
-	/// The scope `loc` is declared in, where the names its signature writes
-	/// are looked up: its table's, or for an enum's variant, the enum's.
+	/// The scope where the declaration's signature resolves names. Enum
+	/// variants use the scope surrounding their enum, not its variant table.
 	pub fn scope(&self, loc: ItemLoc) -> Scope {
-		match loc.namespace {
-			Namespace::Package(package) => Scope::Package(package),
-			Namespace::Module(module) => Scope::Module(module),
-			Namespace::Import(import) => Scope::Import(import),
-			Namespace::Enum(index) => {
-				self.scope(self.enums[usize::from(index)].loc)
-			}
-		}
+		self.namespaces.lexical_scope(loc.namespace)
 	}
 
 	/// The file `loc` is declared in: its table's, since every namespace is
@@ -2751,22 +3266,23 @@ impl Declarations {
 	}
 
 	/// The name `index`'s declaration is written with, from its row.
+	/// The trait an associated type declaration belongs to.
+	pub(super) fn alias_trait(&self, declaration: AliasIdx) -> TraitIdx {
+		match self.aliases[usize::from(declaration)].owner {
+			MemberOwner::Trait(trait_index) => trait_index,
+			_ => unreachable!("a projection names a trait's declaration"),
+		}
+	}
+
 	pub fn name(&self, index: impl Declared) -> Spanned<SymbolU32> {
 		self.item(index.loc(self)).name
 	}
 
-	/// Whether `function` is one of core's package functions, which the
-	/// compiler fulfils as core's instantiator (`transmute`, the intrinsics).
-	pub fn is_core_package_function(&self, function: FunctionIdx) -> bool {
-		// Only a package function enters a contract, so core's entry under
-		// this function's name being this function makes it one.
-		let name = BindingKey::value(self.name(function).inner);
-		self.package_contracts[self.namespaces.core_package().as_usize()]
-			.members
-			.get(&name)
-			.is_some_and(|member| {
-				member.item == PackageMemberItem::Function(function)
-			})
+	/// Whether the compiler implements `function` (`#[intrinsic]`).
+	pub fn is_intrinsic(&self, function: FunctionIdx) -> bool {
+		self.functions[usize::from(function)]
+			.attributes
+			.contains(Attributes::INTRINSIC)
 	}
 
 	/// Returns the registry alongside `ast_nodes` — every top-level item in
@@ -2824,54 +3340,42 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				package.id.as_usize(),
 				"packages are listed in `PackageId` order"
 			);
-			let root =
-				ItemLoc::new(Namespace::Package(package.id), DeclIdx::SELF);
+			let own_namespace = namespaces.next_index();
+			let root = ItemLoc::new(own_namespace, DeclIdx::SELF);
+			let self_instance = PackageInstanceIdx::new(
+				u32::try_from(namespaces.package_instances.len()).unwrap(),
+			);
+			debug_assert_eq!(usize::from(self_instance), package.id.as_usize());
+			namespaces.package_instances.push(PackageInstanceDecl {
+				loc: root,
+				package_name: None,
+				package: Some(package.id),
+			});
 			let mut symbols = SymbolTable::new(
 				package.modules[package.root.as_usize()].file_id,
 			);
 			// Generated: nobody writes it, so its name is `package` and its
 			// span empty.
 			symbols.items.push(ItemDecl::new(
-				DeclKind::Package(package.id),
+				DeclKind::PackageInstance(self_instance),
 				Spanned {
 					inner: Keyword::Package.symbol(),
 					span: TextSpan::empty_at(TextOffset::ZERO),
 				},
 				Visibility::Private,
 			));
-			for symbol in [
-				ast::Keyword::SelfLower.symbol(),
-				ast::Keyword::Package.symbol(),
-			] {
-				symbols.bindings.insert(
-					BindingKey::ty(symbol),
-					Binding::definition(root, Visibility::Public),
-				);
-			}
 
-			// The core is implicit in every package but its own provider.
-			// Every other dependency is named by a package instance, bound when
-			// that item is scanned.
-			if package.id != core_package {
-				let core = strings.get_or_intern("core");
-				symbols.bindings.insert(
-					BindingKey::ty(core),
-					Binding::definition(
-						ItemLoc::new(
-							Namespace::Package(core_package),
-							DeclIdx::SELF,
-						),
-						Visibility::Public,
-					),
-				);
-			}
-
-			namespaces.packages.push(ScopeTable {
+			let scope = namespaces.push_scope(
 				symbols,
-				parent: None,
-				package_id: package.id,
-				glob_imports: Vec::new(),
-			});
+				ScopeTable {
+					owner: ScopeOwner::Package(package.id),
+					declaration: root,
+					parent: None,
+					package_id: package.id,
+					glob_imports: Vec::new(),
+				},
+			);
+			namespaces.packages.push(scope);
 		}
 
 		let mut builder = Self {
@@ -2887,7 +3391,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 			traits: Vec::new(),
 			trait_impls: Vec::new(),
 			inherent_impls: Vec::new(),
-			type_aliases: Vec::new(),
+			aliases: Vec::new(),
 			structs: Vec::new(),
 			enums: Vec::new(),
 			fields: FieldArena::default(),
@@ -2897,15 +3401,16 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 			memories: Vec::new(),
 			globals: Vec::new(),
 			constants: Vec::new(),
-			assoc_types: Vec::new(),
+			package_params: Vec::new(),
+			package_param_lists: packages.iter().map(|_| Vec::new()).collect(),
 			use_items: Vec::new(),
 			use_paths: Vec::new(),
 			ast_nodes: Vec::new(),
 			exports: FxHashMap::default(),
 			import_entries: FxHashMap::default(),
-			package_contracts: packages
+			package_members: packages
 				.iter()
-				.map(|_| PackageContract::default())
+				.map(|_| FxHashMap::default())
 				.collect(),
 			intrinsics: IntrinsicDefs::default(),
 			pending_named_imports: FxHashMap::default(),
@@ -2926,15 +3431,17 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 		// A package instance's key names the package it instantiates, as
 		// `package::` names a package's own: by its row.
 		for instance in &builder.namespaces.package_instances {
-			let Some(package) = instance.package else {
+			let (Some(package), Some(package_name)) =
+				(instance.package, instance.package_name)
+			else {
 				continue;
 			};
 			let file = builder.namespaces.file_id(instance.loc.namespace);
 			resolutions.record(
-				Site::Label(SourceSpan::new(file, instance.package_name.span)),
+				Site::Label(SourceSpan::new(file, package_name.span)),
 				Reference::Item {
 					item: ItemLoc::new(
-						Namespace::Package(package),
+						builder.namespaces.package_scope(package).into(),
 						DeclIdx::SELF,
 					),
 					route: Route::Direct,
@@ -2947,6 +3454,11 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 			resolutions,
 			builder.strings,
 			&mut builder.namespaces,
+			NamespaceDeclarations {
+				modules: &builder.modules,
+				enums: &builder.enums,
+				imports: &builder.imports,
+			},
 			&builder.use_items,
 			&builder.use_paths,
 			&builder.pending_named_imports,
@@ -2961,7 +3473,6 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 			imports: builder.imports,
 			exports: builder.exports,
 			import_entries: builder.import_entries,
-			package_contracts: builder.package_contracts,
 			traits: builder.traits,
 			trait_impls: builder.trait_impls,
 			inherent_impls: builder.inherent_impls,
@@ -2974,11 +3485,15 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 			memories: builder.memories,
 			globals: builder.globals,
 			constants: builder.constants,
-			assoc_types: builder.assoc_types,
+			package_params: builder.package_params,
+			package_param_lists: builder
+				.package_param_lists
+				.into_iter()
+				.map(Vec::into_boxed_slice)
+				.collect(),
 			use_items: builder.use_items,
-			use_paths: builder.use_paths,
 			intrinsics: builder.intrinsics,
-			type_aliases: builder.type_aliases,
+			aliases: builder.aliases,
 		};
 
 		(decls, builder.ast_nodes)
@@ -3044,7 +3559,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 			);
 			let package = &packages[source_module.package_id.as_usize()];
 			let scope = match &source_module.declaration {
-				None => Scope::Package(package.id),
+				None => self.namespaces.package_scope(package.id),
 				Some(declaration) => {
 					let parent_module =
 						&package.modules[declaration.parent.as_usize()];
@@ -3077,7 +3592,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 							.report(),
 						);
 					}
-					Scope::Module(module)
+					self.modules[usize::from(module)].scope
 				}
 			};
 			file_namespaces.push(scope);
@@ -3093,10 +3608,16 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 		index
 	}
 
+	/// The index the next `push_trait_impl` gives: a generated impl's
+	/// associated types name their impl before it, listing them, is pushed.
+	#[inline]
+	fn next_trait_impl_index(&self) -> TraitImplIdx {
+		TraitImplIdx::new(u32::try_from(self.trait_impls.len()).unwrap())
+	}
+
 	#[inline]
 	fn push_trait_impl(&mut self, item: TraitImplDecl) -> TraitImplIdx {
-		let index =
-			TraitImplIdx::new(u32::try_from(self.trait_impls.len()).unwrap());
+		let index = self.next_trait_impl_index();
 		self.trait_impls.push(item);
 		index
 	}
@@ -3109,11 +3630,11 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 	fn push_generated_assoc_type(
 		&mut self,
 		namespace: Scope,
+		owner: TraitImplIdx,
 		name: SymbolU32,
 		generator: TextSpan,
-	) -> AssocTypeIdx {
-		let index =
-			AssocTypeIdx::new(u32::try_from(self.assoc_types.len()).unwrap());
+	) -> AliasIdx {
+		let index = AliasIdx::new(u32::try_from(self.aliases.len()).unwrap());
 		let name = Spanned {
 			inner: name,
 			span: TextSpan::new(generator.start, generator.start),
@@ -3126,7 +3647,10 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				Visibility::Private,
 			),
 		);
-		self.assoc_types.push(AssocTypeDecl { loc });
+		self.aliases.push(AliasDecl {
+			loc,
+			owner: MemberOwner::TraitImpl(owner),
+		});
 		index
 	}
 
@@ -3138,11 +3662,16 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 		file_id: FileId,
 		namespace: Scope,
 		name_span: TextSpan,
-	) -> (TraitImplIdx, AssocTypeIdx) {
+	) -> (TraitImplIdx, AliasIdx) {
 		let size_symbol = self.strings.get_or_intern("Size");
-		let size_assoc_type_index =
-			self.push_generated_assoc_type(namespace, size_symbol, name_span);
-		let trait_impl_index = self.push_trait_impl(TraitImplDecl {
+		let trait_impl_index = self.next_trait_impl_index();
+		let size_assoc_type_index = self.push_generated_assoc_type(
+			namespace,
+			trait_impl_index,
+			size_symbol,
+			name_span,
+		);
+		self.push_trait_impl(TraitImplDecl {
 			file_id,
 			namespace,
 			members: vec![TraitMemberDecl {
@@ -3166,11 +3695,16 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 		namespace: Scope,
 		name_span: TextSpan,
 		mutable: bool,
-	) -> (TraitImplIdx, AssocTypeIdx, Option<TraitImplIdx>) {
+	) -> (TraitImplIdx, AliasIdx, Option<TraitImplIdx>) {
 		let value_symbol = self.strings.get_or_intern("Value");
-		let value_assoc_type_index =
-			self.push_generated_assoc_type(namespace, value_symbol, name_span);
-		let trait_impl_index = self.push_trait_impl(TraitImplDecl {
+		let trait_impl_index = self.next_trait_impl_index();
+		let value_assoc_type_index = self.push_generated_assoc_type(
+			namespace,
+			trait_impl_index,
+			value_symbol,
+			name_span,
+		);
+		self.push_trait_impl(TraitImplDecl {
 			file_id,
 			namespace,
 			members: vec![TraitMemberDecl {
@@ -3210,11 +3744,20 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 	) -> FunctionImpls {
 		let args_symbol = self.strings.get_or_intern("Args");
 		let result_symbol = self.strings.get_or_intern("Result");
-		let args_assoc_type_index =
-			self.push_generated_assoc_type(namespace, args_symbol, name_span);
-		let result_assoc_type_index =
-			self.push_generated_assoc_type(namespace, result_symbol, name_span);
-		let call_impl_index = self.push_trait_impl(TraitImplDecl {
+		let call_impl_index = self.next_trait_impl_index();
+		let args_assoc_type_index = self.push_generated_assoc_type(
+			namespace,
+			call_impl_index,
+			args_symbol,
+			name_span,
+		);
+		let result_assoc_type_index = self.push_generated_assoc_type(
+			namespace,
+			call_impl_index,
+			result_symbol,
+			name_span,
+		);
+		self.push_trait_impl(TraitImplDecl {
 			file_id,
 			namespace,
 			members: vec![
@@ -3302,6 +3845,33 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 			flags.insert(known.flag());
 		}
 		flags
+	}
+
+	fn report_intrinsic_outside_core(
+		&mut self,
+		file_id: FileId,
+		attributes: ast::List<ast::Attribute>,
+	) {
+		let span = self
+			.ast(file_id)
+			.list(attributes)
+			.iter()
+			.find(|attribute| {
+				self.strings.resolve(attribute.name.inner)
+					== Some(KnownAttribute::Intrinsic.name())
+			})
+			.expect("the flag comes from a written `#[intrinsic]`")
+			.name
+			.span;
+		self.diagnostics.push(
+			Diagnostic::error()
+				.with_code(DiagnosticCode::IntrinsicOutsideCore.code())
+				.with_message(
+					"`#[intrinsic]` can only be written in a core package",
+				)
+				.with_label(SourceSpan::new(file_id, span).primary_label())
+				.with_note("the compiler implements only core's intrinsics"),
+		);
 	}
 
 	/// What a memory's `#[memory_limits]` says: the first one with an
@@ -3567,29 +4137,16 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 		file_id: FileId,
 		namespace: Scope,
 		name: Spanned<SymbolU32>,
-		item: PackageMemberItem,
-		keys: &[BindingKey],
-	) {
+		key: BindingKey,
+		next_slot: u32,
+	) -> Option<u32> {
 		let package = self.namespaces.scope(namespace).package_id;
 		let source = SourceSpan::new(file_id, name.span);
-		let member = PackageMember {
-			item,
-			namespace,
-			source,
-		};
-		let mut reported = Vec::new();
-		for &key in keys {
-			let previous = self.package_contracts[package.as_usize()]
-				.members
-				.get(&key)
-				.copied();
-			if let Some(previous) = previous {
-				// The ordinary namespace already reports same-module collisions.
-				// A function claims two keys, but one conflicting declaration
-				// should receive only one package-level diagnostic.
-				if previous.namespace != namespace
-					&& !reported.contains(&previous.source)
-				{
+		let members = &mut self.package_members[package.as_usize()];
+		match members.get(&key) {
+			// The ordinary namespace already reports same-module collisions.
+			Some(previous) => {
+				if previous.namespace != namespace {
 					self.diagnostics.push(
 						DuplicateDefinitionDiagnostic {
 							strings: self.strings,
@@ -3598,14 +4155,109 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 						}
 						.report(),
 					);
-					reported.push(previous.source);
 				}
-			} else {
-				self.package_contracts[package.as_usize()]
-					.members
-					.insert(key, member);
+				Some(previous.slot)
+			}
+			None => {
+				members.insert(
+					key,
+					PackageMember {
+						namespace,
+						source,
+						slot: next_slot,
+					},
+				);
+				None
 			}
 		}
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	fn scan_package_param(
+		&mut self,
+		item: ast::ItemId,
+		file_id: FileId,
+		namespace: Scope,
+		pub_at: Option<TextOffset>,
+		name: Spanned<SymbolU32>,
+		generic_params_span: Option<TextSpan>,
+		key: BindingKey,
+		kind: PackageParamKind,
+	) {
+		let package = self.namespaces.scope(namespace).package_id;
+		let kw = match kind {
+			PackageParamKind::Type => "package type",
+			PackageParamKind::Const => "package const",
+		};
+		if package == self.namespaces.core_package {
+			self.diagnostics.push(
+				Diagnostic::error()
+					.with_code(DiagnosticCode::PackageParamInCore.code())
+					.with_message(format!(
+						"`{kw}` is not permitted in the core package"
+					))
+					.with_label(
+						SourceSpan::new(file_id, name.span).primary_label(),
+					),
+			);
+			self.insert_binding(
+				Namespace::from(namespace),
+				key,
+				Binding::poisoned(Visibility::from(pub_at)),
+				name.span,
+			);
+			return;
+		}
+		if let Some(span) = generic_params_span {
+			self.diagnostics.push(
+				Diagnostic::error()
+					.with_code(DiagnosticCode::PackageTypeGenericParams.code())
+					.with_message(
+						"generic parameters are not allowed on `package type`",
+					)
+					.with_label(SourceSpan::new(file_id, span).primary_label()),
+			);
+		}
+		let param_index = PackageParamIdx::new(
+			u32::try_from(self.package_params.len()).unwrap(),
+		);
+		let decl_kind = match kind {
+			PackageParamKind::Type => DeclKind::PackageType(param_index),
+			PackageParamKind::Const => DeclKind::PackageConst(param_index),
+		};
+		let loc = self.push_decl(
+			Namespace::from(namespace),
+			ItemDecl::new(decl_kind, name, Visibility::from(pub_at)),
+		);
+		self.insert_binding(
+			Namespace::from(namespace),
+			key,
+			Binding::definition(loc, Visibility::from(pub_at)),
+			name.span,
+		);
+		let next_slot =
+			u32::try_from(self.package_param_lists[package.as_usize()].len())
+				.unwrap();
+		let slot = match self
+			.record_crate_member(file_id, namespace, name, key, next_slot)
+		{
+			Some(existing_slot) => existing_slot,
+			None => {
+				self.package_param_lists[package.as_usize()].push(param_index);
+				next_slot
+			}
+		};
+		self.package_params.push(PackageParamDecl {
+			loc,
+			package,
+			index: slot,
+			kind,
+		});
+		self.ast_nodes.push(AstEntry {
+			file_id,
+			namespace,
+			node: AstNodeRef::PackageParam { item, param_index },
+		});
 	}
 
 	/// Records a package instance, `package "key" as alias;`, and binds `alias` in its scope
@@ -3617,6 +4269,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 		&mut self,
 		file_id: FileId,
 		namespace: Scope,
+		item: ast::ItemId,
 		pub_at: Option<TextOffset>,
 		package: TextSpan,
 		alias: Spanned<SymbolU32>,
@@ -3664,7 +4317,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 		);
 		self.namespaces.package_instances.push(PackageInstanceDecl {
 			loc,
-			package_name,
+			package_name: Some(package_name),
 			package,
 		});
 		// An unknown key's instance has its row, but the alias binds no
@@ -3680,18 +4333,14 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 			binding,
 			alias.span,
 		);
-	}
-
-	/// The declaration that names `scope`: a module's or an import block's
-	/// row, or a package's own entry.
-	fn scope_key(&self, scope: Scope) -> ItemLoc {
-		match scope {
-			Scope::Package(package) => {
-				ItemLoc::new(Namespace::Package(package), DeclIdx::SELF)
-			}
-			Scope::Module(module) => self.modules[usize::from(module)].loc,
-			Scope::Import(import) => self.imports[usize::from(import)].loc,
-		}
+		self.ast_nodes.push(AstEntry {
+			file_id,
+			namespace,
+			node: AstNodeRef::PackageInstance {
+				instance: index,
+				item,
+			},
+		});
 	}
 
 	/// Pushes a module, its row in `parent`'s table and its scope, which
@@ -3714,15 +4363,20 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				Visibility::from(pub_at),
 			),
 		);
-		let parent_key = self.scope_key(parent);
-		self.modules.push(ModuleDecl { loc, own_file });
-		self.namespaces.modules.push(ScopeTable::child(
+		let scope = self.namespaces.push_scope(
 			SymbolTable::new(own_file),
+			ScopeTable::child(
+				ScopeOwner::Module(index),
+				loc,
+				parent,
+				package_id,
+			),
+		);
+		self.modules.push(ModuleDecl {
 			loc,
-			parent,
-			parent_key,
-			package_id,
-		));
+			own_file,
+			scope,
+		});
 		index
 	}
 
@@ -3735,6 +4389,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 		file_id: FileId,
 		external_name: Spanned<SymbolU32>,
 		internal_name: Spanned<SymbolU32>,
+		pub_at: Option<TextOffset>,
 	) -> ImportIdx {
 		let index = ImportIdx::new(u32::try_from(self.imports.len()).unwrap());
 		let package_id = self.namespaces.scope(parent).package_id;
@@ -3743,18 +4398,23 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 			ItemDecl::new(
 				DeclKind::Import(index),
 				internal_name,
-				Visibility::Private,
+				Visibility::from(pub_at),
 			),
 		);
-		let parent_key = self.scope_key(parent);
-		self.imports.push(ImportDecl { loc, external_name });
-		self.namespaces.imports.push(ScopeTable::child(
+		let scope = self.namespaces.push_scope(
 			SymbolTable::new(file_id),
+			ScopeTable::child(
+				ScopeOwner::Import(index),
+				loc,
+				parent,
+				package_id,
+			),
+		);
+		self.imports.push(ImportDecl {
 			loc,
-			parent,
-			parent_key,
-			package_id,
-		));
+			external_name,
+			scope,
+		});
 		index
 	}
 
@@ -3845,22 +4505,28 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 	) {
 		let ast = self.ast(file_id);
 		let item = &ast.item(id);
+		let ast::ItemPrefix {
+			attributes: written,
+			pub_at,
+		} = ast.item_prefix(id);
 		let attributes = match AttributeTarget::of_item(item) {
-			Some((target, attributes)) => {
-				self.scan_attributes(file_id, target, attributes)
+			Some(target) => {
+				let mut attributes =
+					self.scan_attributes(file_id, target, written);
+				if attributes.contains(Attributes::INTRINSIC)
+					&& self.namespaces.scope(namespace).package_id
+						!= self.namespaces.core_package()
+				{
+					self.report_intrinsic_outside_core(file_id, written);
+					attributes.remove(Attributes::INTRINSIC);
+				}
+				attributes
 			}
 			None => Attributes::empty(),
 		};
 		match item {
-			ast::Item::Function {
-				signature, pub_at, ..
-			}
-			| ast::Item::FunctionDeclaration {
-				signature, pub_at, ..
-			}
-			| ast::Item::PackageFunction {
-				signature, pub_at, ..
-			} => {
+			ast::Item::Function { signature, .. }
+			| ast::Item::FunctionDeclaration { signature, .. } => {
 				let signature = ast.signature(*signature);
 				let func_index = FunctionIdx::new(
 					u32::try_from(self.functions.len()).unwrap(),
@@ -3870,13 +4536,13 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					ItemDecl::new(
 						DeclKind::Function(func_index),
 						signature.name,
-						Visibility::from(*pub_at),
+						Visibility::from(pub_at),
 					),
 				);
 				// A function is a value and, like a struct, its own type: each
 				// one is a zero-sized type of its own (`foo<i32>`).
 				let binding =
-					Binding::definition(loc, Visibility::from(*pub_at));
+					Binding::definition(loc, Visibility::from(pub_at));
 				self.insert_type_and_value(
 					Namespace::from(namespace),
 					signature.name.inner,
@@ -3900,18 +4566,6 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					function_impls,
 					attributes,
 				});
-				if matches!(item, ast::Item::PackageFunction { .. }) {
-					self.record_crate_member(
-						file_id,
-						namespace,
-						signature.name,
-						PackageMemberItem::Function(func_index),
-						&[
-							BindingKey::ty(signature.name.inner),
-							BindingKey::value(signature.name.inner),
-						],
-					);
-				}
 				self.ast_nodes.push(AstEntry {
 					file_id,
 					namespace,
@@ -3921,12 +4575,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					},
 				});
 			}
-			ast::Item::Global {
-				pub_at,
-				mut_at,
-				name,
-				..
-			} => {
+			ast::Item::Global { mut_at, name, .. } => {
 				let global_index =
 					GlobalIdx::new(u32::try_from(self.globals.len()).unwrap());
 				let (
@@ -3944,7 +4593,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					ItemDecl::new(
 						DeclKind::Global(global_index),
 						*name,
-						Visibility::from(*pub_at),
+						Visibility::from(pub_at),
 					),
 				);
 				self.globals.push(GlobalDecl {
@@ -3956,7 +4605,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				// The name is the global's zero-sized value and its own
 				// type, the one `Global` is implemented for.
 				let binding =
-					Binding::definition(loc, Visibility::from(*pub_at));
+					Binding::definition(loc, Visibility::from(pub_at));
 				self.insert_type_and_value(
 					Namespace::from(namespace),
 					name.inner,
@@ -3973,12 +4622,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					},
 				});
 			}
-			ast::Item::Struct {
-				pub_at,
-				name,
-				fields,
-				..
-			} => {
+			ast::Item::Struct { name, fields, .. } => {
 				let struct_index =
 					StructIdx::new(u32::try_from(self.structs.len()).unwrap());
 				let loc = self.push_decl(
@@ -3986,7 +4630,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					ItemDecl::new(
 						DeclKind::Struct(struct_index),
 						*name,
-						Visibility::from(*pub_at),
+						Visibility::from(pub_at),
 					),
 				);
 				// The name is also the struct's constructor, called like a
@@ -3996,13 +4640,13 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				let fields = ast.list(*fields);
 				let constructor_visibility = fields
 					.iter()
-					.fold(Visibility::from(*pub_at), |visibility, f| {
+					.fold(Visibility::from(pub_at), |visibility, f| {
 						visibility.cap(Visibility::from(f.pub_at))
 					});
 				self.insert_type_and_value(
 					Namespace::from(namespace),
 					name.inner,
-					Binding::definition(loc, Visibility::from(*pub_at)),
+					Binding::definition(loc, Visibility::from(pub_at)),
 					Binding::definition(loc, constructor_visibility),
 					name.span,
 				);
@@ -4034,7 +4678,6 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				});
 			}
 			ast::Item::Enum {
-				pub_at,
 				repr,
 				name,
 				variants,
@@ -4048,16 +4691,22 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				let variants = || ast.ids(*variants).zip(ast.list(*variants));
 				let enum_index =
 					EnumIdx::new(u32::try_from(self.enums.len()).unwrap());
-				let own_namespace = Namespace::Enum(enum_index);
+				let own_namespace = self.namespaces.next_index();
 				let loc = self.push_decl(
 					Namespace::from(namespace),
 					ItemDecl::new(
 						DeclKind::Enum(enum_index),
 						*name,
-						Visibility::from(*pub_at),
+						Visibility::from(pub_at),
 					),
 				);
-				self.namespaces.enums.push(SymbolTable::new(file_id));
+				self.namespaces.entries.push(NamespaceData {
+					symbols: SymbolTable::new(file_id),
+					kind: NamespaceKind::Enum {
+						owner: enum_index,
+						scope: namespace,
+					},
+				});
 				// Each variant's row, in the enum's own table.
 				let first_variant =
 					ConstIdx::new(u32::try_from(self.constants.len()).unwrap());
@@ -4094,6 +4743,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				}
 				self.enums.push(EnumDecl {
 					loc,
+					namespace: own_namespace,
 					variants: first_variant..end_variant,
 					fields,
 				});
@@ -4101,7 +4751,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				// is a pattern over its repr, and `Ordering(5)` is reported as
 				// a construction, which an enum never allows.
 				let binding =
-					Binding::definition(loc, Visibility::from(*pub_at));
+					Binding::definition(loc, Visibility::from(pub_at));
 				self.insert_type_and_value(
 					Namespace::from(namespace),
 					name.inner,
@@ -4144,52 +4794,52 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					});
 				}
 			}
-			ast::Item::TypeAlias { pub_at, name, .. }
-			| ast::Item::PackageType { pub_at, name, .. } => {
-				let bodyless = match item {
-					ast::Item::TypeAlias { body, .. } => body.is_none(),
-					ast::Item::PackageType { .. } => true,
-					_ => unreachable!(),
-				};
-				let type_alias_index = TypeAliasIdx::new(
-					u32::try_from(self.type_aliases.len()).unwrap(),
+			ast::Item::PackageType {
+				name,
+				generic_params_span,
+				..
+			} => {
+				self.scan_package_param(
+					id,
+					file_id,
+					namespace,
+					pub_at,
+					*name,
+					*generic_params_span,
+					BindingKey::ty(name.inner),
+					PackageParamKind::Type,
 				);
+			}
+			ast::Item::TypeAlias { name, body, .. } => {
+				let bodyless = body.is_none();
+				let type_alias_index =
+					AliasIdx::new(u32::try_from(self.aliases.len()).unwrap());
 				let loc = self.push_decl(
 					Namespace::from(namespace),
 					ItemDecl::new(
 						DeclKind::TypeAlias(type_alias_index),
 						*name,
-						Visibility::from(*pub_at),
+						Visibility::from(pub_at),
 					),
 				);
 				self.insert_binding(
 					Namespace::from(namespace),
 					BindingKey::ty(name.inner),
-					Binding::definition(loc, Visibility::from(*pub_at)),
+					Binding::definition(loc, Visibility::from(pub_at)),
 					name.span,
 				);
 				if bodyless
 					&& self.namespaces.scope(namespace).package_id
 						== self.namespaces.core_package
+					&& let Some(name_str) = self.strings.resolve(name.inner)
+					&& let Some(slot) = self.intrinsics.type_slot_mut(name_str)
 				{
-					if let Some(name_str) = self.strings.resolve(name.inner) {
-						if let Some(slot) =
-							self.intrinsics.type_slot_mut(name_str)
-						{
-							*slot = Some(type_alias_index);
-						}
-					}
+					*slot = Some(type_alias_index);
 				}
-				self.type_aliases.push(TypeAliasDecl { loc });
-				if matches!(item, ast::Item::PackageType { .. }) {
-					self.record_crate_member(
-						file_id,
-						namespace,
-						*name,
-						PackageMemberItem::Type(type_alias_index),
-						&[BindingKey::ty(name.inner)],
-					);
-				}
+				self.aliases.push(AliasDecl {
+					loc,
+					owner: MemberOwner::Free,
+				});
 				self.ast_nodes.push(AstEntry {
 					file_id,
 					namespace,
@@ -4199,23 +4849,18 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					},
 				});
 			}
-			ast::Item::Memory {
-				pub_at,
-				name,
-				attributes: written,
-				..
-			} => {
+			ast::Item::Memory { name, .. } => {
 				let memory_index =
 					MemoryIdx::new(u32::try_from(self.memories.len()).unwrap());
 				let (trait_impl_index, size_assoc_type_index) =
 					self.synthesize_memory_impl(file_id, namespace, name.span);
-				let limits = self.resolve_memory_limits(file_id, *written);
+				let limits = self.resolve_memory_limits(file_id, written);
 				let loc = self.push_decl(
 					Namespace::from(namespace),
 					ItemDecl::new(
 						DeclKind::Memory(memory_index),
 						*name,
-						Visibility::from(*pub_at),
+						Visibility::from(pub_at),
 					),
 				);
 				self.memories.push(MemoryDecl {
@@ -4225,7 +4870,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					limits,
 				});
 				let binding =
-					Binding::definition(loc, Visibility::from(*pub_at));
+					Binding::definition(loc, Visibility::from(pub_at));
 				self.insert_type_and_value(
 					Namespace::from(namespace),
 					name.inner,
@@ -4242,8 +4887,19 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					},
 				});
 			}
-			ast::Item::Const { pub_at, name, .. }
-			| ast::Item::PackageConst { pub_at, name, .. } => {
+			ast::Item::PackageConst { name, .. } => {
+				self.scan_package_param(
+					id,
+					file_id,
+					namespace,
+					pub_at,
+					*name,
+					None,
+					BindingKey::value(name.inner),
+					PackageParamKind::Const,
+				);
+			}
+			ast::Item::Const { name, .. } => {
 				let const_index =
 					ConstIdx::new(u32::try_from(self.constants.len()).unwrap());
 				let loc = self.push_decl(
@@ -4251,7 +4907,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					ItemDecl::new(
 						DeclKind::Const(const_index),
 						*name,
-						Visibility::from(*pub_at),
+						Visibility::from(pub_at),
 					),
 				);
 				self.constants.push(ConstDecl {
@@ -4261,18 +4917,9 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				self.insert_binding(
 					Namespace::from(namespace),
 					BindingKey::value(name.inner),
-					Binding::definition(loc, Visibility::from(*pub_at)),
+					Binding::definition(loc, Visibility::from(pub_at)),
 					name.span,
 				);
-				if matches!(item, ast::Item::PackageConst { .. }) {
-					self.record_crate_member(
-						file_id,
-						namespace,
-						*name,
-						PackageMemberItem::Constant(const_index),
-						&[BindingKey::value(name.inner)],
-					);
-				}
 				self.ast_nodes.push(AstEntry {
 					file_id,
 					namespace,
@@ -4282,19 +4929,14 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					},
 				});
 			}
-			ast::Item::Module {
-				name,
-				items,
-				pub_at,
-				..
-			} => {
+			ast::Item::Module { name, items, .. } => {
 				let module =
-					self.push_module(namespace, file_id, *name, *pub_at);
+					self.push_module(namespace, file_id, *name, pub_at);
 				if let Err(collision) = self.bind_child(
 					namespace,
 					name.inner,
 					self.modules[usize::from(module)].loc,
-					Visibility::from(*pub_at),
+					Visibility::from(pub_at),
 				) {
 					self.diagnostics.push(
 						DuplicateDefinitionDiagnostic {
@@ -4310,19 +4952,18 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				}
 
 				for id in ast.ids(*items) {
-					self.scan_item(file_id, Scope::Module(module), id);
+					self.scan_item(
+						file_id,
+						self.modules[usize::from(module)].scope,
+						id,
+					);
 				}
 			}
 			// Nothing to do: Phase 1a already created this module's
 			// namespace (and its row) directly from vfs's
 			// `SourceModule` tree, before any file's items were scanned.
 			ast::Item::ModuleDeclaration { .. } => {}
-			ast::Item::Trait {
-				name,
-				items,
-				pub_at,
-				..
-			} => {
+			ast::Item::Trait { name, items, .. } => {
 				let trait_index =
 					TraitIdx(u32::try_from(self.traits.len()).unwrap());
 				let loc = self.push_decl(
@@ -4330,23 +4971,21 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					ItemDecl::new(
 						DeclKind::Trait(trait_index),
 						*name,
-						Visibility::from(*pub_at),
+						Visibility::from(pub_at),
 					),
 				);
 				self.insert_binding(
 					Namespace::from(namespace),
 					BindingKey::ty(name.inner),
-					Binding::definition(loc, Visibility::from(*pub_at)),
+					Binding::definition(loc, Visibility::from(pub_at)),
 					name.span,
 				);
 				if self.namespaces.scope(namespace).package_id
 					== self.namespaces.core_package
-				{
-					if let Some(slot) = self.intrinsics.trait_slot_mut(
+					&& let Some(slot) = self.intrinsics.trait_slot_mut(
 						self.strings.resolve(name.inner).unwrap(),
 					) {
-						*slot = Some(trait_index);
-					}
+					*slot = Some(trait_index);
 				}
 				self.ast_nodes.push(AstEntry {
 					file_id,
@@ -4361,6 +5000,18 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				let mut bindings: FxHashMap<BindingKey, MemberIdx> =
 					FxHashMap::default();
 				for (member_id, item) in ast.ids(*items).zip(ast.list(*items)) {
+					let (ast::TraitItem::Function { pub_at, .. }
+					| ast::TraitItem::Const { pub_at, .. }
+					| ast::TraitItem::AssociatedType { pub_at, .. }) = *item;
+					if let Some(pub_at) = pub_at {
+						self.diagnostics.push(
+							report_visibility_not_permitted(file_id, pub_at)
+								.with_note(
+									"trait items always share the visibility \
+									 of their trait",
+								),
+						);
+					}
 					let member_index =
 						MemberIdx::new(u32::try_from(members.len()).unwrap());
 					let (target, attributes) =
@@ -4456,8 +5107,8 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 							)
 						}
 						ast::TraitItem::AssociatedType { name, .. } => {
-							let assoc_type_index = AssocTypeIdx::new(
-								u32::try_from(self.assoc_types.len()).unwrap(),
+							let assoc_type_index = AliasIdx::new(
+								u32::try_from(self.aliases.len()).unwrap(),
 							);
 							let loc = self.push_decl(
 								Namespace::from(namespace),
@@ -4467,7 +5118,10 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 									Visibility::Private,
 								),
 							);
-							self.assoc_types.push(AssocTypeDecl { loc });
+							self.aliases.push(AliasDecl {
+								loc,
+								owner: MemberOwner::Trait(trait_index),
+							});
 							self.ast_nodes.push(AstEntry {
 								file_id,
 								namespace,
@@ -4534,21 +5188,28 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					Some(MemberKind::AssociatedType(assoc)) => Some(assoc),
 					_ => None,
 				};
+				let constant =
+					|name: &str| match member(BindingKey::value, name) {
+						Some(MemberKind::Constant(constant)) => Some(constant),
+						_ => None,
+					};
 				let this = Some(trait_index);
 				if self.intrinsics.call == this {
 					self.intrinsics.call_args = declared("Args");
 					self.intrinsics.call_result = declared("Result");
 				} else if self.intrinsics.stack_value == this {
 					self.intrinsics.stack_value_repr = declared("Repr");
+				} else if self.intrinsics.sized == this {
+					self.intrinsics.sized_size = constant("SIZE");
+					self.intrinsics.sized_align = constant("ALIGN");
 				} else if self.intrinsics.memory == this {
 					self.intrinsics.memory_size = declared("Size");
-					self.intrinsics.memory_data_end =
-						match member(BindingKey::value, "DATA_END") {
-							Some(MemberKind::Constant(constant)) => {
-								Some(constant)
-							}
-							_ => None,
-						};
+					self.intrinsics.memory_data_end = constant("DATA_END");
+					self.intrinsics.memory_self = constant("SELF");
+				} else if self.intrinsics.global == this {
+					self.intrinsics.global_self = constant("SELF");
+				} else if self.intrinsics.function == this {
+					self.intrinsics.function_self = constant("SELF");
 				} else if self.intrinsics.slice == this {
 					self.intrinsics.slice_value = declared("Value");
 					let function =
@@ -4561,18 +5222,13 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 						};
 					self.intrinsics.slice_len = function("len");
 					self.intrinsics.slice_as_ref = function("as_ref");
+					self.intrinsics.slice_as_mut = function("as_mut");
 				} else if self.intrinsics.pointer == this {
 					self.intrinsics.pointer_memory = declared("Memory");
 					self.intrinsics.pointer_pointee = declared("Pointee");
 					self.intrinsics.pointer_metadata = declared("Metadata");
 				} else if self.intrinsics.array == this {
-					self.intrinsics.array_len =
-						match member(BindingKey::value, "LEN") {
-							Some(MemberKind::Constant(constant)) => {
-								Some(constant)
-							}
-							_ => None,
-						};
+					self.intrinsics.array_len = constant("LEN");
 				}
 				let actual_index = self.push_trait(TraitDecl {
 					loc,
@@ -4583,6 +5239,14 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				debug_assert_eq!(trait_index, actual_index);
 			}
 			ast::Item::InherentImpl { items, .. } => {
+				if let Some(pub_at) = pub_at {
+					self.diagnostics.push(
+						report_visibility_not_permitted(file_id, pub_at)
+							.with_note(
+								"an impl's members carry their own visibility",
+							),
+					);
+				}
 				let mut members: Vec<InherentMemberDecl> = Vec::new();
 				let mut bindings: FxHashMap<BindingKey, MemberIdx> =
 					FxHashMap::default();
@@ -4698,10 +5362,23 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 								member_index,
 							)
 						}
-						ast::ImplItem::AssocType { .. } => {
-							unimplemented!(
-								"associated types are not allowed in inherent impls"
-							)
+						ast::ImplItem::AssocType { name, .. } => {
+							self.diagnostics.push(
+								Diagnostic::error()
+									.with_code(
+										DiagnosticCode::InherentAssociatedType
+											.code(),
+									)
+									.with_message(
+										"associated types are not allowed in \
+										 inherent impls",
+									)
+									.with_label(
+										SourceSpan::new(file_id, name.span)
+											.primary_label(),
+									),
+							);
+							continue;
 						}
 					};
 					// A function is also its own type, so it holds the name in both
@@ -4768,13 +5445,15 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					file_id,
 					external_name,
 					internal_name,
+					pub_at,
 				);
-				let own_namespace = Namespace::Import(import);
+				let own_namespace =
+					self.imports[usize::from(import)].scope.into();
 				if let Err(collision) = self.bind_child(
 					namespace,
 					internal_name.inner,
 					self.imports[usize::from(import)].loc,
-					Visibility::Public,
+					Visibility::from(pub_at),
 				) {
 					self.diagnostics.push(
 						DuplicateDefinitionDiagnostic {
@@ -4791,7 +5470,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 
 				// Imported declarations are written inside the block: resolve
 				// their signatures (and synthetic impls) in its sibling scope.
-				let namespace = Scope::Import(import);
+				let namespace = self.imports[usize::from(import)].scope;
 				for ((entry, item), &item_span) in ast
 					.ids(*entries)
 					.zip(ast.list(*entries))
@@ -4805,9 +5484,23 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 							continue;
 						}
 						ast::ImportEntry::Declaration {
+							pub_at,
 							declaration,
 							external_name,
-						} => (declaration, *external_name),
+						} => {
+							if let Some(pub_at) = *pub_at {
+								self.diagnostics.push(
+									report_visibility_not_permitted(
+										file_id, pub_at,
+									)
+									.with_note(
+										"inside an import block, `pub` is \
+										 supported on `use` items only",
+									),
+								);
+							}
+							(declaration, *external_name)
+						}
 					};
 					match import_block {
 						ast::ImportDeclaration::Memory { name, .. } => {
@@ -4853,7 +5546,6 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 								namespace,
 								node: AstNodeRef::ImportedMemory {
 									memory_index,
-									import_index: import,
 									import_entry: entry,
 								},
 							});
@@ -4968,7 +5660,6 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 								namespace,
 								node: AstNodeRef::ImportedGlobal {
 									global_index,
-									import_index: import,
 									import_entry: entry,
 								},
 							});
@@ -4976,58 +5667,54 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					}
 				}
 			}
-			ast::Item::Use { tree, pub_at } => {
-				self.scan_use_tree(file_id, namespace, *tree, None, *pub_at);
+			ast::Item::Use { tree } => {
+				self.scan_use_tree(file_id, namespace, *tree, None, pub_at);
 			}
-			ast::Item::PackageInstance {
-				pub_at,
-				package,
-				alias,
-			} => {
+			ast::Item::PackageInstance { package, alias, .. } => {
 				self.scan_package_instance(
-					file_id, namespace, *pub_at, *package, *alias,
+					file_id, namespace, id, pub_at, *package, *alias,
 				);
 			}
 			ast::Item::Export { entry } => {
+				if let Some(pub_at) = pub_at {
+					self.diagnostics
+						.push(report_visibility_not_permitted(file_id, pub_at));
+				}
 				self.scan_export_entry(file_id, namespace, entry);
 			}
 			ast::Item::ExportBlock { entries, .. } => {
+				if let Some(pub_at) = pub_at {
+					self.diagnostics
+						.push(report_visibility_not_permitted(file_id, pub_at));
+				}
 				for entry in ast.list(*entries) {
 					self.scan_export_entry(file_id, namespace, entry);
 				}
 			}
-			ast::Item::TypeSet {
-				name,
-				pub_at,
-				members,
-				..
-			} => {
+			ast::Item::TypeSet { name, members, .. } => {
 				let typeset_index = TypesetIdx::new(
 					u32::try_from(self.typesets.len()).unwrap(),
 				);
 				if self.namespaces.scope(namespace).package_id
 					== self.namespaces.core_package
+					&& let Some(name_str) = self.strings.resolve(name.inner)
+					&& let Some(slot) =
+						self.intrinsics.typeset_slot_mut(name_str)
 				{
-					if let Some(name_str) = self.strings.resolve(name.inner) {
-						if let Some(slot) =
-							self.intrinsics.typeset_slot_mut(name_str)
-						{
-							*slot = Some(typeset_index);
-						}
-					}
+					*slot = Some(typeset_index);
 				}
 				let loc = self.push_decl(
 					Namespace::from(namespace),
 					ItemDecl::new(
 						DeclKind::TypeSet(typeset_index),
 						*name,
-						Visibility::from(*pub_at),
+						Visibility::from(pub_at),
 					),
 				);
 				self.insert_binding(
 					Namespace::from(namespace),
 					BindingKey::ty(name.inner),
-					Binding::definition(loc, Visibility::from(*pub_at)),
+					Binding::definition(loc, Visibility::from(pub_at)),
 					name.span,
 				);
 				// Its trait is generated: a row of its own, with the typeset's
@@ -5045,7 +5732,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 								name.span.start,
 							),
 						},
-						Visibility::from(*pub_at),
+						Visibility::from(pub_at),
 					),
 				);
 				let actual_index = self.push_trait(TraitDecl {
@@ -5082,6 +5769,23 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				});
 			}
 			ast::Item::TraitImpl { items, .. } => {
+				// A trait impl and its members are reachable exactly where the
+				// trait is, so a `pub` on either decides nothing.
+				let member_pubs = ast.list(*items).iter().filter_map(|item| {
+					let (ast::ImplItem::Function { pub_at, .. }
+					| ast::ImplItem::Constant { pub_at, .. }
+					| ast::ImplItem::AssocType { pub_at, .. }) = *item;
+					pub_at
+				});
+				for pub_at in pub_at.iter().copied().chain(member_pubs) {
+					self.diagnostics.push(
+						report_visibility_not_permitted(file_id, pub_at)
+							.with_note(
+								"a trait impl and its items share the \
+								 visibility of the trait they implement",
+							),
+					);
+				}
 				let mut members: Vec<TraitMemberDecl> = Vec::new();
 				let mut bindings: FxHashMap<BindingKey, MemberIdx> =
 					FxHashMap::default();
@@ -5196,9 +5900,35 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 								BindingKey::value(name.inner),
 							)
 						}
-						ast::ImplItem::AssocType { name, .. } => {
-							let assoc_type_index = AssocTypeIdx::new(
-								u32::try_from(self.assoc_types.len()).unwrap(),
+						ast::ImplItem::AssocType { name, bounds, .. } => {
+							// The trait declares what it satisfies; the impl
+							// gives only its value.
+							if let Some(bounds) = bounds {
+								self.diagnostics.push(
+									Diagnostic::error()
+										.with_code(
+											DiagnosticCode::ImplAssocTypeBounds
+												.code(),
+										)
+										.with_message(
+											"an impl's associated type cannot \
+											 declare bounds",
+										)
+										.with_label(
+											SourceSpan::new(
+												file_id,
+												ast.bound_span(*bounds),
+											)
+											.primary_label(),
+										)
+										.with_note(
+											"the trait's declaration states what \
+											 it satisfies",
+										),
+								);
+							}
+							let assoc_type_index = AliasIdx::new(
+								u32::try_from(self.aliases.len()).unwrap(),
 							);
 							let loc = self.push_decl(
 								Namespace::from(namespace),
@@ -5208,7 +5938,10 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 									Visibility::Private,
 								),
 							);
-							self.assoc_types.push(AssocTypeDecl { loc });
+							self.aliases.push(AliasDecl {
+								loc,
+								owner: MemberOwner::TraitImpl(block_index),
+							});
 							self.ast_nodes.push(AstEntry {
 								file_id,
 								namespace,
@@ -5514,6 +6247,22 @@ pub(super) fn report_duplicate_parameter(
 		)
 }
 
+/// A `pub` where visibility decides nothing: on an impl, an export, a
+/// trait impl's member or a host import declaration.
+fn report_visibility_not_permitted(
+	file_id: FileId,
+	pub_at: TextOffset,
+) -> Diagnostic<FileId> {
+	Diagnostic::error()
+		.with_code(DiagnosticCode::VisibilityNotPermitted.code())
+		.with_message("visibility qualifiers are not permitted here")
+		.with_label(
+			SourceSpan::new(file_id, Keyword::Pub.span_at(pub_at))
+				.primary_label()
+				.with_message("remove the qualifier"),
+		)
+}
+
 fn report_self_param_position(
 	file_id: FileId,
 	span: TextSpan,
@@ -5625,33 +6374,12 @@ mod tests {
 	use crate::vfs;
 
 	#[test]
-	fn crate_contract_records_binding_tiers_across_modules() {
+	fn package_members_of_different_tiers_share_a_name_across_modules() {
 		let case = TestCase::new(indoc! {"
-			mod first {
-				pub package type Shared;
-				pub package func compute(x: i32) -> i32;
-			}
-			mod second {
-				package const Shared: i32;
-			}
+			mod first { pub package type Shared; }
+			mod second { package const Shared: i32; }
 		"});
 		case.diagnostics().assert_none();
-		let contract =
-			&case.decls.package_contracts[case.graph.root_package.as_usize()];
-		let shared = case.strings.get("Shared").unwrap();
-		let compute = case.strings.get("compute").unwrap();
-		assert!(matches!(
-			contract.members[&BindingKey::ty(shared)].item,
-			PackageMemberItem::Type(_)
-		));
-		assert!(matches!(
-			contract.members[&BindingKey::value(shared)].item,
-			PackageMemberItem::Constant(_)
-		));
-		let ty = contract.members[&BindingKey::ty(compute)];
-		let value = contract.members[&BindingKey::value(compute)];
-		assert!(matches!(ty.item, PackageMemberItem::Function(_)));
-		assert_eq!(ty.source, value.source);
 	}
 
 	#[test]
@@ -5670,6 +6398,79 @@ mod tests {
 			.collect();
 		assert_eq!(duplicates.len(), 1);
 		assert_eq!(duplicates[0].labels.len(), 2);
+		assert_eq!(
+			case.decls.package_param_lists[case.decls.root_package.as_usize()]
+				.len(),
+			1
+		);
+	}
+
+	/// The parser keeps a `pub` wherever one is written; checking rejects it
+	/// where visibility decides nothing, and keeps reading the item.
+	#[test]
+	fn pub_is_rejected_where_it_decides_nothing() {
+		let case = TestCase::new(indoc! {r#"
+			trait Widget {
+				pub const SIZE: u32;
+				pub type Assoc;
+				pub func render(self: Self);
+			}
+			struct Button();
+			pub impl Widget for Button {
+				pub const SIZE: u32 = 1;
+				pub type Assoc = u32;
+				pub func render(self: Self) {}
+			}
+			pub impl Button {
+				pub func area(self: Self) -> u32 { 1 }
+			}
+			import "host" as host { pub func send(); func next(); }
+			func run() {}
+			pub export { run }
+			pub export run as "go";
+		"#});
+		case.diagnostics().assert_codes(&[
+			// The trait's members.
+			DiagnosticCode::VisibilityNotPermitted,
+			DiagnosticCode::VisibilityNotPermitted,
+			DiagnosticCode::VisibilityNotPermitted,
+			// The trait impl and its members; the inherent impl, whose
+			// member keeps its `pub`.
+			DiagnosticCode::VisibilityNotPermitted,
+			DiagnosticCode::VisibilityNotPermitted,
+			DiagnosticCode::VisibilityNotPermitted,
+			DiagnosticCode::VisibilityNotPermitted,
+			DiagnosticCode::VisibilityNotPermitted,
+			// The host import declaration and both exports.
+			DiagnosticCode::VisibilityNotPermitted,
+			DiagnosticCode::VisibilityNotPermitted,
+			DiagnosticCode::VisibilityNotPermitted,
+		]);
+		assert_eq!(case.decls.traits.last().unwrap().members.len(), 3);
+	}
+
+	#[test]
+	fn package_type_rejects_generic_params() {
+		let case = TestCase::new("package type Ptr<M>;");
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::PackageTypeGenericParams]);
+	}
+
+	#[test]
+	fn package_params_rejected_in_core() {
+		let case = TestCase::new_core(indoc! {"
+			package type Word;
+			package const LIMIT: u32;
+		"});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::PackageParamInCore,
+			DiagnosticCode::PackageParamInCore,
+		]);
+		assert!(
+			case.decls.package_param_lists
+				[case.decls.namespaces.core_package().as_usize()]
+			.is_empty()
+		);
 	}
 
 	struct TestCase {
@@ -5723,7 +6524,6 @@ mod tests {
 			};
 			self.case
 				.decls
-				.namespaces
 				.entered_by(key)
 				.expect("expected a namespace")
 		}
@@ -5835,7 +6635,7 @@ mod tests {
 		}
 
 		fn root_namespace(&self) -> Scope {
-			Scope::Package(self.decls.root_package)
+			self.decls.namespaces.package_scope(self.decls.root_package)
 		}
 
 		fn diagnostics(&self) -> DiagnosticView<'_> {
@@ -5896,7 +6696,11 @@ mod tests {
 		}
 
 		fn scope(&mut self, path: &str) -> Scope {
-			self.namespace(path).as_scope().expect("expected a scope")
+			let namespace = self.namespace(path);
+			self.decls
+				.namespaces
+				.as_scope(namespace)
+				.expect("expected a scope")
 		}
 	}
 
@@ -6112,7 +6916,8 @@ mod tests {
 		// and (since it isn't in the core package) must not be recorded
 		// as an intrinsic at all.
 		let root_namespace = case.root_namespace();
-		let core_namespace = Scope::Package(case.graph.core_package);
+		let core_namespace =
+			case.decls.namespaces.package_scope(case.graph.core_package);
 		assert_ne!(
 			root_namespace, core_namespace,
 			"the binary package must not be the core package"
@@ -6121,7 +6926,7 @@ mod tests {
 			case.decls.intrinsics.u8.expect("u8 should still resolve");
 		assert_eq!(
 			case.decls
-				.scope(case.decls.type_aliases[usize::from(u8_index)].loc),
+				.scope(case.decls.aliases[usize::from(u8_index)].loc),
 			core_namespace,
 			"u8 must still point into the core package, not the binary one"
 		);
@@ -6162,7 +6967,7 @@ mod tests {
 
 		// Imported declarations are written in their block's own scope.
 		let root = case.root_namespace();
-		let imported = Scope::Import(ImportIdx::new(0));
+		let imported = case.decls.imports[0].scope;
 		let mut indices = Vec::new();
 		for (path, name, namespace) in
 			[("heap", "heap", root), ("host::shared", "shared", imported)]
@@ -6243,7 +7048,9 @@ mod tests {
 			case.resolve(Tier::Type, "host::self").expect_success(),
 			host
 		);
-		let root = DeclKind::Package(case.decls.root_package);
+		let root = DeclKind::PackageInstance(
+			case.decls.namespaces.self_instance(case.decls.root_package),
+		);
 		assert_eq!(
 			case.resolve(Tier::Type, "host::package").expect_success(),
 			root
@@ -6296,6 +7103,60 @@ mod tests {
 		);
 	}
 
+	#[test]
+	fn namespace_arena_indexes_all_owner_kinds_and_preserves_lexical_scopes() {
+		let case = TestCase::new(indoc! {r#"
+			mod outer {
+				enum Kind(value: u32) { First = 1 }
+				import "env" as host { func external(); }
+				mod nested {}
+			}
+			mod sibling {}
+		"#});
+		case.diagnostics().assert_none();
+		let decls = &case.decls;
+		let namespaces = &decls.namespaces;
+		for (index, namespace) in namespaces.indices().enumerate() {
+			assert_eq!(usize::from(namespace), index);
+			let loc = match namespaces.owner(namespace) {
+				NamespaceOwner::Package(id) => {
+					let scope = namespaces.package_scope(id);
+					assert_eq!(NamespaceIdx::from(scope), namespace);
+					namespaces.scope(scope).declaration
+				}
+				NamespaceOwner::Module(id) => {
+					let module = &decls.modules[usize::from(id)];
+					assert_eq!(NamespaceIdx::from(module.scope), namespace);
+					module.loc
+				}
+				NamespaceOwner::Import(id) => {
+					let import = &decls.imports[usize::from(id)];
+					assert_eq!(NamespaceIdx::from(import.scope), namespace);
+					import.loc
+				}
+				NamespaceOwner::Enum(id) => {
+					let enumeration = &decls.enums[usize::from(id)];
+					assert_eq!(enumeration.namespace, namespace);
+					assert!(namespaces.as_scope(namespace).is_none());
+					assert_eq!(
+						namespaces.lexical_scope(namespace),
+						decls.scope(enumeration.loc),
+					);
+					enumeration.loc
+				}
+			};
+			assert_eq!(decls.entered_by(loc), Some(namespace));
+			if let Some(scope) = namespaces.as_scope(namespace) {
+				assert_eq!(namespaces.scope(scope).declaration, loc);
+				assert_eq!(namespaces.lexical_scope(namespace), scope);
+			}
+		}
+		assert_eq!(
+			namespaces.scopes().count() + decls.enums.len(),
+			namespaces.indices().count(),
+		);
+	}
+
 	/// A module and an import block are declared where their names are
 	/// written: a row in the table of the scope around them, which `self`
 	/// inside them and `super` inside their children name too.
@@ -6315,11 +7176,17 @@ mod tests {
 		assert_eq!(key("geo::host::self"), host);
 		assert_eq!(key("geo::host::super"), geo);
 		let root = case.decls.root_package;
-		assert_eq!(geo.namespace, Namespace::Package(root));
+		assert_eq!(
+			geo.namespace,
+			case.decls.namespaces.package_scope(root).into()
+		);
 		let DeclKind::Module(module) = case.decls.namespaces.kind(geo) else {
 			panic!("`geo` is a module");
 		};
-		assert_eq!(host.namespace, Namespace::Module(module));
+		assert_eq!(
+			host.namespace,
+			case.decls.modules[usize::from(module)].scope.into()
+		);
 		for (key, name) in [(geo, "geo"), (host, "host")] {
 			let span = key.source_span(&case.decls.namespaces).span;
 			assert_eq!(span.extract_str(source), name);
@@ -6414,8 +7281,12 @@ mod tests {
 			let kind = DeclKind::TypeSet(TypesetIdx::new(index as u32));
 			check(decl.loc, kind);
 		}
-		for (index, decl) in decls.type_aliases.iter().enumerate() {
-			let kind = DeclKind::TypeAlias(TypeAliasIdx::new(index as u32));
+		for (index, decl) in decls.aliases.iter().enumerate() {
+			let index = AliasIdx::new(index as u32);
+			let kind = match decl.owner {
+				MemberOwner::Free => DeclKind::TypeAlias(index),
+				_ => DeclKind::AssocType(index),
+			};
 			check(decl.loc, kind);
 		}
 		for (index, decl) in decls.functions.iter().enumerate() {
@@ -6428,10 +7299,6 @@ mod tests {
 		}
 		for (index, decl) in decls.globals.iter().enumerate() {
 			let kind = DeclKind::Global(GlobalIdx::new(index as u32));
-			check(decl.loc, kind);
-		}
-		for (index, decl) in decls.assoc_types.iter().enumerate() {
-			let kind = DeclKind::AssocType(AssocTypeIdx::new(index as u32));
 			check(decl.loc, kind);
 		}
 		for (index, decl) in decls.modules.iter().enumerate() {
@@ -6448,22 +7315,23 @@ mod tests {
 			));
 			check(decl.loc, kind);
 		}
-		// Every other row is a package's own entry.
-		let packages = namespaces.packages.len();
-		assert_eq!(namespaces.keys().count(), rows + packages);
+		assert_eq!(namespaces.keys().count(), rows);
 		for package in &namespaces.packages {
-			let own = ItemLoc::new(
-				Namespace::Package(package.package_id),
-				DeclIdx::SELF,
-			);
+			let own = ItemLoc::new((*package).into(), DeclIdx::SELF);
 			let row = namespaces.item(own);
-			assert_eq!(row.kind, DeclKind::Package(package.package_id));
+			assert_eq!(
+				row.kind,
+				DeclKind::PackageInstance(
+					namespaces
+						.self_instance(namespaces.scope(*package).package_id)
+				)
+			);
 			assert_eq!(row.name.inner, Keyword::Package.symbol());
 			assert_eq!(row.name.span, TextSpan::empty_at(TextOffset::ZERO));
 		}
 		// The user's members, generated rows and import entries are rows of
 		// the scope they are written in, under their own names.
-		let root = Namespace::Package(decls.root_package);
+		let root = decls.namespaces.package_scope(decls.root_package).into();
 		let names_in = |namespace: Namespace| -> Vec<(&str, bool, Visibility)> {
 			namespaces
 				.symbols(namespace)
@@ -6508,7 +7376,8 @@ mod tests {
 		else {
 			unreachable!()
 		};
-		let host_rows = names_in(Namespace::Import(import));
+		let host_rows =
+			names_in(decls.imports[usize::from(import)].scope.into());
 		for written in ["log", "base", "mem"] {
 			assert!(
 				host_rows.contains(&(written, false, Visibility::Private)),
@@ -6611,7 +7480,12 @@ mod tests {
 		for decl in &case.decls.constants {
 			assert_eq!(case.decls.scope(decl.loc), case.root_namespace());
 		}
-		for decl in &case.decls.assoc_types {
+		for decl in case
+			.decls
+			.aliases
+			.iter()
+			.filter(|decl| !matches!(decl.owner, MemberOwner::Free))
+		{
 			assert_eq!(case.decls.scope(decl.loc), case.root_namespace());
 		}
 	}
@@ -7326,11 +8200,9 @@ mod tests {
 		case.diagnostics().assert_none();
 
 		let m = case.scope("m");
-		let inner = case
-			.resolve_from(m, Tier::Type, "inner")
-			.expect_namespace()
-			.as_scope()
-			.unwrap();
+		let inner =
+			case.resolve_from(m, Tier::Type, "inner").expect_namespace();
+		let inner = case.decls.namespaces.as_scope(inner).unwrap();
 		let helper = case.strings.get_or_intern("helper");
 
 		match case.decls.namespaces.lookup(
@@ -7390,6 +8262,7 @@ mod tests {
 				visibility,
 				reachable,
 				import: Some(_),
+				..
 			} => {
 				assert_eq!(found, *original);
 				assert_eq!(visibility, Visibility::Public);
@@ -7631,7 +8504,10 @@ mod tests {
 		assert_eq!(case.decls.exports.len(), 1);
 		let export = &case.decls.exports[&case.strings.get("run").unwrap()];
 		assert_eq!(export.name.inner, case.strings.get("first").unwrap());
-		assert_eq!(export.namespace, Scope::Package(case.decls.root_package));
+		assert_eq!(
+			export.namespace,
+			case.decls.namespaces.package_scope(case.decls.root_package)
+		);
 		let diagnostic = &case.diagnostics[0];
 		assert_eq!(diagnostic.labels.len(), 2);
 	}
@@ -7820,9 +8696,14 @@ mod tests {
 		]);
 		case.diagnostics().assert_none();
 
-		assert_eq!(case.decls.namespaces.package_instances().len(), 1);
-		let item = &case.decls.namespaces.package_instances()[0];
-		assert_eq!(case.strings.resolve(item.package_name.inner), Some("math"));
+		let sites: Vec<_> = case.decls.namespaces.package_sites().collect();
+		assert_eq!(sites.len(), 1);
+		let item = sites[0];
+		assert_eq!(
+			item.package_name
+				.map(|name| case.strings.resolve(name.inner).unwrap()),
+			Some("math")
+		);
 		assert_eq!(
 			case.strings.resolve(case.decls.item(item.loc).name.inner),
 			Some("m")
@@ -7831,13 +8712,13 @@ mod tests {
 		let package = item.package.unwrap();
 		let key = SourceSpan::new(
 			case.decls.file_id(item.loc),
-			item.package_name.span,
+			item.package_name.unwrap().span,
 		);
 		assert!(
 			case.resolutions.get(Site::Label(key))
 				== Some(Reference::Item {
 					item: ItemLoc::new(
-						Namespace::Package(package),
+						case.decls.namespaces.package_scope(package).into(),
 						DeclIdx::SELF
 					),
 					route: Route::Direct,
@@ -7871,9 +8752,10 @@ mod tests {
 				("/math/main.wx", MATH_SOURCE),
 			]);
 			case.diagnostics().assert_none();
-			let item = &case.decls.namespaces.package_instances()[0];
+			let item = case.decls.namespaces.package_sites().next().unwrap();
 			assert_eq!(
-				case.strings.resolve(item.package_name.inner),
+				item.package_name
+					.and_then(|name| case.strings.resolve(name.inner)),
 				Some(key)
 			);
 			assert!(matches!(
@@ -7898,8 +8780,8 @@ mod tests {
 		]);
 		case.diagnostics().assert_none();
 
-		assert_eq!(case.decls.namespaces.package_instances().len(), 2);
-		let items = case.decls.namespaces.package_instances();
+		let items: Vec<_> = case.decls.namespaces.package_sites().collect();
+		assert_eq!(items.len(), 2);
 		assert_eq!(items[0].package, items[1].package);
 		for path in ["math::add", "math2::add"] {
 			assert!(matches!(
@@ -7967,6 +8849,39 @@ mod tests {
 			.assert_error(DiagnosticCode::PrivateItem);
 	}
 
+	/// Every instance of a package is found from the package, wherever it
+	/// is written; an instance of an undeclared key instantiates nothing.
+	#[test]
+	fn a_package_lists_the_instances_of_it() {
+		let case = manifest_case(&[
+			("/app/wx.json", APP_WITH_MATH),
+			(
+				"/app/main.wx",
+				r#"package "math" as m;
+mod inner {
+    package "math" as n;
+    package "missing" as x;
+}"#,
+			),
+			("/math/wx.json", MATH_MANIFEST),
+			("/math/main.wx", MATH_SOURCE),
+		]);
+		case.diagnostics()
+			.assert_error(DiagnosticCode::UnknownPackage);
+		let math = case
+			.decls
+			.namespaces
+			.package_sites()
+			.next()
+			.unwrap()
+			.package
+			.unwrap();
+		let aliases: Vec<_> = (case.decls.namespaces.instances_of(math))
+			.map(|loc| case.strings.resolve(case.decls.item(loc).name.inner))
+			.collect();
+		assert_eq!(aliases, [Some("m"), Some("n")]);
+	}
+
 	/// `pub crate` hands the dependency on: whoever depends on this package
 	/// can name it through the alias. Without `pub` they cannot.
 	#[test]
@@ -8019,12 +8934,12 @@ mod tests {
 
 		case.diagnostics()
 			.assert_error(DiagnosticCode::UnknownPackage);
-		let item = &case.decls.namespaces.package_instances()[0];
+		let item = case.decls.namespaces.package_sites().next().unwrap();
 		assert!(item.package.is_none());
 		// Nor does the key name anything.
 		let key = SourceSpan::new(
 			case.decls.file_id(item.loc),
-			item.package_name.span,
+			item.package_name.unwrap().span,
 		);
 		assert!(case.resolutions.get(Site::Label(key)).is_none());
 
@@ -8052,11 +8967,8 @@ mod tests {
 
 			case.diagnostics()
 				.assert_error(DiagnosticCode::DuplicateDefinition);
-			let alias = case
-				.decls
-				.item(case.decls.namespaces.package_instances()[0].loc)
-				.name
-				.span;
+			let site = case.decls.namespaces.package_sites().next().unwrap();
+			let alias = case.decls.item(site.loc).name.span;
 			let ranges: Vec<_> = case.diagnostics[0]
 				.labels
 				.iter()
@@ -8120,6 +9032,136 @@ mod tests {
 			case.resolve(Tier::Type, "core::Memory").expect_success(),
 			DeclKind::Trait(_)
 		));
+	}
+
+	#[test]
+	fn globs_from_distinct_package_instances_are_ambiguous_while_diamonds_merge()
+	 {
+		let mut ambiguous = manifest_case(&[
+			("/app/wx.json", APP_WITH_MATH),
+			(
+				"/app/main.wx",
+				r#"
+				package "math" as a;
+				package "math" as b;
+				use a::*;
+				use b::*;
+				"#,
+			),
+			("/math/wx.json", MATH_MANIFEST),
+			("/math/main.wx", MATH_SOURCE),
+		]);
+		ambiguous.diagnostics().assert_none();
+		ambiguous
+			.resolve(Tier::Value, "add")
+			.diagnostics()
+			.assert_error(DiagnosticCode::AmbiguousIdentifier);
+
+		let mut diamond = manifest_case(&[
+			("/app/wx.json", APP_WITH_MATH),
+			(
+				"/app/main.wx",
+				r#"
+				package "math" as a;
+				mod left { pub use package::a::*; }
+				mod right { pub use package::a::*; }
+				mod user {
+					pub use package::left::*;
+					pub use package::right::*;
+				}
+				"#,
+			),
+			("/math/wx.json", MATH_MANIFEST),
+			("/math/main.wx", MATH_SOURCE),
+		]);
+		diamond.diagnostics().assert_none();
+		assert!(matches!(
+			diamond.resolve(Tier::Value, "user::add").expect_success(),
+			DeclKind::Function(_)
+		));
+	}
+
+	#[test]
+	fn nested_package_glob_chains_preserve_order_and_distinguish_sites() {
+		let mut case = manifest_case(&[
+			(
+				"/app/wx.json",
+				r#"{ "entry": "main.wx", "dependencies": { "mid": { "type": "local", "path": "../mid" } } }"#,
+			),
+			(
+				"/app/main.wx",
+				r#"
+				package "mid" as mid;
+				use mid::*;
+				mod split {
+					use package::mid::sub1::*;
+					use package::mid::sub2::*;
+				}
+				"#,
+			),
+			(
+				"/mid/wx.json",
+				r#"{ "entry": "main.wx", "dependencies": { "math": { "type": "local", "path": "../math" } } }"#,
+			),
+			(
+				"/mid/main.wx",
+				r#"
+				pub package "math" as m1;
+				pub package "math" as m2;
+				pub mod sub1 { pub use package::m1::*; }
+				pub mod sub2 { pub use package::m2::*; }
+				pub use sub1::*;
+				"#,
+			),
+			("/math/wx.json", MATH_MANIFEST),
+			("/math/main.wx", MATH_SOURCE),
+		]);
+		case.diagnostics().assert_none();
+
+		let root = case.root_namespace();
+		let add = case.strings.get("add").unwrap();
+		let BindingLookup::Found { chain, .. } =
+			case.decls.namespaces.lookup_unqualified(
+				&case.decls.use_items,
+				root,
+				BindingKey::value(add),
+			)
+		else {
+			panic!(
+				"expected `add` to resolve through `mid::*` -> `sub1::*` -> `m1::*`"
+			);
+		};
+		let sites: Vec<_> = case
+			.decls
+			.namespaces
+			.package_sites()
+			.map(|site| {
+				(
+					case.strings
+						.resolve(case.decls.item(site.loc).name.inner)
+						.unwrap(),
+					site.loc,
+				)
+			})
+			.collect();
+		let chain_names: Vec<_> = case
+			.decls
+			.namespaces
+			.package_chain(chain)
+			.iter()
+			.map(|&idx| {
+				let loc = case.decls.namespaces.package_instances()
+					[usize::from(idx)]
+				.loc;
+				sites.iter().find(|&&(_, s)| s == loc).unwrap().0
+			})
+			.collect();
+		assert_eq!(chain_names, ["mid", "m1"]);
+
+		let split = case.scope("split");
+		case.resolve_from(split, Tier::Value, "add")
+			.diagnostics()
+			.assert_error(DiagnosticCode::AmbiguousIdentifier);
 	}
 
 	/// The attributes prescan recorded on the function named `name`.
@@ -8280,12 +9322,48 @@ mod tests {
 			DiagnosticCode::MisplacedAttribute,
 		]);
 		case.diagnostics().assert_error_saying(
-			"`#[inline]` cannot be written on a function without a body",
+			"`#[inline]` cannot be written on a trait's required function",
 		);
 		case.diagnostics()
 			.assert_error_saying("`#[fixed_order]` applies only to a struct");
 		assert_eq!(function_attributes(&case, "f"), Attributes::empty());
 		assert_eq!(function_attributes(&case, "required"), Attributes::empty());
+	}
+
+	#[test]
+	fn intrinsic_is_rejected_outside_a_core_package() {
+		let case = TestCase::new(indoc! {"
+			#[intrinsic]
+			pub func add_words(a: i32, b: i32) -> i32;
+		"});
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::IntrinsicOutsideCore]);
+		assert_eq!(
+			function_attributes(&case, "add_words"),
+			Attributes::empty()
+		);
+	}
+
+	#[test]
+	fn intrinsic_applies_only_to_a_function_without_a_body() {
+		let case = TestCase::new(indoc! {"
+			#[intrinsic]
+			func defined() {}
+			trait T {
+				#[intrinsic]
+				func required(self: Self);
+			}
+		"});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::MisplacedAttribute,
+			DiagnosticCode::MisplacedAttribute,
+		]);
+		case.diagnostics().assert_error_saying(
+			"`#[intrinsic]` cannot be written on a function with a body",
+		);
+		case.diagnostics().assert_error_saying(
+			"`#[intrinsic]` cannot be written on a trait's required function",
+		);
 	}
 
 	#[test]

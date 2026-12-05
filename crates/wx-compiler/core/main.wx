@@ -1,3 +1,17 @@
+/// Names this package from every package through the prelude; a local
+/// `core` shadows it.
+pub use package as core;
+
+/// The operations the compiler implements, one per Wasm instruction or
+/// compiler query. Most are reached through operators and trait methods;
+/// those with no other surface are re-exported here.
+pub mod intrinsics;
+use intrinsics::*;
+pub use intrinsics::{
+    i32_wrap_i64, i64_extend_i32, memory_copy, memory_fill, transmute, trap,
+    u64_extend_u32,
+};
+
 pub type i8;
 pub type u8;
 pub type i16;
@@ -32,10 +46,6 @@ pub type const_int;
 /// a use supplies `f32` or `f64`. Binary arithmetic is not supported yet.
 pub type const_float;
 pub type const_char;
-
-/// Aborts execution by trapping: normal control flow never continues past a
-/// call to `trap`, so it has the bottom type `!`.
-pub package func trap() -> !;
 
 pub trait Add: StackValue {
     func add(self: Self, rhs: Self) -> Self;
@@ -98,6 +108,13 @@ pub trait PartialEq: StackValue {
     }
 }
 
+/// Equality of a type's structure: two values are equal exactly when their
+/// fields are, down to integers compared bit for bit, so equal values are
+/// indistinguishable. The compiler implements it: an impl with no members
+/// (`impl Eq for S;`) asks for it, and every field must be `Eq`; an enum is
+/// `Eq` by rule when its repr is, and a tuple when its elements are. For an
+/// `Eq` type the compiler also supplies `PartialEq`, so `==` is this
+/// comparison.
 pub trait Eq: PartialEq {}
 
 pub trait PartialOrd: PartialEq {
@@ -195,7 +212,7 @@ pub trait Ord: PartialOrd + Eq {
 
 /// The slice of `len` values starting at `data`.
 #[inline]
-pub func slice_from_parts<Mem: Memory, T: StackValue>(
+pub func slice_from_parts<Mem: Memory, T: Sized>(
     data: Mem::&T,
     len: Mem::Size,
 ) -> Mem::&[T] {
@@ -204,7 +221,7 @@ pub func slice_from_parts<Mem: Memory, T: StackValue>(
 
 /// The exclusive slice of `len` values starting at `data`.
 #[inline]
-pub func slice_from_parts_mut<Mem: Memory, T: StackValue>(
+pub func slice_from_parts_mut<Mem: Memory, T: Sized>(
     data: Mem::*T,
     len: Mem::Size,
 ) -> Mem::*[T] {
@@ -213,17 +230,13 @@ pub func slice_from_parts_mut<Mem: Memory, T: StackValue>(
 
 /// The array of the one value `data` points at.
 #[inline]
-pub func array_from_ref<Mem: Memory, T: StackValue>(
-    data: Mem::&T,
-) -> Mem::&[T; 1] {
+pub func array_from_ref<Mem: Memory, T: Sized>(data: Mem::&T) -> Mem::&[T; 1] {
     transmute(data)
 }
 
 /// The exclusive array of the one value `data` points at.
 #[inline]
-pub func array_from_mut<Mem: Memory, T: StackValue>(
-    data: Mem::*T,
-) -> Mem::*[T; 1] {
+pub func array_from_mut<Mem: Memory, T: Sized>(data: Mem::*T) -> Mem::*[T; 1] {
     transmute(data)
 }
 
@@ -236,6 +249,7 @@ pub trait Slice {
 
     func len<M: Memory>(self: M::&Self) -> M::Size;
     func as_ref<M: Memory>(self: M::&Self) -> M::&Self::Value;
+    func as_mut<M: Memory>(self: M::*Self) -> M::*Self::Value;
 
     #[inline]
     func first<M: Memory>(self: M::&Self) -> M::&Self::Value {
@@ -248,6 +262,28 @@ pub trait Slice {
         if (self.len() == 0) { trap() };
         self[self.len() - 1].&
     }
+
+    /// The `length` values of `self` starting at `start`. Traps if out of bounds.
+    #[inline]
+    func subslice<
+        Self: Slice where { Value: Sized where { const SIZE: M::Size } },
+        M: Memory,
+    >(self: M::&Self, start: M::Size, length: M::Size) -> M::&[Self::Value] {
+        if (start > self.len() || length > self.len() - start) { trap() };
+        local ptr = RawPtr::from_ref(self.as_ref()).add(start);
+        slice_from_parts(ptr.as_ref(), length)
+    }
+
+    /// The exclusive `length` values of `self` starting at `start`. Traps if out of bounds.
+    #[inline]
+    func subslice_mut<
+        Self: Slice where { Value: Sized where { const SIZE: M::Size } },
+        M: Memory,
+    >(self: M::*Self, start: M::Size, length: M::Size) -> M::*[Self::Value] {
+        if (start > self.len() || length > self.len() - start) { trap() };
+        local ptr = RawPtr::from_ptr(self.as_mut()).add(start);
+        slice_from_parts_mut(ptr.as_ptr(), length)
+    }
 }
 
 /// A slice whose length is part of its type, `[T; N]`: the compiler
@@ -256,136 +292,19 @@ pub trait Array: Slice {
     const LEN: const_int;
 
     func as_slice<
-        Self: Array where { const LEN: Mem::Size, Value: StackValue },
+        Self: Sized + Array where { const LEN: Mem::Size, Value: Sized },
         Mem: Memory,
     >(self: Mem::&Self) -> Mem::&[Self::Value] {
         slice_from_parts(transmute(self), Self::LEN)
     }
 
     func as_slice_mut<
-        Self: Array where { const LEN: Mem::Size, Value: StackValue },
+        Self: Sized + Array where { const LEN: Mem::Size, Value: Sized },
         Mem: Memory,
     >(self: Mem::*Self) -> Mem::*[Self::Value] {
         slice_from_parts_mut(transmute(self), Self::LEN)
     }
 }
-
-pub package func i64_extend_i32(value: i32) -> i64;
-pub package func u64_extend_u32(value: u32) -> u64;
-pub package func i32_wrap_i64(value: i64) -> i32;
-pub package func f32_sqrt(value: f32) -> f32;
-pub package func f64_sqrt(value: f64) -> f64;
-pub package func f32_abs(value: f32) -> f32;
-pub package func f64_abs(value: f64) -> f64;
-pub package func f32_floor(value: f32) -> f32;
-pub package func f64_floor(value: f64) -> f64;
-pub package func f32_ceil(value: f32) -> f32;
-pub package func f64_ceil(value: f64) -> f64;
-pub package func f32_trunc(value: f32) -> f32;
-pub package func f64_trunc(value: f64) -> f64;
-pub package func f32_nearest(value: f32) -> f32;
-pub package func f64_nearest(value: f64) -> f64;
-pub package func f32_min(a: f32, b: f32) -> f32;
-pub package func f64_min(a: f64, b: f64) -> f64;
-pub package func f32_max(a: f32, b: f32) -> f32;
-pub package func f64_max(a: f64, b: f64) -> f64;
-pub package func f32_copysign(a: f32, b: f32) -> f32;
-pub package func f64_copysign(a: f64, b: f64) -> f64;
-pub package func i32_neg(value: i32) -> i32;
-pub package func i64_neg(value: i64) -> i64;
-pub package func f32_neg(value: f32) -> f32;
-pub package func f64_neg(value: f64) -> f64;
-pub package func i32_add(a: i32, b: i32) -> i32;
-pub package func i64_add(a: i64, b: i64) -> i64;
-pub package func f32_add(a: f32, b: f32) -> f32;
-pub package func f64_add(a: f64, b: f64) -> f64;
-pub package func i32_sub(a: i32, b: i32) -> i32;
-pub package func i64_sub(a: i64, b: i64) -> i64;
-pub package func f32_sub(a: f32, b: f32) -> f32;
-pub package func f64_sub(a: f64, b: f64) -> f64;
-pub package func i32_mul(a: i32, b: i32) -> i32;
-pub package func i64_mul(a: i64, b: i64) -> i64;
-pub package func f32_mul(a: f32, b: f32) -> f32;
-pub package func f64_mul(a: f64, b: f64) -> f64;
-pub package func i32_div(a: i32, b: i32) -> i32;
-pub package func u32_div(a: u32, b: u32) -> u32;
-pub package func i64_div(a: i64, b: i64) -> i64;
-pub package func u64_div(a: u64, b: u64) -> u64;
-pub package func f32_div(a: f32, b: f32) -> f32;
-pub package func f64_div(a: f64, b: f64) -> f64;
-pub package func i32_rem(a: i32, b: i32) -> i32;
-pub package func u32_rem(a: u32, b: u32) -> u32;
-pub package func i64_rem(a: i64, b: i64) -> i64;
-pub package func u64_rem(a: u64, b: u64) -> u64;
-pub package func i32_bitand(a: i32, b: i32) -> i32;
-pub package func i64_bitand(a: i64, b: i64) -> i64;
-pub package func i32_bitor(a: i32, b: i32) -> i32;
-pub package func i64_bitor(a: i64, b: i64) -> i64;
-pub package func i32_bitxor(a: i32, b: i32) -> i32;
-pub package func i64_bitxor(a: i64, b: i64) -> i64;
-pub package func i32_shl(a: i32, b: i32) -> i32;
-pub package func i64_shl(a: i64, b: i64) -> i64;
-pub package func i32_shr(a: i32, b: i32) -> i32;
-pub package func u32_shr(a: u32, b: u32) -> u32;
-pub package func i64_shr(a: i64, b: i64) -> i64;
-pub package func u64_shr(a: u64, b: u64) -> u64;
-pub package func i32_bitnot(value: i32) -> i32;
-pub package func i64_bitnot(value: i64) -> i64;
-pub package func i32_eqz(value: i32) -> Bool;
-pub package func i32_eq(a: i32, b: i32) -> Bool;
-pub package func i64_eq(a: i64, b: i64) -> Bool;
-pub package func f32_eq(a: f32, b: f32) -> Bool;
-pub package func f64_eq(a: f64, b: f64) -> Bool;
-pub package func i32_ne(a: i32, b: i32) -> Bool;
-pub package func i64_ne(a: i64, b: i64) -> Bool;
-pub package func f32_ne(a: f32, b: f32) -> Bool;
-pub package func f64_ne(a: f64, b: f64) -> Bool;
-pub package func i32_lt(a: i32, b: i32) -> Bool;
-pub package func u32_lt(a: u32, b: u32) -> Bool;
-pub package func i64_lt(a: i64, b: i64) -> Bool;
-pub package func u64_lt(a: u64, b: u64) -> Bool;
-pub package func f32_lt(a: f32, b: f32) -> Bool;
-pub package func f64_lt(a: f64, b: f64) -> Bool;
-pub package func i32_le(a: i32, b: i32) -> Bool;
-pub package func u32_le(a: u32, b: u32) -> Bool;
-pub package func i64_le(a: i64, b: i64) -> Bool;
-pub package func u64_le(a: u64, b: u64) -> Bool;
-pub package func f32_le(a: f32, b: f32) -> Bool;
-pub package func f64_le(a: f64, b: f64) -> Bool;
-pub package func i32_gt(a: i32, b: i32) -> Bool;
-pub package func u32_gt(a: u32, b: u32) -> Bool;
-pub package func i64_gt(a: i64, b: i64) -> Bool;
-pub package func u64_gt(a: u64, b: u64) -> Bool;
-pub package func f32_gt(a: f32, b: f32) -> Bool;
-pub package func f64_gt(a: f64, b: f64) -> Bool;
-pub package func i32_ge(a: i32, b: i32) -> Bool;
-pub package func u32_ge(a: u32, b: u32) -> Bool;
-pub package func i64_ge(a: i64, b: i64) -> Bool;
-pub package func u64_ge(a: u64, b: u64) -> Bool;
-pub package func f32_ge(a: f32, b: f32) -> Bool;
-pub package func f64_ge(a: f64, b: f64) -> Bool;
-pub package func f32_convert_i32(value: i32) -> f32;
-pub package func f32_convert_u32(value: u32) -> f32;
-pub package func f32_convert_i64(value: i64) -> f32;
-pub package func f32_convert_u64(value: u64) -> f32;
-pub package func f64_convert_i32(value: i32) -> f64;
-pub package func f64_convert_u32(value: u32) -> f64;
-pub package func f64_convert_i64(value: i64) -> f64;
-pub package func f64_convert_u64(value: u64) -> f64;
-pub package func i32_trunc_f32(value: f32) -> i32;
-pub package func u32_trunc_f32(value: f32) -> u32;
-pub package func i32_trunc_f64(value: f64) -> i32;
-pub package func u32_trunc_f64(value: f64) -> u32;
-pub package func i64_trunc_f32(value: f32) -> i64;
-pub package func u64_trunc_f32(value: f32) -> u64;
-pub package func i64_trunc_f64(value: f64) -> i64;
-pub package func u64_trunc_f64(value: f64) -> u64;
-pub package func f64_promote_f32(value: f32) -> f64;
-pub package func f32_demote_f64(value: f64) -> f32;
-pub package func i32_reinterpret_f32(value: f32) -> i32;
-pub package func f32_reinterpret_i32(value: i32) -> f32;
-pub package func i64_reinterpret_f64(value: f64) -> i64;
-pub package func f64_reinterpret_i64(value: i64) -> f64;
 
 impl f32 {
     pub const NAN: f32 = 0.0 / 0.0;
@@ -617,7 +536,7 @@ impl Rem for i32 {
 impl Neg for i32 {
     #[inline]
     func neg(self: Self) -> Self {
-        i32_neg(self)
+        i32_sub(0, self)
     }
 }
 
@@ -659,7 +578,7 @@ impl Shr for i32 {
 impl BitNot for i32 {
     #[inline]
     func bitnot(self: Self) -> Self {
-        i32_bitnot(self)
+        i32_bitxor(self, -1)
     }
 }
 
@@ -748,7 +667,7 @@ impl Shr for u32 {
 impl BitNot for u32 {
     #[inline]
     func bitnot(self: Self) -> Self {
-        transmute(i32_bitnot(transmute(self)))
+        transmute(i32_bitxor(transmute(self), -1))
     }
 }
 
@@ -802,7 +721,7 @@ impl Rem for i64 {
 impl Neg for i64 {
     #[inline]
     func neg(self: Self) -> Self {
-        i64_neg(self)
+        i64_sub(0, self)
     }
 }
 
@@ -844,7 +763,7 @@ impl Shr for i64 {
 impl BitNot for i64 {
     #[inline]
     func bitnot(self: Self) -> Self {
-        i64_bitnot(self)
+        i64_bitxor(self, -1)
     }
 }
 
@@ -933,7 +852,7 @@ impl Shr for u64 {
 impl BitNot for u64 {
     #[inline]
     func bitnot(self: Self) -> Self {
-        transmute(i64_bitnot(transmute(self)))
+        transmute(i64_bitxor(transmute(self), -1))
     }
 }
 
@@ -1055,7 +974,7 @@ impl Rem for i8 {
 impl Neg for i8 {
     #[inline]
     func neg(self: Self) -> Self {
-        transmute(i32_shr(i32_shl(i32_neg(transmute(self)), 24), 24))
+        transmute(i32_shr(i32_shl(i32_sub(0, transmute(self)), 24), 24))
     }
 }
 
@@ -1116,7 +1035,7 @@ impl Shr for i8 {
 impl BitNot for i8 {
     #[inline]
     func bitnot(self: Self) -> Self {
-        transmute(i32_shr(i32_shl(i32_bitnot(transmute(self)), 24), 24))
+        transmute(i32_shr(i32_shl(i32_bitxor(transmute(self), -1), 24), 24))
     }
 }
 
@@ -1208,7 +1127,7 @@ impl Shr for u8 {
 impl BitNot for u8 {
     #[inline]
     func bitnot(self: Self) -> Self {
-        transmute(i32_bitand(i32_bitnot(transmute(self)), 0xFF))
+        transmute(i32_bitand(i32_bitxor(transmute(self), -1), 0xFF))
     }
 }
 
@@ -1260,7 +1179,7 @@ impl Rem for i16 {
 impl Neg for i16 {
     #[inline]
     func neg(self: Self) -> Self {
-        transmute(i32_shr(i32_shl(i32_neg(transmute(self)), 16), 16))
+        transmute(i32_shr(i32_shl(i32_sub(0, transmute(self)), 16), 16))
     }
 }
 
@@ -1321,7 +1240,7 @@ impl Shr for i16 {
 impl BitNot for i16 {
     #[inline]
     func bitnot(self: Self) -> Self {
-        transmute(i32_shr(i32_shl(i32_bitnot(transmute(self)), 16), 16))
+        transmute(i32_shr(i32_shl(i32_bitxor(transmute(self), -1), 16), 16))
     }
 }
 
@@ -1419,7 +1338,7 @@ impl Shr for u16 {
 impl BitNot for u16 {
     #[inline]
     func bitnot(self: Self) -> Self {
-        transmute(i32_bitand(i32_bitnot(transmute(self)), 0xFFFF))
+        transmute(i32_bitand(i32_bitxor(transmute(self), -1), 0xFFFF))
     }
 }
 
@@ -1451,102 +1370,6 @@ impl Not for Bool {
     }
 }
 
-impl PartialEq for i32 {
-    #[inline]
-    func eq(self: Self, other: Self) -> Bool {
-        i32_eq(self, other)
-    }
-
-    #[inline]
-    func ne(self: Self, other: Self) -> Bool {
-        i32_ne(self, other)
-    }
-}
-
-impl PartialEq for u32 {
-    #[inline]
-    func eq(self: Self, other: Self) -> Bool {
-        i32_eq(transmute(self), transmute(other))
-    }
-
-    #[inline]
-    func ne(self: Self, other: Self) -> Bool {
-        i32_ne(transmute(self), transmute(other))
-    }
-}
-
-impl PartialEq for i64 {
-    #[inline]
-    func eq(self: Self, other: Self) -> Bool {
-        i64_eq(self, other)
-    }
-
-    #[inline]
-    func ne(self: Self, other: Self) -> Bool {
-        i64_ne(self, other)
-    }
-}
-
-impl PartialEq for u64 {
-    #[inline]
-    func eq(self: Self, other: Self) -> Bool {
-        i64_eq(transmute(self), transmute(other))
-    }
-
-    #[inline]
-    func ne(self: Self, other: Self) -> Bool {
-        i64_ne(transmute(self), transmute(other))
-    }
-}
-
-impl PartialEq for i8 {
-    #[inline]
-    func eq(self: Self, other: Self) -> Bool {
-        i32_eq(transmute(self), transmute(other))
-    }
-
-    #[inline]
-    func ne(self: Self, other: Self) -> Bool {
-        i32_ne(transmute(self), transmute(other))
-    }
-}
-
-impl PartialEq for u8 {
-    #[inline]
-    func eq(self: Self, other: Self) -> Bool {
-        i32_eq(transmute(self), transmute(other))
-    }
-
-    #[inline]
-    func ne(self: Self, other: Self) -> Bool {
-        i32_ne(transmute(self), transmute(other))
-    }
-}
-
-impl PartialEq for i16 {
-    #[inline]
-    func eq(self: Self, other: Self) -> Bool {
-        i32_eq(transmute(self), transmute(other))
-    }
-
-    #[inline]
-    func ne(self: Self, other: Self) -> Bool {
-        i32_ne(transmute(self), transmute(other))
-    }
-}
-
-impl PartialEq for u16 {
-    #[inline]
-    func eq(self: Self, other: Self) -> Bool {
-        i32_eq(transmute(self), transmute(other))
-    }
-
-    #[inline]
-    func ne(self: Self, other: Self) -> Bool {
-        i32_ne(transmute(self), transmute(other))
-    }
-}
-
 impl PartialEq for f32 {
     #[inline]
     func eq(self: Self, other: Self) -> Bool {
@@ -1568,30 +1391,6 @@ impl PartialEq for f64 {
     #[inline]
     func ne(self: Self, other: Self) -> Bool {
         f64_ne(self, other)
-    }
-}
-
-impl PartialEq for Bool {
-    #[inline]
-    func eq(self: Self, other: Self) -> Bool {
-        i32_eq(transmute(self), transmute(other))
-    }
-
-    #[inline]
-    func ne(self: Self, other: Self) -> Bool {
-        i32_ne(transmute(self), transmute(other))
-    }
-}
-
-impl PartialEq for Char {
-    #[inline]
-    func eq(self: Self, other: Self) -> Bool {
-        self.value == other.value
-    }
-
-    #[inline]
-    func ne(self: Self, other: Self) -> Bool {
-        self.value != other.value
     }
 }
 
@@ -1859,25 +1658,23 @@ impl PartialOrd for Char {
     }
 }
 
-impl Eq for u8 {}
+impl Eq for u8;
 
-impl Eq for u16 {}
+impl Eq for u16;
 
-impl Eq for u32 {}
+impl Eq for u32;
 
-impl Eq for u64 {}
+impl Eq for u64;
 
-impl Eq for i8 {}
+impl Eq for i8;
 
-impl Eq for i16 {}
+impl Eq for i16;
 
-impl Eq for i32 {}
+impl Eq for i32;
 
-impl Eq for i64 {}
+impl Eq for i64;
 
-impl Eq for Bool {}
-
-impl Eq for Char {}
+impl Eq for Char;
 
 impl Ord for u8 {
     #[inline]
@@ -2006,34 +1803,6 @@ impl SignedInt for i64 {
     type Unsigned = u64;
 }
 
-/// Grows `mem` by `delta` pages; returns the previous size in pages, or `-1` on failure. \
-/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Memory/grow
-pub package func memory_grow<Mem: Memory>(
-    mem: Mem,
-    delta: Mem::Size,
-) -> Mem::Size::Signed;
-
-/// Returns the current size of `mem` in pages. \
-/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Memory/size
-pub package func memory_size<Mem: Memory>(mem: Mem) -> Mem::Size;
-
-/// This is analogous to `memset` in C. \
-/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Memory/fill
-pub package func memory_fill<Mem: Memory>(
-    dst: Mem::*u8,
-    val: u8,
-    len: Mem::Size,
-);
-
-/// Can copy across two different memories as long as they have the same pointer size.
-/// This is analogous to `memmove` in C. \
-/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Memory/copy
-pub package func memory_copy<
-    Size: PointerSize,
-    SrcMem: Memory where { Size = Size },
-    DstMem: Memory where { Size = Size },
->(dst: DstMem::*u8, src: SrcMem::&u8, len: Size);
-
 pub typeset PointerSize:
     + Add
     + Sub
@@ -2044,11 +1813,8 @@ pub typeset PointerSize:
     + PartialEq
     + PartialOrd
     + UnsignedInt
-    + StackValue { u32, u64 }
-
-package func global_get<G: Global>(g: G) -> G::Value;
-
-package func global_set<G: GlobalMut>(g: G, value: G::Value);
+    + StackValue
+    + Sized where { const SIZE: Self, const ALIGN: Self } { u32, u64 }
 
 /// How a value sits on the Wasm stack; the compiler answers it from the type's
 /// structure. `Repr` is the value's Wasm values as wx's own primitives: its
@@ -2060,24 +1826,26 @@ pub trait StackValue {
     type Repr;
 }
 
+/// A type with a compile-time-known layout in linear memory: its byte size and
+/// the alignment it needs. `SIZE` is a multiple of `ALIGN`, so it is also the
+/// stride between elements of an array.
+pub trait Sized {
+    const SIZE: const_int;
+    const ALIGN: const_int;
+}
+
 /// The types of a single Wasm value.
 pub typeset StackScalar { i32, i64, f32, f64, funcref }
-
-/// Reinterprets a value as another type held the same way on the stack. Changing
-/// a value's representation (`i32` to `i64`, an integer to a float) is an
-/// instruction's job.
-pub package func transmute<
-    T: StackValue,
-    U: StackValue where { Repr = T::Repr },
->(value: T) -> U;
 
 /// Every pointer type, `M::&T` and `M::*T`; the compiler answers it from the
 /// pointer's structure. `Metadata` is what the pointer carries beside its
 /// address, each count a `Memory::Size`: `()` for a pointer to a value or an
 /// array, the length for a pointer to a slice.
-pub trait Pointer: StackValue where {
-    Repr = <(Self::Memory::Size, Self::Metadata) as StackValue>::Repr,
-} {
+pub trait Pointer:
+    + Sized
+    + StackValue where {
+        Repr = <(Self::Memory::Size, Self::Metadata) as StackValue>::Repr,
+    } {
     type Memory: Memory;
     type Pointee;
     type Metadata: StackValue;
@@ -2116,8 +1884,12 @@ pub func address<P: Pointer>(pointer: P) -> P::Memory::Size {
     address
 }
 
-pub trait Global: StackValue {
+pub trait Global: StackValue + Sized {
     type Value: StackValue where { Repr: StackScalar };
+
+    /// This global, as a value: a body generic over `G: Global` reaches it
+    /// with `G::SELF`.
+    const SELF: Self;
 
     func get(self: Self) -> Self::Value {
         global_get(self)
@@ -2130,8 +1902,12 @@ pub trait GlobalMut: Global {
     }
 }
 
-pub trait Memory: StackValue {
+pub trait Memory: StackValue + Sized {
     type Size: PointerSize;
+
+    /// This memory, as a value: a body generic over `M: Memory` reaches it
+    /// with `M::SELF`.
+    const SELF: Self;
 
     /// The address right after the compiler's statically-placed data (string and array literals) in this memory.
     /// This can be used as a safe starting point for making dynamic allocations.
@@ -2167,22 +1943,27 @@ pub trait Call: StackValue {
     func call(self: Self, args: Self::Args) -> Self::Result;
 }
 
-pub trait Function: Call {}
-
-pub package func size_of<T, Mem: Memory>() -> Mem::Size;
-pub package func align_of<T, Mem: Memory>() -> Mem::Size;
+pub trait Function: Call + Sized {
+    /// This function, as a value: a body generic over `F: Function` calls
+    /// it with `F::SELF.call(args)`.
+    const SELF: Self;
+}
 
 pub struct Layout<Mem: Memory>(size: Mem::Size, align: Mem::Size);
 
 impl<Mem: Memory> Layout<Mem> {
     #[inline]
-    pub func of<T>() -> Self {
-        Self{ size: size_of::<T, Mem>(), align: align_of::<T, Mem>() }
+    pub func of<
+        T: Sized where { const SIZE: Mem::Size, const ALIGN: Mem::Size },
+    >() -> Self {
+        Self{ size: T::SIZE, align: T::ALIGN }
     }
 
     #[inline]
-    pub func array<T>(count: Mem::Size) -> Self {
-        Self{ align: align_of::<T, Mem>(), size: size_of::<T, Mem>() * count }
+    pub func array<
+        T: Sized where { const SIZE: Mem::Size, const ALIGN: Mem::Size },
+    >(count: Mem::Size) -> Self {
+        Self{ align: T::ALIGN, size: T::SIZE * count }
     }
 
     #[inline]
@@ -2205,20 +1986,26 @@ pub trait Allocator {
     ) -> Self::Mem::*u8;
 
     #[inline]
-    func allocate_value<T: StackValue>(
-        self: Self::Mem::*Self,
-        value: T,
-    ) -> Self::Mem::*T {
+    func allocate_value<
+        T:
+            + StackValue
+            + Sized where {
+                const SIZE: Self::Mem::Size,
+                const ALIGN: Self::Mem::Size,
+            },
+    >(self: Self::Mem::*Self, value: T) -> Self::Mem::*T {
         local ptr: Self::Mem::*T = transmute(self.allocate(Layout::of::<T>()));
         ptr.* = value;
         ptr
     }
 
     #[inline]
-    func allocate_slice_uninit<T: StackValue>(
-        self: Self::Mem::*Self,
-        len: Self::Mem::Size,
-    ) -> Self::Mem::*[T] {
+    func allocate_slice_uninit<
+        T: Sized where {
+            const SIZE: Self::Mem::Size,
+            const ALIGN: Self::Mem::Size,
+        },
+    >(self: Self::Mem::*Self, len: Self::Mem::Size) -> Self::Mem::*[T] {
         slice_from_parts_mut(
             transmute::<_, Self::Mem::*T>(
                 self.allocate(Layout::array::<T>(len)),
@@ -2255,10 +2042,17 @@ impl<Mem: Memory, T> RawPtr<Mem, T> {
     pub func cast<U>(self: Self) -> RawPtr<Mem, U> {
         RawPtr{ addr: self.addr }
     }
+
+    /// Rounds `addr` up to the next multiple of `align`.
+    /// **`align` must be a power of two.**
+    #[inline]
+    pub func align_up(self: Self, align: Mem::Size) -> Self {
+        Self{ addr: (self.addr + align - 1) & ^(align - 1) }
+    }
 }
 
 /// What needs `T`'s pointers thin: an address and nothing else.
-impl<Mem: Memory, T: StackValue> RawPtr<Mem, T> {
+impl<Mem: Memory, T: Sized> RawPtr<Mem, T> {
     #[inline]
     pub func from_ref(ref: Mem::&T) -> Self {
         Self{ addr: transmute(ref) }
@@ -2278,22 +2072,17 @@ impl<Mem: Memory, T: StackValue> RawPtr<Mem, T> {
     pub func as_ptr(self: Self) -> Mem::*T {
         transmute(self.addr)
     }
+}
 
+impl<Mem: Memory, T: Sized where { const SIZE: Mem::Size }> RawPtr<Mem, T> {
     #[inline]
     pub func sub(self: Self, count: Mem::Size) -> Self {
-        Self{ addr: self.addr - count * size_of::<T, Mem>() }
+        Self{ addr: self.addr - count * T::SIZE }
     }
 
     #[inline]
     pub func add(self: Self, count: Mem::Size) -> Self {
-        Self{ addr: self.addr + count * size_of::<T, Mem>() }
-    }
-
-    /// Rounds `addr` up to the next multiple of `align`.
-    /// **`align` must be a power of two.**
-    #[inline]
-    pub func align_up(self: Self, align: Mem::Size) -> Self {
-        Self{ addr: (self.addr + align - 1) & ^(align - 1) }
+        Self{ addr: self.addr + count * T::SIZE }
     }
 }
 

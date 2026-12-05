@@ -93,7 +93,7 @@ const COMMANDS: telegram::text::&[Command<Action>] = [
 // ── state table ──────────────────────────────────────────────────────────────
 func chats() -> quiz::*[ChatSlot] {
     local base = RawPtr::<quiz, u8>::from_ptr(quiz::DATA_END)
-        .align_up(align_of::<ChatSlot, quiz>());
+        .align_up(<ChatSlot as Sized>::ALIGN);
     slice_from_parts_mut(
         transmute::<_, quiz::*ChatSlot>(base.as_ptr()),
         MAX_CHATS,

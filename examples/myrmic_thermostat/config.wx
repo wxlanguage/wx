@@ -1,0 +1,211 @@
+// Thermostat configuration, operating mode, Postcard wire codecs, and control law.
+use super::heap;
+use super::myrmic;
+use myrmic::{Option, Result, Status};
+use myrmic::postcard::{Decoder, Encoder};
+
+/// Bounds for user-supplied configuration values.
+pub const MIN_TARGET_C: f32 = 5.0;
+pub const MAX_TARGET_C: f32 = 35.0;
+pub const MIN_HYSTERESIS_C: f32 = 0.1;
+pub const MAX_HYSTERESIS_C: f32 = 5.0;
+pub const MIN_POLL_MS: u64 = 100;
+pub const MAX_POLL_MS: u64 = 3_600_000;
+
+/// Full-speed cooling span above `target_c + hysteresis_c` (in °C).
+pub const COOLING_SPAN_C: f32 = 4.0;
+
+/// Temperature rise above `target_c` that triggers an `overheat_alert` event.
+pub const OVERHEAT_DELTA_C: f32 = 10.0;
+
+/// Operating mode persisted across handler invocations and emitted in events.
+pub enum Mode(pub value: u32) {
+    Idle = 0,
+    Heating = 1,
+    Cooling = 2,
+    SensorMissing = 3,
+    Paused = 4,
+}
+
+impl Mode {
+    pub func from_u32(raw: u32) -> Option<Self> {
+        if (raw == 0) { return Option::some(Mode::Idle) };
+        if (raw == 1) { return Option::some(Mode::Heating) };
+        if (raw == 2) { return Option::some(Mode::Cooling) };
+        if (raw == 3) { return Option::some(Mode::SensorMissing) };
+        if (raw == 4) { return Option::some(Mode::Paused) };
+        Option::none(Mode::Idle)
+    }
+}
+
+impl Eq for Mode;
+
+/// Thermostat configuration persisted under private KV key `"config"`.
+pub struct Config(pub target_c: f32, pub hysteresis_c: f32, pub poll_ms: u64);
+
+impl Config {
+    pub const DEFAULT: Self = Self{
+        target_c: 21.0,
+        hysteresis_c: 0.5,
+        poll_ms: 5000,
+    };
+
+    pub func is_valid_target(target_c: f32) -> Bool {
+        target_c >= MIN_TARGET_C && target_c <= MAX_TARGET_C
+    }
+
+    pub func is_valid(self: Self) -> Bool {
+        Self::is_valid_target(self.target_c)
+            && self.hysteresis_c >= MIN_HYSTERESIS_C
+            && self.hysteresis_c <= MAX_HYSTERESIS_C
+            && self.poll_ms >= MIN_POLL_MS
+            && self.poll_ms <= MAX_POLL_MS
+    }
+
+    pub func encode(self: Self, dst: heap::*[u8]) -> Result<heap::&[u8]> {
+        Encoder::new(dst)
+            .write_f32(self.target_c)
+            .write_f32(self.hysteresis_c)
+            .write_u64(self.poll_ms)
+            .finish()
+    }
+
+    pub func decode(bytes: heap::&[u8]) -> Result<Self> {
+        local t = Decoder::new(bytes).read_f32();
+        if (t.is_err()) { return Result::err(t.status, Self::DEFAULT) };
+        local h = t.next.read_f32();
+        if (h.is_err()) { return Result::err(h.status, Self::DEFAULT) };
+        local p = h.next.read_u64();
+        if (p.is_err() || !p.next.is_eof()) {
+            return Result::err(Status::ERR_SERIALISATION, Self::DEFAULT)
+        }
+        Result::ok(Self{
+            target_c: t.value,
+            hysteresis_c: h.value,
+            poll_ms: p.value,
+        })
+    }
+}
+
+/// Persisted runtime state stored under private KV key `"state"`.
+pub struct State(
+    pub mode: Mode,
+    pub last_temp_c: f32,
+    pub fan_duty: f32,
+    pub samples: u32,
+);
+
+impl State {
+    pub const INITIAL: Self = Self{
+        mode: Mode::Idle,
+        last_temp_c: 0.0,
+        fan_duty: 0.0,
+        samples: 0,
+    };
+
+    pub func encode(self: Self, dst: heap::*[u8]) -> Result<heap::&[u8]> {
+        Encoder::new(dst)
+            .write_variant(self.mode.value)
+            .write_f32(self.last_temp_c)
+            .write_f32(self.fan_duty)
+            .write_u32(self.samples)
+            .finish()
+    }
+
+    pub func decode(bytes: heap::&[u8]) -> Result<Self> {
+        local m = Decoder::new(bytes).read_variant();
+        if (m.is_err()) { return Result::err(m.status, Self::INITIAL) };
+        local mode_opt = Mode::from_u32(m.value);
+        if (mode_opt.is_none()) {
+            return Result::err(Status::ERR_SERIALISATION, Self::INITIAL)
+        }
+        local temp = m.next.read_f32();
+        if (temp.is_err()) { return Result::err(temp.status, Self::INITIAL) };
+        local duty = temp.next.read_f32();
+        if (duty.is_err()) { return Result::err(duty.status, Self::INITIAL) };
+        local samples = duty.next.read_u32();
+        if (samples.is_err() || !samples.next.is_eof()) {
+            return Result::err(Status::ERR_SERIALISATION, Self::INITIAL)
+        }
+        Result::ok(Self{
+            mode: mode_opt.unwrap(),
+            last_temp_c: temp.value,
+            fan_duty: duty.value,
+            samples: samples.value,
+        })
+    }
+}
+
+/// Output of one thermostat control-law evaluation.
+pub struct Decision(pub mode: Mode, pub fan_duty: f32);
+
+/// Hysteresis climate control law with proportional cooling fan duty (`0.0..=1.0`).
+///
+/// - Starts heating when `temp_c < target_c - hysteresis_c`; stops heating only
+///   once `temp_c > target_c + hysteresis_c` (deadband avoids relay chatter).
+/// - Starts cooling when `temp_c > target_c + hysteresis_c` (from `Idle` or
+///   while already `Cooling`), ramping fan duty linearly over `COOLING_SPAN_C`;
+///   stops cooling once `temp_c <= target_c`.
+pub func decide(cfg: Config, prev: Mode, temp_c: f32) -> Decision {
+    local low = cfg.target_c - cfg.hysteresis_c;
+    local high = cfg.target_c + cfg.hysteresis_c;
+
+    if (prev == Mode::Heating) {
+        if (temp_c <= high) {
+            return Decision{ mode: Mode::Heating, fan_duty: 0.0 }
+        }
+        return Decision{ mode: Mode::Idle, fan_duty: 0.0 }
+    }
+
+    if (prev == Mode::Cooling) {
+        if (temp_c <= cfg.target_c) {
+            return Decision{ mode: Mode::Idle, fan_duty: 0.0 }
+        }
+        return Decision{
+            mode: Mode::Cooling,
+            fan_duty: cooling_duty(temp_c, high),
+        }
+    }
+
+    if (temp_c < low) { return Decision{ mode: Mode::Heating, fan_duty: 0.0 } };
+    if (temp_c > high) {
+        return Decision{
+            mode: Mode::Cooling,
+            fan_duty: cooling_duty(temp_c, high),
+        }
+    }
+    Decision{ mode: Mode::Idle, fan_duty: 0.0 }
+}
+
+func cooling_duty(temp_c: f32, high_threshold: f32) -> f32 {
+    local excess = temp_c - high_threshold;
+    if (excess <= 0.0) { return 0.1 };
+    local raw = excess / COOLING_SPAN_C;
+    if (raw < 0.1) { 0.1 } else if (raw > 1.0) { 1.0 } else { raw }
+}
+
+/// Encodes a `thermostat_mode_changed` event payload:
+/// `(prev: Mode, next: Mode, temp_c: f32, target_c: f32)`.
+pub func encode_mode_changed(
+    prev: Mode,
+    next: Mode,
+    temp_c: f32,
+    target_c: f32,
+    dst: heap::*[u8],
+) -> Result<heap::&[u8]> {
+    Encoder::new(dst)
+        .write_variant(prev.value)
+        .write_variant(next.value)
+        .write_f32(temp_c)
+        .write_f32(target_c)
+        .finish()
+}
+
+/// Encodes an `overheat_alert` event payload: `(temp_c: f32, target_c: f32)`.
+pub func encode_overheat_alert(
+    temp_c: f32,
+    target_c: f32,
+    dst: heap::*[u8],
+) -> Result<heap::&[u8]> {
+    Encoder::new(dst).write_f32(temp_c).write_f32(target_c).finish()
+}

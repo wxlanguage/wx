@@ -98,12 +98,22 @@ impl BodyBuilder<'_, '_> {
 				to,
 				memory,
 				ownership,
-			} => Operand::Place(self.body.push_place(Place {
-				kind: PlaceKind::Deref { pointer, ownership },
-				ty: to,
-				memory,
-				span,
-			})),
+			} => {
+				let to = self.require_sized(to, span);
+				if to == TypeIndex::ERROR {
+					return Operand::Value(self.body.push(
+						ExprKind::Error,
+						TypeIndex::ERROR,
+						span,
+					));
+				}
+				Operand::Place(self.body.push_place(Place {
+					kind: PlaceKind::Deref { pointer, ownership },
+					ty: to,
+					memory,
+					span,
+				}))
+			}
 			Type::Error => Operand::Value(self.body.push(
 				ExprKind::Error,
 				TypeIndex::ERROR,
@@ -166,6 +176,14 @@ impl BodyBuilder<'_, '_> {
 			ownership,
 		} = *self.sema.types.resolve(object_ty)
 		{
+			let to = self.require_sized(to, span);
+			if to == TypeIndex::ERROR {
+				return Operand::Value(self.body.push(
+					ExprKind::Error,
+					TypeIndex::ERROR,
+					span,
+				));
+			}
 			let pointer = match object {
 				Operand::Place(place) => self.load(place),
 				Operand::Value(value) => value,
@@ -333,7 +351,7 @@ impl BodyBuilder<'_, '_> {
 		match *self.sema.types.resolve(ty) {
 			Type::Slice { of } | Type::Array { of, .. } => Ok(Some(of)),
 			Type::Error => Err(()),
-			Type::TypeParam { .. } | Type::TypeProjection { .. } => {
+			Type::GenericParam { .. } | Type::Alias { .. } => {
 				let intrinsics = &self.sema.decls.intrinsics;
 				let slice = intrinsics.slice.expect("core declares `Slice`");
 				let value =
@@ -341,11 +359,7 @@ impl BodyBuilder<'_, '_> {
 				if !self.implements(ty, slice, span).ok_or(())? {
 					return Ok(None);
 				}
-				let element = self.sema.types.intern(Type::TypeProjection {
-					trait_index: slice,
-					assoc_type_index: value,
-					base: ty,
-				});
+				let element = self.sema.types.intern_projection(value, ty);
 				Ok(Some(self.context().normalized(element)))
 			}
 			_ => Ok(None),
@@ -397,7 +411,7 @@ impl BodyBuilder<'_, '_> {
 	) -> Option<bool> {
 		match self.sema.find_trait_impl_query(
 			self.builder.strings,
-			self.scope.assumption_env,
+			self.assumption_env,
 			ty,
 			trait_index,
 		) {
@@ -429,6 +443,62 @@ impl BodyBuilder<'_, '_> {
 		}
 	}
 
+	/// `ty`, dereferenced through a pointer at `span`: itself when it is
+	/// `Sized` (or a slice or array, which indexing steps into), else `ERROR`,
+	/// reported.
+	fn require_sized(&mut self, ty: TypeIndex, span: TextSpan) -> TypeIndex {
+		if ty == TypeIndex::ERROR {
+			return ty;
+		}
+		let normalized = self.context().normalized(ty);
+		if matches!(
+			self.sema.types.resolve(normalized),
+			Type::Slice { .. } | Type::Array { .. }
+		) {
+			return ty;
+		}
+		let site = SourceSpan::new(self.scope.file_id, span);
+		match self.sema.is_sized(
+			self.builder.strings,
+			self.assumption_env,
+			normalized,
+		) {
+			Ok(true) => return ty,
+			Ok(false) => {
+				let found = self
+					.sema
+					.type_formatter(self.builder.strings)
+					.display_type(ty);
+				self.sema.diagnostics.push(
+					Diagnostic::error()
+						.with_code(DiagnosticCode::TraitBoundViolation.code())
+						.with_message(format!("type `{found}` is not `Sized`"))
+						.with_label(site.primary_label().with_message(
+							"cannot be accessed in linear memory without a known size",
+						)),
+				);
+			}
+			Err(SolverError::Overflow) => {
+				self.sema
+					.diagnostics
+					.push(self.sema.overflow_diagnostic(site));
+			}
+			Err(SolverError::Cycle(cycle)) => {
+				let diagnostic = self.sema.cycle_diagnostic(
+					self.builder.strings,
+					&cycle,
+					site,
+				);
+				self.sema.diagnostics.push(diagnostic);
+			}
+			Err(SolverError::Poisoned) => {}
+			Err(SolverError::Pending) => {
+				unreachable!("every signature is final when bodies are checked")
+			}
+		}
+		TypeIndex::ERROR
+	}
+
 	/// `ty`, made at `span` as a value: itself when it is a `StackValue`, else
 	/// `ERROR`, reported.
 	pub(super) fn require_stack_value(
@@ -442,7 +512,7 @@ impl BodyBuilder<'_, '_> {
 		let site = SourceSpan::new(self.scope.file_id, span);
 		match self.sema.check_value_type(
 			self.builder.strings,
-			self.scope.assumption_env,
+			self.assumption_env,
 			ty,
 			site,
 		) {
@@ -488,7 +558,7 @@ impl BodyBuilder<'_, '_> {
 			Type::Struct { struct_index, .. } => {
 				FieldOwner::Struct(struct_index)
 			}
-			Type::Enum { enum_index } => FieldOwner::Enum(enum_index),
+			Type::Enum { enum_index, .. } => FieldOwner::Enum(enum_index),
 			_ => {
 				let found = self
 					.sema
@@ -1046,7 +1116,7 @@ fn field_owner(ty: &Type) -> Option<FieldOwner> {
 		Type::Struct { struct_index, .. } => {
 			Some(FieldOwner::Struct(struct_index))
 		}
-		Type::Enum { enum_index } => Some(FieldOwner::Enum(enum_index)),
+		Type::Enum { enum_index, .. } => Some(FieldOwner::Enum(enum_index)),
 		_ => None,
 	}
 }

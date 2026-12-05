@@ -1,15 +1,15 @@
 use std::borrow::Cow;
-use std::fmt;
+use std::fmt::Write as _;
 
 use codespan_reporting::diagnostic::Diagnostic;
 
-use super::bounds::{AssumptionEnvIdx, BindingRef, Readiness};
+use super::clauses::{AssumptionEnvIdx, BindingRef, Readiness};
 use super::decls::{ConstIdx, TypesetIdx};
-use super::eval::ResolvedConstant;
+use super::eval::{EvaluatedConst, ResolvedConstant};
 use super::numbers::{DecimalFloat, FloatRangeError};
 use super::signatures::Semantics;
-use super::solver::{NormalizationDepth, RewriteFlags, SolverError};
-use super::types::{GenericEnvOwner, Substitution, Type, TypeIndex};
+use super::solver::{NormalizationDepth, RewriteMode, SolverError};
+use super::types::{GenericFrameOwner, Substitution, Type, TypeIndex};
 use crate::ast::{Spanned, StringInterner, UnaryOp};
 use crate::{
 	diagnostics::{DiagnosticCode, SourceSpan, TextOffset, TextSpan},
@@ -183,12 +183,78 @@ mod tests {
 			assert_eq!(error.span, TextSpan::from(0..source.len() as u32));
 		}
 	}
+	#[test]
+	fn character_literals_decode_supported_escapes() {
+		for (source, expected) in [
+			("'λ'", 'λ'),
+			(r"'\n'", '\n'),
+			(r"'\r'", '\r'),
+			(r"'\t'", '\t'),
+			(r"'\\'", '\\'),
+			(r"'\''", '\''),
+			(r#"'\"'"#, '"'),
+			(r"'\0'", '\0'),
+			(r"'\x00'", '\0'),
+			(r"'\x7f'", '\x7f'),
+			(r"'\xFF'", 'ÿ'),
+		] {
+			assert_eq!(parse_char_literal(source), Ok(expected), "{source}");
+		}
+	}
+
+	#[test]
+	fn unknown_character_escapes_have_utf8_byte_ranges() {
+		for (source, ch, end) in
+			[(r"'\q'", 'q', 3), (r"'\💥'", '💥', 6), (r"'\λ'", 'λ', 4)]
+		{
+			assert_eq!(
+				parse_char_literal(source),
+				Err(CharLiteralError::UnknownEscape {
+					ch,
+					span: TextSpan::from(2..end),
+				}),
+			);
+		}
+	}
+
+	#[test]
+	fn malformed_character_literals_keep_their_existing_errors() {
+		assert_eq!(parse_char_literal("''"), Err(CharLiteralError::Empty));
+		for source in ["'ab'", r"'\x'", r"'\x0'", r"'\xGG'"] {
+			assert_eq!(
+				parse_char_literal(source),
+				Err(CharLiteralError::TooLong),
+				"{source}",
+			);
+		}
+	}
 }
 
 #[cfg_attr(test, derive(Debug, PartialEq))]
 pub enum CharLiteralError {
 	Empty,
 	TooLong,
+	UnknownEscape { ch: char, span: TextSpan },
+}
+
+impl CharLiteralError {
+	pub(super) fn diagnostic(self, literal: SourceSpan) -> Diagnostic<FileId> {
+		let message = match self {
+			Self::Empty => "empty character literal",
+			Self::TooLong => "character literal may only contain one codepoint",
+			Self::UnknownEscape { ch, span } => {
+				return StringLiteralError {
+					kind: StringLiteralErrorKind::UnknownEscape(ch),
+					span,
+				}
+				.diagnostic(literal);
+			}
+		};
+		Diagnostic::error()
+			.with_code(DiagnosticCode::InvalidCharacterLiteral.code())
+			.with_message(message)
+			.with_label(literal.primary_label())
+	}
 }
 
 pub fn parse_char_literal(s: &str) -> Result<char, CharLiteralError> {
@@ -208,6 +274,7 @@ pub fn parse_char_literal(s: &str) -> Result<char, CharLiteralError> {
 			Some('t') => '\t',
 			Some('\\') => '\\',
 			Some('\'') => '\'',
+			Some('"') => '"',
 			Some('0') => '\0',
 			Some('x') => {
 				let hi = chars.next().and_then(|c| c.to_digit(16));
@@ -220,7 +287,18 @@ pub fn parse_char_literal(s: &str) -> Result<char, CharLiteralError> {
 					_ => return Err(CharLiteralError::TooLong),
 				}
 			}
-			Some(c) => c,
+			Some(ch) => {
+				let content_offset = usize::from(s.len() != content.len());
+				let offset = content_offset + content.len()
+					- chars.as_str().len()
+					- ch.len_utf8();
+				return Err(CharLiteralError::UnknownEscape {
+					ch,
+					span: TextSpan::from(
+						offset as u32..(offset + ch.len_utf8()) as u32,
+					),
+				});
+			}
 		},
 		Some('\r') if chars.as_str() == "\n" => chars.next().unwrap(),
 		Some(c) => c,
@@ -338,6 +416,50 @@ impl Float {
 pub(super) enum ConcreteType {
 	Target(TypeIndex),
 	Member(TypesetIdx, Spanned<TypeIndex>),
+}
+
+/// An exact compile-time value, checked against a type
+/// (`Semantics::check_representable`).
+#[derive(Clone, Copy)]
+pub(super) enum ExactValue {
+	Integer(i128),
+	Char(char),
+	Float(DecimalFloat),
+}
+
+/// How a report names a value checked against a type.
+#[derive(Clone, Copy)]
+pub(super) enum Represented<'a> {
+	/// A constant written as its value (`300`, `'a'`), named by it:
+	/// "constant `300`".
+	Unnamed,
+	/// A named untyped constant, named with its value: "constant
+	/// `BIG = 300`".
+	Named(&'a str),
+}
+
+/// A value a type does not hold (`Semantics::check_representable`).
+pub(super) enum RepresentMiss {
+	/// Reported as a value that type cannot represent.
+	Report(Diagnostic<FileId>),
+	/// The type is of another kind (a `Bool` for an integer): the caller's
+	/// mismatch to report, which knows what was expected.
+	WrongKind,
+}
+
+/// Why a concrete type does not hold a value of any kind.
+#[derive(Clone, Copy)]
+enum ValueMiss {
+	/// Outside an integer type's range.
+	OutOfRange,
+	/// Not exactly a value of a float type.
+	Inexact,
+	/// It reads as infinity at a float type's width.
+	TooLarge,
+	/// It is nonzero but rounds to zero at a float type's width.
+	TooSmall,
+	/// The type holds no value of its kind.
+	WrongKind,
 }
 
 /// Why a concrete type does not hold an integer.
@@ -462,19 +584,21 @@ impl Semantics {
 		constant: ConstIdx,
 		args: &[TypeIndex],
 	) -> Result<UntypedValue, SolverError> {
-		let resolved = match self.resolve_constant(strings, constant, args) {
+		let resolved = match self.resolve_constant(strings, env, constant, args)
+		{
 			Ok(resolved) => resolved,
 			Err(SolverError::Pending) => return Err(SolverError::Pending),
 			Err(_) => return Ok(UntypedValue::Failed),
 		};
 		Ok(match resolved {
+			ResolvedConstant::Exact(value) => UntypedValue::Known(value),
 			ResolvedConstant::Length(length) => {
 				let length = match self.normalize(
 					strings,
 					env,
 					length,
 					NormalizationDepth::Deep,
-					RewriteFlags::ALL,
+					RewriteMode::TypesAndValues,
 				) {
 					Ok(length) => length,
 					Err(SolverError::Pending) => {
@@ -489,19 +613,23 @@ impl Semantics {
 					_ => UntypedValue::Abstract,
 				}
 			}
-			ResolvedConstant::Instance(instance)
-				if self.constants[usize::from(instance.constant)].ty
-					== TypeIndex::CONST_FLOAT =>
-			{
-				self.float_value(strings, instance)
-					.map_or(UntypedValue::Failed, UntypedValue::KnownFloat)
+			ResolvedConstant::Instance(instance) => {
+				match self.instance_value(strings, instance, None) {
+					Ok(EvaluatedConst::Int(value)) => {
+						UntypedValue::Known(*value)
+					}
+					Ok(EvaluatedConst::Float(value)) => {
+						UntypedValue::KnownFloat(*value)
+					}
+					_ => UntypedValue::Failed,
+				}
 			}
-			ResolvedConstant::Instance(instance) => self
-				.exact_value(strings, instance.constant)
-				.map_or(UntypedValue::Failed, UntypedValue::Known),
 			ResolvedConstant::Abstract => UntypedValue::Abstract,
 			ResolvedConstant::DataEnd(_) => {
 				unreachable!("`Memory::DATA_END` is a pointer, not untyped")
+			}
+			ResolvedConstant::Item => {
+				unreachable!("an item's `SELF` is the item, not untyped")
 			}
 		})
 	}
@@ -586,7 +714,7 @@ impl Semantics {
 
 	/// Whether being representable as `assumed` implies being representable as
 	/// `target`.
-	fn representable_implies(
+	pub(super) fn representable_implies(
 		&self,
 		env: AssumptionEnvIdx,
 		assumed: TypeIndex,
@@ -648,7 +776,7 @@ impl Semantics {
 				if clause.target.constant == constant
 					&& source.names(
 						&self.types,
-						&self.generic_envs,
+						&self.generic_frames,
 						clause.subject,
 						subject,
 					) {
@@ -663,8 +791,8 @@ impl Semantics {
 				Some(context) => self.types.substitute(
 					assumed,
 					Substitution {
-						envs: &self.generic_envs,
-						env: context.env,
+						frames: &self.generic_frames,
+						frame: context.frame,
 						args: &[context.receiver],
 					},
 				),
@@ -675,7 +803,7 @@ impl Semantics {
 				env,
 				assumed,
 				NormalizationDepth::Deep,
-				RewriteFlags::ALL,
+				RewriteMode::TypesAndValues,
 			)?;
 			if self.representable_implies(env, assumed, ty) {
 				return Ok(true);
@@ -684,22 +812,158 @@ impl Semantics {
 		Ok(false)
 	}
 
-	/// E2005: `what` ("literal `300`") is outside the range of the integer
-	/// type `ty`.
-	pub(super) fn report_out_of_range(
+	/// Whether `value` is representable as `target`: as `target`, or as every
+	/// member of the typesets an abstract `target` is bounded by. The first
+	/// miss is reported, `value` named as `what` says, the same wherever a
+	/// constant meets a type, written as its value or by its name: in a body,
+	/// as an array's length, as a constant argument, as a pattern. A concrete type of another
+	/// kind (a `Bool` for an integer) is `WrongKind`, for the caller to report
+	/// as its own mismatch.
+	pub(super) fn check_representable(
 		&self,
 		strings: &StringInterner,
-		what: impl fmt::Display,
-		ty: TypeIndex,
+		env: AssumptionEnvIdx,
+		target: TypeIndex,
+		value: ExactValue,
+		what: Represented<'_>,
+		at: SourceSpan,
+	) -> Result<(), RepresentMiss> {
+		for concrete in self.concrete_types(env, target) {
+			let Err(miss) = self.holds(concrete, value) else {
+				continue;
+			};
+			return Err(match (concrete, miss) {
+				(ConcreteType::Target(_), ValueMiss::WrongKind) => {
+					RepresentMiss::WrongKind
+				}
+				_ => RepresentMiss::Report(self.report_unrepresentable(
+					strings, value, what, concrete, miss, at,
+				)),
+			});
+		}
+		Ok(())
+	}
+
+	/// E2005, E2007, E2061, E2062, or E2033 for a member of a typeset:
+	/// `value`, named as `what` says, is not held by `concrete`.
+	fn report_unrepresentable(
+		&self,
+		strings: &StringInterner,
+		value: ExactValue,
+		what: Represented<'_>,
+		concrete: ConcreteType,
+		miss: ValueMiss,
 		at: SourceSpan,
 	) -> Diagnostic<FileId> {
-		Diagnostic::error()
-			.with_code(DiagnosticCode::IntegerLiteralOutOfRange.code())
-			.with_message(format!(
-				"{what} cannot be represented as `{}`",
+		// "constant `300`", "constant `BIG = 300`".
+		let mut message = String::from("constant `");
+		if let Represented::Named(name) = what {
+			message.push_str(name);
+			message.push_str(" = ");
+		}
+		match value {
+			ExactValue::Integer(value) => write!(message, "{value}"),
+			ExactValue::Char(value) => write!(message, "{value:?}"),
+			ExactValue::Float(value) => {
+				message.push_str(&self.numbers.decimal_text(value));
+				Ok(())
+			}
+		}
+		.expect("writing to a String cannot fail");
+		message.push('`');
+		let ty = match concrete {
+			ConcreteType::Member(typeset, member) => {
+				return self.report_typeset_member(
+					strings, message, typeset, member, at,
+				);
+			}
+			ConcreteType::Target(ty) => {
 				self.type_formatter(strings).display_type(ty)
-			))
-			.with_label(at.primary_label())
+			}
+		};
+		let (code, predicate, label) = match miss {
+			ValueMiss::OutOfRange => (
+				DiagnosticCode::ConstantOutOfRange,
+				"cannot be represented as",
+				Some(format!("out of range for `{ty}`")),
+			),
+			ValueMiss::Inexact => (
+				DiagnosticCode::ConstantNotExact,
+				"cannot be represented exactly as",
+				None,
+			),
+			ValueMiss::TooLarge => {
+				(DiagnosticCode::ConstantTooLarge, "is too large for", None)
+			}
+			ValueMiss::TooSmall => (
+				DiagnosticCode::ConstantTooSmall,
+				"is too small to represent in",
+				None,
+			),
+			ValueMiss::WrongKind => {
+				unreachable!("a value of another kind is its caller's mismatch")
+			}
+		};
+		write!(message, " {predicate} `{ty}`")
+			.expect("writing to a String cannot fail");
+		let label = match label {
+			Some(label) => at.primary_label().with_message(label),
+			None => at.primary_label(),
+		};
+		Diagnostic::error()
+			.with_code(code.code())
+			.with_message(message)
+			.with_label(label)
+	}
+
+	/// Why `concrete` does not hold `value`, of whichever kind it is.
+	fn holds(
+		&self,
+		concrete: ConcreteType,
+		value: ExactValue,
+	) -> Result<(), ValueMiss> {
+		match value {
+			ExactValue::Integer(value) => {
+				concrete.holds_integer(value).map_err(|miss| match miss {
+					IntegerMiss::OutOfRange => ValueMiss::OutOfRange,
+					IntegerMiss::Inexact => ValueMiss::Inexact,
+					IntegerMiss::WrongKind => ValueMiss::WrongKind,
+				})
+			}
+			ExactValue::Char(value) => concrete
+				.holds_char(u32::from(value))
+				.map_err(|miss| match miss {
+					CharMiss::OutOfRange => ValueMiss::OutOfRange,
+					CharMiss::WrongKind => ValueMiss::WrongKind,
+				}),
+			ExactValue::Float(value) => self
+				.read_float_literal(value, concrete)
+				.map(|_| ())
+				.map_err(|miss| match miss {
+					FloatMiss::TooLarge => ValueMiss::TooLarge,
+					FloatMiss::TooSmall => ValueMiss::TooSmall,
+					FloatMiss::WrongKind => ValueMiss::WrongKind,
+				}),
+		}
+	}
+
+	/// E2002: a value of type `found` is given at `at`, where `expected` is.
+	pub(super) fn report_mismatch(
+		&self,
+		strings: &StringInterner,
+		at: SourceSpan,
+		expected: TypeIndex,
+		found: TypeIndex,
+	) -> Diagnostic<FileId> {
+		let formatter = self.type_formatter(strings);
+		Diagnostic::error()
+			.with_code(DiagnosticCode::TypeMistmatch.code())
+			.with_message("type mismatch")
+			.with_label(at.primary_label().with_message(format!(
+				"expected `{}`, found `{}`",
+				formatter.display_type(expected),
+				formatter.display_type(found)
+			)))
 	}
 
 	/// E2033: `what` is not representable as `member`, one of the members of
@@ -707,7 +971,7 @@ impl Semantics {
 	pub(super) fn report_typeset_member(
 		&self,
 		strings: &StringInterner,
-		what: impl fmt::Display,
+		mut what: String,
 		typeset: TypesetIdx,
 		member: Spanned<TypeIndex>,
 		at: SourceSpan,
@@ -718,12 +982,14 @@ impl Semantics {
 			.unwrap();
 		let member_name =
 			self.type_formatter(strings).display_type(member.inner);
+		write!(
+			what,
+			" is not representable by every member of typeset `{name}`"
+		)
+		.expect("writing to a String cannot fail");
 		Diagnostic::error()
 			.with_code(DiagnosticCode::TypesetBoundViolation.code())
-			.with_message(format!(
-				"{what} is not representable by every member of typeset \
-				 `{name}`"
-			))
+			.with_message(what)
 			.with_label(at.primary_label().with_message(format!(
 				"cannot be represented as `{member_name}`"
 			)))
@@ -779,7 +1045,7 @@ impl Semantics {
 		(subject, constant): (TypeIndex, ConstIdx),
 		ty: TypeIndex,
 		value: Option<i128>,
-		source: Option<(BindingRef, GenericEnvOwner)>,
+		source: Option<(BindingRef, GenericFrameOwner)>,
 	) -> Diagnostic<FileId> {
 		let read = self.types.intern_const_ref(constant, &[subject]);
 		let formatter = self.type_formatter(strings);

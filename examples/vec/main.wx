@@ -41,7 +41,12 @@ pub struct Vec<T>(
     alloc: heap::*BumpAllocator,
 );
 
-impl<T: StackValue> Vec<T> {
+impl<
+    T: StackValue + Sized where {
+        const SIZE: heap::Size,
+        const ALIGN: heap::Size,
+    },
+> Vec<T> {
     #[inline]
     pub func new(alloc: heap::*BumpAllocator) -> Self {
         Self{ buf: RawPtr::null(), len: 0, cap: 0, alloc }
@@ -62,7 +67,7 @@ impl<T: StackValue> Vec<T> {
             memory_copy(
                 new_buf,
                 self.buf.cast::<u8>().as_ref(),
-                self.len * size_of::<T, heap>(),
+                self.len * T::SIZE,
             );
             self.buf = RawPtr::from_ptr(transmute(new_buf));
             self.cap = new_cap;
@@ -98,7 +103,7 @@ impl<T: StackValue> Vec<T> {
 func bootstrap_allocator() -> heap::*BumpAllocator {
     local self_ptr: heap::*BumpAllocator = transmute(heap::DATA_END);
     self_ptr.* = BumpAllocator::from_addr(
-        transmute::<_, u32>(heap::DATA_END) + size_of::<BumpAllocator, heap>(),
+        transmute::<_, u32>(heap::DATA_END) + <BumpAllocator as Sized>::SIZE,
     );
     self_ptr
 }

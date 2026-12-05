@@ -1,7 +1,10 @@
 //! The parser: tokens to the AST, by recursive descent with a Pratt loop
 //! for expressions. Every parse function that fails has reported why.
 
+use std::borrow::Cow;
+
 use codespan_reporting::diagnostic::{Diagnostic, Label};
+use smallvec::{SmallVec, smallvec};
 use string_interner::symbol::SymbolU32;
 
 use super::lexer::{Lexer, Token};
@@ -582,18 +585,22 @@ const BLOCK: Delimiters = Delimiters {
 };
 
 /// A delimited list as parsed: its items, its span, delimiters included,
-/// and whether a separator follows the last item.
+/// and whether a separator follows the last item. Nearly every list has a
+/// few items, kept inline until they are pushed to their column.
 struct Delimited<T> {
-	items: Vec<Spanned<T>>,
+	items: SmallVec<[Spanned<T>; 4]>,
 	span: TextSpan,
 	trailing: bool,
 }
 
 /// Generic parameters as parsed: none, or `<...>` and its span.
 struct TypeParams {
-	list: List<TypeParam>,
+	list: List<GenericParam>,
 	span: Option<TextSpan>,
 }
+
+/// Most paths are a name or `module::name`; longer paths spill normally.
+type PathSegments = SmallVec<[PathSegment; 2]>;
 
 /// A loop's parameter as it is read, before the header splits its list
 /// into parameters and initial values.
@@ -641,9 +648,9 @@ impl ListItem for MatchArm {
 	}
 }
 
-impl ListItem for Item {
+impl ListItem for ItemNode {
 	fn ends_in_block(&self, _ast: &AstBuilder) -> bool {
-		self.ends_in_brace()
+		self.item.ends_in_brace()
 	}
 }
 
@@ -663,6 +670,7 @@ impl ListItem for ExprId {}
 impl ListItem for TypeId {}
 impl ListItem for FunctionTypeParam {}
 impl ListItem for NamedArgument {}
+impl ListItem for GenericBinding {}
 impl ListItem for PatternElement {}
 impl ListItem for PatternFieldItem {}
 impl ListItem for FunctionParam {}
@@ -689,7 +697,7 @@ impl<'ctx> Parser<'ctx> {
 			diagnostics: Vec::new(),
 		};
 
-		let mut items: Vec<Spanned<Item>> = Vec::new();
+		let mut items: Vec<Spanned<ItemNode>> = Vec::new();
 		loop {
 			let item_attrs = match Parser::parse_attributes(&mut parser) {
 				Ok(attrs) => attrs,
@@ -706,17 +714,14 @@ impl<'ctx> Parser<'ctx> {
 				continue;
 			}
 
-			let item_handler = match parser.get_item_handler(start_token) {
-				Ok(handler) => handler,
-				Err(_) => match parser.recover_from_invalid_item(start_token) {
-					Some(handler) => handler,
-					None => break,
-				},
-			};
+			if !parser.starts_item(start_token)
+				&& !parser.recover_from_invalid_item(start_token)
+			{
+				break;
+			}
 
-			match item_handler(&mut parser) {
-				Ok(mut item) => {
-					item.inner.set_attributes(item_attrs);
+			match parser.parse_item(item_attrs) {
+				Ok(item) => {
 					// TODO: report a missing semicolon
 					if !item.inner.ends_in_block(&parser.ast) {
 						parser.lexer.next_if(Token::SemiColon);
@@ -726,7 +731,7 @@ impl<'ctx> Parser<'ctx> {
 				Err(_) => continue,
 			}
 		}
-		let root = parser.ast.push_nodes(items);
+		let root = parser.ast.push_items(items);
 
 		let Parser {
 			lexer,
@@ -755,20 +760,17 @@ impl<'ctx> Parser<'ctx> {
 	fn recover_from_invalid_item(
 		&mut self,
 		start_token: Spanned<Token>,
-	) -> Option<fn(parser: &mut Parser) -> Result<Spanned<Item>, ()>> {
+	) -> bool {
 		let mut end_token = None;
-		let handler = loop {
+		let found = loop {
 			let token = self.lexer.peek();
 			if token.inner == Token::Eof {
-				break None;
+				break false;
 			}
-
-			match self.get_item_handler(token) {
-				Ok(handler) => break Some(handler),
-				Err(_) => {
-					end_token = Some(self.lexer.next());
-				}
+			if self.starts_item(token) {
+				break true;
 			}
+			end_token = Some(self.lexer.next());
 		};
 
 		self.diagnostics.push(report_invalid_item(
@@ -781,36 +783,67 @@ impl<'ctx> Parser<'ctx> {
 			},
 		));
 
-		handler
+		found
 	}
 
-	fn get_item_handler(
+	/// Whether `token` starts an item: its keyword, or the `pub` before it.
+	fn starts_item(&self, token: Spanned<Token>) -> bool {
+		token.inner == Token::Keyword(Keyword::Pub)
+			|| Self::item_handler(token).is_some()
+	}
+
+	/// An item, after the attributes written before it (`attributes`): the
+	/// `pub`, if one is written, and the item itself. Whether the `pub` is
+	/// allowed on the item is checking's question.
+	fn parse_item(
 		&mut self,
+		attributes: List<Attribute>,
+	) -> Result<Spanned<ItemNode>, ()> {
+		let pub_at = self
+			.lexer
+			.next_if(Token::Keyword(Keyword::Pub))
+			.map(|token| token.span.start);
+		let token = self.lexer.peek();
+		let Some(handler) = Self::item_handler(token) else {
+			self.diagnostics
+				.push(report_invalid_item(self.file_id, token.span));
+			return Err(());
+		};
+		let item = handler(self)?;
+		Ok(Spanned {
+			inner: ItemNode {
+				item: item.inner,
+				prefix: ItemPrefix { attributes, pub_at },
+			},
+			span: item.span,
+		})
+	}
+
+	fn item_handler(
 		token: Spanned<Token>,
-	) -> Result<fn(parser: &mut Parser) -> Result<Spanned<Item>, ()>, ()> {
+	) -> Option<fn(parser: &mut Parser) -> Result<Spanned<Item>, ()>> {
 		let keyword = match token.inner {
 			Token::Keyword(keyword) => Some(keyword),
 			_ => None,
 		};
 
 		match keyword {
-			Some(Keyword::Func) => Ok(Parser::parse_function_definition_item),
-			Some(Keyword::Global) => Ok(Parser::parse_global_definition_item),
-			Some(Keyword::Export) => Ok(Parser::parse_export_item),
-			Some(Keyword::Import) => Ok(Parser::parse_import_block),
-			Some(Keyword::Enum) => Ok(Parser::parse_enum_item),
-			Some(Keyword::Impl) => Ok(Parser::parse_impl_item),
-			Some(Keyword::Struct) => Ok(Parser::parse_struct_item),
-			Some(Keyword::Memory) => Ok(Parser::parse_memory_item),
-			Some(Keyword::Const) => Ok(Parser::parse_const_item),
-			Some(Keyword::Mod) => Ok(Parser::parse_module_item),
-			Some(Keyword::Use) => Ok(Parser::parse_use_item),
-			Some(Keyword::Package) => Ok(Parser::parse_crate_item),
-			Some(Keyword::Pub) => Ok(Parser::parse_pub_item),
-			Some(Keyword::Trait) => Ok(Parser::parse_trait_item),
-			Some(Keyword::Typeset) => Ok(Parser::parse_typeset_item),
-			Some(Keyword::Type) => Ok(Parser::parse_type_alias_item),
-			_ => Err(()),
+			Some(Keyword::Func) => Some(Parser::parse_function_definition_item),
+			Some(Keyword::Global) => Some(Parser::parse_global_definition_item),
+			Some(Keyword::Export) => Some(Parser::parse_export_item),
+			Some(Keyword::Import) => Some(Parser::parse_import_block),
+			Some(Keyword::Enum) => Some(Parser::parse_enum_item),
+			Some(Keyword::Impl) => Some(Parser::parse_impl_item),
+			Some(Keyword::Struct) => Some(Parser::parse_struct_item),
+			Some(Keyword::Memory) => Some(Parser::parse_memory_item),
+			Some(Keyword::Const) => Some(Parser::parse_const_item),
+			Some(Keyword::Mod) => Some(Parser::parse_module_item),
+			Some(Keyword::Use) => Some(Parser::parse_use_item),
+			Some(Keyword::Package) => Some(Parser::parse_crate_item),
+			Some(Keyword::Trait) => Some(Parser::parse_trait_item),
+			Some(Keyword::Typeset) => Some(Parser::parse_typeset_item),
+			Some(Keyword::Type) => Some(Parser::parse_type_alias_item),
+			_ => None,
 		}
 	}
 
@@ -838,7 +871,7 @@ impl<'ctx> Parser<'ctx> {
 		open: TextSpan,
 		item: ItemParser<T>,
 	) -> Delimited<T> {
-		let mut items: Vec<Spanned<T>> = Vec::new();
+		let mut items: SmallVec<[Spanned<T>; 4]> = SmallVec::new();
 		let mut trailing = false;
 		let close = loop {
 			let token = self.lexer.peek();
@@ -1248,7 +1281,7 @@ impl<'ctx> Parser<'ctx> {
 		let fn_span = self.lexer.next();
 		let name = self.expect_name(&[])?;
 
-		let type_params = self.parse_optional_type_params()?;
+		let generic_params = self.parse_optional_generic_params()?;
 
 		let params =
 			self.separated(PARENS, Parser::parse_function_param_item)?;
@@ -1268,8 +1301,8 @@ impl<'ctx> Parser<'ctx> {
 			inner: FunctionSignature {
 				func_at: fn_span.span.start,
 				name,
-				type_params: type_params.list,
-				type_params_span: type_params.span,
+				generic_params: generic_params.list,
+				generic_params_span: generic_params.span,
 				params: params.inner,
 				params_span: params.span,
 				result,
@@ -1337,23 +1370,25 @@ impl<'ctx> Parser<'ctx> {
 	/// Parse `<T, U: Bound1 + Bound2, const N: u32>` — generic parameter
 	/// declarations.
 	/// Generic parameters, `<T, U: Bound>`, when the next token opens them.
-	fn parse_optional_type_params(&mut self) -> Result<TypeParams, ()> {
+	fn parse_optional_generic_params(&mut self) -> Result<TypeParams, ()> {
 		if self.lexer.peek().inner != Token::LeftArrow {
 			return Ok(TypeParams {
 				list: List::EMPTY,
 				span: None,
 			});
 		}
-		let Spanned { inner, span } = self.parse_type_params()?;
+		let Spanned { inner, span } = self.parse_generic_params()?;
 		Ok(TypeParams {
 			list: inner,
 			span: Some(span),
 		})
 	}
 
-	fn parse_type_params(&mut self) -> Result<Spanned<List<TypeParam>>, ()> {
+	fn parse_generic_params(
+		&mut self,
+	) -> Result<Spanned<List<GenericParam>>, ()> {
 		let open_span = self.next_expect(Token::LeftArrow)?.span;
-		let mut params: Vec<Spanned<TypeParam>> = Vec::new();
+		let mut params: Vec<Spanned<GenericParam>> = Vec::new();
 
 		let close_end = loop {
 			let peeked = self.lexer.peek();
@@ -1389,7 +1424,7 @@ impl<'ctx> Parser<'ctx> {
 					let ty = self.parse_type_expression()?;
 					let end = self.ast.types.spans[usize::from(ty)].end;
 					(
-						TypeParam::Const {
+						GenericParam::Const {
 							const_at: const_span.start,
 							name,
 							ty,
@@ -1407,7 +1442,7 @@ impl<'ctx> Parser<'ctx> {
 					let end = bounds.map_or(name.span.end, |bounds| {
 						self.ast.bounds.spans[usize::from(bounds)].end
 					});
-					(TypeParam::Type { name, bounds }, end)
+					(GenericParam::Type { name, bounds }, end)
 				}
 			};
 			params.push(Spanned {
@@ -1454,9 +1489,9 @@ impl<'ctx> Parser<'ctx> {
 	/// turbofish's `::`. Returns the args and the closing `>` span.
 	fn parse_type_args(
 		&mut self,
-	) -> Result<(List<TypeArgument>, TextSpan), ()> {
+	) -> Result<(List<GenericArgument>, TextSpan), ()> {
 		let open_span = self.next_expect(Token::LeftArrow)?.span;
-		let mut args: Vec<TypeArgument> = Vec::new();
+		let mut args: Vec<GenericArgument> = Vec::new();
 
 		let close_span = loop {
 			let peeked = self.lexer.peek();
@@ -1494,7 +1529,7 @@ impl<'ctx> Parser<'ctx> {
 	/// one; anything else is a type. `const` before a literal or `_` says
 	/// nothing (`_` is inferred as whatever its parameter is) and is
 	/// dropped.
-	fn parse_type_argument(&mut self) -> Result<TypeArgument, ()> {
+	fn parse_type_argument(&mut self) -> Result<GenericArgument, ()> {
 		let const_span = match self.peek_keyword() {
 			Some(Keyword::Const) => Some(self.lexer.next().span),
 			_ => None,
@@ -1502,9 +1537,9 @@ impl<'ctx> Parser<'ctx> {
 		let at_underscore =
 			matches!(self.peek_keyword(), Some(Keyword::Underscore));
 		if self.at_literal() || (const_span.is_some() && !at_underscore) {
-			return Ok(TypeArgument::Const(self.parse_const_argument()?));
+			return Ok(GenericArgument::Const(self.parse_const_argument()?));
 		}
-		Ok(TypeArgument::Type(self.parse_type_expression()?))
+		Ok(GenericArgument::Type(self.parse_type_expression()?))
 	}
 
 	/// A constant: a literal, `_`, or a path naming one, written with a
@@ -1531,9 +1566,10 @@ impl<'ctx> Parser<'ctx> {
 				let bad = self.lexer.peek();
 				self.diagnostics
 					.push(report_invalid_namespace(self.file_id, bad.span));
-				self.push_path(vec![PathSegment::missing(after)])
+				self.push_path(smallvec![PathSegment::missing(after)])
 			};
-			let span = TextSpan::new(open_span.start, path.span.end);
+			let span =
+				TextSpan::new(open_span.start, self.ast.path_span(path).end);
 			let segments = path.segments;
 			let kind = match root {
 				BracketedRoot::Qualified(root) => {
@@ -1585,158 +1621,147 @@ impl<'ctx> Parser<'ctx> {
 		self.parse_const_argument()
 	}
 
-	/// Parse `where { Name = Type, Name: Bound, const N: Type, const N = 4 }`,
-	/// the bindings block
-	/// following a type. Returns a `Spanned` whose span covers from `{`
-	/// through `}`. The `where` keyword must already be confirmed as the next
-	/// token by the caller.
-	fn parse_where_bindings(
+	/// Parse `{ Name (: Bound)? (= Type)?, const N (: Type)? (= Const)? }`,
+	/// the type-level binding block used by `where { ... }` bounds and package
+	/// instantiation (`package "dep" as dep { ... }`). Returns a `Spanned` whose
+	/// span covers from `{` through `}`.
+	fn parse_generic_bindings(
 		&mut self,
-	) -> Result<Spanned<List<AssocBinding>>, ()> {
-		self.lexer.next(); // consume `where`
-		let open_span = self.next_expect(Token::OpenBrace)?.span;
-		let mut bindings: Vec<AssocBinding> = Vec::new();
+	) -> Result<Spanned<List<GenericBinding>>, ()> {
+		let bindings = self.separated(BRACES, Parser::parse_generic_binding)?;
+		Ok(self.push_delimited_nodes(bindings))
+	}
 
-		let close_span = loop {
-			let peeked = self.lexer.peek();
-			if peeked.inner == Token::CloseBrace {
-				break self.lexer.next().span;
-			}
-			if peeked.inner == Token::Eof {
-				self.diagnostics.push(report_unclosed_delimiter(
-					UnclosedDelimiterDiagnostic {
-						file_id: self.file_id,
-						open_span,
-						close_token: Token::CloseBrace,
-						expected_close_span: peeked.span,
-					},
+	/// One entry of a type-level `{ .. }` binding block:
+	/// `Name (: Bound)? (= Type)?` or `const NAME (: Type)? (= Const)?`, with
+	/// at least one of `:` or `=` required. Incomplete entries (`{ Si }`,
+	/// `{ Size = }`, `{ const }`, `{ const CAP }`, `{ const CAP = }`) are
+	/// reported and kept with an error node spanning the gap so editor tooling
+	/// still sees the name.
+	fn parse_generic_binding(
+		parser: &mut Parser,
+	) -> Result<Spanned<GenericBinding>, ()> {
+		let const_span = match parser.peek_keyword() {
+			Some(Keyword::Const) => Some(parser.lexer.next().span),
+			_ => None,
+		};
+		let ends_entry = |parser: &mut Parser| {
+			matches!(
+				parser.lexer.peek().inner,
+				Token::Comma | Token::CloseBrace | Token::Eof
+			)
+		};
+		let missing_type = |parser: &mut Parser, after: TextOffset| {
+			let next = parser.lexer.peek().span.start;
+			parser
+				.ast
+				.push_type(TypeExpression::Error, TextSpan::new(after, next))
+		};
+		let missing_const = |parser: &mut Parser, after: TextOffset| {
+			let next = parser.lexer.peek().span.start;
+			parser
+				.ast
+				.push_const(ConstArgument::Error, TextSpan::new(after, next))
+		};
+		let parse_type = |parser: &mut Parser, after: TextOffset| match parser
+			.parse_type_expression()
+		{
+			Ok(ty) => Ok(ty),
+			Err(()) if ends_entry(parser) => Ok(missing_type(parser, after)),
+			Err(()) => Err(()),
+		};
+		let parse_const = |parser: &mut Parser, after: TextOffset| match parser
+			.parse_const_argument()
+		{
+			Ok(constant) => Ok(constant),
+			Err(()) if ends_entry(parser) => Ok(missing_const(parser, after)),
+			Err(()) => Err(()),
+		};
+
+		// `const` with no name after it (`{ const }`) keeps the entry with the
+		// error symbol as its name, spanning the gap, as a path's missing
+		// segment does.
+		let name = match const_span {
+			Some(const_span) if ends_entry(parser) => {
+				let token = parser.lexer.peek();
+				parser.diagnostics.push(report_unexpected_token(
+					parser.file_id,
+					token,
+					Token::Identifier,
 				));
-				break peeked.span;
+				Spanned {
+					inner: Keyword::Error.symbol(),
+					span: TextSpan::new(const_span.end, token.span.start),
+				}
 			}
+			_ => parser.expect_name(&[])?,
+		};
 
-			let const_span = match self.peek_keyword() {
-				Some(Keyword::Const) => Some(self.lexer.next().span),
-				_ => None,
-			};
-			let ends_entry = |parser: &mut Self| {
-				matches!(
-					parser.lexer.peek().inner,
-					Token::Comma | Token::CloseBrace
-				)
-			};
-			let missing = |parser: &mut Self, after: TextOffset| {
-				let next = parser.lexer.peek().span.start;
-				parser.ast.push_type(
-					TypeExpression::Error,
-					TextSpan::new(after, next),
-				)
-			};
-			// `const` with no name after it (`{ const }`) keeps the entry
-			// with the error symbol as its name, spanning the gap, as a path's
-			// missing segment does.
-			let name = match const_span {
-				Some(const_span) if ends_entry(self) => {
-					let token = self.lexer.peek();
-					self.diagnostics.push(report_unexpected_token(
-						self.file_id,
-						token,
-						Token::Identifier,
-					));
-					Spanned {
-						inner: Keyword::Error.symbol(),
-						span: TextSpan::new(const_span.end, token.span.start),
+		let colon = parser.lexer.next_if(Token::Colon);
+		let (kind, end) = if colon.is_none() && ends_entry(parser) {
+			// Reported once: a missing name already is.
+			if name.inner != Keyword::Error.symbol() {
+				let token = parser.lexer.peek();
+				parser.diagnostics.push(report_unexpected_token(
+					parser.file_id,
+					token,
+					Token::Eq,
+				));
+			}
+			let ty = missing_type(parser, name.span.end);
+			let end = parser.ast.types.spans[usize::from(ty)].end;
+			match const_span {
+				None => (GenericBindingKind::TypeEquals(ty), end),
+				Some(_) => (GenericBindingKind::ConstType(ty), end),
+			}
+		} else {
+			match (const_span, colon) {
+				(None, Some(colon)) => {
+					let bound =
+						parser.parse_bounds_expression(colon.span.end)?;
+					if let Some(eq) = parser.lexer.next_if(Token::Eq) {
+						let ty = parse_type(parser, eq.span.end)?;
+						let end = parser.ast.types.spans[usize::from(ty)].end;
+						(GenericBindingKind::TypeBoundEquals(bound, ty), end)
+					} else {
+						let end =
+							parser.ast.bounds.spans[usize::from(bound)].end;
+						(GenericBindingKind::TypeBound(bound), end)
 					}
 				}
-				_ => self.expect_name(&[])?,
-			};
-			let colon = self.lexer.next_if(Token::Colon);
-			// A name with nothing after it (`{ Si }`) or a type not written
-			// yet (`{ Size = }`), where the entry ends, is kept with an error
-			// type spanning the gap up to that token, as a missing type is
-			// elsewhere, so the name can be completed.
-			let (kind, end) = if colon.is_none() && ends_entry(self) {
-				// Reported once: a missing name already is.
-				if name.inner != Keyword::Error.symbol() {
-					let token = self.lexer.peek();
-					self.diagnostics.push(report_unexpected_token(
-						self.file_id,
-						token,
-						Token::Eq,
-					));
+				(None, None) => {
+					let eq = parser.next_expect(Token::Eq)?;
+					let ty = parse_type(parser, eq.span.end)?;
+					let end = parser.ast.types.spans[usize::from(ty)].end;
+					(GenericBindingKind::TypeEquals(ty), end)
 				}
-				let ty = missing(self, name.span.end);
-				let end = self.ast.types.spans[usize::from(ty)].end;
-				match const_span {
-					None => (AssocBindingKind::Equals(ty), end),
-					Some(const_span) => (
-						AssocBindingKind::ConstRepresentable {
-							const_at: const_span.start,
-							ty,
-						},
-						end,
-					),
-				}
-			} else {
-				let after = match colon {
-					Some(colon) => colon.span.end,
-					None => self.next_expect(Token::Eq)?.span.end,
-				};
-				let parse_type = |parser: &mut Self| match parser
-					.parse_type_expression()
-				{
-					Ok(ty) => Ok(ty),
-					Err(()) if ends_entry(parser) => Ok(missing(parser, after)),
-					Err(()) => Err(()),
-				};
-				match (const_span, colon) {
-					(None, Some(_)) => {
-						let bound = self.parse_bounds_expression(after)?;
-						let end = self.ast.bounds.spans[usize::from(bound)].end;
-						(AssocBindingKind::Bound(bound), end)
-					}
-					(None, None) => {
-						let ty = parse_type(self)?;
-						let end = self.ast.types.spans[usize::from(ty)].end;
-						(AssocBindingKind::Equals(ty), end)
-					}
-					(Some(const_span), Some(_)) => {
-						let ty = parse_type(self)?;
-						let end = self.ast.types.spans[usize::from(ty)].end;
-						(
-							AssocBindingKind::ConstRepresentable {
-								const_at: const_span.start,
-								ty,
-							},
-							end,
-						)
-					}
-					(Some(const_span), None) => {
-						let value = self.parse_const_argument()?;
-						let end = self.ast.consts.spans[usize::from(value)].end;
-						(
-							AssocBindingKind::ConstEquals {
-								const_at: const_span.start,
-								value,
-							},
-							end,
-						)
+				(Some(_), Some(colon)) => {
+					let ty = parse_type(parser, colon.span.end)?;
+					if let Some(eq) = parser.lexer.next_if(Token::Eq) {
+						let value = parse_const(parser, eq.span.end)?;
+						let end =
+							parser.ast.consts.spans[usize::from(value)].end;
+						(GenericBindingKind::ConstTypeEquals(ty, value), end)
+					} else {
+						let end = parser.ast.types.spans[usize::from(ty)].end;
+						(GenericBindingKind::ConstType(ty), end)
 					}
 				}
-			};
-			self.lexer.next_if(Token::Comma);
-			bindings.push(AssocBinding {
-				name,
-				kind,
-				span: TextSpan::new(
-					const_span.map_or(name.span.start, |span| span.start),
-					end,
-				),
-			});
+				(Some(_), None) => {
+					let eq = parser.next_expect(Token::Eq)?;
+					let value = parse_const(parser, eq.span.end)?;
+					let end = parser.ast.consts.spans[usize::from(value)].end;
+					(GenericBindingKind::ConstEquals(value), end)
+				}
+			}
 		};
 
 		Ok(Spanned {
-			inner: self.ast.push_list(bindings),
-			span: TextSpan::new(open_span.start, close_span.end),
+			inner: GenericBinding { name, kind },
+			span: TextSpan::new(
+				const_span.map_or(name.span.start, |span| span.start),
+				end,
+			),
 		})
 	}
 
@@ -1788,14 +1813,10 @@ impl<'ctx> Parser<'ctx> {
 		Ok(Spanned {
 			inner: match block {
 				Some(block) => Item::Function {
-					pub_at: None,
-					attributes: List::EMPTY,
 					signature: parser.ast.push_signature(signature.inner),
 					block,
 				},
 				None => Item::FunctionDeclaration {
-					pub_at: None,
-					attributes: List::EMPTY,
 					signature: parser.ast.push_signature(signature.inner),
 				},
 			},
@@ -1805,11 +1826,9 @@ impl<'ctx> Parser<'ctx> {
 
 	/// A path written into the tree, spanned from its first name to its
 	/// last.
-	fn push_path(&mut self, segments: Vec<PathSegment>) -> Path {
-		let span = AST::path_span(&segments);
+	fn push_path(&mut self, segments: PathSegments) -> Path {
 		Path {
 			segments: self.ast.push_list(segments),
-			span,
 		}
 	}
 
@@ -1823,8 +1842,8 @@ impl<'ctx> Parser<'ctx> {
 	/// position has no such ambiguity to avoid.
 	fn parse_value_path(&mut self) -> Result<Path, ()> {
 		let first_ident = self.parse_path_ident()?;
-		let mut segments: Vec<PathSegment> =
-			vec![PathSegment::new(first_ident)];
+		let mut segments: PathSegments =
+			smallvec![PathSegment::new(first_ident)];
 
 		while self.lexer.peek().inner == Token::ColonColon {
 			self.lexer.next(); // consume `::`
@@ -1857,33 +1876,42 @@ impl<'ctx> Parser<'ctx> {
 	/// parsed carried args — `Vec<T>::Item` is a plain path here, same as
 	/// `Vec::Item`.
 	fn parse_type_path(&mut self) -> Result<Path, ()> {
+		self.parse_type_path_ending().map(|(path, _)| path)
+	}
+
+	/// A type path and where it ends: after its last segment's type
+	/// arguments, which its span leaves out.
+	fn parse_type_path_ending(&mut self) -> Result<(Path, TextOffset), ()> {
 		let mut ident = self.parse_path_ident()?;
-		let mut segments: Vec<PathSegment> = Vec::new();
-		loop {
+		let mut segments = PathSegments::new();
+		let end = loop {
 			let mut segment = PathSegment::new(ident);
+			let mut end = ident.span.end;
 			if self.lexer.peek().inner == Token::LeftArrow {
-				let (args, _) = self.parse_type_args()?;
+				let (args, close_span) = self.parse_type_args()?;
 				segment.type_args = args;
+				end = close_span.end;
 			}
 			segments.push(segment);
 			if self.lexer.peek().inner != Token::ColonColon {
-				break;
+				break end;
 			}
 			self.lexer.next(); // consume `::`
 			ident = self.parse_path_ident()?;
-		}
+		};
 
-		Ok(self.push_path(segments))
+		Ok((self.push_path(segments), end))
 	}
 
 	/// Parse a single bound: a path optionally followed by `where { ... }` bindings.
 	fn parse_bound(&mut self) -> Result<BoundId, ()> {
 		let path = self.parse_type_path()?;
-		let path_span = path.span;
+		let path_span = self.ast.path_span(path);
 		let segments = path.segments;
 
 		if self.peek_keyword() == Some(Keyword::Where) {
-			let bindings = self.parse_where_bindings()?;
+			self.lexer.next(); // consume `where`
+			let bindings = self.parse_generic_bindings()?;
 			let span = TextSpan::new(path_span.start, bindings.span.end);
 			return Ok(self.ast.push_bound(
 				BoundExpression::WithBindings {
@@ -1898,6 +1926,17 @@ impl<'ctx> Parser<'ctx> {
 		Ok(self
 			.ast
 			.push_bound(BoundExpression::Path(segments), path_span))
+	}
+
+	/// `: Bound1 + Bound2`, when a `:` follows: what a type declared here
+	/// satisfies (a type alias, a package type, an associated type).
+	fn parse_optional_bounds(&mut self) -> Result<Option<BoundId>, ()> {
+		match self.lexer.next_if(Token::Colon) {
+			Some(colon) => {
+				Ok(Some(self.parse_bounds_expression(colon.span.end)?))
+			}
+			None => Ok(None),
+		}
 	}
 
 	/// Parse one or more `+`-separated bounds: `Bound1 + Bound2 + ...`,
@@ -2019,7 +2058,7 @@ impl<'ctx> Parser<'ctx> {
 		first: Spanned<SymbolU32>,
 	) -> Result<TypeId, ()> {
 		let mut ident = first;
-		let mut segments: Vec<PathSegment> = Vec::new();
+		let mut segments = PathSegments::new();
 		let path_end = loop {
 			let mut segment = PathSegment::new(ident);
 			let mut end = ident.span.end;
@@ -2084,9 +2123,9 @@ impl<'ctx> Parser<'ctx> {
 			let bad = self.lexer.peek();
 			self.diagnostics
 				.push(report_invalid_namespace(self.file_id, bad.span));
-			self.push_path(vec![PathSegment::missing(after)])
+			self.push_path(smallvec![PathSegment::missing(after)])
 		};
-		let span = TextSpan::new(open_span.start, path.span.end);
+		let span = TextSpan::new(open_span.start, self.ast.path_span(path).end);
 		let segments = path.segments;
 		let kind = match root {
 			BracketedRoot::Qualified(root) => TypeExpression::QualifiedPath {
@@ -2134,7 +2173,7 @@ impl<'ctx> Parser<'ctx> {
 	/// tag is written before it.
 	fn parse_pointer_type_expression(
 		&mut self,
-		memory: Option<Vec<PathSegment>>,
+		memory: Option<PathSegments>,
 	) -> Result<TypeId, ()> {
 		let sigil = self.lexer.next();
 		let ownership = if sigil.inner == Token::Star {
@@ -2479,9 +2518,9 @@ impl<'ctx> Parser<'ctx> {
 			let bad = self.lexer.peek();
 			self.diagnostics
 				.push(report_invalid_namespace(self.file_id, bad.span));
-			self.push_path(vec![PathSegment::missing(after)])
+			self.push_path(smallvec![PathSegment::missing(after)])
 		};
-		let span = TextSpan::new(open_span.start, path.span.end);
+		let span = TextSpan::new(open_span.start, self.ast.path_span(path).end);
 		let segments = path.segments;
 		let kind = match root {
 			BracketedRoot::Qualified(root) => Expression::QualifiedPath {
@@ -2505,7 +2544,7 @@ impl<'ctx> Parser<'ctx> {
 		])?;
 
 		// Start the path with the first segment (no type args yet).
-		let mut segments: Vec<PathSegment> = vec![PathSegment::new(first)];
+		let mut segments: PathSegments = smallvec![PathSegment::new(first)];
 
 		while self.lexer.peek().inner == Token::ColonColon {
 			let colons = self.lexer.next(); // consume `::`
@@ -2736,7 +2775,12 @@ impl<'ctx> Parser<'ctx> {
 	/// The value of the integer literal at `span`, reported and read as `0`
 	/// when it does not fit a `u64`.
 	fn integer_literal(&mut self, span: TextSpan) -> u64 {
-		let text = span.extract_str(self.source).replace('_', "");
+		let text = span.extract_str(self.source);
+		let text = if text.contains('_') {
+			Cow::Owned(text.replace('_', ""))
+		} else {
+			Cow::Borrowed(text)
+		};
 		let value = if let Some(rest) =
 			text.strip_prefix("0b").or_else(|| text.strip_prefix("0B"))
 		{
@@ -2955,7 +2999,7 @@ impl<'ctx> Parser<'ctx> {
 			}
 			_ => None,
 		};
-		let statements: Vec<StmtId> = list
+		let statements: SmallVec<[StmtId; 4]> = list
 			.items
 			.into_iter()
 			.map(|statement| {
@@ -3690,12 +3734,10 @@ impl<'ctx> Parser<'ctx> {
 		);
 		Ok(Spanned {
 			inner: Item::Global {
-				pub_at: None,
 				mut_at,
 				name,
 				ty,
 				value,
-				attributes: List::EMPTY,
 			},
 			span,
 		})
@@ -3723,14 +3765,12 @@ impl<'ctx> Parser<'ctx> {
 		);
 		Ok(Spanned {
 			inner: Item::Const {
-				pub_at: None,
 				name: Spanned {
 					inner: name_symbol,
 					span: name_span,
 				},
 				ty,
 				value,
-				attributes: List::EMPTY,
 			},
 			span,
 		})
@@ -3870,14 +3910,12 @@ impl<'ctx> Parser<'ctx> {
 
 		Ok(Spanned {
 			inner: Item::Enum {
-				pub_at: None,
 				repr,
 				name: Spanned {
 					inner: name_symbol,
 					span: name_span,
 				},
 				variants: variants.inner,
-				attributes: List::EMPTY,
 			},
 			span,
 		})
@@ -3897,6 +3935,7 @@ impl<'ctx> Parser<'ctx> {
 					inner: name_symbol,
 					span: name_span,
 				} = parser.expect_name(&[])?;
+				let bounds = parser.parse_optional_bounds()?;
 				parser.next_expect(Token::Eq)?;
 				let ty = parser.parse_type_expression()?;
 				let span = TextSpan::new(
@@ -3910,6 +3949,7 @@ impl<'ctx> Parser<'ctx> {
 							inner: name_symbol,
 							span: name_span,
 						},
+						bounds,
 						ty,
 						attributes: List::EMPTY,
 					},
@@ -3955,7 +3995,7 @@ impl<'ctx> Parser<'ctx> {
 					inner: name_symbol,
 					span: name_span,
 				} = parser.expect_name(&[])?;
-				let type_params = parser.parse_optional_type_params()?;
+				let generic_params = parser.parse_optional_generic_params()?;
 				let params = parser
 					.separated(PARENS, Parser::parse_function_param_item)?;
 				let params = parser.push_delimited_nodes(params);
@@ -3977,8 +4017,8 @@ impl<'ctx> Parser<'ctx> {
 									inner: name_symbol,
 									span: name_span,
 								},
-								type_params: type_params.list,
-								type_params_span: type_params.span,
+								generic_params: generic_params.list,
+								generic_params_span: generic_params.span,
 								params: params.inner,
 								params_span: params.span,
 								result,
@@ -4001,80 +4041,53 @@ impl<'ctx> Parser<'ctx> {
 		}
 	}
 
+	/// `impl Target { ... }` or `impl Trait for Target { ... }`. The block
+	/// may be left out (`impl Eq for Errno;`), which means the same as an
+	/// empty one; the item then ends at its target, and a `;` follows it.
 	fn parse_impl_item(parser: &mut Parser) -> Result<Spanned<Item>, ()> {
 		let impl_span = parser.lexer.next().span;
 
-		let type_params = parser.parse_optional_type_params()?;
+		let generic_params = parser.parse_optional_generic_params()?;
 
-		let first_path = parser.parse_type_path()?;
-		if let Some(Keyword::For) = parser.peek_keyword() {
-			parser.lexer.next(); // consume `for`
-			let target = parser.parse_type_path()?;
+		let (first_path, first_end) = parser.parse_type_path_ending()?;
+		let (trait_name, target, target_end) =
+			if let Some(Keyword::For) = parser.peek_keyword() {
+				parser.lexer.next(); // consume `for`
+				let (target, end) = parser.parse_type_path_ending()?;
+				(Some(first_path), target, end)
+			} else {
+				(None, first_path, first_end)
+			};
 
+		let (open_brace, items, end) = if parser.lexer.peek().inner
+			== Token::OpenBrace
+		{
 			let items = parser.separated(BLOCK, Parser::parse_impl_member)?;
-
-			// A trait impl's members are reachable exactly where the trait
-			// is, so `pub` on one decides nothing. `parse_impl_member` still
-			// accepts it — it is shared with inherent impls, whose members do
-			// carry visibility, and it has no way to tell which it is parsing
-			// — so the qualifier is judged here, where that is known, rather
-			// than by the member parser itself.
-			for item in &items.items {
-				let (ImplItem::Function { pub_at, .. }
-				| ImplItem::Constant { pub_at, .. }
-				| ImplItem::AssocType { pub_at, .. }) = item.inner;
-				let Some(pub_at) = pub_at else {
-					continue;
-				};
-				parser.diagnostics.push(
-					Diagnostic::error()
-						.with_code(
-							DiagnosticCode::VisibilityNotPermitted.code(),
-						)
-						.with_message(
-							"visibility qualifiers are not permitted here",
-						)
-						.with_label(
-							Label::primary(
-								parser.file_id,
-								Keyword::Pub.span_at(pub_at),
-							)
-							.with_message("remove the qualifier"),
-						)
-						.with_note(
-							"trait impl items always share the visibility of \
-							 the trait they implement",
-						),
-				);
-			}
-
 			let items = parser.push_delimited_nodes(items);
-			let span = TextSpan::new(impl_span.start, items.span.end);
-			return Ok(Spanned {
-				inner: Item::TraitImpl {
-					type_params: type_params.list,
-					type_params_span: type_params.span,
-					items: items.inner,
-					target,
-					trait_name: first_path,
-				},
-				span,
-			});
+			(Some(items.span.start), items.inner, items.span.end)
+		} else {
+			(None, List::EMPTY, target_end)
 		};
 
-		let items = parser.separated(BLOCK, Parser::parse_impl_member)?;
-		let items = parser.push_delimited_nodes(items);
-
-		let span = TextSpan::new(impl_span.start, items.span.end);
-		Ok(Spanned {
-			inner: Item::InherentImpl {
-				type_params: type_params.list,
-				type_params_span: type_params.span,
-				items: items.inner,
-				target: first_path,
+		let span = TextSpan::new(impl_span.start, end);
+		let inner = match trait_name {
+			Some(trait_name) => Item::TraitImpl {
+				generic_params: generic_params.list,
+				generic_params_span: generic_params.span,
+				trait_name,
+				target,
+				open_brace,
+				items,
 			},
-			span,
-		})
+			None => Item::InherentImpl {
+				generic_params: generic_params.list,
+				generic_params_span: generic_params.span,
+				target,
+				open_brace,
+				items,
+			},
+		};
+		Ok(Spanned { inner, span })
 	}
 
 	fn parse_trait_item(parser: &mut Parser) -> Result<Spanned<Item>, ()> {
@@ -4095,25 +4108,9 @@ impl<'ctx> Parser<'ctx> {
 			|parser: &mut Parser| -> Result<Spanned<TraitItem>, ()> {
 				let attributes = Parser::parse_attributes(parser)?;
 
-				if let Some(Keyword::Pub) = parser.peek_keyword() {
-					let pub_span = parser.lexer.next().span;
-					parser.diagnostics.push(
-						Diagnostic::error()
-							.with_code(
-								DiagnosticCode::VisibilityNotPermitted.code(),
-							)
-							.with_message(
-								"visibility qualifiers are not permitted here",
-							)
-							.with_label(
-								Label::primary(parser.file_id, pub_span)
-									.with_message("remove the qualifier"),
-							)
-							.with_note(
-								"trait items always share the visibility of their trait",
-							),
-					);
-				}
+				let pub_at =
+					matches!(parser.peek_keyword(), Some(Keyword::Pub))
+						.then(|| parser.lexer.next().span.start);
 
 				match parser.peek_keyword() {
 					Some(Keyword::Type) => {
@@ -4123,15 +4120,7 @@ impl<'ctx> Parser<'ctx> {
 							span: name_span,
 						} = parser.expect_name(&[])?;
 
-						let bounds: Option<BoundId> =
-							match parser.lexer.next_if(Token::Colon) {
-								Some(colon) => {
-									Some(parser.parse_bounds_expression(
-										colon.span.end,
-									)?)
-								}
-								None => None,
-							};
+						let bounds = parser.parse_optional_bounds()?;
 						let value = if parser.lexer.next_if(Token::Eq).is_some()
 						{
 							Some(parser.parse_type_expression()?)
@@ -4155,6 +4144,7 @@ impl<'ctx> Parser<'ctx> {
 						);
 						Ok(Spanned {
 							inner: TraitItem::AssociatedType {
+								pub_at,
 								name: Spanned {
 									inner: name_symbol,
 									span: name_span,
@@ -4197,6 +4187,7 @@ impl<'ctx> Parser<'ctx> {
 						);
 						Ok(Spanned {
 							inner: TraitItem::Const {
+								pub_at,
 								name: Spanned {
 									inner: name_symbol,
 									span: name_span,
@@ -4229,6 +4220,7 @@ impl<'ctx> Parser<'ctx> {
 
 						Ok(Spanned {
 							inner: TraitItem::Function {
+								pub_at,
 								attributes,
 								signature: parser
 									.ast
@@ -4255,8 +4247,6 @@ impl<'ctx> Parser<'ctx> {
 		let span = TextSpan::new(trait_span.start, items.span.end);
 		Ok(Spanned {
 			inner: Item::Trait {
-				pub_at: None,
-				attributes: List::EMPTY,
 				name,
 				supertraits,
 				items: items.inner,
@@ -4284,7 +4274,7 @@ impl<'ctx> Parser<'ctx> {
 
 		let members = parser.separated(BRACES, |parser: &mut Parser| {
 			let path = parser.parse_type_path()?;
-			let span = path.span;
+			let span = parser.ast.path_span(path);
 			Ok(Spanned { inner: path, span })
 		})?;
 		let members = parser.push_delimited(members);
@@ -4292,8 +4282,6 @@ impl<'ctx> Parser<'ctx> {
 		let span = TextSpan::new(typeset_span.start, members.span.end);
 		Ok(Spanned {
 			inner: Item::TypeSet {
-				pub_at: None,
-				attributes: List::EMPTY,
 				name,
 				bounds,
 				members: members.inner,
@@ -4310,7 +4298,7 @@ impl<'ctx> Parser<'ctx> {
 			span: name_span,
 		} = parser.expect_name(&[])?;
 
-		let type_params = parser.parse_optional_type_params()?;
+		let generic_params = parser.parse_optional_generic_params()?;
 
 		let name = Spanned {
 			inner: name_symbol,
@@ -4355,11 +4343,9 @@ impl<'ctx> Parser<'ctx> {
 		let span = TextSpan::new(struct_span.start, fields.span.end);
 		Ok(Spanned {
 			inner: Item::Struct {
-				pub_at: None,
-				attributes: List::EMPTY,
 				name,
-				type_params: type_params.list,
-				type_params_span: type_params.span,
+				generic_params: generic_params.list,
+				generic_params_span: generic_params.span,
 				fields: fields.inner,
 			},
 			span,
@@ -4393,13 +4379,14 @@ impl<'ctx> Parser<'ctx> {
 			span: name_span,
 		} = parser.expect_name(&[])?;
 
-		let type_params = parser.parse_optional_type_params()?;
+		let generic_params = parser.parse_optional_generic_params()?;
+		let bounds = parser.parse_optional_bounds()?;
 
 		// No `= TypeExpr` body — a bodiless `type Name;` declaration, only
 		// legal when tagged `#[intrinsic]` (checked in TIR). Used for
 		// primitives, which have no expressible type-expression right-hand
 		// side of their own and are never generic, so falling back to
-		// `name_span` (rather than tracking `type_params`' own end, which
+		// `name_span` (rather than tracking `generic_params`' own end, which
 		// nothing else in this parser needs either) is exact for every real
 		// use of this branch.
 		let body = if parser.lexer.peek().inner == Token::Eq {
@@ -4409,81 +4396,27 @@ impl<'ctx> Parser<'ctx> {
 			None
 		};
 
-		let end = match body {
-			Some(body) => parser.ast.types.spans[usize::from(body)].end,
-			None => name_span.end,
+		let end = match (body, bounds) {
+			(Some(body), _) => parser.ast.types.spans[usize::from(body)].end,
+			(None, Some(bounds)) => {
+				parser.ast.bounds.spans[usize::from(bounds)].end
+			}
+			(None, None) => name_span.end,
 		};
 		let span = TextSpan::new(type_span.start, end);
 		Ok(Spanned {
 			inner: Item::TypeAlias {
-				pub_at: None,
 				name: Spanned {
 					inner: name_symbol,
 					span: name_span,
 				},
-				type_params: type_params.list,
-				type_params_span: type_params.span,
+				generic_params: generic_params.list,
+				generic_params_span: generic_params.span,
+				bounds,
 				body,
-				attributes: List::EMPTY,
 			},
 			span,
 		})
-	}
-
-	fn parse_pub_item(parser: &mut Parser) -> Result<Spanned<Item>, ()> {
-		let pub_span = parser.lexer.next().span; // consume `pub`
-		let token = parser.lexer.peek();
-		let handler = match parser.get_item_handler(token) {
-			Ok(handler) => handler,
-			Err(_) => {
-				parser
-					.diagnostics
-					.push(report_invalid_item(parser.file_id, token.span));
-				return Err(());
-			}
-		};
-
-		let mut item = handler(parser)?;
-		match &mut item.inner {
-			Item::Function { pub_at: span, .. }
-			| Item::FunctionDeclaration { pub_at: span, .. }
-			| Item::PackageFunction { pub_at: span, .. }
-			| Item::PackageConst { pub_at: span, .. }
-			| Item::PackageType { pub_at: span, .. }
-			| Item::Global { pub_at: span, .. }
-			| Item::Enum { pub_at: span, .. }
-			| Item::Struct { pub_at: span, .. }
-			| Item::Const { pub_at: span, .. }
-			| Item::Module { pub_at: span, .. }
-			| Item::ModuleDeclaration { pub_at: span, .. }
-			| Item::Trait { pub_at: span, .. }
-			| Item::TypeSet { pub_at: span, .. }
-			| Item::Memory { pub_at: span, .. }
-			| Item::TypeAlias { pub_at: span, .. }
-			| Item::PackageInstance { pub_at: span, .. }
-			| Item::Use { pub_at: span, .. } => *span = Some(pub_span.start),
-			Item::Export { .. }
-			| Item::ExportBlock { .. }
-			| Item::Import { .. }
-			| Item::InherentImpl { .. }
-			| Item::TraitImpl { .. } => {
-				parser.diagnostics.push(
-					Diagnostic::error()
-						.with_code(
-							DiagnosticCode::VisibilityNotPermitted.code(),
-						)
-						.with_message(
-							"visibility qualifiers are not permitted here",
-						)
-						.with_label(
-							Label::primary(parser.file_id, pub_span)
-								.with_message("remove the qualifier"),
-						),
-				);
-			}
-		}
-
-		Ok(item)
 	}
 
 	fn parse_memory_item(parser: &mut Parser) -> Result<Spanned<Item>, ()> {
@@ -4499,12 +4432,7 @@ impl<'ctx> Parser<'ctx> {
 			parser.ast.types.spans[usize::from(size)].end,
 		);
 		Ok(Spanned {
-			inner: Item::Memory {
-				pub_at: None,
-				attributes: List::EMPTY,
-				name,
-				size,
-			},
+			inner: Item::Memory { name, size },
 			span,
 		})
 	}
@@ -4575,28 +4503,6 @@ impl<'ctx> Parser<'ctx> {
 		};
 		let token = parser.lexer.peek();
 		let keyword = parser.peek_keyword();
-		if let Some(at) = pub_at
-			&& !matches!(keyword, Some(Keyword::Use))
-		{
-			parser.diagnostics.push(
-				Diagnostic::error()
-					.with_code(DiagnosticCode::VisibilityNotPermitted.code())
-					.with_message(
-						"visibility qualifiers are not permitted on host import declarations",
-					)
-					.with_label(
-						SourceSpan::new(
-							parser.file_id,
-							Keyword::Pub.span_at(at),
-						)
-						.primary_label()
-						.with_message("remove `pub`"),
-					)
-					.with_note(
-						"inside an import block, `pub` is supported on `use` items only",
-					),
-			);
-		}
 		// An entry with a field name starts at it.
 		let entry_span = |span: TextSpan| match external_name {
 			Some(name) => TextSpan::new(name.start, span.end),
@@ -4626,6 +4532,7 @@ impl<'ctx> Parser<'ctx> {
 			Some(Keyword::Func) => {
 				parser.parse_function_signature().map(|signature| Spanned {
 					inner: ImportEntry::Declaration {
+						pub_at,
 						external_name,
 						declaration: ImportDeclaration::Function {
 							signature: parser
@@ -4640,6 +4547,7 @@ impl<'ctx> Parser<'ctx> {
 				.parse_global_import_declaration()
 				.map(|decl| Spanned {
 					inner: ImportEntry::Declaration {
+						pub_at,
 						external_name,
 						declaration: decl.inner,
 					},
@@ -4649,6 +4557,7 @@ impl<'ctx> Parser<'ctx> {
 				.parse_memory_import_declaration()
 				.map(|decl| Spanned {
 					inner: ImportEntry::Declaration {
+						pub_at,
 						external_name,
 						declaration: decl.inner,
 					},
@@ -4665,23 +4574,10 @@ impl<'ctx> Parser<'ctx> {
 
 	fn parse_module_body_item(
 		parser: &mut Parser,
-	) -> Result<Spanned<Item>, ()> {
-		let item_attrs =
+	) -> Result<Spanned<ItemNode>, ()> {
+		let attributes =
 			Parser::parse_attributes(parser).unwrap_or(List::EMPTY);
-		let token = parser.lexer.peek();
-		match parser.get_item_handler(token) {
-			Ok(handler) => {
-				let mut item = handler(parser)?;
-				item.inner.set_attributes(item_attrs);
-				Ok(item)
-			}
-			Err(()) => {
-				parser
-					.diagnostics
-					.push(report_invalid_item(parser.file_id, token.span));
-				Err(())
-			}
-		}
+		parser.parse_item(attributes)
 	}
 
 	fn parse_module_item(parser: &mut Parser) -> Result<Spanned<Item>, ()> {
@@ -4695,12 +4591,14 @@ impl<'ctx> Parser<'ctx> {
 		if parser.lexer.peek().inner == Token::OpenBrace {
 			let items =
 				parser.separated(BLOCK, Parser::parse_module_body_item)?;
-			let items = parser.push_delimited_nodes(items);
+			let items = Spanned {
+				inner: parser.ast.push_items(items.items),
+				span: items.span,
+			};
 
 			let span = TextSpan::new(module_span.start, items.span.end);
 			Ok(Spanned {
 				inner: Item::Module {
-					pub_at: None,
 					name: Spanned {
 						inner: name_symbol,
 						span: name_span,
@@ -4713,7 +4611,6 @@ impl<'ctx> Parser<'ctx> {
 		} else {
 			Ok(Spanned {
 				inner: Item::ModuleDeclaration {
-					pub_at: None,
 					name: Spanned {
 						inner: name_symbol,
 						span: name_span,
@@ -4735,7 +4632,7 @@ impl<'ctx> Parser<'ctx> {
 		let tree = parser.ast.push_node(tree.inner, tree.span);
 		Ok(Spanned {
 			span,
-			inner: Item::Use { pub_at: None, tree },
+			inner: Item::Use { tree },
 		})
 	}
 
@@ -4876,33 +4773,13 @@ impl<'ctx> Parser<'ctx> {
 		})
 	}
 
-	/// `package func`, `package const`, `package type`, or a package instance.
+	/// `package const`, `package type`, or a package instance.
 	fn parse_crate_item(parser: &mut Parser) -> Result<Spanned<Item>, ()> {
 		let package_span = parser.lexer.next().span;
 		if parser.lexer.peek().inner == Token::String {
 			return Parser::parse_package_instance(parser, package_span);
 		}
 		let (item, end) = match parser.peek_keyword() {
-			Some(Keyword::Func) => {
-				let signature = parser.parse_function_signature()?;
-				let end = if parser.lexer.peek().inner == Token::OpenBrace {
-					let body = parser.parse_block()?;
-					let span = parser.ast.blocks.spans[usize::from(body)];
-					parser.report_crate_member_body(span);
-					span.end
-				} else {
-					signature.span.end
-				};
-				(
-					Item::PackageFunction {
-						pub_at: None,
-						package_at: package_span.start,
-						attributes: List::EMPTY,
-						signature: parser.ast.push_signature(signature.inner),
-					},
-					end,
-				)
-			}
 			Some(Keyword::Const) => {
 				parser.lexer.next();
 				let name = parser.expect_name(&[])?;
@@ -4919,9 +4796,7 @@ impl<'ctx> Parser<'ctx> {
 				};
 				(
 					Item::PackageConst {
-						pub_at: None,
 						package_at: package_span.start,
-						attributes: List::EMPTY,
 						name,
 						ty,
 					},
@@ -4932,7 +4807,8 @@ impl<'ctx> Parser<'ctx> {
 				parser.lexer.next();
 				let name = parser.expect_name(&[])?;
 				let name_span = name.span;
-				let type_params = parser.parse_optional_type_params()?;
+				let generic_params = parser.parse_optional_generic_params()?;
+				let bounds = parser.parse_optional_bounds()?;
 				let end = if parser.lexer.next_if(Token::Eq).is_some() {
 					let body = parser.parse_type_expression()?;
 					parser.report_crate_member_body(
@@ -4940,16 +4816,20 @@ impl<'ctx> Parser<'ctx> {
 					);
 					parser.ast.types.spans[usize::from(body)].end
 				} else {
-					name_span.end
+					match bounds {
+						Some(bounds) => {
+							parser.ast.bounds.spans[usize::from(bounds)].end
+						}
+						None => name_span.end,
+					}
 				};
 				(
 					Item::PackageType {
-						pub_at: None,
 						package_at: package_span.start,
-						attributes: List::EMPTY,
 						name,
-						type_params: type_params.list,
-						type_params_span: type_params.span,
+						generic_params: generic_params.list,
+						generic_params_span: generic_params.span,
+						bounds,
 					},
 					end,
 				)
@@ -4980,8 +4860,9 @@ impl<'ctx> Parser<'ctx> {
 		);
 	}
 
-	/// `package "name" as alias;`. The trailing `;` is left for the caller, like
-	/// every other item's.
+	/// `package "name" as alias;` or `package "name" as alias { ... }`. The
+	/// trailing `;` when there is no argument block is left for the caller,
+	/// like every other item's.
 	fn parse_package_instance(
 		parser: &mut Parser,
 		package_span: TextSpan,
@@ -5009,15 +4890,21 @@ impl<'ctx> Parser<'ctx> {
 			}
 		};
 
+		let (open_brace, arguments, end) =
+			if parser.lexer.peek().inner == Token::OpenBrace {
+				let bindings = parser.parse_generic_bindings()?;
+				(Some(bindings.span.start), bindings.inner, bindings.span.end)
+			} else {
+				(None, List::EMPTY, package.end.max(alias.span.end))
+			};
+
 		Ok(Spanned {
-			span: TextSpan::new(
-				package_span.start,
-				package.end.max(alias.span.end),
-			),
+			span: TextSpan::new(package_span.start, end),
 			inner: Item::PackageInstance {
-				pub_at: None,
 				package,
 				alias,
+				open_brace,
+				arguments,
 			},
 		})
 	}

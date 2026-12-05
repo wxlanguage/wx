@@ -5,9 +5,9 @@
 //! stable; the optimizer's reachability worklist decides output retention later.
 //! All temporary columns expire at the end of this pass.
 
-use super::body::{self, ExprId, ExprKind, LabelId, shift_expr};
-use super::{
-	Code, FunctionFlags, FunctionId, Item, LocalIndex, MIR, ValueType,
+use crate::mir::body::{self, ExprId, ExprKind, LabelId, shift_expr};
+use crate::mir::{
+	self, Code, FunctionFlags, FunctionId, Item, LocalIndex, MIR, ValueType,
 };
 
 /// Which calls the pass inlines beyond those it must.
@@ -45,41 +45,69 @@ pub fn run(mir: &mut MIR, policy: Policy) {
 	let mut columns = Columns::build(mir, &graph);
 
 	for &caller in &order.order {
-		let Some(code) = mir.functions[usize::from(caller)].code() else {
+		if mir.functions[usize::from(caller)].code().is_none() {
+			continue;
+		}
+		inline_caller(mir, &order, &columns, policy, caller);
+		columns.cost[usize::from(caller)] = mir.code(caller).body.cost();
+	}
+}
+
+/// Inline what `policy` accepts in bottom-up SCC order, optimizing each
+/// defined function right after its callees are spliced and before its cost is
+/// measured for its own callers.
+pub fn run_and_optimize(mir: &mut MIR, policy: Policy) {
+	let graph = CallGraph::build(mir);
+	let order = Components::of(&graph);
+	let mut columns = Columns::build(mir, &graph);
+
+	for &caller in &order.order {
+		if mir.functions[usize::from(caller)].code().is_none() {
+			continue;
+		}
+		inline_caller(mir, &order, &columns, policy, caller);
+		super::optimize_function(mir, caller);
+		columns.cost[usize::from(caller)] = mir.code(caller).body.cost();
+	}
+}
+
+fn inline_caller(
+	mir: &mut MIR,
+	order: &Components,
+	columns: &Columns,
+	policy: Policy,
+	caller: FunctionId,
+) {
+	// Only the caller's own nodes: what a splice appends is a callee already
+	// processed, so every call left in it is one the policy refused, and the
+	// decision depends on the callee alone.
+	let end = mir.code(caller).body.len() as u32;
+	for id in 0..end {
+		let call = ExprId::new(id);
+		let code = mir.code(caller);
+		let ExprKind::Call {
+			function: callee, ..
+		} = code.body.kind(call)
+		else {
 			continue;
 		};
-		// Only the caller's own nodes: what a splice appends is a callee
-		// already processed, so every call left in it is one the policy
-		// refused, and the decision depends on the callee alone.
-		let end = code.body.len() as u32;
-		for id in 0..end {
-			let call = ExprId::new(id);
-			let code = mir.code(caller);
-			let ExprKind::Call {
-				function: callee, ..
-			} = code.body.kind(call)
-			else {
-				continue;
-			};
-			if !columns.should_inline(mir, &order, policy, caller, callee) {
-				continue;
-			}
-			let (caller_code, callee_code) =
-				caller_and_callee(&mut mir.functions, caller, callee);
-			splice(caller_code, call, callee_code, &mir.signatures);
+		if !columns.should_inline(mir, order, policy, caller, callee) {
+			continue;
 		}
-		let code = mir.code(caller);
-		if cfg!(debug_assertions)
-			&& let Err(error) = body::verify(
-				&code.body,
-				code.root,
-				&code.locals,
-				code.label_count,
-				&mir.signatures,
-			) {
-			panic!("inlining broke the MIR arena's invariants: {error:?}");
-		}
-		columns.cost[usize::from(caller)] = code.body.cost();
+		let (caller_code, callee_code) =
+			caller_and_callee(&mut mir.functions, caller, callee);
+		splice(caller_code, call, callee_code, &mir.signatures);
+	}
+	let code = mir.code(caller);
+	if cfg!(debug_assertions)
+		&& let Err(error) = body::verify(
+			&code.body,
+			code.root,
+			&code.locals,
+			code.label_count,
+			&mir.signatures,
+		) {
+		panic!("inlining broke the MIR arena's invariants: {error:?}");
 	}
 }
 
@@ -167,8 +195,15 @@ impl Columns {
 		if mir.flags(callee).contains(FunctionFlags::INLINE) {
 			return true;
 		}
+		let sig = mir.function(callee).signature;
+		let arity = (mir.signatures.params(sig).len()
+			+ mir.signatures.results(sig).len()) as u32;
+		// Calling costs `call` plus marshaling each parameter/result scalar
+		// across the boundary, matching the `LocalGet`/`SetLocals` cost (2 per
+		// scalar) that small multi-value wrappers pay in their own bodies.
+		let call_cost = CALL_COST + 2 * arity;
 		policy.automatic
-			&& (self.cost[index] <= CALL_COST + policy.slack
+			&& (self.cost[index] <= call_cost + policy.slack
 				|| (self.call_sites[index] == 1 && !self.rooted[index]))
 	}
 }
@@ -293,7 +328,7 @@ impl Walk {
 /// The caller's code mutably and the callee's shared; they are different
 /// functions, since a function calling itself is recursive.
 fn caller_and_callee(
-	functions: &mut [super::Function],
+	functions: &mut [mir::Function],
 	caller: FunctionId,
 	callee: FunctionId,
 ) -> (&mut Code, &Code) {
@@ -324,7 +359,7 @@ fn splice(
 	caller: &mut Code,
 	call: ExprId,
 	callee: &Code,
-	signatures: &super::Signatures,
+	signatures: &mir::Signatures,
 ) {
 	let ExprKind::Call { args, .. } = caller.body.kind(call) else {
 		unreachable!("only a call is spliced")

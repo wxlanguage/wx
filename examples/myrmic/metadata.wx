@@ -1,0 +1,210 @@
+// Cell identity (`Sri`), handler invocation `Metadata`, and `HandlerResult`.
+//
+// Every Myrmic cell export (`init_cell`, `command_<name>`, `event_<name>`,
+// `on_cell_lost`) expects the Wasm ABI `(i64, i64, i64, i64, i32) -> i32`.
+// Because WX flattens structs and enums directly to their Wasm scalars, you can
+// write handler exports with typed signatures directly:
+//
+//   func init(meta: myrmic::Metadata, arg_size: u32) -> myrmic::HandlerResult
+//
+// Returning `HandlerResult::Ok` (`0`) commits the handler's transaction;
+// returning `HandlerResult::Err` (`-1`) rolls it back and surfaces any message
+// reported via `report_error`.
+use super::{M, host};
+use super::host::{LogLevel, Result, Status};
+use super::postcard::{Decoded, Decoder, Encoder};
+
+/// Return value of every Myrmic cell export (`init_cell`, `command_*`,
+/// `event_*`, `on_cell_lost`).
+pub enum HandlerResult(pub value: i32) {
+    /// Handler succeeded; commit its datalayer transaction.
+    Ok = 0,
+    /// Handler failed; roll back its datalayer transaction.
+    Err = -1,
+}
+
+/// 128-bit cell UUID identity (`Sri`), stored in big-endian `(hi, lo)` order.
+///
+/// Flattens to `(i64, i64)` across the Wasm ABI. `Sri::NIL` means "no cell"
+/// (for example, a command sent from the CLI or gateway, or a root cell's
+/// `init_cell` sender).
+pub struct Sri(pub hi: u64, pub lo: u64);
+
+impl Sri {
+    pub const NIL: Self = Self{ hi: 0, lo: 0 };
+
+    /// Length of a canonical hyphenated UUID string (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`).
+    pub const UUID_STR_LEN: u32 = 36;
+
+    /// Recombines the `(hi, lo)` `i64` halves passed across the Myrmic Wasm ABI.
+    pub func from_parts(hi: i64, lo: i64) -> Self {
+        Self{ hi: transmute::<i64, u64>(hi), lo: transmute::<i64, u64>(lo) }
+    }
+
+    /// Splits into `(hi, lo)` `i64` halves matching the Myrmic Wasm ABI.
+    pub func to_parts(self: Self) -> (i64, i64) {
+        (transmute::<u64, i64>(self.hi), transmute::<u64, i64>(self.lo))
+    }
+
+    pub func is_nil(self: Self) -> Bool {
+        self.hi == 0 && self.lo == 0
+    }
+
+    /// Reads 16 big-endian UUID bytes from a fixed 16-byte array.
+    pub func from_array(bytes: M::&[u8; 16]) -> Self {
+        local slice = bytes.subslice(0, 16);
+        Self{ hi: read_be_u64(slice, 0), lo: read_be_u64(slice, 8) }
+    }
+
+    /// Reads 16 big-endian UUID bytes from `bytes`.
+    pub func from_bytes(bytes: M::&[u8]) -> Result<Self> {
+        if (bytes.len() < 16) { return Result::err(Status::EINVAL, Self::NIL) };
+        Result::ok(Self{ hi: read_be_u64(bytes, 0), lo: read_be_u64(bytes, 8) })
+    }
+
+    /// Writes 16 big-endian UUID bytes into `dst`.
+    pub func write_bytes(self: Self, dst: M::*[u8]) -> Status {
+        if (dst.len() < 16) { return Status::ENOMEM };
+        write_be_u64(dst, 0, self.hi);
+        write_be_u64(dst, 8, self.lo);
+        Status::SUCCESS
+    }
+
+    /// Encodes `Sri` in Myrmic's compact Postcard binary representation:
+    /// `uuid::Uuid`'s non-human-readable serde impl emits a 16-byte `bytes`
+    /// field (`0x10` length prefix + 16 big-endian UUID bytes = 17 bytes).
+    pub func encode(self: Self, enc: Encoder) -> Encoder {
+        local e = enc.write_u8(16);
+        local e2 = write_be_u64_enc(e, self.hi);
+        write_be_u64_enc(e2, self.lo)
+    }
+
+    /// Decodes a Postcard binary `Sri` (`0x10` + 16 bytes).
+    pub func decode(dec: Decoder) -> Decoded<Self> {
+        local raw_bytes = dec.read_bytes();
+        if (raw_bytes.is_err() || raw_bytes.value.len() != 16) {
+            return Decoded{
+                status: Status::ERR_SERIALISATION,
+                next: dec,
+                value: Self::NIL,
+            }
+        }
+        local parsed = Self::from_bytes(raw_bytes.value);
+        if (parsed.is_err()) {
+            return Decoded{
+                status: Status::ERR_SERIALISATION,
+                next: dec,
+                value: Self::NIL,
+            }
+        }
+        Decoded{
+            status: Status::SUCCESS,
+            next: raw_bytes.next,
+            value: parsed.unwrap(),
+        }
+    }
+
+    /// Formats `self` as lowercase hyphenated UUID text (36 ASCII bytes) into `dst`.
+    pub func format_uuid(self: Self, dst: M::*[u8]) -> Result<M::&[u8]> {
+        if (dst.len() < Self::UUID_STR_LEN) {
+            return Result::err(Status::ENOMEM, "")
+        }
+        // Bytes 0..4 (8 hex chars)
+        write_hex_u64(dst, 0, self.hi >> 32, 8);
+        dst[8] = '-';
+        // Bytes 4..6 (4 hex chars)
+        write_hex_u64(dst, 9, (self.hi >> 16) & 0xFFFF, 4);
+        dst[13] = '-';
+        // Bytes 6..8 (4 hex chars)
+        write_hex_u64(dst, 14, self.hi & 0xFFFF, 4);
+        dst[18] = '-';
+        // Bytes 8..10 (4 hex chars)
+        write_hex_u64(dst, 19, self.lo >> 48, 4);
+        dst[23] = '-';
+        // Bytes 10..16 (12 hex chars)
+        write_hex_u64(dst, 24, self.lo & 0xFFFF_FFFF_FFFF, 12);
+        Result::ok(dst.subslice(0, Self::UUID_STR_LEN))
+    }
+}
+
+impl Eq for Sri;
+
+/// Per-invocation context passed to every Myrmic cell handler.
+///
+/// Flattens directly to `(id_hi: i64, id_lo: i64, sender_hi: i64, sender_lo: i64)`
+/// in the Wasm export signature, so handlers can accept `meta: Metadata` directly.
+pub struct Metadata(pub id: Sri, pub sender: Sri);
+
+impl Metadata {
+    /// Recombines the four `i64` identity halves passed by the host runtime.
+    pub func from_parts(
+        id_hi: i64,
+        id_lo: i64,
+        sender_hi: i64,
+        sender_lo: i64,
+    ) -> Self {
+        Self{
+            id: Sri::from_parts(id_hi, id_lo),
+            sender: Sri::from_parts(sender_hi, sender_lo),
+        }
+    }
+}
+
+/// Reports `message` to the host error queue, logs it at error level, and
+/// returns `HandlerResult::Err` (`-1`) — matching the failure path generated by
+/// Rust's `#[myrmic_sdk::cmd]` / `#[myrmic_sdk::init]` macros.
+pub func fail(message: M::&[u8]) -> HandlerResult {
+    _ = host::error::report_error(message);
+    _ = host::logging::log_host(message, LogLevel::Error);
+    HandlerResult::Err
+}
+
+func hex_nibble(n: u32) -> u8 {
+    if (n < 10) {
+        transmute::<u32, u8>('0' + n)
+    } else {
+        transmute::<u32, u8>('a' + (n - 10))
+    }
+}
+
+func write_hex_u64(dst: M::*[u8], offset: u32, value: u64, digits: u32) {
+    loop (i: u32 = 0) {
+        if (i == digits) { break };
+        local shift = u64_extend_u32((digits - 1 - i) * 4);
+        local nib = transmute::<i32, u32>(
+            i32_wrap_i64(transmute::<u64, i64>((value >> shift) & 0xF)),
+        );
+        dst[offset + i] = hex_nibble(nib);
+        continue i + 1;
+    }
+}
+
+func read_be_u64(bytes: M::&[u8], offset: u32) -> u64 {
+    loop (i: u32 = 0, acc: u64 = 0) {
+        if (i == 8) { break acc };
+        local b = u64_extend_u32(transmute::<u8, u32>(bytes[offset + i]));
+        continue (i + 1, (acc << 8) | b);
+    }
+}
+
+func write_be_u64(dst: M::*[u8], offset: u32, value: u64) {
+    loop (i: u32 = 0) {
+        if (i == 8) { break };
+        local shift = u64_extend_u32((7 - i) * 8);
+        dst[offset + i] = transmute::<i32, u8>(
+            i32_wrap_i64(transmute::<u64, i64>((value >> shift) & 0xFF)),
+        );
+        continue i + 1;
+    }
+}
+
+func write_be_u64_enc(enc: Encoder, value: u64) -> Encoder {
+    loop (i: u32 = 0, cur = enc) {
+        if (i == 8) { break cur };
+        local shift = u64_extend_u32((7 - i) * 8);
+        local byte = transmute::<i32, u8>(
+            i32_wrap_i64(transmute::<u64, i64>((value >> shift) & 0xFF)),
+        );
+        continue (i + 1, cur.write_u8(byte));
+    }
+}

@@ -1,0 +1,93 @@
+// Strict dotted-decimal IPv4 parsing, without allocation or a runtime.
+#[memory_limits{ min_pages: 1 }]
+memory heap: u32;
+#[memory_limits{ min_pages: 1 }]
+memory wide: u64;
+
+struct Parsed<M: Memory>(ok: Bool, address: u32, error_at: M::Size);
+
+func failure<M: Memory>(at: M::Size) -> Parsed<M> {
+    Parsed(False, 0, at)
+}
+
+func parse<M: Memory>(text: M::&[u8]) -> Parsed<M> {
+    loop (at: M::Size = 0, part: u32 = 0, address: u32 = 0) {
+        local start = at;
+        local (end, octet) = loop (at = at, octet: u32 = 0) {
+            if (at == text.len()) { break (at, octet) };
+            local byte = text[at];
+            if (byte == '.') { break (at, octet) };
+            if (byte < '0' || byte > '9') { return failure(at) };
+            if (at - start == 3) { return failure(at) };
+            if (at > start && text[start] == '0') { return failure(at) };
+            local digit: u32 = transmute(byte - '0');
+            local octet = octet * 10 + digit;
+            if (octet > 255) { return failure(at) };
+            (at + 1, octet)
+        };
+        if (end == start) { return failure(end) };
+        local address = (address << 8) | octet;
+        if (part == 3) {
+            if (end != text.len()) { return failure(end) };
+            break Parsed(True, address, end)
+        }
+        if (end == text.len()) { return failure(end) };
+        (end + 1, part + 1, address)
+    }
+}
+
+// Host-facing ABI: bytes in heap, and a flattened result tuple.
+func parse_bytes(address: u32, length: u32) -> (Bool, u32, u32) {
+    local text: heap::&[u8] = transmute(address, length);
+    local Parsed(ok, address, error_at) = parse(text);
+    (ok, address, error_at)
+}
+
+func parse_bytes64(address: u64, length: u64) -> (Bool, u32, u64) {
+    local text: wide::&[u8] = transmute(address, length);
+    local Parsed(ok, address, error_at) = parse(text);
+    (ok, address, error_at)
+}
+
+// A caller-owned buffer avoids choosing an allocator or owning string type.
+func format<M: Memory>(address: u32, output: M::*[u8; 15]) -> M::&[u8] {
+    local count = loop (part: u32 = 0, count: M::Size = 0) {
+        if (part == 4) { break count };
+        local octet = (address >> ((3 - part) * 8)) & 255;
+        local mut count = count;
+        if (part != 0) {
+            output[count] = '.';
+            count = count + 1;
+        }
+        if (octet >= 100) {
+            output[count] = transmute::<u32, u8>(octet / 100 + '0');
+            count = count + 1;
+        }
+        if (octet >= 10) {
+            output[count] = transmute::<u32, u8>((octet / 10) % 10 + '0');
+            count = count + 1;
+        }
+        output[count] = transmute::<u32, u8>(octet % 10 + '0');
+        (part + 1, count + 1)
+    };
+    slice_from_parts(output.as_ref(), count)
+}
+
+func format_bytes(value: u32, address: u32) -> u32 {
+    local output: heap::*[u8; 15] = transmute(address);
+    format(value, output).len()
+}
+
+func format_bytes64(value: u32, address: u64) -> u64 {
+    local output: wide::*[u8; 15] = transmute(address);
+    format(value, output).len()
+}
+
+export {
+    parse_bytes,
+    parse_bytes64,
+    format_bytes,
+    format_bytes64,
+    heap as "memory",
+    wide as "memory64",
+}

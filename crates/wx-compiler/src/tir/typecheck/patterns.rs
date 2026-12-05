@@ -30,15 +30,18 @@ use super::{BodyBuilder, Integer, ValuePath};
 use crate::ast::{self, Keyword, Spanned};
 use crate::diagnostics::{DiagnosticCode, SourceSpan, TextSpan};
 use crate::tir::body::{ExprKind, LocalIdx, PatIdx, PatternKind};
+use crate::tir::clauses::AssumptionEnvIdx;
 use crate::tir::decls::{
-	BindingTarget, DeclKind, EnumIdx, FieldIdx, FieldOwner, TraitIdx,
+	BindingTarget, DeclKind, EnumIdx, FieldIdx, FieldOwner, Tier, TraitIdx,
 };
 use crate::tir::imports::report_private_identifier;
-use crate::tir::literals::{CharLiteralError, parse_char_literal};
+use crate::tir::literals::{
+	ExactValue, RepresentMiss, Represented, parse_char_literal,
+};
 use crate::tir::resolutions::{Definition, Reference, Site};
 use crate::tir::signatures::Semantics;
 use crate::tir::solver::SolverError;
-use crate::tir::types::{GenericArgs, GenericEnvOwner, Type, TypeIndex};
+use crate::tir::types::{GenericArgs, GenericFrameOwner, Type, TypeIndex};
 use crate::vfs::FileId;
 
 /// Validate a positional pattern list and return the element range covered by
@@ -346,7 +349,7 @@ impl BodyBuilder<'_, '_> {
 			.expect("the core must declare the `Eq` trait");
 		match self.sema.find_trait_impl_query(
 			self.builder.strings,
-			self.scope.assumption_env,
+			self.assumption_env,
 			normalized,
 			trait_index,
 		) {
@@ -1107,7 +1110,8 @@ impl BodyBuilder<'_, '_> {
 						Some(key),
 					));
 				}
-				return self.pattern_enum(enum_index, segment, span, expected);
+				return self
+					.pattern_enum(enum_index, path, segment, span, expected);
 			}
 			let DeclKind::Struct(struct_index) = kind else {
 				self.report_not_a_struct(&format!("a {}", kind.noun()), span);
@@ -1122,13 +1126,25 @@ impl BodyBuilder<'_, '_> {
 				self.sema.diagnostics.push(diagnostic);
 			}
 			let params =
-				self.sema.structs[usize::from(struct_index)].type_params;
-			let count = self.sema.generic_envs.param_names(params).len();
-			let mut written = vec![TypeIndex::INFER; count].into_boxed_slice();
+				self.sema.structs[usize::from(struct_index)].generic_params;
+			let own = self
+				.sema
+				.generic_frames
+				.own_frame(params, GenericFrameOwner::Struct(struct_index));
+			let pkg_args = self.sema.compose_path_package_args(
+				self.scope.namespace,
+				path,
+				Tier::Value,
+				self.sema.decls.package_id(key),
+			);
+			let own_len = self.sema.generic_frames.params(own).len();
+			let mut written = vec![TypeIndex::INFER; pkg_args.len() + own_len]
+				.into_boxed_slice();
+			written[..pkg_args.len()].copy_from_slice(&pkg_args);
 			self.write_type_args(
 				segment,
-				params,
-				GenericEnvOwner::Struct(struct_index),
+				own,
+				GenericFrameOwner::Struct(struct_index),
 				&mut written,
 			);
 			(struct_index, written)
@@ -1169,6 +1185,7 @@ impl BodyBuilder<'_, '_> {
 	fn pattern_enum(
 		&mut self,
 		enum_index: EnumIdx,
+		path: &[ast::PathSegment],
 		segment: &ast::PathSegment,
 		span: TextSpan,
 		expected: TypeIndex,
@@ -1214,7 +1231,18 @@ impl BodyBuilder<'_, '_> {
 					)),
 			);
 		}
-		let named = self.sema.types.intern(Type::Enum { enum_index });
+		let pkg_id = self
+			.sema
+			.decls
+			.package_id(self.sema.decls.enums[usize::from(enum_index)].loc);
+		let pkg_frame = self.sema.package_frame(pkg_id);
+		let pkg_args = self.sema.compose_path_package_args(
+			self.scope.namespace,
+			path,
+			Tier::Value,
+			pkg_id,
+		);
+		let named = self.sema.types.intern_enum(enum_index, &pkg_args);
 		let ty = if expected == TypeIndex::ERROR {
 			TypeIndex::ERROR
 		} else {
@@ -1233,6 +1261,14 @@ impl BodyBuilder<'_, '_> {
 			.types
 			.list(self.sema.enums[usize::from(enum_index)].field_types)
 			.to_vec();
+		let types = if pkg_args.is_empty() {
+			types
+		} else {
+			types
+				.into_iter()
+				.map(|t| self.sema.substitute_type(t, pkg_frame, &pkg_args))
+				.collect()
+		};
 		Some((owner, ty, types))
 	}
 
@@ -1281,38 +1317,28 @@ impl BodyBuilder<'_, '_> {
 							)
 						}
 						Some(_) => {
-							let diagnostic = self.sema.report_out_of_range(
-								self.builder.strings,
-								format_args!("literal {value:?}"),
-								expected,
-								SourceSpan::new(self.scope.file_id, span),
-							);
+							let Err(RepresentMiss::Report(diagnostic)) =
+								self.sema.check_representable(
+									self.builder.strings,
+									AssumptionEnvIdx::ROOT,
+									expected,
+									ExactValue::Char(value),
+									Represented::Unnamed,
+									SourceSpan::new(self.scope.file_id, span),
+								)
+							else {
+								unreachable!(
+									"an integer type holds a character or reports it"
+								)
+							};
 							self.sema.diagnostics.push(diagnostic);
 							self.error_pattern(span, expected)
 						}
 					},
 					Err(error) => {
-						let message = match error {
-							CharLiteralError::Empty => {
-								"empty character literal"
-							}
-							CharLiteralError::TooLong => {
-								"character literal may only contain one \
-								 codepoint"
-							}
-						};
-						self.sema.diagnostics.push(
-							Diagnostic::error()
-								.with_code(
-									DiagnosticCode::InvalidCharacterLiteral
-										.code(),
-								)
-								.with_message(message)
-								.with_label(Label::primary(
-									self.scope.file_id,
-									span,
-								)),
-						);
+						self.sema.diagnostics.push(error.diagnostic(
+							SourceSpan::new(self.scope.file_id, span),
+						));
 						self.error_pattern(span, expected)
 					}
 				}
@@ -1357,13 +1383,15 @@ impl BodyBuilder<'_, '_> {
 		} else {
 			i128::from(magnitude)
 		};
-		if !integer.contains(value) {
-			let diagnostic = self.sema.report_out_of_range(
+		if let Err(RepresentMiss::Report(diagnostic)) =
+			self.sema.check_representable(
 				self.builder.strings,
-				format_args!("literal `{value}`"),
+				AssumptionEnvIdx::ROOT,
 				expected,
+				ExactValue::Integer(value),
+				Represented::Unnamed,
 				SourceSpan::new(self.scope.file_id, span),
-			);
+			) {
 			self.sema.diagnostics.push(diagnostic);
 			return self.error_pattern(span, expected);
 		}
@@ -1430,15 +1458,44 @@ impl BodyBuilder<'_, '_> {
 				match kind {
 					DeclKind::Const(constant)
 					| DeclKind::EnumVariant(constant) => {
-						let signature =
-							&self.sema.constants[usize::from(constant)];
-						let ty = signature.ty;
-						let env =
-							self.sema.assumption_envs.of_frame(signature.env);
-						let ty = self.context().normalized_in(ty, env);
+						let target_pkg = self.sema.decls.package_id(key);
+						let pkg_args = self.sema.compose_path_package_args(
+							self.scope.namespace,
+							segments,
+							Tier::Value,
+							target_pkg,
+						);
+						let (ty, generic_params) = {
+							let signature =
+								&self.sema.constants[usize::from(constant)];
+							(signature.ty, signature.generic_params)
+						};
+						let (ty, type_args) = if pkg_args.is_empty() {
+							let env = self
+								.sema
+								.assumption_envs
+								.normalized(generic_params);
+							let ty = self.context().normalized_in(ty, env);
+							(ty, GenericArgs::EMPTY)
+						} else {
+							let ty = self.sema.types.substitute(
+								ty,
+								crate::tir::types::Substitution {
+									frames: &self.sema.generic_frames,
+									frame: generic_params,
+									args: &pkg_args,
+								},
+							);
+							let ty = self.context().normalized(ty);
+							let type_args = self
+								.sema
+								.generic_args
+								.push(pkg_args.iter().map(|&arg| (arg, span)));
+							(ty, type_args)
+						};
 						let kind = PatternKind::Constant {
 							constant,
-							type_args: GenericArgs::EMPTY,
+							type_args,
 						};
 						Some((kind, ty))
 					}

@@ -10,30 +10,33 @@
 //! providers. Structural substitution remains independent in `types.rs`.
 
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 
 use crate::ast::{Ownership, StringInterner};
 #[cfg(test)]
 use crate::diagnostics::SourceSpan;
 
-use super::bounds::{
-	AssumptionEnvIdx, BindingRef, BoundClauses, BoundId, Clause, Readiness,
-	SelfSubstitution, known_distinct,
+use super::clauses::{
+	AssumptionEnvIdx, BindingRef, Clause, PublishedClauses, Readiness,
+	SelfSubstitution, SourceClauseId, known_distinct,
 };
 use super::decls::{
-	AssocTypeIdx, ConstIdx, MemberKind, TraitIdx, TraitImplIdx,
+	AliasIdx, ConstIdx, Declarations, Declared, MemberKind, TraitIdx,
+	TraitImplIdx,
 };
 use super::eval::{
-	Allocation, ConstValue, ConstValueState, Instance, ResolvedConstant,
-	StaticInstance,
+	Allocation, ConstValue, ConstValueState, GlobalInstance, Instance,
+	ResolvedConstant, StaticInstance,
 };
+use super::finiteness::{FiniteType, Finiteness};
 use super::impls::ImplTarget;
 use super::layout::Layouts;
 use super::literals::UntypedValue;
 use super::members::{TraitImplLookup, TraitMemberSelection};
 use super::signatures::Semantics;
 use super::types::{
-	GenericEnvArena, GenericEnvIdx, ImplArgs, ImplKind, Substitution, Type,
-	TypeIndex, TypeInterner, TypeList,
+	GenericFrameArena, GenericFrameIdx, ImplArgs, ImplKind, Projection,
+	Substitution, Type, TypeIndex, TypeInterner, TypeList,
 };
 
 /// Why the solver (normalization and impl selection, which are one recursive
@@ -83,13 +86,22 @@ impl Subjects {
 	fn stated(
 		self,
 		types: &mut TypeInterner,
-		(envs, env, args): (&GenericEnvArena, GenericEnvIdx, &[TypeIndex]),
+		(envs, frame, args): (
+			&GenericFrameArena,
+			GenericFrameIdx,
+			&[TypeIndex],
+		),
 		ty: TypeIndex,
 	) -> TypeIndex {
 		match self {
-			Subjects::All => {
-				types.substitute(ty, Substitution { envs, env, args })
-			}
+			Subjects::All => types.substitute(
+				ty,
+				Substitution {
+					frames: envs,
+					frame,
+					args,
+				},
+			),
 			Subjects::Rooted { root, subject } => {
 				rebase(types, ty, root, subject)
 			}
@@ -108,7 +120,7 @@ pub(super) enum UnsatisfiedClause {
 		subject: TypeIndex,
 		reduced: TypeIndex,
 		trait_index: TraitIdx,
-		source: BoundId,
+		source: SourceClauseId,
 	},
 	/// `subject`'s value of the trait constant `constant` is not representable
 	/// as `ty`, which the entry `source` requires: `value` is it, or `None`
@@ -142,6 +154,127 @@ impl UnsatisfiedClause {
 			| UnsatisfiedClause::Equality { written, .. }
 			| UnsatisfiedClause::Representable { written, .. } => written,
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::diagnostics::Diagnostics;
+	use crate::{symbols, vfs};
+
+	#[test]
+	fn normalization_copies_lists_only_after_a_change() {
+		let source = vfs::VirtualFileSource::new(
+			[
+				("/app/wx.json", r#"{ "entry": "main.wx" }"#),
+				(
+					"/app/main.wx",
+					"const FOUR: u32 = 2 + 2; const FIVE: u32 = 2 + 3;",
+				),
+			]
+			.into_iter()
+			.map(|(path, source)| {
+				(vfs::AbsolutePath::new(path), source.to_owned())
+			})
+			.collect(),
+		);
+		let mut strings = symbols::Keyword::create_interner();
+		let unit = vfs::open_manifest(
+			vfs::AbsolutePath::new("/app"),
+			&source,
+			&mut strings,
+		)
+		.unwrap();
+		let mut sema = crate::tir::check(&unit, &mut strings);
+		assert!(!sema.diagnostics().has_errors());
+		let mut named = |name| {
+			let index = sema
+				.decls
+				.constants
+				.iter()
+				.position(|decl| {
+					strings.resolve(sema.decls.item(decl.loc).name.inner)
+						== Some(name)
+				})
+				.unwrap();
+			sema.types
+				.intern_const_ref(ConstIdx::new(index as u32), &[])
+		};
+		let four = named("FOUR");
+		let five = named("FIVE");
+		let cases: &[&[TypeIndex]] = &[
+			&[TypeIndex::U32, four, TypeIndex::BOOL],
+			&[TypeIndex::U32, TypeIndex::BOOL, four],
+			&[
+				TypeIndex::U32,
+				four,
+				TypeIndex::BOOL,
+				five,
+				TypeIndex::CHAR,
+				TypeIndex::U8,
+			],
+		];
+		for &original in cases {
+			let list = sema.types.push_list(original);
+			// Named constants stay symbolic without VALUES; no copy is needed.
+			assert_eq!(
+				sema.normalize_list(
+					&strings,
+					AssumptionEnvIdx::ROOT,
+					list,
+					NormalizationDepth::Deep,
+					RewriteMode::Types,
+				),
+				Ok(None)
+			);
+			let actual = sema
+				.normalize_list(
+					&strings,
+					AssumptionEnvIdx::ROOT,
+					list,
+					NormalizationDepth::Deep,
+					RewriteMode::TypesAndValues,
+				)
+				.unwrap()
+				.expect("a named constant changed");
+			let expected: SmallVec<[TypeIndex; 4]> = original
+				.iter()
+				.map(|&ty| {
+					if ty == four {
+						sema.types.intern(Type::Value { bits: 4 })
+					} else if ty == five {
+						sema.types.intern(Type::Value { bits: 5 })
+					} else {
+						ty
+					}
+				})
+				.collect();
+			assert_eq!(actual, expected);
+			assert_eq!(actual.spilled(), original.len() > 4);
+		}
+
+		// Normalizing the nested tuple stores a new list before the outer
+		// list is copied. Its unchanged prefix/suffix must still be read from
+		// the original run, not from a slice held across recursive mutation.
+		let nested = sema.types.intern_tuple(&[four, five]);
+		let list =
+			sema.types
+				.push_list(&[TypeIndex::U8, nested, TypeIndex::U32]);
+		let actual = sema
+			.normalize_list(
+				&strings,
+				AssumptionEnvIdx::ROOT,
+				list,
+				NormalizationDepth::Deep,
+				RewriteMode::TypesAndValues,
+			)
+			.unwrap()
+			.unwrap();
+		let four = sema.types.intern(Type::Value { bits: 4 });
+		let five = sema.types.intern(Type::Value { bits: 5 });
+		let nested = sema.types.intern_tuple(&[four, five]);
+		assert_eq!(&actual[..], &[TypeIndex::U8, nested, TypeIndex::U32]);
 	}
 }
 
@@ -180,9 +313,9 @@ fn is_path_over(
 		if ty == root {
 			return true;
 		}
-		match *types.resolve(ty) {
-			Type::TypeProjection { base, .. } => ty = base,
-			_ => return false,
+		match types.projection(ty) {
+			Some(Projection { base, .. }) => ty = base,
+			None => return false,
 		}
 	}
 }
@@ -197,25 +330,21 @@ fn rebase(
 	if ty == root {
 		return onto;
 	}
-	let Type::TypeProjection {
+	let Some(Projection {
+		declaration: assoc_type_index,
 		base,
-		trait_index,
-		assoc_type_index,
-	} = *types.resolve(ty)
+	}) = types.projection(ty)
 	else {
 		unreachable!("a clause's subject is a projection path over its root")
 	};
 	let base = rebase(types, base, root, onto);
-	types.intern(Type::TypeProjection {
-		base,
-		trait_index,
-		assoc_type_index,
-	})
+	types.intern_projection(assoc_type_index, base)
 }
 
 /// Whether a projection anywhere in `ty` passes through a membership in
 /// `failed`, so whatever `ty` reduces to derives from that failure.
 fn reads_failed(
+	decls: &Declarations,
 	types: &TypeInterner,
 	ty: TypeIndex,
 	failed: &[(TypeIndex, TraitIdx)],
@@ -223,11 +352,12 @@ fn reads_failed(
 	if !types.has_projection(ty) {
 		return false;
 	}
-	let reads = |ty| reads_failed(types, ty, failed);
+	let reads = |ty| reads_failed(decls, types, ty, failed);
+	if let Some(Projection { declaration, base }) = types.projection(ty) {
+		return failed.contains(&(base, decls.alias_trait(declaration)))
+			|| reads(base);
+	}
 	match *types.resolve(ty) {
-		Type::TypeProjection {
-			base, trait_index, ..
-		} => failed.contains(&(base, trait_index)) || reads(base),
 		Type::Tuple { elements: list }
 		| Type::Struct {
 			type_args: list, ..
@@ -261,7 +391,7 @@ pub(super) struct ProjectionCycle {
 	pub(super) owner: Option<Definition>,
 	/// For a loop an impl's requirements own: the bound being proved when it
 	/// closed, where the impl's check reports it.
-	pub(super) bound: Option<BoundId>,
+	pub(super) bound: Option<SourceClauseId>,
 }
 
 /// A definition the solver judges once, in its own scope, and which owns the
@@ -306,7 +436,7 @@ impl Definition {
 #[cfg_attr(any(debug_assertions, test), derive(Debug))]
 pub(super) struct ImplMember {
 	pub(super) impl_index: TraitImplIdx,
-	pub(super) declaration: AssocTypeIdx,
+	pub(super) declaration: AliasIdx,
 }
 
 impl ImplMember {
@@ -345,6 +475,10 @@ pub(super) enum Verdict {
 	/// The definition requires itself through definitions only, and owns the
 	/// loop. Its check reports it.
 	Cyclic(Box<ProjectionCycle>),
+	/// A member's value normalizes but stores itself directly, through a
+	/// projection the member picks. The member owns this; finiteness
+	/// reported it where the cycle closed (`finiteness.rs`).
+	Infinite,
 }
 
 /// What the facts in scope establish for a trait requirement, without impl
@@ -405,7 +539,7 @@ pub(super) enum SolverFrame {
 	/// judgement's own, as for a member.
 	Requirements {
 		impl_kind: ImplKind,
-		bound: Option<BoundId>,
+		bound: Option<SourceClauseId>,
 		outer_budget: usize,
 	},
 	/// A constant being checked or evaluated (`Semantics::const_value`),
@@ -461,11 +595,60 @@ pub(super) struct SolverState {
 	pub(super) recursion_budget: usize,
 	/// Roll back an assumed equality chain that made no finite progress.
 	pub(super) blocked_at: Option<usize>,
-	/// The outermost frame the innermost request's answer read so far (a
-	/// cycle, a re-entered judgement or a rollback), `usize::MAX` when none.
-	/// An answer that read no frame below its own request is a function of its
-	/// `Normalization` alone.
-	pub(super) lowest_frame_read: usize,
+	/// What the innermost request's answer depends on so far.
+	pub(super) dependence: Dependence,
+}
+
+impl SolverState {
+	/// The answer in flight read the frame at `at`, open now.
+	pub(super) fn read_frame(&mut self, at: usize) {
+		self.dependence = self.dependence.join(Dependence {
+			lowest_frame: Some(at),
+			unanswered: false,
+		});
+	}
+}
+
+/// What an answer depends on besides its `Normalization`.
+#[derive(Clone, Copy)]
+pub(super) struct Dependence {
+	/// The outermost open frame it read: a cycle, a re-entered judgement or a
+	/// rollback. It holds only while that frame is open.
+	lowest_frame: Option<usize>,
+	/// It is built on a step that left no answer: a normalization not stored,
+	/// or a judgement whose verdict was dropped. Asked again, that step runs
+	/// again and may meet a frame open then.
+	unanswered: bool,
+}
+
+impl Dependence {
+	/// A function of its request alone.
+	const NONE: Self = Self {
+		lowest_frame: None,
+		unanswered: false,
+	};
+
+	fn join(self, other: Self) -> Self {
+		Self {
+			lowest_frame: match (self.lowest_frame, other.lowest_frame) {
+				(Some(a), Some(b)) => Some(a.min(b)),
+				(a, b) => a.or(b),
+			},
+			unanswered: self.unanswered || other.unanswered,
+		}
+	}
+
+	/// Whether the answer of a request opened at `frame` reads no frame
+	/// below its own, so it holds once that request is done.
+	fn holds_after(self, frame: usize) -> bool {
+		self.lowest_frame.is_none_or(|lowest| lowest >= frame)
+	}
+
+	/// Whether it also repeats no unanswered step, so asking again could
+	/// meet no frame open then: it may be read at any depth.
+	fn is_final_after(self, frame: usize) -> bool {
+		!self.unanswered && self.holds_after(frame)
+	}
 }
 
 /// The engine that normalizes types and selects impls, with everything it
@@ -476,18 +659,18 @@ pub(super) struct Solver {
 	/// configuration, not state; only tests change it.
 	pub(super) recursion_limit: usize,
 	pub(super) state: SolverState,
-	/// Only `Ok` answers are stored. `Pending` means a fact is not final yet,
+	/// Each request's final answer. `Pending` means a fact is not final yet,
 	/// and `Poisoned` is not a permanent verdict (a budget overflow can be
-	/// retried), so neither is remembered. Every
-	/// stored answer was final when computed, so no "facts are final" switch is
-	/// needed.
-	pub(super) normalized: FxHashMap<Normalization, TypeIndex>,
+	/// retried), so neither is remembered. Every stored answer was final when
+	/// computed, so no "facts are final" switch is needed.
+	pub(super) normalized: FxHashMap<Normalization, Normalized>,
 	/// The verdict on each definition asked about; absent is `Unchecked`. A
 	/// definition is `InProgress` exactly while its judgement's frame
 	/// (`SolverFrame::Judgement`, `SolverFrame::Requirements`) is on the stack.
 	pub(super) verdicts: FxHashMap<Definition, Verdict>,
 	/// Every aggregate layout asked for, by its concrete type.
 	pub(super) layouts: Layouts,
+	pub(super) finiteness: Finiteness,
 	/// Each constant's value query state, by `ConstIdx` (`eval.rs`); for one
 	/// with parameters, its check's only.
 	pub(super) const_values: Vec<ConstValueState>,
@@ -499,10 +682,14 @@ pub(super) struct Solver {
 	/// The value of each piece of a function's static data evaluated, per
 	/// instance; `None` once its failure is reported (`static_value`).
 	pub(super) static_values: FxHashMap<StaticInstance, Option<ConstValue>>,
+	/// The evaluated initializer of each global in a parameterized package,
+	/// per package instance; `None` once its failure is reported.
+	pub(super) global_instance_values:
+		FxHashMap<GlobalInstance, Option<ConstValue>>,
 }
 
 impl Solver {
-	pub(super) fn new(constant_count: usize) -> Self {
+	pub(super) fn new(constant_count: usize, struct_count: usize) -> Self {
 		let recursion_limit = 128;
 		Self {
 			recursion_limit,
@@ -510,16 +697,29 @@ impl Solver {
 				frames: Vec::new(),
 				recursion_budget: recursion_limit,
 				blocked_at: None,
-				lowest_frame_read: usize::MAX,
+				dependence: Dependence::NONE,
 			},
 			normalized: FxHashMap::default(),
 			verdicts: FxHashMap::default(),
 			layouts: Layouts::default(),
+			finiteness: Finiteness::new(struct_count),
 			const_values: vec![ConstValueState::Unchecked; constant_count],
 			instance_values: FxHashMap::default(),
 			allocations: Vec::new(),
 			static_values: FxHashMap::default(),
+			global_instance_values: FxHashMap::default(),
 		}
+	}
+
+	/// Forgets `definition`'s judgement, cut short without a verdict; it is
+	/// judged again when asked, so the answer in flight is built on a step
+	/// that left no answer.
+	fn drop_verdict(&mut self, definition: Definition) {
+		self.verdicts.remove(&definition);
+		self.state.dependence = self.state.dependence.join(Dependence {
+			lowest_frame: None,
+			unanswered: true,
+		});
 	}
 
 	pub(super) fn verdict(&self, definition: Definition) -> &Verdict {
@@ -559,7 +759,10 @@ impl Semantics {
 				return self.reenter_judgement(member, requested_by);
 			}
 			Verdict::Resolved => return self.impl_member_value(member),
-			Verdict::Poisoned | Verdict::Overflowed | Verdict::Cyclic(_) => {
+			Verdict::Poisoned
+			| Verdict::Overflowed
+			| Verdict::Cyclic(_)
+			| Verdict::Infinite => {
 				return Err(SolverError::Poisoned);
 			}
 		}
@@ -575,10 +778,13 @@ impl Semantics {
 			}
 			Err(error) => return Err(error),
 		};
-		let scope = self.trait_impls[usize::from(member.impl_index)]
+		let impl_frame = self.trait_impls[usize::from(member.impl_index)]
 			.as_ref()
 			.expect("a member with a value has a resolved impl header")
-			.type_params;
+			.generic_params;
+		// Before the judgement starts: normalizing the impl's env is not part
+		// of judging this value.
+		let normalized_env = self.normalize_env(strings, impl_frame);
 		self.solver
 			.verdicts
 			.insert(Definition::Member(member), Verdict::InProgress);
@@ -593,10 +799,10 @@ impl Semantics {
 		});
 		let result = self.normalize(
 			strings,
-			self.assumption_envs.of_frame(scope),
+			normalized_env,
 			value,
 			NormalizationDepth::Deep,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		);
 		let Some(SolverFrame::Judgement { outer_budget, .. }) =
 			self.solver.state.frames.pop()
@@ -612,7 +818,7 @@ impl Semantics {
 			.blocked_at
 			.is_some_and(|blocked| blocked < index)
 		{
-			self.solver.verdicts.remove(&Definition::Member(member));
+			self.solver.drop_verdict(Definition::Member(member));
 			return Ok(value);
 		}
 		let (verdict, answer) = match result {
@@ -645,7 +851,31 @@ impl Semantics {
 		self.solver
 			.verdicts
 			.insert(Definition::Member(member), verdict);
-		answer
+		answer?;
+		// Judged with the verdict already `Resolved`: an instance walk that
+		// normalizes through this member again reads its value, and finiteness
+		// sees the repeat on its own stack.
+		match self.type_is_finite(strings, normalized_env, value) {
+			Ok(true) => Ok(value),
+			Ok(false) => {
+				self.solver
+					.verdicts
+					.insert(Definition::Member(member), Verdict::Infinite);
+				Err(SolverError::Poisoned)
+			}
+			// Reached through normalization from an owner in progress, which
+			// owns that loop; the value itself is meaningful.
+			Err(SolverError::Poisoned) => Ok(value),
+			Err(SolverError::Pending) => {
+				self.solver
+					.verdicts
+					.insert(Definition::Member(member), Verdict::Unchecked);
+				Err(SolverError::Pending)
+			}
+			Err(SolverError::Overflow | SolverError::Cycle(_)) => {
+				unreachable!("finiteness answers only `Pending` or `Poisoned`")
+			}
+		}
 	}
 
 	/// `member` was reached again while its judgement is on the stack. An
@@ -668,8 +898,7 @@ impl Semantics {
 				matches!(frame, SolverFrame::Judgement { member: judged, .. } if *judged == member)
 			})
 			.expect("an in-progress judgement is on the stack");
-		self.solver.state.lowest_frame_read =
-			self.solver.state.lowest_frame_read.min(start);
+		self.solver.state.read_frame(start);
 		let loop_frames = &self.solver.state.frames[start..];
 		if loop_frames
 			.iter()
@@ -743,7 +972,7 @@ pub(super) struct Normalization {
 	env: AssumptionEnvIdx,
 	pub(super) ty: TypeIndex,
 	depth: NormalizationDepth,
-	facts: RewriteFlags,
+	facts: RewriteMode,
 }
 
 impl Normalization {
@@ -756,7 +985,7 @@ impl Normalization {
 		env: AssumptionEnvIdx,
 		ty: TypeIndex,
 		depth: NormalizationDepth,
-		facts: RewriteFlags,
+		facts: RewriteMode,
 	) -> Self {
 		let env = if types.has_param(ty) {
 			env
@@ -776,6 +1005,20 @@ impl Normalization {
 	}
 }
 
+/// A request's final answer (`Solver::normalized`). `TypeIndex` has no
+/// niche yet, so this is twice its size; once it has one, `Cyclic` takes it.
+#[derive(Clone, Copy)]
+pub(super) enum Normalized {
+	/// Its normal form, read only by a request with nothing in flight: a
+	/// nested one could skip a cycle through a frame open now.
+	Type(TypeIndex),
+	/// It requires itself through projections alone: a loop no definition
+	/// owns, so no verdict holds it. It follows from the request alone, so it
+	/// is read at any depth, and answers `Poisoned`: the request that found it
+	/// reported it.
+	Cyclic,
+}
+
 /// How far into a type a normalization reduces.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum NormalizationDepth {
@@ -785,41 +1028,16 @@ pub(super) enum NormalizationDepth {
 	Deep,
 }
 
-/// The facts that may rewrite a type, each a source of answers of its own.
-/// They are part of a request's identity: the same type under other facts can
-/// mean something else.
+/// Whether normalization also evaluates constant references in types.
+/// Equalities and impl definitions are always applied. Part of a request's
+/// identity: the same type with and without constant evaluation can differ.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct RewriteFlags(u8);
-
-impl std::ops::BitOr for RewriteFlags {
-	type Output = Self;
-
-	fn bitor(self, other: Self) -> Self {
-		self.union(other)
-	}
-}
-
-impl RewriteFlags {
-	/// Equalities written in bounds. Comparing evidence for a trait reads only
-	/// these: it must not select the impl being proved.
-	pub(super) const EQUALITIES: Self = Self(1 << 0);
-	/// The impl's definition, when no equality applies.
-	pub(super) const DEFINITIONS: Self = Self(1 << 1);
-	/// The value of a constant named in a type. Without it a `Const` stays as
-	/// written, whether or not it can be evaluated.
-	pub(super) const VALUES: Self = Self(1 << 2);
-	/// Every source: what a request that is not comparing evidence reads.
-	pub(super) const ALL: Self = Self::EQUALITIES
-		.union(Self::DEFINITIONS)
-		.union(Self::VALUES);
-
-	pub(super) const fn union(self, other: Self) -> Self {
-		Self(self.0 | other.0)
-	}
-
-	pub(super) fn contains(self, other: Self) -> bool {
-		self.0 & other.0 == other.0
-	}
+pub(super) enum RewriteMode {
+	/// Evaluate constant references (`ConstRef` -> `Value`).
+	TypesAndValues,
+	/// Leave constant references as written, whether or not they can be
+	/// evaluated.
+	Types,
 }
 
 /// What the assumptions in scope say a projection equals. Unfinished facts are
@@ -844,13 +1062,12 @@ impl Semantics {
 	/// one is an unfinished fact (`Pending`), never something to construct here.
 	fn assoc_type_value(
 		&self,
-		provider: AssocTypeIdx,
+		provider: AliasIdx,
 	) -> Result<TypeIndex, SolverError> {
-		let Some(signature) = self.assoc_types[usize::from(provider)].as_ref()
-		else {
+		let Some(provider) = self.alias(provider) else {
 			return Err(SolverError::Pending);
 		};
-		match signature.value {
+		match provider.value {
 			Some(TypeIndex::ERROR) => Err(SolverError::Poisoned),
 			Some(value) => Ok(value),
 			None => unreachable!("an impl provider has a value"),
@@ -888,13 +1105,15 @@ impl Semantics {
 					.trait_decl
 					.expect("a selected impl names its trait")
 					.inner;
-				let env = self.traits[usize::from(trait_index)].env;
+				let frame =
+					self.traits[usize::from(trait_index)].generic_params;
+				let args = self.generic_frames.trait_args(frame, target);
 				Ok(self.types.substitute(
 					default,
 					Substitution {
-						envs: &self.generic_envs,
-						env,
-						args: &[target],
+						frames: &self.generic_frames,
+						frame,
+						args: &args,
 					},
 				))
 			}
@@ -906,14 +1125,12 @@ impl Semantics {
 	/// has no value; the later conformance pass owns the missing-member report.
 	fn assoc_type_default(
 		&self,
-		declaration: AssocTypeIdx,
+		declaration: AliasIdx,
 	) -> Result<TypeIndex, SolverError> {
-		let Some(signature) =
-			self.assoc_types[usize::from(declaration)].as_ref()
-		else {
+		let Some(declaration) = self.alias(declaration) else {
 			return Err(SolverError::Pending);
 		};
-		match signature.value {
+		match declaration.value {
 			Some(TypeIndex::ERROR) | None => Err(SolverError::Poisoned),
 			Some(value) => Ok(value),
 		}
@@ -930,7 +1147,7 @@ impl Solver {
 		}) else {
 			return Ok(false);
 		};
-		self.state.lowest_frame_read = self.state.lowest_frame_read.min(start);
+		self.state.read_frame(start);
 		let loop_frames = &self.state.frames[start..];
 		if loop_frames
 			.iter()
@@ -981,7 +1198,7 @@ impl Solver {
 				matches!(frame, SolverFrame::Requirements { impl_kind: judged, .. } if *judged == impl_kind)
 			})
 			.expect("an in-progress judgement is on the stack");
-		self.state.lowest_frame_read = self.state.lowest_frame_read.min(start);
+		self.state.read_frame(start);
 		let loop_frames = &self.state.frames[start..];
 		if loop_frames
 			.iter()
@@ -1002,7 +1219,11 @@ impl Solver {
 
 	/// Records on a requirements judgement's frame the bound being proved,
 	/// where a loop that closes in it is reported.
-	fn record_proving(&mut self, judgement: Option<usize>, bound: BoundId) {
+	fn record_proving(
+		&mut self,
+		judgement: Option<usize>,
+		bound: SourceClauseId,
+	) {
 		let Some(judgement) = judgement else {
 			return;
 		};
@@ -1018,25 +1239,18 @@ impl Solver {
 impl Semantics {
 	/// The cache layer around `normalize_uncached`. An answer that read a frame
 	/// below its own request (cycle and rollback state, an open judgement)
-	/// holds only while that frame is open, so it is not stored. Only a request
-	/// with no frame open reads the cache: a nested one could reuse an answer
-	/// whose derivation passed through a frame open now, skipping the cycle it
-	/// would have found.
-	///
-	/// TODO: let nested requests read the cache too, removing the repeated
-	/// work inside one deep normalization. Each entry would also store what its
-	/// derivation pushed (projection normalizations and judged members), and a
-	/// nested read would use it only when none of those is on the stack now,
-	/// as rustc's search graph does. Worth it once body checking makes
-	/// normalization measurably hot; every frame-pushing path must then record
-	/// itself, or reads silently become order-dependent.
+	/// holds only while that frame is open, so it is not stored. Neither is one
+	/// whose derivation left a step unanswered (`Dependence`). Every other
+	/// step it took is answered for good, so asking it again repeats none of
+	/// them and can meet no frame open now: a stored answer is read at any
+	/// depth.
 	pub(super) fn normalize(
 		&mut self,
 		strings: &StringInterner,
 		assumption_context: AssumptionEnvIdx,
 		ty: TypeIndex,
 		depth: NormalizationDepth,
-		facts: RewriteFlags,
+		facts: RewriteMode,
 	) -> Result<TypeIndex, SolverError> {
 		// Nothing to reduce: no frame is opened or read, and no budget spent,
 		// since a type without a projection cannot loop.
@@ -1051,15 +1265,20 @@ impl Semantics {
 			facts,
 		);
 		let frame = self.solver.state.frames.len();
-		if frame == 0
-			&& let Some(&normalized) =
-				self.solver.normalized.get(&normalization)
-		{
-			return Ok(normalized);
+		match self.solver.normalized.get(&normalization).copied() {
+			// Unless a tautology is unwinding past it, which needs the frames
+			// it reads marked (`normalize_uncached`).
+			Some(Normalized::Cyclic)
+				if self.solver.state.blocked_at.is_none() =>
+			{
+				return Err(SolverError::Poisoned);
+			}
+			Some(Normalized::Type(normalized)) => return Ok(normalized),
+			_ => {}
 		}
-		let outer_read = std::mem::replace(
-			&mut self.solver.state.lowest_frame_read,
-			usize::MAX,
+		let outer = std::mem::replace(
+			&mut self.solver.state.dependence,
+			Dependence::NONE,
 		);
 		let result = self.normalize_uncached(
 			strings,
@@ -1068,16 +1287,32 @@ impl Semantics {
 			depth,
 			facts,
 		);
-		let lowest_read = self.solver.state.lowest_frame_read;
-		self.solver.state.lowest_frame_read = outer_read.min(lowest_read);
+		let dependence = self.solver.state.dependence;
 		// A request that started with nothing in flight leaves nothing behind.
 		debug_assert!(frame != 0 || self.solver.state.frames.is_empty());
 		debug_assert!(frame != 0 || self.solver.state.blocked_at.is_none());
-		if lowest_read >= frame
-			&& let Ok(normalized) = result
-		{
-			self.solver.normalized.insert(normalization, normalized);
+		// A loop is read only to fail silently, so it is stored even when its
+		// own unanswered steps would find it again.
+		let answer = match result {
+			Ok(normalized) if dependence.is_final_after(frame) => {
+				Some(Normalized::Type(normalized))
+			}
+			Err(SolverError::Cycle(ref cycle))
+				if cycle.owner.is_none() && dependence.holds_after(frame) =>
+			{
+				Some(Normalized::Cyclic)
+			}
+			_ => None,
+		};
+		if let Some(answer) = answer {
+			self.solver.normalized.insert(normalization, answer);
 		}
+		// The frames it read are read by the request around it too; a step it
+		// leaves unanswered is that request's unanswered step.
+		self.solver.state.dependence = outer.join(Dependence {
+			lowest_frame: dependence.lowest_frame,
+			unanswered: answer.is_none(),
+		});
 		result
 	}
 
@@ -1087,12 +1322,11 @@ impl Semantics {
 		assumption_context: AssumptionEnvIdx,
 		ty: TypeIndex,
 		depth: NormalizationDepth,
-		facts: RewriteFlags,
+		facts: RewriteMode,
 	) -> Result<TypeIndex, SolverError> {
 		if let Some(blocked) = self.solver.state.blocked_at {
 			// Unwinding to `blocked`: the answer is only a way out.
-			self.solver.state.lowest_frame_read =
-				self.solver.state.lowest_frame_read.min(blocked);
+			self.solver.state.read_frame(blocked);
 			return Ok(ty);
 		}
 		if self.solver.state.recursion_budget == 0 {
@@ -1102,7 +1336,7 @@ impl Semantics {
 		}
 		self.solver.state.recursion_budget -= 1;
 		let result = match *self.types.resolve(ty) {
-			Type::TypeProjection { .. } => self.normalize_projection(
+			Type::Alias { .. } => self.normalize_projection(
 				strings,
 				assumption_context,
 				ty,
@@ -1146,7 +1380,7 @@ impl Semantics {
 		constant: ConstIdx,
 		type_args: TypeList,
 		depth: NormalizationDepth,
-		facts: RewriteFlags,
+		facts: RewriteMode,
 	) -> Result<TypeIndex, SolverError> {
 		let mut args = self.types.list(type_args).to_vec();
 		for item in args.iter_mut() {
@@ -1158,13 +1392,19 @@ impl Semantics {
 				facts,
 			)?;
 		}
-		if !facts.contains(RewriteFlags::VALUES) {
+		if facts == RewriteMode::Types {
 			return Ok(self.types.intern_const_ref(constant, &args));
 		}
-		let value = match self.resolve_constant(strings, constant, &args)? {
+		let value = match self.resolve_constant(
+			strings,
+			assumption_context,
+			constant,
+			&args,
+		)? {
 			ResolvedConstant::Instance(instance) => {
 				self.instance_bits(strings, instance)
 			}
+			ResolvedConstant::Exact(value) => u64::try_from(value).ok(),
 			ResolvedConstant::Length(length) => {
 				return self.normalize(
 					strings,
@@ -1177,9 +1417,9 @@ impl Semantics {
 			ResolvedConstant::Abstract => {
 				return Ok(self.types.intern_const_ref(constant, &args));
 			}
-			// An address, never a count: a length of its type is reported
-			// where it is written (`CheckConstantType`).
-			ResolvedConstant::DataEnd(_) => None,
+			// An address or an item, never a count: a length of its type is reported
+			// where it is written (`TypeObligation::ConstantType`).
+			ResolvedConstant::DataEnd(_) | ResolvedConstant::Item => None,
 		};
 		match value {
 			Some(bits) => Ok(self.types.intern(Type::Value { bits })),
@@ -1194,7 +1434,7 @@ impl Semantics {
 		assumption_context: AssumptionEnvIdx,
 		projection: TypeIndex,
 		depth: NormalizationDepth,
-		facts: RewriteFlags,
+		facts: RewriteMode,
 	) -> Result<TypeIndex, SolverError> {
 		let normalization = Normalization::new(
 			&self.types,
@@ -1236,13 +1476,12 @@ impl Semantics {
 		assumption_context: AssumptionEnvIdx,
 		projection: TypeIndex,
 		depth: NormalizationDepth,
-		facts: RewriteFlags,
+		facts: RewriteMode,
 	) -> Result<TypeIndex, SolverError> {
-		let Type::TypeProjection {
+		let Some(Projection {
+			declaration: assoc_type_index,
 			base,
-			trait_index,
-			assoc_type_index,
-		} = *self.types.resolve(projection)
+		}) = self.types.projection(projection)
 		else {
 			unreachable!()
 		};
@@ -1252,7 +1491,6 @@ impl Semantics {
 			match self.projection_equality(
 				assumption_context,
 				base,
-				trait_index,
 				assoc_type_index,
 			)? {
 				EqualityLookup::Known(value) => {
@@ -1278,11 +1516,8 @@ impl Semantics {
 		let (projection, assumption_context) = if next_base == base {
 			(projection, assumption_context)
 		} else {
-			let next = self.types.intern(Type::TypeProjection {
-				base: next_base,
-				trait_index,
-				assoc_type_index,
-			});
+			let next =
+				self.types.intern_projection(assoc_type_index, next_base);
 			let normalization = Normalization::new(
 				&self.types,
 				assumption_context,
@@ -1305,7 +1540,6 @@ impl Semantics {
 			match self.projection_equality(
 				assumption_context,
 				next_base,
-				trait_index,
 				assoc_type_index,
 			)? {
 				EqualityLookup::Known(value) => {
@@ -1320,9 +1554,6 @@ impl Semantics {
 				}
 				EqualityLookup::Absent | EqualityLookup::Ambiguous => {}
 			}
-		}
-		if !facts.contains(RewriteFlags::DEFINITIONS) {
-			return Ok(projection);
 		}
 		self.project_value(
 			strings,
@@ -1344,11 +1575,10 @@ impl Semantics {
 		strings: &StringInterner,
 		request: Normalization,
 	) -> Result<TypeIndex, SolverError> {
-		let Type::TypeProjection {
+		let Some(Projection {
+			declaration: assoc_type_index,
 			base,
-			assoc_type_index,
-			..
-		} = *self.types.resolve(request.ty)
+		}) = self.types.projection(request.ty)
 		else {
 			unreachable!(
 				"a projection's value is computed after receiver rewriting"
@@ -1422,14 +1652,14 @@ impl Semantics {
 		strings: &StringInterner,
 		request: Normalization,
 	) -> Result<TypeIndex, SolverError> {
-		let Type::TypeProjection {
+		let Some(Projection {
+			declaration: assoc_type_index,
 			base,
-			trait_index,
-			assoc_type_index,
-		} = *self.types.resolve(request.ty)
+		}) = self.types.projection(request.ty)
 		else {
 			unreachable!("the request names an associated type")
 		};
+		let trait_index = self.decls.alias_trait(assoc_type_index);
 		let Normalization {
 			env: assumption_context,
 			ty: projection,
@@ -1453,15 +1683,9 @@ impl Semantics {
 			return Err(SolverError::Poisoned);
 		};
 		let (impl_index, args) = match found {
-			TraitImplLookup::Concrete { impl_index } => (
-				impl_index,
-				self.trait_impl_args(
-					strings,
-					assumption_context,
-					impl_index,
-					base,
-				),
-			),
+			TraitImplLookup::Concrete { impl_index, args } => {
+				(impl_index, args)
+			}
 			// An abstract impl, or a builtin trait with no rule for this
 			// associated member, supplies no value to reduce further.
 			TraitImplLookup::Abstract | TraitImplLookup::Builtin => {
@@ -1476,16 +1700,16 @@ impl Semantics {
 		let instantiated = if args.is_empty() {
 			value
 		} else {
-			let env = self.trait_impls[usize::from(impl_index)]
+			let frame = self.trait_impls[usize::from(impl_index)]
 				.as_ref()
 				.expect("a generic selected impl has a resolved header")
-				.type_params;
-			debug_assert_ne!(env, GenericEnvIdx::ROOT);
+				.generic_params;
+			debug_assert_ne!(frame, GenericFrameIdx::ROOT);
 			self.types.substitute(
 				value,
 				Substitution {
-					envs: &self.generic_envs,
-					env,
+					frames: &self.generic_frames,
+					frame,
 					args: &args,
 				},
 			)
@@ -1502,7 +1726,7 @@ impl Semantics {
 		projection: TypeIndex,
 		value: TypeIndex,
 		depth: NormalizationDepth,
-		facts: RewriteFlags,
+		facts: RewriteMode,
 	) -> Result<TypeIndex, SolverError> {
 		if value == projection {
 			return Ok(projection);
@@ -1514,60 +1738,137 @@ impl Semantics {
 		result
 	}
 
-	/// Rebuild a structured type from its normalized children. Interning
-	/// returns the original index when nothing changed.
+	/// Normalized elements, copied only after the first changed one. Read by
+	/// position: recursive normalization may grow the interner's list arena.
+	fn normalize_list(
+		&mut self,
+		strings: &StringInterner,
+		assumption_context: AssumptionEnvIdx,
+		list: TypeList,
+		depth: NormalizationDepth,
+		facts: RewriteMode,
+	) -> Result<Option<SmallVec<[TypeIndex; 4]>>, SolverError> {
+		let mut normalized: Option<SmallVec<[TypeIndex; 4]>> = None;
+		for index in 0..list.len() {
+			let original = self.types.list(list)[index];
+			let next = self.normalize(
+				strings,
+				assumption_context,
+				original,
+				depth,
+				facts,
+			)?;
+			if next != original {
+				normalized.get_or_insert_with(|| {
+					SmallVec::from_slice(self.types.list(list))
+				})[index] = next;
+			}
+		}
+		Ok(normalized)
+	}
+
+	/// Rebuild a structured type from its normalized children. Unchanged
+	/// lists keep their original type without copying or re-interning.
 	fn normalize_children(
 		&mut self,
 		strings: &StringInterner,
 		assumption_context: AssumptionEnvIdx,
 		ty: TypeIndex,
 		depth: NormalizationDepth,
-		facts: RewriteFlags,
+		facts: RewriteMode,
 	) -> Result<TypeIndex, SolverError> {
 		let rebuilt = match *self.types.resolve(ty) {
 			Type::Tuple { elements } => {
-				let mut elements = self.types.list(elements).to_vec();
-				for item in elements.iter_mut() {
-					*item = self.normalize(
-						strings,
-						assumption_context,
-						*item,
-						depth,
-						facts,
-					)?;
-				}
+				let Some(elements) = self.normalize_list(
+					strings,
+					assumption_context,
+					elements,
+					depth,
+					facts,
+				)?
+				else {
+					return Ok(ty);
+				};
 				return Ok(self.types.intern_tuple(&elements));
 			}
 			Type::Struct {
 				struct_index,
 				type_args,
 			} => {
-				let mut type_args = self.types.list(type_args).to_vec();
-				for item in type_args.iter_mut() {
-					*item = self.normalize(
-						strings,
-						assumption_context,
-						*item,
-						depth,
-						facts,
-					)?;
-				}
+				let Some(type_args) = self.normalize_list(
+					strings,
+					assumption_context,
+					type_args,
+					depth,
+					facts,
+				)?
+				else {
+					return Ok(ty);
+				};
 				return Ok(self.types.intern_struct(struct_index, &type_args));
+			}
+			Type::Enum {
+				enum_index,
+				type_args,
+			} => {
+				let Some(type_args) = self.normalize_list(
+					strings,
+					assumption_context,
+					type_args,
+					depth,
+					facts,
+				)?
+				else {
+					return Ok(ty);
+				};
+				return Ok(self.types.intern_enum(enum_index, &type_args));
+			}
+			Type::Memory {
+				memory_index,
+				type_args,
+			} => {
+				let Some(type_args) = self.normalize_list(
+					strings,
+					assumption_context,
+					type_args,
+					depth,
+					facts,
+				)?
+				else {
+					return Ok(ty);
+				};
+				return Ok(self.types.intern_memory(memory_index, &type_args));
+			}
+			Type::Global {
+				global_index,
+				type_args,
+			} => {
+				let Some(type_args) = self.normalize_list(
+					strings,
+					assumption_context,
+					type_args,
+					depth,
+					facts,
+				)?
+				else {
+					return Ok(ty);
+				};
+				return Ok(self.types.intern_global(global_index, &type_args));
 			}
 			Type::Function {
 				func_index,
 				type_args,
 			} => {
-				let mut type_args = self.types.list(type_args).to_vec();
-				for item in type_args.iter_mut() {
-					*item = self.normalize(
-						strings,
-						assumption_context,
-						*item,
-						depth,
-						facts,
-					)?;
-				}
+				let Some(type_args) = self.normalize_list(
+					strings,
+					assumption_context,
+					type_args,
+					depth,
+					facts,
+				)?
+				else {
+					return Ok(ty);
+				};
 				return Ok(self.types.intern_function(func_index, &type_args));
 			}
 			Type::TypedFuncref { param, result } => Type::TypedFuncref {
@@ -1632,7 +1933,7 @@ impl Semantics {
 					facts,
 				)?,
 			},
-			Type::TypeProjection { .. } | Type::ConstRef { .. } => {
+			Type::Alias { .. } | Type::ConstRef { .. } => {
 				unreachable!(
 					"projections are handled before structural traversal"
 				)
@@ -1654,10 +1955,7 @@ impl Semantics {
 			| Type::F32
 			| Type::F64
 			| Type::Funcref
-			| Type::Enum { .. }
-			| Type::Memory { .. }
-			| Type::Global { .. }
-			| Type::TypeParam { .. }
+			| Type::GenericParam { .. }
 			| Type::Value { .. } => return Ok(ty),
 		};
 		Ok(self.types.intern(rebuilt))
@@ -1669,6 +1967,23 @@ impl Semantics {
 		assumption_context: AssumptionEnvIdx,
 		receiver: TypeIndex,
 		required_trait: TraitIdx,
+	) -> Result<Option<TraitImplLookup>, SolverError> {
+		self.find_applied_trait_impl_query(
+			strings,
+			assumption_context,
+			receiver,
+			required_trait,
+			TypeList::EMPTY,
+		)
+	}
+
+	pub(super) fn find_applied_trait_impl_query(
+		&mut self,
+		strings: &StringInterner,
+		assumption_context: AssumptionEnvIdx,
+		receiver: TypeIndex,
+		required_trait: TraitIdx,
+		required_trait_args: TypeList,
 	) -> Result<Option<TraitImplLookup>, SolverError> {
 		if matches!(self.types.resolve(receiver), Type::Error | Type::Infer) {
 			return Err(SolverError::Poisoned);
@@ -1694,6 +2009,12 @@ impl Semantics {
 				Err(error) => Err(error),
 			};
 		}
+		// Every type is `Sized` by its linear-memory layout, whatever impls exist.
+		if Some(required_trait) == self.decls.intrinsics.sized {
+			return Ok(self
+				.is_sized(strings, assumption_context, receiver)?
+				.then_some(TraitImplLookup::Builtin));
+		}
 		// Only an abstract type takes a trait from assumptions. Any other type
 		// has the trait exactly when its impl says so: there is one impl per
 		// trait and constructor, so a local assumption cannot make it hold, only
@@ -1701,11 +2022,11 @@ impl Semantics {
 		// can target (a tuple, a pointer) is no exception: it has no impl.
 		let mut assumed = Assumption::Unproven;
 		if self.types.is_param_or_projection(receiver) {
-			assumed = self.check_assumed_trait(
-				strings,
+			assumed = self.states_applied_trait(
 				assumption_context,
 				receiver,
 				required_trait,
+				required_trait_args,
 			)?;
 			if assumed == Assumption::Holds {
 				return Ok(Some(TraitImplLookup::Abstract));
@@ -1716,7 +2037,7 @@ impl Semantics {
 			assumption_context,
 			receiver,
 			NormalizationDepth::Shallow,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		)?;
 		if normalized == TypeIndex::ERROR {
 			return Err(SolverError::Poisoned);
@@ -1725,6 +2046,14 @@ impl Semantics {
 			self.types.resolve(normalized),
 			required_trait,
 		) {
+			return Ok(holds.then_some(TraitImplLookup::Builtin));
+		}
+		if let Some(holds) = self.structural_equality(
+			strings,
+			assumption_context,
+			normalized,
+			required_trait,
+		)? {
 			return Ok(holds.then_some(TraitImplLookup::Builtin));
 		}
 		if let Some(target) =
@@ -1745,17 +2074,18 @@ impl Semantics {
 					assumption_context,
 					impl_index,
 					normalized,
+					required_trait_args,
 				)?
-				.then_some(TraitImplLookup::Concrete { impl_index }));
+				.map(|args| TraitImplLookup::Concrete { impl_index, args }));
 		}
 		if normalized != receiver
 			&& self.types.is_param_or_projection(normalized)
 		{
-			assumed = assumed.max(self.check_assumed_trait(
-				strings,
+			assumed = assumed.max(self.states_applied_trait(
 				assumption_context,
 				normalized,
 				required_trait,
+				required_trait_args,
 			)?);
 		}
 		match assumed {
@@ -1763,6 +2093,77 @@ impl Semantics {
 			Assumption::Unproven => Ok(None),
 			Assumption::Pending => Err(SolverError::Pending),
 		}
+	}
+
+	/// Whether `ty`, normalized, has `required_trait` by the rule of
+	/// structural equality: an enum is `Eq` and `PartialEq` when its repr is
+	/// `Eq`, a tuple when every element is, and any other type is
+	/// `PartialEq` when its `Eq` impl applies (`impl Eq for u8 {}`, `impl Eq
+	/// for S {}`), since the compiler then supplies its `==`. `None` when the
+	/// rule says nothing: any other trait, `Eq` of a type that is neither an
+	/// enum nor a tuple (its impl decides), and `PartialEq` of a type with no
+	/// `Eq`, such as a float with its written impl.
+	fn structural_equality(
+		&mut self,
+		strings: &StringInterner,
+		assumption_context: AssumptionEnvIdx,
+		ty: TypeIndex,
+		required_trait: TraitIdx,
+	) -> Result<Option<bool>, SolverError> {
+		let intrinsics = &self.decls.intrinsics;
+		let partial_eq = intrinsics.partial_eq == Some(required_trait);
+		if !partial_eq && intrinsics.eq != Some(required_trait) {
+			return Ok(None);
+		}
+		let eq = intrinsics.eq.expect("core declares `Eq`");
+		match *self.types.resolve(ty) {
+			// An enum holds one of its variants' values, so it is equal to
+			// another exactly when their reprs are.
+			Type::Enum { enum_index, .. } => {
+				let repr = self.enums[usize::from(enum_index)].repr;
+				if repr == TypeIndex::ERROR {
+					return Err(SolverError::Poisoned);
+				}
+				self.first_part_not_eq(strings, assumption_context, &[repr])
+					.map(|part| Some(part.is_none()))
+			}
+			Type::Tuple { elements } => {
+				let elements: SmallVec<[TypeIndex; 4]> =
+					self.types.list(elements).into();
+				self.first_part_not_eq(strings, assumption_context, &elements)
+					.map(|part| Some(part.is_none()))
+			}
+			// Any other type is `Eq` through its impl (a struct's, an
+			// integer's), and with it `PartialEq`, whose `==` the compiler
+			// supplies; without one, a written `PartialEq` decides.
+			_ if partial_eq => Ok(self
+				.find_trait_impl_query(strings, assumption_context, ty, eq)?
+				.is_some()
+				.then_some(true)),
+			_ => Ok(None),
+		}
+	}
+
+	/// The first of `parts` that is not `Eq` under `assumption_context`, by
+	/// position; `None` when every one is. The one check structural
+	/// equality makes of what a value holds: a tuple's elements, an enum's
+	/// repr, and the fields an `Eq` impl must cover.
+	pub(super) fn first_part_not_eq(
+		&mut self,
+		strings: &StringInterner,
+		assumption_context: AssumptionEnvIdx,
+		parts: &[TypeIndex],
+	) -> Result<Option<usize>, SolverError> {
+		let eq = self.decls.intrinsics.eq.expect("core declares `Eq`");
+		for (position, &part) in parts.iter().enumerate() {
+			if self
+				.find_trait_impl_query(strings, assumption_context, part, eq)?
+				.is_none()
+			{
+				return Ok(Some(position));
+			}
+		}
+		Ok(None)
 	}
 
 	/// The representation is also the proof that `ty` is a `StackValue`.
@@ -1774,23 +2175,18 @@ impl Semantics {
 		assumption_context: AssumptionEnvIdx,
 		ty: TypeIndex,
 	) -> Result<TypeIndex, SolverError> {
-		let intrinsics = &self.decls.intrinsics;
-		let trait_index =
-			intrinsics.stack_value.expect("core declares `StackValue`");
-		let assoc_type_index = intrinsics
+		let assoc_type_index = self
+			.decls
+			.intrinsics
 			.stack_value_repr
 			.expect("`StackValue` declares `Repr`");
-		let projection = self.types.intern(Type::TypeProjection {
-			base: ty,
-			trait_index,
-			assoc_type_index,
-		});
+		let projection = self.types.intern_projection(assoc_type_index, ty);
 		self.normalize(
 			strings,
 			assumption_context,
 			projection,
 			NormalizationDepth::Deep,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		)
 	}
 
@@ -1809,14 +2205,8 @@ impl Semantics {
 		ty: TypeIndex,
 	) -> Result<Option<Vec<TypeIndex>>, SolverError> {
 		let mut elements = Vec::new();
-		if !self.push_stack_elements(
-			strings,
-			assumption_context,
-			ty,
-			&mut elements,
-			&mut Vec::new(),
-			0,
-		)? {
+		let ty = self.finite(strings, assumption_context, ty)?;
+		if !self.push_stack_elements(strings, ty, &mut elements)? {
 			return Ok(None);
 		}
 		if elements.contains(&TypeIndex::NEVER) {
@@ -1836,146 +2226,74 @@ impl Semantics {
 		assumption_context: AssumptionEnvIdx,
 		ty: TypeIndex,
 	) -> Result<Option<TypeIndex>, SolverError> {
-		self.explain_non_stack_value_inner(
-			strings,
-			assumption_context,
-			ty,
-			&mut Vec::new(),
-		)
+		let ty = self.finite(strings, assumption_context, ty)?;
+		self.explain_parts(strings, ty)
 	}
 
-	fn explain_non_stack_value_inner(
+	/// A part of a type whose representation failed: one with its own
+	/// representation is fine, and only the rest is looked through.
+	fn explain_part(
 		&mut self,
 		strings: &StringInterner,
-		assumption_context: AssumptionEnvIdx,
-		ty: TypeIndex,
-		visiting: &mut Vec<TypeIndex>,
+		ty: FiniteType,
 	) -> Result<Option<TypeIndex>, SolverError> {
-		// The root query already failed. For children, reuse successful
-		// representations before descending into their structure.
-		if !visiting.is_empty() {
-			match self.stack_value_repr(strings, assumption_context, ty) {
-				Ok(_) => return Ok(None),
-				Err(SolverError::Poisoned) => {}
-				Err(error) => return Err(error),
+		match self.stack_value_repr(strings, ty.env(), ty.ty()) {
+			Ok(_) => Ok(None),
+			Err(SolverError::Poisoned) => self.explain_parts(strings, ty),
+			Err(error) => Err(error),
+		}
+	}
+
+	fn explain_parts(
+		&mut self,
+		strings: &StringInterner,
+		ty: FiniteType,
+	) -> Result<Option<TypeIndex>, SolverError> {
+		let ty =
+			self.normalize_finite(strings, ty, NormalizationDepth::Deep)?;
+		let env = ty.env();
+		match *self.types.resolve(ty.ty()) {
+			Type::Enum { .. } | Type::Tuple { .. } | Type::Struct { .. } => {
+				for part in self.parts(ty) {
+					if let Some(part) = self.explain_part(strings, part)? {
+						return Ok(Some(part));
+					}
+				}
 			}
-		}
-		if visiting.len() > self.solver.state.recursion_budget {
-			return Err(SolverError::Overflow);
-		}
-		if visiting.contains(&ty) {
-			return Err(SolverError::Poisoned);
-		}
-		visiting.push(ty);
-		let result = (|| {
-			let ty = self.normalize(
-				strings,
-				assumption_context,
-				ty,
-				NormalizationDepth::Deep,
-				RewriteFlags::ALL,
-			)?;
-			match *self.types.resolve(ty) {
-				Type::Struct {
-					struct_index,
-					type_args,
-				} => {
-					let signature = &self.structs[usize::from(struct_index)];
-					let (env, fields) =
-						(signature.type_params, signature.field_types);
-					let args: Box<[TypeIndex]> =
-						self.types.list(type_args).into();
-					for at in 0..fields.len() {
-						let field = self.types.list(fields)[at];
-						let field = self.types.substitute(
-							field,
-							Substitution {
-								envs: &self.generic_envs,
-								env,
-								args: &args,
-							},
-						);
-						if let Some(part) = self.explain_non_stack_value_inner(
-							strings,
-							assumption_context,
-							field,
-							visiting,
-						)? {
-							return Ok(Some(part));
-						}
+			Type::Pointer { to, memory, .. } => {
+				let size = self.address_size(strings, env, memory)?;
+				let metadata =
+					self.pointer_metadata_value(strings, env, to, memory)?;
+				for part in [size, metadata] {
+					let part = self.finite(strings, env, part)?;
+					if let Some(part) = self.explain_part(strings, part)? {
+						return Ok(Some(part));
 					}
 				}
-				Type::Tuple { elements } => {
-					for at in 0..elements.len() {
-						let element = self.types.list(elements)[at];
-						if let Some(part) = self.explain_non_stack_value_inner(
-							strings,
-							assumption_context,
-							element,
-							visiting,
-						)? {
-							return Ok(Some(part));
-						}
-					}
-				}
-				Type::Pointer { to, memory, .. } => {
-					let size =
-						self.address_size(strings, assumption_context, memory)?;
-					let metadata = self.pointer_metadata_value(
-						strings,
-						assumption_context,
-						to,
-						memory,
-					)?;
-					for part in [size, metadata] {
-						if let Some(part) = self.explain_non_stack_value_inner(
-							strings,
-							assumption_context,
-							part,
-							visiting,
-						)? {
-							return Ok(Some(part));
-						}
-					}
-				}
-				Type::Enum { enum_index } => {
-					let repr = self.enums[usize::from(enum_index)].repr;
-					return self.explain_non_stack_value_inner(
-						strings,
-						assumption_context,
-						repr,
-						visiting,
-					);
-				}
-				Type::Slice { .. } | Type::Array { .. } => return Ok(Some(ty)),
-				Type::TypeParam { .. } | Type::TypeProjection { .. } => {
-					let stack_value = self
-						.decls
-						.intrinsics
-						.stack_value
-						.expect("core declares `StackValue`");
-					if !self.assumes(
-						strings,
-						assumption_context,
-						ty,
-						stack_value,
-					)? {
-						return Ok(Some(ty));
-					}
-				}
-				Type::Error
-				| Type::Infer
-				| Type::ConstInt
-				| Type::ConstFloat
-				| Type::ConstChar
-				| Type::Value { .. }
-				| Type::ConstRef { .. } => return Err(SolverError::Poisoned),
-				_ => {}
 			}
-			Ok(None)
-		})();
-		visiting.pop();
-		result
+			Type::Slice { .. } | Type::Array { .. } => {
+				return Ok(Some(ty.ty()));
+			}
+			Type::GenericParam { .. } | Type::Alias { .. } => {
+				let stack_value = self
+					.decls
+					.intrinsics
+					.stack_value
+					.expect("core declares `StackValue`");
+				if !self.assumes(env, ty.ty(), stack_value)? {
+					return Ok(Some(ty.ty()));
+				}
+			}
+			Type::Error
+			| Type::Infer
+			| Type::ConstInt
+			| Type::ConstFloat
+			| Type::ConstChar
+			| Type::Value { .. }
+			| Type::ConstRef { .. } => return Err(SolverError::Poisoned),
+			_ => {}
+		}
+		Ok(None)
 	}
 
 	/// Proves and computes `<ty as StackValue>::Repr`. An abstract receiver
@@ -1992,24 +2310,19 @@ impl Semantics {
 		strings: &StringInterner,
 		request: Normalization,
 	) -> Result<TypeIndex, SolverError> {
-		let Type::TypeProjection {
+		let Some(Projection {
+			declaration: assoc_type_index,
 			base: ty,
-			trait_index,
-			assoc_type_index,
-		} = *self.types.resolve(request.ty)
+		}) = self.types.projection(request.ty)
 		else {
 			unreachable!("the request names StackValue::Repr")
 		};
+		let trait_index = self.decls.alias_trait(assoc_type_index);
 		let assumption_context = request.env;
 		if self.types.is_param_or_projection(ty) {
 			// A symbolic Repr is a finished answer only under evidence of the
 			// bound. Unbounded parameters must not seed the positive cache.
-			return if self.assumes(
-				strings,
-				assumption_context,
-				ty,
-				trait_index,
-			)? {
+			return if self.assumes(assumption_context, ty, trait_index)? {
 				Ok(request.ty)
 			} else {
 				Err(SolverError::Poisoned)
@@ -2030,17 +2343,13 @@ impl Semantics {
 				continue;
 			}
 			// An equality in scope may say what the part is held as.
-			let repr = self.types.intern(Type::TypeProjection {
-				base: part,
-				trait_index,
-				assoc_type_index,
-			});
+			let repr = self.types.intern_projection(assoc_type_index, part);
 			let value = self.normalize(
 				strings,
 				assumption_context,
 				repr,
 				NormalizationDepth::Deep,
-				RewriteFlags::ALL,
+				RewriteMode::TypesAndValues,
 			)?;
 			let start = elements.len();
 			if !self.splice_repr(value, &mut elements) {
@@ -2052,11 +2361,7 @@ impl Semantics {
 		if elements.iter().copied().all(is_stack_scalar) {
 			return Ok(base);
 		}
-		Ok(self.types.intern(Type::TypeProjection {
-			base,
-			trait_index,
-			assoc_type_index,
-		}))
+		Ok(self.types.intern_projection(assoc_type_index, base))
 	}
 
 	/// Appends the elements of `value`, a part's normalized `Repr`; `false`
@@ -2074,14 +2379,10 @@ impl Semantics {
 					.iter()
 					.all(|&element| self.splice_repr(element, out))
 			}
-			Type::TypeProjection {
-				base,
-				trait_index,
-				assoc_type_index,
-			} if Some(trait_index) == self.decls.intrinsics.stack_value
-				&& Some(assoc_type_index)
-					== self.decls.intrinsics.stack_value_repr =>
+			Type::Alias { alias, args }
+				if Some(alias) == self.decls.intrinsics.stack_value_repr =>
 			{
+				let base = self.types.list(args)[0];
 				// A canonical self type is a flat tuple of elements or one
 				// abstract part; any other is left unreduced by a loop.
 				match *self.types.resolve(base) {
@@ -2105,25 +2406,15 @@ impl Semantics {
 	fn push_stack_elements(
 		&mut self,
 		strings: &StringInterner,
-		assumption_context: AssumptionEnvIdx,
-		ty: TypeIndex,
+		ty: FiniteType,
 		out: &mut Vec<TypeIndex>,
-		visiting: &mut Vec<TypeIndex>,
-		depth: usize,
 	) -> Result<bool, SolverError> {
-		if depth > self.solver.state.recursion_budget {
-			return Err(SolverError::Overflow);
-		}
 		// Deep, as a declaration's other checks read it: a loop through an
 		// equality stays the projection it is, not unfolded a step at a time.
-		let ty = self.normalize(
-			strings,
-			assumption_context,
-			ty,
-			NormalizationDepth::Deep,
-			RewriteFlags::ALL,
-		)?;
-		match *self.types.resolve(ty) {
+		let ty =
+			self.normalize_finite(strings, ty, NormalizationDepth::Deep)?;
+		let env = ty.env();
+		match *self.types.resolve(ty.ty()) {
 			// A constant is no value's type; lowering puts one only where a
 			// constant is expected.
 			Type::Error
@@ -2156,120 +2447,45 @@ impl Semantics {
 				Ok(true)
 			}
 			Type::F32 | Type::F64 | Type::Funcref => {
-				out.push(ty);
+				out.push(ty.ty());
 				Ok(true)
 			}
 			Type::TypedFuncref { .. } => {
 				out.push(TypeIndex::FUNCREF);
 				Ok(true)
 			}
-			Type::Enum { enum_index } => {
-				let repr = self.enums[usize::from(enum_index)].repr;
-				self.push_stack_elements(
-					strings,
-					assumption_context,
-					repr,
-					out,
-					visiting,
-					depth + 1,
-				)
-			}
 			// An address, as wide as its memory's `Size`, then the pointee's
 			// counts, each as wide again (`Pointer::Metadata`).
 			Type::Pointer { to, memory, .. } => {
-				let size =
-					self.address_size(strings, assumption_context, memory)?;
-				let metadata = self.pointer_metadata_value(
-					strings,
-					assumption_context,
-					to,
-					memory,
-				)?;
-				if !self.push_stack_elements(
-					strings,
-					assumption_context,
-					size,
-					out,
-					visiting,
-					depth + 1,
-				)? {
-					return Ok(false);
+				let size = self.address_size(strings, env, memory)?;
+				let metadata =
+					self.pointer_metadata_value(strings, env, to, memory)?;
+				for part in [size, metadata] {
+					let part = self.finite(strings, env, part)?;
+					if !self.push_stack_elements(strings, part, out)? {
+						return Ok(false);
+					}
 				}
-				self.push_stack_elements(
-					strings,
-					assumption_context,
-					metadata,
-					out,
-					visiting,
-					depth + 1,
-				)
+				Ok(true)
 			}
 			// A slice or an array is never a value: only a pointer holds one.
 			Type::Slice { .. } | Type::Array { .. } => Ok(false),
-			Type::Tuple { elements } => {
-				// Read one element at a time: normalizing may store more lists.
-				for at in 0..elements.len() {
-					let element = self.types.list(elements)[at];
-					if !self.push_stack_elements(
-						strings,
-						assumption_context,
-						element,
-						out,
-						visiting,
-						depth + 1,
-					)? {
+			Type::Enum { .. } | Type::Tuple { .. } | Type::Struct { .. } => {
+				for part in self.parts(ty) {
+					if !self.push_stack_elements(strings, part, out)? {
 						return Ok(false);
 					}
 				}
 				Ok(true)
 			}
-			Type::Struct {
-				struct_index,
-				type_args,
-			} => {
-				// A struct containing itself is reported where it is declared.
-				if visiting.contains(&ty) {
-					return Err(SolverError::Poisoned);
-				}
-				visiting.push(ty);
-				let signature = &self.structs[usize::from(struct_index)];
-				let (env, fields) =
-					(signature.type_params, signature.field_types);
-				let args: Box<[TypeIndex]> = self.types.list(type_args).into();
-				// Read one field at a time: substituting may store more lists.
-				for at in 0..fields.len() {
-					let field = self.types.list(fields)[at];
-					let field = self.types.substitute(
-						field,
-						Substitution {
-							envs: &self.generic_envs,
-							env,
-							args: &args,
-						},
-					);
-					if !self.push_stack_elements(
-						strings,
-						assumption_context,
-						field,
-						out,
-						visiting,
-						depth + 1,
-					)? {
-						visiting.pop();
-						return Ok(false);
-					}
-				}
-				visiting.pop();
-				Ok(true)
-			}
-			Type::TypeParam { .. } | Type::TypeProjection { .. } => {
+			Type::GenericParam { .. } | Type::Alias { .. } => {
 				let stack_value = self
 					.decls
 					.intrinsics
 					.stack_value
 					.expect("core declares `StackValue`");
-				if self.assumes(strings, assumption_context, ty, stack_value)? {
-					out.push(ty);
+				if self.assumes(env, ty.ty(), stack_value)? {
+					out.push(ty.ty());
 					Ok(true)
 				} else {
 					Ok(false)
@@ -2291,17 +2507,15 @@ impl Semantics {
 			assumption_context,
 			memory,
 			NormalizationDepth::Shallow,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		)?;
 		let size = match *self.types.resolve(memory) {
-			Type::Memory { memory_index } => {
-				let size = self.decls.memories[usize::from(memory_index)]
-					.size_assoc_type_index;
-				self.assoc_types[usize::from(size)]
-					.as_ref()
-					.and_then(|signature| signature.value)
-					.ok_or(SolverError::Pending)?
-			}
+			Type::Memory {
+				memory_index,
+				type_args,
+			} => self
+				.memory_size_type(memory_index, type_args)
+				.ok_or(SolverError::Pending)?,
 			Type::Error | Type::Infer => return Err(SolverError::Poisoned),
 			_ => self.memory_size(memory).ok_or(SolverError::Poisoned)?,
 		};
@@ -2325,7 +2539,7 @@ impl Semantics {
 			assumption_context,
 			projection,
 			NormalizationDepth::Deep,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		)
 	}
 
@@ -2335,23 +2549,17 @@ impl Semantics {
 		to: TypeIndex,
 		memory: TypeIndex,
 	) -> TypeIndex {
-		let intrinsics = &self.decls.intrinsics;
-		let (trait_index, assoc_type_index) = (
-			intrinsics.pointer.expect("core declares `Pointer`"),
-			intrinsics
-				.pointer_metadata
-				.expect("`Pointer` declares `Metadata`"),
-		);
+		let assoc_type_index = self
+			.decls
+			.intrinsics
+			.pointer_metadata
+			.expect("`Pointer` declares `Metadata`");
 		let shared = self.types.intern(Type::Pointer {
 			to,
 			memory,
 			ownership: Ownership::Shared,
 		});
-		self.types.intern(Type::TypeProjection {
-			base: shared,
-			trait_index,
-			assoc_type_index,
-		})
+		self.types.intern_projection(assoc_type_index, shared)
 	}
 
 	/// The query's known shape, for layout and constant evaluation: `None`
@@ -2374,14 +2582,13 @@ impl Semantics {
 
 	fn known_pointer_metadata(&self, metadata: TypeIndex) -> Option<TypeIndex> {
 		match *self.types.resolve(metadata) {
-			Type::TypeProjection {
-				assoc_type_index, ..
-			} if assoc_type_index
-				== self
-					.decls
-					.intrinsics
-					.pointer_metadata
-					.expect("`Pointer` declares `Metadata`") =>
+			Type::Alias { alias, .. }
+				if alias
+					== self
+						.decls
+						.intrinsics
+						.pointer_metadata
+						.expect("`Pointer` declares `Metadata`") =>
 			{
 				None
 			}
@@ -2389,9 +2596,77 @@ impl Semantics {
 		}
 	}
 
+	/// Whether `ty` has a compile-time-known layout in linear memory (`Sized`).
+	/// `Ok(true)` for primitives, pointers, enums, zero-sized items, arrays of
+	/// `Sized` elements, structs and tuples whose fields are all `Sized`, and
+	/// abstract types assumed `Sized`. `Ok(false)` for slices, function
+	/// references, unassumed abstract types, and aggregates containing one.
+	/// `Err(SolverError::Poisoned)` for error or infinite types.
+	pub(super) fn is_sized(
+		&mut self,
+		strings: &StringInterner,
+		assumption_context: AssumptionEnvIdx,
+		ty: TypeIndex,
+	) -> Result<bool, SolverError> {
+		let ty = self.finite(strings, assumption_context, ty)?;
+		self.finite_is_sized(strings, ty)
+	}
+
+	fn finite_is_sized(
+		&mut self,
+		strings: &StringInterner,
+		ty: FiniteType,
+	) -> Result<bool, SolverError> {
+		let ty =
+			self.normalize_finite(strings, ty, NormalizationDepth::Shallow)?;
+		let env = ty.env();
+		match *self.types.resolve(ty.ty()) {
+			Type::Error
+			| Type::Infer
+			| Type::ConstInt
+			| Type::ConstFloat
+			| Type::ConstChar
+			| Type::Value { .. }
+			| Type::ConstRef { .. } => Err(SolverError::Poisoned),
+			Type::Never
+			| Type::Function { .. }
+			| Type::Memory { .. }
+			| Type::Global { .. }
+			| Type::U8
+			| Type::I8
+			| Type::U16
+			| Type::I16
+			| Type::U32
+			| Type::I32
+			| Type::U64
+			| Type::I64
+			| Type::F32
+			| Type::F64
+			| Type::Enum { .. }
+			| Type::Pointer { .. } => Ok(true),
+			Type::Funcref | Type::TypedFuncref { .. } | Type::Slice { .. } => {
+				Ok(false)
+			}
+			Type::Array { .. } | Type::Tuple { .. } | Type::Struct { .. } => {
+				for part in self.parts(ty) {
+					if !self.finite_is_sized(strings, part)? {
+						return Ok(false);
+					}
+				}
+				Ok(true)
+			}
+			Type::GenericParam { .. } | Type::Alias { .. } => {
+				let Some(sized) = self.decls.intrinsics.sized else {
+					return Ok(false);
+				};
+				self.assumes(env, ty.ty(), sized)
+			}
+		}
+	}
+
 	/// The builtin reduction, called with a metadata projection on the solver
 	/// stack. A slice adds its length to its element's metadata; an abstract
-	/// pointee is thin only when assumed `StackValue` or `Array`.
+	/// pointee is thin only when assumed `Sized`.
 	fn compute_pointer_metadata(
 		&mut self,
 		strings: &StringInterner,
@@ -2399,7 +2674,7 @@ impl Semantics {
 		pointee: TypeIndex,
 		memory: TypeIndex,
 		size: TypeIndex,
-		facts: RewriteFlags,
+		facts: RewriteMode,
 	) -> Result<Option<TypeIndex>, SolverError> {
 		// Keep looping equalities rigid. Shallow reduction would unfold
 		// `T::Item = [T::Item]` once per element and start the loop afresh.
@@ -2430,24 +2705,11 @@ impl Semantics {
 					self.types.intern_tuple(&[size, element])
 				}))
 			}
-			Type::TypeParam { .. } | Type::TypeProjection { .. } => {
-				let intrinsics = &self.decls.intrinsics;
-				let (Some(stack_value), Some(array)) =
-					(intrinsics.stack_value, intrinsics.array)
-				else {
+			Type::GenericParam { .. } | Type::Alias { .. } => {
+				let Some(sized) = self.decls.intrinsics.sized else {
 					return Ok(Some(TypeIndex::UNIT));
 				};
-				if self.assumes(
-					strings,
-					assumption_context,
-					pointee,
-					stack_value,
-				)? || self.assumes(
-					strings,
-					assumption_context,
-					pointee,
-					array,
-				)? {
+				if self.assumes(assumption_context, pointee, sized)? {
 					Ok(Some(TypeIndex::UNIT))
 				} else {
 					Ok(None)
@@ -2457,112 +2719,95 @@ impl Semantics {
 		}
 	}
 
-	/// Whether the facts in scope prove `ty: required` (`check_assumed_trait`);
+	/// Whether the facts in scope prove `ty: required` (`states_trait`);
 	/// `Pending` while a table they come from is unfinished.
-	fn assumes(
-		&mut self,
-		strings: &StringInterner,
+	pub(super) fn assumes(
+		&self,
 		assumption_context: AssumptionEnvIdx,
 		ty: TypeIndex,
 		required: TraitIdx,
 	) -> Result<bool, SolverError> {
-		match self.check_assumed_trait(
-			strings,
-			assumption_context,
-			ty,
-			required,
-		)? {
+		match self.states_trait(assumption_context, ty, required)? {
 			Assumption::Holds => Ok(true),
 			Assumption::Unproven => Ok(false),
 			Assumption::Pending => Err(SolverError::Pending),
 		}
 	}
 
-	/// Whether the facts in scope prove `ty: required`, from three sources:
+	/// Whether the facts in scope state `ty: required` of `ty` as written:
 	///
 	/// 1. a declaration on `ty`'s own path states it (`type Item: Marker`);
-	/// 2. a clause in scope states it of `ty` as written;
-	/// 3. a clause states it of another subject that means what `ty` means,
-	///    by assumed equalities: `T::Item: Marker` with `T::Item = U` proves
-	///    `U: Marker`.
+	/// 2. a clause in scope states it of `ty` as written.
 	///
-	/// The first holds wherever `ty` is used; the other two are the scope's
-	/// own, and only an abstract `ty` with an abstract meaning takes them. A
-	/// concrete one has its traits from impls alone, so a clause whose subject
-	/// means `i32`, or `<P as Container>::Item`, proves nothing about it, and
-	/// the answer for it never depends on `assumption_context`.
-	///
-	/// Declaration bounds are not lent through an equality: `Item = U` with
-	/// `type Item: Marker` does not make `U: Marker`, which must be written.
-	///
-	/// Comparison reduces assumed equalities only, so it cannot depend on impl
-	/// dispatch. It reads finished declaration bounds and never demands one:
-	/// an unfinished table is `Assumption::Pending`, never an error.
-	pub(super) fn check_assumed_trait(
-		&mut self,
-		strings: &StringInterner,
+	/// The first holds wherever `ty` is used; the second is the scope's own,
+	/// and only an abstract `ty` takes it. Nothing is normalized, so a member
+	/// is selected by this alone (`notes/member-selection-and-equalities.md`).
+	/// It reads finished declaration bounds and never demands one: an
+	/// unfinished table is `Assumption::Pending`, never an error.
+	pub(super) fn states_trait(
+		&self,
 		assumption_context: AssumptionEnvIdx,
 		ty: TypeIndex,
 		required: TraitIdx,
 	) -> Result<Assumption, SolverError> {
+		self.states_applied_trait(
+			assumption_context,
+			ty,
+			required,
+			TypeList::EMPTY,
+		)
+	}
+
+	pub(super) fn states_applied_trait(
+		&self,
+		assumption_context: AssumptionEnvIdx,
+		ty: TypeIndex,
+		required: TraitIdx,
+		required_args: TypeList,
+	) -> Result<Assumption, SolverError> {
 		let tables = self.clause_tables();
-		// 1. Declared on `ty`'s own path.
 		let mut declared = tables.declared_traits(
 			&self.types,
 			assumption_context,
 			ty,
 			self.solver.state.recursion_budget,
 		);
-		if declared.any(|trait_index| trait_index == required) {
+		if required_args.is_empty()
+			&& declared.any(|trait_index| trait_index == required)
+		{
 			return Ok(Assumption::Holds);
 		}
 		let mut readiness = declared.readiness;
 		if self.types.is_abstract(ty) {
 			readiness =
 				readiness.and(tables.assumptions_readiness(assumption_context));
-			// 2. Stated of `ty` itself.
-			if tables
-				.assumed_subjects(assumption_context, required)
-				.any(|subject| subject == ty)
-			{
-				return Ok(Assumption::Holds);
-			}
-			// 3. Stated of another subject with the same, abstract, meaning.
-			let subjects: Vec<TypeIndex> = tables
-				.assumed_subjects(assumption_context, required)
-				.collect();
-			if !subjects.is_empty() {
-				let meaning = match self.normalize(
-					strings,
-					assumption_context,
-					ty,
-					NormalizationDepth::Deep,
-					RewriteFlags::EQUALITIES,
-				) {
-					Ok(meaning) => meaning,
-					Err(SolverError::Pending) => {
-						return Ok(Assumption::Pending);
+			if required_args.is_empty() {
+				if tables
+					.assumed_subjects(assumption_context, required)
+					.any(|subject| subject == ty)
+				{
+					return Ok(Assumption::Holds);
+				}
+			} else {
+				let trait_pkg =
+					self.decls.package_id(required.loc(&self.decls));
+				let identity = self
+					.generic_frames
+					.identity_args(self.package_frame(trait_pkg));
+				let reflexive_matches =
+					self.types.list(required_args) == identity;
+				for env in self.assumption_envs.chain(assumption_context) {
+					if reflexive_matches
+						&& env.reflexive == Some((ty, required))
+					{
+						return Ok(Assumption::Holds);
 					}
-					Err(error) => return Err(error),
-				};
-				if self.types.is_abstract(meaning) {
-					for subject in subjects {
-						match self.normalize(
-							strings,
-							assumption_context,
-							subject,
-							NormalizationDepth::Deep,
-							RewriteFlags::EQUALITIES,
-						) {
-							Ok(candidate) if candidate == meaning => {
-								return Ok(Assumption::Holds);
-							}
-							Ok(_) => {}
-							Err(SolverError::Pending) => {
-								readiness = readiness.and(Readiness::Pending)
-							}
-							Err(error) => return Err(error),
-						}
+					if self.clauses.traits(env.clauses.range()).any(|clause| {
+						clause.subject == ty
+							&& clause.trait_index == required
+							&& clause.trait_args == required_args
+					}) {
+						return Ok(Assumption::Holds);
 					}
 				}
 			}
@@ -2574,7 +2819,7 @@ impl Semantics {
 		}
 	}
 
-	/// Whether an impl header's complete target matches `receiver` with
+	/// The impl's arguments, when its complete target matches `receiver` with
 	/// arguments that meet the impl's own parameter bounds; no declaration
 	/// frame is changed. Reads the finished header: one still missing is
 	/// `Pending`.
@@ -2584,65 +2829,45 @@ impl Semantics {
 		assumption_context: AssumptionEnvIdx,
 		impl_index: TraitImplIdx,
 		receiver: TypeIndex,
-	) -> Result<bool, SolverError> {
+		required_trait_args: TypeList,
+	) -> Result<Option<ImplArgs>, SolverError> {
 		let Some(header) = self.trait_impls[usize::from(impl_index)].as_ref()
 		else {
 			return Err(SolverError::Pending);
 		};
+		let (impl_frame, header_trait_args, target) = (
+			header.generic_params,
+			header.trait_args,
+			header.target.inner,
+		);
 		self.match_impl_target_and_bounds(
 			strings,
 			assumption_context,
 			ImplKind::Trait(impl_index),
-			header.type_params,
-			header.target.inner,
+			impl_frame,
+			target,
 			receiver,
+			(header_trait_args, required_trait_args),
 		)
 	}
 
-	/// The arguments of trait impl `impl_index` for `receiver`, which
-	/// `find_trait_impl_query` selected it for in `assumption_context`.
-	pub(super) fn trait_impl_args(
-		&mut self,
-		strings: &StringInterner,
-		assumption_context: AssumptionEnvIdx,
-		impl_index: TraitImplIdx,
-		receiver: TypeIndex,
-	) -> Box<[TypeIndex]> {
-		let Ok(receiver) = self.normalize(
-			strings,
-			assumption_context,
-			receiver,
-			NormalizationDepth::Deep,
-			RewriteFlags::ALL,
-		) else {
-			unreachable!("the selection normalized this receiver")
-		};
-		let header = self.trait_impls[usize::from(impl_index)]
-			.as_ref()
-			.expect("a selected impl has a header");
-		self.types
-			.match_impl_target(
-				header.target.inner,
-				receiver,
-				&self.generic_envs,
-				header.type_params,
-			)
-			.expect("the selected impl's target matches the receiver")
-	}
-
-	/// `assumption_context` is the caller's; `impl_env` is the candidate impl's own
-	/// parameter frame (for a synthetic impl, the frame it is generic over). The
-	/// impl's requirements are proved in the caller's assumptions, never the
+	/// The candidate impl's arguments for `receiver`, when its target matches
+	/// and its requirements hold for them. `assumption_context` is the
+	/// caller's; `impl_frame` is the candidate impl's own parameter frame (for
+	/// a synthetic impl, the frame it is generic over). The impl's
+	/// requirements are proved in the caller's assumptions, never the
 	/// candidate's.
+	#[allow(clippy::too_many_arguments)]
 	pub(super) fn match_impl_target_and_bounds(
 		&mut self,
 		strings: &StringInterner,
 		assumption_context: AssumptionEnvIdx,
 		impl_kind: ImplKind,
-		impl_env: GenericEnvIdx,
+		impl_frame: GenericFrameIdx,
 		target: TypeIndex,
 		receiver: TypeIndex,
-	) -> Result<bool, SolverError> {
+		trait_args: (TypeList, TypeList),
+	) -> Result<Option<ImplArgs>, SolverError> {
 		// Structural matching below compares `receiver`'s nested children
 		// against `target`'s pattern directly, with no normalization of its
 		// own (`TypeInterner::match_pattern` is `&self`, with no access to
@@ -2659,21 +2884,59 @@ impl Semantics {
 			assumption_context,
 			receiver,
 			NormalizationDepth::Deep,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		)?;
-		// The arguments live only while the bounds are proved.
 		let mut args = ImplArgs::from_elem(
 			TypeIndex::INFER,
-			self.generic_envs.generic_count(impl_env),
+			self.generic_frames.generic_count(impl_frame),
 		);
-		if !self.types.match_impl_target_into(
-			target,
-			receiver,
-			&self.generic_envs,
-			impl_env,
-			&mut args,
-		) {
-			return Ok(false);
+		if self
+			.types
+			.match_pattern(
+				target,
+				receiver,
+				&self.generic_frames,
+				impl_frame,
+				&mut args,
+			)
+			.is_none()
+		{
+			return Ok(None);
+		}
+		let (pattern_trait_args, required_trait_args) = trait_args;
+		if !pattern_trait_args.is_empty() && !required_trait_args.is_empty() {
+			let patterns: smallvec::SmallVec<[TypeIndex; 4]> =
+				self.types.list(pattern_trait_args).into();
+			let requireds: smallvec::SmallVec<[TypeIndex; 4]> =
+				self.types.list(required_trait_args).into();
+			if patterns.len() != requireds.len() {
+				return Ok(None);
+			}
+			for (pattern, actual) in patterns.into_iter().zip(requireds) {
+				let actual = self.normalize(
+					strings,
+					assumption_context,
+					actual,
+					NormalizationDepth::Deep,
+					RewriteMode::TypesAndValues,
+				)?;
+				if self
+					.types
+					.match_pattern(
+						pattern,
+						actual,
+						&self.generic_frames,
+						impl_frame,
+						&mut args,
+					)
+					.is_none()
+				{
+					return Ok(None);
+				}
+			}
+		}
+		if args.contains(&TypeIndex::INFER) {
+			return Ok(None);
 		}
 		// The impl's requirements are a definition, judged once before any
 		// selection relies on them. While they are judged, the impl's own
@@ -2681,22 +2944,23 @@ impl Semantics {
 		if *self.solver.verdict(Definition::Requirements(impl_kind))
 			== Verdict::InProgress
 		{
-			if assumption_context == self.assumption_envs.of_frame(impl_env)
-				&& *args == *self.generic_envs.identity_args(impl_env)
+			if assumption_context == self.normalize_env(strings, impl_frame)
+				&& *args == *self.generic_frames.identity_args(impl_frame)
 			{
 				self.solver.reenter_requirements(impl_kind)?;
-				return Ok(true);
+				return Ok(Some(args));
 			}
 		} else {
 			self.requirements_verdict(strings, impl_kind)?;
 		}
-		self.prove_requirements(
+		let holds = self.prove_requirements(
 			strings,
 			assumption_context,
-			impl_env,
+			impl_frame,
 			&args,
 			None,
-		)
+		)?;
+		Ok(holds.then_some(args))
 	}
 
 	/// `impl_kind`'s requirements, judged once: proved for its own parameters
@@ -2704,7 +2968,7 @@ impl Semantics {
 	/// the definitions alone and is memoized whoever asks first. A loop is a
 	/// selection of the impl's own instantiation while this judgement runs
 	/// (`reenter_requirements`); the verdict keeps a loop it owns, at the bound
-	/// it closed in, for the impl's check to report (`CheckImplRequirements`),
+	/// it closed in, for the impl's check to report (`TypeObligation::ImplRequirements`),
 	/// and every reader of a failed verdict fails silently.
 	///
 	/// Whether the requirements hold there is no part of the verdict: in its
@@ -2725,18 +2989,23 @@ impl Semantics {
 			Verdict::Poisoned | Verdict::Overflowed | Verdict::Cyclic(_) => {
 				return Err(SolverError::Poisoned);
 			}
+			Verdict::Infinite => {
+				unreachable!("only a member's value is judged finite")
+			}
 		}
-		let impl_env = match impl_kind {
+		let impl_frame = match impl_kind {
 			ImplKind::Trait(index) => self.trait_impls[usize::from(index)]
 				.as_ref()
-				.map(|header| header.type_params),
+				.map(|header| header.generic_params),
 			ImplKind::Inherent(index) => self.inherent_impls
 				[usize::from(index)]
 			.as_ref()
-			.map(|header| header.type_params),
+			.map(|header| header.generic_params),
 		}
 		.ok_or(SolverError::Pending)?;
-		let args = self.generic_envs.identity_args(impl_env).to_vec();
+		let args = self.generic_frames.identity_args(impl_frame).to_vec();
+		// Before the judgement starts, as for a member's value.
+		let normalized_env = self.normalize_env(strings, impl_frame);
 		self.solver.verdicts.insert(definition, Verdict::InProgress);
 		let index = self.solver.state.frames.len();
 		self.solver.state.frames.push(SolverFrame::Requirements {
@@ -2749,8 +3018,8 @@ impl Semantics {
 		});
 		let result = self.prove_requirements(
 			strings,
-			self.assumption_envs.of_frame(impl_env),
-			impl_env,
+			normalized_env,
+			impl_frame,
 			&args,
 			Some(index),
 		);
@@ -2771,13 +3040,13 @@ impl Semantics {
 			.blocked_at
 			.is_some_and(|blocked| blocked < index)
 		{
-			self.solver.verdicts.remove(&definition);
+			self.solver.drop_verdict(definition);
 			return Ok(());
 		}
 		let (verdict, answer) = match result {
 			Ok(_) => (Verdict::Resolved, Ok(())),
 			Err(SolverError::Pending) => {
-				self.solver.verdicts.remove(&definition);
+				self.solver.drop_verdict(definition);
 				return Err(SolverError::Pending);
 			}
 			Err(SolverError::Poisoned) => {
@@ -2804,7 +3073,7 @@ impl Semantics {
 		answer
 	}
 
-	/// Whether every clause `impl_env`'s item and the items around it state
+	/// Whether every clause `impl_frame`'s item and the items around it state
 	/// holds for `args` (the flat arguments of its chain) under
 	/// `assumption_context`: each frame's requirements, proved whole. A
 	/// judgement passes its frame, which records the bound being proved.
@@ -2812,24 +3081,24 @@ impl Semantics {
 		&mut self,
 		strings: &StringInterner,
 		assumption_context: AssumptionEnvIdx,
-		impl_env: GenericEnvIdx,
+		impl_frame: GenericFrameIdx,
 		args: &[TypeIndex],
 		judgement: Option<usize>,
 	) -> Result<bool, SolverError> {
-		let mut frame = Some(impl_env);
+		let mut frame = Some(impl_frame);
 		while let Some(current) = frame {
 			if !self.satisfies_clauses(
 				strings,
 				assumption_context,
 				self.assumption_envs.requirements(current),
 				Subjects::All,
-				(impl_env, args),
+				(impl_frame, args),
 				None,
 				judgement,
 			)? {
 				return Ok(false);
 			}
-			frame = self.generic_envs.parent(current);
+			frame = self.generic_frames.parent(current);
 		}
 		Ok(true)
 	}
@@ -2849,9 +3118,9 @@ impl Semantics {
 		&mut self,
 		strings: &StringInterner,
 		assumption_context: AssumptionEnvIdx,
-		clauses: BoundClauses,
+		clauses: PublishedClauses,
 		subjects: Subjects,
-		(frame, arguments): (GenericEnvIdx, &[TypeIndex]),
+		(frame, arguments): (GenericFrameIdx, &[TypeIndex]),
 		mut failures: Option<&mut Vec<UnsatisfiedClause>>,
 		judgement: Option<usize>,
 	) -> Result<bool, SolverError> {
@@ -2872,36 +3141,53 @@ impl Semantics {
 			};
 			if !subjects.reads(&self.types, clause.subject)
 				|| !failed.is_empty()
-					&& reads_failed(&self.types, clause.subject, &failed)
-			{
+					&& reads_failed(
+						&self.decls,
+						&self.types,
+						clause.subject,
+						&failed,
+					) {
 				continue;
 			}
 			self.solver.record_proving(judgement, clause.origin);
 			let stated = subjects.stated(
 				&mut self.types,
-				(&self.generic_envs, frame, arguments),
+				(&self.generic_frames, frame, arguments),
 				clause.subject,
 			);
 			let receiver = if matches!(
 				self.types.resolve(clause.subject),
-				Type::TypeProjection { .. }
+				Type::Alias { .. }
 			) {
 				self.normalize(
 					strings,
 					assumption_context,
 					stated,
 					NormalizationDepth::Deep,
-					RewriteFlags::ALL,
+					RewriteMode::TypesAndValues,
 				)?
 			} else {
 				stated
 			};
+			let required_trait_args = if clause.trait_args.is_empty() {
+				TypeList::EMPTY
+			} else {
+				self.types.substitute_type_list(
+					clause.trait_args,
+					Substitution {
+						frames: &self.generic_frames,
+						frame,
+						args: arguments,
+					},
+				)
+			};
 			if self
-				.find_trait_impl_query(
+				.find_applied_trait_impl_query(
 					strings,
 					assumption_context,
 					receiver,
 					clause.trait_index,
+					required_trait_args,
 				)?
 				.is_some()
 			{
@@ -2938,10 +3224,12 @@ impl Semantics {
 						})
 						|| !failed.is_empty()
 							&& (reads_failed(
+								&self.decls,
 								&self.types,
 								clause.projection,
 								&failed,
 							) || reads_failed(
+								&self.decls,
 								&self.types,
 								clause.value,
 								&failed,
@@ -2951,14 +3239,14 @@ impl Semantics {
 					self.solver.record_proving(judgement, clause.origin);
 					let projection = subjects.stated(
 						&mut self.types,
-						(&self.generic_envs, frame, arguments),
+						(&self.generic_frames, frame, arguments),
 						clause.projection,
 					);
 					let required = self.types.substitute(
 						clause.value,
 						Substitution {
-							envs: &self.generic_envs,
-							env: frame,
+							frames: &self.generic_frames,
+							frame,
 							args: arguments,
 						},
 					);
@@ -2967,14 +3255,14 @@ impl Semantics {
 						assumption_context,
 						projection,
 						NormalizationDepth::Deep,
-						RewriteFlags::ALL,
+						RewriteMode::TypesAndValues,
 					)?;
 					let expected = self.normalize(
 						strings,
 						assumption_context,
 						required,
 						NormalizationDepth::Deep,
-						RewriteFlags::ALL,
+						RewriteMode::TypesAndValues,
 					)?;
 					if found == expected
 						|| found == TypeIndex::ERROR
@@ -3002,10 +3290,12 @@ impl Semantics {
 								clause.subject,
 								clause.target.trait_index,
 							)) || reads_failed(
+								&self.decls,
 								&self.types,
 								clause.subject,
 								&failed,
 							) || reads_failed(
+								&self.decls,
 								&self.types,
 								clause.ty,
 								&failed,
@@ -3015,7 +3305,7 @@ impl Semantics {
 					self.solver.record_proving(judgement, clause.origin);
 					let stated = subjects.stated(
 						&mut self.types,
-						(&self.generic_envs, frame, arguments),
+						(&self.generic_frames, frame, arguments),
 						clause.subject,
 					);
 					let subject = self.normalize(
@@ -3023,13 +3313,13 @@ impl Semantics {
 						assumption_context,
 						stated,
 						NormalizationDepth::Deep,
-						RewriteFlags::ALL,
+						RewriteMode::TypesAndValues,
 					)?;
 					let ty = self.types.substitute(
 						clause.ty,
 						Substitution {
-							envs: &self.generic_envs,
-							env: frame,
+							frames: &self.generic_frames,
+							frame,
 							args: arguments,
 						},
 					);
@@ -3038,7 +3328,7 @@ impl Semantics {
 						assumption_context,
 						ty,
 						NormalizationDepth::Deep,
-						RewriteFlags::ALL,
+						RewriteMode::TypesAndValues,
 					)?;
 					if subject == TypeIndex::ERROR || ty == TypeIndex::ERROR {
 						continue;
@@ -3107,8 +3397,7 @@ impl Semantics {
 		&mut self,
 		assumption_context: AssumptionEnvIdx,
 		receiver: TypeIndex,
-		trait_index: TraitIdx,
-		assoc_type_index: AssocTypeIdx,
+		assoc_type_index: AliasIdx,
 	) -> Result<EqualityLookup, SolverError> {
 		let mut first = None;
 		// No allocation for the usual zero/one-equality lookup. Competing
@@ -3135,18 +3424,20 @@ impl Semantics {
 				.final_range()
 				.expect("a ready walk reached only final clauses");
 			for clause in tables.clauses.equalities(equalities) {
-				let Type::TypeProjection {
+				let Some(Projection {
+					declaration: clause_assoc,
 					base,
-					trait_index: clause_trait,
-					assoc_type_index: clause_assoc,
-				} = *types.resolve(clause.projection)
+				}) = types.projection(clause.projection)
 				else {
 					unreachable!("an equality is on a projection")
 				};
-				if clause_trait != trait_index
-					|| clause_assoc != assoc_type_index
-					|| !source.names(types, tables.generic_envs, base, receiver)
-				{
+				if clause_assoc != assoc_type_index
+					|| !source.names(
+						types,
+						tables.generic_frames,
+						base,
+						receiver,
+					) {
 					continue;
 				}
 				let candidate = ContextualEquality {
@@ -3183,8 +3474,8 @@ impl Semantics {
 			Some(context) => self.types.substitute(
 				fact.value,
 				Substitution {
-					envs: &self.generic_envs,
-					env: context.env,
+					frames: &self.generic_frames,
+					frame: context.frame,
 					args: &[context.receiver],
 				},
 			),
@@ -3210,7 +3501,7 @@ impl Semantics {
 			assumption_context,
 			ty,
 			NormalizationDepth::Shallow,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		);
 		self.settle(strings, result, ty, site)
 	}
@@ -3228,7 +3519,7 @@ impl Semantics {
 			assumption_context,
 			ty,
 			NormalizationDepth::Deep,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		);
 		self.settle(strings, result, ty, site)
 	}

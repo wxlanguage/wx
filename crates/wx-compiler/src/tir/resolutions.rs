@@ -33,13 +33,14 @@
 use super::body::{BodyOwner, LocalIdx, ParamIdx, TargetIdx};
 use super::decls::Declared;
 use super::decls::{
-	BindingKey, BindingLookup, DeclKind, FieldIdx, FieldOwner, FunctionIdx,
-	InherentImplIdx, ItemLoc, MemberKind, NameUse, Namespace, Scope, Tier,
-	TraitIdx, TraitImplIdx, UseItemIndex,
+	BindingLookup, DeclKind, FieldIdx, FieldOwner, FunctionIdx,
+	InherentImplIdx, ItemLoc, MemberKind, NameUse, Scope, Tier, TraitIdx,
+	TraitImplIdx, UseItemIndex,
 };
 use super::members::MemberLookup;
+use super::names::NameExplorer;
 use super::signatures::Semantics;
-use super::types::{GenericEnvIdx, GenericEnvOwner, ImplKind};
+use super::types::{GenericFrameIdx, GenericFrameOwner, ImplKind};
 use crate::ast::Keyword;
 use crate::diagnostics::{SourceSpan, TextOffset};
 use crate::vfs::FileId;
@@ -150,7 +151,7 @@ pub enum Reference {
 	},
 	/// A generic parameter, or a trait's own `Self`: its frame and position
 	/// in it.
-	TypeParam { env: GenericEnvIdx, index: u32 },
+	GenericParam { frame: GenericFrameIdx, index: u32 },
 	/// A member selected through a type: `T::A`, `<X as Tr>::A`.
 	Member(MemberKind),
 	/// The label of a jump target of the body `owner`, named by a `break`
@@ -203,8 +204,8 @@ pub enum Definition {
 		function: FunctionIdx,
 		parameter: ParamIdx,
 	},
-	TypeParam {
-		env: GenericEnvIdx,
+	GenericParam {
+		frame: GenericFrameIdx,
 		index: u32,
 	},
 	Member(MemberKind),
@@ -259,8 +260,8 @@ impl Reference {
 				function,
 				parameter,
 			},
-			Reference::TypeParam { env, index } => {
-				Definition::TypeParam { env, index }
+			Reference::GenericParam { frame, index } => {
+				Definition::GenericParam { frame, index }
 			}
 			Reference::Member(kind) => Definition::Member(kind),
 			Reference::Label { owner, target } => {
@@ -308,10 +309,11 @@ impl Semantics {
 		let decls = &self.decls;
 		match definition {
 			Definition::Item(key) => Some(decls.declaration_span(key)),
-			Definition::TypeParam { env, index } => {
+			Definition::GenericParam { frame, index } => {
 				let name =
-					self.generic_envs.param_names(env).get(index as usize)?;
-				let file = self.env_owner_file(self.generic_envs.owner(env));
+					self.generic_frames.params(frame).get(index as usize)?.name;
+				let file =
+					self.env_owner_file(self.generic_frames.owner(frame));
 				Some(SourceSpan::new(file, name.span))
 			}
 			Definition::Member(kind) => {
@@ -418,7 +420,7 @@ impl Semantics {
 		}
 		self.scope_names(
 			scope.namespace,
-			scope.generic_env,
+			scope.generic_frame,
 			used_as,
 			|name| body.local_named_at(offset, name).is_some(),
 			&mut found,
@@ -445,52 +447,56 @@ impl Semantics {
 	}
 
 	/// Where `owner`'s signature is read: the scope its declaration is
-	/// written in, and its generic env, which holds its own type parameters
+	/// written in, and its generic frame, which holds its own type parameters
 	/// and those of its trait or impl (see `names_in_signature`).
 	pub(super) fn signature_scope(
 		&self,
 		owner: Definition,
-	) -> Option<(Scope, GenericEnvIdx)> {
+	) -> Option<(Scope, GenericFrameIdx)> {
 		match owner {
 			Definition::Item(loc) => {
-				let env = match self.declaration_kind(loc) {
+				let frame = match self.declaration_kind(loc) {
 					DeclKind::Function(index) => {
-						self.functions[usize::from(index)].type_params
+						self.functions[usize::from(index)].generic_params
 					}
 					DeclKind::Struct(index) => {
-						self.structs[usize::from(index)].type_params
+						self.structs[usize::from(index)].generic_params
 					}
 					DeclKind::TypeAlias(index) => {
-						self.type_aliases[usize::from(index)].type_params
+						self.alias(index)
+							.expect("every alias is resolved")
+							.generic_params
 					}
 					DeclKind::Trait(index) => {
-						self.traits[usize::from(index)].env
+						self.traits[usize::from(index)].generic_params
 					}
 					DeclKind::Const(index) | DeclKind::EnumVariant(index) => {
-						self.constants[usize::from(index)].env
+						self.constants[usize::from(index)].generic_params
 					}
 					// Declares no type parameters.
-					_ => GenericEnvIdx::ROOT,
+					_ => GenericFrameIdx::ROOT,
 				};
-				Some((self.decls.scope(loc), env))
+				Some((self.decls.scope(loc), frame))
 			}
 			Definition::InherentImplTarget(index) => Some((
 				self.decls.inherent_impls[usize::from(index)].namespace,
 				self.inherent_impls[usize::from(index)]
 					.as_ref()?
-					.type_params,
+					.generic_params,
 			)),
 			Definition::TraitImplTarget(index) => Some((
 				self.decls.trait_impls[usize::from(index)].namespace,
-				self.trait_impls[usize::from(index)].as_ref()?.type_params,
+				self.trait_impls[usize::from(index)]
+					.as_ref()?
+					.generic_params,
 			)),
 			_ => None,
 		}
 	}
 
 	/// What a bare name used as `used_as` can mean in `namespace` with the
-	/// type parameters of `env`, after the locals a body lists itself: as a
-	/// type, the parameters along `env`'s chain (each kept when no nearer one
+	/// type parameters of `frame`, after the locals a body lists itself: as
+	/// a type, the parameters along `frame`'s chain (each kept when no nearer one
 	/// of its name hides it), then the items of `namespace` and of the core
 	/// prelude an unqualified lookup finds (`lookup_unqualified`), accessible
 	/// from `namespace`, that can be written there and that no parameter, or
@@ -501,26 +507,30 @@ impl Semantics {
 	fn scope_names(
 		&self,
 		namespace: Scope,
-		env: GenericEnvIdx,
+		frame: GenericFrameIdx,
 		used_as: NameUse,
 		is_local: impl Fn(SymbolU32) -> bool,
 		found: &mut Vec<(SymbolU32, Definition)>,
 	) {
 		if used_as == NameUse::Type {
-			let envs = std::iter::successors(Some(env), |&env| {
-				self.generic_envs.parent(env)
+			let chain = std::iter::successors(Some(frame), |&frame| {
+				self.generic_frames.parent(frame)
 			});
-			for frame in envs {
-				for (index, name) in
-					self.generic_envs.param_names(frame).iter().enumerate()
+			for declaring in chain {
+				for (index, param) in
+					self.generic_frames.params(declaring).iter().enumerate()
 				{
+					let name = param.name;
 					let index = index as u32;
-					if self.generic_envs.resolve(env, name.inner)
-						== Some((frame, index))
+					if self.generic_frames.resolve(frame, name.inner)
+						== Some((declaring, index))
 					{
 						found.push((
 							name.inner,
-							Definition::TypeParam { env: frame, index },
+							Definition::GenericParam {
+								frame: declaring,
+								index,
+							},
 						));
 					}
 				}
@@ -529,8 +539,8 @@ impl Semantics {
 			// parameter. A written parameter/refinement takes precedence,
 			// just as it does in `resolve_type_path`.
 			let self_name = Keyword::SelfPascal.symbol();
-			if self.generic_envs.resolve(env, self_name).is_none()
-				&& let Some((kind, _)) = self.resolve_impl_self(env)
+			if self.generic_frames.resolve(frame, self_name).is_none()
+				&& let Some((kind, _)) = self.resolve_impl_self(frame)
 			{
 				let definition = match kind {
 					ImplKind::Inherent(index) => {
@@ -548,25 +558,18 @@ impl Semantics {
 		let hidden = |tier: Tier, name: SymbolU32| match (used_as, tier) {
 			(NameUse::Value, Tier::Value) => is_local(name),
 			(NameUse::Value | NameUse::Type | NameUse::Pattern, Tier::Type) => {
-				self.generic_envs.resolve(env, name).is_some()
+				self.generic_frames.resolve(frame, name).is_some()
 			}
 			_ => false,
 		};
-		let roots = [
-			Namespace::from(namespace),
-			Namespace::Package(self.decls.namespaces.core_package()),
-		];
+		let mut explorer = NameExplorer::default();
 		for &tier in used_as.listed_tiers() {
-			for name in self.candidates(&roots, tier) {
-				if hidden(tier, name) {
-					continue;
-				}
-				let key = BindingKey::new(tier, name);
-				let lookup = self.decls.namespaces.lookup_unqualified(
-					&self.decls.use_items,
-					namespace,
-					key,
-				);
+			for (key, lookup) in
+				explorer.in_scope(&self.decls, namespace, |key, kind| {
+					key.tier == tier
+						&& !hidden(tier, key.symbol)
+						&& kind.is_some_and(|kind| used_as.admits(tier, kind))
+				}) {
 				if let BindingLookup::Found {
 					target, reachable, ..
 				} = lookup
@@ -574,7 +577,7 @@ impl Semantics {
 					&& used_as.admits(tier, self.declaration_kind(loc))
 					&& reachable
 				{
-					found.push((name, Definition::Item(loc)));
+					found.push((key.symbol, Definition::Item(loc)));
 				}
 			}
 		}
@@ -595,28 +598,32 @@ impl Semantics {
 		prefix: ItemLoc,
 		used_as: NameUse,
 	) -> Vec<(SymbolU32, Definition)> {
-		let namespaces = &self.decls.namespaces;
-		let Some(base) = namespaces.entered_by(prefix) else {
+		let Some(base) = self.decls.entered_by(prefix) else {
 			return Vec::new();
 		};
 		let mut found: Vec<(SymbolU32, Definition)> = Vec::new();
+		let mut explorer = NameExplorer::default();
 		for &tier in used_as.listed_tiers() {
-			for name in self.candidates(&[base], tier) {
+			for (key, lookup) in explorer.in_namespace(
+				&self.decls,
+				accessor,
+				base,
+				|key, kind| {
+					key.tier == tier
+						&& kind.is_some_and(|kind| used_as.admits(tier, kind))
+				},
+			) {
+				let name = key.symbol;
 				if used_as == NameUse::Import
 					&& (is_path_keyword(name)
 						|| found.iter().any(|&(listed, _)| listed == name))
 				{
 					continue;
 				}
-				let key = BindingKey::new(tier, name);
 				if let BindingLookup::Found {
 					target, reachable, ..
-				} = namespaces.lookup(
-					&self.decls.use_items,
-					accessor,
-					base,
-					key,
-				) && let Some(loc) = target.loc()
+				} = lookup
+					&& let Some(loc) = target.loc()
 					&& used_as.admits(tier, self.declaration_kind(loc))
 					&& reachable
 				{
@@ -639,7 +646,7 @@ impl Semantics {
 		let mut found = Vec::new();
 		self.scope_names(
 			scope,
-			GenericEnvIdx::ROOT,
+			GenericFrameIdx::ROOT,
 			used_as,
 			|_| false,
 			&mut found,
@@ -756,9 +763,9 @@ impl Semantics {
 		let mut next = 0;
 		while let Some(&current) = traits.get(next) {
 			next += 1;
-			let env = self.traits[usize::from(current)].env;
-			let own_self = self.generic_envs.param_types(env)[0];
-			let range = self.assumption_envs.requirements(env).range();
+			let frame = self.traits[usize::from(current)].generic_params;
+			let own_self = self.generic_frames.param_types(frame)[0];
+			let range = self.assumption_envs.requirements(frame).range();
 			for clause in self.clauses.traits(range) {
 				if clause.subject == own_self
 					&& clause.source == clause.origin
@@ -780,38 +787,7 @@ impl Semantics {
 	/// The scope a module or an import block declared at `loc` opens, where
 	/// the items written inside it are.
 	pub fn scope_entered_by(&self, loc: ItemLoc) -> Option<Scope> {
-		self.decls.namespaces.entered_by(loc)?.as_scope()
-	}
-
-	/// Every name of `tier` a lookup in `roots` might find, each once: their
-	/// own bindings and those their globs reach. A superset: the callers
-	/// keep what the lookup itself finds.
-	fn candidates(&self, roots: &[Namespace], tier: Tier) -> Vec<SymbolU32> {
-		let namespaces = &self.decls.namespaces;
-		let mut pending = roots.to_vec();
-		let mut visited = Vec::new();
-		let mut names = Vec::new();
-		while let Some(namespace) = pending.pop() {
-			if visited.contains(&namespace) {
-				continue;
-			}
-			visited.push(namespace);
-			for key in namespaces.symbols(namespace).bindings.keys() {
-				if key.tier == tier && !names.contains(&key.symbol) {
-					names.push(key.symbol);
-				}
-			}
-			if let Some(scope) = namespace.as_scope() {
-				pending.extend(
-					namespaces
-						.scope(scope)
-						.glob_imports
-						.iter()
-						.map(|glob| glob.namespace),
-				);
-			}
-		}
-		names
+		self.decls.namespaces.as_scope(self.decls.entered_by(loc)?)
 	}
 
 	/// The checked body of `owner`, if it has one.
@@ -832,31 +808,34 @@ impl Semantics {
 		self.decls.file_id(owner.loc(&self.decls))
 	}
 
-	fn env_owner_file(&self, owner: GenericEnvOwner) -> FileId {
+	fn env_owner_file(&self, owner: GenericFrameOwner) -> FileId {
 		let decls = &self.decls;
 		match owner {
-			GenericEnvOwner::Constant(index) => {
+			GenericFrameOwner::Package(package) => decls
+				.namespaces
+				.file_id(decls.namespaces.package_scope(package).into()),
+			GenericFrameOwner::Constant(index) => {
 				decls.file_id(decls.constants[usize::from(index)].loc)
 			}
-			GenericEnvOwner::Enum(index) => {
+			GenericFrameOwner::Enum(index) => {
 				decls.file_id(decls.enums[usize::from(index)].loc)
 			}
-			GenericEnvOwner::Struct(index) => {
+			GenericFrameOwner::Struct(index) => {
 				decls.file_id(decls.structs[usize::from(index)].loc)
 			}
-			GenericEnvOwner::Function(index) => {
+			GenericFrameOwner::Function(index) => {
 				decls.file_id(decls.functions[usize::from(index)].loc)
 			}
-			GenericEnvOwner::Trait(index) => {
+			GenericFrameOwner::Trait(index) => {
 				decls.file_id(decls.traits[usize::from(index)].loc)
 			}
-			GenericEnvOwner::TypeAlias(index) => {
-				decls.file_id(decls.type_aliases[usize::from(index)].loc)
+			GenericFrameOwner::TypeAlias(index) => {
+				decls.file_id(decls.aliases[usize::from(index)].loc)
 			}
-			GenericEnvOwner::InherentImpl(index) => {
+			GenericFrameOwner::InherentImpl(index) => {
 				decls.inherent_impls[usize::from(index)].file_id
 			}
-			GenericEnvOwner::TraitImpl(index) => {
+			GenericFrameOwner::TraitImpl(index) => {
 				decls.trait_impls[usize::from(index)].file_id
 			}
 		}
@@ -885,7 +864,7 @@ mod tests {
 	use crate::diagnostics::DiagnosticCode;
 	use crate::diagnostics::{Diagnostics, TextSpan};
 	use crate::tir::body::Local;
-	use crate::tir::decls::{BindingKey, DeclKind, Scope, StructIdx};
+	use crate::tir::decls::{BindingKey, DeclKind, StructIdx};
 	use crate::tir::impls::ImplTarget;
 	use crate::tir::paths::PathResolver;
 	use crate::tir::signatures::Semantics;
@@ -918,8 +897,10 @@ mod tests {
 			let parse_diagnostics = compilation.collect_diagnostics();
 			assert!(!parse_diagnostics.has_errors(), "{parse_diagnostics:?}");
 			let sema = crate::tir::check(&compilation, &mut strings);
-			let file =
-				sema.decls.namespaces.file_id(Scope::Package(root).into());
+			let file = sema
+				.decls
+				.namespaces
+				.file_id(sema.decls.namespaces.package_scope(root).into());
 			Self {
 				source,
 				file,
@@ -997,7 +978,7 @@ mod tests {
 					let name = self.strings.resolve(name).unwrap();
 					match definition {
 						Definition::Local { .. } => format!("{name} (local)"),
-						Definition::TypeParam { .. } => {
+						Definition::GenericParam { .. } => {
 							format!("{name} (param)")
 						}
 						_ => name.to_string(),
@@ -1050,7 +1031,10 @@ mod tests {
 			)
 			.resolve_path(
 				self.file,
-				Scope::Package(self.sema.decls.root_package),
+				self.sema
+					.decls
+					.namespaces
+					.package_scope(self.sema.decls.root_package),
 				&segments,
 				tier,
 			);
@@ -1207,7 +1191,7 @@ mod tests {
 		"});
 		assert!(matches!(
 			a.at("x: T", "T", Tier::Type),
-			Some(Reference::TypeParam { .. })
+			Some(Reference::GenericParam { .. })
 		));
 		assert_eq!(
 			a.at("x: T", "T", Tier::Type),
@@ -1607,9 +1591,9 @@ mod tests {
 				<T as Tr>::make(value)
 			}
 		"});
-		let parameter = Reference::TypeParam {
-			env: a.sema.functions[usize::from(a.function_index("f"))]
-				.type_params,
+		let parameter = Reference::GenericParam {
+			frame: a.sema.functions[usize::from(a.function_index("f"))]
+				.generic_params,
 			index: 0,
 		};
 		for context in [
@@ -1669,8 +1653,8 @@ mod tests {
 		};
 		assert_eq!(
 			a.at("self: Self", "Self", Tier::Type),
-			Some(Reference::TypeParam {
-				env: a.sema.traits[usize::from(trait_index)].env,
+			Some(Reference::GenericParam {
+				frame: a.sema.traits[usize::from(trait_index)].generic_params,
 				index: 0,
 			})
 		);
@@ -2298,11 +2282,10 @@ mod tests {
 		}
 		let shapes = analysis.declaration("shapes", Tier::Type);
 		let inside = first(analysis.sema.scope_entered_by(shapes).unwrap());
-		for name in ["inner", "super", "self", "package", "Bool"] {
+		for name in ["inner", "super", "self", "package", "core", "Bool"] {
 			assert!(inside.contains(&name.to_string()), "{name}: {inside:?}");
 		}
-		// `core` is bound in the package's root scope only.
-		for name in ["shapes", "core", "area"] {
+		for name in ["shapes", "area"] {
 			assert!(!inside.contains(&name.to_string()), "{name}: {inside:?}");
 		}
 	}
@@ -2389,7 +2372,9 @@ mod tests {
 			.map(|(name, definition)| {
 				let name = analysis.strings.resolve(name).unwrap();
 				match definition {
-					Definition::TypeParam { .. } => format!("{name} (param)"),
+					Definition::GenericParam { .. } => {
+						format!("{name} (param)")
+					}
 					_ => name.to_string(),
 				}
 			})

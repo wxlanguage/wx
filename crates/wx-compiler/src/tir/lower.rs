@@ -42,27 +42,26 @@
 use std::collections::{HashMap, VecDeque};
 
 use codespan_reporting::diagnostic::{Diagnostic, Label};
-use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 use string_interner::symbol::{Symbol, SymbolU32};
 
 use super::body::{
 	Body, ElementOrder, ExprIdx, ExprKind, FunctionImplementation, PatIdx,
 	ScopeIdx,
 };
-use super::bounds::AssumptionEnvIdx;
+use super::clauses::AssumptionEnvIdx;
 use super::decls::{
-	Attributes, Declared, FieldIdx, FunctionIdx, GlobalIdx, MemoryIdx,
-	PackageMemberItem, Scope,
+	Attributes, Declared, FieldIdx, FunctionIdx, NamespaceOwner,
 };
-use super::eval::Val;
+use super::eval::{GlobalInstance, MemoryInstance, Val};
 use super::intrinsics::Intrinsic;
 use super::literals::ConcreteType;
 use super::members::ResolvedFunction;
 use super::signatures::Semantics;
-use super::solver::{NormalizationDepth, RewriteFlags};
+use super::solver::{NormalizationDepth, RewriteMode};
 use super::types::Primitive;
 use super::types::{
-	GenericArgs, GenericEnvIdx, Substitution, Type, TypeIndex, TypeList,
+	GenericArgs, GenericFrameIdx, Substitution, Type, TypeIndex, TypeList,
 };
 use crate::ast::{BinaryOp, Spanned, StringInterner, UnaryOp};
 use crate::diagnostics::{DiagnosticCode, TextSpan};
@@ -149,8 +148,8 @@ struct FunctionState {
 	/// in, and the instance's arguments for its parameters. A body type is
 	/// made concrete with both where it is read (`Lowerer::expr_ty`); every
 	/// type past that point has no parameter.
-	env: GenericEnvIdx,
-	args: Box<[TypeIndex]>,
+	frame: GenericFrameIdx,
+	args: SmallVec<[TypeIndex; 4]>,
 	/// The instance being lowered, which a call in its body records as the
 	/// callee's caller.
 	instance: FunctionInstance,
@@ -236,21 +235,17 @@ struct Lowerer<'a> {
 	imports: Vec<mir::Import>,
 	/// Indexed by `GlobalId`.
 	globals: Vec<mir::Global>,
-	/// Each source global's backend identity, given the first time something
-	/// names it; indexed by `GlobalIdx`.
-	global_ids: Vec<Option<mir::GlobalId>>,
+	/// Each source global instance's backend identity, given the first time
+	/// something names it.
+	global_ids: HashMap<GlobalInstance, mir::GlobalId>,
 	/// Indexed by `MemoryId`.
 	memories: Vec<mir::MemoryInfo>,
-	/// Each source memory's backend identity, given the first time something
-	/// names it (a pointer into it, an access, an export); indexed by
-	/// `MemoryIdx`.
-	memory_ids: Vec<Option<mir::MemoryId>>,
+	/// Each source memory instance's backend identity, given the first time
+	/// something names it (a pointer into it, an access, an export).
+	memory_ids: HashMap<MemoryInstance, mir::MemoryId>,
 	/// Backend identity, minted here per instance. Never a source or Wasm
 	/// index.
 	ids: HashMap<FunctionInstance, mir::FunctionId>,
-	/// The operation the compiler supplies for each of core's package
-	/// function parameters: the compiler is core's instantiator.
-	intrinsics: FxHashMap<FunctionIdx, Intrinsic>,
 	/// How each struct, tuple and fat pointer type lowered so far is held
 	/// on the stack.
 	shapes: StackShapes,
@@ -274,9 +269,6 @@ pub(super) fn build(
 	sema: &mut Semantics,
 	strings: &StringInterner,
 ) -> Result<mir::MIR, ()> {
-	let global_count = sema.decls.globals.len();
-	let memory_count = sema.decls.memories.len();
-	let intrinsics = core_intrinsics(strings, sema);
 	Lowerer {
 		sema,
 		strings,
@@ -284,11 +276,10 @@ pub(super) fn build(
 		function_flags: Vec::new(),
 		imports: Vec::new(),
 		globals: Vec::new(),
-		global_ids: vec![None; global_count],
+		global_ids: HashMap::new(),
 		memories: Vec::new(),
-		memory_ids: vec![None; memory_count],
+		memory_ids: HashMap::new(),
 		ids: HashMap::new(),
-		intrinsics,
 		shapes: StackShapes::default(),
 		signatures: mir::Signatures::default(),
 		statics: statics::StaticData::default(),
@@ -297,32 +288,6 @@ pub(super) fn build(
 		next_id: 0,
 	}
 	.run()
-}
-
-/// Each function in core's package contract is the operation of its name.
-/// Core is maintained with the compiler, so an unknown name is an invariant
-/// failure.
-fn core_intrinsics(
-	strings: &StringInterner,
-	sema: &Semantics,
-) -> FxHashMap<FunctionIdx, Intrinsic> {
-	let decls = &sema.decls;
-	decls.package_contracts[decls.namespaces.core_package().as_usize()]
-		.members
-		.values()
-		.filter_map(|member| match member.item {
-			PackageMemberItem::Function(function) => Some(function),
-			PackageMemberItem::Constant(_) | PackageMemberItem::Type(_) => None,
-		})
-		.map(|function| {
-			let name = strings.resolve(decls.name(function).inner).unwrap();
-			let intrinsic =
-				Intrinsic::from_core_name(name).unwrap_or_else(|| {
-					panic!("unknown core function parameter `{name}`")
-				});
-			(function, intrinsic)
-		})
-		.collect()
 }
 
 impl<'a> Lowerer<'a> {
@@ -347,14 +312,14 @@ impl<'a> Lowerer<'a> {
 					});
 				}
 				super::signatures::ExportedItem::Global(global) => {
-					let id = self.global(global)?;
+					let id = self.global(GlobalInstance::of(global))?;
 					mir_exports.push(mir::Export {
 						name,
 						item: mir::Item::Global(id),
 					});
 				}
 				super::signatures::ExportedItem::Memory(memory) => {
-					let id = self.memory(memory);
+					let id = self.memory(MemoryInstance::of(memory));
 					mir_exports.push(mir::Export {
 						name,
 						item: mir::Item::Memory(id),
@@ -420,27 +385,24 @@ impl<'a> Lowerer<'a> {
 		type_args: GenericArgs,
 		span: TextSpan,
 	) -> Result<(FunctionInstance, Dispatch), ()> {
-		let written: Vec<TypeIndex> =
-			self.sema.generic_args.types(type_args).to_vec();
 		// Normalized, so a projection the instance's arguments reduce
 		// (`M::Size`, an operator's `Self`) selects its impl.
-		let args = written
-			.into_iter()
-			.map(|arg| {
-				let arg = self.substitute(arg, state.env, &state.args);
-				self.normalize_type(arg, state.file_id, span)
-			})
-			.collect::<Result<Vec<TypeIndex>, ()>>()?;
+		let mut args = SmallVec::with_capacity(type_args.len());
+		for index in 0..type_args.len() {
+			let arg = self.sema.generic_args.types(type_args)[index];
+			let arg = self.substitute(arg, state.frame, &state.args);
+			args.push(self.normalize_type(arg, state.file_id, span)?);
+		}
 		let (function, args, dispatch) =
-			match self.sema.resolve_function(self.strings, function, &args) {
+			match self.sema.resolve_function(self.strings, function, args) {
 				Ok(ResolvedFunction::Instance { function, args }) => {
 					(function, args, Dispatch::Direct)
 				}
 				Ok(ResolvedFunction::Item { function, args }) => {
 					(function, args, Dispatch::Item)
 				}
-				Ok(ResolvedFunction::Builtin) => {
-					(function, args.into(), Dispatch::Supplied)
+				Ok(ResolvedFunction::Builtin { args }) => {
+					(function, args, Dispatch::Supplied)
 				}
 				Ok(ResolvedFunction::Abstract) => {
 					unreachable!("an instance's arguments are concrete")
@@ -499,10 +461,10 @@ impl<'a> Lowerer<'a> {
 			let definition = self.sema.decls.declaration_span(function.loc);
 			let (definition_file, definition_span) =
 				(definition.file_id, definition.span);
-			let item = self.sema.types.intern_function(
-				instance.function,
-				self.sema.types.list(instance.args).to_vec().as_slice(),
-			);
+			let item = self.sema.types.intern(Type::Function {
+				func_index: instance.function,
+				type_args: instance.args,
+			});
 			let name =
 				self.sema.type_formatter(self.strings).display_type(item);
 			self.sema.diagnostics.push(
@@ -556,15 +518,8 @@ impl<'a> Lowerer<'a> {
 			FunctionImplementation::Imported(import) => {
 				return self.lower_imported_function(instance, import);
 			}
-			FunctionImplementation::Parameter => {
-				if let Some(&intrinsic) = self.intrinsics.get(&function) {
-					return self.lower_intrinsic_function(instance, intrinsic);
-				}
-				self.unsupported(
-					file_id,
-					name_span,
-					"an unfulfilled package function parameter",
-				)?;
+			FunctionImplementation::Intrinsic(intrinsic) => {
+				return self.lower_intrinsic_function(instance, intrinsic);
 			}
 			FunctionImplementation::Declaration => {
 				self.unsupported(
@@ -574,25 +529,26 @@ impl<'a> Lowerer<'a> {
 				)?;
 			}
 		}
+		let args: SmallVec<[TypeIndex; 4]> =
+			self.sema.types.list(instance.args).into();
 		let (signature, param_types, result_type) =
-			self.lower_signature(instance)?;
-		let env = self.sema.functions[usize::from(function)].type_params;
-		let args: Box<[TypeIndex]> = self.sema.types.list(instance.args).into();
+			self.lower_signature(instance, &args)?;
+		let frame = self.sema.functions[usize::from(function)].generic_params;
 
 		// The evaluator reads the body, which lowering holds: the instance's
 		// static data is evaluated first, and lowering reads the values.
 		let index = self.sema.function_implementations[usize::from(function)]
 			.body()
 			.expect("only a defined function enters body lowering");
-		let statics = self.sema.body(index).statics().to_vec();
-		for expr in statics {
+		for at in 0..self.sema.body(index).statics().len() {
+			let expr = self.sema.body(index).statics()[at];
 			let _ = self.sema.static_value(self.strings, function, &args, expr);
 		}
 		let body = std::mem::take(&mut self.sema.bodies[usize::from(index)]);
 		let lowered = self.lower_body(
 			instance,
 			file_id,
-			env,
+			frame,
 			args,
 			&body,
 			&param_types,
@@ -653,12 +609,12 @@ impl<'a> Lowerer<'a> {
 			self.sema.decls.functions[usize::from(instance.function)].loc,
 		);
 		let (signature, param_types, result_type) =
-			self.lower_signature(instance)?;
+			self.lower_signature(instance, &[])?;
 		let mut state = FunctionState {
 			file_id,
-			env: self.sema.functions[usize::from(instance.function)]
-				.type_params,
-			args: Box::default(),
+			frame: self.sema.functions[usize::from(instance.function)]
+				.generic_params,
+			args: SmallVec::new(),
 			instance,
 			bindings: Vec::new(),
 			locals: Vec::new(),
@@ -715,7 +671,9 @@ impl<'a> Lowerer<'a> {
 		import: super::decls::ImportIdx,
 	) -> Result<(), ()> {
 		let id = self.ids[&instance];
-		let (signature, _, _) = self.lower_signature(instance)?;
+		let args: SmallVec<[TypeIndex; 4]> =
+			self.sema.types.list(instance.args).into();
+		let (signature, _, _) = self.lower_signature(instance, &args)?;
 		let entry =
 			mir::ImportIdx::new(u32::try_from(self.imports.len()).unwrap());
 		self.imports.push(mir::Import {
@@ -741,28 +699,36 @@ impl<'a> Lowerer<'a> {
 	/// value's type, and an import entry or its compile-time value.
 	pub(super) fn global(
 		&mut self,
-		global: GlobalIdx,
+		global: GlobalInstance,
 	) -> Result<mir::GlobalId, ()> {
-		if let Some(id) = self.global_ids[usize::from(global)] {
+		if let Some(&id) = self.global_ids.get(&global) {
 			return Ok(id);
 		}
-		let decl = &self.sema.decls.globals[usize::from(global)];
-		let (file_id, name, mutable) = (
+		let decl = &self.sema.decls.globals[usize::from(global.global)];
+		let (file_id, name, mutable, pkg_id, namespace) = (
 			self.sema.decls.file_id(decl.loc),
 			self.sema.decls.item(decl.loc).name,
 			decl.mut_trait_impl_index.is_some(),
+			self.sema.decls.package_id(decl.loc),
+			decl.loc.namespace,
 		);
-		let value_type = self.sema.global_value_type(global);
+		let value_type = self.sema.global_value_type(global.global);
+		let value_type = if global.args.is_empty() {
+			value_type
+		} else {
+			let pkg_frame = self.sema.package_frame(pkg_id);
+			let args: SmallVec<[TypeIndex; 4]> =
+				self.sema.types.list(global.args).into();
+			let substituted = self.substitute(value_type, pkg_frame, &args);
+			self.normalize_type(substituted, file_id, name.span)?
+		};
 		// The checker proved it one Wasm value: a scalar, which a struct of
 		// one (`Meters(u32)`) is too.
 		let ty = self.lower_type(value_type, file_id, name.span)?;
 		let id = mir::GlobalId::new(u32::try_from(self.globals.len()).unwrap());
-		let origin = match self
-			.sema
-			.decls
-			.scope(self.sema.decls.globals[usize::from(global)].loc)
-		{
-			Scope::Import(import_index) => {
+		let owner = self.sema.decls.namespaces.owner(namespace);
+		let origin = match owner {
+			NamespaceOwner::Import(import_index) => {
 				let entry = mir::ImportIdx::new(
 					u32::try_from(self.imports.len()).unwrap(),
 				);
@@ -771,7 +737,7 @@ impl<'a> Lowerer<'a> {
 						.external_name
 						.inner,
 					name: self.sema.decls.import_entries
-						[&global.loc(&self.sema.decls)]
+						[&global.global.loc(&self.sema.decls)]
 						.field
 						.inner,
 					item: mir::Item::Global(id),
@@ -779,10 +745,11 @@ impl<'a> Lowerer<'a> {
 				mir::Origin::Imported(entry)
 			}
 			_ => {
-				let value = self.sema.global_values[usize::from(global)]
-					.as_deref()
-					.expect("a checked global without errors has a value");
-				let [scalar] = value else {
+				let &[scalar] = self
+					.sema
+					.global_instance_value(self.strings, global)
+					.ok_or(())?
+				else {
 					unreachable!("a global's value is one Wasm value")
 				};
 				mir::Origin::Defined(match scalar.val {
@@ -818,19 +785,20 @@ impl<'a> Lowerer<'a> {
 			},
 			origin,
 		});
-		self.global_ids[usize::from(global)] = Some(id);
+		self.global_ids.insert(global, id);
 		Ok(id)
 	}
 
 	/// `memory`'s backend identity, lowered the first time something names
 	/// it. Its kind is its `Size`, and its limits are what the checker read
 	/// from its `#[memory_limits]`.
-	pub(super) fn memory(&mut self, memory: MemoryIdx) -> mir::MemoryId {
-		if let Some(id) = self.memory_ids[usize::from(memory)] {
+	pub(super) fn memory(&mut self, memory: MemoryInstance) -> mir::MemoryId {
+		if let Some(&id) = self.memory_ids.get(&memory) {
 			return id;
 		}
 		let memory_type = self.sema.types.intern(Type::Memory {
-			memory_index: memory,
+			memory_index: memory.memory,
+			type_args: memory.args,
 		});
 		let kind = match self.sema.address_primitive(
 			self.strings,
@@ -844,15 +812,17 @@ impl<'a> Lowerer<'a> {
 		let id =
 			mir::MemoryId::new(u32::try_from(self.memories.len()).unwrap());
 		// Checked against the memory's `Size`: a count of pages it holds.
-		let limits = self.sema.decls.memories[usize::from(memory)].limits;
+		let limits =
+			self.sema.decls.memories[usize::from(memory.memory)].limits;
 		let pages =
 			|bound: Option<Spanned<u64>>| bound.map(|pages| pages.inner);
-		let origin = match self
-			.sema
-			.decls
-			.scope(self.sema.decls.memories[usize::from(memory)].loc)
-		{
-			Scope::Import(import_index) => {
+		let owner = self.sema.decls.namespaces.owner(
+			self.sema.decls.memories[usize::from(memory.memory)]
+				.loc
+				.namespace,
+		);
+		let origin = match owner {
+			NamespaceOwner::Import(import_index) => {
 				let entry = mir::ImportIdx::new(
 					u32::try_from(self.imports.len()).unwrap(),
 				);
@@ -861,7 +831,7 @@ impl<'a> Lowerer<'a> {
 						.external_name
 						.inner,
 					name: self.sema.decls.import_entries
-						[&memory.loc(&self.sema.decls)]
+						[&memory.memory.loc(&self.sema.decls)]
 						.field
 						.inner,
 					item: mir::Item::Memory(id),
@@ -877,11 +847,12 @@ impl<'a> Lowerer<'a> {
 			max_pages: pages(limits.max_pages),
 			origin,
 		});
-		self.memory_ids[usize::from(memory)] = Some(id);
+		self.memory_ids.insert(memory, id);
 		id
 	}
 
-	/// The memory a concrete `Type::Memory` names.
+	/// The memory a concrete `Type::Memory` names, with its captured arguments
+	/// normalized so equivalent constant spellings share one backend identity.
 	pub(super) fn memory_of_type(
 		&mut self,
 		memory: TypeIndex,
@@ -890,29 +861,36 @@ impl<'a> Lowerer<'a> {
 			self.strings,
 			AssumptionEnvIdx::ROOT,
 			memory,
-			NormalizationDepth::Shallow,
-			RewriteFlags::ALL,
+			NormalizationDepth::Deep,
+			RewriteMode::TypesAndValues,
 		) else {
 			unreachable!("a concrete memory type normalizes")
 		};
-		let Type::Memory { memory_index } = *self.sema.types.resolve(memory)
+		let Type::Memory {
+			memory_index,
+			type_args,
+		} = *self.sema.types.resolve(memory)
 		else {
 			unreachable!("a checked place or pointer is in a declared memory")
 		};
-		self.memory(memory_index)
+		self.memory(MemoryInstance {
+			memory: memory_index,
+			args: type_args,
+		})
 	}
 
 	/// `instance`'s MIR signature, and its parameter and result types.
 	fn lower_signature(
 		&mut self,
 		instance: FunctionInstance,
+		args: &[TypeIndex],
 	) -> Result<(mir::SignatureIndex, Vec<mir::ValueType>, mir::ValueType), ()>
 	{
 		let function = instance.function;
-		let (type_params, param_list, return_type) = {
+		let (generic_params, param_list, return_type) = {
 			let signature = &self.sema.functions[usize::from(function)];
 			(
-				signature.type_params,
+				signature.generic_params,
 				signature.param_types,
 				signature.return_type,
 			)
@@ -927,20 +905,19 @@ impl<'a> Lowerer<'a> {
 		// checked call, and the checker refuses to export a generic function
 		// (E2018), so a missing argument is a broken invariant.
 		assert_eq!(
-			self.sema.generic_envs.identity_args(type_params).len(),
-			instance.args.len(),
+			self.sema.generic_frames.identity_args(generic_params).len(),
+			args.len(),
 			"an instance has an argument for every parameter in its chain"
 		);
 
-		// Copy the lists out so lowering a type may borrow `sema` mutably.
-		let args: Box<[TypeIndex]> = self.sema.types.list(instance.args).into();
-		let params: Vec<TypeIndex> = self.sema.types.list(param_list).to_vec();
-		let mut param_types = Vec::with_capacity(params.len());
-		for ty in params {
-			let ty = self.substitute(ty, type_params, &args);
+		// Read one parameter by index before lowering may grow the type arena.
+		let mut param_types = Vec::with_capacity(param_list.len());
+		for at in 0..param_list.len() {
+			let ty = self.sema.types.list(param_list)[at];
+			let ty = self.substitute(ty, generic_params, args);
 			param_types.push(self.lower_type(ty, file_id, name_span)?);
 		}
-		let return_type = self.substitute(return_type, type_params, &args);
+		let return_type = self.substitute(return_type, generic_params, args);
 		let result_type = self.lower_type(return_type, file_id, name_span)?;
 
 		// Each parameter is its scalars, as its locals are, and so is the
@@ -955,19 +932,19 @@ impl<'a> Lowerer<'a> {
 		Ok((index, param_types, result_type))
 	}
 
-	/// `ty`, written where `env`'s parameters are in scope, with `args` for
+	/// `ty`, written where `frame`'s parameters are in scope, with `args` for
 	/// them. Not normalized: `lower_type` normalizes what it lowers.
 	fn substitute(
 		&mut self,
 		ty: TypeIndex,
-		env: GenericEnvIdx,
+		frame: GenericFrameIdx,
 		args: &[TypeIndex],
 	) -> TypeIndex {
 		let ty = self.sema.types.substitute(
 			ty,
 			Substitution {
-				envs: &self.sema.generic_envs,
-				env,
+				frames: &self.sema.generic_frames,
+				frame,
 				args,
 			},
 		);
@@ -985,7 +962,7 @@ impl<'a> Lowerer<'a> {
 		state: &FunctionState,
 		pattern: PatIdx,
 	) -> TypeIndex {
-		self.substitute(body.pattern_ty(pattern), state.env, &state.args)
+		self.substitute(body.pattern_ty(pattern), state.frame, &state.args)
 	}
 
 	/// The primitive `expr`'s type is held as, in this instance (an enum's
@@ -1021,7 +998,7 @@ impl<'a> Lowerer<'a> {
 	) -> Result<Option<Primitive>, ()> {
 		let ty = self.normalize_type(ty, file_id, span)?;
 		match *self.sema.types.resolve(ty) {
-			Type::Enum { enum_index } => {
+			Type::Enum { enum_index, .. } => {
 				let repr = self.sema.enums[usize::from(enum_index)].repr;
 				self.scalar_primitive(repr, file_id, span)
 			}
@@ -1036,15 +1013,15 @@ impl<'a> Lowerer<'a> {
 		state: &FunctionState,
 		expr: ExprIdx,
 	) -> TypeIndex {
-		self.substitute(body.ty(expr), state.env, &state.args)
+		self.substitute(body.ty(expr), state.frame, &state.args)
 	}
 
 	fn lower_body(
 		&mut self,
 		instance: FunctionInstance,
 		file_id: FileId,
-		env: GenericEnvIdx,
-		args: Box<[TypeIndex]>,
+		frame: GenericFrameIdx,
+		args: SmallVec<[TypeIndex; 4]>,
 		body: &Body,
 		param_types: &[mir::ValueType],
 		result_type: mir::ValueType,
@@ -1059,7 +1036,7 @@ impl<'a> Lowerer<'a> {
 
 		let mut state = FunctionState {
 			file_id,
-			env,
+			frame,
 			args,
 			instance,
 			bindings: vec![LocalRun::EMPTY; body.locals().len()],
@@ -1095,7 +1072,7 @@ impl<'a> Lowerer<'a> {
 			{
 				continue;
 			}
-			let ty = self.substitute(local.ty, env, &state.args);
+			let ty = self.substitute(local.ty, frame, &state.args);
 			let ty = self.lower_type(ty, file_id, local.name.span)?;
 			let mutability = if local.mut_span.is_some() {
 				mir::Mutability::Mutable
@@ -1390,6 +1367,9 @@ impl<'a> Lowerer<'a> {
 				constant,
 				type_args,
 			} => self.lower_constant(body, state, expr, constant, type_args, ty),
+			ExprKind::ConstParam { param } => {
+				self.lower_const_param(body, state, expr, param, ty)
+			}
 			ExprKind::String(_)
 			| ExprKind::Array { .. }
 			| ExprKind::ArrayRepeat { .. } => self.lower_static(body, state, expr, ty),
@@ -1516,6 +1496,116 @@ impl<'a> Lowerer<'a> {
 		)
 	}
 
+	/// Whether `function` is `PartialEq`'s `ne` (`Some(true)`) or `eq`
+	/// (`Some(false)`), which the compiler supplies for a structurally equal
+	/// type; `None` for any other function.
+	fn supplied_equality(&self, function: FunctionIdx) -> Option<bool> {
+		let operators = &self.sema.operators;
+		let is = |op| operators.binary(op).map(|m| m.method) == Some(function);
+		if is(BinaryOp::Eq) {
+			Some(false)
+		} else if is(BinaryOp::NotEq) {
+			Some(true)
+		} else {
+			None
+		}
+	}
+
+	/// `PartialEq::eq`, or `ne` when `ne`, of a structurally equal type,
+	/// which the compiler supplies: both operands evaluated once, in order,
+	/// then compared scalar by scalar, the results joined by `and` (`or` for
+	/// `ne`). Every scalar of a structurally equal value is an integer, so
+	/// bit equality is its equality; a zero-sized one is always equal.
+	fn lower_supplied_equality(
+		&mut self,
+		body: &Body,
+		state: &mut FunctionState,
+		receiver: Option<ExprIdx>,
+		args: ExprIdx,
+		ne: bool,
+		ty: mir::ValueType,
+	) -> Result<mir::ExprId, ()> {
+		let mut prefix = Vec::new();
+		let (lhs, rhs) = match receiver {
+			Some(receiver) => {
+				let lhs = self.lower_expr(body, state, receiver)?;
+				if state.ty(lhs) == mir::ValueType::Never {
+					return Ok(lhs);
+				}
+				let (set, lhs) = self.temporary(state, lhs);
+				prefix.push(set);
+				let rhs = self.lower_expr(body, state, args)?;
+				if state.ty(rhs) == mir::ValueType::Never {
+					return Ok(self.sequence(state, prefix, rhs));
+				}
+				let (set, rhs) = self.temporary(state, rhs);
+				prefix.push(set);
+				(lhs, rhs)
+			}
+			// Named by path (`PartialEq::eq(a, b)`): `args` holds both
+			// operands, the scalars of one after the other's.
+			None => {
+				let both = self.lower_expr(body, state, args)?;
+				if state.ty(both) == mir::ValueType::Never {
+					return Ok(both);
+				}
+				let (set, both) = self.temporary(state, both);
+				prefix.push(set);
+				let len = both.len / 2;
+				let lhs = LocalRun {
+					start: both.start,
+					len,
+				};
+				let rhs = LocalRun {
+					start: both.start + len,
+					len,
+				};
+				(lhs, rhs)
+			}
+		};
+		let (compare, join) = if ne {
+			(mir::CompareOp::Ne, mir::BinaryOp::Or)
+		} else {
+			(mir::CompareOp::Eq, mir::BinaryOp::And)
+		};
+		let mut value = None;
+		for (left, right) in lhs.locals().zip(rhs.locals()) {
+			let scalar = state.locals[usize::from(left)].ty;
+			let lhs =
+				state.push(mir::ExprKind::LocalGet { local: left }, scalar);
+			let rhs =
+				state.push(mir::ExprKind::LocalGet { local: right }, scalar);
+			let test = state.push(
+				mir::ExprKind::Compare {
+					op: compare,
+					lhs,
+					rhs,
+				},
+				ty,
+			);
+			value = Some(match value {
+				None => test,
+				Some(lhs) => state.push(
+					mir::ExprKind::Binary {
+						op: join,
+						lhs,
+						rhs: test,
+					},
+					ty,
+				),
+			});
+		}
+		let value = value.unwrap_or_else(|| {
+			state.push(
+				mir::ExprKind::Int {
+					value: i64::from(!ne),
+				},
+				ty,
+			)
+		});
+		Ok(self.sequence(state, prefix, value))
+	}
+
 	/// A call of `function` with `type_args`, as `Call`/`AbstractCall` hold
 	/// it, or, with a `receiver`, as `MethodCall`/`AbstractMethodCall` do.
 	/// `args` is the value of the parameters after the receiver.
@@ -1533,6 +1623,12 @@ impl<'a> Lowerer<'a> {
 		let span = body.span(expr);
 		let (callee, dispatch) =
 			self.resolve_call(state, function, type_args, span)?;
+		if matches!(dispatch, Dispatch::Supplied)
+			&& let Some(ne) = self.supplied_equality(callee.function)
+		{
+			return self
+				.lower_supplied_equality(body, state, receiver, args, ne, ty);
+		}
 		let mut prefix = Vec::new();
 		let receiver = match (receiver, dispatch) {
 			(Some(receiver), Dispatch::Direct) => {
@@ -1560,7 +1656,9 @@ impl<'a> Lowerer<'a> {
 			}
 			(None, _) => None,
 		};
-		if let Some(&intrinsic) = self.intrinsics.get(&callee.function) {
+		if let FunctionImplementation::Intrinsic(intrinsic) =
+			self.sema.function_implementations[usize::from(callee.function)]
+		{
 			debug_assert!(receiver.is_none(), "an intrinsic is no method");
 			let call = self.lower_intrinsic(
 				body, state, expr, callee, intrinsic, args, ty,
@@ -2222,7 +2320,7 @@ impl<'a> Lowerer<'a> {
 			Type::F64 => mir::ValueType::F64,
 			Type::Never => mir::ValueType::Never,
 			// `Bool` among them: `enum Bool(u8)`.
-			Type::Enum { enum_index } => {
+			Type::Enum { enum_index, .. } => {
 				let repr = self.sema.enums[usize::from(enum_index)].repr;
 				self.lower_type(repr, file_id, span)?
 			}
@@ -2289,7 +2387,7 @@ impl<'a> Lowerer<'a> {
 			AssumptionEnvIdx::ROOT,
 			ty,
 			NormalizationDepth::Deep,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		) {
 			Ok(ty) => Ok(ty),
 			Err(_) => {
@@ -2320,12 +2418,23 @@ impl<'a> Lowerer<'a> {
 				struct_index,
 				type_args,
 			} => {
+				assert!(
+					matches!(
+						self.sema.type_is_finite(
+							self.strings,
+							AssumptionEnvIdx::ROOT,
+							ty,
+						),
+						Ok(true)
+					),
+					"checking reports every infinite struct"
+				);
 				let (signature_env, field_list) = {
 					let signature =
 						&self.sema.structs[usize::from(struct_index)];
-					(signature.type_params, signature.field_types)
+					(signature.generic_params, signature.field_types)
 				};
-				let args: Box<[TypeIndex]> =
+				let args: SmallVec<[TypeIndex; 4]> =
 					self.sema.types.list(type_args).into();
 				let mut fields = Vec::with_capacity(field_list.len());
 				for at in 0..field_list.len() {
@@ -2333,8 +2442,8 @@ impl<'a> Lowerer<'a> {
 					fields.push(self.sema.types.substitute(
 						field,
 						Substitution {
-							envs: &self.sema.generic_envs,
-							env: signature_env,
+							frames: &self.sema.generic_frames,
+							frame: signature_env,
 							args: &args,
 						},
 					));
@@ -2512,8 +2621,11 @@ fn binary_kind(
 
 #[cfg(test)]
 mod tests {
+	mod usage;
+
 	use super::*;
 	use crate::diagnostics::Diagnostics;
+	use crate::opt;
 	use crate::tir::body::BodyOwner;
 	use crate::tir::decls::{ConstIdx, MemberOwner};
 	use crate::tir::resolutions::Reference;
@@ -2597,7 +2709,7 @@ mod tests {
 			func wide() -> f64 { value::<f64>() }
 			export { narrow as "narrow", wide as "wide" }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let text =
 				"1.0000000596046447753906250000000000000000000000000000001";
@@ -2663,7 +2775,7 @@ mod tests {
 	}
 
 	fn instantiate(source: &str) -> (wasmtime::Store<()>, wasmtime::Instance) {
-		instantiate_with_policy(source, Some(mir::inline::Policy::DEFAULT))
+		instantiate_with_policy(source, Some(opt::inline::Policy::DEFAULT))
 	}
 
 	/// An engine with the proposals lowering emits: a memory with a `u64`
@@ -2679,7 +2791,7 @@ mod tests {
 	/// sequence `wx build` runs (`backend::emit`).
 	fn instantiate_with_policy(
 		source: &str,
-		policy: Option<mir::inline::Policy>,
+		policy: Option<opt::inline::Policy>,
 	) -> (wasmtime::Store<()>, wasmtime::Instance) {
 		let mut strings = crate::symbols::Keyword::create_interner();
 		let graph =
@@ -2707,7 +2819,7 @@ mod tests {
 
 	#[test]
 	#[should_panic(
-		expected = "unknown core function parameter `unknown_operation`"
+		expected = "core declares an unknown intrinsic `unknown_operation`"
 	)]
 	fn an_unknown_core_intrinsic_is_a_compiler_invariant_failure() {
 		let source = r#"
@@ -2718,7 +2830,8 @@ mod tests {
 			type u32;
 			enum Bool(value: u8) { False = 0, True = 1 }
 			struct Char(value: u32);
-			package func unknown_operation();
+			#[intrinsic]
+			pub func unknown_operation();
 		"#;
 		let mut strings = crate::symbols::Keyword::create_interner();
 		let graph = crate::tir::signatures::tests::core_source_graph(
@@ -2775,13 +2888,6 @@ mod tests {
 			impl Errno {
 				pub const SUCCESS: Self = Self(0);
 				pub const BADF: Self = Self(8);
-			}
-			impl PartialEq for Errno {
-				func eq(self: Self, other: Self) -> Bool {
-					local Errno(a) = self;
-					local Errno(b) = other;
-					a == b
-				}
 			}
 			impl Eq for Errno {}
 			func f(x: u16) -> u32 {
@@ -2894,7 +3000,7 @@ mod tests {
 	#[test]
 	fn an_exported_intrinsic_is_its_expansion_over_its_parameters() {
 		let source = r#"
-			use core::{
+			use core::intrinsics::{
 				i32_add, u32_div, f64_sqrt, u64_extend_u32,
 				i32_reinterpret_f32, u32_lt, trap,
 			};
@@ -2920,7 +3026,7 @@ mod tests {
 			let code = mir.code(mir::FunctionId::new(index as u32));
 			assert_eq!(code.callees().count(), 0);
 		}
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let add = instance
 				.get_typed_func::<(i32, i32), i32>(&mut store, "add")
@@ -2961,7 +3067,7 @@ mod tests {
 	#[test]
 	fn exporting_an_intrinsic_leaves_its_calls_expanded_in_place() {
 		let source = r#"
-			use core::i32_add;
+			use core::intrinsics::i32_add;
 			func run(a: i32) -> i32 { i32_add(a, 1) }
 			export { run as "run", i32_add as "add" }
 		"#;
@@ -2996,13 +3102,13 @@ mod tests {
 	#[test]
 	fn scalar_intrinsics_expand_by_identity_and_preserve_operand_types() {
 		let source = r#"
-			use core::i32_add as sum;
+			use core::intrinsics::i32_add as sum;
 			func i32_add(a: i32, b: i32) -> i32 { a - b }
 			func run() -> i32 { sum(20, 22) + i32_add(10, 3) }
-			func unsigned(a: u32, b: u32) -> u32 { core::u32_div(a, b) }
-			func compare(a: u32, b: u32) -> Bool { core::u32_lt(a, b) }
-			func convert(x: u32) -> f64 { core::f64_sqrt(core::f64_convert_u32(x)) }
-			func bits(x: f32) -> i32 { core::i32_reinterpret_f32(x) }
+			func unsigned(a: u32, b: u32) -> u32 { core::intrinsics::u32_div(a, b) }
+			func compare(a: u32, b: u32) -> Bool { core::intrinsics::u32_lt(a, b) }
+			func convert(x: u32) -> f64 { core::intrinsics::f64_sqrt(core::intrinsics::f64_convert_u32(x)) }
+			func bits(x: f32) -> i32 { core::intrinsics::i32_reinterpret_f32(x) }
 			export { run as "run", unsigned as "unsigned", compare as "compare", convert as "convert", bits as "bits" }
 		"#;
 		let mut strings = crate::symbols::Keyword::create_interner();
@@ -3067,19 +3173,19 @@ mod tests {
 	fn split_scalar_intrinsics_preserve_width_and_signedness() {
 		let source = r#"
 			func signed32(a: i32, b: i32) -> (i32, i32, i32, Bool) {
-				(core::i32_div(a, b), core::i32_rem(a, b), core::i32_shr(a, 1), core::i32_lt(a, b))
+				(core::intrinsics::i32_div(a, b), core::intrinsics::i32_rem(a, b), core::intrinsics::i32_shr(a, 1), core::intrinsics::i32_lt(a, b))
 			}
 			func unsigned32(a: u32, b: u32) -> (u32, u32, u32, Bool) {
-				(core::u32_div(a, b), core::u32_rem(a, b), core::u32_shr(a, 1), core::u32_lt(a, b))
+				(core::intrinsics::u32_div(a, b), core::intrinsics::u32_rem(a, b), core::intrinsics::u32_shr(a, 1), core::intrinsics::u32_lt(a, b))
 			}
 			func signed64(a: i64, b: i64) -> (i64, i64, i64, Bool) {
-				(core::i64_div(a, b), core::i64_rem(a, b), core::i64_shr(a, 1), core::i64_lt(a, b))
+				(core::intrinsics::i64_div(a, b), core::intrinsics::i64_rem(a, b), core::intrinsics::i64_shr(a, 1), core::intrinsics::i64_lt(a, b))
 			}
 			func unsigned64(a: u64, b: u64) -> (u64, u64, u64, Bool) {
-				(core::u64_div(a, b), core::u64_rem(a, b), core::u64_shr(a, 1), core::u64_lt(a, b))
+				(core::intrinsics::u64_div(a, b), core::intrinsics::u64_rem(a, b), core::intrinsics::u64_shr(a, 1), core::intrinsics::u64_lt(a, b))
 			}
 			func multiply(a: i32, b: i64, c: f32, d: f64) -> (i32, i64, f32, f64) {
-				(core::i32_mul(a, 3), core::i64_mul(b, 3), core::f32_div(core::f32_mul(c, 3), 2), core::f64_div(core::f64_mul(d, 3), 2))
+				(core::intrinsics::i32_mul(a, 3), core::intrinsics::i64_mul(b, 3), core::intrinsics::f32_div(core::intrinsics::f32_mul(c, 3), 2), core::intrinsics::f64_div(core::intrinsics::f64_mul(d, 3), 2))
 			}
 			export { signed32 as "signed32", unsigned32 as "unsigned32", signed64 as "signed64", unsigned64 as "unsigned64", multiply as "multiply" }
 		"#;
@@ -3141,7 +3247,7 @@ mod tests {
 			func subtract(a: i32, b: i32) -> i32 { a - b }
 			func run() -> i32 {
 				local mut x: i32 = 0;
-				local a: i32 = core::i32_sub{
+				local a: i32 = core::intrinsics::i32_sub{
 					b: block { x = x + 1; x },
 					a: block { x = x + 1; x },
 				};
@@ -3191,7 +3297,7 @@ mod tests {
 			}
 			export { named, single, state }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			for (name, expected) in
 				[("named", 3), ("single", 10), ("state", 10)]
@@ -3234,8 +3340,8 @@ mod tests {
 	fn intrinsics_accept_computed_argument_tuples_and_diverging_arguments() {
 		let source = r#"
 			func pair(x: i32) -> (i32, i32) { (x, 2) }
-			func run(x: i32) -> i32 { core::i32_sub(pair(x)) }
-			func operand() -> i32 { core::i32_add(1, core::trap()) }
+			func run(x: i32) -> i32 { core::intrinsics::i32_sub(pair(x)) }
+			func operand() -> i32 { core::intrinsics::i32_add(1, core::trap()) }
 			export { run as "run", operand as "operand" }
 		"#;
 		let (mut store, instance) = instantiate(source);
@@ -3266,7 +3372,7 @@ mod tests {
 					export {{ run }}
 					"#
 				);
-				for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+				for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 					let (mut store, instance) =
 						instantiate_with_policy(&source, policy);
 					let run = instance.get_func(&mut store, "run").unwrap();
@@ -3302,7 +3408,7 @@ mod tests {
 			func read() -> i32 { trace.get() }
 			export { divide, remainder, read }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			for name in ["divide", "remainder"] {
 				let run = instance
@@ -3325,20 +3431,20 @@ mod tests {
 					r#"
 					global mut trace: i32 = 0;
 					func discarded(x: {from}) -> i32 {{
-						local _ = core::{to}_trunc_{from}(x);
+						local _ = core::intrinsics::{to}_trunc_{from}(x);
 						42
 					}}
 					func ordered(x: {from}) -> i32 {{
-						local result = core::{to}_trunc_{from}(x);
+						local result = core::intrinsics::{to}_trunc_{from}(x);
 						trace.set(9);
 						if (result == 0) {{ 0 }} else {{ 1 }}
 					}}
-					func converted(x: {from}) -> {to} {{ core::{to}_trunc_{from}(x) }}
+					func converted(x: {from}) -> {to} {{ core::intrinsics::{to}_trunc_{from}(x) }}
 					func read() -> i32 {{ trace.get() }}
 					export {{ discarded, ordered, converted, read }}
 					"#
 				);
-				for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+				for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 					let (mut store, instance) =
 						instantiate_with_policy(&source, policy);
 					for invalid in [f64::NAN, f64::INFINITY, 1e30] {
@@ -3403,7 +3509,7 @@ mod tests {
 			func run(x: i32) -> i32 { (10 / x) * 0 }
 			export { run }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let run = instance
 				.get_typed_func::<i32, i32>(&mut store, "run")
@@ -3431,7 +3537,7 @@ mod tests {
 			}
 			export { branch, repeat }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let branch = instance
 				.get_typed_func::<i32, i32>(&mut store, "branch")
@@ -3462,7 +3568,7 @@ mod tests {
 			}
 			export { divide32, divide64, remainder32, remainder64, overflow32, overflow64, folded }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			assert!(
 				instance
@@ -3647,7 +3753,7 @@ mod tests {
 			}
 			export { u8_ops, i8_ops, u16_ops, i16_ops }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let u8_ops = instance
 				.get_typed_func::<i32, (i32, i32, i32, i32)>(
@@ -3703,7 +3809,7 @@ mod tests {
 			}
 			export { compound }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let compound = instance
 				.get_typed_func::<(i32, i32), (i32, i32)>(
@@ -3731,7 +3837,7 @@ mod tests {
 			}
 			export { u8_ops, i8_ops }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let u8_ops = instance
 				.get_typed_func::<(i32, i32), (i32, i32, i32)>(
@@ -3753,36 +3859,25 @@ mod tests {
 
 	#[test]
 	fn unavailable_function_implementations_are_explicit_diagnostics() {
-		for (source, message) in [
-			(
-				r#"package func trap() -> !; func run() -> ! { trap() } export { run as "run" }"#,
-				"unfulfilled package function",
-			),
-			(
-				r#"func trap() -> !; func run() -> ! { trap() } export { run as "run" }"#,
-				"without an implementation",
-			),
-		] {
-			let mut strings = crate::symbols::Keyword::create_interner();
-			let graph = crate::tir::signatures::tests::source_graph(
-				source,
-				&mut strings,
-			);
-			let mut sema = crate::tir::check(&graph, &mut strings);
-			let mir = crate::tir::lower(&mut sema, &strings).ok();
-			let diagnostics = sema.diagnostics();
-			assert!(
-				mir.is_none(),
-				"unsupported implementation must not emit MIR"
-			);
-			assert!(
-				diagnostics.iter().any(|d| d.message.contains(message)
-					&& d.code.as_deref()
-						== Some(DiagnosticCode::UnsupportedExpression.code())
-					&& !d.labels.is_empty()),
-				"expected {message:?}, got {diagnostics:#?}"
-			);
-		}
+		let source = r#"func trap() -> !; func run() -> ! { trap() } export { run as "run" }"#;
+		let message = "without an implementation";
+		let mut strings = crate::symbols::Keyword::create_interner();
+		let graph =
+			crate::tir::signatures::tests::source_graph(source, &mut strings);
+		let mut sema = crate::tir::check(&graph, &mut strings);
+		let mir = crate::tir::lower(&mut sema, &strings).ok();
+		let diagnostics = sema.diagnostics();
+		assert!(
+			mir.is_none(),
+			"unsupported implementation must not emit MIR"
+		);
+		assert!(
+			diagnostics.iter().any(|d| d.message.contains(message)
+				&& d.code.as_deref()
+					== Some(DiagnosticCode::UnsupportedExpression.code())
+				&& !d.labels.is_empty()),
+			"expected {message:?}, got {diagnostics:#?}"
+		);
 	}
 
 	/// Three imports under one Wasm name: two with the same Wasm type, one
@@ -4010,7 +4105,7 @@ mod tests {
 			}
 			export { run }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let run = instance
 				.get_typed_func::<(), i32>(&mut store, "run")
@@ -4040,7 +4135,7 @@ mod tests {
 			}
 			export { called, aggregate }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			for (name, expected) in [("called", 15), ("aggregate", 12)] {
 				let run = instance
@@ -4076,7 +4171,7 @@ mod tests {
 			}
 			export { branch, repeat }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let branch = instance
 				.get_typed_func::<i32, i32>(&mut store, "branch")
@@ -4209,7 +4304,7 @@ mod tests {
 		let bytes = crate::backend::emit(
 			&mut mir,
 			&strings,
-			Some(crate::mir::inline::Policy::DEFAULT),
+			Some(crate::opt::inline::Policy::DEFAULT),
 		)
 		.expect("lowered MIR must encode")
 		.encode();
@@ -4534,7 +4629,7 @@ mod tests {
 			}
 			export { run, identity }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let run = instance
 				.get_typed_func::<(), i32>(&mut store, "run")
@@ -4566,7 +4661,7 @@ mod tests {
 			}
 			export { run }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let run = instance
 				.get_typed_func::<(), i32>(&mut store, "run")
@@ -4588,7 +4683,7 @@ mod tests {
 			}
 			export { run, read }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let run = instance
 				.get_typed_func::<(), i32>(&mut store, "run")
@@ -4848,6 +4943,38 @@ mod tests {
 		assert_eq!(small.call(&mut store, 4).unwrap(), 5);
 		assert_eq!(large.call(&mut store, 1 << 40).unwrap(), (1 << 40) + 2);
 		assert_eq!(float.call(&mut store, 1.0).unwrap(), 1.5);
+	}
+
+	#[test]
+	fn lexical_trait_scope_selects_the_member_without_restricting_proofs() {
+		let source = r#"
+			struct S();
+			mod a {
+				pub trait A: StackValue {
+					func extension(self: Self) -> u32 { 1 }
+				}
+				impl A for super::S {}
+			}
+			mod b {
+				pub trait B: StackValue {
+					func extension(self: Self) -> u32 { 2 }
+				}
+				impl B for super::S {}
+			}
+			use a::A as Imported;
+			func bounded<T: b::B>(x: T) -> u32 { x.extension() }
+			func run() -> u32 {
+				S().extension() * 100
+					+ <S as b::B>::extension(S()) * 10
+					+ bounded(S())
+			}
+			export { run as "run" }
+		"#;
+		let (mut store, instance) = instantiate(source);
+		let run = instance
+			.get_typed_func::<(), u32>(&mut store, "run")
+			.unwrap();
+		assert_eq!(run.call(&mut store, ()).unwrap(), 122);
 	}
 
 	#[test]
@@ -5656,7 +5783,7 @@ mod tests {
 			}
 			export { sum, later }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			for (name, expected) in [("sum", 6), ("later", 120)] {
 				let run = instance
@@ -5682,7 +5809,7 @@ mod tests {
 			}
 			export { sum }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let sum = instance
 				.get_typed_func::<i32, i32>(&mut store, "sum")
@@ -5719,7 +5846,7 @@ mod tests {
 			}
 			export { aggregate, block_result }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let aggregate = instance
 				.get_typed_func::<i32, (i32, i32, i32)>(&mut store, "aggregate")
@@ -5752,7 +5879,7 @@ mod tests {
 			}
 			export { run }
 		"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let run = instance
 				.get_typed_func::<i32, (i32, i32, i32)>(&mut store, "run")
@@ -5801,7 +5928,7 @@ mod tests {
             }
             export { run as "run" }
         "#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let run = instance
 				.get_typed_func::<i32, f64>(&mut store, "run")
@@ -5850,7 +5977,7 @@ mod tests {
 				iterations += 1;
 			}
 		}
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let escape = instance
 				.get_typed_func::<(f64, f64, i32), i32>(&mut store, "escape")
@@ -6134,6 +6261,21 @@ mod tests {
 				.unwrap(),
 			-1.5
 		);
+	}
+
+	#[test]
+	fn enum_initializers_use_the_surrounding_scope_not_variant_bindings() {
+		let source = r#"
+			const Base: u32 = 7;
+			enum Value(value: u32) { Base = 2, Result = Base }
+			func run() -> Value { Value::Result }
+			export { run as "run" }
+		"#;
+		let (mut store, instance) = instantiate(source);
+		let run = instance
+			.get_typed_func::<(), u32>(&mut store, "run")
+			.unwrap();
+		assert_eq!(run.call(&mut store, ()).unwrap(), 7);
 	}
 
 	/// A variant written without a value counts on from the one before it;
@@ -6449,6 +6591,71 @@ mod tests {
 				.unwrap(),
 			1
 		);
+	}
+
+	/// `==` on a structurally equal type is the compiler's comparison, scalar
+	/// by scalar: on a struct with an `Eq` impl, a tuple and `Char`, and
+	/// through a generic `T: PartialEq` instantiated with an integer, an
+	/// enum and an `Eq` struct, which nothing supplied before.
+	#[test]
+	fn structural_equality_compares_every_scalar() {
+		let source = r#"
+            enum Color(value: u8) { Red = 0, Green = 1 }
+            struct P(x: i32, y: u64);
+            impl Eq for P {}
+            struct Pair<T>(a: T, b: T);
+            impl<T: Eq> Eq for Pair<T> {}
+            struct Unit();
+            impl Eq for Unit {}
+            func same<T: PartialEq>(a: T, b: T) -> Bool { a == b }
+            func structs(x: i32) -> Bool { P(1, 2) == P(x, 2) && P(1, 2) != P(1, 3) }
+            func tuples(x: i32) -> Bool { (x, x) == (1, 1) }
+            func chars(x: Char) -> Bool { x == 'a' }
+            func generic_int(x: i32) -> Bool { same(x, 7) }
+            func generic_enum(x: i32) -> Bool {
+                local c = if (x == 0) { Color::Red } else { Color::Green };
+                same(c, Color::Green)
+            }
+            func generic_struct(x: u32) -> Bool { same(Pair(1, x), Pair(1, 2)) }
+            func by_path(x: i32) -> Bool { <P as PartialEq>::eq(P(x, 0), P(4, 0)) }
+            func units() -> Bool { Unit() == Unit() }
+            export {
+                structs as "structs", tuples as "tuples", chars as "chars",
+                generic_int as "generic_int", generic_enum as "generic_enum",
+                generic_struct as "generic_struct", by_path as "by_path",
+                units as "units",
+            }
+        "#;
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
+			let (mut store, instance) = instantiate_with_policy(source, policy);
+			let mut call = |name: &str, args: (i32, i32)| -> i32 {
+				let func = instance.get_func(&mut store, name).unwrap();
+				let ty = func.ty(&store);
+				let params: Vec<_> = [args.0, args.1]
+					.into_iter()
+					.take(ty.params().len())
+					.map(wasmtime::Val::I32)
+					.collect();
+				let mut results = [wasmtime::Val::I32(0)];
+				func.call(&mut store, &params, &mut results).unwrap();
+				results[0].unwrap_i32()
+			};
+			assert_eq!(call("structs", (1, 0)), 1);
+			assert_eq!(call("structs", (2, 0)), 0);
+			assert_eq!(call("tuples", (1, 0)), 1);
+			assert_eq!(call("tuples", (2, 0)), 0);
+			assert_eq!(call("chars", ('a' as i32, 0)), 1);
+			assert_eq!(call("chars", ('b' as i32, 0)), 0);
+			assert_eq!(call("generic_int", (7, 0)), 1);
+			assert_eq!(call("generic_int", (8, 0)), 0);
+			assert_eq!(call("generic_enum", (1, 0)), 1);
+			assert_eq!(call("generic_enum", (0, 0)), 0);
+			assert_eq!(call("generic_struct", (2, 0)), 1);
+			assert_eq!(call("generic_struct", (3, 0)), 0);
+			assert_eq!(call("by_path", (4, 0)), 1);
+			assert_eq!(call("by_path", (5, 0)), 0);
+			assert_eq!(call("units", (0, 0)), 1);
+		}
 	}
 
 	/// A diverging receiver prevents the method from running.
@@ -6970,22 +7177,16 @@ mod tests {
 		assert_eq!(run.call(&mut store, 'z' as i32).unwrap(), 3);
 	}
 
-	/// An aggregate constant pattern dispatches to the type's own `Eq` impl,
-	/// not to a field-by-field comparison. Here `10` equals `20` because the
-	/// impl compares only the last digit.
+	/// A struct constant pattern compares the subject's structure with the
+	/// constant's, field by field: an `Eq` type's equality is its fields'.
 	#[test]
-	fn an_aggregate_constant_pattern_uses_the_types_equality() {
+	fn a_struct_constant_pattern_compares_its_fields() {
 		let source = r#"
-            struct P(x: i32);
-            impl PartialEq for P {
-                func eq(self: Self, other: Self) -> Bool {
-                    self.x % 10 == other.x % 10
-                }
-            }
+            struct P(x: i32, y: u64);
             impl Eq for P {}
-            const TEN: P = P(10);
-            func run(p: P) -> i32 {
-                match (p) {
+            const TEN: P = P(10, 1);
+            func run(x: i32) -> i32 {
+                match (P(x, 1)) {
                     const TEN => 1,
                     _ => 2,
                 }
@@ -6996,8 +7197,8 @@ mod tests {
 		let run = instance
 			.get_typed_func::<i32, i32>(&mut store, "run")
 			.unwrap();
-		assert_eq!(run.call(&mut store, 20).unwrap(), 1);
-		assert_eq!(run.call(&mut store, 21).unwrap(), 2);
+		assert_eq!(run.call(&mut store, 10).unwrap(), 1);
+		assert_eq!(run.call(&mut store, 20).unwrap(), 2);
 	}
 
 	/// A multi-scalar aggregate constant is materialized flat and passed to
@@ -7006,11 +7207,6 @@ mod tests {
 	fn a_multi_field_aggregate_constant_matches_through_eq() {
 		let source = r#"
             struct Pair(a: i32, b: i32);
-            impl PartialEq for Pair {
-                func eq(self: Self, other: Self) -> Bool {
-                    self.a == other.a && self.b == other.b
-                }
-            }
             impl Eq for Pair {}
             const ORIGIN: Pair = Pair(0, 0);
             func run(p: Pair) -> i32 {
@@ -7460,7 +7656,7 @@ mod tests {
 		let built = crate::backend::emit(
 			&mut built,
 			&strings,
-			Some(mir::inline::Policy::DEFAULT),
+			Some(opt::inline::Policy::DEFAULT),
 		)
 		.expect("lowered MIR must encode")
 		.encode();
@@ -8177,7 +8373,7 @@ mod tests {
 		export { folded, runtime }
 	"#;
 		let mut results = Vec::new();
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let runtime = instance
 				.get_typed_func::<(i32, u32), (i32, i32, i32, i32)>(
@@ -8208,7 +8404,7 @@ mod tests {
 		}
 		export { signed, unsigned }
 	"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let signed = instance
 				.get_typed_func::<(i32, i32), (i32, i32, i32, i32, i32, i32)>(
@@ -8259,10 +8455,10 @@ mod tests {
 		func run(x: f64) -> (f64, f64, f64, Bool, Bool) {
 			(x + 0.0, x * 0.0, x / x, x == x, x != x)
 		}
-		func bits(x: f64) -> i64 { core::i64_reinterpret_f64(-x) }
+		func bits(x: f64) -> i64 { core::intrinsics::i64_reinterpret_f64(-x) }
 		export { run, bits }
 	"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let run = instance
 				.get_typed_func::<f64, (f64, f64, f64, i32, i32)>(
@@ -8323,7 +8519,7 @@ mod tests {
 		}
 		export { run }
 	"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let run = instance
 				.get_typed_func::<i32, (i32, i32, i32)>(&mut store, "run")
@@ -8365,7 +8561,7 @@ mod tests {
 		}
 		export { run }
 	"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let run = instance
 				.get_typed_func::<i32, (i32, i32)>(&mut store, "run")
@@ -8408,7 +8604,7 @@ mod tests {
 		}
 		export { run }
 	"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let run = instance
 				.get_typed_func::<(i32, i32, i32), (i32, i32)>(
@@ -8444,7 +8640,7 @@ mod tests {
 		}
 		export { run }
 	"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let run = instance
 				.get_typed_func::<(), (i32, i32)>(&mut store, "run")
@@ -8467,7 +8663,7 @@ mod tests {
 		func read() -> i32 { log.get() }
 		export { run, read }
 	"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let run = instance
 				.get_typed_func::<(), i32>(&mut store, "run")
@@ -8503,7 +8699,7 @@ mod tests {
 		}
 		export { run }
 	"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let run = instance
 				.get_typed_func::<i32, (i32, i32, i32, i32, i32)>(
@@ -8558,7 +8754,7 @@ mod tests {
 		}
 		export { gcd, crc }
 	"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let gcd = instance
 				.get_typed_func::<(u32, u32), u32>(&mut store, "gcd")
@@ -8642,7 +8838,7 @@ mod tests {
 		}
 		export { run }
 	"#;
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let mut strings = crate::symbols::Keyword::create_interner();
 			let graph = crate::tir::signatures::tests::source_graph(
 				source,
@@ -8654,7 +8850,7 @@ mod tests {
 			)
 			.expect("import must lower");
 			if let Some(policy) = policy {
-				mir::inline::run(&mut mir, policy);
+				opt::inline::run(&mut mir, policy);
 			}
 			let bytes = crate::backend::emit(&mut mir, &strings, None)
 				.unwrap()
@@ -8696,10 +8892,210 @@ mod tests {
 			wasmtime::Memory,
 		),
 	) {
-		for policy in [None, Some(mir::inline::Policy::DEFAULT)] {
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
 			let (mut store, instance) = instantiate_with_policy(source, policy);
 			let memory = instance.get_memory(&mut store, "heap").unwrap();
 			check(&mut store, &instance, memory);
+		}
+	}
+
+	/// A body generic over a function, a global or a memory reaches the item
+	/// through its trait's `SELF`, with no value passed in.
+	#[test]
+	fn an_item_type_parameter_reaches_its_item_through_self() {
+		let source = r#"
+			#[memory_limits{ min_pages: 2 }]
+			memory heap: u32;
+			global mut counter: i32 = 0;
+			func double(x: i32) -> i32 { x * 2 }
+			func apply<F: Function where { Args = (i32,), Result = i32 }>(
+				x: i32,
+			) -> i32 {
+				F::SELF.call((x,))
+			}
+			func bump<G: GlobalMut where { Value = i32 }>() -> i32 {
+				G::SELF.set(G::SELF.get() + 1);
+				G::SELF.get()
+			}
+			func pages<M: Memory where { Size = u32 }>() -> u32 {
+				M::SELF.size_pages()
+			}
+			func called() -> i32 { apply::<double>(21) }
+			func bumped() -> i32 { bump::<counter>() * 10 + bump::<counter>() }
+			func sized() -> u32 { pages::<heap>() }
+			export { called, bumped, sized, heap as "heap" }
+		"#;
+		each_policy(source, |store, instance, _| {
+			let call = |store: &mut wasmtime::Store<()>, name| {
+				instance
+					.get_typed_func::<(), i32>(&mut *store, name)
+					.unwrap()
+					.call(&mut *store, ())
+					.unwrap()
+			};
+			assert_eq!(call(store, "called"), 42);
+			assert_eq!(call(store, "bumped"), 12);
+			assert_eq!(call(store, "sized"), 2);
+		});
+	}
+
+	/// A constant parameter's value is its instance's argument.
+	#[test]
+	fn a_constant_parameter_is_its_arguments_value() {
+		let source = r#"
+			const NEG: i32 = -1;
+			func add<const N: u32>(x: u32) -> u32 { x + N }
+			func neg<const N: i64>() -> i64 { N }
+			func pick<const F: Bool>(a: i32, b: i32) -> i32 { if (F) { a } else { b } }
+			func letter<const C: Char>() -> Char { C }
+			func narrow<const N: i32>() -> i32 { N }
+			func sum() -> u32 { add::<3>(4) * 100 + add::<10>(0) }
+			func wide() -> i64 { neg::<-5>() }
+			func picked() -> i32 { pick::<const True>(1, 2) * 10 + pick::<const False>(1, 2) }
+			func code() -> u32 { transmute(letter::<'a'>()) }
+			func named() -> i32 { narrow::<-1>() * 10 + narrow::<const NEG>() }
+			export { sum, wide, picked, code, named }
+		"#;
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
+			let (mut store, instance) = instantiate_with_policy(source, policy);
+			let call_i32 = |store: &mut wasmtime::Store<()>, name| {
+				instance
+					.get_typed_func::<(), i32>(&mut *store, name)
+					.unwrap()
+					.call(&mut *store, ())
+					.unwrap()
+			};
+			assert_eq!(call_i32(&mut store, "sum"), 710);
+			assert_eq!(call_i32(&mut store, "picked"), 12);
+			assert_eq!(call_i32(&mut store, "code"), 97);
+			assert_eq!(call_i32(&mut store, "named"), -11);
+			let wide = instance
+				.get_typed_func::<(), i64>(&mut store, "wide")
+				.unwrap();
+			assert_eq!(wide.call(&mut store, ()).unwrap(), -5);
+		}
+	}
+
+	/// A literal argument and a named constant of the same value give one
+	/// instance: a literal's bits are its value's in the parameter's type.
+	#[test]
+	fn equal_constant_arguments_are_one_instance() {
+		let source = r#"
+			const NEG: i32 = -1;
+			func narrow<const N: i32>() -> i32 { N }
+			func both() -> i32 { narrow::<-1>() + narrow::<const NEG>() }
+			export { both }
+		"#;
+		let mut strings = crate::symbols::Keyword::create_interner();
+		let graph =
+			crate::tir::signatures::tests::source_graph(source, &mut strings);
+		let mir = crate::tir::lower(
+			&mut crate::tir::check(&graph, &mut strings),
+			&strings,
+		)
+		.expect("the instances lower");
+		// `both` and one instance of `narrow`.
+		assert_eq!(mir.functions.len(), 2);
+	}
+
+	/// A constant parameter as an array's length, inferred from an argument,
+	/// and in a struct and the impls over it.
+	#[test]
+	fn a_constant_parameter_is_an_arrays_length() {
+		let source = r#"
+			#[memory_limits{ min_pages: 1 }]
+			memory heap: u32;
+			struct Buf<const N: u32>(data: heap::&[u8; N]);
+			trait Count: StackValue { func count(self: Self) -> u32; }
+			impl<const N: u32> Count for Buf<N> {
+				func count(self: Self) -> u32 { N * 2 }
+			}
+			impl<const N: u32> Buf<N> {
+				func capacity(self: Self) -> u32 { N + 100 }
+			}
+			func len_of<const N: u32>(p: heap::&[u8; N]) -> u32 { N }
+			func inferred() -> u32 {
+				local p: heap::&[u8; 5] = transmute::<u32, _>(16);
+				local b = Buf(p);
+				len_of(p) * 100000 + b.count() * 1000 + b.capacity()
+			}
+			func explicit() -> u32 {
+				local p: heap::&[u8; 3] = transmute::<u32, _>(16);
+				len_of::<3>(p)
+			}
+			export { inferred, explicit, heap as "heap" }
+		"#;
+		each_policy(source, |store, instance, _| {
+			let call = |store: &mut wasmtime::Store<()>, name| {
+				instance
+					.get_typed_func::<(), u32>(&mut *store, name)
+					.unwrap()
+					.call(&mut *store, ())
+					.unwrap()
+			};
+			assert_eq!(call(store, "inferred"), 510105);
+			assert_eq!(call(store, "explicit"), 3);
+		});
+	}
+
+	/// A typed constant is the length of an array in a wider memory, and a
+	/// repeat count, as a constant parameter is.
+	#[test]
+	fn a_typed_length_fits_a_wider_memory() {
+		let source = r#"
+			#[memory_limits{ min_pages: 1 }]
+			memory wide: u64;
+			const TYPED: u32 = 4;
+			func typed() -> u64 {
+				local p: wide::&[u8; TYPED] = transmute::<u64, _>(16);
+				p.len()
+			}
+			func typed_repeat() -> u64 {
+				local a: wide::&[u8; TYPED] = [7; TYPED];
+				a.len()
+			}
+			func repeat<const N: u32>() -> u64 {
+				local a: wide::&[u8; N] = [7; N];
+				local b: wide::&[u8; N] = [8; _];
+				a.len() * 10 + b.len()
+			}
+			func repeated() -> u64 { repeat::<5>() }
+			export { typed, typed_repeat, repeated, wide as "wide" }
+		"#;
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
+			let (mut store, instance) = instantiate_with_policy(source, policy);
+			let call = |store: &mut wasmtime::Store<()>, name| {
+				instance
+					.get_typed_func::<(), i64>(&mut *store, name)
+					.unwrap()
+					.call(&mut *store, ())
+					.unwrap()
+			};
+			assert_eq!(call(&mut store, "typed"), 4);
+			assert_eq!(call(&mut store, "typed_repeat"), 4);
+			assert_eq!(call(&mut store, "repeated"), 55);
+		}
+	}
+
+	/// `SELF` named on a concrete item, and through a constant holding it.
+	#[test]
+	fn a_concrete_item_self_is_the_item() {
+		let source = r#"
+			func double(x: i32) -> i32 { x * 2 }
+			const D: double = double::SELF;
+			func direct() -> i32 {
+				double::SELF.call((4,)) * 100
+					+ <double as Function>::SELF.call((3,)) * 10
+					+ D.call((1,))
+			}
+			export { direct }
+		"#;
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
+			let (mut store, instance) = instantiate_with_policy(source, policy);
+			let direct = instance
+				.get_typed_func::<(), i32>(&mut store, "direct")
+				.unwrap();
+			assert_eq!(direct.call(&mut store, ()).unwrap(), 862);
 		}
 	}
 
@@ -8933,7 +9329,7 @@ mod tests {
 				p.*
 			}
 			func sizes() -> u32 {
-				size_of::<Pair, heap>() * 100 + align_of::<Pair, heap>()
+				<Pair as Sized>::SIZE * 100 + <Pair as Sized>::ALIGN
 			}
 			export {
 				grow as "grow",
@@ -9572,6 +9968,150 @@ mod tests {
 		});
 	}
 
+	/// `as_mut`, `subslice` and `subslice_mut` compute element-strided
+	/// pointers, accept empty subslices at the end without indexing past it,
+	/// and trap on out-of-bounds or overflowing ranges.
+	#[test]
+	fn slice_as_mut_and_subslice_lower() {
+		let source = r#"
+			#[memory_limits{ min_pages: 1 }]
+			memory heap: u32;
+			func write_first(s: heap::*[u32], v: u32) {
+				s.as_mut().* = v;
+			}
+			func write_array_first(address: u32, v: u16) {
+				local a: heap::*[u16; 3] = transmute(address);
+				a.as_mut().* = v;
+			}
+			func sub_get(s: heap::&[u32], start: u32, len: u32, idx: u32) -> u32 {
+				s.subslice(start, len)[idx]
+			}
+			func sub_len(s: heap::&[u32], start: u32, len: u32) -> u32 {
+				s.subslice(start, len).len()
+			}
+			func sub_mut_set(
+				s: heap::*[u32],
+				start: u32,
+				len: u32,
+				idx: u32,
+				v: u32,
+			) {
+				local sub = s.subslice_mut(start, len);
+				sub[idx] = v;
+			}
+			func arr_sub() -> u16 {
+				local a: heap::&[u16; 4] = [10, 20, 30, 40];
+				local sub = a.subslice(1, 2);
+				sub[0] + sub[1]
+			}
+			func arr_sub_mut(address: u32, v: u16) {
+				local a: heap::*[u16; 3] = transmute(address);
+				a.subslice_mut(1, 2)[1] = v;
+			}
+			export {
+				write_first as "write_first",
+				write_array_first as "write_array_first",
+				sub_get as "sub_get",
+				sub_len as "sub_len",
+				sub_mut_set as "sub_mut_set",
+				arr_sub as "arr_sub",
+				arr_sub_mut as "arr_sub_mut",
+				heap as "heap"
+			}
+		"#;
+		each_policy(source, |store, instance, memory| {
+			// Four u32s at offset 64: [10, 20, 30, 40].
+			memory
+				.write(
+					&mut *store,
+					64,
+					&[10, 0, 0, 0, 20, 0, 0, 0, 30, 0, 0, 0, 40, 0, 0, 0],
+				)
+				.unwrap();
+			let sub_get = instance
+				.get_typed_func::<(u32, u32, u32, u32, u32), u32>(
+					&mut *store,
+					"sub_get",
+				)
+				.unwrap();
+			let sub_len = instance
+				.get_typed_func::<(u32, u32, u32, u32), u32>(
+					&mut *store,
+					"sub_len",
+				)
+				.unwrap();
+			let sub_mut_set = instance
+				.get_typed_func::<(u32, u32, u32, u32, u32, u32), ()>(
+					&mut *store,
+					"sub_mut_set",
+				)
+				.unwrap();
+
+			// Multi-byte element subslice: elements [20, 30].
+			assert_eq!(
+				sub_get.call(&mut *store, (64, 4, 1, 2, 0)).unwrap(),
+				20
+			);
+			assert_eq!(
+				sub_get.call(&mut *store, (64, 4, 1, 2, 1)).unwrap(),
+				30
+			);
+
+			// Empty subslice at the very end succeeds without trapping.
+			assert_eq!(sub_len.call(&mut *store, (64, 4, 4, 0)).unwrap(), 0);
+			assert_eq!(sub_len.call(&mut *store, (64, 0, 0, 0)).unwrap(), 0);
+
+			// Out-of-bounds and overflow-prone ranges trap.
+			assert!(sub_len.call(&mut *store, (64, 4, 5, 0)).is_err());
+			assert!(sub_len.call(&mut *store, (64, 4, 2, 3)).is_err());
+			assert!(sub_len.call(&mut *store, (64, 4, u32::MAX, 1)).is_err());
+			assert!(sub_len.call(&mut *store, (64, 4, 1, u32::MAX)).is_err());
+
+			// Mutable subslice writes at (base + (start + idx) * 4).
+			sub_mut_set.call(&mut *store, (64, 4, 1, 2, 1, 99)).unwrap();
+			assert_eq!(
+				sub_get.call(&mut *store, (64, 4, 0, 4, 2)).unwrap(),
+				99
+			);
+
+			// Slice::as_mut writes the first element.
+			instance
+				.get_typed_func::<(u32, u32, u32), ()>(
+					&mut *store,
+					"write_first",
+				)
+				.unwrap()
+				.call(&mut *store, (64, 4, 77))
+				.unwrap();
+			assert_eq!(
+				sub_get.call(&mut *store, (64, 4, 0, 4, 0)).unwrap(),
+				77
+			);
+
+			// Array subslice, array subslice_mut, and array as_mut.
+			let arr_sub = instance
+				.get_typed_func::<(), u32>(&mut *store, "arr_sub")
+				.unwrap();
+			assert_eq!(arr_sub.call(&mut *store, ()).unwrap(), 50);
+
+			memory.write(&mut *store, 128, &[1, 0, 2, 0, 3, 0]).unwrap();
+			instance
+				.get_typed_func::<(u32, u32), ()>(
+					&mut *store,
+					"write_array_first",
+				)
+				.unwrap()
+				.call(&mut *store, (128, 11))
+				.unwrap();
+			instance
+				.get_typed_func::<(u32, u32), ()>(&mut *store, "arr_sub_mut")
+				.unwrap()
+				.call(&mut *store, (128, 33))
+				.unwrap();
+			assert_eq!(read_bytes(store, memory, 128, 6), [11, 0, 2, 0, 33, 0]);
+		});
+	}
+
 	/// In a 64-bit memory a length is a `u64`, and so is an address.
 	#[test]
 	fn a_wide_slice_has_a_64_bit_length() {
@@ -9843,7 +10383,7 @@ mod tests {
 		let reported = sema.diagnostics().len();
 		let take = free_function(&sema, &strings, "take");
 		let signature = &sema.functions[usize::from(take)];
-		let env = sema.assumption_envs.of_frame(signature.type_params);
+		let env = sema.assumption_envs.normalized(signature.generic_params);
 		let item = sema.types.list(signature.param_types)[0];
 		assert!(sema.types.has_projection(item));
 		let symbol = strings.get("WIDTH").unwrap();
@@ -9866,7 +10406,7 @@ mod tests {
 					env,
 					item,
 					NormalizationDepth::Deep,
-					RewriteFlags::ALL,
+					RewriteMode::TypesAndValues,
 				)
 				.unwrap();
 			let Ok(width) = sema.const_value(&strings, width) else {
@@ -9970,5 +10510,553 @@ mod tests {
 				.into_iter()
 				.any(|reference| matches!(reference, Reference::Field { .. }))
 		);
+	}
+
+	fn emit_manifest_wasm(files: &[(&str, &str)]) -> (mir::MIR, Vec<u8>) {
+		let mut strings = crate::symbols::Keyword::create_interner();
+		let workspace = crate::vfs::VirtualFileSource::new(
+			files
+				.iter()
+				.map(|(path, source)| {
+					(crate::vfs::AbsolutePath::new(*path), source.to_string())
+				})
+				.collect(),
+		);
+		let unit = crate::vfs::open_manifest(
+			crate::vfs::AbsolutePath::new("/app"),
+			&workspace,
+			&mut strings,
+		)
+		.expect("manifest test graph must load cleanly");
+		let mut sema = crate::tir::check(&unit, &mut strings);
+		assert!(
+			!sema.diagnostics().has_errors(),
+			"unexpected check errors: {:#?}",
+			sema.diagnostics()
+		);
+		let mut mir =
+			crate::tir::lower(&mut sema, &strings).unwrap_or_else(|()| {
+				panic!("lowering failed: {:#?}", sema.diagnostics())
+			});
+		let bytes = crate::backend::emit(&mut mir, &strings, None)
+			.expect("lowered MIR must encode")
+			.encode();
+		(mir, bytes)
+	}
+
+	#[test]
+	fn parameterized_package_distinct_and_shared_globals_and_memories() {
+		let (mir, bytes) = emit_manifest_wasm(&[
+			(
+				"/app/wx.json",
+				r#"{
+					"entry": "main.wx",
+					"dependencies": { "counter": { "type": "local", "path": "../counter" } }
+				}"#,
+			),
+			("/counter/wx.json", r#"{ "entry": "main.wx" }"#),
+			(
+				"/counter/main.wx",
+				r#"
+				package const INIT: i32;
+				package const STEP: i32;
+
+				global mut count: i32 = INIT;
+
+				#[memory_limits{ min_pages: 1 }]
+				memory scratch: u32;
+
+				pub const BASE: i32 = INIT + STEP;
+
+				pub func bump() -> i32 {
+					count.set(count.get() + STEP);
+					count.get()
+				}
+
+				pub func store(v: u32) {
+					local p: scratch::*u32 = transmute(0: u32);
+					p.* = v;
+				}
+
+				pub func load() -> u32 {
+					local p: scratch::&u32 = transmute(0: u32);
+					p.*
+				}
+				"#,
+			),
+			(
+				"/app/main.wx",
+				r#"
+				package "counter" as a { const INIT = 10, const STEP = 3 }
+				package "counter" as a2 { const INIT = 10, const STEP = 3 }
+				package "counter" as b { const INIT = 100, const STEP = 7 }
+
+				func bump_a() -> i32 { a::bump() }
+				func bump_a2() -> i32 { a2::bump() }
+				func bump_b() -> i32 { b::bump() }
+				func base_sum() -> i32 { a::BASE + b::BASE }
+				func test_memories() -> u32 {
+					a::store(42);
+					b::store(99);
+					a2::load() * 1000 + b::load()
+				}
+
+				export { bump_a, bump_a2, bump_b, base_sum, test_memories }
+				"#,
+			),
+		]);
+
+		// Equal instances `a` and `a2` share one global and one memory; `b` gets its own.
+		assert_eq!(mir.globals.len(), 2);
+		assert_eq!(mir.memories.len(), 2);
+
+		let engine = wasmtime::Engine::default();
+		let module = wasmtime::Module::new(&engine, &bytes)
+			.expect("lowered module must be valid Wasm");
+		let mut store = wasmtime::Store::new(&engine, ());
+		let instance = wasmtime::Instance::new(&mut store, &module, &[])
+			.expect("module must instantiate");
+
+		let bump_a = instance
+			.get_typed_func::<(), i32>(&mut store, "bump_a")
+			.unwrap();
+		let bump_a2 = instance
+			.get_typed_func::<(), i32>(&mut store, "bump_a2")
+			.unwrap();
+		let bump_b = instance
+			.get_typed_func::<(), i32>(&mut store, "bump_b")
+			.unwrap();
+		let base_sum = instance
+			.get_typed_func::<(), i32>(&mut store, "base_sum")
+			.unwrap();
+		let test_memories = instance
+			.get_typed_func::<(), u32>(&mut store, "test_memories")
+			.unwrap();
+
+		assert_eq!(bump_a.call(&mut store, ()).unwrap(), 13);
+		assert_eq!(bump_a2.call(&mut store, ()).unwrap(), 16);
+		assert_eq!(bump_b.call(&mut store, ()).unwrap(), 107);
+		assert_eq!(base_sum.call(&mut store, ()).unwrap(), 120);
+		assert_eq!(test_memories.call(&mut store, ()).unwrap(), 42099);
+	}
+
+	#[test]
+	fn parameterized_package_memory_param_static_data_and_data_end() {
+		let (_, bytes) = emit_manifest_wasm(&[
+			(
+				"/app/wx.json",
+				r#"{
+					"entry": "main.wx",
+					"dependencies": { "buf": { "type": "local", "path": "../buf" } }
+				}"#,
+			),
+			("/buf/wx.json", r#"{ "entry": "main.wx" }"#),
+			(
+				"/buf/main.wx",
+				r#"
+				package type M: Memory where { Size = u32 };
+				package const TAG: u8;
+
+				const GREETING: M::&[u8] = "hi";
+				global end_ptr: M::*u8 = M::DATA_END;
+
+				pub func first_byte_plus_tag() -> u8 {
+					GREETING[0] + TAG
+				}
+
+				pub func data_end_matches_global() -> u32 {
+					local a: u32 = transmute(M::DATA_END);
+					local b: u32 = transmute(end_ptr.get());
+					if (a == b && a >= 2) { 1 } else { 0 }
+				}
+				"#,
+			),
+			(
+				"/app/main.wx",
+				r#"
+				#[memory_limits{ min_pages: 1 }]
+				memory mem_a: u32;
+				#[memory_limits{ min_pages: 1 }]
+				memory mem_b: u32;
+
+				package "buf" as a { M = mem_a, const TAG = 1 }
+				package "buf" as b { M = mem_b, const TAG = 2 }
+
+				func byte_a() -> u8 { a::first_byte_plus_tag() }
+				func byte_b() -> u8 { b::first_byte_plus_tag() }
+				func end_ok() -> u32 {
+					a::data_end_matches_global() + b::data_end_matches_global()
+				}
+
+				export { byte_a, byte_b, end_ok }
+				"#,
+			),
+		]);
+
+		let engine = wasmtime::Engine::default();
+		let module = wasmtime::Module::new(&engine, &bytes)
+			.expect("lowered module must be valid Wasm");
+		let mut store = wasmtime::Store::new(&engine, ());
+		let instance = wasmtime::Instance::new(&mut store, &module, &[])
+			.expect("module must instantiate");
+		let byte_a = instance
+			.get_typed_func::<(), u32>(&mut store, "byte_a")
+			.unwrap();
+		let byte_b = instance
+			.get_typed_func::<(), u32>(&mut store, "byte_b")
+			.unwrap();
+		let end_ok = instance
+			.get_typed_func::<(), u32>(&mut store, "end_ok")
+			.unwrap();
+		assert_eq!(byte_a.call(&mut store, ()).unwrap(), u32::from(b'h') + 1);
+		assert_eq!(byte_b.call(&mut store, ()).unwrap(), u32::from(b'h') + 2);
+		assert_eq!(end_ok.call(&mut store, ()).unwrap(), 2);
+	}
+
+	#[test]
+	fn parameterized_package_applied_traits_defaults_and_foreign_impls() {
+		let (_, bytes) = emit_manifest_wasm(&[
+			(
+				"/app/wx.json",
+				r#"{
+					"entry": "main.wx",
+					"dependencies": { "ops": { "type": "local", "path": "../ops" } }
+				}"#,
+			),
+			("/ops/wx.json", r#"{ "entry": "main.wx" }"#),
+			(
+				"/ops/main.wx",
+				r#"
+				package const FACTOR: i32;
+
+				pub trait Scale: StackValue {
+					const UNIT: i32 = FACTOR;
+					func scale(self: Self) -> i32;
+					func doubled(self: Self) -> i32 { self.scale() * 2 }
+				}
+
+				pub struct Val(pub v: i32);
+
+				impl Scale for Val {
+					func scale(self: Self) -> i32 { self.v * FACTOR }
+				}
+
+				impl Scale for i32 {
+					func scale(self: Self) -> i32 { self + FACTOR }
+				}
+
+				pub func apply<T: Scale>(x: T) -> i32 {
+					x.doubled() + T::UNIT
+				}
+				"#,
+			),
+			(
+				"/app/main.wx",
+				r#"
+				package "ops" as a { const FACTOR = 3 }
+				package "ops" as b { const FACTOR = 10 }
+
+				struct Local(v: i32);
+				impl a::Scale for Local {
+					func scale(self: Self) -> i32 { self.v + 1 }
+				}
+
+				func val_a() -> i32 { a::apply(a::Val(5)) }
+				func val_b() -> i32 { b::apply(b::Val(5)) }
+				func int_a() -> i32 { a::apply(5: i32) }
+				func int_b() -> i32 { b::apply(5: i32) }
+				func local_a() -> i32 { a::apply(Local(7)) }
+
+				export { val_a, val_b, int_a, int_b, local_a }
+				"#,
+			),
+		]);
+
+		let engine = wasmtime::Engine::default();
+		let module = wasmtime::Module::new(&engine, &bytes)
+			.expect("lowered module must be valid Wasm");
+		let mut store = wasmtime::Store::new(&engine, ());
+		let instance = wasmtime::Instance::new(&mut store, &module, &[])
+			.expect("module must instantiate");
+
+		let call = |store: &mut wasmtime::Store<()>, name: &str| {
+			instance
+				.get_typed_func::<(), i32>(&mut *store, name)
+				.unwrap()
+				.call(&mut *store, ())
+				.unwrap()
+		};
+		assert_eq!(call(&mut store, "val_a"), 33);
+		assert_eq!(call(&mut store, "val_b"), 110);
+		assert_eq!(call(&mut store, "int_a"), 19);
+		assert_eq!(call(&mut store, "int_b"), 40);
+		assert_eq!(call(&mut store, "local_a"), 19);
+	}
+
+	#[test]
+	fn parameterized_package_equal_named_arguments_share_nominal_types() {
+		let (mir, bytes) = emit_manifest_wasm(&[
+			(
+				"/app/wx.json",
+				r#"{ "entry": "main.wx", "dependencies": {
+					"dep": { "type": "local", "path": "../dep" }
+				} }"#,
+			),
+			("/dep/wx.json", r#"{ "entry": "main.wx" }"#),
+			(
+				"/dep/main.wx",
+				r#"
+				package const N: u32;
+				pub enum Flag(value: u8) { On = 1 }
+				#[memory_limits{ min_pages: 1 }]
+				pub memory heap: u32;
+				pub global state: u32 = N;
+				"#,
+			),
+			(
+				"/app/main.wx",
+				r#"
+				const FOUR: u32 = 2 + 2;
+				package "dep" as a { const N = 4 }
+				package "dep" as b { const N = FOUR }
+
+				func read(p: b::heap::*u32, g: b::state, flag: b::Flag) -> u32 {
+					p.* + g.get() + match (flag) {
+						b::Flag::On => 1,
+						_ => 0,
+					}
+				}
+				func run() -> u32 {
+					local p: a::heap::*u32 = transmute(0: u32);
+					p.* = 42;
+					read(p, a::state, a::Flag::On)
+				}
+				export run;
+				"#,
+			),
+		]);
+		assert_eq!(mir.memories.len(), 1);
+		assert_eq!(mir.globals.len(), 1);
+
+		let engine = wasmtime::Engine::default();
+		let module = wasmtime::Module::new(&engine, &bytes)
+			.expect("lowered module must be valid Wasm");
+		let mut store = wasmtime::Store::new(&engine, ());
+		let instance = wasmtime::Instance::new(&mut store, &module, &[])
+			.expect("module must instantiate");
+		let run = instance
+			.get_typed_func::<(), u32>(&mut store, "run")
+			.unwrap();
+		assert_eq!(run.call(&mut store, ()).unwrap(), 47);
+	}
+
+	#[test]
+	fn wide_package_arguments_compose_with_an_items_own_arguments() {
+		let (_, bytes) = emit_manifest_wasm(&[
+			(
+				"/app/wx.json",
+				r#"{ "entry": "main.wx", "dependencies": {
+					"leaf": { "type": "local", "path": "../leaf" },
+					"mid": { "type": "local", "path": "../mid" }
+				} }"#,
+			),
+			(
+				"/mid/wx.json",
+				r#"{ "entry": "main.wx", "dependencies": {
+					"leaf": { "type": "local", "path": "../leaf" }
+				} }"#,
+			),
+			("/leaf/wx.json", r#"{ "entry": "main.wx" }"#),
+			(
+				"/leaf/main.wx",
+				r#"
+				package type T: StackValue;
+				package const A: u32;
+				package const B: u32;
+				package const C: u32;
+				package const D: u32;
+				package const E: u32;
+				pub struct Wrap<U>(pub value: U, pub tag: T);
+				pub func id<U: StackValue>(value: U) -> U { value }
+				pub func sum() -> u32 {
+					A * 10000 + B * 1000 + C * 100 + D * 10 + E
+				}
+				"#,
+			),
+			(
+				"/mid/main.wx",
+				r#"
+				package type T: StackValue;
+				package const A: u32;
+				package const B: u32;
+				package const C: u32;
+				package const D: u32;
+				package const E: u32;
+				pub package "leaf" as inner {
+					T = T, const A = A, const B = B,
+					const C = C, const D = D, const E = E,
+				}
+				"#,
+			),
+			(
+				"/app/main.wx",
+				r#"
+				const ONE: u32 = 1;
+				const TWO: u32 = 2;
+				const THREE: u32 = 3;
+				const FOUR: u32 = 4;
+				const FIVE: u32 = 5;
+				package "mid" as mid {
+					const E = FIVE, const D = FOUR, const C = THREE,
+					const B = TWO, const A = ONE, T = u32,
+				}
+				package "leaf" as direct {
+					T = u32, const A = 1, const B = 2,
+					const C = 3, const D = 4, const E = 5,
+				}
+				func run() -> u32 {
+					local x: mid::inner::Wrap<u32> = mid::inner::Wrap(7, 11);
+					local y: direct::Wrap<u32> = direct::id(x);
+					y.value + y.tag + direct::sum() + mid::inner::sum()
+				}
+				export run;
+				"#,
+			),
+		]);
+		let engine = wasmtime::Engine::default();
+		let module = wasmtime::Module::new(&engine, &bytes)
+			.expect("lowered module must be valid Wasm");
+		let mut store = wasmtime::Store::new(&engine, ());
+		let instance = wasmtime::Instance::new(&mut store, &module, &[])
+			.expect("module must instantiate");
+		let run = instance
+			.get_typed_func::<(), u32>(&mut store, "run")
+			.unwrap();
+		assert_eq!(run.call(&mut store, ()).unwrap(), 24708);
+	}
+
+	#[test]
+	fn parameterized_package_diamond_reexport_and_enum_pattern() {
+		let (_, bytes) = emit_manifest_wasm(&[
+			(
+				"/app/wx.json",
+				r#"{
+					"entry": "main.wx",
+					"dependencies": {
+						"leaf": { "type": "local", "path": "../leaf" },
+						"mid": { "type": "local", "path": "../mid" }
+					}
+				}"#,
+			),
+			(
+				"/mid/wx.json",
+				r#"{
+					"entry": "main.wx",
+					"dependencies": {
+						"leaf": { "type": "local", "path": "../leaf" }
+					}
+				}"#,
+			),
+			("/leaf/wx.json", r#"{ "entry": "main.wx" }"#),
+			(
+				"/leaf/main.wx",
+				r#"
+				package const N: u32;
+
+				pub enum Mode(value: u8) { Off = 0, On = 1 }
+				pub struct Token(pub mode: Mode, pub val: u32);
+
+				pub func make(m: Mode) -> Token { Token(m, N) }
+				"#,
+			),
+			(
+				"/mid/main.wx",
+				r#"
+				package const K: u32;
+				pub package "leaf" as inner { const N = K }
+
+				pub func inspect(t: inner::Token) -> u32 {
+					match (t.mode) {
+						inner::Mode::On => t.val + 1,
+						inner::Mode::Off => 0,
+						_ => 99,
+					}
+				}
+				"#,
+			),
+			(
+				"/app/main.wx",
+				r#"
+				package "leaf" as direct { const N = 40 }
+				package "mid" as m { const K = 40 }
+
+				func on_val() -> u32 { m::inspect(direct::make(direct::Mode::On)) }
+				func off_val() -> u32 { m::inspect(direct::make(direct::Mode::Off)) }
+
+				export { on_val, off_val }
+				"#,
+			),
+		]);
+
+		let engine = wasmtime::Engine::default();
+		let module = wasmtime::Module::new(&engine, &bytes)
+			.expect("lowered module must be valid Wasm");
+		let mut store = wasmtime::Store::new(&engine, ());
+		let instance = wasmtime::Instance::new(&mut store, &module, &[])
+			.expect("module must instantiate");
+		let on_val = instance
+			.get_typed_func::<(), u32>(&mut store, "on_val")
+			.unwrap();
+		let off_val = instance
+			.get_typed_func::<(), u32>(&mut store, "off_val")
+			.unwrap();
+		assert_eq!(on_val.call(&mut store, ()).unwrap(), 41);
+		assert_eq!(off_val.call(&mut store, ()).unwrap(), 0);
+	}
+
+	#[test]
+	fn sized_constants_in_consts_arrays_layout_and_raw_ptr() {
+		let source = r#"
+			memory heap: u32;
+			struct Pair(a: u8, b: u64);
+			const PAIR_BYTES: const_int = <Pair as Sized>::SIZE;
+			const PAIR_ALIGN: u32 = <Pair as Sized>::ALIGN;
+			const BUF: [u8; PAIR_BYTES] = [0; PAIR_BYTES];
+
+			func layout_check() -> u32 {
+				local l = Layout::<heap>::of::<Pair>();
+				local a = Layout::<heap>::array::<Pair>(3);
+				l.size() * 1000 + l.align() * 100 + a.size()
+			}
+			func raw_ptr_step() -> u32 {
+				local p = RawPtr::<heap, Pair>::from_addr(32);
+				p.add(2).sub(1).addr()
+			}
+			func buf_len() -> u32 {
+				local r: heap::&[u8; PAIR_BYTES] = BUF;
+				r.len() * 10 + PAIR_ALIGN
+			}
+			export {
+				layout_check as "layout_check",
+				raw_ptr_step as "raw_ptr_step",
+				buf_len as "buf_len",
+				heap as "heap",
+			}
+		"#;
+		each_policy(source, |store, instance, _| {
+			let call = |store: &mut wasmtime::Store<()>, name: &str| {
+				instance
+					.get_typed_func::<(), u32>(&mut *store, name)
+					.unwrap()
+					.call(&mut *store, ())
+					.unwrap()
+			};
+			// Pair: size 16, align 8; array(3): size 48
+			assert_eq!(call(store, "layout_check"), 16 * 1000 + 8 * 100 + 48);
+			// 32 + 2*16 - 1*16 = 48
+			assert_eq!(call(store, "raw_ptr_step"), 48);
+			// BUF len = 16, PAIR_ALIGN = 8
+			assert_eq!(call(store, "buf_len"), 16 * 10 + 8);
+		});
 	}
 }
