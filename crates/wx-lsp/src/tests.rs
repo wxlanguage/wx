@@ -1325,7 +1325,7 @@ fn hover_separates_inherent_impl_and_function_type_params() {
 	for (needle, expected) in [
 		(
 			"size(",
-			"impl<Mem: Memory> Layout<Mem>\nfunc size(self: Layout<Mem>) -> <Mem as Memory>::Size",
+			"impl<Mem: Memory> Layout<Mem>\nfunc size(self: Layout<Mem>) -> Mem::Size",
 		),
 		(
 			"with_extra",
@@ -1333,7 +1333,7 @@ fn hover_separates_inherent_impl_and_function_type_params() {
 		),
 		(
 			"make",
-			"impl<Mem: Memory> Layout<Mem>\nfunc make(size: <Mem as Memory>::Size) -> Layout<Mem>",
+			"impl<Mem: Memory> Layout<Mem>\nfunc make(size: Mem::Size) -> Layout<Mem>",
 		),
 	] {
 		for occurrence in 0..2 {
@@ -5149,10 +5149,7 @@ fn named_argument_completion_normalizes_associated_types_when_known() {
 	struct S(); impl Has for S { type Item = u32; }";
 	for (function, expected) in [
 		("func f(s: S) { s.put{ $0 }; }", "value: u32"),
-		(
-			"func f<T: Has>(s: T) { s.put{ $0 }; }",
-			"value: <T as Has>::Item",
-		),
+		("func f<T: Has>(s: T) { s.put{ $0 }; }", "value: T::Item"),
 	] {
 		let items =
 			completion_items(&format!("{declarations}{function}"), false)
@@ -5160,6 +5157,29 @@ fn named_argument_completion_normalizes_associated_types_when_known() {
 		assert_eq!(items.len(), 1);
 		assert_eq!(items[0].label, "value");
 		assert_eq!(items[0].detail.as_deref(), Some(expected), "{function}");
+	}
+}
+
+#[test]
+fn signature_help_names_a_member_as_the_calling_body_resolves_it() {
+	let declarations = "trait Has: StackValue {
+	    type Item: StackValue;
+	    func put(self: Self, value: Self::Item) {}
+	}
+	trait Other { type Item; }";
+	for (function, expected) in [
+		(
+			"func f<T: Has>(s: T) { s.put($0",
+			"func put(value: T::Item) -> ()",
+		),
+		(
+			"func f<T: Has + Other>(s: T) { s.put($0",
+			"func put(value: <T as Has>::Item) -> ()",
+		),
+	] {
+		let help = signature_help(&format!("{declarations}{function}"), false)
+			.unwrap_or_else(|| panic!("no signature for {function}"));
+		assert_eq!(help.signatures[0].label, expected, "{function}");
 	}
 }
 

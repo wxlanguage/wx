@@ -12,44 +12,58 @@
 //! `self` right after — the same reason the legacy one existed as its own
 //! type rather than living on the (bigger, `&mut`-heavy) `Builder`.
 //!
-//! Borrows `types`/`decls`/`strings` plus `generic_frames` for generic parameter
-//! names. Struct, enum, function, trait, and memory names come directly
-//! from their definitions, without forcing signature resolution.
-//! The formatter currently wraps `Semantics`'s pieces.
+//! Struct, enum, function, trait, and memory names come directly from their
+//! definitions, without forcing signature resolution. Given the assumptions
+//! of the scope the text is read in, a trait member is written the way that
+//! scope would resolve it (`M::Size`); without one it is qualified.
 
 mod definitions;
 
 use std::fmt::Write as _;
 
+use string_interner::symbol::SymbolU32;
+
 use crate::ast::{Ownership, StringInterner};
 
+use super::body::BodyOwner;
 use super::clauses::{
-	BindingRequirement, SourceClause, SourceClauseArena, SourceClauseId,
+	AssumptionEnvIdx, BindingRequirement, SourceClause, SourceClauseArena,
+	SourceClauseId,
 };
 use super::decls::{
-	ConstIdx, DeclKind, Declarations, MemberKind, MemberOwner, TraitIdx,
+	BindingKey, ConstIdx, DeclKind, MemberKind, MemberOwner, TraitIdx,
 };
+use super::members::{ApplicableMember, MemberLookup};
 use super::resolutions::Definition;
 use super::signatures::Semantics;
-use super::types::{
-	GenericFrameArena, GenericFrameIdx, Type, TypeIndex, TypeInterner,
-};
+use super::types::{GenericFrameIdx, Type, TypeIndex};
 
 pub use self::definitions::DefinitionFormatter;
 
 /// The bytes a type may take in a message, as rustc shortens a long type.
 const TYPE_DISPLAY_BUDGET: usize = 64;
 
+/// A trait member as a type names it: `<receiver as Trait<trait_args>>::key`.
+struct TraitMemberPath<'t> {
+	receiver: TypeIndex,
+	trait_index: TraitIdx,
+	trait_args: &'t [TypeIndex],
+	key: BindingKey,
+}
+
 pub struct TypeFormatter<'a> {
-	pub(super) types: &'a TypeInterner,
-	pub(super) decls: &'a Declarations,
+	pub(super) sema: &'a Semantics,
 	pub(super) strings: &'a StringInterner,
-	pub(super) generic_frames: &'a GenericFrameArena,
 	/// How many bytes a type may take before the rest of it is written as
 	/// `...`. A type can be far larger than its interned form (a doubling
 	/// chain of shared parts is a handful of types and 2^n leaves), so this
 	/// bounds both what a message shows and what printing it costs.
 	pub(super) budget: usize,
+	/// The assumptions of the scope the text is read in. A trait member is
+	/// written `T::Size` only when that path resolves back to it there; in
+	/// `AssumptionEnvIdx::ROOT`, which assumes nothing, it is qualified
+	/// (`<T as Memory>::Size`).
+	env: AssumptionEnvIdx,
 }
 
 /// Formats declared source bounds, preserving their order and bindings.
@@ -61,26 +75,52 @@ pub struct BoundFormatter<'a> {
 }
 
 impl Semantics {
+	/// A formatter for text read where nothing is assumed.
 	pub fn type_formatter<'a>(
 		&'a self,
 		strings: &'a StringInterner,
 	) -> TypeFormatter<'a> {
+		self.type_formatter_in(strings, AssumptionEnvIdx::ROOT)
+	}
+
+	/// A formatter for text read in a scope with the assumptions of `env`.
+	pub(super) fn type_formatter_in<'a>(
+		&'a self,
+		strings: &'a StringInterner,
+		env: AssumptionEnvIdx,
+	) -> TypeFormatter<'a> {
 		TypeFormatter {
-			types: &self.types,
-			decls: &self.decls,
+			sema: self,
 			strings,
-			generic_frames: &self.generic_frames,
 			budget: TYPE_DISPLAY_BUDGET,
+			env,
 		}
+	}
+
+	/// A formatter for text read in `owner`'s body.
+	pub fn type_formatter_in_body<'a>(
+		&'a self,
+		strings: &'a StringInterner,
+		owner: BodyOwner,
+	) -> TypeFormatter<'a> {
+		let frame = self.owner_scope(owner).generic_frame;
+		self.type_formatter_in(strings, self.assumption_envs.written(frame))
 	}
 
 	pub fn bound_formatter<'a>(
 		&'a self,
 		strings: &'a StringInterner,
 	) -> BoundFormatter<'a> {
+		self.type_formatter(strings).bounds()
+	}
+}
+
+impl<'a> TypeFormatter<'a> {
+	/// A bound formatter writing types as this one does.
+	pub(super) fn bounds(self) -> BoundFormatter<'a> {
 		BoundFormatter {
-			type_formatter: self.type_formatter(strings),
-			source_clauses: &self.source_clauses,
+			source_clauses: &self.sema.source_clauses,
+			type_formatter: self,
 		}
 	}
 }
@@ -159,7 +199,11 @@ impl BoundFormatter<'_> {
 
 	/// Writes `bounds` joined by ` + `, leaving out one a signature cycle cut
 	/// short.
-	fn write_bounds(&self, f: &mut String, bounds: &[SourceClauseId]) {
+	pub(super) fn write_bounds(
+		&self,
+		f: &mut String,
+		bounds: &[SourceClauseId],
+	) {
 		let resolved = bounds
 			.iter()
 			.filter_map(|&id| self.source_clauses.resolved(id));
@@ -172,8 +216,9 @@ impl BoundFormatter<'_> {
 	}
 
 	fn write_bound(&self, f: &mut String, bound: &SourceClause) {
-		let symbol = self.type_formatter.decls.name(bound.trait_index).inner;
-		f.push_str(self.type_formatter.strings.resolve(symbol).unwrap());
+		let symbol =
+			self.type_formatter.sema.decls.name(bound.trait_index).inner;
+		f.push_str(self.type_formatter.symbol(symbol));
 		if bound.bindings.is_empty() {
 			return;
 		}
@@ -182,9 +227,8 @@ impl BoundFormatter<'_> {
 			if i > 0 {
 				f.push_str(", ");
 			}
-			let decls = self.type_formatter.decls;
-			let name =
-				|symbol| self.type_formatter.strings.resolve(symbol).unwrap();
+			let decls = &self.type_formatter.sema.decls;
+			let name = |symbol| self.type_formatter.symbol(symbol);
 			match &binding.kind {
 				BindingRequirement::Equals(target, ty) => {
 					f.push_str(name(decls.name(target.assoc_type_index).inner));
@@ -208,7 +252,7 @@ impl BoundFormatter<'_> {
 	}
 }
 
-impl TypeFormatter<'_> {
+impl<'a> TypeFormatter<'a> {
 	pub fn display_type(&self, ty: TypeIndex) -> String {
 		let mut buffer = String::new();
 		self.write_type(&mut buffer, ty);
@@ -218,8 +262,20 @@ impl TypeFormatter<'_> {
 	/// Writes `ty` at the end of `f`, within `budget` bytes of where it
 	/// starts.
 	pub fn write_type(&self, f: &mut String, ty: TypeIndex) {
-		let limit = f.len().saturating_add(self.budget);
-		self.write_part(f, limit, ty);
+		self.write_part(f, self.limit(f), ty);
+	}
+
+	/// The byte of `f` a type written next must end by: `budget` past where
+	/// it starts.
+	fn limit(&self, f: &str) -> usize {
+		f.len().saturating_add(self.budget)
+	}
+
+	/// A name, as the interner the declarations were built with holds it.
+	pub(super) fn symbol(&self, symbol: SymbolU32) -> &'a str {
+		self.strings.resolve(symbol).expect(
+			"a declared name is interned by the interner its declarations were built with",
+		)
 	}
 
 	/// Writes `ty`, a part of a type that must end by byte `limit` of `f`.
@@ -236,7 +292,7 @@ impl TypeFormatter<'_> {
 			}
 			return;
 		}
-		match self.types.resolve(ty) {
+		match self.sema.types.resolve(ty) {
 			Type::Error => f.push_str("{unknown}"),
 			Type::Infer => f.push('_'),
 			Type::Never => f.push('!'),
@@ -256,7 +312,7 @@ impl TypeFormatter<'_> {
 			Type::Funcref => f.push_str("funcref"),
 			Type::Tuple { elements } => {
 				f.push('(');
-				self.write_list(f, limit, self.types.list(*elements));
+				self.write_list(f, limit, self.sema.types.list(*elements));
 				if elements.len() == 1 {
 					f.push(',');
 				}
@@ -266,33 +322,49 @@ impl TypeFormatter<'_> {
 				struct_index,
 				type_args,
 			} => {
-				let symbol = self.decls.name(*struct_index).inner;
-				f.push_str(self.strings.resolve(symbol).unwrap());
-				self.write_type_args(f, limit, self.types.list(*type_args));
+				let symbol = self.sema.decls.name(*struct_index).inner;
+				f.push_str(self.symbol(symbol));
+				self.write_type_args(
+					f,
+					limit,
+					self.sema.types.list(*type_args),
+				);
 			}
 			Type::Enum {
 				enum_index,
 				type_args,
 			} => {
-				let symbol = self.decls.name(*enum_index).inner;
-				f.push_str(self.strings.resolve(symbol).unwrap());
-				self.write_type_args(f, limit, self.types.list(*type_args));
+				let symbol = self.sema.decls.name(*enum_index).inner;
+				f.push_str(self.symbol(symbol));
+				self.write_type_args(
+					f,
+					limit,
+					self.sema.types.list(*type_args),
+				);
 			}
 			Type::Memory {
 				memory_index,
 				type_args,
 			} => {
-				let symbol = self.decls.name(*memory_index).inner;
-				f.push_str(self.strings.resolve(symbol).unwrap());
-				self.write_type_args(f, limit, self.types.list(*type_args));
+				let symbol = self.sema.decls.name(*memory_index).inner;
+				f.push_str(self.symbol(symbol));
+				self.write_type_args(
+					f,
+					limit,
+					self.sema.types.list(*type_args),
+				);
 			}
 			Type::Global {
 				global_index,
 				type_args,
 			} => {
-				let symbol = self.decls.name(*global_index).inner;
-				f.push_str(self.strings.resolve(symbol).unwrap());
-				self.write_type_args(f, limit, self.types.list(*type_args));
+				let symbol = self.sema.decls.name(*global_index).inner;
+				f.push_str(self.symbol(symbol));
+				self.write_type_args(
+					f,
+					limit,
+					self.sema.types.list(*type_args),
+				);
 			}
 			Type::Pointer {
 				to,
@@ -328,7 +400,7 @@ impl TypeFormatter<'_> {
 					f,
 					limit,
 					*constant,
-					self.types.list(*type_args),
+					self.sema.types.list(*type_args),
 				);
 			}
 			Type::TypedFuncref { param, result } => {
@@ -336,9 +408,13 @@ impl TypeFormatter<'_> {
 				f.push_str("func(");
 				// A parameter list is written back as one; a one-element
 				// tuple is not a list, so it keeps its own parentheses.
-				match self.types.resolve(param) {
+				match self.sema.types.resolve(param) {
 					Type::Tuple { elements } if elements.len() != 1 => {
-						self.write_list(f, limit, self.types.list(*elements));
+						self.write_list(
+							f,
+							limit,
+							self.sema.types.list(*elements),
+						);
 					}
 					_ => self.write_part(f, limit, param),
 				}
@@ -350,63 +426,50 @@ impl TypeFormatter<'_> {
 				type_args,
 			} => {
 				let function =
-					&self.decls.functions[usize::from(*function_index)];
-				let mut type_args = self.types.list(*type_args);
-				// A trait's declaration takes `[trait_pkg_args..., Self, own...]`;
-				// it is written as `<Self as Trait<pkg_args>>::f<own>`, always
-				// qualified for the same reason a projection is.
-				if let MemberOwner::Trait(trait_index) = function.owner {
-					let trait_pkg = self.decls.package_id(
-						self.decls.traits[usize::from(trait_index)].loc,
-					);
-					let pkg_count = self.decls.package_param_lists
-						[trait_pkg.as_usize()]
-					.len();
-					let (trait_args, rest) = type_args.split_at(pkg_count);
-					let (&receiver, own) = rest
-						.split_first()
-						.expect("a trait's function takes `Self`");
-					f.push('<');
-					self.write_part(f, limit, receiver);
-					f.push_str(" as ");
-					let symbol = self.decls.name(trait_index).inner;
-					f.push_str(self.strings.resolve(symbol).unwrap());
-					self.write_type_args(f, limit, trait_args);
-					f.push_str(">::");
-					type_args = own;
-				}
-				f.push_str(
-					self.strings
-						.resolve(self.decls.item(function.loc).name.inner)
-						.unwrap(),
-				);
-				self.write_type_args(f, limit, type_args);
+					&self.sema.decls.functions[usize::from(*function_index)];
+				let name = self.sema.decls.item(function.loc).name.inner;
+				let type_args = self.sema.types.list(*type_args);
+				// A trait's declaration takes `[trait_pkg_args..., Self, own...]`.
+				let own = match function.owner {
+					MemberOwner::Trait(trait_index) => {
+						let (trait_args, rest) = type_args
+							.split_at(self.trait_args_len(trait_index));
+						let (&receiver, own) = rest
+							.split_first()
+							.expect("a trait's function takes `Self`");
+						let path = TraitMemberPath {
+							receiver,
+							trait_index,
+							trait_args,
+							key: BindingKey::value(name),
+						};
+						self.write_trait_member(f, limit, path);
+						own
+					}
+					_ => {
+						f.push_str(self.symbol(name));
+						type_args
+					}
+				};
+				self.write_type_args(f, limit, own);
 			}
 			Type::GenericParam {
 				frame, param_index, ..
 			} => {
-				let symbol = self.generic_frames.params(*frame)
+				let symbol = self.sema.generic_frames.params(*frame)
 					[*param_index as usize]
 					.name
 					.inner;
-				f.push_str(self.strings.resolve(symbol).unwrap());
+				f.push_str(self.symbol(symbol));
 			}
-			// Always qualified (`<Base as Trait>::name`), never the shorter
-			// `base::name` a formatter with ambiguity detection could use
-			// when only one of `base`'s bounds declares `name` — that check
-			// (walking every bound trait `base` carries, same as the legacy
-			// `assoc_type_bound_is_ambiguous`) has no second caller yet, so
-			// it isn't built. Always-qualified is longer but never wrong.
 			Type::Alias { alias, args } => {
-				f.push('<');
-				self.write_part(f, limit, self.types.list(*args)[0]);
-				f.push_str(" as ");
-				let symbol =
-					self.decls.name(self.decls.alias_trait(*alias)).inner;
-				f.push_str(self.strings.resolve(symbol).unwrap());
-				f.push_str(">::");
-				let assoc_symbol = self.decls.name(*alias).inner;
-				f.push_str(self.strings.resolve(assoc_symbol).unwrap());
+				let path = TraitMemberPath {
+					receiver: self.sema.types.list(*args)[0],
+					trait_index: self.sema.decls.alias_trait(*alias),
+					trait_args: &[],
+					key: BindingKey::ty(self.sema.decls.name(*alias).inner),
+				};
+				self.write_trait_member(f, limit, path);
 			}
 		}
 	}
@@ -419,7 +482,8 @@ impl TypeFormatter<'_> {
 		args: &[TypeIndex],
 	) -> String {
 		let mut buffer = String::new();
-		self.write_constant(&mut buffer, self.budget, constant, args);
+		let limit = self.limit(&buffer);
+		self.write_constant(&mut buffer, limit, constant, args);
 		buffer
 	}
 
@@ -430,33 +494,74 @@ impl TypeFormatter<'_> {
 		constant: ConstIdx,
 		args: &[TypeIndex],
 	) {
-		let decl = &self.decls.constants[usize::from(constant)];
-		let name = self
-			.strings
-			.resolve(self.decls.item(decl.loc).name.inner)
-			.unwrap();
+		let decl = &self.sema.decls.constants[usize::from(constant)];
+		let name = self.sema.decls.item(decl.loc).name.inner;
 		match decl.owner {
 			MemberOwner::Trait(trait_index) => {
-				let trait_pkg = self.decls.package_id(
-					self.decls.traits[usize::from(trait_index)].loc,
-				);
-				let pkg_count =
-					self.decls.package_param_lists[trait_pkg.as_usize()].len();
-				let (trait_args, rest) = args.split_at(pkg_count);
-				f.push('<');
-				self.write_part(f, limit, rest[0]);
-				f.push_str(" as ");
-				let symbol = self.decls.name(trait_index).inner;
-				f.push_str(self.strings.resolve(symbol).unwrap());
-				self.write_type_args(f, limit, trait_args);
-				f.push_str(">::");
-				f.push_str(name);
+				let (trait_args, rest) =
+					args.split_at(self.trait_args_len(trait_index));
+				let path = TraitMemberPath {
+					receiver: rest[0],
+					trait_index,
+					trait_args,
+					key: BindingKey::value(name),
+				};
+				self.write_trait_member(f, limit, path);
 			}
 			_ => {
-				f.push_str(name);
+				f.push_str(self.symbol(name));
 				self.write_type_args(f, limit, args);
 			}
 		}
+	}
+
+	/// How many package arguments `trait_index` takes, before its `Self`.
+	fn trait_args_len(&self, trait_index: TraitIdx) -> usize {
+		let decls = &self.sema.decls;
+		let package =
+			decls.package_id(decls.traits[usize::from(trait_index)].loc);
+		decls.package_param_lists[package.as_usize()].len()
+	}
+
+	/// `receiver::name` when that path selects the trait's member in this
+	/// formatter's scope, otherwise `<receiver as Trait<trait_args>>::name`.
+	/// A type path takes its member from the receiver's declared bounds before
+	/// anything else, and a key names one member of a trait, so finding the
+	/// trait there is finding the member. A bound names no package arguments,
+	/// so a trait that takes some is always written.
+	fn write_trait_member(
+		&self,
+		f: &mut String,
+		limit: usize,
+		path: TraitMemberPath<'_>,
+	) {
+		let TraitMemberPath {
+			receiver,
+			trait_index,
+			trait_args,
+			key,
+		} = path;
+		let selected = trait_args.is_empty()
+			&& matches!(
+				self.sema.declared_bound_member(self.env, receiver, key),
+				MemberLookup::Found(ApplicableMember::AbstractTraitMember {
+					trait_index: found,
+					..
+				}) if found == trait_index
+			);
+		if selected {
+			self.write_part(f, limit, receiver);
+		} else {
+			f.push('<');
+			self.write_part(f, limit, receiver);
+			f.push_str(" as ");
+			let symbol = self.sema.decls.name(trait_index).inner;
+			f.push_str(self.symbol(symbol));
+			self.write_type_args(f, limit, trait_args);
+			f.push('>');
+		}
+		f.push_str("::");
+		f.push_str(self.symbol(key.symbol));
 	}
 
 	fn write_type_args(
@@ -509,8 +614,7 @@ mod tests {
 	use super::*;
 	use crate::testing::DiagnosticView;
 	use crate::tir::decls::{
-		AliasIdx, BindingKey, BindingTarget, DeclKind, FunctionIdx, MemberKind,
-		Tier, TraitIdx,
+		AliasIdx, BindingTarget, Declarations, FunctionIdx, Tier,
 	};
 	use crate::tir::impls::ImplDispatch;
 	use crate::tir::resolutions::NameResolutions;
@@ -646,6 +750,32 @@ mod tests {
 
 		fn type_formatter(&self) -> TypeFormatter<'_> {
 			self.sema.type_formatter(&self.strings)
+		}
+
+		/// `function`'s parameter at `index` and the env its signature is
+		/// read in.
+		fn param_in_scope(
+			&self,
+			function: &str,
+			index: usize,
+		) -> (TypeIndex, AssumptionEnvIdx) {
+			let signature =
+				&self.sema.functions[usize::from(self.function(function))];
+			let env =
+				self.sema.assumption_envs.written(signature.generic_params);
+			(self.sema.types.list(signature.param_types)[index], env)
+		}
+
+		/// `function`'s parameter at `index`, as read in its own scope and
+		/// as read with no scope.
+		fn display_param(&self, function: &str, index: usize) -> [String; 2] {
+			let (ty, env) = self.param_in_scope(function, index);
+			[
+				self.sema
+					.type_formatter_in(&self.strings, env)
+					.display_type(ty),
+				self.type_formatter().display_type(ty),
+			]
 		}
 
 		fn type_param(&self, function: &str, name: &str) -> TypeIndex {
@@ -805,6 +935,90 @@ mod tests {
 		let formatter = case.type_formatter();
 		assert_eq!(formatter.display_type(function), "iterate<T>");
 		assert_eq!(formatter.display_type(projection), "<T as Iterable>::Item");
+	}
+
+	#[test]
+	fn a_projection_through_its_only_bound_is_written_short_in_scope() {
+		let case = TestCase::new(indoc! {"
+			trait Memory { type Size; }
+			func f<M: Memory>(size: M::Size) {}
+		"});
+		assert_eq!(
+			case.display_param("f", 0),
+			["M::Size", "<M as Memory>::Size"]
+		);
+	}
+
+	#[test]
+	fn a_projection_two_bounds_declare_stays_qualified() {
+		let case = TestCase::new(indoc! {"
+			trait Memory { type Size; }
+			trait Table { type Size; }
+			func f<M: Memory + Table>(size: <M as Memory>::Size) {}
+		"});
+		assert_eq!(
+			case.display_param("f", 0),
+			["<M as Memory>::Size", "<M as Memory>::Size"]
+		);
+	}
+
+	/// `Item: Element` is the declaration's own bound, not an assumption, so
+	/// `Value` is selected through it even where nothing is assumed.
+	#[test]
+	fn a_projection_through_a_projection_is_written_short_at_each_step() {
+		let case = TestCase::new(indoc! {"
+			trait Element { type Value; }
+			trait Container { type Item: Element; }
+			func f<C: Container>(value: C::Item::Value) {}
+		"});
+		assert_eq!(
+			case.display_param("f", 0),
+			["C::Item::Value", "<C as Container>::Item::Value"]
+		);
+	}
+
+	#[test]
+	fn a_projection_through_a_supertrait_is_written_short() {
+		let case = TestCase::new(indoc! {"
+			trait Memory { type Size; }
+			trait Growable: Memory {}
+			func f<M: Growable>(size: M::Size) {}
+		"});
+		assert_eq!(
+			case.display_param("f", 0),
+			["M::Size", "<M as Memory>::Size"]
+		);
+	}
+
+	#[test]
+	fn a_trait_constant_through_its_only_bound_is_written_short_in_scope() {
+		let case = TestCase::new(indoc! {"
+			trait Array { const LEN: u32; }
+			func f<A: Array>() {}
+		"});
+		let DeclKind::Trait(trait_index) = case.definition(Tier::Type, "Array")
+		else {
+			panic!("expected Array to be a trait");
+		};
+		let symbol = case.strings.get("LEN").unwrap();
+		let Some(MemberKind::Constant(constant)) =
+			case.sema.decls.declared_trait_member(
+				trait_index,
+				BindingKey::new(Tier::Value, symbol),
+			)
+		else {
+			panic!("expected Array to declare LEN");
+		};
+		let param = case.type_param("f", "A");
+		let frame =
+			case.sema.functions[usize::from(case.function("f"))].generic_params;
+		let env = case.sema.assumption_envs.written(frame);
+		let scoped = case.sema.type_formatter_in(&case.strings, env);
+		assert_eq!(scoped.display_constant(constant, &[param]), "A::LEN");
+		assert_eq!(
+			case.type_formatter().display_constant(constant, &[param]),
+			"<A as Array>::LEN"
+		);
 	}
 
 	#[test]

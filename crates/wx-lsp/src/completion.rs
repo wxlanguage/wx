@@ -32,8 +32,7 @@ use wx_compiler::ast::{
 };
 use wx_compiler::diagnostics::{SourceSpan, TextOffset, TextSpan};
 use wx_compiler::tir::{
-	DeclKind, Definition, MemberKind, NameUse, ParamKind, Scope, Tier,
-	TraitIdx, TypeIndex,
+	DeclKind, Definition, MemberKind, NameUse, ParamKind, Scope, Tier, TraitIdx,
 };
 use wx_compiler::vfs::FileId;
 
@@ -162,37 +161,19 @@ enum Order {
 
 /// `item`, a name of a value of type `ty` here: shown as `name: Type` and,
 /// with `label_details`, the type beside the name.
-fn with_type(
-	snapshot: &Snapshot,
-	item: &mut CompletionItem,
-	ty: TypeIndex,
-	label_details: bool,
-) {
-	let shown = display_type(snapshot, ty);
+fn with_type(item: &mut CompletionItem, shown: String, label_details: bool) {
 	item.detail = Some(format!("{}: {shown}", item.label));
-	type_beside(snapshot, item, ty, label_details);
+	type_beside(item, shown, label_details);
 }
 
 /// With `label_details`, `ty` beside `item`'s name, its detail kept.
-fn type_beside(
-	snapshot: &Snapshot,
-	item: &mut CompletionItem,
-	ty: TypeIndex,
-	label_details: bool,
-) {
+fn type_beside(item: &mut CompletionItem, shown: String, label_details: bool) {
 	if label_details {
 		item.label_details = Some(CompletionItemLabelDetails {
 			detail: None,
-			description: Some(display_type(snapshot, ty)),
+			description: Some(shown),
 		});
 	}
-}
-
-fn display_type(snapshot: &Snapshot, ty: TypeIndex) -> String {
-	snapshot
-		.sema
-		.type_formatter(&snapshot.strings)
-		.display_type(ty)
 }
 
 /// What every candidate has, whatever its site: its name, kind, signature

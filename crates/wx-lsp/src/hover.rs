@@ -42,7 +42,7 @@ pub(crate) fn branch(
 	let ty = |expr| Some(body.operand_ty(body.operand_of(ast, expr)?));
 	let span = keyword.span_at(ast.expr_span(expr).start);
 	let signature = (snapshot.sema.definition_formatter(&snapshot.strings))
-		.branch(keyword, ty(on)?, ty(expr)?);
+		.branch(owner, keyword, ty(on)?, ty(expr)?);
 	Some((SourceSpan::new(file, span), signature))
 }
 

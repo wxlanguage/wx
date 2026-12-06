@@ -1033,7 +1033,7 @@ impl Semantics {
 				}
 				Err(reason) => {
 					Err(NotRepresentable::Report(self.report_unrepresentable(
-						strings, value, what, ty, reason, at,
+						strings, env, value, what, ty, reason, at,
 					)))
 				}
 			},
@@ -1047,6 +1047,7 @@ impl Semantics {
 				};
 				Err(NotRepresentable::Report(self.report_typeset_member(
 					strings,
+					env,
 					self.describe_constant(value, what),
 					target,
 					member,
@@ -1086,6 +1087,7 @@ impl Semantics {
 	fn report_unrepresentable(
 		&self,
 		strings: &StringInterner,
+		env: AssumptionEnvIdx,
 		value: ExactValue,
 		what: Represented<'_>,
 		ty: TypeIndex,
@@ -1093,7 +1095,7 @@ impl Semantics {
 		at: SourceSpan,
 	) -> Diagnostic<FileId> {
 		let mut message = self.describe_constant(value, what);
-		let ty = self.type_formatter(strings).display_type(ty);
+		let ty = self.type_formatter_in(strings, env).display_type(ty);
 		let (code, predicate, label) = match reason {
 			UnrepresentableValue::OutOfRange => (
 				DiagnosticCode::ConstantOutOfRange,
@@ -1180,11 +1182,12 @@ impl Semantics {
 	pub(super) fn report_mismatch(
 		&self,
 		strings: &StringInterner,
+		env: AssumptionEnvIdx,
 		at: SourceSpan,
 		expected: TypeIndex,
 		found: TypeIndex,
 	) -> Diagnostic<FileId> {
-		let formatter = self.type_formatter(strings);
+		let formatter = self.type_formatter_in(strings, env);
 		Diagnostic::error()
 			.with_code(DiagnosticCode::TypeMistmatch.code())
 			.with_message("type mismatch")
@@ -1200,12 +1203,13 @@ impl Semantics {
 	pub(super) fn report_typeset_member(
 		&self,
 		strings: &StringInterner,
+		env: AssumptionEnvIdx,
 		mut what: String,
 		target: TypeIndex,
 		member: TypesetMember,
 		at: SourceSpan,
 	) -> Diagnostic<FileId> {
-		let formatter = self.type_formatter(strings);
+		let formatter = self.type_formatter_in(strings, env);
 		let member_name = formatter.display_type(member.ty.inner);
 		write!(
 			what,
@@ -1219,21 +1223,23 @@ impl Semantics {
 			.with_label(at.primary_label().with_message(format!(
 				"cannot be represented as `{member_name}`"
 			)))
-			.with_label(self.typeset_member_label(strings, member))
+			.with_label(self.typeset_member_label(strings, env, member))
 	}
 
 	/// "`u8` is a member of `Integer` here", where the typeset lists it.
 	fn typeset_member_label(
 		&self,
 		strings: &StringInterner,
+		env: AssumptionEnvIdx,
 		member: TypesetMember,
 	) -> Label<FileId> {
 		let decl = &self.decls.typesets[usize::from(member.typeset)];
 		let typeset_name = strings
 			.resolve(self.decls.item(decl.loc).name.inner)
 			.unwrap();
-		let member_name =
-			self.type_formatter(strings).display_type(member.ty.inner);
+		let member_name = self
+			.type_formatter_in(strings, env)
+			.display_type(member.ty.inner);
 		SourceSpan::new(self.decls.file_id(decl.loc), member.ty.span)
 			.secondary_label()
 			.with_message(format!(
@@ -1281,6 +1287,7 @@ impl Semantics {
 	pub(super) fn report_unrepresentable_constant(
 		&mut self,
 		strings: &StringInterner,
+		env: AssumptionEnvIdx,
 		reference: SourceSpan,
 		(subject, constant): (TypeIndex, ConstIdx),
 		ty: TypeIndex,
@@ -1288,7 +1295,7 @@ impl Semantics {
 		source: Option<(BindingRef, GenericFrameOwner)>,
 	) -> Diagnostic<FileId> {
 		let read = self.types.intern_const_ref(constant, &[subject]);
-		let formatter = self.type_formatter(strings);
+		let formatter = self.type_formatter_in(strings, env);
 		let (read, ty) =
 			(formatter.display_type(read), formatter.display_type(ty));
 		let name = self.decls.name(constant).inner;
@@ -1313,7 +1320,7 @@ impl Semantics {
 			.with_label(reference.primary_label().with_message(label));
 		if let RejectedValue::ForMember(MemberValue { member, .. }) = value {
 			diagnostic = diagnostic
-				.with_label(self.typeset_member_label(strings, member));
+				.with_label(self.typeset_member_label(strings, env, member));
 		}
 		if let Some((source, owner)) = source {
 			diagnostic = diagnostic.with_label(

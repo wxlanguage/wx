@@ -544,7 +544,10 @@ impl BodyBuilder<'_, '_> {
 				ty = TypeIndex::ERROR;
 				let found = self
 					.sema
-					.type_formatter(self.builder.strings)
+					.type_formatter_in(
+						self.builder.strings,
+						self.assumption_env,
+					)
 					.display_type(then_ty);
 				let at = self.context().source_span(then_block);
 				self.sema.diagnostics.push(

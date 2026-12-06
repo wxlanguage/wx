@@ -692,7 +692,9 @@ impl Semantics {
 		step: Step,
 	) -> Label<FileId> {
 		let held = self.step_field_type(step);
-		let held = self.type_formatter(strings).display_type(held);
+		let held = self
+			.type_formatter_in(strings, self.owner_env(step.owner))
+			.display_type(held);
 		let owner = self.owner_name(strings, step.owner);
 		let decl =
 			&self.decls.structs[usize::from(self.step_struct(step.owner))];
@@ -724,9 +726,9 @@ impl Semantics {
 				)
 				.expect("a struct's name is interned")
 				.to_owned(),
-			StepOwner::Instance(key) => {
-				self.type_formatter(strings).display_type(key.ty)
-			}
+			StepOwner::Instance(key) => self
+				.type_formatter_in(strings, key.env)
+				.display_type(key.ty),
 		}
 	}
 

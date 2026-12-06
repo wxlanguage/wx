@@ -3113,6 +3113,22 @@ impl Semantics {
 	/// Whether the requirements hold there is no part of the verdict: in its
 	/// own scope they are assumptions, and a selection proves them for its own
 	/// arguments.
+	/// The frame `impl_kind`'s header declares; `None` until it is resolved.
+	pub(super) fn impl_frame(
+		&self,
+		impl_kind: ImplKind,
+	) -> Option<GenericFrameIdx> {
+		match impl_kind {
+			ImplKind::Trait(index) => self.trait_impls[usize::from(index)]
+				.as_ref()
+				.map(|header| header.generic_params),
+			ImplKind::Inherent(index) => self.inherent_impls
+				[usize::from(index)]
+			.as_ref()
+			.map(|header| header.generic_params),
+		}
+	}
+
 	pub(super) fn requirements_verdict(
 		&mut self,
 		strings: &StringInterner,
@@ -3132,16 +3148,8 @@ impl Semantics {
 				unreachable!("only a member's value is judged finite")
 			}
 		}
-		let impl_frame = match impl_kind {
-			ImplKind::Trait(index) => self.trait_impls[usize::from(index)]
-				.as_ref()
-				.map(|header| header.generic_params),
-			ImplKind::Inherent(index) => self.inherent_impls
-				[usize::from(index)]
-			.as_ref()
-			.map(|header| header.generic_params),
-		}
-		.ok_or(SolverError::Pending)?;
+		let impl_frame =
+			self.impl_frame(impl_kind).ok_or(SolverError::Pending)?;
 		let args = self.generic_frames.identity_args(impl_frame).to_vec();
 		// Before the judgement starts, as for a member's value.
 		let normalized_env = self.normalize_env(strings, impl_frame);
@@ -3642,7 +3650,7 @@ impl Semantics {
 			NormalizationDepth::Shallow,
 			RewriteMode::TypesAndValues,
 		);
-		self.settle(strings, result, ty, site)
+		self.settle(strings, assumption_context, result, ty, site)
 	}
 
 	#[cfg(test)]
@@ -3660,13 +3668,14 @@ impl Semantics {
 			NormalizationDepth::Deep,
 			RewriteMode::TypesAndValues,
 		);
-		self.settle(strings, result, ty, site)
+		self.settle(strings, assumption_context, result, ty, site)
 	}
 
 	#[cfg(test)]
 	fn settle(
 		&mut self,
 		strings: &StringInterner,
+		env: AssumptionEnvIdx,
 		result: Result<TypeIndex, SolverError>,
 		ty: TypeIndex,
 		site: SourceSpan,
@@ -3678,7 +3687,8 @@ impl Semantics {
 				TypeIndex::ERROR
 			}
 			Err(SolverError::Cycle(cycle)) => {
-				let diagnostic = self.cycle_diagnostic(strings, &cycle, site);
+				let diagnostic =
+					self.cycle_diagnostic(strings, env, &cycle, site);
 				self.diagnostics.push(diagnostic);
 				TypeIndex::ERROR
 			}

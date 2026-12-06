@@ -590,6 +590,7 @@ impl BodyBuilder<'_, '_> {
 					SolverError::Cycle(cycle) => {
 						self.sema.diagnostics.push(self.sema.cycle_diagnostic(
 							self.builder.strings,
+							self.assumption_env,
 							&cycle,
 							reference,
 						));
@@ -937,7 +938,7 @@ impl BodyBuilder<'_, '_> {
 		let name = self.builder.strings.resolve(member.ident.inner).unwrap();
 		let receiver_name = self
 			.sema
-			.type_formatter(self.builder.strings)
+			.type_formatter_in(self.builder.strings, self.assumption_env)
 			.display_type(receiver);
 		let diagnostic = Diagnostic::error()
 			.with_code(DiagnosticCode::MethodNotFound.code())
@@ -948,6 +949,7 @@ impl BodyBuilder<'_, '_> {
 			.with_label(Label::primary(self.scope.file_id, member.ident.span));
 		self.sema.diagnostics.push(self.sema.trait_scope_help(
 			self.builder.strings,
+			self.assumption_env,
 			self.scope.namespace,
 			receiver,
 			BindingKey::value(member.ident.inner),
@@ -965,7 +967,7 @@ impl BodyBuilder<'_, '_> {
 		let name = self.builder.strings.resolve(method.ident.inner).unwrap();
 		let receiver = self
 			.sema
-			.type_formatter(self.builder.strings)
+			.type_formatter_in(self.builder.strings, self.assumption_env)
 			.display_type(receiver);
 		self.sema.diagnostics.push(
 			Diagnostic::error()
@@ -1021,7 +1023,7 @@ impl BodyBuilder<'_, '_> {
 		let name = self.builder.strings.resolve(method.ident.inner).unwrap();
 		let found = self
 			.sema
-			.type_formatter(self.builder.strings)
+			.type_formatter_in(self.builder.strings, self.assumption_env)
 			.display_type(self.body.ty(receiver));
 		self.sema.diagnostics.push(
 			Diagnostic::error()
@@ -1046,7 +1048,7 @@ impl BodyBuilder<'_, '_> {
 		let name = self.builder.strings.resolve(method.ident.inner).unwrap();
 		let receiver = self
 			.sema
-			.type_formatter(self.builder.strings)
+			.type_formatter_in(self.builder.strings, self.assumption_env)
 			.display_type(receiver);
 		self.sema.diagnostics.push(
 			Diagnostic::error()

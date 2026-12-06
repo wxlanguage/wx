@@ -432,6 +432,7 @@ impl Semantics {
 		lookup: MemberLookup,
 	) -> Option<ApplicableMember> {
 		let reference = SourceSpan::new(scope.file_id, segment.ident.span);
+		let env = self.assumption_envs.written(scope.generic_frame);
 		let noun = match key.tier {
 			Tier::Type => "associated type",
 			Tier::Value => "associated constant",
@@ -440,7 +441,7 @@ impl Semantics {
 			MemberLookup::Found(member) => return Some(member),
 			MemberLookup::Pending => {
 				let receiver =
-					self.type_formatter(strings).display_type(current);
+					self.type_formatter_in(strings, env).display_type(current);
 				let name = strings.resolve(segment.ident.inner).unwrap();
 				self.diagnostics.push(
 					Diagnostic::error()
@@ -461,8 +462,9 @@ impl Semantics {
 				self.diagnostics.push(self.overflow_diagnostic(reference));
 			}
 			MemberLookup::Stuck(SolverError::Cycle(cycle)) => {
-				self.diagnostics
-					.push(self.cycle_diagnostic(strings, &cycle, reference));
+				self.diagnostics.push(
+					self.cycle_diagnostic(strings, env, &cycle, reference),
+				);
 			}
 			MemberLookup::Stuck(_) => {}
 			// No name is written (`T::` unfinished): the parser reported it.
@@ -493,6 +495,7 @@ impl Semantics {
 				);
 				self.diagnostics.push(self.trait_scope_help(
 					strings,
+					env,
 					scope.namespace,
 					current,
 					key,
@@ -717,7 +720,7 @@ impl Semantics {
 			Ok(Some(found)) => Ok(found),
 			Ok(None) => {
 				let diagnostic = report_type_does_not_implement_trait(
-					&self.type_formatter(strings),
+					&self.type_formatter_in(strings, normalized_env),
 					file_id,
 					span,
 					receiver,
@@ -732,8 +735,12 @@ impl Semantics {
 				Err(())
 			}
 			Err(SolverError::Cycle(cycle)) => {
-				self.diagnostics
-					.push(self.cycle_diagnostic(strings, &cycle, reference));
+				self.diagnostics.push(self.cycle_diagnostic(
+					strings,
+					normalized_env,
+					&cycle,
+					reference,
+				));
 				Err(())
 			}
 			Err(SolverError::Pending) => {
@@ -1017,7 +1024,7 @@ pub(super) fn report_type_does_not_implement_trait(
 	let receiver_name = formatter.display_type(receiver);
 	let trait_name = formatter
 		.strings
-		.resolve(formatter.decls.name(required_trait).inner)
+		.resolve(formatter.sema.decls.name(required_trait).inner)
 		.unwrap();
 	Diagnostic::error()
 		.with_code(DiagnosticCode::TraitBoundViolation.code())
@@ -1060,6 +1067,7 @@ impl Semantics {
 	pub(super) fn trait_scope_help(
 		&self,
 		strings: &StringInterner,
+		env: AssumptionEnvIdx,
 		namespace: Scope,
 		receiver: TypeIndex,
 		key: BindingKey,
@@ -1122,7 +1130,8 @@ impl Semantics {
 					.resolve(self.decls.name(trait_index).inner)
 					.unwrap();
 				let member_name = strings.resolve(key.symbol).unwrap();
-				let ty = self.type_formatter(strings).display_type(receiver);
+				let ty =
+					self.type_formatter_in(strings, env).display_type(receiver);
 				diagnostic = diagnostic.with_note(format!(
 					"`{trait_name}` is a compiler-provided trait; qualify it as `<{ty} as {trait_name}>::{member_name}`",
 				));

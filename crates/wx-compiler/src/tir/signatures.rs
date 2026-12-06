@@ -1068,8 +1068,15 @@ impl Semantics {
 					.target,
 			),
 		};
-		let target_name =
-			self.type_formatter(strings).display_type(target.inner);
+		let impl_frame = self
+			.impl_frame(impl_kind)
+			.expect("`Self` resolves past the header");
+		let target_name = self
+			.type_formatter_in(
+				strings,
+				self.assumption_envs.written(impl_frame),
+			)
+			.display_type(target.inner);
 		let diagnostic = Diagnostic::error()
 			.with_code(DiagnosticCode::TypeArgumentsNotAllowed.code())
 			.with_message("type arguments are not allowed on `Self`")
@@ -16113,9 +16120,8 @@ pub(super) mod tests {
 
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::AssocTypeEqualityMismatch]);
-		case.diagnostics().assert_error_saying(
-			"type mismatch resolving `<T as HasItem>::Item == Bool`",
-		);
+		case.diagnostics()
+			.assert_error_saying("type mismatch resolving `T::Item == Bool`");
 	}
 
 	/// A supertrait equality whose value reads the trait's own member derives
@@ -16202,7 +16208,7 @@ pub(super) mod tests {
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::AssocTypeEqualityMismatch]);
 		case.diagnostics().assert_error_saying(
-			"type mismatch resolving `<u64 as HasItem>::Item == <T as Tr>::B`",
+			"type mismatch resolving `<u64 as HasItem>::Item == T::B`",
 		);
 	}
 
@@ -19420,9 +19426,8 @@ pub(super) mod tests {
 			let case = case("func f<T: Tr where { A = W }>(x: T::A::Inner) {}");
 			case.diagnostics()
 				.assert_codes(&[DiagnosticCode::TypeMemberNeedsQualification]);
-			case.diagnostics().assert_error_saying(
-				"`<T as Tr>::A` is `W` here: write `W::Inner`",
-			);
+			case.diagnostics()
+				.assert_error_saying("`T::A` is `W` here: write `W::Inner`");
 		}
 
 		#[test]
@@ -19432,9 +19437,8 @@ pub(super) mod tests {
 			);
 			case.diagnostics()
 				.assert_codes(&[DiagnosticCode::TypeMemberNeedsQualification]);
-			case.diagnostics().assert_error_saying(
-				"`<T as Tr>::A` is `U` here: write `U::Inner`",
-			);
+			case.diagnostics()
+				.assert_error_saying("`T::A` is `U` here: write `U::Inner`");
 		}
 
 		#[test]
@@ -19444,9 +19448,8 @@ pub(super) mod tests {
 			);
 			case.diagnostics()
 				.assert_codes(&[DiagnosticCode::TypeMemberNeedsQualification]);
-			case.diagnostics().assert_error_saying(
-				"`<T as Tr>::A` is `W` here: write `W::LEN`",
-			);
+			case.diagnostics()
+				.assert_error_saying("`T::A` is `W` here: write `W::LEN`");
 		}
 
 		#[test]
@@ -19489,9 +19492,8 @@ pub(super) mod tests {
 			);
 			case.diagnostics()
 				.assert_codes(&[DiagnosticCode::TypeMemberNeedsQualification]);
-			case.diagnostics().assert_error_saying(
-				"`<T as Tr>::A` is `W` here: write `W::Inner`",
-			);
+			case.diagnostics()
+				.assert_error_saying("`T::A` is `W` here: write `W::Inner`");
 		}
 
 		#[test]
@@ -19499,9 +19501,8 @@ pub(super) mod tests {
 			let case = case(
 				"func f<T: Tr where { A = W }>() { local w: W = T::A::new(); }",
 			);
-			case.diagnostics().assert_error_saying(
-				"`<T as Tr>::A` is `W` here: write `W::new`",
-			);
+			case.diagnostics()
+				.assert_error_saying("`T::A` is `W` here: write `W::new`");
 		}
 
 		#[test]

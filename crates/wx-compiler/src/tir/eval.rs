@@ -35,8 +35,7 @@ use codespan_reporting::diagnostic::Diagnostic;
 use string_interner::symbol::SymbolU32;
 
 use super::body::{
-	Body, ConstBody, ElementOrder, ExprIdx, ExprKind, ExprRange,
-	FunctionImplementation,
+	Body, BodyOwner, ConstBody, ElementOrder, ExprIdx, ExprKind, ExprRange,
 };
 use super::clauses::AssumptionEnvIdx;
 use super::decls::{
@@ -51,9 +50,7 @@ use super::solver::{
 	NormalizationDepth, RewriteMode, Solver, SolverError, SolverFrame,
 	metadata_len,
 };
-use super::types::{
-	GenericFrameIdx, Primitive, Substitution, Type, TypeIndex, TypeList,
-};
+use super::types::{Primitive, Substitution, Type, TypeIndex, TypeList};
 use crate::ast::{BinaryOp, StringInterner, UnaryOp};
 use crate::diagnostics::{DiagnosticCode, Diagnostics, SourceSpan, TextSpan};
 use crate::index::index_newtype;
@@ -363,18 +360,11 @@ pub(super) struct StaticInstance {
 /// The body evaluated, with its instance's arguments.
 #[derive(Clone, Copy)]
 struct Owner<'a> {
-	body: Evaluated,
+	/// A constant's body, a global's initializer, which must be a constant
+	/// expression and has no parameters, or a function's, of which only
+	/// static data is evaluated.
+	body: BodyOwner,
 	args: &'a [TypeIndex],
-}
-
-/// Whose body is evaluated: a constant's, a global's initializer, which
-/// must be a constant expression and has no parameters, or a function's,
-/// of which only static data is.
-#[derive(Clone, Copy)]
-enum Evaluated {
-	Constant(ConstIdx),
-	Global(GlobalIdx),
-	Function(FunctionIdx),
 }
 
 /// What a constant named with arguments reads.
@@ -397,55 +387,8 @@ pub(super) enum ResolvedConstant {
 
 /// The checked body `owner` evaluates, as built.
 fn body_of<'a>(sema: &'a Semantics, owner: Owner<'_>) -> &'a Body {
-	match owner.body {
-		Evaluated::Constant(const_index) => {
-			match sema.const_bodies[usize::from(const_index)] {
-				ConstBody::Built(body) => sema.body(body),
-				_ => unreachable!("an evaluated constant's body is built"),
-			}
-		}
-		Evaluated::Global(global_index) => sema.body(
-			sema.global_bodies[usize::from(global_index)]
-				.expect("an evaluated global's body is built"),
-		),
-		Evaluated::Function(function_index) => {
-			match sema.function_implementations[usize::from(function_index)] {
-				FunctionImplementation::Defined(body) => sema.body(body),
-				_ => unreachable!("an evaluated function's body is checked"),
-			}
-		}
-	}
-}
-
-/// The type scope `owner`'s body is checked in.
-fn body_frame(sema: &Semantics, owner: Owner<'_>) -> GenericFrameIdx {
-	match owner.body {
-		Evaluated::Constant(const_index) => {
-			sema.constants[usize::from(const_index)].generic_params
-		}
-		Evaluated::Global(global_index) => sema.package_frame(
-			sema.decls
-				.package_id(sema.decls.globals[usize::from(global_index)].loc),
-		),
-		Evaluated::Function(function_index) => {
-			sema.functions[usize::from(function_index)].generic_params
-		}
-	}
-}
-
-/// The file `owner`'s body is written in.
-fn body_file(sema: &Semantics, owner: Owner<'_>) -> crate::vfs::FileId {
-	match owner.body {
-		Evaluated::Constant(const_index) => sema
-			.decls
-			.file_id(sema.decls.constants[usize::from(const_index)].loc),
-		Evaluated::Global(global_index) => sema
-			.decls
-			.file_id(sema.decls.globals[usize::from(global_index)].loc),
-		Evaluated::Function(function_index) => sema
-			.decls
-			.file_id(sema.decls.functions[usize::from(function_index)].loc),
-	}
+	sema.owner_body(owner.body)
+		.expect("an evaluated body is built")
 }
 
 impl Semantics {
@@ -491,7 +434,7 @@ impl Semantics {
 		global_index: GlobalIdx,
 	) {
 		let owner = Owner {
-			body: Evaluated::Global(global_index),
+			body: BodyOwner::Global(global_index),
 			args: &[],
 		};
 		let root = body_of(self, owner).root();
@@ -536,7 +479,7 @@ impl Semantics {
 		if !self.solver.global_instance_values.contains_key(&global) {
 			let args: Box<[TypeIndex]> = self.types.list(global.args).into();
 			let owner = Owner {
-				body: Evaluated::Global(global.global),
+				body: BodyOwner::Global(global.global),
 				args: &args,
 			};
 			let root = body_of(self, owner).root();
@@ -638,7 +581,7 @@ impl Semantics {
 	) -> Option<ConstValue> {
 		let args: Box<[TypeIndex]> = self.types.list(key.args).into();
 		let owner = Owner {
-			body: Evaluated::Function(key.function),
+			body: BodyOwner::Function(key.function),
 			args: &args,
 		};
 		let ty = self.instance_type(
@@ -663,7 +606,7 @@ impl Semantics {
 			Ok(()) => Some(stack.into_boxed_slice()),
 			Err(Halt::Silent) => None,
 			Err(Halt::Own(error)) => {
-				let file_id = body_file(self, owner);
+				let file_id = self.owner_scope(owner.body).file_id;
 				let diagnostic = report_static_failure(file_id, &error);
 				self.diagnostics.push(diagnostic);
 				None
@@ -1166,7 +1109,7 @@ impl Semantics {
 		});
 		let args: Box<[TypeIndex]> = self.types.list(instance.args).into();
 		let owner = Owner {
-			body: Evaluated::Constant(const_index),
+			body: BodyOwner::Const(const_index),
 			args: &args,
 		};
 		// An untyped constant's value is one exact number of its kind.
@@ -1472,7 +1415,7 @@ impl Semantics {
 			ExprKind::String(_)
 			| ExprKind::Array { .. }
 			| ExprKind::ArrayRepeat { .. }
-				if let Evaluated::Function(function) = owner.body =>
+				if let BodyOwner::Function(function) = owner.body =>
 			{
 				self.push_static_value(
 					strings, function, owner.args, expr, stack,
@@ -1491,7 +1434,7 @@ impl Semantics {
 						self.constants[usize::from(constant)].ty,
 					) =>
 			{
-				if let Evaluated::Function(function) = owner.body {
+				if let BodyOwner::Function(function) = owner.body {
 					self.push_static_value(
 						strings, function, owner.args, expr, stack,
 					)?;
@@ -1513,7 +1456,7 @@ impl Semantics {
 					_ => return Err(Halt::Silent),
 				};
 				let owner = Owner {
-					body: Evaluated::Constant(constant),
+					body: BodyOwner::Const(constant),
 					args: &[],
 				};
 				self.eval(strings, owner, root, stack)?;
@@ -1672,7 +1615,10 @@ impl Semantics {
 					.into_iter()
 					.map(|arg| self.instance_type(strings, owner, arg))
 					.collect();
-				let env = self.normalize_env(strings, body_frame(self, owner));
+				let env = self.normalize_env(
+					strings,
+					self.owner_scope(owner.body).generic_frame,
+				);
 				let resolved = self
 					.resolve_constant(strings, env, constant, &args)
 					.map_err(|_| Halt::Silent)?;
@@ -1728,7 +1674,10 @@ impl Semantics {
 					.into_iter()
 					.map(|arg| self.instance_type(strings, owner, arg))
 					.collect();
-				let env = self.normalize_env(strings, body_frame(self, owner));
+				let env = self.normalize_env(
+					strings,
+					self.owner_scope(owner.body).generic_frame,
+				);
 				let resolved = self
 					.resolve_constant(strings, env, constant, &args)
 					.map_err(|_| Halt::Silent)?;
@@ -1791,7 +1740,7 @@ impl Semantics {
 					_ => return Err(Halt::Silent),
 				};
 				let owner = Owner {
-					body: Evaluated::Constant(constant),
+					body: BodyOwner::Const(constant),
 					args: &[],
 				};
 				self.place_data(strings, owner, root, ty, stack)
@@ -1951,8 +1900,8 @@ impl Semantics {
 		};
 		// Elements whose bytes are not known yet (of an abstract type) cannot
 		// be written.
-		let normalized_env =
-			self.normalize_env(strings, body_frame(self, owner));
+		let normalized_env = self
+			.normalize_env(strings, self.owner_scope(owner.body).generic_frame);
 		let (layout, places) =
 			match self.memory_values(strings, normalized_env, of) {
 				Ok(Some(layout)) => layout,
@@ -2023,8 +1972,8 @@ impl Semantics {
 		ty: TypeIndex,
 		span: TextSpan,
 	) -> Result<(MemoryInstance, Primitive), Halt> {
-		let normalized_env =
-			self.normalize_env(strings, body_frame(self, owner));
+		let normalized_env = self
+			.normalize_env(strings, self.owner_scope(owner.body).generic_frame);
 		let Type::Pointer { memory, .. } = *self.types.resolve(ty) else {
 			unreachable!("static data is behind a pointer")
 		};
@@ -2088,7 +2037,7 @@ impl Semantics {
 	) -> Result<u64, Halt> {
 		// With the instance's arguments, a constant parameter is its value.
 		let length = self.instance_type(strings, owner, length);
-		let frame = body_frame(self, owner);
+		let frame = self.owner_scope(owner.body).generic_frame;
 		let normalized_env = self.normalize_env(strings, frame);
 		match self.normalize(
 			strings,
@@ -2115,7 +2064,7 @@ impl Semantics {
 		if owner.args.is_empty() {
 			return ty;
 		}
-		let frame = body_frame(self, owner);
+		let frame = self.owner_scope(owner.body).generic_frame;
 		let ty = self.types.substitute(
 			ty,
 			Substitution {
@@ -2296,10 +2245,12 @@ impl Semantics {
 		span: TextSpan,
 		stack: &mut Vec<ConstScalar>,
 	) -> Result<(), Halt> {
-		let env = self.normalize_env(strings, body_frame(self, owner));
+		let env = self
+			.normalize_env(strings, self.owner_scope(owner.body).generic_frame);
 		match self.resolve_constant(strings, env, constant, args) {
 			Ok(ResolvedConstant::Instance(instance)) => {
-				let used_at = SourceSpan::new(body_file(self, owner), span);
+				let used_at =
+					SourceSpan::new(self.owner_scope(owner.body).file_id, span);
 				let value =
 					match self.instance_value(strings, instance, Some(used_at))
 					{

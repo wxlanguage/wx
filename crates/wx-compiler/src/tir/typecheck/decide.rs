@@ -181,6 +181,7 @@ impl BodyContext<'_> {
 				};
 				let diagnostic = self.sema.report_unrepresentable_constant(
 					self.strings,
+					self.assumption_env,
 					self.source_span(expr),
 					(subject, constant),
 					target,
@@ -221,8 +222,10 @@ impl BodyContext<'_> {
 		if bits == length {
 			return;
 		}
-		let target =
-			self.sema.type_formatter(self.strings).display_type(target);
+		let target = self
+			.sema
+			.type_formatter_in(self.strings, self.assumption_env)
+			.display_type(target);
 		let literal = match self.body.kind(expr) {
 			ExprKind::String(_) => {
 				format!("this string literal is {length} bytes long")

@@ -153,7 +153,9 @@ pub(crate) fn signature_help(
 			}
 		}
 	};
-	let formatter = snapshot.sema.type_formatter(&snapshot.strings);
+	let formatter = snapshot
+		.sema
+		.type_formatter_in_body(&snapshot.strings, owner);
 	let prefix = match signature.definition {
 		Some(Definition::Item(loc))
 			if matches!(

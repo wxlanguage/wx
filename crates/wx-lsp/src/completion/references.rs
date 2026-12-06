@@ -149,6 +149,9 @@ pub(super) fn complete(
 					sema.normalize_in_body(&snapshot.strings, owner, ty)
 				})
 				.collect();
+			let formatter = snapshot
+				.sema
+				.type_formatter_in_body(&snapshot.strings, owner);
 			let items = (members.into_iter().zip(types).enumerate())
 				.map(|(at, ((name, definition), ty))| {
 					let arguments = match definition {
@@ -173,7 +176,8 @@ pub(super) fn complete(
 						label_details,
 					);
 					if let Some(ty) = ty {
-						with_type(snapshot, &mut item, ty, label_details);
+						let shown = formatter.display_type(ty);
+						with_type(&mut item, shown, label_details);
 					}
 					item
 				})
@@ -238,7 +242,9 @@ fn value_item(
 		label_details,
 	);
 	if let Some(ty) = hover::value_type(&snapshot.sema, definition) {
-		type_beside(snapshot, &mut item, ty, label_details);
+		let shown = (snapshot.sema.definition_formatter(&snapshot.strings))
+			.declared_type(definition, ty);
+		type_beside(&mut item, shown, label_details);
 	}
 	item
 }

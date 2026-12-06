@@ -214,9 +214,10 @@ impl Semantics {
 		// of its own, and normalizing its env proves it at its bound. Each is read
 		// where the function is written, not under the contract's
 		// assumptions.
+		let env = self.normalize_env(strings, frame);
 		let scope = RewriteScope {
 			own_frame: Some(frame),
-			rewriting_env: self.normalize_env(strings, frame),
+			rewriting_env: env,
 			parent_env: self.impl_env(strings, function),
 		};
 		let Some(own) = requirements.final_range() else {
@@ -273,6 +274,7 @@ impl Semantics {
 				reported.push(origin);
 				self.report_stricter_bound(
 					strings,
+					env,
 					trait_index,
 					(declaration, function),
 					origin,
@@ -344,10 +346,11 @@ impl Semantics {
 	fn expected_found(
 		&self,
 		strings: &StringInterner,
+		env: AssumptionEnvIdx,
 		expected: TypeIndex,
 		found: TypeIndex,
 	) -> String {
-		let formatter = self.type_formatter(strings);
+		let formatter = self.type_formatter_in(strings, env);
 		format!(
 			"expected `{}`, found `{}`",
 			formatter.display_type(expected),
@@ -418,6 +421,7 @@ impl Semantics {
 	fn report_stricter_bound(
 		&mut self,
 		strings: &StringInterner,
+		env: AssumptionEnvIdx,
 		trait_index: TraitIdx,
 		(declaration, function): (FunctionIdx, FunctionIdx),
 		origin: SourceClauseId,
@@ -429,7 +433,7 @@ impl Semantics {
 			} => Some(self.types.intern_const_ref(constant, &[subject])),
 			_ => None,
 		};
-		let formatter = self.type_formatter(strings);
+		let formatter = self.type_formatter_in(strings, env);
 		let requirement = match *failure {
 			UnsatisfiedClause::Trait {
 				subject,
@@ -611,6 +615,7 @@ impl Semantics {
 	fn report_type_mismatch(
 		&mut self,
 		strings: &StringInterner,
+		env: AssumptionEnvIdx,
 		asts: &[ast::AST],
 		head: Diagnostic<FileId>,
 		(expected_file, expected_written): (FileId, WrittenType),
@@ -641,6 +646,7 @@ impl Semantics {
 					.primary_label()
 					.with_message(self.expected_found(
 						strings,
+						env,
 						label_expected,
 						label_found,
 					)),
@@ -660,7 +666,7 @@ impl Semantics {
 				.join(" → ");
 			diagnostic = diagnostic.with_note(format!(
 				"they differ in {place}: {}",
-				self.expected_found(strings, inner_expected, inner_found),
+				self.expected_found(strings, env, inner_expected, inner_found),
 			));
 		}
 		self.diagnostics.push(diagnostic);
@@ -925,6 +931,7 @@ impl Semantics {
 	fn report_unfinished(
 		&mut self,
 		strings: &StringInterner,
+		env: AssumptionEnvIdx,
 		result: Result<(), SolverError>,
 		reference: SourceSpan,
 	) -> Result<(), SolverError> {
@@ -932,7 +939,7 @@ impl Semantics {
 			Ok(()) | Err(SolverError::Poisoned) => Ok(()),
 			Err(SolverError::Cycle(cycle)) => {
 				let diagnostic =
-					self.cycle_diagnostic(strings, &cycle, reference);
+					self.cycle_diagnostic(strings, env, &cycle, reference);
 				self.diagnostics.push(diagnostic);
 				Ok(())
 			}
@@ -1027,6 +1034,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 
 		self.check_members(
 			sema,
+			sema.assumption_envs.written(frame),
 			impl_index,
 			trait_index,
 			header_trait_args,
@@ -1058,7 +1066,12 @@ impl<'ast> SemanticsBuilder<'ast> {
 			at_target,
 			owner,
 		);
-		sema.report_unfinished(self.strings, result, at_target)?;
+		sema.report_unfinished(
+			self.strings,
+			normalized_env,
+			result,
+			at_target,
+		)?;
 
 		for member_index in
 			0..sema.decls.traits[usize::from(trait_index)].members.len()
@@ -1121,7 +1134,12 @@ impl<'ast> SemanticsBuilder<'ast> {
 				reference,
 				owner,
 			);
-			sema.report_unfinished(self.strings, result, reference)?;
+			sema.report_unfinished(
+				self.strings,
+				normalized_env,
+				result,
+				reference,
+			)?;
 		}
 		Ok(())
 	}
@@ -1154,7 +1172,12 @@ impl<'ast> SemanticsBuilder<'ast> {
 				.expect("every signature exists when declarations are checked")
 				.target
 				.span;
-			let ty = sema.type_formatter(self.strings).display_type(target);
+			let ty = sema
+				.type_formatter_in(
+					self.strings,
+					sema.assumption_envs.written(frame),
+				)
+				.display_type(target);
 			let diagnostic = Diagnostic::error()
 				.with_code(DiagnosticCode::DuplicateTraitImpl.code())
 				.with_message(format!(
@@ -1224,6 +1247,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			Err(error) => {
 				return sema.report_unfinished(
 					self.strings,
+					normalized_env,
 					Err(error),
 					at_target,
 				);
@@ -1232,9 +1256,10 @@ impl<'ast> SemanticsBuilder<'ast> {
 		if let Some(at) = at {
 			let (name, site) = field_site(sema, at);
 			let name = name.map_or("a field".to_owned(), |n| format!("`{n}`"));
-			let formatter = sema.type_formatter(self.strings);
-			let ty = formatter.display_type(target).to_string();
-			let field_ty = formatter.display_type(field_types[at]).to_string();
+			let formatter =
+				sema.type_formatter_in(self.strings, normalized_env);
+			let ty = formatter.display_type(target);
+			let field_ty = formatter.display_type(field_types[at]);
 			let mut diagnostic = Diagnostic::error()
 				.with_code(DiagnosticCode::TraitBoundViolation.code())
 				.with_message(format!(
@@ -1270,6 +1295,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 	fn check_members(
 		&mut self,
 		sema: &mut Semantics,
+		impl_env: AssumptionEnvIdx,
 		impl_index: TraitImplIdx,
 		trait_index: TraitIdx,
 		trait_args: TypeList,
@@ -1330,7 +1356,12 @@ impl<'ast> SemanticsBuilder<'ast> {
 						trait_args,
 						target,
 					);
-					sema.report_unfinished(self.strings, result, at_member)?;
+					sema.report_unfinished(
+						self.strings,
+						impl_env,
+						result,
+						at_member,
+					)?;
 				}
 				(
 					MemberKind::Constant(expected),
@@ -1344,7 +1375,12 @@ impl<'ast> SemanticsBuilder<'ast> {
 						trait_args,
 						target,
 					);
-					sema.report_unfinished(self.strings, result, at_member)?;
+					sema.report_unfinished(
+						self.strings,
+						impl_env,
+						result,
+						at_member,
+					)?;
 				}
 				(
 					MemberKind::AssociatedType(_),
@@ -1598,8 +1634,10 @@ impl<'ast> SemanticsBuilder<'ast> {
 				member,
 				function,
 			);
+			let env = sema.normalize_env(self.strings, frame);
 			sema.report_type_mismatch(
 				self.strings,
+				env,
 				self.asts,
 				head,
 				(expected_file, written(expected_file, &expected_syntax)),
@@ -1692,6 +1730,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			));
 		sema.report_type_mismatch(
 			self.strings,
+			normalized_env,
 			self.asts,
 			head,
 			(expected_file, WrittenType::Written(expected_ty)),
@@ -2416,7 +2455,7 @@ mod tests {
 			.assert_codes(&[DiagnosticCode::ImplStricterThanTrait]);
 		assert_eq!(
 			case.sema.diagnostics[0].labels[0].message,
-			"impl has extra requirement `<U as Container>::Item == u32`"
+			"impl has extra requirement `U::Item == u32`"
 		);
 	}
 
@@ -2435,7 +2474,7 @@ mod tests {
 			.assert_codes(&[DiagnosticCode::ImplStricterThanTrait]);
 		assert_eq!(
 			case.sema.diagnostics[0].labels[0].message,
-			"impl has extra requirement `<U as Container>::Item == u16`"
+			"impl has extra requirement `U::Item == u16`"
 		);
 	}
 
@@ -2497,7 +2536,7 @@ mod tests {
 			.assert_codes(&[DiagnosticCode::ImplStricterThanTrait]);
 		assert_eq!(
 			case.sema.diagnostics[0].labels[0].message,
-			"impl has extra requirement `<U as Container>::Item: Ord`"
+			"impl has extra requirement `U::Item: Ord`"
 		);
 	}
 

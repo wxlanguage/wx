@@ -6,20 +6,30 @@
 //! (its trait or impl) is rendered separately, so a caller decides whether
 //! to show it.
 
+use std::fmt::Write as _;
+
 use string_interner::symbol::SymbolU32;
 
 use crate::ast::{Keyword, Spanned, StringInterner};
+use crate::tir::clauses::AssumptionEnvIdx;
+use crate::tir::decls::{PackageInstanceIdx, PackageParamKind};
+use crate::tir::format::TypeFormatter;
 use crate::tir::{
 	AliasIdx, Body, BodyOwner, ConstIdx, ConstScalar, DeclKind, Definition,
 	EnumIdx, FieldIdx, FieldOwner, FunctionIdx, GenericFrameIdx,
 	GenericFrameOwner, ItemPath, MemberKind, MemberOwner, ParamKind, Reference,
-	ScopeIdx, Semantics, StructIdx, TargetIdx, Type, TypeIndex, TypesetIdx,
-	Val, Visibility,
+	ScopeIdx, Semantics, StructIdx, TargetIdx, Type, TypeIndex, TypeList,
+	TypesetIdx, Val, Visibility,
 };
 
+/// Each definition is written as read in its own scope: a type of its
+/// signature or body names a trait member the way that scope resolves it.
+#[derive(Clone, Copy)]
 pub struct DefinitionFormatter<'a> {
 	sema: &'a Semantics,
 	strings: &'a StringInterner,
+	/// The assumptions of the scope being written (`TypeFormatter::env`).
+	env: AssumptionEnvIdx,
 }
 
 impl Semantics {
@@ -30,247 +40,29 @@ impl Semantics {
 		DefinitionFormatter {
 			sema: self,
 			strings,
+			env: AssumptionEnvIdx::ROOT,
 		}
 	}
 }
 
-impl DefinitionFormatter<'_> {
+impl<'a> DefinitionFormatter<'a> {
 	/// A definition's signature as `wx` source; its owner is separate context.
 	pub fn signature(&self, definition: Definition) -> Option<String> {
-		let sema = self.sema;
-		match definition {
-			Definition::Item(key) => match sema.declaration_kind(key) {
-				DeclKind::Function(function) => Some(self.function(function)),
-				DeclKind::Struct(index) => Some(self.structure(index)),
-				DeclKind::Enum(index) => Some(self.enumeration(index)),
-				DeclKind::Const(index) => {
-					let constant = &sema.decls.constants[usize::from(index)];
-					let signature = &sema.constants[usize::from(index)];
-					Some(format!(
-						"const {}: {}",
-						self.name(sema.decls.item(constant.loc).name),
-						self.ty(signature.ty)
-					))
-				}
-				DeclKind::PackageConst(index) => {
-					let param = &sema.decls.package_params[usize::from(index)];
-					let frame = sema.package_frame(param.package);
-					let ty = sema
-						.generic_frames
-						.const_param_type_at(frame, param.index)?;
-					Some(format!(
-						"package const {}: {}",
-						self.name(sema.decls.item(param.loc).name),
-						self.ty(ty),
-					))
-				}
-				DeclKind::PackageType(index) => {
-					let param = &sema.decls.package_params[usize::from(index)];
-					let frame = sema.package_frame(param.package);
-					let def = Definition::GenericParam {
-						frame,
-						index: param.index,
-					};
-					Some(self.bounded(
-						format!(
-							"package type {}",
-							self.name(sema.decls.item(param.loc).name)
-						),
-						def,
-					))
-				}
-				DeclKind::TypeAlias(index) => {
-					let alias = &sema.decls.aliases[usize::from(index)];
-					let signature = sema.alias(index)?;
-					let name = self.name(sema.decls.item(alias.loc).name);
-					let target = self.ty(signature.value?);
-					// A primitive is declared without a body and names
-					// itself, which `type i32 = i32` would read as a loop.
-					if target == name {
-						return Some(format!("type {name}"));
-					}
-					let own = sema.generic_frames.own_frame(
-						signature.generic_params,
-						GenericFrameOwner::TypeAlias(index),
-					);
-					let mut text = self.bounded(
-						format!("type {name}{}", self.generic_params(own),),
-						Definition::Item(alias.loc),
-					);
-					text.push_str(" = ");
-					text.push_str(&target);
-					Some(text)
-				}
-				DeclKind::EnumVariant(index) => self.variant(index),
-				DeclKind::Trait(index) => {
-					let decl = &sema.decls.traits[usize::from(index)];
-					let name = self.name(sema.decls.item(decl.loc).name);
-					Some(self.bounded(format!("trait {name}"), definition))
-				}
-				DeclKind::TypeSet(index) => {
-					Some(self.typeset(index, definition))
-				}
-				DeclKind::Memory(index) => {
-					let decl = &sema.decls.memories[usize::from(index)];
-					let size = sema.alias(decl.size_assoc_type_index)?.value?;
-					Some(format!(
-						"memory {}: {}",
-						self.name(sema.decls.item(decl.loc).name),
-						self.ty(size)
-					))
-				}
-				DeclKind::Global(index) => {
-					let decl = &sema.decls.globals[usize::from(index)];
-					let value =
-						sema.alias(decl.value_assoc_type_index)?.value?;
-					let mutable = if decl.mut_trait_impl_index.is_some() {
-						"mut "
-					} else {
-						""
-					};
-					Some(format!(
-						"global {mutable}{}: {}",
-						self.name(sema.decls.item(decl.loc).name),
-						self.ty(value)
-					))
-				}
-				DeclKind::AssocType(index) => Some(self.associated_type(index)),
-				DeclKind::Import(index) => {
-					let decl = &sema.decls.imports[usize::from(index)];
-					Some(format!(
-						"import \"{}\" as {}",
-						self.name(decl.external_name),
-						self.name(sema.decls.item(decl.loc).name)
-					))
-				}
-				DeclKind::Module(index) => {
-					let decl = &sema.decls.modules[usize::from(index)];
-					Some(format!(
-						"mod {}",
-						self.name(sema.decls.item(decl.loc).name)
-					))
-				}
-				// A self-package instance (`package::`) is named by no name of
-				// its own, only by the key each dependent declares it under;
-				// `documentation` says where its source is.
-				DeclKind::PackageInstance(index) => {
-					let decl = &sema.decls.namespaces.package_instances()
-						[usize::from(index)];
-					match decl.package_name {
-						Some(package_name) => {
-							let mut text = format!(
-								"package \"{}\" as {}",
-								self.name(package_name),
-								self.name(sema.decls.item(decl.loc).name)
-							);
-							if let Some(target) = decl.package {
-								let args = sema.types.list(
-									sema.package_instance_args
-										[usize::from(index)],
-								);
-								let params = &sema.decls.package_param_lists
-									[target.as_usize()];
-								if !params.is_empty()
-									&& params.len() == args.len()
-								{
-									text.push_str(" { ");
-									for (i, (&param_idx, &arg)) in
-										params.iter().zip(args).enumerate()
-									{
-										if i > 0 {
-											text.push_str(", ");
-										}
-										let param = &sema.decls.package_params
-											[usize::from(param_idx)];
-										if param.kind
-											== crate::tir::decls::PackageParamKind::Const
-										{
-											text.push_str("const ");
-										}
-										text.push_str(self.name(
-											sema.decls.item(param.loc).name,
-										));
-										text.push_str(" = ");
-										text.push_str(&self.ty(arg));
-									}
-									text.push_str(" }");
-								}
-							}
-							Some(text)
-						}
-						None => Some("package".to_owned()),
-					}
-				}
-			},
-			Definition::GenericParam { frame, index } => {
-				let param =
-					sema.generic_frames.params(frame).get(index as usize)?;
-				match param.kind {
-					ParamKind::Type => {
-						let head = format!("type {}", self.name(param.name));
-						Some(self.bounded(head, definition))
-					}
-					ParamKind::Const { ty } => {
-						Some(self.const_param(param.name, ty))
-					}
-				}
-			}
-			Definition::Member(MemberKind::Function(function))
-			| Definition::Member(MemberKind::Method(function)) => {
-				Some(self.function(function))
-			}
-			Definition::Member(MemberKind::AssociatedType(index)) => {
-				Some(self.associated_type(index))
-			}
-			Definition::Member(MemberKind::Constant(index)) => {
-				let constant = &sema.decls.constants[usize::from(index)];
-				let signature = &sema.constants[usize::from(index)];
-				Some(format!(
-					"const {}: {}",
-					self.name(sema.decls.item(constant.loc).name),
-					self.ty(signature.ty)
-				))
-			}
-			Definition::InherentImplTarget(index) => {
-				let header =
-					sema.inherent_impls[usize::from(index)].as_ref()?;
-				Some(format!("type Self = {}", self.ty(header.target.inner)))
-			}
-			Definition::TraitImplTarget(index) => {
-				let header = sema.trait_impls[usize::from(index)].as_ref()?;
-				Some(format!("type Self = {}", self.ty(header.target.inner)))
-			}
-			Definition::Label { .. } => None,
-			Definition::JumpTarget { owner, target } => {
-				self.jump_target(owner, target)
-			}
-			Definition::FunctionBody(function) => {
-				self.signature(Definition::Item(
-					sema.decls.functions[usize::from(function)].loc,
-				))
-			}
-			Definition::Local { owner, local } => {
-				let body = sema.owner_body(owner)?;
-				let local_data = body.local(local);
-				let is_parameter = body.params().contains(&Some(local));
-				let mutable = if local_data.mut_span.is_some() {
-					"mut "
-				} else {
-					""
-				};
-				let prefix = if is_parameter { "" } else { "local " };
-				Some(format!(
-					"{prefix}{mutable}{}: {}",
-					self.name(local_data.name),
-					self.ty(local_data.ty)
-				))
-			}
-			Definition::Field { owner, field } => self.field(owner, field),
-			Definition::Parameter {
-				function,
-				parameter,
-			} => self.parameter(function, usize::from(parameter)),
-		}
+		let mut f = String::new();
+		self.read_in(self.definition_frame(definition))
+			.write_signature(&mut f, definition)?;
+		Some(f)
+	}
+
+	/// `ty`, a type of `definition`'s, as read where it is declared.
+	pub fn declared_type(
+		&self,
+		definition: Definition,
+		ty: TypeIndex,
+	) -> String {
+		self.read_in(self.definition_frame(definition))
+			.types()
+			.display_type(ty)
 	}
 
 	/// The signature of the `break`, `continue` or `return` `reference` is:
@@ -278,35 +70,54 @@ impl DefinitionFormatter<'_> {
 	/// falls through. `None` for any other reference.
 	pub fn jump(&self, reference: Reference) -> Option<String> {
 		let sema = self.sema;
-		let (head, values) = match reference {
+		let owner = match reference {
+			Reference::Break { owner, .. }
+			| Reference::Continue { owner, .. } => owner,
+			Reference::Return { function } => BodyOwner::Function(function),
+			_ => return None,
+		};
+		let this = self.read_in(sema.owner_scope(owner).generic_frame);
+		let mut f = String::new();
+		match reference {
 			Reference::Break { owner, target } => {
 				let body = sema.owner_body(owner)?;
-				let head = self.labelled(Keyword::Break, body, target);
-				(head, self.values(body.target_type(target)))
+				this.write_labelled(&mut f, Keyword::Break, body, target);
+				f.push('(');
+				this.write_values(&mut f, body.target_type(target));
 			}
 			Reference::Continue { owner, target } => {
 				let body = sema.owner_body(owner)?;
-				let head = self.labelled(Keyword::Continue, body, target);
-				(head, self.loop_params(body, body.target_scope(target)))
+				this.write_labelled(&mut f, Keyword::Continue, body, target);
+				f.push('(');
+				this.write_loop_params(&mut f, body, body.target_scope(target));
 			}
 			Reference::Return { function } => {
+				f.push_str(Keyword::Return.as_str());
+				f.push('(');
 				let result = sema.functions[usize::from(function)].return_type;
-				(Keyword::Return.as_str().to_owned(), self.values(result))
+				this.write_values(&mut f, result);
 			}
 			_ => return None,
-		};
-		Some(self.arrow(&head, &values, TypeIndex::NEVER))
+		}
+		this.write_result(&mut f, TypeIndex::NEVER);
+		Some(f)
 	}
 
-	/// The signature of an `if` or a `match`: the value it branches on and
-	/// the value its branches give.
+	/// The signature of an `if` or a `match` in `owner`'s body: the value it
+	/// branches on and the value its branches give.
 	pub fn branch(
 		&self,
+		owner: BodyOwner,
 		keyword: Keyword,
 		on: TypeIndex,
 		result: TypeIndex,
 	) -> String {
-		self.arrow(keyword.as_str(), &self.values(on), result)
+		let this = self.read_in(self.sema.owner_scope(owner).generic_frame);
+		let mut f = String::from(keyword.as_str());
+		f.push('(');
+		this.write_values(&mut f, on);
+		this.write_result(&mut f, result);
+		f
 	}
 
 	/// A declaration's compact form, for a list of declarations: what the
@@ -315,59 +126,10 @@ impl DefinitionFormatter<'_> {
 	/// `self` keeps its name; type parameters by name. `None` for a name that
 	/// is a value (a local, a constant), which its type describes.
 	pub fn summary(&self, definition: Definition) -> Option<String> {
-		let sema = self.sema;
-		let function = match definition {
-			Definition::Member(
-				MemberKind::Function(function) | MemberKind::Method(function),
-			) => function,
-			Definition::Item(loc) => match sema.declaration_kind(loc) {
-				DeclKind::Function(function) => function,
-				DeclKind::Struct(index) => {
-					let decl = &sema.decls.structs[usize::from(index)];
-					let signature = &sema.structs[usize::from(index)];
-					let fields = sema
-						.types
-						.list(signature.field_types)
-						.iter()
-						.map(|&ty| self.ty(ty))
-						.collect::<Vec<_>>();
-					return Some(format!(
-						"struct {}{}({})",
-						self.name(sema.decls.item(decl.loc).name),
-						self.generic_param_names(signature.generic_params),
-						fields.join(", ")
-					));
-				}
-				DeclKind::Global(_) | DeclKind::Memory(_) => {
-					return self.signature(definition);
-				}
-				_ => return None,
-			},
-			_ => return None,
-		};
-		let decl = &sema.decls.functions[usize::from(function)];
-		let signature = &sema.functions[usize::from(function)];
-		let params = sema
-			.types
-			.list(signature.param_types)
-			.iter()
-			.zip(sema.decls.params.names(decl.params))
-			.map(|(&ty, &name)| {
-				let ty = self.ty(ty);
-				if name == Some(Keyword::SelfLower.symbol()) {
-					format!("self: {ty}")
-				} else {
-					ty
-				}
-			})
-			.collect::<Vec<_>>();
-		Some(format!(
-			"func {}{}({}) -> {}",
-			self.name(sema.decls.item(decl.loc).name),
-			self.generic_param_names(self.own_generic_params(function)),
-			params.join(", "),
-			self.ty(signature.return_type)
-		))
+		let mut f = String::new();
+		self.read_in(self.definition_frame(definition))
+			.write_summary(&mut f, definition)?;
+		Some(f)
 	}
 
 	/// The names of `path`'s steps, joined by `::`: `shapes::Point::origin`.
@@ -394,169 +156,512 @@ impl DefinitionFormatter<'_> {
 			}
 			_ => return None,
 		};
-		self.member_owner(owner)
+		let mut f = String::new();
+		self.write_member_owner(&mut f, owner)?;
+		Some(f)
 	}
 
-	fn name(&self, name: Spanned<SymbolU32>) -> &str {
+	fn write_signature(
+		&self,
+		f: &mut String,
+		definition: Definition,
+	) -> Option<()> {
+		let sema = self.sema;
+		match definition {
+			Definition::Item(key) => match sema.declaration_kind(key) {
+				DeclKind::Function(function) => {
+					self.write_function(f, function)
+				}
+				DeclKind::Struct(index) => self.write_structure(f, index),
+				DeclKind::Enum(index) => self.write_enumeration(f, index),
+				DeclKind::Const(index) => self.write_constant(f, index),
+				DeclKind::PackageConst(index) => {
+					let param = &sema.decls.package_params[usize::from(index)];
+					let frame = sema.package_frame(param.package);
+					let ty = sema
+						.generic_frames
+						.const_param_type_at(frame, param.index)?;
+					f.push_str("package ");
+					self.write_const_param(
+						f,
+						sema.decls.item(param.loc).name,
+						ty,
+					);
+				}
+				DeclKind::PackageType(index) => {
+					let param = &sema.decls.package_params[usize::from(index)];
+					f.push_str("package type ");
+					f.push_str(self.name(sema.decls.item(param.loc).name));
+					self.write_bounds_of(
+						f,
+						Definition::GenericParam {
+							frame: sema.package_frame(param.package),
+							index: param.index,
+						},
+					);
+				}
+				DeclKind::TypeAlias(index) => {
+					let alias = &sema.decls.aliases[usize::from(index)];
+					let signature = sema.alias(index)?;
+					let value = signature.value?;
+					let name = self.name(sema.decls.item(alias.loc).name);
+					f.push_str("type ");
+					f.push_str(name);
+					let head_end = f.len();
+					let own = sema.generic_frames.own_frame(
+						signature.generic_params,
+						GenericFrameOwner::TypeAlias(index),
+					);
+					self.write_generic_params(f, own);
+					self.write_bounds_of(f, Definition::Item(alias.loc));
+					f.push_str(" = ");
+					let target = f.len();
+					self.write_type(f, value);
+					// A primitive is declared without a body and names
+					// itself, which `type i32 = i32` would read as a loop.
+					if f[target..] == *name {
+						f.truncate(head_end);
+					}
+				}
+				DeclKind::EnumVariant(index) => self.write_variant(f, index)?,
+				DeclKind::Trait(index) => {
+					let decl = &sema.decls.traits[usize::from(index)];
+					f.push_str("trait ");
+					f.push_str(self.name(sema.decls.item(decl.loc).name));
+					self.write_bounds_of(f, definition);
+				}
+				DeclKind::TypeSet(index) => {
+					self.write_typeset(f, index, definition)
+				}
+				DeclKind::Memory(index) => {
+					let decl = &sema.decls.memories[usize::from(index)];
+					let size = sema.alias(decl.size_assoc_type_index)?.value?;
+					f.push_str("memory ");
+					f.push_str(self.name(sema.decls.item(decl.loc).name));
+					f.push_str(": ");
+					self.write_type(f, size);
+				}
+				DeclKind::Global(index) => {
+					let decl = &sema.decls.globals[usize::from(index)];
+					let value =
+						sema.alias(decl.value_assoc_type_index)?.value?;
+					f.push_str("global ");
+					if decl.mut_trait_impl_index.is_some() {
+						f.push_str("mut ");
+					}
+					f.push_str(self.name(sema.decls.item(decl.loc).name));
+					f.push_str(": ");
+					self.write_type(f, value);
+				}
+				DeclKind::AssocType(index) => {
+					self.write_associated_type(f, index)
+				}
+				DeclKind::Import(index) => {
+					let decl = &sema.decls.imports[usize::from(index)];
+					f.push_str("import \"");
+					f.push_str(self.name(decl.external_name));
+					f.push_str("\" as ");
+					f.push_str(self.name(sema.decls.item(decl.loc).name));
+				}
+				DeclKind::Module(index) => {
+					let decl = &sema.decls.modules[usize::from(index)];
+					f.push_str("mod ");
+					f.push_str(self.name(sema.decls.item(decl.loc).name));
+				}
+				DeclKind::PackageInstance(index) => {
+					self.write_package_instance(f, index)
+				}
+			},
+			Definition::GenericParam { frame, index } => {
+				let param =
+					sema.generic_frames.params(frame).get(index as usize)?;
+				match param.kind {
+					ParamKind::Type => {
+						f.push_str("type ");
+						f.push_str(self.name(param.name));
+						self.write_bounds_of(f, definition);
+					}
+					ParamKind::Const { ty } => {
+						self.write_const_param(f, param.name, ty)
+					}
+				}
+			}
+			Definition::Member(
+				MemberKind::Function(function) | MemberKind::Method(function),
+			) => self.write_function(f, function),
+			Definition::Member(MemberKind::AssociatedType(index)) => {
+				self.write_associated_type(f, index)
+			}
+			Definition::Member(MemberKind::Constant(index)) => {
+				self.write_constant(f, index)
+			}
+			Definition::InherentImplTarget(index) => {
+				let header =
+					sema.inherent_impls[usize::from(index)].as_ref()?;
+				f.push_str("type Self = ");
+				self.write_type(f, header.target.inner);
+			}
+			Definition::TraitImplTarget(index) => {
+				let header = sema.trait_impls[usize::from(index)].as_ref()?;
+				f.push_str("type Self = ");
+				self.write_type(f, header.target.inner);
+			}
+			Definition::Label { .. } => return None,
+			Definition::JumpTarget { owner, target } => {
+				let body = sema.owner_body(owner)?;
+				let keyword = body.target_kind(target).keyword();
+				self.write_labelled(f, keyword, body, target);
+				f.push('(');
+				self.write_loop_params(f, body, body.target_scope(target));
+				self.write_result(f, body.target_type(target));
+			}
+			Definition::FunctionBody(function) => {
+				self.write_function(f, function)
+			}
+			Definition::Local { owner, local } => {
+				let body = sema.owner_body(owner)?;
+				let local_data = body.local(local);
+				if !body.params().contains(&Some(local)) {
+					f.push_str("local ");
+				}
+				if local_data.mut_span.is_some() {
+					f.push_str("mut ");
+				}
+				f.push_str(self.name(local_data.name));
+				f.push_str(": ");
+				self.write_type(f, local_data.ty);
+			}
+			Definition::Field { owner, field } => {
+				let ty = *sema
+					.types
+					.list(self.field_types(owner))
+					.get(usize::from(field))?;
+				sema.decls.fields.name(owner.fields(&sema.decls), field)?;
+				self.write_field_declaration(f, owner, field, ty);
+			}
+			Definition::Parameter {
+				function,
+				parameter,
+			} => {
+				let decl = &sema.decls.functions[usize::from(function)];
+				let signature = &sema.functions[usize::from(function)];
+				let parameter = usize::from(parameter);
+				let &ty =
+					sema.types.list(signature.param_types).get(parameter)?;
+				let name = sema
+					.decls
+					.params
+					.names(decl.params)
+					.get(parameter)
+					.copied()??;
+				f.push_str(self.symbol(name));
+				f.push_str(": ");
+				self.write_type(f, ty);
+			}
+		}
+		Some(())
+	}
+
+	fn write_summary(
+		&self,
+		f: &mut String,
+		definition: Definition,
+	) -> Option<()> {
+		let sema = self.sema;
+		let function = match definition {
+			Definition::Member(
+				MemberKind::Function(function) | MemberKind::Method(function),
+			) => function,
+			Definition::Item(loc) => match sema.declaration_kind(loc) {
+				DeclKind::Function(function) => function,
+				DeclKind::Struct(index) => {
+					let decl = &sema.decls.structs[usize::from(index)];
+					let signature = &sema.structs[usize::from(index)];
+					f.push_str("struct ");
+					f.push_str(self.name(sema.decls.item(decl.loc).name));
+					self.write_generic_param_names(f, signature.generic_params);
+					f.push('(');
+					write_separated(
+						f,
+						sema.types.list(signature.field_types),
+						|f, &ty| self.write_type(f, ty),
+					);
+					f.push(')');
+					return Some(());
+				}
+				DeclKind::Global(_) | DeclKind::Memory(_) => {
+					return self.write_signature(f, definition);
+				}
+				_ => return None,
+			},
+			_ => return None,
+		};
+		let decl = &sema.decls.functions[usize::from(function)];
+		let signature = &sema.functions[usize::from(function)];
+		f.push_str("func ");
+		f.push_str(self.name(sema.decls.item(decl.loc).name));
+		self.write_generic_param_names(f, self.own_generic_params(function));
+		f.push('(');
+		let params = sema
+			.types
+			.list(signature.param_types)
+			.iter()
+			.zip(sema.decls.params.names(decl.params));
+		write_separated(f, params, |f, (&ty, &name)| {
+			if name == Some(Keyword::SelfLower.symbol()) {
+				f.push_str("self: ");
+			}
+			self.write_type(f, ty);
+		});
+		self.write_result(f, signature.return_type);
+		Some(())
+	}
+
+	fn name(&self, name: Spanned<SymbolU32>) -> &'a str {
 		self.symbol(name.inner)
 	}
 
-	fn symbol(&self, symbol: SymbolU32) -> &str {
-		self.strings.resolve(symbol).expect(
-			"a declared name is interned by the interner its declarations were built with",
-		)
+	fn symbol(&self, symbol: SymbolU32) -> &'a str {
+		self.types().symbol(symbol)
 	}
 
-	fn ty(&self, ty: TypeIndex) -> String {
-		self.sema.type_formatter(self.strings).display_type(ty)
+	/// Types as this formatter's scope reads them.
+	fn types(&self) -> TypeFormatter<'a> {
+		self.sema.type_formatter_in(self.strings, self.env)
+	}
+
+	fn write_type(&self, f: &mut String, ty: TypeIndex) {
+		self.types().write_type(f, ty);
+	}
+
+	/// This formatter, writing what is read in `frame`'s scope.
+	fn read_in(&self, frame: GenericFrameIdx) -> Self {
+		Self {
+			env: self.sema.assumption_envs.written(frame),
+			..*self
+		}
+	}
+
+	/// The scope `definition` is declared in: its own parameters' frame, or
+	/// its package's for a declaration that takes none.
+	fn definition_frame(&self, definition: Definition) -> GenericFrameIdx {
+		let sema = self.sema;
+		let package_of = |loc| sema.package_frame(sema.decls.package_id(loc));
+		match definition {
+			Definition::Item(loc) => match sema.declaration_kind(loc) {
+				DeclKind::Function(function) => {
+					sema.functions[usize::from(function)].generic_params
+				}
+				DeclKind::Struct(index) => {
+					sema.structs[usize::from(index)].generic_params
+				}
+				DeclKind::Const(index) | DeclKind::EnumVariant(index) => {
+					sema.constants[usize::from(index)].generic_params
+				}
+				DeclKind::AssocType(index) | DeclKind::TypeAlias(index) => {
+					sema.alias(index).map_or_else(
+						|| package_of(loc),
+						|alias| alias.generic_params,
+					)
+				}
+				DeclKind::Trait(index) => {
+					sema.traits[usize::from(index)].generic_params
+				}
+				DeclKind::TypeSet(index) => {
+					let trait_index =
+						sema.decls.typesets[usize::from(index)].trait_index;
+					sema.traits[usize::from(trait_index)].generic_params
+				}
+				DeclKind::Module(_)
+				| DeclKind::Import(_)
+				| DeclKind::PackageInstance(_)
+				| DeclKind::Enum(_)
+				| DeclKind::Memory(_)
+				| DeclKind::Global(_)
+				| DeclKind::PackageType(_)
+				| DeclKind::PackageConst(_) => package_of(loc),
+			},
+			Definition::Member(
+				MemberKind::Function(function) | MemberKind::Method(function),
+			) => sema.functions[usize::from(function)].generic_params,
+			Definition::Member(MemberKind::Constant(index)) => {
+				sema.constants[usize::from(index)].generic_params
+			}
+			Definition::Member(MemberKind::AssociatedType(index)) => self
+				.definition_frame(Definition::Item(
+					sema.decls.aliases[usize::from(index)].loc,
+				)),
+			Definition::GenericParam { frame, .. } => frame,
+			Definition::Local { owner, .. }
+			| Definition::Label { owner, .. }
+			| Definition::JumpTarget { owner, .. } => {
+				sema.owner_scope(owner).generic_frame
+			}
+			Definition::FunctionBody(function)
+			| Definition::Parameter { function, .. } => {
+				sema.functions[usize::from(function)].generic_params
+			}
+			Definition::Field {
+				owner: FieldOwner::Struct(index),
+				..
+			} => sema.structs[usize::from(index)].generic_params,
+			Definition::Field {
+				owner: FieldOwner::Enum(index),
+				..
+			} => package_of(sema.decls.enums[usize::from(index)].loc),
+			Definition::InherentImplTarget(index) => sema.inherent_impls
+				[usize::from(index)]
+			.as_ref()
+			.map_or(GenericFrameIdx::ROOT, |header| header.generic_params),
+			Definition::TraitImplTarget(index) => sema.trait_impls
+				[usize::from(index)]
+			.as_ref()
+			.map_or(GenericFrameIdx::ROOT, |header| header.generic_params),
+		}
 	}
 
 	/// The values a value of `ty` is on the stack, as a list: a tuple's
 	/// elements, none for `()`, else the value itself.
-	fn values(&self, ty: TypeIndex) -> String {
+	fn write_values(&self, f: &mut String, ty: TypeIndex) {
 		match *self.sema.types.resolve(ty) {
-			Type::Tuple { elements } => self
-				.sema
-				.types
-				.list(elements)
-				.iter()
-				.map(|&element| self.ty(element))
-				.collect::<Vec<_>>()
-				.join(", "),
-			_ => self.ty(ty),
+			Type::Tuple { elements } => write_separated(
+				f,
+				self.sema.types.list(elements),
+				|f, &element| self.write_type(f, element),
+			),
+			_ => self.write_type(f, ty),
 		}
 	}
 
-	/// `head(inputs) -> output`: what a construct takes and what it gives.
-	fn arrow(&self, head: &str, inputs: &str, output: TypeIndex) -> String {
-		format!("{head}({inputs}) -> {}", self.ty(output))
+	/// `) -> output`, closing the inputs of a construct's signature.
+	fn write_result(&self, f: &mut String, output: TypeIndex) {
+		f.push_str(") -> ");
+		self.write_type(f, output);
 	}
 
 	/// `keyword :label`, with the label of `target`, if it has one.
-	fn labelled(
+	fn write_labelled(
 		&self,
+		f: &mut String,
 		keyword: Keyword,
 		body: &Body,
 		target: TargetIdx,
-	) -> String {
-		match body.target(target).label {
-			Some(label) => {
-				format!("{} :{}", keyword.as_str(), self.name(label))
-			}
-			None => keyword.as_str().to_owned(),
+	) {
+		f.push_str(keyword.as_str());
+		if let Some(label) = body.target(target).label {
+			f.push_str(" :");
+			f.push_str(self.name(label));
 		}
 	}
 
 	/// A loop's parameters, the locals `scope` declares, as a parameter
 	/// list.
-	fn loop_params(&self, body: &Body, scope: ScopeIdx) -> String {
-		body.scope_locals(scope)
-			.map(|param| {
-				let local = body.local(param);
-				let mutable =
-					if local.mut_span.is_some() { "mut " } else { "" };
-				format!(
-					"{mutable}{}: {}",
-					self.name(local.name),
-					self.ty(local.ty)
-				)
-			})
-			.collect::<Vec<_>>()
-			.join(", ")
+	fn write_loop_params(&self, f: &mut String, body: &Body, scope: ScopeIdx) {
+		write_separated(f, body.scope_locals(scope), |f, param| {
+			let local = body.local(param);
+			if local.mut_span.is_some() {
+				f.push_str("mut ");
+			}
+			f.push_str(self.name(local.name));
+			f.push_str(": ");
+			self.write_type(f, local.ty);
+		});
 	}
 
-	/// A loop's or a `block`'s signature: its parameters, none for a
-	/// `block`, and the type of the value leaving it gives.
-	fn jump_target(
-		&self,
-		owner: BodyOwner,
-		target: TargetIdx,
-	) -> Option<String> {
-		let body = self.sema.owner_body(owner)?;
-		let head =
-			self.labelled(body.target_kind(target).keyword(), body, target);
-		let params = self.loop_params(body, body.target_scope(target));
-		Some(self.arrow(&head, &params, body.target_type(target)))
-	}
-
-	/// `<A, B>`, or nothing when the declaration has no parameters of its own.
 	/// `<T, U>`: the type parameters of `frame` by name, without their
 	/// bounds; nothing when it has none.
-	fn generic_param_names(&self, frame: GenericFrameIdx) -> String {
+	fn write_generic_param_names(
+		&self,
+		f: &mut String,
+		frame: GenericFrameIdx,
+	) {
 		let params = self.sema.generic_frames.params(frame);
 		if params.is_empty() {
-			return String::new();
+			return;
 		}
-		let names: Vec<_> = params
-			.iter()
-			.map(|param| self.name(param.name).to_string())
-			.collect();
-		format!("<{}>", names.join(", "))
+		f.push('<');
+		write_separated(f, params, |f, param| {
+			f.push_str(self.name(param.name))
+		});
+		f.push('>');
 	}
 
-	fn generic_params(&self, frame: GenericFrameIdx) -> String {
+	/// `<T: Bound, const N: u32>`: the parameters of `frame` with their
+	/// bounds; nothing when it has none.
+	fn write_generic_params(&self, f: &mut String, frame: GenericFrameIdx) {
 		let params = self.sema.generic_frames.params(frame);
 		if params.is_empty() {
-			return String::new();
+			return;
 		}
-		let params: Vec<_> = (params.iter().enumerate())
-			.map(|(index, param)| match param.kind {
+		f.push('<');
+		write_separated(f, params.iter().enumerate(), |f, (index, param)| {
+			match param.kind {
 				ParamKind::Type => {
+					f.push_str(self.name(param.name));
 					let index = index as u32;
-					let head = self.name(param.name).to_string();
-					self.bounded(
-						head,
+					self.write_bounds_of(
+						f,
 						Definition::GenericParam { frame, index },
-					)
+					);
 				}
-				ParamKind::Const { ty } => self.const_param(param.name, ty),
-			})
-			.collect();
-		format!("<{}>", params.join(", "))
+				ParamKind::Const { ty } => {
+					self.write_const_param(f, param.name, ty)
+				}
+			}
+		});
+		f.push('>');
 	}
 
 	/// `const N: u32`.
-	fn const_param(&self, name: Spanned<SymbolU32>, ty: TypeIndex) -> String {
-		format!("const {}: {}", self.name(name), self.ty(ty))
+	fn write_const_param(
+		&self,
+		f: &mut String,
+		name: Spanned<SymbolU32>,
+		ty: TypeIndex,
+	) {
+		f.push_str("const ");
+		f.push_str(self.name(name));
+		f.push_str(": ");
+		self.write_type(f, ty);
 	}
 
-	/// `head`, followed by the bounds written on `definition`, if any. A
-	/// trait's own `Self` is bounded by the trait itself.
-	fn bounded(&self, mut head: String, definition: Definition) -> String {
+	/// `: Bounds`, the bounds written on `definition`; nothing when it has
+	/// none. A trait's own `Self` is bounded by the trait itself.
+	fn write_bounds_of(&self, f: &mut String, definition: Definition) {
+		let start = f.len();
+		f.push_str(": ");
 		if let Definition::GenericParam { frame, index: 0 } = definition
 			&& let GenericFrameOwner::Trait(trait_index) =
 				self.sema.generic_frames.owner(frame)
 		{
-			head.push_str(": ");
-			head.push_str(self.name(self.sema.decls.name(trait_index)));
-			return head;
+			f.push_str(self.name(self.sema.decls.name(trait_index)));
+			return;
 		}
 		let bounds = self.sema.written_bounds(definition);
-		let bounds =
-			(self.sema.bound_formatter(self.strings)).display_bounds(&bounds);
-		if !bounds.is_empty() {
-			head.push_str(": ");
-			head.push_str(&bounds);
+		self.types().bounds().write_bounds(f, &bounds);
+		if f.len() == start + 2 {
+			f.truncate(start);
 		}
-		head
 	}
 
 	/// `typeset Name: Bounds { A, B }`: its bounds and its members.
-	fn typeset(&self, index: TypesetIdx, definition: Definition) -> String {
+	fn write_typeset(
+		&self,
+		f: &mut String,
+		index: TypesetIdx,
+		definition: Definition,
+	) {
 		let decl = &self.sema.decls.typesets[usize::from(index)];
-		let name = self.name(self.sema.decls.item(decl.loc).name);
-		let members: Vec<_> = (decl.member_impls.iter())
-			.filter_map(|&member| {
-				let header =
-					self.sema.trait_impls[usize::from(member)].as_ref()?;
-				Some(self.ty(header.target.inner))
-			})
-			.collect();
-		format!(
-			"{} {{ {} }}",
-			self.bounded(format!("typeset {name}"), definition),
-			members.join(", ")
-		)
+		f.push_str("typeset ");
+		f.push_str(self.name(self.sema.decls.item(decl.loc).name));
+		self.write_bounds_of(f, definition);
+		f.push_str(" { ");
+		let members = (decl.member_impls.iter()).filter_map(|&member| {
+			let header = self.sema.trait_impls[usize::from(member)].as_ref()?;
+			Some(header.target.inner)
+		});
+		write_separated(f, members, |f, ty| self.write_type(f, ty));
+		f.push_str(" }");
 	}
 
 	/// The function's own parameter frame, or the empty root frame when its
@@ -573,137 +678,153 @@ impl DefinitionFormatter<'_> {
 		}
 	}
 
-	fn function(&self, function: FunctionIdx) -> String {
+	fn write_function(&self, f: &mut String, function: FunctionIdx) {
 		let decl = &self.sema.decls.functions[usize::from(function)];
 		let signature = &self.sema.functions[usize::from(function)];
-		let types = self.sema.types.list(signature.param_types);
-		let params: Vec<_> = types
-			.iter()
-			.zip(self.sema.decls.params.names(decl.params))
-			.map(|(ty, name)| match name {
-				Some(name) => {
-					format!("{}: {}", self.symbol(*name), self.ty(*ty))
-				}
-				None => self.ty(*ty),
-			})
-			.collect();
-		format!(
-			"func {}{}({}) -> {}",
-			self.name(self.sema.decls.item(decl.loc).name),
-			self.generic_params(self.own_generic_params(function)),
-			params.join(", "),
-			self.ty(signature.return_type)
-		)
+		f.push_str("func ");
+		f.push_str(self.name(self.sema.decls.item(decl.loc).name));
+		self.write_generic_params(f, self.own_generic_params(function));
+		f.push('(');
+		let params = (self.sema.types.list(signature.param_types).iter())
+			.zip(self.sema.decls.params.names(decl.params));
+		write_separated(f, params, |f, (&ty, name)| {
+			if let Some(name) = name {
+				f.push_str(self.symbol(*name));
+				f.push_str(": ");
+			}
+			self.write_type(f, ty);
+		});
+		self.write_result(f, signature.return_type);
 	}
 
-	fn member_owner(&self, owner: MemberOwner) -> Option<String> {
+	/// A trait's or an impl's header, an impl's read in its own scope.
+	fn write_member_owner(
+		&self,
+		f: &mut String,
+		owner: MemberOwner,
+	) -> Option<()> {
+		let sema = self.sema;
 		match owner {
-			MemberOwner::Free => None,
+			MemberOwner::Free => return None,
 			MemberOwner::Trait(index) => {
-				let decl = &self.sema.decls.traits[usize::from(index)];
-				Some(format!(
-					"trait {}",
-					self.name(self.sema.decls.item(decl.loc).name)
-				))
+				let decl = &sema.decls.traits[usize::from(index)];
+				f.push_str("trait ");
+				f.push_str(self.name(sema.decls.item(decl.loc).name));
 			}
 			MemberOwner::InherentImpl(index) => {
 				let header =
-					self.sema.inherent_impls[usize::from(index)].as_ref()?;
-				let own = self.sema.generic_frames.own_frame(
-					header.generic_params,
-					GenericFrameOwner::InherentImpl(index),
+					sema.inherent_impls[usize::from(index)].as_ref()?;
+				let this = self.read_in(header.generic_params);
+				f.push_str("impl");
+				this.write_generic_params(
+					f,
+					sema.generic_frames.own_frame(
+						header.generic_params,
+						GenericFrameOwner::InherentImpl(index),
+					),
 				);
-				Some(format!(
-					"impl{} {}",
-					self.generic_params(own),
-					self.ty(header.target.inner),
-				))
+				f.push(' ');
+				this.write_type(f, header.target.inner);
 			}
 			MemberOwner::TraitImpl(index) => {
-				let header =
-					self.sema.trait_impls[usize::from(index)].as_ref()?;
-				let trait_index = self.sema.trait_impl_trait(index)?;
-				let decl = &self.sema.decls.traits[usize::from(trait_index)];
-				let own = self.sema.generic_frames.own_frame(
-					header.generic_params,
-					GenericFrameOwner::TraitImpl(index),
+				let header = sema.trait_impls[usize::from(index)].as_ref()?;
+				let trait_index = sema.trait_impl_trait(index)?;
+				let decl = &sema.decls.traits[usize::from(trait_index)];
+				let this = self.read_in(header.generic_params);
+				f.push_str("impl");
+				this.write_generic_params(
+					f,
+					sema.generic_frames.own_frame(
+						header.generic_params,
+						GenericFrameOwner::TraitImpl(index),
+					),
 				);
-				Some(format!(
-					"impl{} {} for {}",
-					self.generic_params(own),
-					self.name(self.sema.decls.item(decl.loc).name),
-					self.ty(header.target.inner),
-				))
+				f.push(' ');
+				f.push_str(self.name(sema.decls.item(decl.loc).name));
+				f.push_str(" for ");
+				this.write_type(f, header.target.inner);
 			}
 		}
+		Some(())
 	}
 
-	fn structure(&self, index: StructIdx) -> String {
+	fn write_structure(&self, f: &mut String, index: StructIdx) {
 		let decl = &self.sema.decls.structs[usize::from(index)];
 		let signature = &self.sema.structs[usize::from(index)];
-		let own = self.sema.generic_frames.own_frame(
-			signature.generic_params,
-			GenericFrameOwner::Struct(index),
+		f.push_str("struct ");
+		f.push_str(self.name(self.sema.decls.item(decl.loc).name));
+		self.write_generic_params(
+			f,
+			self.sema.generic_frames.own_frame(
+				signature.generic_params,
+				GenericFrameOwner::Struct(index),
+			),
 		);
-		let types = self.sema.types.list(signature.field_types);
-		let fields: Vec<_> = types
-			.iter()
-			.enumerate()
-			.map(|(at, &ty)| {
-				self.field_declaration(
-					FieldOwner::Struct(index),
-					FieldIdx::new(at as u32),
-					ty,
-				)
-			})
-			.collect();
-		format!(
-			"struct {}{}({})",
-			self.name(self.sema.decls.item(decl.loc).name),
-			self.generic_params(own),
-			fields.join(", ")
-		)
+		f.push('(');
+		let fields = self.sema.types.list(signature.field_types);
+		write_separated(f, fields.iter().enumerate(), |f, (at, &ty)| {
+			let field = FieldIdx::new(at as u32);
+			self.write_field_declaration(
+				f,
+				FieldOwner::Struct(index),
+				field,
+				ty,
+			);
+		});
+		f.push(')');
 	}
 
-	fn enumeration(&self, index: EnumIdx) -> String {
+	fn write_enumeration(&self, f: &mut String, index: EnumIdx) {
 		let decl = &self.sema.decls.enums[usize::from(index)];
 		let signature = &self.sema.enums[usize::from(index)];
+		f.push_str("enum ");
+		f.push_str(self.name(self.sema.decls.item(decl.loc).name));
+		f.push('(');
 		// The repr as its field is written, `value: u8`; a wider repr is not
 		// supported, so its first field is all there is.
-		let repr = match decl.fields.is_empty() {
-			true => self.ty(signature.repr),
-			false => self.field_declaration(
+		match decl.fields.is_empty() {
+			true => self.write_type(f, signature.repr),
+			false => self.write_field_declaration(
+				f,
 				FieldOwner::Enum(index),
 				FieldIdx::new(0),
 				signature.repr,
 			),
-		};
-		format!(
-			"enum {}({repr}) {{ .. }}",
-			self.name(self.sema.decls.item(decl.loc).name),
-		)
+		}
+		f.push_str(") { .. }");
+	}
+
+	/// `const NAME: Type`.
+	fn write_constant(&self, f: &mut String, index: ConstIdx) {
+		let constant = &self.sema.decls.constants[usize::from(index)];
+		let signature = &self.sema.constants[usize::from(index)];
+		f.push_str("const ");
+		f.push_str(self.name(self.sema.decls.item(constant.loc).name));
+		f.push_str(": ");
+		self.write_type(f, signature.ty);
 	}
 
 	/// `type Name: Bounds = Value`: a declaration's bounds and default, or
 	/// an impl's value.
-	fn associated_type(&self, index: AliasIdx) -> String {
+	fn write_associated_type(&self, f: &mut String, index: AliasIdx) {
 		let decl = &self.sema.decls.aliases[usize::from(index)];
-		let name = self.name(self.sema.decls.item(decl.loc).name);
-		let head = self.bounded(
-			format!("type {name}"),
+		f.push_str("type ");
+		f.push_str(self.name(self.sema.decls.item(decl.loc).name));
+		self.write_bounds_of(
+			f,
 			Definition::Member(MemberKind::AssociatedType(index)),
 		);
-		match self.sema.aliases[usize::from(index)]
+		if let Some(value) = self.sema.aliases[usize::from(index)]
 			.as_ref()
 			.and_then(|alias| alias.value)
 		{
-			Some(value) => format!("{head} = {}", self.ty(value)),
-			None => head,
+			f.push_str(" = ");
+			self.write_type(f, value);
 		}
 	}
 
 	/// `Enum::Variant = value`, the value the variant has in the enum's repr.
-	fn variant(&self, index: ConstIdx) -> Option<String> {
+	fn write_variant(&self, f: &mut String, index: ConstIdx) -> Option<()> {
 		let variant = &self.sema.decls.constants[usize::from(index)];
 		let &Type::Enum { enum_index, .. } = self
 			.sema
@@ -714,70 +835,106 @@ impl DefinitionFormatter<'_> {
 		};
 		let enum_decl = &self.sema.decls.enums[usize::from(enum_index)];
 		let value = integer(self.sema.constant_value(index)?)?;
-		Some(format!(
-			"{}::{} = {value}",
-			self.name(self.sema.decls.item(enum_decl.loc).name),
-			self.name(self.sema.decls.item(variant.loc).name),
-		))
+		f.push_str(self.name(self.sema.decls.item(enum_decl.loc).name));
+		f.push_str("::");
+		f.push_str(self.name(self.sema.decls.item(variant.loc).name));
+		write!(f, " = {value}").expect("writing to a String cannot fail");
+		Some(())
 	}
 
-	fn field(&self, owner: FieldOwner, field: FieldIdx) -> Option<String> {
-		let types = match owner {
+	/// The types of `owner`'s fields, in declaration order.
+	fn field_types(&self, owner: FieldOwner) -> TypeList {
+		match owner {
 			FieldOwner::Struct(index) => {
 				self.sema.structs[usize::from(index)].field_types
 			}
 			FieldOwner::Enum(index) => {
 				self.sema.enums[usize::from(index)].field_types
 			}
-		};
-		let ty = *self.sema.types.list(types).get(usize::from(field))?;
-		self.sema
-			.decls
-			.fields
-			.name(owner.fields(&self.sema.decls), field)?;
-		Some(self.field_declaration(owner, field, ty))
+		}
 	}
 
 	/// A field as it is declared, `pub mut name: Type`; its type alone when
 	/// it has no name.
-	fn field_declaration(
+	fn write_field_declaration(
 		&self,
+		f: &mut String,
 		owner: FieldOwner,
 		field: FieldIdx,
 		ty: TypeIndex,
-	) -> String {
+	) {
 		let fields = owner.fields(&self.sema.decls);
 		let arena = &self.sema.decls.fields;
-		let Some(name) = arena.name(fields, field) else {
-			return self.ty(ty);
-		};
-		let public = match arena.visibility(fields)[usize::from(field)] {
-			Visibility::Public => "pub ",
-			Visibility::Private => "",
-		};
-		let mutable = match arena.mut_span(fields, field) {
-			Some(_) => "mut ",
-			None => "",
-		};
-		format!("{public}{mutable}{}: {}", self.symbol(name), self.ty(ty))
+		if let Some(name) = arena.name(fields, field) {
+			if arena.visibility(fields)[usize::from(field)]
+				== Visibility::Public
+			{
+				f.push_str("pub ");
+			}
+			if arena.mut_span(fields, field).is_some() {
+				f.push_str("mut ");
+			}
+			f.push_str(self.symbol(name));
+			f.push_str(": ");
+		}
+		self.write_type(f, ty);
 	}
 
-	fn parameter(
+	/// `package "key" as alias { const N = 4, T = u8 }`: a package instance
+	/// with the arguments it is given. A self-package instance (`package::`)
+	/// is named by no name of its own, only by the key each dependent
+	/// declares it under; `documentation` says where its source is.
+	fn write_package_instance(
 		&self,
-		function: FunctionIdx,
-		parameter: usize,
-	) -> Option<String> {
-		let decl = &self.sema.decls.functions[usize::from(function)];
-		let signature = &self.sema.functions[usize::from(function)];
-		let ty = self.sema.types.list(signature.param_types).get(parameter)?;
-		let name = self
-			.sema
-			.decls
-			.params
-			.names(decl.params)
-			.get(parameter)
-			.copied()??;
-		Some(format!("{}: {}", self.symbol(name), self.ty(*ty)))
+		f: &mut String,
+		index: PackageInstanceIdx,
+	) {
+		let sema = self.sema;
+		let decl =
+			&sema.decls.namespaces.package_instances()[usize::from(index)];
+		let Some(package_name) = decl.package_name else {
+			f.push_str("package");
+			return;
+		};
+		f.push_str("package \"");
+		f.push_str(self.name(package_name));
+		f.push_str("\" as ");
+		f.push_str(self.name(sema.decls.item(decl.loc).name));
+		let Some(target) = decl.package else {
+			return;
+		};
+		let args = sema
+			.types
+			.list(sema.package_instance_args[usize::from(index)]);
+		let params = &sema.decls.package_param_lists[target.as_usize()];
+		if params.is_empty() || params.len() != args.len() {
+			return;
+		}
+		f.push_str(" { ");
+		write_separated(f, params.iter().zip(args), |f, (&param, &arg)| {
+			let param = &sema.decls.package_params[usize::from(param)];
+			if param.kind == PackageParamKind::Const {
+				f.push_str("const ");
+			}
+			f.push_str(self.name(sema.decls.item(param.loc).name));
+			f.push_str(" = ");
+			self.write_type(f, arg);
+		});
+		f.push_str(" }");
+	}
+}
+
+/// `items`, each written by `write`, separated by `, `.
+fn write_separated<T>(
+	f: &mut String,
+	items: impl IntoIterator<Item = T>,
+	mut write: impl FnMut(&mut String, T),
+) {
+	for (i, item) in items.into_iter().enumerate() {
+		if i > 0 {
+			f.push_str(", ");
+		}
+		write(f, item);
 	}
 }
 
@@ -858,6 +1015,50 @@ mod tests {
 			Some("func pick<T>(T, T) -> T")
 		);
 		assert_eq!(case.formatter().owner(pick), None);
+	}
+
+	#[test]
+	fn a_signature_names_a_member_as_its_own_scope_resolves_it() {
+		let case = Checked::new(
+			"trait Memory { type Size: StackValue; }\n\
+			 trait Table { type Size: StackValue; }\n\
+			 func measure_size<M: Memory>(value: M::Size) -> M::Size { value }\n\
+			 func measure_both<M: Memory + Table>(value: <M as Memory>::Size) {}",
+		);
+		assert_eq!(
+			case.formatter()
+				.signature(case.item("measure_size"))
+				.as_deref(),
+			Some("func measure_size<M: Memory>(value: M::Size) -> M::Size")
+		);
+		assert_eq!(
+			case.formatter()
+				.signature(case.item("measure_both"))
+				.as_deref(),
+			Some(
+				"func measure_both<M: Memory + Table>(value: <M as Memory>::Size) -> ()"
+			)
+		);
+	}
+
+	#[test]
+	fn an_impl_header_is_read_in_the_impls_scope() {
+		let case = Checked::new(
+			"trait Memory { type Size: StackValue; }\n\
+			 struct Wrap<T: StackValue>(value: T);\n\
+			 impl<M: Memory> Wrap<M::Size> {\n\
+			     func wrapped_size(self: Self) -> M::Size { self.value }\n\
+			 }",
+		);
+		let wrapped = case.item("wrapped_size");
+		assert_eq!(
+			case.formatter().signature(wrapped).as_deref(),
+			Some("func wrapped_size(self: Wrap<M::Size>) -> M::Size")
+		);
+		assert_eq!(
+			case.formatter().owner(wrapped).as_deref(),
+			Some("impl<M: Memory> Wrap<M::Size>")
+		);
 	}
 
 	#[test]

@@ -122,7 +122,10 @@ impl BodyBuilder<'_, '_> {
 			_ => {
 				let found = self
 					.sema
-					.type_formatter(self.builder.strings)
+					.type_formatter_in(
+						self.builder.strings,
+						self.assumption_env,
+					)
 					.display_type(pointer_ty);
 				let at = self.context().source_span(pointer);
 				self.sema.diagnostics.push(
@@ -376,7 +379,7 @@ impl BodyBuilder<'_, '_> {
 	) {
 		let found_ty = self
 			.sema
-			.type_formatter(self.builder.strings)
+			.type_formatter_in(self.builder.strings, self.assumption_env)
 			.display_type(ty);
 		let mut diagnostic = Diagnostic::error()
 			.with_code(DiagnosticCode::CannotIndex.code())
@@ -427,6 +430,7 @@ impl BodyBuilder<'_, '_> {
 					SolverError::Cycle(cycle) => {
 						let diagnostic = self.sema.cycle_diagnostic(
 							self.builder.strings,
+							self.assumption_env,
 							&cycle,
 							site,
 						);
@@ -470,7 +474,10 @@ impl BodyBuilder<'_, '_> {
 			Ok(false) => {
 				let found = self
 					.sema
-					.type_formatter(self.builder.strings)
+					.type_formatter_in(
+						self.builder.strings,
+						self.assumption_env,
+					)
 					.display_type(ty);
 				let note = if self.sema.types.is_abstract(normalized) {
 					format!(
@@ -500,6 +507,7 @@ impl BodyBuilder<'_, '_> {
 			Err(SolverError::Cycle(cycle)) => {
 				let diagnostic = self.sema.cycle_diagnostic(
 					self.builder.strings,
+					self.assumption_env,
 					&cycle,
 					site,
 				);
@@ -559,6 +567,7 @@ impl BodyBuilder<'_, '_> {
 			Err(SolverError::Cycle(cycle)) => {
 				let diagnostic = self.sema.cycle_diagnostic(
 					self.builder.strings,
+					self.assumption_env,
 					&cycle,
 					site,
 				);
@@ -596,7 +605,10 @@ impl BodyBuilder<'_, '_> {
 			_ => {
 				let found = self
 					.sema
-					.type_formatter(self.builder.strings)
+					.type_formatter_in(
+						self.builder.strings,
+						self.assumption_env,
+					)
 					.display_type(object_ty);
 				let mut diagnostic = Diagnostic::error()
 					.with_code(DiagnosticCode::UnknownStructField.code())

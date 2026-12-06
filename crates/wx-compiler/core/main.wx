@@ -15,11 +15,7 @@ pub use intrinsics::{
 /// Pointers and the functions over them, reached as `ptr::address(p)`.
 pub mod ptr;
 use ptr::{
-    RawPtr,
-    address,
-    from_raw_parts,
-    slice_from_parts,
-    slice_from_parts_mut,
+    RawPtr, address, from_raw_parts, slice_from_parts, slice_from_parts_mut,
 };
 
 /// UTF-8 text.
@@ -420,10 +416,10 @@ pub trait Slice {
 
     /// Sets every value of `self` to `value`.
     #[inline]
-    func fill<
-        Self: Slice where { Value: StackValue + Sized },
-        M: Memory,
-    >(self: M::*Self, value: Self::Value) {
+    func fill<Self: Slice where { Value: StackValue + Sized }, M: Memory>(
+        self: M::*Self,
+        value: Self::Value,
+    ) {
         loop (i: M::Size = 0) {
             if (i == self.len()) { break };
             self[i] = value;

@@ -8,7 +8,9 @@ use string_interner::symbol::SymbolU32;
 use tower_lsp_server::ls_types::{CompletionItem, CompletionItemLabelDetails};
 use wx_compiler::diagnostics::SourceSpan;
 use wx_compiler::symbols::Keyword;
-use wx_compiler::tir::{DeclKind, Definition, MemberKind, Tier, TypeIndex};
+use wx_compiler::tir::{
+	BodyOwner, DeclKind, Definition, MemberKind, Tier, TypeFormatter, TypeIndex,
+};
 
 use super::{
 	ArgumentTarget, Entry, Order, Request, SlotSite, as_trait, candidate,
@@ -59,13 +61,9 @@ pub(super) fn complete(
 					}
 				}
 			}
-			Some(slot_items(
-				snapshot,
-				fields,
-				&written,
-				&types,
-				label_details,
-			))
+			let types = checked
+				.map(|(owner, _)| SlotTypes::new(snapshot, owner, &types));
+			Some(slot_items(snapshot, fields, &written, types, label_details))
 		}
 		SlotSite::Argument {
 			target: ArgumentTarget::Loop { jump },
@@ -86,7 +84,14 @@ pub(super) fn complete(
 					names.push((name, Definition::Local { owner, local }));
 				}
 			}
-			Some(slot_items(snapshot, names, &written, &types, label_details))
+			let types = SlotTypes::new(snapshot, owner, &types);
+			Some(slot_items(
+				snapshot,
+				names,
+				&written,
+				Some(types),
+				label_details,
+			))
 		}
 		SlotSite::Argument {
 			target: ArgumentTarget::Call {
@@ -103,13 +108,21 @@ pub(super) fn complete(
 			let names = sema.argument_names(reference.definition(), given);
 			// Names and visibility still come from the checker's contract.
 			// Only their displayed types use this call's inferred arguments.
-			let types = query::body_of(sema, declaration?)
-				.and_then(|owner| {
-					call::signature(sema, &snapshot.strings, owner, ast, call)
-				})
-				.map(|signature| signature.parameters)
-				.unwrap_or_default();
-			Some(slot_items(snapshot, names, &written, &types, label_details))
+			let signature =
+				query::body_of(sema, declaration?).and_then(|owner| {
+					let signature = call::signature(
+						sema,
+						&snapshot.strings,
+						owner,
+						ast,
+						call,
+					)?;
+					Some((owner, signature.parameters))
+				});
+			let types = signature.as_ref().map(|(owner, parameters)| {
+				SlotTypes::new(snapshot, *owner, parameters)
+			});
+			Some(slot_items(snapshot, names, &written, types, label_details))
 		}
 		// An inherited member names its trait, as a method does; a constant
 		// in an entry not marked yet inserts its `const`.
@@ -220,24 +233,50 @@ pub(super) fn complete(
 	}
 }
 
+/// The types a slot's names take in the body at the cursor, written as that
+/// body reads them.
+struct SlotTypes<'a> {
+	formatter: TypeFormatter<'a>,
+	listed: &'a [(Option<SymbolU32>, TypeIndex)],
+}
+
+impl<'a> SlotTypes<'a> {
+	fn new(
+		snapshot: &'a Snapshot,
+		owner: BodyOwner,
+		listed: &'a [(Option<SymbolU32>, TypeIndex)],
+	) -> Self {
+		let formatter = snapshot
+			.sema
+			.type_formatter_in_body(&snapshot.strings, owner);
+		Self { formatter, listed }
+	}
+
+	/// The type listed for `name`, written.
+	fn shown(&self, name: SymbolU32) -> Option<String> {
+		let &(_, ty) = self
+			.listed
+			.iter()
+			.find(|&&(listed, _)| listed == Some(name))?;
+		Some(self.formatter.display_type(ty))
+	}
+}
+
 /// The items of `names` not `written` yet, in order, each with its type
 /// from `types` when it lists one.
 fn slot_items(
 	snapshot: &Snapshot,
 	names: Vec<(SymbolU32, Definition)>,
 	written: &[SymbolU32],
-	types: &[(Option<SymbolU32>, TypeIndex)],
+	types: Option<SlotTypes<'_>>,
 	label_details: bool,
 ) -> Vec<CompletionItem> {
 	(names.into_iter())
 		.filter(|(name, _)| !written.contains(name))
 		.enumerate()
 		.map(|(at, (name, definition))| {
-			let ty = types
-				.iter()
-				.find(|&&(listed, _)| listed == Some(name))
-				.map(|&(_, ty)| ty);
-			slot_item(snapshot, name, definition, at, ty, label_details)
+			let shown = types.as_ref().and_then(|types| types.shown(name));
+			slot_item(snapshot, name, definition, at, shown, label_details)
 		})
 		.collect()
 }
@@ -250,12 +289,12 @@ fn slot_item(
 	name: SymbolU32,
 	definition: Definition,
 	at: usize,
-	ty: Option<TypeIndex>,
+	shown: Option<String>,
 	label_details: bool,
 ) -> CompletionItem {
 	let mut item = candidate(snapshot, name, definition, Order::Listed(at));
-	if let Some(ty) = ty {
-		with_type(snapshot, &mut item, ty, label_details);
+	if let Some(shown) = shown {
+		with_type(&mut item, shown, label_details);
 	}
 	item
 }

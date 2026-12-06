@@ -301,8 +301,13 @@ impl Semantics {
 					_ => *arg,
 				};
 				if found != TypeIndex::ERROR {
-					self.diagnostics
-						.push(self.report_mismatch(strings, site, ty, found));
+					self.diagnostics.push(self.report_mismatch(
+						strings,
+						AssumptionEnvIdx::ROOT,
+						site,
+						ty,
+						found,
+					));
 				}
 				return false;
 			}
@@ -346,8 +351,13 @@ impl Semantics {
 				return false;
 			}
 			Err(NotRepresentable::WrongKind) => {
-				self.diagnostics
-					.push(self.report_mismatch(strings, site, ty, found));
+				self.diagnostics.push(self.report_mismatch(
+					strings,
+					AssumptionEnvIdx::ROOT,
+					site,
+					ty,
+					found,
+				));
 				return false;
 			}
 		}
@@ -457,13 +467,15 @@ impl Semantics {
 						let trait_name = self.decls.name(trait_index).inner;
 						let clause = format!(
 							"{}: {}",
-							self.type_formatter(strings).display_type(reduced),
+							self.type_formatter_in(strings, env)
+								.display_type(reduced),
 							strings.resolve(trait_name).unwrap()
 						);
 						report_unassumable_clause(at, &clause)
 					} else {
 						self.report_trait_bound_violation(
 							strings,
+							env,
 							at.file_id,
 							Spanned {
 								inner: (subject, reduced),
@@ -488,11 +500,12 @@ impl Semantics {
 						|| self.types.has_param(expected)
 					{
 						self.report_unassumable_equality(
-							strings, at, projection, found, expected,
+							strings, env, at, projection, found, expected,
 						)
 					} else {
 						self.report_equality_mismatch(
 							strings,
+							env,
 							at,
 							(projection, required),
 							found,
@@ -515,6 +528,7 @@ impl Semantics {
 						RejectedValue::Known(_)
 						| RejectedValue::ForMember(_) => self.report_unrepresentable_constant(
 							strings,
+							env,
 							at,
 							(subject, constant),
 							ty,
@@ -525,7 +539,8 @@ impl Semantics {
 							let read = self
 								.types
 								.intern_const_ref(constant, &[subject]);
-							let formatter = self.type_formatter(strings);
+							let formatter =
+								self.type_formatter_in(strings, env);
 							let clause = format!(
 								"{} is representable as {}",
 								formatter.display_type(read),
@@ -547,12 +562,13 @@ impl Semantics {
 	fn report_unassumable_equality(
 		&self,
 		strings: &StringInterner,
+		env: AssumptionEnvIdx,
 		at: SourceSpan,
 		projection: TypeIndex,
 		found: TypeIndex,
 		expected: TypeIndex,
 	) -> Diagnostic<FileId> {
-		let formatter = self.type_formatter(strings);
+		let formatter = self.type_formatter_in(strings, env);
 		let (projection, found, expected) = (
 			formatter.display_type(projection),
 			formatter.display_type(found),
@@ -683,6 +699,7 @@ impl Semantics {
 					..
 				} => self.report_trait_bound_violation(
 					strings,
+					assumption_context,
 					reference.file_id,
 					Spanned {
 						inner: (subject, reduced),
@@ -701,6 +718,7 @@ impl Semantics {
 					..
 				} => self.report_equality_mismatch(
 					strings,
+					assumption_context,
 					SourceSpan::new(reference.file_id, at),
 					(projection, required),
 					found,
@@ -717,6 +735,7 @@ impl Semantics {
 					..
 				} => self.report_unrepresentable_constant(
 					strings,
+					assumption_context,
 					SourceSpan::new(reference.file_id, at),
 					(subject, constant),
 					ty,
@@ -870,7 +889,7 @@ impl Semantics {
 			return Err(SolverError::Poisoned);
 		}
 		let name = strings.resolve(key.symbol).unwrap();
-		let formatter = self.type_formatter(strings);
+		let formatter = self.type_formatter_in(strings, assumption_context);
 		let receiver = formatter.display_type(projection);
 		let value = formatter.display_type(normalized);
 		let message = if traits.is_empty() {
@@ -903,13 +922,14 @@ impl Semantics {
 	fn report_trait_bound_violation(
 		&self,
 		strings: &StringInterner,
+		env: AssumptionEnvIdx,
 		file_id: FileId,
 		argument: Spanned<(TypeIndex, TypeIndex)>,
 		trait_index: TraitIdx,
 		bound_id: SourceClauseId,
 		owner: GenericFrameOwner,
 	) -> Diagnostic<FileId> {
-		let formatter = self.type_formatter(strings);
+		let formatter = self.type_formatter_in(strings, env);
 		let (subject, reduced) = argument.inner;
 		let (subject, reduced) = (
 			formatter.display_type(subject),
@@ -953,6 +973,7 @@ impl Semantics {
 	fn report_equality_mismatch(
 		&self,
 		strings: &StringInterner,
+		env: AssumptionEnvIdx,
 		reference: SourceSpan,
 		(projection, required): (TypeIndex, TypeIndex),
 		found: TypeIndex,
@@ -960,7 +981,7 @@ impl Semantics {
 		source: BindingRef,
 		owner: GenericFrameOwner,
 	) -> Diagnostic<FileId> {
-		let formatter = self.type_formatter(strings);
+		let formatter = self.type_formatter_in(strings, env);
 		let (projection, required, found, expected) = (
 			formatter.display_type(projection),
 			formatter.display_type(required),

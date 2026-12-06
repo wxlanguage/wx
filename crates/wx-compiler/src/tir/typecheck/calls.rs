@@ -1332,6 +1332,7 @@ impl BodyBuilder<'_, '_> {
 					SolverError::Cycle(cycle) => {
 						self.sema.diagnostics.push(self.sema.cycle_diagnostic(
 							self.builder.strings,
+							self.assumption_env,
 							&cycle,
 							reference,
 						));
@@ -1416,7 +1417,7 @@ impl BodyBuilder<'_, '_> {
 	fn report_not_callable(&mut self, value: ExprIdx, ty: TypeIndex) {
 		let ty = self
 			.sema
-			.type_formatter(self.builder.strings)
+			.type_formatter_in(self.builder.strings, self.assumption_env)
 			.display_type(ty);
 		self.sema.diagnostics.push(
 			Diagnostic::error()
@@ -1436,7 +1437,7 @@ impl BodyBuilder<'_, '_> {
 	fn report_named_value_call(&mut self, ty: TypeIndex, span: TextSpan) {
 		let ty = self
 			.sema
-			.type_formatter(self.builder.strings)
+			.type_formatter_in(self.builder.strings, self.assumption_env)
 			.display_type(ty);
 		self.sema.diagnostics.push(
 			Diagnostic::error()
@@ -1465,7 +1466,9 @@ impl BodyBuilder<'_, '_> {
 			}
 			_ => "1 argument".to_string(),
 		};
-		let formatter = self.sema.type_formatter(self.builder.strings);
+		let formatter = self
+			.sema
+			.type_formatter_in(self.builder.strings, self.assumption_env);
 		let (callee_type, args_type) = (
 			formatter.display_type(callee_type),
 			formatter.display_type(args_type),

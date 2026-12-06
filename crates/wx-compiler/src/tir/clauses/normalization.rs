@@ -277,7 +277,7 @@ impl Semantics {
 			self.prove_clauses_at_their_bounds(strings, frame, env, proved)
 		{
 			let at = self.clause_span(first);
-			self.report_normalization_failure(strings, error, at);
+			self.report_normalization_failure(strings, env, error, at);
 		}
 	}
 
@@ -462,7 +462,7 @@ impl Semantics {
 		) {
 			Ok(normalized) => normalized,
 			Err(error) => {
-				self.report_normalization_failure(strings, error, at);
+				self.report_normalization_failure(strings, env, error, at);
 				ty
 			}
 		}
@@ -471,12 +471,14 @@ impl Semantics {
 	fn report_normalization_failure(
 		&mut self,
 		strings: &StringInterner,
+		env: AssumptionEnvIdx,
 		error: SolverError,
 		at: SourceSpan,
 	) {
 		match error {
 			SolverError::Cycle(cycle) => {
-				let diagnostic = self.cycle_diagnostic(strings, &cycle, at);
+				let diagnostic =
+					self.cycle_diagnostic(strings, env, &cycle, at);
 				self.diagnostics.push(diagnostic);
 			}
 			SolverError::Overflow => {

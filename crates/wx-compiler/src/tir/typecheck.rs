@@ -237,8 +237,12 @@ impl<'a> BodyContext<'a> {
 				Err(())
 			}
 			Err(SolverError::Cycle(cycle)) => {
-				let diagnostic =
-					self.sema.cycle_diagnostic(self.strings, &cycle, site);
+				let diagnostic = self.sema.cycle_diagnostic(
+					self.strings,
+					self.assumption_env,
+					&cycle,
+					site,
+				);
 				self.sema.diagnostics.push(diagnostic);
 				Err(())
 			}
@@ -416,6 +420,7 @@ impl<'a> BodyContext<'a> {
 	) -> Diagnostic<FileId> {
 		self.sema.report_mismatch(
 			self.strings,
+			self.assumption_env,
 			SourceSpan::new(self.scope.file_id, span),
 			expected,
 			actual,
@@ -2009,7 +2014,10 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			if target != TypeIndex::ERROR {
 				let target = self
 					.sema
-					.type_formatter(self.builder.strings)
+					.type_formatter_in(
+						self.builder.strings,
+						self.assumption_env,
+					)
 					.display_type(target);
 				self.sema.diagnostics.push(
 					Diagnostic::error()
@@ -2522,6 +2530,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 							SolverError::Cycle(cycle) => {
 								let diagnostic = self.sema.cycle_diagnostic(
 									self.builder.strings,
+									self.assumption_env,
 									&cycle,
 									site,
 								);
@@ -2546,7 +2555,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 					});
 			let ty = self
 				.sema
-				.type_formatter(self.builder.strings)
+				.type_formatter_in(self.builder.strings, self.assumption_env)
 				.display_type(ty)
 				.to_string();
 			let label = Label::primary(self.scope.file_id, operand_span);
@@ -2807,6 +2816,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 							let at = self.context().source_span(expr);
 							self.sema.report_typeset_member(
 								self.builder.strings,
+								self.assumption_env,
 								String::from("constant"),
 								target,
 								member,
@@ -6115,10 +6125,10 @@ mod tests {
 			DiagnosticCode::UnrepresentableConstant,
 		]);
 		case.diagnostics().assert_error_saying(
-			"constant `<A as Array>::LEN` cannot be represented as `i8`",
+			"constant `A::LEN` cannot be represented as `i8`",
 		);
 		case.diagnostics().assert_error_saying(
-			"constant `<A as Array>::LEN` cannot be represented as `u8`",
+			"constant `A::LEN` cannot be represented as `u8`",
 		);
 	}
 
@@ -6155,7 +6165,7 @@ mod tests {
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::UnrepresentableConstant]);
 		case.diagnostics().assert_error_saying(
-			"constant `<A as Array>::LEN` cannot be represented as `u16`",
+			"constant `A::LEN` cannot be represented as `u16`",
 		);
 	}
 
@@ -6186,7 +6196,7 @@ mod tests {
 			.map(|diagnostic| {
 				assert_eq!(
 					diagnostic.message,
-					"constant `<T as Sized>::SIZE` cannot be represented as `u8`"
+					"constant `T::SIZE` cannot be represented as `u8`"
 				);
 				let labels = diagnostic
 					.labels
@@ -9769,6 +9779,28 @@ mod tests {
 		);
 		case.diagnostics().assert_error_saying(
 			"the trait bound `S: StackValue` is not satisfied",
+		);
+	}
+
+	/// The bound is stated as the parameter's scope reads it: through its
+	/// only bound declaring the member, or qualified when two do.
+	#[test]
+	fn a_stack_value_bound_names_a_member_as_its_scope_resolves_it() {
+		let case = TestCase::new(indoc! {"
+				trait Memory { type Size; }
+				trait Table { type Size; }
+				func one<M: Memory>(size: M::Size) {}
+				func both<M: Memory + Table>(size: <M as Memory>::Size) {}
+			"});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::TraitBoundViolation,
+			DiagnosticCode::TraitBoundViolation,
+		]);
+		case.diagnostics().assert_error_saying(
+			"the trait bound `M::Size: StackValue` is not satisfied",
+		);
+		case.diagnostics().assert_error_saying(
+			"the trait bound `<M as Memory>::Size: StackValue` is not satisfied",
 		);
 	}
 

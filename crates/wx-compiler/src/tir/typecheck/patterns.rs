@@ -369,6 +369,7 @@ impl BodyBuilder<'_, '_> {
 				let site = SourceSpan::new(self.scope.file_id, span);
 				let diagnostic = self.sema.cycle_diagnostic(
 					self.builder.strings,
+					self.assumption_env,
 					&cycle,
 					site,
 				);
@@ -389,7 +390,7 @@ impl BodyBuilder<'_, '_> {
 	) {
 		let name = self
 			.sema
-			.type_formatter(self.builder.strings)
+			.type_formatter_in(self.builder.strings, self.assumption_env)
 			.display_type(ty)
 			.to_string();
 		let trait_name = self
@@ -611,7 +612,9 @@ impl BodyBuilder<'_, '_> {
 		span: TextSpan,
 		first: TextSpan,
 	) -> Diagnostic<FileId> {
-		let formatter = self.sema.type_formatter(self.builder.strings);
+		let formatter = self
+			.sema
+			.type_formatter_in(self.builder.strings, self.assumption_env);
 		Diagnostic::error()
 			.with_code(DiagnosticCode::TypeMistmatch.code())
 			.with_message("type mismatch")
@@ -1629,7 +1632,7 @@ impl BodyBuilder<'_, '_> {
 	) {
 		let expected = self
 			.sema
-			.type_formatter(self.builder.strings)
+			.type_formatter_in(self.builder.strings, self.assumption_env)
 			.display_type(expected);
 		self.sema.diagnostics.push(
 			Diagnostic::error()

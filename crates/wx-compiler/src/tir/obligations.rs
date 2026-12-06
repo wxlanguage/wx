@@ -181,13 +181,15 @@ impl Semantics {
 
 	/// The diagnostic for a projection that requires itself, reported at
 	/// `site`, the construct that asked.
+	/// The steps are written as `env`, the scope of `site`, reads them.
 	pub(super) fn cycle_diagnostic(
 		&self,
 		strings: &StringInterner,
+		env: AssumptionEnvIdx,
 		cycle: &ProjectionCycle,
 		site: SourceSpan,
 	) -> Diagnostic<FileId> {
-		let formatter = self.type_formatter(strings);
+		let formatter = self.type_formatter_in(strings, env);
 		let mut diagnostic = Diagnostic::error()
 			.with_code(DiagnosticCode::CyclicAssociatedType.code())
 			.with_message(format!(
@@ -249,7 +251,8 @@ impl Semantics {
 					&& normalized != self_type
 					&& !matches!(self.types.resolve(normalized), Type::Pointer { to, .. } if *to == self_type)
 				{
-					let name = self.type_formatter(strings).display_type(ty);
+					let name =
+						self.type_formatter_in(strings, env).display_type(ty);
 					self.diagnostics.push(
 						Diagnostic::error()
 							.with_code(DiagnosticCode::InvalidSelfType.code())
@@ -282,8 +285,8 @@ impl Semantics {
 				) {
 					Ok(_) => Ok(()),
 					Err(SolverError::Cycle(cycle)) => {
-						let diagnostic =
-							self.cycle_diagnostic(strings, &cycle, reference);
+						let diagnostic = self
+							.cycle_diagnostic(strings, env, &cycle, reference);
 						self.diagnostics.push(diagnostic);
 						Ok(())
 					}
@@ -309,7 +312,7 @@ impl Semantics {
 					Ok(Some(_)) => Ok(()),
 					Ok(None) => {
 						let diagnostic = report_type_does_not_implement_trait(
-							&self.type_formatter(strings),
+							&self.type_formatter_in(strings, env),
 							reference.file_id,
 							reference.span,
 							subject,
@@ -319,8 +322,8 @@ impl Semantics {
 						Ok(())
 					}
 					Err(SolverError::Cycle(cycle)) => {
-						let diagnostic =
-							self.cycle_diagnostic(strings, &cycle, reference);
+						let diagnostic = self
+							.cycle_diagnostic(strings, env, &cycle, reference);
 						self.diagnostics.push(diagnostic);
 						Ok(())
 					}
@@ -348,8 +351,8 @@ impl Semantics {
 				) {
 					Ok(_) => Ok(()),
 					Err(SolverError::Cycle(cycle)) => {
-						let diagnostic =
-							self.cycle_diagnostic(strings, &cycle, reference);
+						let diagnostic = self
+							.cycle_diagnostic(strings, env, &cycle, reference);
 						self.diagnostics.push(diagnostic);
 						Ok(())
 					}
@@ -384,8 +387,16 @@ impl Semantics {
 								Ok(())
 							}
 							Verdict::Cyclic(cycle) => {
+								// Reported at the impl's value, as its
+								// scope reads it.
+								let env = self.assumption_envs.written(
+									self.impl_frame(ImplKind::Trait(
+										member.impl_index,
+									))
+									.expect("a judged impl has a header"),
+								);
 								let diagnostic = self.cycle_diagnostic(
-									strings, cycle, reference,
+									strings, env, cycle, reference,
 								);
 								self.diagnostics.push(diagnostic);
 								Ok(())
@@ -426,8 +437,13 @@ impl Semantics {
 								let bound = cycle.bound.expect(
 									"an impl's requirements own a loop in a bound",
 								);
+								let env = self.assumption_envs.written(
+									self.impl_frame(impl_kind)
+										.expect("a judged impl has a header"),
+								);
 								let diagnostic = self.cycle_diagnostic(
 									strings,
+									env,
 									cycle,
 									self.source_clauses.span(bound),
 								);
@@ -461,8 +477,8 @@ impl Semantics {
 				{
 					Ok(_) => Ok(()),
 					Err(SolverError::Cycle(cycle)) => {
-						let diagnostic =
-							self.cycle_diagnostic(strings, &cycle, reference);
+						let diagnostic = self
+							.cycle_diagnostic(strings, env, &cycle, reference);
 						self.diagnostics.push(diagnostic);
 						Ok(())
 					}
@@ -487,8 +503,8 @@ impl Semantics {
 				) {
 					Ok(_) => Ok(()),
 					Err(SolverError::Cycle(cycle)) => {
-						let diagnostic =
-							self.cycle_diagnostic(strings, &cycle, reference);
+						let diagnostic = self
+							.cycle_diagnostic(strings, env, &cycle, reference);
 						self.diagnostics.push(diagnostic);
 						Ok(())
 					}
@@ -510,8 +526,8 @@ impl Semantics {
 				match self.check_value_type(strings, env, ty, reference) {
 					Ok(_) => Ok(()),
 					Err(SolverError::Cycle(cycle)) => {
-						let diagnostic =
-							self.cycle_diagnostic(strings, &cycle, reference);
+						let diagnostic = self
+							.cycle_diagnostic(strings, env, &cycle, reference);
 						self.diagnostics.push(diagnostic);
 						Ok(())
 					}
@@ -536,8 +552,8 @@ impl Semantics {
 				) {
 					Ok(_) => Ok(()),
 					Err(SolverError::Cycle(cycle)) => {
-						let diagnostic =
-							self.cycle_diagnostic(strings, &cycle, reference);
+						let diagnostic = self
+							.cycle_diagnostic(strings, env, &cycle, reference);
 						self.diagnostics.push(diagnostic);
 						Ok(())
 					}
@@ -603,8 +619,13 @@ impl Semantics {
 		else {
 			return Err(SolverError::Poisoned);
 		};
-		let diagnostic =
-			self.not_stack_value_diagnostic(strings, ty, part, reference);
+		let diagnostic = self.not_stack_value_diagnostic(
+			strings,
+			assumption_context,
+			ty,
+			part,
+			reference,
+		);
 		self.diagnostics.push(diagnostic);
 		Err(SolverError::Poisoned)
 	}
@@ -615,12 +636,13 @@ impl Semantics {
 	fn not_stack_value_diagnostic(
 		&mut self,
 		strings: &StringInterner,
+		env: AssumptionEnvIdx,
 		ty: TypeIndex,
 		part: TypeIndex,
 		reference: SourceSpan,
 	) -> Diagnostic<FileId> {
 		let typed = self.typed_example(part);
-		let formatter = self.type_formatter(strings);
+		let formatter = self.type_formatter_in(strings, env);
 		let (found, part_name, typed) = (
 			formatter.display_type(ty),
 			formatter.display_type(part),
@@ -753,8 +775,13 @@ impl Semantics {
 				}
 				// A type wider than the length's, or signed: every value of it
 				// must fit, so it is a type the length does not take.
-				self.diagnostics
-					.push(self.report_mismatch(strings, reference, size, ty));
+				self.diagnostics.push(self.report_mismatch(
+					strings,
+					assumption_context,
+					reference,
+					size,
+					ty,
+				));
 				Err(SolverError::Poisoned)
 			}
 			NamedLength::Abstract {
@@ -774,6 +801,7 @@ impl Semantics {
 				};
 				let diagnostic = self.report_unrepresentable_constant(
 					strings,
+					assumption_context,
 					reference,
 					(subject, constant),
 					size,
@@ -784,8 +812,13 @@ impl Semantics {
 				Err(SolverError::Poisoned)
 			}
 			NamedLength::NotInteger(ty) => {
-				self.diagnostics
-					.push(self.report_mismatch(strings, reference, size, ty));
+				self.diagnostics.push(self.report_mismatch(
+					strings,
+					assumption_context,
+					reference,
+					size,
+					ty,
+				));
 				Err(SolverError::Poisoned)
 			}
 			// Reported where the constant fails.
@@ -1085,8 +1118,13 @@ impl Semantics {
 				}
 			};
 		}
-		self.diagnostics
-			.push(self.report_mismatch(strings, reference, expected, found));
+		self.diagnostics.push(self.report_mismatch(
+			strings,
+			assumption_context,
+			reference,
+			expected,
+			found,
+		));
 		Err(SolverError::Poisoned)
 	}
 }
