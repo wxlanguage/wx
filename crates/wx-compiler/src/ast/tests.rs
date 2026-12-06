@@ -5053,12 +5053,9 @@ fn invalid_escapes_preserve_string_nodes_and_surrounding_syntax() {
 	assert_eq!(entries.len(), 2);
 }
 
-// `Is<<A as B>::C>`: a generic argument list whose first argument is a
-// qualified type lexes as one `<<` (a shift), and every site that opens a list
-// only on `<` leaves the arguments unparsed. Only a type that itself starts
-// with `<<` (`<<A as B>::C as D>::E`) splits it today.
+// `Is<<A as B>::C>`: the lexer takes the two `<` as one shift token, which
+// the parser splits wherever an opening `<` stands.
 #[test]
-#[ignore = "bug: `<<` opening a generic argument list is not split"]
 fn a_type_argument_list_may_open_with_a_qualified_type() {
 	let case = TestCase::new("func f(x: Is<<A as B>::C, D>) {}");
 	case.diagnostics().assert_none();
@@ -5087,16 +5084,28 @@ fn a_type_argument_list_may_open_with_a_qualified_type() {
 }
 
 #[test]
-#[ignore = "bug: `<<` opening a generic argument list is not split"]
 fn every_generic_argument_site_may_open_with_a_qualified_type() {
 	for source in [
 		"func f(x: m::Is<<A as B>::C>) {}",
+		"func f(x: <A as B<<C as D>::E>>::F) {}",
+		"func f() { <<A as B>::C as D>::g(); }",
 		"func f() { local p: Is<<A as B>::C> = 0; }",
 		"func f() { g::<<A as B>::C>(); }",
 		"func f() { x.m::<<A as B>::C>(); }",
 		"func f() { match (x) { P::<<A as B>::C>(..) => {} } }",
 	] {
 		TestCase::new(source).diagnostics().assert_none();
+	}
+}
+
+/// Where a left operand stands, `<<` stays a shift.
+#[test]
+fn a_shift_after_an_operand_is_not_an_argument_list() {
+	for expression in
+		["x << 2", "a::b << 2", "g::<u32>() << 2", "x << <A as B>::C"]
+	{
+		let shape = shape_of(expression);
+		assert!(shape.starts_with("(<<"), "{expression}: {shape}");
 	}
 }
 

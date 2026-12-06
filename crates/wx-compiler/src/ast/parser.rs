@@ -1029,6 +1029,26 @@ impl<'ctx> Parser<'ctx> {
 		}
 	}
 
+	/// Whether the next token opens an angle bracket: `<`, or `<<` where the
+	/// second `<` opens a qualified path inside (`Is<<A as B>::C>`). The
+	/// lexer takes two adjacent `<` as one shift token; only a site where a
+	/// shift cannot stand calls this.
+	fn at_open_angle(&mut self) -> bool {
+		matches!(
+			self.lexer.peek().inner,
+			Token::LeftArrow | Token::DoubleLeftArrow
+		)
+	}
+
+	/// Consumes an opening `<`, splitting a `<<` so its second `<` is the
+	/// next token (`at_open_angle`).
+	fn expect_open_angle(&mut self) -> Result<TextSpan, ()> {
+		match self.lexer.peek().inner {
+			Token::DoubleLeftArrow => Ok(self.lexer.split_double_left_arrow()),
+			_ => Ok(self.next_expect(Token::LeftArrow)?.span),
+		}
+	}
+
 	fn next_expect(
 		&mut self,
 		expected_token: Token,
@@ -1490,7 +1510,7 @@ impl<'ctx> Parser<'ctx> {
 	fn parse_type_args(
 		&mut self,
 	) -> Result<(List<GenericArgument>, TextSpan), ()> {
-		let open_span = self.next_expect(Token::LeftArrow)?.span;
+		let open_span = self.expect_open_angle()?;
 		let mut args: Vec<GenericArgument> = Vec::new();
 
 		let close_span = loop {
@@ -1550,13 +1570,8 @@ impl<'ctx> Parser<'ctx> {
 			let span = self.lexer.next().span;
 			return Ok(self.ast.push_const(ConstArgument::Infer, span));
 		}
-		if let Token::LeftArrow | Token::DoubleLeftArrow =
-			self.lexer.peek().inner
-		{
-			let open_span = match self.lexer.peek().inner {
-				Token::LeftArrow => self.lexer.next().span,
-				_ => self.lexer.split_double_left_arrow(),
-			};
+		if self.at_open_angle() {
+			let open_span = self.expect_open_angle()?;
 			let (root, after) = self.parse_bracketed_root(open_span)?;
 			// A name not written yet (`<T as Tr>::`) is reported and kept, so
 			// the root is still resolved.
@@ -1848,7 +1863,7 @@ impl<'ctx> Parser<'ctx> {
 		while self.lexer.peek().inner == Token::ColonColon {
 			self.lexer.next(); // consume `::`
 			match self.lexer.peek().inner {
-				Token::LeftArrow => {
+				Token::LeftArrow | Token::DoubleLeftArrow => {
 					let (type_args, _) = self.parse_type_args()?;
 					let last = segments.last_mut().unwrap();
 					last.type_args = type_args;
@@ -1887,7 +1902,7 @@ impl<'ctx> Parser<'ctx> {
 		let end = loop {
 			let mut segment = PathSegment::new(ident);
 			let mut end = ident.span.end;
-			if self.lexer.peek().inner == Token::LeftArrow {
+			if self.at_open_angle() {
 				let (args, close_span) = self.parse_type_args()?;
 				segment.type_args = args;
 				end = close_span.end;
@@ -2024,14 +2039,9 @@ impl<'ctx> Parser<'ctx> {
 			}
 			Token::OpenParen => self.parse_tuple_or_paren_type_expression(),
 			Token::OpenBracket => self.parse_slice_type_expression(),
-			Token::LeftArrow => {
-				let open_span = self.lexer.next().span; // consume `<`
-				self.parse_qualified_path_type_expression(open_span)
-			}
-			// `<<A as B>::C as D>::E`: the lexer sees one `<<`, but here it is
-			// two openings, so split it and parse the outer one first.
-			Token::DoubleLeftArrow => {
-				let open_span = self.lexer.split_double_left_arrow();
+			// `<<A as B>::C as D>::E` opens two at once.
+			Token::LeftArrow | Token::DoubleLeftArrow => {
+				let open_span = self.expect_open_angle()?;
 				self.parse_qualified_path_type_expression(open_span)
 			}
 			// No type starts here: reported, and the token is left for
@@ -2062,7 +2072,7 @@ impl<'ctx> Parser<'ctx> {
 		let path_end = loop {
 			let mut segment = PathSegment::new(ident);
 			let mut end = ident.span.end;
-			if self.lexer.peek().inner == Token::LeftArrow {
+			if self.at_open_angle() {
 				let (args, close_span) = self.parse_type_args()?;
 				segment.type_args = args;
 				end = close_span.end;
@@ -2335,6 +2345,7 @@ impl<'ctx> Parser<'ctx> {
 				| Token::OpenParen
 				| Token::OpenBracket
 				| Token::LeftArrow
+				| Token::DoubleLeftArrow
 				| Token::Minus
 				| Token::Bang
 				| Token::Caret
@@ -2376,7 +2387,10 @@ impl<'ctx> Parser<'ctx> {
 			Token::OpenBrace => self.parse_named_list_expression(),
 			Token::OpenParen => self.parse_tuple_expression(),
 			Token::OpenBracket => self.parse_array_expression(),
-			Token::LeftArrow => self.parse_qualified_path_expression(),
+			// No shift stands where an operand starts: `<<T as A>::C as B>::f`.
+			Token::LeftArrow | Token::DoubleLeftArrow => {
+				self.parse_qualified_path_expression()
+			}
 			Token::Minus | Token::Bang | Token::Caret => {
 				self.parse_unary_expression()
 			}
@@ -2508,7 +2522,7 @@ impl<'ctx> Parser<'ctx> {
 	/// top of the returned expression via the normal Pratt loop, so `<Type
 	/// as Trait>::method(x)` needs no extra handling here.
 	fn parse_qualified_path_expression(&mut self) -> Result<ExprId, ()> {
-		let open_span = self.lexer.next().span; // consume `<`
+		let open_span = self.expect_open_angle()?;
 		let (root, after) = self.parse_bracketed_root(open_span)?;
 		// A name not written yet (`<T as Tr>::`) is reported and kept, so
 		// the root is still resolved.
@@ -2551,7 +2565,7 @@ impl<'ctx> Parser<'ctx> {
 			let next = self.lexer.peek();
 			match next.inner {
 				// `::<T, U>` — turbofish type args for the last segment
-				Token::LeftArrow => {
+				Token::LeftArrow | Token::DoubleLeftArrow => {
 					let (type_args, _) = self.parse_type_args()?;
 					let last = segments.last_mut().unwrap();
 					last.type_args = type_args;
@@ -3240,7 +3254,7 @@ impl<'ctx> Parser<'ctx> {
 	) -> Result<ExprId, ()> {
 		let colons = self.lexer.next(); // consume `::`
 
-		if self.lexer.peek().inner == Token::LeftArrow {
+		if self.at_open_angle() {
 			let (args, close_span) = self.parse_type_args()?;
 			return match self.ast.exprs.kinds[usize::from(left)] {
 				Expression::ObjectAccess { member, .. }
@@ -3486,7 +3500,7 @@ impl<'ctx> Parser<'ctx> {
 			let next = parser.lexer.peek();
 			match next.inner {
 				// `::<T, U>` — turbofish for the last segment
-				Token::LeftArrow => {
+				Token::LeftArrow | Token::DoubleLeftArrow => {
 					let (type_args, _) = parser.parse_type_args()?;
 					let last = segments.last_mut().unwrap();
 					last.type_args = type_args;

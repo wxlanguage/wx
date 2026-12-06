@@ -437,9 +437,9 @@ impl<'src> Lexer<'src> {
 	}
 
 	/// Consume a `<<` token and split it: return the span of the first `<` and
-	/// push the second `<` into `peeked`. Used when a qualified type opens
-	/// another one immediately (`<<A as B>::C as D>::E`), the mirror of
-	/// `split_double_right_arrow`.
+	/// push the second `<` into `peeked`. Used where an opening `<` is followed
+	/// by a qualified path (`Is<<A as B>::C>`, `<<A as B>::C as D>::E`), the
+	/// mirror of `split_double_right_arrow`.
 	pub(super) fn split_double_left_arrow(&mut self) -> TextSpan {
 		let tok = self.next();
 		debug_assert!(tok.inner == Token::DoubleLeftArrow);
