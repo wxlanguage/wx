@@ -21,7 +21,9 @@ use string_interner::symbol::SymbolU32;
 use super::decls::{BindingKey, DeclKind, Declarations, Tier, TraitIdx};
 use super::eval::const_param_bits;
 use super::impls::ImplTarget;
-use super::literals::{ExactValue, NotRepresentable, Represented};
+use super::literals::{
+	ExactValue, NotRepresentable, RejectedValue, Represented,
+};
 use super::members::{MemberLookup, report_no_such_type_member};
 use super::obligations::{BoundRequirements, TypeObligation};
 use super::signatures::{LexicalScope, Semantics};
@@ -510,7 +512,8 @@ impl Semantics {
 				} => {
 					let at = self.binding_span(source);
 					match value {
-						Some(_) => self.report_unrepresentable_constant(
+						RejectedValue::Known(_)
+						| RejectedValue::ForMember(_) => self.report_unrepresentable_constant(
 							strings,
 							at,
 							(subject, constant),
@@ -518,7 +521,7 @@ impl Semantics {
 							value,
 							None,
 						),
-						None => {
+						RejectedValue::Unknown => {
 							let read = self
 								.types
 								.intern_const_ref(constant, &[subject]);

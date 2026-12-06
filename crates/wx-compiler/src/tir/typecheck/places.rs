@@ -472,13 +472,24 @@ impl BodyBuilder<'_, '_> {
 					.sema
 					.type_formatter(self.builder.strings)
 					.display_type(ty);
+				let note = if self.sema.types.is_abstract(normalized) {
+					format!(
+						"`{found}` is not known to be `Sized`; require \
+						 `{found}: Sized`"
+					)
+				} else {
+					format!("`{found}` has no size in linear memory")
+				};
 				self.sema.diagnostics.push(
 					Diagnostic::error()
 						.with_code(DiagnosticCode::TraitBoundViolation.code())
-						.with_message(format!("type `{found}` is not `Sized`"))
+						.with_message(format!(
+							"the trait bound `{found}: Sized` is not satisfied"
+						))
 						.with_label(site.primary_label().with_message(
-							"cannot be accessed in linear memory without a known size",
-						)),
+							"required to access it in linear memory",
+						))
+						.with_note(note),
 				);
 			}
 			Err(SolverError::Overflow) => {

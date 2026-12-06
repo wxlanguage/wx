@@ -1,0 +1,274 @@
+// Matrices whose dimensions are known only at runtime, over any integer type
+// and in any memory.
+//
+// `Matrix<T>` wraps `[[T]]`, a slice of slices, so it is unsized and has no
+// memory of its own: an `M::*Matrix<T>` carries `(rows, cols)` beside the
+// address, both `M::Size`, and the elements are one contiguous run of
+// `rows * cols` values. `self.cells[i]` is row `i`, `cols` values long.
+//
+// `zeros` allocates a matrix from any `Allocator`; `from_flat` views memory
+// the caller owns. Operations that produce a matrix write into one the caller
+// passes.
+//
+// Limitations found while writing this example (as of 2026-12-06):
+//
+// 1. No exclusive pointer to a row. `.&` always makes a shared pointer, so a
+//    row of an `M::*Matrix<T>` cannot be taken out as an `M::*[T]`; writes go
+//    through `self.cells[i][j]`, or through the whole run from `as_flat_mut`,
+//    which transmutes the pointer. `self.cells[i].*` is E2098 ("`[T]` cannot
+//    be held by value").
+//
+// 2. A method cannot add a bound to its impl's parameter. Writing
+//    `func zeros<T: Sized where { const SIZE: A::Mem::Size, .. }, A: Allocator>`
+//    declares a new `T` that shadows the impl's (E2003 "cannot infer type for
+//    type parameter `T`" at `Self::zeros(..)`, E2098 "`T` is not known to be a
+//    `StackValue`", and E2002 "expected `T`, found `const_int`" for `0`,
+//    since the new `T` is not an `Integer`), unlike core's
+//    `Self: Slice where {..}` in `subslice`. `zeros` and `from_flat` need
+//    `T::SIZE` and `T::ALIGN` representable in the memory's `Size` (E2101
+//    otherwise), which no bound could state; the checker derives it from
+//    `T: Integer`, since every member's size fits every `PointerSize`.
+//
+// 3. `impl<M: Memory, T> Matrix<T>`, with `M` absent from the self type, is
+//    accepted, and its bodies check, but none of its methods can be called:
+//    E2034 "no function or constant named `get` found for type `Matrix<i32>`".
+//    Hence each method takes its own `M`.
+//
+// 4. Tuples have no `PartialEq`: comparing two metadata pairs is E2046
+//    "`(<M as Memory>::Size, <M as Memory>::Size): PartialEq` is not
+//    satisfied". It worked while `M` was concrete; `same_shape` compares the
+//    parts.
+//
+// Not tested: a 64-bit memory (`M::Size = u64`).
+
+package "alloc" as alloc;
+
+#[memory_limits{ min_pages: 1 }]
+memory heap: u32;
+
+#[memory_limits{ min_pages: 1 }]
+memory scratch: u32;
+
+pub struct Matrix<T>(mut cells: [[T]]);
+
+impl<T: Integer> Matrix<T> {
+    /// A `rows` by `cols` matrix of zeros from `alloc`.
+    pub func zeros<A: Allocator>(
+        alloc: A::Mem::*A,
+        rows: A::Mem::Size,
+        cols: A::Mem::Size,
+    ) -> A::Mem::*Self {
+        local flat = alloc.allocate_slice_uninit::<T>(rows * cols);
+        flat.fill(0);
+        Self::from_flat(flat, cols)
+    }
+
+    /// `flat` as rows of `cols` values; traps unless they cover it exactly
+    /// and `cols` is not zero.
+    pub func from_flat<M: Memory>(flat: M::*[T], cols: M::Size) -> M::*Self {
+        local (rows, rest) = flat.as_chunks_mut(cols);
+        if (rest.len() != 0) { trap() };
+        transmute(rows)
+    }
+
+    /// Every value, row after row.
+    pub func as_flat<M: Memory>(self: M::&Self) -> M::&[T] {
+        transmute::<_, M::&[[T]]>(self).as_flattened()
+    }
+
+    /// Every value, row after row, writable.
+    pub func as_flat_mut<M: Memory>(self: M::*Self) -> M::*[T] {
+        transmute::<_, M::*[[T]]>(self).as_flattened_mut()
+    }
+
+    pub func rows<M: Memory>(self: M::&Self) -> M::Size {
+        local (rows, _) = ptr::metadata(self);
+        rows
+    }
+
+    pub func cols<M: Memory>(self: M::&Self) -> M::Size {
+        local (_, cols) = ptr::metadata(self);
+        cols
+    }
+
+    pub func same_shape<M: Memory>(self: M::&Self, other: M::&Self) -> Bool {
+        self.rows() == other.rows() && self.cols() == other.cols()
+    }
+
+    pub func get<M: Memory>(self: M::&Self, i: M::Size, j: M::Size) -> T {
+        self.cells[i][j]
+    }
+
+    pub func set<M: Memory>(self: M::*Self, i: M::Size, j: M::Size, value: T) {
+        self.cells[i][j] = value;
+    }
+
+    /// Row `i` on its own, an ordinary `M::&[T]`.
+    pub func row<M: Memory>(self: M::&Self, i: M::Size) -> M::&[T] {
+        self.cells[i].&
+    }
+
+    pub func fill<M: Memory>(self: M::*Self, value: T) {
+        self.as_flat_mut().fill(value);
+    }
+
+    /// Ones on the diagonal, zeros elsewhere.
+    pub func fill_identity<M: Memory>(self: M::*Self) {
+        self.fill(0);
+        loop (i: M::Size = 0) {
+            if (i == self.rows() || i == self.cols()) { break };
+            self.set(i, i, 1);
+            continue i + 1;
+        }
+    }
+
+    /// Counts up from zero in row-major order.
+    pub func fill_sequence<M: Memory>(self: M::*Self) {
+        loop (i: M::Size = 0, next: T = 0) {
+            if (i == self.rows()) { break };
+            local next = loop (j: M::Size = 0, next = next) {
+                if (j == self.cols()) { break next };
+                self.set(i, j, next);
+                (j + 1, next + 1)
+            };
+            (i + 1, next)
+        }
+    }
+
+    pub func sum<M: Memory>(self: M::&Self) -> T {
+        sum_slice(self.as_flat())
+    }
+
+    pub func trace<M: Memory>(self: M::&Self) -> T {
+        loop (total: T = 0, i: M::Size = 0) {
+            if (i == self.rows() || i == self.cols()) { break total };
+            (total + self.get(i, i), i + 1)
+        }
+    }
+
+    /// Writes `self` transposed into `out`; traps unless `out` is
+    /// `cols` by `rows`.
+    pub func transpose_into<M: Memory>(self: M::&Self, out: M::*Self) {
+        if (out.rows() != self.cols() || out.cols() != self.rows()) { trap() };
+        loop (i: M::Size = 0) {
+            if (i == self.rows()) { break };
+            loop (j: M::Size = 0) {
+                if (j == self.cols()) { break };
+                out.set(j, i, self.get(i, j));
+                continue j + 1;
+            }
+            continue i + 1;
+        }
+    }
+
+    /// Writes `self * other` into `out`; traps when the inner dimensions
+    /// differ or `out` is not `self.rows()` by `other.cols()`.
+    pub func mul_into<M: Memory>(
+        self: M::&Self,
+        other: M::&Self,
+        out: M::*Self,
+    ) {
+        if (self.cols() != other.rows()) { trap() };
+        if (out.rows() != self.rows() || out.cols() != other.cols()) { trap() };
+        loop (i: M::Size = 0) {
+            if (i == self.rows()) { break };
+            loop (j: M::Size = 0) {
+                if (j == other.cols()) { break };
+                out.set(
+                    i,
+                    j,
+                    loop (acc: T = 0, k: M::Size = 0) {
+                        if (k == self.cols()) { break acc };
+                        (acc + self.get(i, k) * other.get(k, j), k + 1)
+                    },
+                );
+                continue j + 1;
+            }
+            continue i + 1;
+        }
+    }
+
+    /// `self += other`, element by element; traps when the shapes differ.
+    pub func add_assign<M: Memory>(self: M::*Self, other: M::&Self) {
+        if (!self.same_shape(other)) { trap() };
+        local dst = self.as_flat_mut();
+        local src = other.as_flat();
+        loop (i: M::Size = 0) {
+            if (i == dst.len()) { break };
+            dst[i] += src[i];
+            continue i + 1;
+        }
+    }
+}
+
+func sum_slice<M: Memory, T: Integer>(values: M::&[T]) -> T {
+    loop (total: T = 0, j: M::Size = 0) {
+        if (j == values.len()) { break total };
+        (total + values[j], j + 1)
+    }
+}
+
+// ── exported entry points ────────────────────────────────────────────────────
+
+func heap_alloc() -> heap::*alloc::BumpAllocator<heap> {
+    alloc::BumpAllocator::<heap>::bootstrap(heap)
+}
+
+func scratch_alloc() -> scratch::*alloc::BumpAllocator<scratch> {
+    alloc::BumpAllocator::<scratch>::bootstrap(scratch)
+}
+
+/// A `r` by `c` sequence matrix `a` of `i32` in `heap`, and checks over it:
+/// (rows, cols, sum, sum of row 1, aᵀ[2][1], trace of a * aᵀ).
+pub func demo(r: u32, c: u32) -> (u32, u32, i32, i32, i32, i32) {
+    local alloc = heap_alloc();
+    local a = Matrix::<i32>::zeros(alloc, r, c);
+    a.fill_sequence();
+    local at = Matrix::<i32>::zeros(alloc, c, r);
+    a.transpose_into(at);
+    local aat = Matrix::<i32>::zeros(alloc, r, r);
+    a.mul_into(at, aat);
+    (
+        a.rows(),
+        a.cols(),
+        a.sum(),
+        sum_slice(a.row(1)),
+        at.get(2, 1),
+        aat.trace(),
+    )
+}
+
+/// `(a + I) * I` keeps `a + I`; its sum is `sum(a) + n`. In `i64`.
+pub func identity_check(n: u32) -> i64 {
+    local alloc = heap_alloc();
+    local a = Matrix::<i64>::zeros(alloc, n, n);
+    a.fill_sequence();
+    local id = Matrix::<i64>::zeros(alloc, n, n);
+    id.fill_identity();
+    a.add_assign(id);
+    local product = Matrix::<i64>::zeros(alloc, n, n);
+    a.mul_into(id, product);
+    product.sum()
+}
+
+/// The sequence sum in `u8` in the other memory, where it wraps modulo 256.
+pub func scratch_sum_u8(r: u32, c: u32) -> u8 {
+    local a = Matrix::<u8>::zeros(scratch_alloc(), r, c);
+    a.fill_sequence();
+    a.sum()
+}
+
+/// A matrix the host wrote into memory: three `i32` parameters at the boundary
+/// (address, rows, cols).
+pub func host_sum(m: heap::&Matrix<i32>) -> i32 {
+    m.sum()
+}
+
+export {
+    heap as "memory",
+    scratch,
+    demo,
+    identity_check,
+    scratch_sum_u8,
+    host_sum,
+}

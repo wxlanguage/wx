@@ -41,10 +41,9 @@ use super::body::{
 use super::clauses::AssumptionEnvIdx;
 use super::decls::{
 	ConstIdx, EnumIdx, FunctionIdx, GlobalIdx, MemberKind, MemberOwner,
-	MemoryIdx,
+	MemoryIdx, TraitIdx,
 };
 use super::finiteness::FiniteType;
-use super::literals::ConcreteType;
 use super::members::{TraitImplLookup, TraitMemberSelection};
 use super::numbers::DecimalFloat;
 use super::signatures::Semantics;
@@ -1441,7 +1440,7 @@ impl Semantics {
 			},
 			ExprKind::Float(literal) => {
 				let value = self
-					.read_float_literal(literal, ConcreteType::Target(ty))
+					.read_float_literal(literal, ty)
 					.ok()
 					.ok_or(own(EvalErrorKind::NotConst))?;
 				stack.push(match Primitive::of(ty) {
@@ -2170,6 +2169,19 @@ impl Semantics {
 		declaration == Some(constant)
 	}
 
+	/// Where a trait member's arguments hold its `Self`: after the arguments
+	/// of the trait's package.
+	pub(super) fn trait_receiver_position(
+		&self,
+		trait_index: TraitIdx,
+	) -> usize {
+		let trait_pkg = self
+			.decls
+			.package_id(self.decls.traits[usize::from(trait_index)].loc);
+		self.generic_frames
+			.generic_count(self.package_frame(trait_pkg))
+	}
+
 	pub(super) fn resolve_constant(
 		&mut self,
 		strings: &StringInterner,
@@ -2184,12 +2196,7 @@ impl Semantics {
 				self.instance(constant, args),
 			));
 		};
-		let trait_pkg = self
-			.decls
-			.package_id(self.decls.traits[usize::from(trait_index)].loc);
-		let pkg_count = self
-			.generic_frames
-			.generic_count(self.package_frame(trait_pkg));
+		let pkg_count = self.trait_receiver_position(trait_index);
 		let trait_args_slice = &args[..pkg_count];
 		let receiver = args[pkg_count];
 		if self.is_sized_constant(constant) {
@@ -2318,7 +2325,7 @@ impl Semantics {
 					}
 					EvaluatedConst::Float(value) => {
 						let read = self
-							.read_float_literal(value, ConcreteType::Target(ty))
+							.read_float_literal(value, ty)
 							.ok()
 							.ok_or(Halt::Silent)?;
 						stack.push(match ty {
@@ -3921,10 +3928,7 @@ mod tests {
 
 		assert_eq!(
 			case.sema
-				.read_float_literal(
-					literal,
-					ConcreteType::Target(TypeIndex::F32)
-				)
+				.read_float_literal(literal, TypeIndex::F32)
 				.unwrap(),
 			f64::from(direct)
 		);
@@ -3965,7 +3969,7 @@ mod tests {
 		for (source, code) in [
 			(
 				"const F: const_float = 1.25; func f() { local x = F; }",
-				DiagnosticCode::TypeAnnotationRequired,
+				DiagnosticCode::TraitBoundViolation,
 			),
 			(
 				"const F: const_float = 1.0 + 2.0;",
@@ -4078,7 +4082,7 @@ mod tests {
 				func f() { local x = X; }
 			"#});
 		case.diagnostics()
-			.assert_codes(&[DiagnosticCode::TypeAnnotationRequired]);
+			.assert_codes(&[DiagnosticCode::TraitBoundViolation]);
 	}
 
 	#[test]

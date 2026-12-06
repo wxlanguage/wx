@@ -71,7 +71,7 @@ impl BodyContext<'_> {
 				self.decide_float_representable(expr, target, constant, value);
 				return;
 			}
-			UntypedValue::Abstract | UntypedValue::Failed => return,
+			UntypedValue::Abstract(_) | UntypedValue::Failed => return,
 		};
 		let kind = self.sema.constants[usize::from(constant)].ty;
 		let value = match kind {
@@ -139,7 +139,8 @@ impl BodyContext<'_> {
 	/// The constant an untyped `expr` names, and its value. `None` when it has
 	/// none here: it failed (reported where it is), or it is a trait's constant
 	/// over a type not known here and no representability clause in scope says
-	/// it is representable as `target` (reported); `Abstract` when one does.
+	/// it is representable as `target` and not every typeset member's value is
+	/// (reported); `Abstract` when it is.
 	fn untyped_value(
 		&mut self,
 		expr: ExprIdx,
@@ -163,27 +164,27 @@ impl BodyContext<'_> {
 				Some((constant, value))
 			}
 			UntypedValue::Failed => None,
-			UntypedValue::Abstract => {
+			UntypedValue::Abstract(members) => {
 				let subject = self.normalized(args[0]);
-				if self
+				let Some(rejected) = self
 					.sema
-					.assumed_representable(
+					.abstract_constant_rejection(
 						self.strings,
 						env,
-						subject,
-						constant,
+						(subject, constant),
+						members,
 						target,
 					)
 					.ok()?
-				{
-					return Some((constant, UntypedValue::Abstract));
-				}
+				else {
+					return Some((constant, UntypedValue::Abstract(members)));
+				};
 				let diagnostic = self.sema.report_unrepresentable_constant(
 					self.strings,
 					self.source_span(expr),
 					(subject, constant),
 					target,
-					None,
+					rejected,
 					None,
 				);
 				self.sema.diagnostics.push(diagnostic);

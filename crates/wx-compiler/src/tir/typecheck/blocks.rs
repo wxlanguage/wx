@@ -384,10 +384,11 @@ impl BodyBuilder<'_, '_> {
 
 	/// `value`, the initial value of a binding declared `ty`, held to it, and
 	/// the type the binding takes: the declared one completed by the value's.
-	/// It must be known: no part left unknown or untyped (a literal), and no
-	/// data in no memory that the value brought (a written slice or array is
-	/// reported where it is written, as held by value). One that is not is
-	/// reported at `span`, the binding, and is `ERROR`.
+	/// No part of it may be left unknown (E2003), and it must be a
+	/// `StackValue`: no untyped constant (a literal), and no data in no memory
+	/// that the value brought (E2046; a written slice or array is reported
+	/// where it is written). One that is not is reported at `span`, the
+	/// binding, and is `ERROR`.
 	fn build_initial(
 		&mut self,
 		ty: Option<ast::TypeId>,
@@ -400,28 +401,30 @@ impl BodyBuilder<'_, '_> {
 		let value = self.expect(value, declared);
 		let actual = self.body.ty(value);
 		let ty = self.sema.types.meet(declared, actual).unwrap_or(declared);
+		if self.sema.types.has_infer(ty) {
+			let binding = match kind {
+				InitializerKind::Local => "local",
+				InitializerKind::LoopParam => "parameter",
+			};
+			self.sema.diagnostics.push(
+				Diagnostic::error()
+					.with_code(DiagnosticCode::TypeAnnotationRequired.code())
+					.with_message("type annotation required")
+					.with_label(
+						Label::primary(self.scope.file_id, span).with_message(
+							format!("cannot infer the type of this {binding}"),
+						),
+					),
+			);
+			return (value, TypeIndex::ERROR);
+		}
 		let types = &self.sema.types;
-		let known = !types.has_infer(ty)
-			&& !types.has_const_kind(ty)
+		let held = !types.has_const_kind(ty)
 			&& (!types.has_unplaced(ty) || types.has_unplaced(declared));
-		if known {
+		if held {
 			return (value, ty);
 		}
-		let binding = match kind {
-			InitializerKind::Local => "local",
-			InitializerKind::LoopParam => "parameter",
-		};
-		self.sema.diagnostics.push(
-			Diagnostic::error()
-				.with_code(DiagnosticCode::TypeAnnotationRequired.code())
-				.with_message("type annotation required")
-				.with_label(
-					Label::primary(self.scope.file_id, span).with_message(
-						format!("cannot infer the type of this {binding}"),
-					),
-				),
-		);
-		(value, TypeIndex::ERROR)
+		(value, self.require_stack_value(ty, span))
 	}
 
 	/// `match scrutinee { pattern => expr | { .. }, .. }`. Each arm's bindings

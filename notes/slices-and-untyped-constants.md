@@ -233,6 +233,12 @@ struct Box<M: Memory, T>(p: M::*T);       // holds u32, [u8], later dyn alike
 - E2098 is "this position needs a `StackValue`", answered by the solver;
   E2130 and `may_be_slice` are gone, `id::<[u8]>` being an unmet bound of
   `id`'s own. `Slice` means only "has elements".
+- E2098 is retired (2026-12-06): an unmet `StackValue` is E2046, as every
+  bound the language requires is (an operator's trait, `Call`, `Sized` on a
+  place). The message states the bound, the label what requires it
+  ("required to hold a value here"), the note what the part is and the fix.
+  An untyped local (`local x = 0`) is this error, not E2003: its type is
+  known, and `const_int` has no value at runtime.
 - `dyn Tr` would be one more type that is neither, plus its pointer's shape.
 
 ### As implemented
@@ -696,6 +702,28 @@ func f<T: Array where { const LEN: u8 }>() -> u8 { T::LEN }  // fine
   is not an equality.
 - Clauses are written, never implied by the types in a signature (the
   2026-10-17 rule: no implied bounds).
+- A typeset bound gives the values instead (2026-12-06): typesets are closed,
+  so an integer trait constant over a `Self` bounded by one is read for each
+  member (`UntypedValue::Abstract`'s values), and each value must be representable,
+  as a literal's must be for every member. `<T as Sized>::SIZE` with
+  `T: Integer` is 1, 2, 4 or 8, so it fits `u8` and any `M::Size` with no
+  clause written. This is not an implied bound: nothing is read from the
+  shapes of a signature's types; it is what the written bound `T: Integer`
+  already says, the way a supertrait's clauses are inherited. A member that
+  does not fit is named in E2101 ("its value `300` for `Block`"). A written
+  clause still takes precedence: `T: Wide where { const SIZE: u8 }` narrows
+  the members a caller may pass, so the body may rely on it even though
+  `Wide` has a member that does not fit. A `Self` bounded by several
+  typesets is one of each, so it is read for the members they share, as a
+  literal is checked against them: `T: Integer + Wide` is only `u8`. Typesets
+  that share none, or an empty one, leave no type `T` may be: what holds for
+  each of its types holds for `T`, so its values, literals and constants, are
+  all representable. Such a function can never be called, and nothing of its
+  body reaches code generation; that is not reported (a lint could, from the
+  same `ConcreteTypes` query). An unbounded `T` is `Open`, which is distinct:
+  nothing is known of it, and an untyped value cannot be given it. User
+  trait constants do not benefit until an impl can
+  define an untyped constant (E2085).
 - A bound never states a constant's type. A constant's type is its
   declaration's (and the associated types it names); the one thing a bound
   says about a constant is representability, which means something only for

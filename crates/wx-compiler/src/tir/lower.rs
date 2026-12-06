@@ -55,7 +55,6 @@ use super::decls::{
 };
 use super::eval::{GlobalInstance, MemoryInstance, Val};
 use super::intrinsics::Intrinsic;
-use super::literals::ConcreteType;
 use super::members::ResolvedFunction;
 use super::signatures::Semantics;
 use super::solver::{NormalizationDepth, RewriteMode};
@@ -1130,7 +1129,7 @@ impl<'a> Lowerer<'a> {
 
 				let value = self
 					.sema
-					.read_float_literal(literal, ConcreteType::Target(target))
+					.read_float_literal(literal, target)
 					.ok()
 					.ok_or(())?;
 				Ok(state.push(mir::ExprKind::Float { value }, ty))
@@ -10834,6 +10833,188 @@ mod tests {
 				.call(&mut *store, (128, 33))
 				.unwrap();
 			assert_eq!(read_bytes(store, memory, 128, 6), [11, 0, 2, 0, 33, 0]);
+		});
+	}
+
+	/// `fill` writes every value; `copy_from` is a `memory.copy` with
+	/// memmove semantics, from the same memory or another one, and traps
+	/// when the lengths differ.
+	#[test]
+	fn slice_fill_and_copy_from_lower() {
+		let source = r#"
+			#[memory_limits{ min_pages: 1 }]
+			memory heap: u32;
+			#[memory_limits{ min_pages: 1 }]
+			memory other: u32;
+			func at<M: Memory>(address: M::Size, len: M::Size) -> M::*[u32] {
+				ptr::slice_from_parts_mut(transmute(address), len)
+			}
+			func fill(value: u32) { at::<heap>(64, 3).fill(value); }
+			func copy_across() {
+				local src = at::<other>(64, 4);
+				src[0] = 1;
+				src[1] = 2;
+				src[2] = 3;
+				src[3] = 4;
+				at::<heap>(128, 4).copy_from(src);
+			}
+			func shift_right() {
+				local s = at::<heap>(128, 5);
+				s.subslice_mut(1, 4).copy_from(s.subslice(0, 4));
+			}
+			func mismatch() { at::<heap>(128, 5).copy_from(at::<heap>(128, 4)); }
+			export {
+				fill as "fill",
+				copy_across as "copy_across",
+				shift_right as "shift_right",
+				mismatch as "mismatch",
+				heap as "heap"
+			}
+		"#;
+		let words = |bytes: Vec<u8>| -> Vec<u32> {
+			bytes
+				.chunks_exact(4)
+				.map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+				.collect()
+		};
+		each_policy(source, |store, instance, memory| {
+			let call = |store: &mut wasmtime::Store<()>, name: &str| {
+				instance
+					.get_typed_func::<(), ()>(&mut *store, name)
+					.unwrap()
+					.call(&mut *store, ())
+			};
+			instance
+				.get_typed_func::<u32, ()>(&mut *store, "fill")
+				.unwrap()
+				.call(&mut *store, 9)
+				.unwrap();
+			assert_eq!(words(read_bytes(store, memory, 64, 16)), [9, 9, 9, 0]);
+
+			call(store, "copy_across").unwrap();
+			assert_eq!(
+				words(read_bytes(store, memory, 128, 20)),
+				[1, 2, 3, 4, 0]
+			);
+			call(store, "shift_right").unwrap();
+			assert_eq!(
+				words(read_bytes(store, memory, 128, 20)),
+				[1, 1, 2, 3, 4]
+			);
+			assert!(call(store, "mismatch").is_err());
+		});
+	}
+
+	/// `as_chunks` views a slice as chunks over the same bytes, with the
+	/// values left over after them, and traps on a zero length;
+	/// `as_flattened` gives the chunks back as one slice, from a slice of
+	/// slices or of arrays, in either memory width.
+	#[test]
+	fn slice_as_chunks_and_as_flattened_lower() {
+		let source = r#"
+			#[memory_limits{ min_pages: 1 }]
+			memory heap: u32;
+			#[memory_limits{ min_pages: 1 }]
+			memory wide: u64;
+			func chunks(len: u32, chunk: u32) -> (u32, u32, u32) {
+				local flat: heap::&[u16] =
+					ptr::slice_from_parts(transmute::<u32, heap::&u16>(64), len);
+				local (m, rest) = flat.as_chunks(chunk);
+				(m.len(), rest.len(), m.as_flattened().len())
+			}
+			// Writes through the chunks and the rest land in the flat slice.
+			func write(chunk: u32) -> (u16, u16) {
+				local flat: heap::*[u16] =
+					ptr::slice_from_parts_mut(transmute::<u32, heap::*u16>(64), 12);
+				flat.fill(0);
+				local (m, rest) = flat.as_chunks_mut(chunk);
+				m[1][2] = 100;
+				m.as_flattened_mut()[0] = 5;
+				if (rest.len() != 0) { rest[rest.len() - 1] = 7 };
+				(flat[chunk + 2] + flat[0], flat[11])
+			}
+			func arrays() -> (u32, u8) {
+				local a: heap::&[[u8; 3]; 2] = [[1, 2, 3], [4, 5, 6]];
+				local f = a.as_flattened();
+				(f.len(), f[4])
+			}
+			func wide_rows() -> (u64, u64, i64) {
+				local flat: wide::*[i64] =
+					ptr::slice_from_parts_mut(transmute::<u64, wide::*i64>(64), 6);
+				flat.fill(3);
+				local (m, _) = flat.as_chunks_mut(3);
+				m[1][0] = 10;
+				(m.len(), m[1].&.len(), m.as_flattened()[3])
+			}
+			export {
+				chunks as "chunks",
+				write as "write",
+				arrays as "arrays",
+				wide_rows as "wide_rows",
+				heap as "heap"
+			}
+		"#;
+		each_policy(source, |store, instance, _| {
+			let chunks = instance
+				.get_typed_func::<(u32, u32), (u32, u32, u32)>(
+					&mut *store,
+					"chunks",
+				)
+				.unwrap();
+			assert_eq!(chunks.call(&mut *store, (12, 4)).unwrap(), (3, 0, 12));
+			assert_eq!(chunks.call(&mut *store, (12, 5)).unwrap(), (2, 2, 10));
+			assert_eq!(chunks.call(&mut *store, (12, 12)).unwrap(), (1, 0, 12));
+			assert_eq!(chunks.call(&mut *store, (5, 12)).unwrap(), (0, 5, 0));
+			assert_eq!(chunks.call(&mut *store, (0, 3)).unwrap(), (0, 0, 0));
+			assert!(chunks.call(&mut *store, (12, 0)).is_err());
+			assert!(chunks.call(&mut *store, (0, 0)).is_err());
+
+			let write = instance
+				.get_typed_func::<u32, (u32, u32)>(&mut *store, "write")
+				.unwrap();
+			assert_eq!(write.call(&mut *store, 3).unwrap(), (105, 0));
+			assert_eq!(write.call(&mut *store, 4).unwrap(), (105, 0));
+			// 12 = 2 * 5 + 2: the rest is indices 10 and 11.
+			assert_eq!(write.call(&mut *store, 5).unwrap(), (105, 7));
+
+			let arrays = instance
+				.get_typed_func::<(), (u32, u32)>(&mut *store, "arrays")
+				.unwrap();
+			assert_eq!(arrays.call(&mut *store, ()).unwrap(), (6, 5));
+
+			let wide_rows = instance
+				.get_typed_func::<(), (u64, u64, i64)>(&mut *store, "wide_rows")
+				.unwrap();
+			assert_eq!(wide_rows.call(&mut *store, ()).unwrap(), (2, 3, 10));
+		});
+	}
+
+	/// Generic code over `Integer` starts from a literal and reads a layout
+	/// from `Sized`, and `%` works on any `PointerSize`.
+	#[test]
+	fn integer_is_sized_and_pointer_size_has_rem() {
+		let source = r#"
+			#[memory_limits{ min_pages: 1 }]
+			memory heap: u32;
+			func sum<M: Memory, T: Integer>(s: M::&[T]) -> T {
+				loop (acc: T = 0, i: M::Size = 0) {
+					if (i == s.len()) { break acc };
+					(acc + s[i], i + 1)
+				}
+			}
+			func rem<S: PointerSize>(a: S, b: S) -> S { a % b }
+			func run() -> (i8, u64, u32, u64) {
+				local bytes: heap::&[i8] = [1, 2, 3];
+				local wides: heap::&[u64] = [10, 20];
+				(sum(bytes), sum(wides), rem::<u32>(17, 5), rem::<u64>(17, 5))
+			}
+			export { run as "run", heap as "heap" }
+		"#;
+		each_policy(source, |store, instance, _| {
+			let run = instance
+				.get_typed_func::<(), (i32, u64, u32, u64)>(&mut *store, "run")
+				.unwrap();
+			assert_eq!(run.call(&mut *store, ()).unwrap(), (6, 30, 2, 2));
 		});
 	}
 

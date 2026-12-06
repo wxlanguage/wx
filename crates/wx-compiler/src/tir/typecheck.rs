@@ -54,8 +54,8 @@ use super::decls::{
 };
 use super::imports::report_private_identifier;
 use super::literals::{
-	ConcreteType, ExactValue, Integer, NotRepresentable, Represented,
-	parse_char_literal, unescape_string_literal,
+	ConcreteTypes, ExactValue, Integer, NotRepresentable, Represented,
+	allows_unary, parse_char_literal, unescape_string_literal,
 };
 use super::members::{TraitImplLookup, TraitMemberSelection};
 use super::numbers::NumberError;
@@ -2741,7 +2741,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		}
 		let concrete_types =
 			self.sema.concrete_types(self.assumption_env, target);
-		if concrete_types.is_empty() {
+		if let ConcreteTypes::Open = concrete_types {
 			let diagnostic = self.context().report_found_mismatch(expr, target);
 			self.sema.diagnostics.push(diagnostic);
 			return self.body.set_ty(expr, TypeIndex::ERROR);
@@ -2753,10 +2753,8 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 	/// representable is decided once values exist (`decide_representable`), as
 	/// a constant's body reads none.
 	fn coerce_constant(&mut self, expr: ExprIdx, target: TypeIndex) {
-		if self
-			.sema
-			.concrete_types(self.assumption_env, target)
-			.is_empty()
+		if let ConcreteTypes::Open =
+			self.sema.concrete_types(self.assumption_env, target)
 		{
 			let diagnostic = self.context().report_found_mismatch(expr, target);
 			self.sema.diagnostics.push(diagnostic);
@@ -2769,12 +2767,12 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 	}
 
 	/// `coerce` against the scalars a literal must be representable as:
-	/// `target`'s own, or every member of every typeset it assumes.
+	/// `target`'s own, or the members common to every typeset it assumes.
 	fn coerce_against(
 		&mut self,
 		expr: ExprIdx,
 		target: TypeIndex,
-		concrete_types: &[ConcreteType],
+		concrete_types: &ConcreteTypes,
 	) {
 		match self.body.kind(expr) {
 			ExprKind::Int(value) => {
@@ -2794,25 +2792,29 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 				}
 			}
 			ExprKind::PrimitiveUnary { op, operand } => {
-				for &concrete in concrete_types {
-					if concrete.allows_unary(op) {
-						continue;
+				let diagnostic = match concrete_types {
+					ConcreteTypes::Target(ty) if !allows_unary(*ty, op) => {
+						Some(self.context().report_found_mismatch(expr, target))
 					}
-					let diagnostic = match concrete {
-						ConcreteType::Member(typeset, member) => {
+					ConcreteTypes::Target(_) => None,
+					ConcreteTypes::Open => {
+						unreachable!("an open target takes no untyped value")
+					}
+					ConcreteTypes::Closed(members) => members
+						.iter()
+						.find(|member| !allows_unary(member.ty.inner, op))
+						.map(|&member| {
 							let at = self.context().source_span(expr);
 							self.sema.report_typeset_member(
 								self.builder.strings,
 								String::from("constant"),
-								typeset,
+								target,
 								member,
 								at,
 							)
-						}
-						ConcreteType::Target(_) => {
-							self.context().report_found_mismatch(expr, target)
-						}
-					};
+						}),
+				};
+				if let Some(diagnostic) = diagnostic {
 					return self.context().reject(expr, diagnostic);
 				}
 				self.coerce(operand, target);
@@ -3532,13 +3534,12 @@ mod tests {
 			match body.kind(expr) {
 				ExprKind::Error => "error".to_string(),
 				ExprKind::Int(value) => value.to_string(),
-				ExprKind::Float(value) => match self.sema.read_float_literal(
-					value,
-					crate::tir::literals::ConcreteType::Target(body.ty(expr)),
-				) {
-					Ok(value) => format!("{value:?}"),
-					_ => self.sema.numbers.decimal_text(value),
-				},
+				ExprKind::Float(value) => {
+					match self.sema.read_float_literal(value, body.ty(expr)) {
+						Ok(value) => format!("{value:?}"),
+						_ => self.sema.numbers.decimal_text(value),
+					}
+				}
 				ExprKind::Char(value) => format!("{value:?}"),
 				ExprKind::String(contents) => {
 					format!("{:?}", self.strings.resolve(contents).unwrap())
@@ -4078,10 +4079,60 @@ mod tests {
 
 	#[test]
 	fn a_local_of_an_untyped_literal_needs_a_type() {
+		// No value of `const_int` exists at runtime, so it is no
+		// `StackValue`, and a local needs a type to hold the literal as.
 		let case = TestCase::new("func f() { local x = 1; }");
 		case.diagnostics()
-			.assert_codes(&[DiagnosticCode::TypeAnnotationRequired]);
+			.assert_codes(&[DiagnosticCode::TraitBoundViolation]);
+		let diagnostic = &case.sema.diagnostics[0];
+		assert_eq!(
+			diagnostic.message,
+			"the trait bound `const_int: StackValue` is not satisfied"
+		);
+		assert_eq!(
+			diagnostic.labels[0].message,
+			"required to hold a value here"
+		);
+		assert_eq!(
+			diagnostic.notes,
+			[
+				"`const_int` is an untyped constant, with no value at runtime; \
+				 give it a type, such as `i32`"
+			]
+		);
 		assert_eq!(case.locals("f"), [("x".into(), "{unknown}".into())]);
+	}
+
+	#[test]
+	fn a_local_of_an_untyped_array_is_suggested_a_typed_pointer() {
+		// The suggested pointer's elements are typed: no value of an untyped
+		// constant exists behind it either.
+		let case = TestCase::new(indoc! {"
+				func f() {
+					local x = [1, 2];
+					local y = [(1.5, 'c')];
+				}
+			"});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::TraitBoundViolation,
+			DiagnosticCode::TraitBoundViolation,
+		]);
+		let notes = case
+			.sema
+			.diagnostics
+			.iter()
+			.map(|diagnostic| diagnostic.notes[0].as_str())
+			.collect::<Vec<_>>();
+		assert_eq!(
+			notes,
+			[
+				"`[const_int; 2]` is an array, which Wasm cannot hold on the \
+				 stack; hold a pointer to it instead: `M::&[i32; 2]`",
+				"`[(const_float, const_char); 1]` is an array, which Wasm cannot \
+				 hold on the stack; hold a pointer to it instead: \
+				 `M::&[(f64, Char); 1]`",
+			]
+		);
 	}
 
 	#[test]
@@ -4165,7 +4216,7 @@ mod tests {
 			.assert_codes(&[DiagnosticCode::TypeMistmatch]);
 		let case = TestCase::new("func f() { local c = 'a'; }");
 		case.diagnostics()
-			.assert_codes(&[DiagnosticCode::TypeAnnotationRequired]);
+			.assert_codes(&[DiagnosticCode::TraitBoundViolation]);
 		let case = TestCase::new("func f() -> Char { 'a' + 1 }");
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::TypeMistmatch,
@@ -4414,7 +4465,7 @@ mod tests {
 				}
 			"});
 		case.diagnostics()
-			.assert_codes(&[DiagnosticCode::TypeAnnotationRequired]);
+			.assert_codes(&[DiagnosticCode::TraitBoundViolation]);
 
 		let case = TestCase::new(indoc! {"
 				func f(n: u32) {
@@ -4502,7 +4553,7 @@ mod tests {
 				}
 			"});
 		case.diagnostics()
-			.assert_codes(&[DiagnosticCode::TypeAnnotationRequired]);
+			.assert_codes(&[DiagnosticCode::TraitBoundViolation]);
 	}
 
 	/// The next state is the whole state: a body that ends in a statement,
@@ -5715,7 +5766,7 @@ mod tests {
 			DiagnosticCode::TypeMistmatch,
 			DiagnosticCode::ArrayRepeatCountNotConst,
 			DiagnosticCode::ArrayRepeatCountNotConst,
-			DiagnosticCode::TypeAnnotationRequired,
+			DiagnosticCode::TraitBoundViolation,
 			DiagnosticCode::TraitBoundViolation,
 		]);
 	}
@@ -5845,7 +5896,7 @@ mod tests {
 			DiagnosticCode::ArraySizeMismatch,
 			DiagnosticCode::TypeMistmatch,
 			DiagnosticCode::TypeMistmatch,
-			DiagnosticCode::TypeAnnotationRequired,
+			DiagnosticCode::TraitBoundViolation,
 			DiagnosticCode::TraitBoundViolation,
 			DiagnosticCode::TraitBoundViolation,
 			DiagnosticCode::TypeMistmatch,
@@ -6109,6 +6160,170 @@ mod tests {
 	}
 
 	#[test]
+	fn an_abstract_constant_is_representable_when_every_members_value_is() {
+		// Every `Integer` is at most 8 bytes, so its size fits `u8` and any
+		// `M::Size` without a bound saying so. `Wide` has a 300-byte member,
+		// which `u8` cannot count; an unbounded `T`'s size is unknown.
+		let case = TestCase::new(indoc! {r#"
+				struct Block(bytes: [u8; 300]);
+				typeset Wide: Sized { u8, Block }
+				func size<T: Integer>() -> u8 { T::SIZE }
+				func size_as<M: Memory, T: Integer>() -> M::Size { T::SIZE }
+				func need<M: Memory, T: Sized where { const SIZE: M::Size }>() {}
+				func at_call<M: Memory, T: Integer>() { need::<M, T>() }
+				func wide<T: Wide>() -> u16 { T::SIZE }
+				func narrow<T: Wide>() -> u8 { T::SIZE }
+				func unbounded<T: Sized>() -> u8 { T::SIZE }
+			"#});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::UnrepresentableConstant,
+			DiagnosticCode::UnrepresentableConstant,
+		]);
+		let labels = case
+			.sema
+			.diagnostics
+			.iter()
+			.map(|diagnostic| {
+				assert_eq!(
+					diagnostic.message,
+					"constant `<T as Sized>::SIZE` cannot be represented as `u8`"
+				);
+				let labels = diagnostic
+					.labels
+					.iter()
+					.map(|label| label.message.as_str())
+					.collect::<Vec<_>>();
+				(labels, diagnostic.notes.len())
+			})
+			.collect::<Vec<_>>();
+		// The member's value is known, so it is named; a bound would narrow
+		// the members a caller may pass.
+		assert_eq!(
+			labels[0],
+			(
+				vec![
+					"its value `300` for `Block` is out of range for `u8`",
+					"`Block` is a member of `Wide` here",
+				],
+				1
+			)
+		);
+		assert_eq!(labels[1], (vec!["its value is not known here"], 1));
+	}
+
+	#[test]
+	fn per_member_values_prove_clauses_at_calls_and_lengths() {
+		// A call's clause and a pointer's length read the members too, and a
+		// member that does not fit is named where the clause is proved.
+		let case = TestCase::new(indoc! {r#"
+				struct Block(bytes: [u8; 300]);
+				typeset Wide: Sized { u8, Block }
+				func need<T: Sized where { const SIZE: u8 }>() {}
+				func fits<T: Integer>() { need::<T>() }
+				func too_wide<T: Wide>() { need::<T>() }
+				func length<M: Memory, T: Integer>(p: M::&[u8; T::SIZE]) {}
+			"#});
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::UnrepresentableConstant]);
+		let labels = case.sema.diagnostics[0]
+			.labels
+			.iter()
+			.map(|label| label.message.as_str())
+			.collect::<Vec<_>>();
+		assert!(
+			labels.contains(
+				&"its value `300` for `Block` is out of range for `u8`"
+			),
+			"{labels:?}"
+		);
+	}
+
+	#[test]
+	fn a_written_bound_narrows_a_typesets_members() {
+		// `Block`'s size does not fit `u8`, but the bound excludes it: the
+		// body, a call that needs the bound, and a length all rely on it, and
+		// only a call with `Block` is rejected.
+		let case = TestCase::new(indoc! {r#"
+				struct Block(bytes: [u8; 300]);
+				typeset Wide: Sized { u8, Block }
+				func narrow<T: Wide where { const SIZE: u8 }>() -> u8 { T::SIZE }
+				func need<T: Sized where { const SIZE: u8 }>() {}
+				func pass<T: Wide where { const SIZE: u8 }>() { need::<T>() }
+				func length<T: Wide where { const SIZE: u8 }>(
+					p: heap::&[u8; T::SIZE],
+				) {}
+				#[memory_limits{ min_pages: 1 }]
+				memory heap: u32;
+				func small() -> u8 { narrow::<u8>() }
+				func too_wide() -> u8 { narrow::<Block>() }
+			"#});
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::UnrepresentableConstant]);
+		let diagnostic = &case.sema.diagnostics[0];
+		assert_eq!(
+			diagnostic.message,
+			"constant `<Block as Sized>::SIZE` cannot be represented as `u8`"
+		);
+	}
+
+	#[test]
+	fn several_typeset_bounds_are_their_shared_members() {
+		// `T: Integer + Wide` is only `u8`: its size fits `u8`, and `0` and
+		// `255` fit it, though `Block` and `u64` do not. `256` does not fit
+		// `u8`.
+		let case = TestCase::new(indoc! {r#"
+				struct Block(bytes: [u8; 300]);
+				typeset Wide: Sized { u8, Block }
+				func size<T: Integer + Wide>() -> u8 { T::SIZE }
+				func zero<T: Integer + Wide>() -> T { 0 }
+				func max<T: Integer + Wide>() -> T { 255 }
+				func over<T: Integer + Wide>() -> T { 256 }
+			"#});
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::TypesetBoundViolation]);
+		let over = &case.sema.diagnostics[0];
+		assert_eq!(
+			over.message,
+			"constant `256` is not representable by every type `T` may be"
+		);
+		let labels = over
+			.labels
+			.iter()
+			.map(|label| label.message.as_str())
+			.collect::<Vec<_>>();
+		assert_eq!(
+			labels,
+			[
+				"cannot be represented as `u8`",
+				"`u8` is a member of `Integer` here"
+			]
+		);
+	}
+
+	#[test]
+	fn a_bound_no_type_satisfies_holds_for_every_value() {
+		// Typesets sharing no member, or an empty one, leave no type `T` may
+		// be: what holds for each of them holds, so the bodies check, and
+		// only a call, which no type satisfies, is rejected. An unbounded `T`
+		// is open, and nothing is known of it.
+		let case = TestCase::new(indoc! {r#"
+				typeset Unsigned: StackValue + Sized { u8, u64 }
+				typeset Signed: StackValue + Sized { i8, i16 }
+				typeset Empty: StackValue + Sized {}
+				func disjoint_literal<T: Unsigned + Signed>() -> T { -300 }
+				func disjoint_size<T: Unsigned + Signed>() -> u8 { T::SIZE }
+				func empty_literal<T: Empty>() -> T { 1.5 }
+				func empty_size<T: Empty>() -> u8 { T::SIZE }
+				func open<T: StackValue>() -> T { 0 }
+				func call() -> u8 { disjoint_size::<u8>() }
+			"#});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::TypeMistmatch,
+			DiagnosticCode::TraitBoundViolation,
+		]);
+	}
+
+	#[test]
 	fn representability_is_inherited_from_a_supertraits_bound() {
 		let case = TestCase::new(indoc! {r#"
 				trait Small: Array where { const LEN: u8 } {}
@@ -6192,7 +6407,6 @@ mod tests {
 			}
 		"#};
 		let case = TestCase::new(source);
-		case.diagnostics().print();
 		let at: Vec<&str> = case
 			.sema
 			.diagnostics
@@ -6200,6 +6414,7 @@ mod tests {
 			.filter(|diagnostic| {
 				diagnostic.code.as_deref()
 					== Some(DiagnosticCode::TraitBoundViolation.code())
+					&& diagnostic.message.ends_with(": Show` is not satisfied")
 			})
 			.map(|diagnostic| &source[diagnostic.labels[0].range.clone()])
 			.collect();
@@ -8369,7 +8584,6 @@ mod tests {
 		// The constants are the values 0 and 8; the others are too many to
 		// name, so the struct's arm is a catch-all.
 		case.diagnostics().assert_error_saying("pattern `Errno(_)`");
-		case.diagnostics().print();
 
 		// A constant is a pattern only for a type with `Eq`.
 		let case = TestCase::new(&format!(
@@ -9405,11 +9619,11 @@ mod tests {
 			"});
 		let diagnostics = case.diagnostics();
 		diagnostics.assert_codes(&[
-			DiagnosticCode::NotStackValue,
+			DiagnosticCode::TraitBoundViolation,
 			DiagnosticCode::TraitBoundViolation,
 		]);
 		diagnostics.assert_error_saying(
-			"`Message` cannot be held by value, since it holds `[u8]`",
+			"the trait bound `Message: StackValue` is not satisfied",
 		);
 	}
 
@@ -9442,7 +9656,6 @@ mod tests {
 				func held<M: Memory, S: Slice>(a: Needs<M::&S>, b: Needs<(M::*S, u8)>) {}
 				func not_thin<M: Memory, S: Slice>(p: M::&S) -> M::Size { transmute(p) }
 			"});
-		case.diagnostics().print();
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::AssocTypeEqualityMismatch]);
 	}
@@ -9537,24 +9750,25 @@ mod tests {
 				func n() -> S { trap() }
 			"});
 		case.diagnostics().assert_codes(&[
-			DiagnosticCode::NotStackValue,
-			DiagnosticCode::NotStackValue,
-			DiagnosticCode::NotStackValue,
-			DiagnosticCode::NotStackValue,
-			DiagnosticCode::NotStackValue,
-			DiagnosticCode::NotStackValue,
-			DiagnosticCode::NotStackValue,
-			DiagnosticCode::NotStackValue,
-			DiagnosticCode::NotStackValue,
+			DiagnosticCode::TraitBoundViolation,
+			DiagnosticCode::TraitBoundViolation,
+			DiagnosticCode::TraitBoundViolation,
+			DiagnosticCode::TraitBoundViolation,
+			DiagnosticCode::TraitBoundViolation,
+			DiagnosticCode::TraitBoundViolation,
+			DiagnosticCode::TraitBoundViolation,
+			DiagnosticCode::TraitBoundViolation,
+			DiagnosticCode::TraitBoundViolation,
 		]);
 		case.diagnostics().assert_error_saying(
-			"`[u8]` is a slice, which only a pointer holds, as `M::&[u8]`",
+			"`[u8]` is a slice, which Wasm cannot hold on the stack; hold a \
+			 pointer to it instead: `M::&[u8]`",
 		);
 		case.diagnostics().assert_error_saying(
-			"`T` is not known to be a `StackValue`: require `T: StackValue`",
+			"`T` is not known to be a `StackValue`; require `T: StackValue`",
 		);
 		case.diagnostics().assert_error_saying(
-			"`S` cannot be held by value, since it holds `[u8; 4]`",
+			"the trait bound `S: StackValue` is not satisfied",
 		);
 	}
 
@@ -9631,7 +9845,7 @@ mod tests {
 			"});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::TraitBoundViolation,
-			DiagnosticCode::NotStackValue,
+			DiagnosticCode::TraitBoundViolation,
 		]);
 	}
 
@@ -9670,8 +9884,8 @@ mod tests {
 			DiagnosticCode::ArraySizeMismatch,
 			DiagnosticCode::TypeMistmatch,
 			DiagnosticCode::TypeMistmatch,
-			DiagnosticCode::TypeAnnotationRequired,
-			DiagnosticCode::TypeAnnotationRequired,
+			DiagnosticCode::TraitBoundViolation,
+			DiagnosticCode::TraitBoundViolation,
 			DiagnosticCode::TraitBoundViolation,
 		]);
 		case.diagnostics().assert_error_saying(
@@ -10282,6 +10496,20 @@ mod tests {
 			DiagnosticCode::TraitBoundViolation,
 			DiagnosticCode::TraitBoundViolation,
 		]);
+		let funcref = &case.sema.diagnostics[0];
+		assert_eq!(
+			funcref.message,
+			"the trait bound `funcref: Sized` is not satisfied"
+		);
+		assert_eq!(
+			funcref.labels[0].message,
+			"required to access it in linear memory"
+		);
+		assert_eq!(funcref.notes, ["`funcref` has no size in linear memory"]);
+		assert_eq!(
+			case.sema.diagnostics[2].notes,
+			["`T` is not known to be `Sized`; require `T: Sized`"]
+		);
 	}
 
 	#[test]

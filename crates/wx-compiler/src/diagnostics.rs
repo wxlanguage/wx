@@ -216,7 +216,6 @@ define_diagnostic_codes! {
 		ImplStricterThanTrait => "E2095",
 		CannotIndex => "E2096",
 		MisplacedLiteralKind => "E2097",
-		NotStackValue => "E2098",
 		MisplacedSelfBound => "E2099",
 		UnassumableEquality => "E2100",
 		UnrepresentableConstant => "E2101",

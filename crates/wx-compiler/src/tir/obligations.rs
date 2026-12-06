@@ -21,7 +21,7 @@ use super::clauses::{AssumptionEnvIdx, PublishedClauses};
 use super::decls::{AliasIdx, BindingKey, ConstIdx, TraitIdx};
 use super::eval::{EvaluatedConst, ResolvedConstant};
 use super::literals::{
-	ExactValue, NotRepresentable, Represented, UntypedValue,
+	ExactValue, MemberValues, NotRepresentable, Represented, UntypedValue,
 };
 use super::members::report_type_does_not_implement_trait;
 use super::signatures::Semantics;
@@ -603,60 +603,92 @@ impl Semantics {
 		else {
 			return Err(SolverError::Poisoned);
 		};
-		self.diagnostics.push(
-			self.not_stack_value_diagnostic(strings, ty, part, reference),
-		);
+		let diagnostic =
+			self.not_stack_value_diagnostic(strings, ty, part, reference);
+		self.diagnostics.push(diagnostic);
 		Err(SolverError::Poisoned)
 	}
 
-	/// `ty`, held by value at `reference`, is no `StackValue` because of
-	/// `part` (`explain_non_stack_value`).
-	pub(super) fn not_stack_value_diagnostic(
-		&self,
+	/// E2046: `ty`, held by value at `reference`, is no `StackValue` because
+	/// of `part` (`explain_non_stack_value`). The message states the bound,
+	/// the label what requires it, and the note what `part` is and the fix.
+	fn not_stack_value_diagnostic(
+		&mut self,
 		strings: &StringInterner,
 		ty: TypeIndex,
 		part: TypeIndex,
 		reference: SourceSpan,
 	) -> Diagnostic<FileId> {
+		let typed = self.typed_example(part);
 		let formatter = self.type_formatter(strings);
-		let (found, part_name) =
-			(formatter.display_type(ty), formatter.display_type(part));
-		let (label, note) = match self.types.resolve(part) {
+		let (found, part_name, typed) = (
+			formatter.display_type(ty),
+			formatter.display_type(part),
+			formatter.display_type(typed),
+		);
+		let (what, fix) = match self.types.resolve(part) {
 			Type::Slice { .. } => (
-				"a slice",
-				format!(
-					"`{part_name}` is a slice, which only a pointer holds, as \
-					 `M::&{part_name}`"
-				),
+				"a slice, which Wasm cannot hold on the stack",
+				format!("hold a pointer to it instead: `M::&{typed}`"),
 			),
 			Type::Array { .. } => (
-				"an array",
-				format!(
-					"`{part_name}` is an array, which only a pointer holds, \
-					 as `M::&{part_name}`"
-				),
+				"an array, which Wasm cannot hold on the stack",
+				format!("hold a pointer to it instead: `M::&{typed}`"),
+			),
+			Type::ConstInt | Type::ConstFloat | Type::ConstChar => (
+				"an untyped constant, with no value at runtime",
+				format!("give it a type, such as `{typed}`"),
 			),
 			_ => (
-				"not a `StackValue`",
-				format!(
-					"`{part_name}` is not known to be a `StackValue`: \
-					 require `{part_name}: StackValue`"
-				),
+				"not known to be a `StackValue`",
+				format!("require `{part_name}: StackValue`"),
 			),
 		};
-		let message = if part == ty {
-			format!("`{found}` cannot be held by value")
+		let note = if part == ty {
+			format!("`{part_name}` is {what}; {fix}")
 		} else {
-			format!(
-				"`{found}` cannot be held by value, since it holds \
-				 `{part_name}`"
-			)
+			format!("`{found}` holds `{part_name}`, {what}; {fix}")
 		};
 		Diagnostic::error()
-			.with_code(DiagnosticCode::NotStackValue.code())
-			.with_message(message)
-			.with_label(reference.primary_label().with_message(label))
+			.with_code(DiagnosticCode::TraitBoundViolation.code())
+			.with_message(format!(
+				"the trait bound `{found}: StackValue` is not satisfied"
+			))
+			.with_label(
+				reference
+					.primary_label()
+					.with_message("required to hold a value here"),
+			)
 			.with_note(note)
+	}
+
+	/// `ty` with a type for each untyped constant's kind in it, `i32`, `f64`
+	/// or `Char`: what a suggestion writes for data of untyped constants.
+	fn typed_example(&mut self, ty: TypeIndex) -> TypeIndex {
+		if !self.types.has_const_kind(ty) {
+			return ty;
+		}
+		match *self.types.resolve(ty) {
+			Type::ConstInt => TypeIndex::I32,
+			Type::ConstFloat => TypeIndex::F64,
+			Type::ConstChar => TypeIndex::CHAR,
+			Type::Array { of, length } => {
+				let of = self.typed_example(of);
+				self.types.intern(Type::Array { of, length })
+			}
+			Type::Slice { of } => {
+				let of = self.typed_example(of);
+				self.types.intern(Type::Slice { of })
+			}
+			Type::Tuple { elements } => {
+				let mut elements = self.types.list(elements).to_vec();
+				for element in &mut elements {
+					*element = self.typed_example(*element);
+				}
+				self.types.intern_tuple(&elements)
+			}
+			_ => ty,
+		}
 	}
 
 	/// The array `length` is a non-negative integer `size` holds
@@ -725,22 +757,27 @@ impl Semantics {
 					.push(self.report_mismatch(strings, reference, size, ty));
 				Err(SolverError::Poisoned)
 			}
-			NamedLength::Assumed { subject, constant } => {
-				if self.assumed_representable(
+			NamedLength::Abstract {
+				subject,
+				constant,
+				members,
+			} => {
+				let Some(rejected) = self.abstract_constant_rejection(
 					strings,
 					assumption_context,
-					subject,
-					constant,
+					(subject, constant),
+					members,
 					size,
-				)? {
+				)?
+				else {
 					return Ok(());
-				}
+				};
 				let diagnostic = self.report_unrepresentable_constant(
 					strings,
 					reference,
 					(subject, constant),
 					size,
-					None,
+					rejected,
 					None,
 				);
 				self.diagnostics.push(diagnostic);
@@ -885,9 +922,10 @@ impl Semantics {
 					&args,
 				)? {
 					UntypedValue::Known(value) => NamedLength::Known(value),
-					UntypedValue::Abstract => NamedLength::Assumed {
+					UntypedValue::Abstract(members) => NamedLength::Abstract {
 						subject: args[0],
 						constant,
+						members,
 					},
 					UntypedValue::KnownFloat(_) => {
 						NamedLength::NotInteger(TypeIndex::CONST_FLOAT)
@@ -1060,11 +1098,13 @@ enum NamedLength {
 	/// A typed constant or a constant parameter, of this integer type: any of
 	/// its values.
 	Range(TypeIndex),
-	/// An untyped trait constant over a `Self` not known here: only a
-	/// representability clause says what it fits.
-	Assumed {
+	/// An untyped trait constant over a `Self` not known here: a
+	/// representability clause, or its value for each typeset member that
+	/// `Self` may be, says what it fits.
+	Abstract {
 		subject: TypeIndex,
 		constant: ConstIdx,
+		members: MemberValues,
 	},
 	/// Not an integer: no length.
 	NotInteger(TypeIndex),

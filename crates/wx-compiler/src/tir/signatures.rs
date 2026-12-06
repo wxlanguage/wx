@@ -7780,12 +7780,8 @@ pub(super) mod tests {
 					ExprKind::Error => "error".to_string(),
 					ExprKind::Int(value) => value.to_string(),
 					ExprKind::Float(value) => {
-						match case.sema.read_float_literal(
-							value,
-							crate::tir::literals::ConcreteType::Target(
-								body.ty(expr),
-							),
-						) {
+						match case.sema.read_float_literal(value, body.ty(expr))
+						{
 							Ok(value) => format!("{value:?}"),
 							_ => case.sema.numbers.decimal_text(value),
 						}

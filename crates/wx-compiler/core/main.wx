@@ -14,7 +14,13 @@ pub use intrinsics::{
 
 /// Pointers and the functions over them, reached as `ptr::address(p)`.
 pub mod ptr;
-use ptr::{RawPtr, slice_from_parts, slice_from_parts_mut};
+use ptr::{
+    RawPtr,
+    address,
+    from_raw_parts,
+    slice_from_parts,
+    slice_from_parts_mut,
+};
 
 /// UTF-8 text.
 pub mod string;
@@ -410,6 +416,100 @@ pub trait Slice {
         if (start > self.len() || length > self.len() - start) { trap() };
         local ptr = RawPtr::from_ptr(self.as_mut()).add(start);
         slice_from_parts_mut(ptr.as_ptr(), length)
+    }
+
+    /// Sets every value of `self` to `value`.
+    #[inline]
+    func fill<
+        Self: Slice where { Value: StackValue + Sized },
+        M: Memory,
+    >(self: M::*Self, value: Self::Value) {
+        loop (i: M::Size = 0) {
+            if (i == self.len()) { break };
+            self[i] = value;
+            continue i + 1;
+        }
+    }
+
+    /// Copies `src` over `self`, one `memory.copy`. Traps unless they are
+    /// equally long. `src` may overlap `self`, or be in another memory with
+    /// the same `Size`.
+    #[inline]
+    func copy_from<
+        Self: Slice where { Value: Sized where { const SIZE: M::Size } },
+        M: Memory,
+        Src: Memory where { Size = M::Size },
+    >(self: M::*Self, src: Src::&[Self::Value]) {
+        if (self.len() != src.len()) { trap() };
+        memory_copy(
+            RawPtr::<M, u8>::from_addr(address(self)).as_ptr(),
+            RawPtr::<Src, u8>::from_addr(address(src)).as_ref(),
+            self.len() * <Self::Value as Sized>::SIZE,
+        );
+    }
+
+    /// `self` as consecutive chunks of `len` values, and the values left
+    /// over at its end, fewer than `len`. Traps if `len` is zero.
+    #[inline]
+    func as_chunks<
+        Self: Slice where { Value: Sized where { const SIZE: M::Size } },
+        M: Memory,
+    >(self: M::&Self, len: M::Size) -> (
+        M::&[[Self::Value]],
+        M::&[Self::Value],
+    ) {
+        if (len == 0) { trap() };
+        local count = self.len() / len;
+        local chunked = count * len;
+        (
+            from_raw_parts(address(self), (count, len)),
+            self.subslice(chunked, self.len() - chunked),
+        )
+    }
+
+    /// The exclusive `as_chunks`.
+    #[inline]
+    func as_chunks_mut<
+        Self: Slice where { Value: Sized where { const SIZE: M::Size } },
+        M: Memory,
+    >(self: M::*Self, len: M::Size) -> (
+        M::*[[Self::Value]],
+        M::*[Self::Value],
+    ) {
+        if (len == 0) { trap() };
+        local count = self.len() / len;
+        local chunked = count * len;
+        (
+            from_raw_parts(address(self), (count, len)),
+            self.subslice_mut(chunked, self.len() - chunked),
+        )
+    }
+
+    /// The rows of `self`, a slice of slices or of arrays, as one slice,
+    /// row after row.
+    #[inline]
+    func as_flattened<
+        Self: Slice where { Value: Slice where { Value: Sized } },
+        M: Memory,
+    >(self: M::&Self) -> M::&[<Self::Value as Slice>::Value] {
+        local cols = if (self.len() == 0) { 0 } else { self[0].&.len() };
+        slice_from_parts(
+            RawPtr::from_addr(address(self)).as_ref(),
+            self.len() * cols,
+        )
+    }
+
+    /// The exclusive `as_flattened`.
+    #[inline]
+    func as_flattened_mut<
+        Self: Slice where { Value: Slice where { Value: Sized } },
+        M: Memory,
+    >(self: M::*Self) -> M::*[<Self::Value as Slice>::Value] {
+        local cols = if (self.len() == 0) { 0 } else { self[0].&.len() };
+        slice_from_parts_mut(
+            RawPtr::from_addr(address(self)).as_ptr(),
+            self.len() * cols,
+        )
     }
 }
 
@@ -1888,7 +1988,8 @@ pub typeset Integer:
     + PartialEq
     + Eq
     + PartialOrd
-    + Ord { u8, i8, u16, i16, u32, i32, u64, i64 }
+    + Ord
+    + Sized { u8, i8, u16, i16, u32, i32, u64, i64 }
 
 pub trait UnsignedInt: StackValue {
     type Signed: SignedInt where { Unsigned = Self };
@@ -1935,6 +2036,7 @@ pub typeset PointerSize:
     + Sub
     + Mul
     + Div
+    + Rem
     + BitAnd
     + BitNot
     + PartialEq

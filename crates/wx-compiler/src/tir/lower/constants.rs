@@ -16,7 +16,6 @@ use crate::tir::eval::{
 	ConstScalar, EvaluatedConst, ResolvedConstant, Unevaluable, Val,
 	const_param_scalar,
 };
-use crate::tir::literals::ConcreteType;
 use crate::tir::types::{GenericArgs, Type, TypeIndex};
 use crate::vfs::FileId;
 
@@ -125,7 +124,7 @@ impl Lowerer<'_> {
 				};
 				let value = self
 					.sema
-					.read_float_literal(literal, ConcreteType::Target(target))
+					.read_float_literal(literal, target)
 					.ok()
 					.ok_or(())?;
 				let scalar = match ty {

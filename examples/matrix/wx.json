@@ -1,0 +1,4 @@
+{
+    "entry": "main.wx",
+    "dependencies": { "alloc": { "type": "local", "path": "../alloc" } }
+}

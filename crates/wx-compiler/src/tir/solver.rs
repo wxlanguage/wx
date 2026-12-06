@@ -31,7 +31,7 @@ use super::eval::{
 use super::finiteness::{FiniteType, Finiteness};
 use super::impls::ImplTarget;
 use super::layout::Layouts;
-use super::literals::UntypedValue;
+use super::literals::{RejectedValue, UntypedValue};
 use super::members::{TraitImplLookup, TraitMemberSelection};
 use super::signatures::Semantics;
 use super::types::{
@@ -123,15 +123,14 @@ pub(super) enum UnsatisfiedClause {
 		source: SourceClauseId,
 	},
 	/// `subject`'s value of the trait constant `constant` is not representable
-	/// as `ty`, which the entry `source` requires: `value` is it, or `None`
-	/// when `subject` is abstract and no representability clause in scope says
-	/// so.
+	/// as `ty`, which the entry `source` requires; `value` is what is known of
+	/// it.
 	Representable {
 		written: TypeIndex,
 		subject: TypeIndex,
 		constant: ConstIdx,
 		ty: TypeIndex,
-		value: Option<i128>,
+		value: RejectedValue,
 		source: BindingRef,
 	},
 	/// The projection the equality `source` names has another value.
@@ -2261,11 +2260,12 @@ impl Semantics {
 					return Ok(Some(ty.ty()));
 				}
 			}
+			// No value of an untyped constant's type exists at runtime.
+			Type::ConstInt | Type::ConstFloat | Type::ConstChar => {
+				return Ok(Some(ty.ty()));
+			}
 			Type::Error
 			| Type::Infer
-			| Type::ConstInt
-			| Type::ConstFloat
-			| Type::ConstChar
 			| Type::Value { .. }
 			| Type::ConstRef { .. } => return Err(SolverError::Poisoned),
 			_ => {}
@@ -3487,7 +3487,7 @@ impl Semantics {
 							) {
 								continue;
 							}
-							Some(value)
+							RejectedValue::Known(value)
 						}
 						UntypedValue::KnownFloat(value) => {
 							if self.float_representable(
@@ -3497,19 +3497,19 @@ impl Semantics {
 							) {
 								continue;
 							}
-							None
+							RejectedValue::Unknown
 						}
-						UntypedValue::Abstract => {
-							if self.assumed_representable(
+						UntypedValue::Abstract(members) => {
+							match self.abstract_constant_rejection(
 								strings,
 								assumption_context,
-								subject,
-								constant,
+								(subject, constant),
+								members,
 								ty,
 							)? {
-								continue;
+								None => continue,
+								Some(rejected) => rejected,
 							}
-							None
 						}
 						// Reported where the constant fails.
 						UntypedValue::Failed => continue,
