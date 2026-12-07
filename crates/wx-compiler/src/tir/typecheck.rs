@@ -10317,12 +10317,15 @@ mod tests {
 				struct Is<P: ptr::Pointer where { Metadata = X }, X: StackValue>();
 				func concrete(
 					a: Is<heap::&u8, ()>,
-					b: Is<heap::&[u8], u32>,
+					b: Is<heap::&[u8], (u32, ())>,
 					c: Is<heap::*[u8; 4], ()>,
-					d: Is<heap::&[[u16]], (u32, u32)>,
+					d: Is<heap::&[[u16]], (u32, (u32, ()))>,
 					e: Is<heap::&heap::&[u8], ()>,
 				) {}
-				func abstract_memory<M: Memory>(a: Is<M::&[u8], M::Size>, b: Is<M::*u8, ()>) {}
+				func abstract_memory<M: Memory>(a: Is<M::&[u8], (M::Size, ())>, b: Is<M::*u8, ()>) {}
+				func any_element<M: Memory, T>(
+					a: Is<M::&[T], (M::Size, <M::&T as ptr::Pointer>::Metadata)>,
+				) {}
 				func thin<M: Memory, T: Sized, A: Array + Sized>(
 					a: Is<M::&T, ()>,
 					b: Is<M::*A, ()>,
@@ -10344,7 +10347,8 @@ mod tests {
 	}
 
 	/// One part per field in declaration order, `()` for a sized one; a
-	/// pointer whose parts are all `()` is thin.
+	/// pointer whose parts are all `()` is thin. A slice pairs its length
+	/// with its element's metadata, `()` included.
 	#[test]
 	fn a_pointer_to_a_struct_carries_its_fields_metadata() {
 		let case = TestCase::new(indoc! {"
@@ -10356,17 +10360,17 @@ mod tests {
 				struct Doc(title: String, body: Message);
 				struct Point(x: u32, y: u32);
 				func concrete(
-					a: Is<heap::&String, u32>,
-					b: Is<heap::&Message, ((), u32, u32)>,
-					c: Is<heap::&Image, ((u32, u32), u32)>,
-					d: Is<heap::&Doc, (u32, ((), u32, u32))>,
+					a: Is<heap::&String, (u32, ())>,
+					b: Is<heap::&Message, ((), (u32, ()), (u32, ()))>,
+					c: Is<heap::&Image, ((u32, (u32, ())), (u32, ()))>,
+					d: Is<heap::&Doc, ((u32, ()), ((), (u32, ()), (u32, ())))>,
 					e: Is<heap::&Point, ()>,
-					f: Is<heap::&(u32, [u8]), ((), u32)>,
-					g: Is<heap::&[String; 3], u32>,
-					h: Is<heap::&[Point], u32>,
+					f: Is<heap::&(u32, [u8]), ((), (u32, ()))>,
+					g: Is<heap::&[String; 3], (u32, ())>,
+					h: Is<heap::&[Point], (u32, ())>,
 				) {}
 				func abstract_memory<M: Memory>(
-					a: Is<M::&Message, ((), M::Size, M::Size)>,
+					a: Is<M::&Message, ((), (M::Size, ()), (M::Size, ()))>,
 				) {}
 			"});
 		case.diagnostics().assert_none();
@@ -10383,10 +10387,10 @@ mod tests {
 				struct Tagged<T>(value: T, name: [u8]);
 				struct Wrap<T>(value: T);
 				func sized<M: Memory, T: Sized>(
-					a: Is<M::&Tagged<T>, ((), M::Size)>,
+					a: Is<M::&Tagged<T>, ((), (M::Size, ()))>,
 					b: Is<M::&Wrap<T>, ()>,
 				) {}
-				func substituted(a: Is<heap::&Tagged<[u8]>, (u32, u32)>) {}
+				func substituted(a: Is<heap::&Tagged<[u8]>, ((u32, ()), (u32, ()))>) {}
 				func unknown<M: Memory, T>(x: <M::&Wrap<T> as ptr::Pointer>::Metadata) -> () {
 					x
 				}
@@ -10457,15 +10461,27 @@ mod tests {
 		let case = TestCase::new(indoc! {"
 				memory heap: u32;
 				func slice(address: u32, len: u32) -> heap::&[u8] {
-					ptr::from_raw_parts(address, len)
+					ptr::from_raw_parts(address, (len, ()))
 				}
 				func value(address: u32) -> heap::*u64 { ptr::from_raw_parts(address, ()) }
-				func len(s: heap::&[u8]) -> u32 { ptr::metadata(s) }
+				func len(s: heap::&[u8]) -> u32 {
+					local (len, _) = ptr::metadata(s);
+					len
+				}
 				func start(s: heap::&[u8]) -> u32 { ptr::address(s) }
 				func generic_address<M: Memory, T>(p: M::*T) -> M::Size { ptr::address(p) }
 				func thin(p: heap::*[u8; 4]) -> () { ptr::metadata(p) }
-				func generic_len<M: Memory, T: Sized>(s: M::&[T]) -> M::Size {
-					ptr::metadata(s)
+				func generic_len<M: Memory, T>(s: M::&[T]) -> M::Size {
+					local (len, _) = ptr::metadata(s);
+					len
+				}
+				func grid(at: u32, rows: u32, cols: u32) -> heap::&[[u8]] {
+					ptr::from_flat_parts(at, (rows, cols))
+				}
+				func shape(g: heap::&[[u8]]) -> (u32, u32) { ptr::flat_metadata(g) }
+				func generic_flat<M: Memory, T>(s: M::&[T]) -> M::Size {
+					local (len, _) = ptr::flat_metadata(s);
+					len
 				}
 				func rebuild<P: ptr::Pointer>(p: P, at: <P::Memory as Memory>::Size) -> P {
 					ptr::from_raw_parts::<P>(at, ptr::metadata(p))
@@ -10474,8 +10490,13 @@ mod tests {
 				func passed<P: ptr::Pointer>(p: P) -> P { transmute(p) }
 				func no_length(address: u32) -> heap::&[u8] { ptr::from_raw_parts(address, ()) }
 			"});
-		case.diagnostics()
-			.assert_codes(&[DiagnosticCode::TypeMistmatch]);
+		// A generic element's metadata has no flat form yet: whether it is
+		// `()` decides what flattening drops. The structured one has its
+		// length first.
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::TypeMistmatch,
+			DiagnosticCode::TypeMistmatch,
+		]);
 	}
 
 	/// The message states the equality with the use's arguments; the label

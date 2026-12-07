@@ -507,9 +507,8 @@ impl Lowerer<'_> {
 
 	/// A call of a function the compiler supplies, `callee` the
 	/// declaration's instance (`[Self, M]` for `Slice`'s), on the value of
-	/// `receiver`, evaluated once: `len` is the sequence's length and
-	/// `as_ref` and `as_mut` its address, as `sequence_length` and
-	/// `sequence_base` read them.
+	/// `receiver`, evaluated once: `len` is the sequence's length, as
+	/// `sequence_length` reads it.
 	pub(super) fn lower_supplied(
 		&mut self,
 		body: &Body,
@@ -521,11 +520,7 @@ impl Lowerer<'_> {
 	) -> Result<mir::ExprId, ()> {
 		let (file_id, span) = (state.file_id, body.span(expr));
 		let intrinsics = &self.sema.decls.intrinsics;
-		let function = Some(callee.function);
-		let is_len = function == intrinsics.slice_len;
-		let is_base = function == intrinsics.slice_as_ref
-			|| function == intrinsics.slice_as_mut;
-		if !is_len && !is_base {
+		if intrinsics.slice_len != Some(callee.function) {
 			self.unsupported(
 				file_id,
 				span,
@@ -540,15 +535,11 @@ impl Lowerer<'_> {
 			return Ok(pointer);
 		}
 		let (set, locals) = self.temporary(state, pointer);
-		let value = if is_len {
-			let metadata = LocalRun {
-				start: locals.start + 1,
-				len: locals.len - 1,
-			};
-			self.sequence_length(state, metadata, sequence_ty, ty)
-		} else {
-			self.sequence_base(state, locals)
+		let metadata = LocalRun {
+			start: locals.start + 1,
+			len: locals.len - 1,
 		};
+		let value = self.sequence_length(state, metadata, sequence_ty, ty);
 		#[cfg(debug_assertions)]
 		debug_assert_eq!(state.ty(value), ty);
 		Ok(self.sequence(state, vec![set], value))

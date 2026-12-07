@@ -214,8 +214,3 @@ export {
     shortest,
     smallest,
 }
-
-func test() -> i32 {
-    local x = 1;
-    x
-}

@@ -2775,7 +2775,9 @@ impl Semantics {
 	}
 
 	/// The builtin reduction, called with a metadata projection on the solver
-	/// stack. A slice adds its length to its element's metadata, an array
+	/// stack. A slice pairs its length with its element's metadata, `()`
+	/// included, so the length is the first part whatever the element: an
+	/// element not known yet keeps its metadata as a projection. An array
 	/// carries its element's, and a struct or tuple the tuple of its fields';
 	/// an abstract pointee is thin only when assumed `Sized`.
 	fn compute_pointer_metadata(
@@ -2798,21 +2800,15 @@ impl Semantics {
 		)?;
 		match *self.types.resolve(pointee) {
 			Type::Slice { of } => {
-				let Some(element) = self.part_metadata(
+				let projection = self.pointer_metadata_projection(of, memory);
+				let element = self.normalize(
 					strings,
 					assumption_context,
-					of,
-					memory,
+					projection,
+					NormalizationDepth::Deep,
 					facts,
-				)?
-				else {
-					return Ok(None);
-				};
-				Ok(Some(if element == TypeIndex::UNIT {
-					size
-				} else {
-					self.types.intern_tuple(&[size, element])
-				}))
+				)?;
+				Ok(Some(self.types.intern_tuple(&[size, element])))
 			}
 			// Every element shares the one metadata, as a slice's do.
 			Type::Array { of, .. } => self.part_metadata(

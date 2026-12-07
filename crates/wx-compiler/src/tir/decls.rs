@@ -1320,11 +1320,9 @@ pub struct IntrinsicDefs {
 	pub array: Option<TraitIdx>,
 	/// `Slice`'s declaration of `Value`: a slice's or an array's element.
 	pub slice_value: Option<AliasIdx>,
-	/// `Slice`'s bodiless `len`, `as_ref` and `as_mut`, which lowering supplies
-	/// from the receiver's type. Its other functions, and `Array`'s, have bodies.
+	/// `Slice`'s bodiless `len`, which lowering supplies from the receiver's
+	/// type. Its other functions, and `Array`'s, have bodies.
 	pub slice_len: Option<FunctionIdx>,
-	pub slice_as_ref: Option<FunctionIdx>,
-	pub slice_as_mut: Option<FunctionIdx>,
 	/// `Array`'s declaration of `LEN`: an array's length.
 	pub array_len: Option<ConstIdx>,
 	/// `Memory`'s declaration of `DATA_END`: where a memory's static data
@@ -1347,8 +1345,8 @@ impl IntrinsicDefs {
 	/// Whether the compiler supplies `function`, a member of `trait_index`
 	/// for a type that trait is implemented for structurally: `Call` of a
 	/// function reference, `PartialEq`'s `eq` and `ne` of a structurally
-	/// equal type, and `Slice`'s bodiless `len`, `as_ref` and `as_mut`. Any
-	/// other member of such a trait is its default body.
+	/// equal type, and `Slice`'s bodiless `len`. Any other member of such a
+	/// trait is its default body.
 	pub fn supplies(
 		&self,
 		trait_index: TraitIdx,
@@ -1356,8 +1354,7 @@ impl IntrinsicDefs {
 	) -> bool {
 		self.call == Some(trait_index)
 			|| self.partial_eq == Some(trait_index)
-			|| [self.slice_len, self.slice_as_ref, self.slice_as_mut]
-				.contains(&Some(function))
+			|| self.slice_len == Some(function)
 	}
 
 	/// Whether `alias` is a type the compiler provides, a primitive or a
@@ -5154,16 +5151,13 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					self.intrinsics.function_self = constant("SELF");
 				} else if self.intrinsics.slice == this {
 					self.intrinsics.slice_value = declared("Value");
-					let function = |name: &str| match member(name) {
+					self.intrinsics.slice_len = match member("len") {
 						Some(
 							MemberKind::Function(function)
 							| MemberKind::Method(function),
 						) => Some(function),
 						_ => None,
 					};
-					self.intrinsics.slice_len = function("len");
-					self.intrinsics.slice_as_ref = function("as_ref");
-					self.intrinsics.slice_as_mut = function("as_mut");
 				} else if self.intrinsics.pointer == this {
 					self.intrinsics.pointer_memory = declared("Memory");
 					self.intrinsics.pointer_pointee = declared("Pointee");

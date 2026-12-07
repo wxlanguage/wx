@@ -15,7 +15,8 @@ pub use intrinsics::{
 /// Pointers and the functions over them, reached as `ptr::address(p)`.
 pub mod ptr;
 use ptr::{
-    RawPtr, address, from_raw_parts, slice_from_parts, slice_from_parts_mut,
+    RawPtr, address, from_flat_parts, from_raw_parts, slice_from_parts,
+    slice_from_parts_mut,
 };
 
 /// UTF-8 text.
@@ -377,8 +378,22 @@ pub trait Slice {
     type Value;
 
     func len<M: Memory>(self: M::&Self) -> M::Size;
-    func as_ref<M: Memory>(self: M::&Self) -> M::&Self::Value;
-    func as_mut<M: Memory>(self: M::*Self) -> M::*Self::Value;
+
+    /// The first value's address: a slice's pointer and an array's both
+    /// start with it.
+    #[inline]
+    func as_ref<Self: Slice where { Value: Sized }, M: Memory>(
+        self: M::&Self,
+    ) -> M::&Self::Value {
+        transmute(address(self))
+    }
+
+    #[inline]
+    func as_mut<Self: Slice where { Value: Sized }, M: Memory>(
+        self: M::*Self,
+    ) -> M::*Self::Value {
+        transmute(address(self))
+    }
 
     #[inline]
     func first<M: Memory>(self: M::&Self) -> M::&Self::Value {
@@ -458,7 +473,10 @@ pub trait Slice {
         local count = self.len() / len;
         local chunked = count * len;
         (
-            from_raw_parts(address(self), (count, len)),
+            from_flat_parts::<M::&[[Self::Value]]>(
+                address(self),
+                (count, len),
+            ),
             self.subslice(chunked, self.len() - chunked),
         )
     }
@@ -476,7 +494,10 @@ pub trait Slice {
         local count = self.len() / len;
         local chunked = count * len;
         (
-            from_raw_parts(address(self), (count, len)),
+            from_flat_parts::<M::*[[Self::Value]]>(
+                address(self),
+                (count, len),
+            ),
             self.subslice_mut(chunked, self.len() - chunked),
         )
     }

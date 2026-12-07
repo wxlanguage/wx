@@ -4653,9 +4653,9 @@ mod tests {
 					ptr::address(data),
 					ptr::metadata(data),
 				);
-				local message = ptr::from_raw_parts::<heap::&Message>(
+				local message = ptr::from_flat_parts::<heap::&Message>(
 					ptr::address(data),
-					(1, ()),
+					1,
 				);
 				(
 					text.as_bytes().len(),
@@ -4700,12 +4700,15 @@ mod tests {
 			func run() -> (u8, u32, u32, u8, u8, u32) {
 				// `first` is 3 bytes, `second` starts at 4.
 				local data: heap::&[u8] = [7, 8, 9, 0, 1, 0, 0, 0, 2, 0, 0, 0];
-				local pair = ptr::from_raw_parts::<heap::&Pair>(ptr::address(data), (3, 2));
+				local pair = ptr::from_flat_parts::<heap::&Pair>(
+					ptr::address(data),
+					(3, 2),
+				);
 				// `tag` at 0, then 3 rows of 2 bytes from offset 1.
 				local grid: heap::&[u8] = [5, 10, 11, 20, 21, 30, 31];
-				local rows = ptr::from_raw_parts::<heap::&Rows>(
+				local rows = ptr::from_flat_parts::<heap::&Rows>(
 					ptr::address(grid),
-					((), (3, 2)),
+					(3, 2),
 				);
 				(
 					pair.first[2],
@@ -4745,10 +4748,16 @@ mod tests {
 				// `title` is 2 bytes, `body` starts at 4: `header`, then
 				// `payload`'s 3 bytes.
 				local data: heap::&[u8] = [1, 2, 0, 0, 9, 0, 0, 0, 30, 31, 32];
-				local doc = ptr::from_raw_parts::<heap::&Doc>(ptr::address(data), (2, ((), 3)));
+				local doc = ptr::from_flat_parts::<heap::&Doc>(
+					ptr::address(data),
+					(2, 3),
+				);
 				// Three texts of two bytes each.
 				local words: heap::&[u8] = [10, 11, 20, 21, 30, 31];
-				local texts = ptr::from_raw_parts::<heap::&[Text]>(ptr::address(words), (3, 2));
+				local texts = ptr::from_flat_parts::<heap::&[Text]>(
+					ptr::address(words),
+					(3, 2),
+				);
 				(
 					doc.title.bytes[1],
 					doc.body.header,
@@ -4788,23 +4797,26 @@ mod tests {
 			struct Doc(mut title: Text, mut body: Message);
 			func write(at: u32) {
 				// `first` at 0, `second` at 4.
-				local pair = ptr::from_raw_parts::<heap::*Pair>(at, (3, 2));
+				local pair = ptr::from_flat_parts::<heap::*Pair>(
+					at,
+					(3, 2),
+				);
 				pair.first[0] = 7;
 				pair.first[2] = 9;
 				pair.second[0] = 100;
 				pair.second[1] = 200;
 				pair.second[1] += 5;
 				// `header` at 16, `payload` from 20.
-				local message = ptr::from_raw_parts::<heap::*Message>(
+				local message = ptr::from_flat_parts::<heap::*Message>(
 					at + 16,
-					ptr::metadata_from::<heap::*Message>(2),
+					2,
 				);
 				message.header = 0x01020304;
 				message.payload[1] = 42;
 				// `title` at 32, `body` at 36: `header`, then `payload` from 40.
-				local doc = ptr::from_raw_parts::<heap::*Doc>(
+				local doc = ptr::from_flat_parts::<heap::*Doc>(
 					at + 32,
-					ptr::metadata_from::<heap::*Doc>(2, 3),
+					(2, 3),
 				);
 				doc.title.bytes[1] = 11;
 				doc.body.header = 0x0A0B0C0D;
@@ -4847,10 +4859,16 @@ mod tests {
 				local small: heap::&[u8] = [3, 10, 11];
 				local wide: heap::&[u8] = [9, 0, 0, 0, 0, 0, 0, 0, 20, 21, 22];
 				local (a, b, c) = read(
-					ptr::from_raw_parts::<heap::&Tagged<u8>>(ptr::address(small), ((), 2)),
+					ptr::from_flat_parts::<heap::&Tagged<u8>>(
+						ptr::address(small),
+						2,
+					),
 				);
 				local (d, e, f) = read(
-					ptr::from_raw_parts::<heap::&Tagged<u64>>(ptr::address(wide), ((), 3)),
+					ptr::from_flat_parts::<heap::&Tagged<u64>>(
+						ptr::address(wide),
+						3,
+					),
 				);
 				(a, b, c, d, e, f)
 			}
@@ -4980,7 +4998,10 @@ mod tests {
 				local byte: u8 = 255;
 				local accent: Char = 'é';
 				local far: wide::&[u8] = "|wide|";
-				string::Builder::new(ptr::from_raw_parts::<heap::*[u8]>(at, capacity))
+				string::Builder::new(ptr::from_flat_parts::<heap::*[u8]>(
+					at,
+					capacity,
+				))
 					.write(zero)
 					.write_char(' ')
 					.write(max)
@@ -5293,7 +5314,10 @@ mod tests {
 				code(step.unwrap())
 			}
 			func build(at: u32, capacity: u32) -> u32 {
-				local buffer = ptr::from_raw_parts::<heap::*[u8]>(at, capacity);
+				local buffer = ptr::from_flat_parts::<heap::*[u8]>(
+					at,
+					capacity,
+				);
 				local built = string::Builder::new(buffer)
 					.write_char('[')
 					.write_str(text("wör"))

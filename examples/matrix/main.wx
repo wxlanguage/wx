@@ -82,12 +82,12 @@ impl<T: Integer> Matrix<T> {
     }
 
     pub func rows<M: Memory>(self: M::&Self) -> M::Size {
-        local (rows, _) = ptr::metadata(self);
+        local (rows, _) = ptr::flat_metadata(self);
         rows
     }
 
     pub func cols<M: Memory>(self: M::&Self) -> M::Size {
-        local (_, cols) = ptr::metadata(self);
+        local (_, cols) = ptr::flat_metadata(self);
         cols
     }
 

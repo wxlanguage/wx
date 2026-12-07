@@ -206,3 +206,23 @@ Questions to settle:
   checked once the type is substituted.
 - How this meets the planned generic constants
   (`const N<S: PointerSize>: S`, `notes/slices-and-untyped-constants.md`).
+
+Discussed 2026-12-07: the planned general where clauses give the place.
+A written `Slice::len` for arrays, which also needs slice and array impl
+targets:
+
+```wx
+impl<T, const N: const_int> Slice for [T; N] {
+    func len<M: Memory>(self: M::&Self) -> M::Size where { N: M::Size } { N }
+}
+```
+
+The clause does not refine the trait's `len`; it narrows the receivers the
+member takes to those whose length fits, and every valid `M::&[T; N]` is
+one. Conformance (E2095) must accept a member clause on that ground. What
+justifies it is the validity of pointers, not a check on their types
+(`pointee-and-sized.md`, "Placement in a memory"). Rust's
+`compare_impl_method` allows the same for bounds implied by the trait
+method's argument types, today only outlives bounds, and takes them from the
+trait's signature, not the impl's (the `implied_bounds_entailment` fix, rust
+#105572).

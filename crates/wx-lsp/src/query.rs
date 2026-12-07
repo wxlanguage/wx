@@ -224,8 +224,7 @@ pub(crate) fn definition_target(
 
 /// Whether the compiler provides `definition`, with no wx definition behind
 /// it: a function core leaves to the compiler (an `#[intrinsic]`, as
-/// `transmute`, and `Slice`'s bodiless `len` and
-/// `as_ref`), a primitive type or a literal kind. A function core writes a
+/// `transmute`, and `Slice`'s bodiless `len`), a primitive type or a literal kind. A function core writes a
 /// body for is an ordinary function, even when that body calls one of these.
 pub(crate) fn is_compiler_provided(
 	sema: &Semantics,
@@ -245,13 +244,7 @@ pub(crate) fn is_compiler_provided(
 		) => function,
 		_ => return false,
 	};
-	decls.is_intrinsic(function)
-		|| [
-			decls.intrinsics.slice_len,
-			decls.intrinsics.slice_as_ref,
-			decls.intrinsics.slice_as_mut,
-		]
-		.contains(&Some(function))
+	decls.is_intrinsic(function) || decls.intrinsics.slice_len == Some(function)
 }
 
 /// Every declared name that has a written name, with where it is written. A

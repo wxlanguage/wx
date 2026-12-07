@@ -144,6 +144,94 @@ view over a flat buffer (`from_raw_parts` with `(rows, cols)`), and the
 conversions from arrays (`[[u8; 4]; 3]` to `[[u8; 4]]` or to `[[u8]]`),
 including which of them are implicit.
 
+## Placement in a memory
+
+Explored 2026-12-07, while asking what a written `Slice::len` for arrays
+needs (see "Open: constants whose type is not fixed by the declaration" in
+`constant-parameters.md`).
+
+### What has to fit
+
+A value behind a pointer spans `address .. address + size` in its memory,
+so what must fit is the whole pointee: its byte size, and really its end
+address, not any one length inside it. `Pointee` stays independent of the
+memory: it means "has a layout in linear memory", and `[u8; 2^32]` is a
+`Pointee` and `Sized`. Whether that layout fits a memory is a separate
+fact:
+
+- a sized `T`: `T::SIZE` representable as `M::Size`, the existing
+  representability clause (`T: Sized where { const SIZE: M::Size }`);
+- an unsized `T`: `T::size(metadata)` is a runtime value, covered by the
+  overflow decision under "Decided".
+
+Making `Pointee` generic over the memory (`T: Pointee<u32>`) would put that
+per-memory question in every bound; the `SIZE` clause asks it only where
+it matters.
+
+### What the checker does today
+
+`TypeObligation::LengthFits` checks an array's length against `Size` where
+an array is written inside a pointer (`record_length`,
+`settle_repeat_length`). Two gaps:
+
+- **It checks the length, not the size.** Both are accepted:
+  `narrow::&[u32; 2147483648]` (8 GiB) and `narrow::&[[u8; 65536]; 65536]`
+  (4 GiB), with `memory narrow: u32`.
+- **Substitution skips it.** An array placed by substitution is never
+  checked; each of these checks clean:
+
+  | Route | Example |
+  |---|---|
+  | explicit type argument | `func make<T: Sized>(a: u32) -> narrow::&T`, `make::<[u8; 4294967296]>(0)` |
+  | inferred type argument | `T` learned from a `wide::&[u8; 4294967296]` argument |
+  | through a generic body | `outer::<[u8; 4294967296]>()` calling `make::<T, narrow>` |
+  | struct argument | `Holder<[u8; 4294967296]>` with a field `narrow::&T` |
+  | associated type | `narrow::&<Big as Has>::Item`, `Item = [u8; 4294967296]` |
+  | inferred length | `local p: narrow::&[u8; _] = make(w)` |
+
+  `make::<[u8; 4294967297]>(0).len()` builds and returns `1`.
+
+Written types (directly, through an alias, a `transmute` argument or a
+`const N: u32` argument) and generic bodies (`M::&[u8; N]` with
+`const N: u64`) are rejected.
+
+Every probe made its value with `ptr::from_raw_parts`. Safe construction
+already states the right fact: core's `allocate_value`,
+`allocate_slice_uninit` and `Layout::of` require
+`T: Sized where { const SIZE: Mem::Size, const ALIGN: Mem::Size }`.
+
+### Options
+
+- **A. Placement is a type fact.** `M::&T` is well-formed only when `T`
+  fits `M`: checked by the compiler for a concrete `T`, after substitution
+  too, and stated as a `SIZE` clause by a signature over a generic `T`.
+  Fully static, but every generic function holding an `M::&T`, even one
+  that only passes it along, needs the clause.
+- **B. Placement is a property of valid values.** `narrow::&[u8; 2^32]` is
+  a type that can be written, but no valid value has it. Safe constructors
+  ensure it through their `SIZE` clauses; unsafe ones (`from_raw_parts`,
+  `transmute`) carry the obligation, as they already do for addresses and
+  metadata.
+
+Rust decides neither statically: it accepts the type and fails while
+computing its layout after monomorphization ("values of the type `[u8; N]`
+are too big for the current architecture").
+
+### Decision: B
+
+It is what core's constructors and the overflow decision already assume,
+and A's bound on every pointer-holding signature is the verbosity "No
+implicit bounds" says to revisit only if it hurts. Consequences:
+
+- `LengthFits` becomes an early error, not what soundness rests on. It
+  should check the pointee's byte size rather than an array's length; the
+  substitution gap stays acceptable.
+- A clause justified by a pointer's validity rests on this invariant, not
+  on a checker proof. A written `Slice::len` for `[T; N]` with
+  `where { N: M::Size }` is such a clause: every valid `M::&[T; N]` has
+  `N` fitting `M::Size`, as the compiler-provided `len` already trusts.
+- Producing an invalid pointer is the planned `unsafe` effect's concern.
+
 ## Infinite types
 
 Decided 2026-11-25, planned. Infinite types are reported by checking, never
@@ -624,6 +712,8 @@ superseded by the steps above.
   pointer's value fits in its memory, so its size cannot exceed the memory's
   size; `from_raw_parts` with bogus metadata breaks it as a bogus address
   does. With overflow checks deferred, this is accepted and documented.
+- Fitting a memory is a property of valid pointers, not of pointer types
+  (2026-12-07, "Placement in a memory").
 
 ## Open
 
@@ -640,7 +730,10 @@ superseded by the steps above.
 
 - `compute_pointer_metadata` (`solver.rs`) handles slices, arrays, structs
   and tuples as in "Unsized fields" (structs, tuples and arrays since
-  2026-12-05).
+  2026-12-05). Since 2026-12-07 a slice's metadata is always the pair
+  `(Size, element's)`, `()` included, as `[T]`'s rule above writes it: the
+  length is its first part for any element, and an element not known yet
+  keeps its metadata as a projection (`<M::&T as Pointer>::Metadata`).
 - Places through a pointer to an unsized pointee are formed when its bytes
   have a layout over the counts (`require_pointee`, since 2026-12-05); only
   a load of the whole needs a `StackValue`. An unsized type's layout is a
