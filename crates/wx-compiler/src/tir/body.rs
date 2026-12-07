@@ -740,8 +740,9 @@ pub struct Body {
 	/// The string and array literals, in arena order (an inner one before the one
 	/// holding it): the static data lowering evaluates.
 	statics: Vec<ExprIdx>,
-	/// Settled inference variables for this body, kept so consumers can resolve
-	/// `Type::InferVar` lazily on demand or inspect inference results.
+	/// This body's settled inference variables. Its types are stored as
+	/// checked, `InferVar`s included: every reader resolves them here
+	/// (`resolve_ty`, `TypeFormatter::with_infer`).
 	infer: InferenceTable,
 }
 

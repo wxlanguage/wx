@@ -290,8 +290,9 @@ impl GenericArgArena {
 pub enum Type {
 	Error,
 	/// A function-scoped inference variable, created during body checking
-	/// (a written `_`, an omitted generic argument) and resolved when the body
-	/// settles. Must never survive writeback or reach MIR/codegen.
+	/// (a written `_`, an omitted generic argument), bound when the body
+	/// settles. A body's types keep it; their readers resolve it through the
+	/// body's table, and it never reaches MIR/codegen.
 	InferVar(InferVarIdx),
 	Never,
 	/// An integer literal or untyped constant, before a use gives it a
@@ -439,8 +440,8 @@ pub enum Type {
 pub(super) struct TypeFlags(u8);
 
 impl TypeFlags {
-	/// An `InferVar` is in it: a function-scoped inference variable that
-	/// writeback must resolve before the body is finished.
+	/// An `InferVar` is in it: a function-scoped inference variable, which a
+	/// reader of a body's types resolves through the body's table.
 	pub(super) const HAS_INFER_VAR: Self = Self(1 << 0);
 	/// An `Error` is in it: something about the type was reported.
 	pub(super) const HAS_ERROR: Self = Self(1 << 1);

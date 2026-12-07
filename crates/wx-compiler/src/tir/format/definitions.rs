@@ -14,6 +14,7 @@ use crate::ast::{Keyword, Spanned, StringInterner};
 use crate::tir::clauses::AssumptionEnvIdx;
 use crate::tir::decls::{PackageInstanceIdx, PackageParamKind};
 use crate::tir::format::TypeFormatter;
+use crate::tir::typecheck::InferenceTable;
 use crate::tir::{
 	AliasIdx, Body, BodyOwner, ConstIdx, ConstScalar, DeclKind, Definition,
 	EnumIdx, FieldIdx, FieldOwner, FunctionIdx, GenericFrameIdx,
@@ -30,6 +31,9 @@ pub struct DefinitionFormatter<'a> {
 	strings: &'a StringInterner,
 	/// The assumptions of the scope being written (`TypeFormatter::env`).
 	env: AssumptionEnvIdx,
+	/// The inference table of the body being written, whose types may hold
+	/// its variables (`TypeFormatter::with_infer`).
+	infer: Option<&'a InferenceTable>,
 }
 
 impl Semantics {
@@ -41,6 +45,7 @@ impl Semantics {
 			sema: self,
 			strings,
 			env: AssumptionEnvIdx::ROOT,
+			infer: None,
 		}
 	}
 }
@@ -49,7 +54,7 @@ impl<'a> DefinitionFormatter<'a> {
 	/// A definition's signature as `wx` source; its owner is separate context.
 	pub fn signature(&self, definition: Definition) -> Option<String> {
 		let mut f = String::new();
-		self.read_in(self.definition_frame(definition))
+		self.read_definition(definition)
 			.write_signature(&mut f, definition)?;
 		Some(f)
 	}
@@ -60,9 +65,7 @@ impl<'a> DefinitionFormatter<'a> {
 		definition: Definition,
 		ty: TypeIndex,
 	) -> String {
-		self.read_in(self.definition_frame(definition))
-			.types()
-			.display_type(ty)
+		self.read_definition(definition).types().display_type(ty)
 	}
 
 	/// The signature of the `break`, `continue` or `return` `reference` is:
@@ -76,7 +79,7 @@ impl<'a> DefinitionFormatter<'a> {
 			Reference::Return { function } => BodyOwner::Function(function),
 			_ => return None,
 		};
-		let this = self.read_in(sema.owner_scope(owner).generic_frame);
+		let this = self.read_in_body(owner);
 		let mut f = String::new();
 		match reference {
 			Reference::Break { owner, target } => {
@@ -114,7 +117,7 @@ impl<'a> DefinitionFormatter<'a> {
 		on: TypeIndex,
 		result: TypeIndex,
 	) -> String {
-		let this = self.read_in(self.sema.owner_scope(owner).generic_frame);
+		let this = self.read_in_body(owner);
 		let mut f = String::from(keyword.as_str());
 		f.push('(');
 		this.write_values(&mut f, on);
@@ -129,7 +132,7 @@ impl<'a> DefinitionFormatter<'a> {
 	/// is a value (a local, a constant), which its type describes.
 	pub fn summary(&self, definition: Definition) -> Option<String> {
 		let mut f = String::new();
-		self.read_in(self.definition_frame(definition))
+		self.read_definition(definition)
 			.write_summary(&mut f, definition)?;
 		Some(f)
 	}
@@ -431,7 +434,9 @@ impl<'a> DefinitionFormatter<'a> {
 
 	/// Types as this formatter's scope reads them.
 	fn types(&self) -> TypeFormatter<'a> {
-		self.sema.type_formatter_in(self.strings, self.env)
+		self.sema
+			.type_formatter_in(self.strings, self.env)
+			.with_infer(self.infer)
 	}
 
 	fn write_type(&self, f: &mut String, ty: TypeIndex) {
@@ -442,7 +447,31 @@ impl<'a> DefinitionFormatter<'a> {
 	fn read_in(&self, frame: GenericFrameIdx) -> Self {
 		Self {
 			env: self.sema.assumption_envs.written(frame),
+			infer: None,
 			..*self
+		}
+	}
+
+	/// This formatter, writing what is read in `owner`'s body, with its
+	/// inference variables as they were settled.
+	fn read_in_body(&self, owner: BodyOwner) -> Self {
+		Self {
+			env: self
+				.sema
+				.assumption_envs
+				.written(self.sema.owner_scope(owner).generic_frame),
+			infer: self.sema.owner_body(owner).map(Body::infer),
+			..*self
+		}
+	}
+
+	/// This formatter, writing what is read where `definition` is declared.
+	fn read_definition(&self, definition: Definition) -> Self {
+		match definition {
+			Definition::Local { owner, .. }
+			| Definition::Label { owner, .. }
+			| Definition::JumpTarget { owner, .. } => self.read_in_body(owner),
+			_ => self.read_in(self.definition_frame(definition)),
 		}
 	}
 

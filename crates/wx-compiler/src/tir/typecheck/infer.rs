@@ -1,6 +1,11 @@
 //! Function-scoped inference variables: a union-find table over
-//! `InferVarIdx`, structural unification, deep resolution, and a single flat
-//! writeback over the body's arenas at `BodyBuilder::finish`.
+//! `InferVarIdx`, structural unification and deep resolution.
+//!
+//! A finished body keeps its types as checking stored them, `InferVar`s
+//! included, and keeps this table, settled: every variable is bound to a
+//! type free of variables, or to `ERROR` once reported unresolved
+//! (`flatten`). A reader of a body's types resolves them through it
+//! (`Body::resolve_ty`, `TypeFormatter::with_infer`).
 
 use smallvec::SmallVec;
 use string_interner::symbol::SymbolU32;
@@ -43,8 +48,8 @@ pub(super) struct InferVarInfo {
 	pub(super) ty: TypeIndex,
 }
 
-/// A check that met an unresolved `InferVar` and waits until the body finishes
-/// (after writeback) to run once. Never binds any variable.
+/// A check that met an unresolved `InferVar` and waits until the body settles
+/// to run once. Never binds any variable.
 #[derive(Clone, Copy)]
 pub(super) enum PendingCheck {
 	/// `expr` held to `expected` (equality through a projection over an

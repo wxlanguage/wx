@@ -1124,6 +1124,32 @@ fn hover_renders_a_constant_parameter_as_a_constant() {
 }
 
 #[test]
+fn hover_shows_a_body_type_with_its_inference_variables_settled() {
+	let root = PathBuf::from("/test/main.wx");
+	let source = indoc::indoc! {"
+		struct W<T>(v: T);
+		impl<T: StackValue> W<T> {
+			func empty() -> Self { loop {} }
+			func push(self: Self, v: T) -> Self { W(v) }
+		}
+		func f() -> W<u8> {
+			local w = W::empty();
+			block { break w.push(5: u8) }
+		}
+	"};
+	let (state, _) = analyzed(&root, source);
+	let uri = Uri::from_file_path(root).unwrap();
+	let hover = |needle, occurrence| {
+		hover_text(&state, &uri, source, needle, occurrence)
+			.unwrap_or_else(|| panic!("no hover on `{needle}` #{occurrence}"))
+	};
+	let wx = |signature: &str| format!("```wx\n{signature}\n```");
+	assert_eq!(hover("w =", 0), wx("local w: W<u8>"));
+	assert_eq!(hover("w.push", 0), wx("local w: W<u8>"));
+	assert_eq!(hover("block", 0), wx("block() -> W<u8>"));
+}
+
+#[test]
 fn hover_renders_a_jump_and_its_target_as_signatures() {
 	let root = PathBuf::from("/test/main.wx");
 	let source = indoc::indoc! {"
