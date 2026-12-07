@@ -42,19 +42,9 @@ use super::decls::{
 };
 
 index_newtype!(TypeIndex);
+index_newtype!(InferVarIdx);
 
 impl TypeIndex {
-	/// Use wherever `INFER` acts as an absent-type sentinel and a concrete
-	/// fallback is needed.
-	#[inline]
-	pub fn infer_or(self, other: TypeIndex) -> TypeIndex {
-		if self == TypeIndex::INFER {
-			other
-		} else {
-			self
-		}
-	}
-
 	pub fn is_const_kind(self) -> bool {
 		self == TypeIndex::CONST_INT
 			|| self == TypeIndex::CONST_FLOAT
@@ -91,28 +81,27 @@ impl TypeIndex {
 	// Pre-allocated indices for primitive types. The `TypeInterner` reserves
 	// these slots at startup so comparisons like `ty == TypeIndex::U32` work
 	// without a pool lookup.
-	pub const INFER: TypeIndex = TypeIndex(0);
-	pub const ERROR: TypeIndex = TypeIndex(1);
-	pub const UNIT: TypeIndex = TypeIndex(2);
-	pub const NEVER: TypeIndex = TypeIndex(3);
-	pub const CONST_INT: TypeIndex = TypeIndex(4);
-	pub const CONST_FLOAT: TypeIndex = TypeIndex(5);
-	pub const U8: TypeIndex = TypeIndex(6);
-	pub const I8: TypeIndex = TypeIndex(7);
-	pub const U16: TypeIndex = TypeIndex(8);
-	pub const I16: TypeIndex = TypeIndex(9);
-	pub const U32: TypeIndex = TypeIndex(10);
-	pub const I32: TypeIndex = TypeIndex(11);
-	pub const U64: TypeIndex = TypeIndex(12);
-	pub const I64: TypeIndex = TypeIndex(13);
-	pub const F32: TypeIndex = TypeIndex(14);
-	pub const F64: TypeIndex = TypeIndex(15);
+	pub const ERROR: TypeIndex = TypeIndex::new(0);
+	pub const UNIT: TypeIndex = TypeIndex::new(1);
+	pub const NEVER: TypeIndex = TypeIndex::new(2);
+	pub const CONST_INT: TypeIndex = TypeIndex::new(3);
+	pub const CONST_FLOAT: TypeIndex = TypeIndex::new(4);
+	pub const U8: TypeIndex = TypeIndex::new(5);
+	pub const I8: TypeIndex = TypeIndex::new(6);
+	pub const U16: TypeIndex = TypeIndex::new(7);
+	pub const I16: TypeIndex = TypeIndex::new(8);
+	pub const U32: TypeIndex = TypeIndex::new(9);
+	pub const I32: TypeIndex = TypeIndex::new(10);
+	pub const U64: TypeIndex = TypeIndex::new(11);
+	pub const I64: TypeIndex = TypeIndex::new(12);
+	pub const F32: TypeIndex = TypeIndex::new(13);
+	pub const F64: TypeIndex = TypeIndex::new(14);
 	/// core's `Bool`, an enum.
-	pub const BOOL: TypeIndex = TypeIndex(16);
+	pub const BOOL: TypeIndex = TypeIndex::new(15);
 	/// core's `Char`, a struct.
-	pub const CHAR: TypeIndex = TypeIndex(17);
-	pub const FUNCREF: TypeIndex = TypeIndex(18);
-	pub const CONST_CHAR: TypeIndex = TypeIndex(19);
+	pub const CHAR: TypeIndex = TypeIndex::new(16);
+	pub const FUNCREF: TypeIndex = TypeIndex::new(17);
+	pub const CONST_CHAR: TypeIndex = TypeIndex::new(18);
 }
 
 /// A primitive numeric type: what the builtin operators are defined on, what
@@ -178,7 +167,11 @@ impl Primitive {
 /// An impl's arguments while one match or proof uses them. Impl chains
 /// rarely have more than two parameters, and four inline make it no larger
 /// than a `Vec` (with `smallvec`'s `union` layout).
-pub(super) type ImplArgs = smallvec::SmallVec<[TypeIndex; 4]>;
+pub(super) type ImplArgs = SmallVec<[TypeIndex; INLINE_GENERIC_ARGS]>;
+
+/// How many generic arguments a scratch list keeps inline before it spills
+/// to the heap: most items take few parameters.
+pub(super) const INLINE_GENERIC_ARGS: usize = 4;
 
 /// A list of types inside a `Type`: a run of `TypeInterner::lists`. Not
 /// interned on its own; the type holding it is, by the list's contents, so
@@ -296,11 +289,10 @@ impl GenericArgArena {
 #[allow(clippy::enum_variant_names)]
 pub enum Type {
 	Error,
-	/// A type inference placeholder — written `_` in source, or injected
-	/// internally when a generic type argument cannot yet be determined.
-	/// Must never reach MIR or codegen; the TIR checker reports an error
-	/// whenever `Infer` survives past the call site that created it.
-	Infer,
+	/// A function-scoped inference variable, created during body checking
+	/// (a written `_`, an omitted generic argument) and resolved when the body
+	/// settles. Must never survive writeback or reach MIR/codegen.
+	InferVar(InferVarIdx),
 	Never,
 	/// An integer literal or untyped constant, before a use gives it a
 	/// concrete type. Written `const_int` in constant annotations.
@@ -365,7 +357,7 @@ pub enum Type {
 	},
 	/// `[T; N]`: exactly `N` values of `T`, in no memory. Only a pointer or a
 	/// constant holds one (`M::&[T; N]` is a `Pointer` to it). The length is
-	/// a count: a `Value`, a `ConstRef`, or `Infer` until its context gives one.
+	/// a count: a `Value`, a `ConstRef`, or an `InferVar` until its context gives one.
 	Array {
 		of: TypeIndex,
 		length: TypeIndex,
@@ -402,15 +394,16 @@ pub enum Type {
 		/// The captured package arguments, as `Enum::type_args`.
 		type_args: TypeList,
 	},
-	/// One generic parameter, identified by its declaring frame and its
-	/// index within that frame. Every use shares one interned instance.
-	/// A method's own parameter zero and its parent impl's parameter zero
-	/// have different frames; lookup and substitution must respect both
-	/// parts of the identity. The frame itself records its declaration owner
-	/// and the parameter's kind: a type, or a constant (`ParamKind`).
+	/// One generic parameter: its position in the flat argument list of
+	/// the chain that declares it, outer frames first, with its name and kind.
+	/// It names no frame, so parameters at the same position with the same
+	/// name and kind are one type in every item: a type is only read in the
+	/// frame it is written in, or one nested inside it, and is instantiated
+	/// to be read anywhere else.
 	GenericParam {
-		frame: GenericFrameIdx,
-		param_index: u32,
+		index: u32,
+		name: SymbolU32,
+		kind: ParamKind,
 	},
 	/// A constant in a type, such as an array's length. It holds the bits
 	/// alone: its type is the one where it appears (an array's length is its
@@ -446,8 +439,9 @@ pub enum Type {
 pub(super) struct TypeFlags(u8);
 
 impl TypeFlags {
-	/// An `Infer` is in it: something about the type is not known yet.
-	pub(super) const HAS_INFER: Self = Self(1 << 0);
+	/// An `InferVar` is in it: a function-scoped inference variable that
+	/// writeback must resolve before the body is finished.
+	pub(super) const HAS_INFER_VAR: Self = Self(1 << 0);
 	/// An `Error` is in it: something about the type was reported.
 	pub(super) const HAS_ERROR: Self = Self(1 << 1);
 	/// A const kind (`ConstInt`, `ConstFloat`, `ConstChar`) is in it,
@@ -591,39 +585,47 @@ impl Type {
 	}
 }
 
+/// Fills a generic argument's empty `slot` with `ty`. A filled slot keeps its
+/// argument, unless one side is a reported `ERROR`, which takes the other
+/// with it.
+pub(super) fn learn_slot(slot: &mut Option<TypeIndex>, ty: TypeIndex) {
+	match *slot {
+		None => *slot = Some(ty),
+		Some(known)
+			if known != ty
+				&& (known == TypeIndex::ERROR || ty == TypeIndex::ERROR) =>
+		{
+			*slot = Some(TypeIndex::ERROR);
+		}
+		Some(_) => {}
+	}
+}
+
 impl TypeInterner {
 	/// Match a resolved impl target against one receiver. The parameters on
-	/// `frame`'s chain are holes, filled into the chain's flat argument list
-	/// (see `Substitution`); parameters from every other frame are ordinary
-	/// identities. All holes must be determined by the target.
+	/// its frame's chain are holes, filled into the chain's flat argument
+	/// list (see `Substitution`); a nested frame's parameters are ordinary
+	/// identities. All holes must be determined by the target. A receiver
+	/// that is not known yet matches nothing.
 	pub(super) fn match_impl_target(
 		&self,
-		pattern: TypeIndex,
+		pattern: FrameType,
 		actual: TypeIndex,
 		frames: &GenericFrameArena,
-		frame: GenericFrameIdx,
-	) -> Option<Box<[TypeIndex]>> {
-		let mut args = vec![TypeIndex::INFER; frames.generic_count(frame)]
-			.into_boxed_slice();
-		self.match_impl_target_into(pattern, actual, frames, frame, &mut args)
-			.then_some(args)
-	}
-
-	/// `match_impl_target` into `args`, the chain's flat argument list, each
-	/// slot `INFER` until the target fills it. A hole is never filled with
-	/// `INFER`: a receiver that is not known yet matches nothing.
-	pub(super) fn match_impl_target_into(
-		&self,
-		pattern: TypeIndex,
-		actual: TypeIndex,
-		frames: &GenericFrameArena,
-		frame: GenericFrameIdx,
-		args: &mut [TypeIndex],
-	) -> bool {
-		debug_assert!(args.iter().all(|&arg| arg == TypeIndex::INFER));
-		self.match_pattern(pattern, actual, frames, frame, args)
-			.is_some()
-			&& !args.contains(&TypeIndex::INFER)
+	) -> Option<ImplArgs> {
+		let mut slots =
+			SmallVec::<[Option<TypeIndex>; INLINE_GENERIC_ARGS]>::from_elem(
+				None,
+				frames.generic_count(pattern.frame),
+			);
+		self.match_pattern(
+			pattern.ty,
+			actual,
+			frames,
+			pattern.frame,
+			&mut slots,
+		)?;
+		slots.into_iter().collect()
 	}
 
 	pub(super) fn match_pattern(
@@ -632,33 +634,27 @@ impl TypeInterner {
 		actual: TypeIndex,
 		frames: &GenericFrameArena,
 		frame: GenericFrameIdx,
-		args: &mut [TypeIndex],
+		args: &mut [Option<TypeIndex>],
 	) -> Option<()> {
 		let (expected, found) = (self.resolve(pattern), self.resolve(actual));
-		if matches!(expected, Type::Error | Type::Infer)
-			|| matches!(found, Type::Error | Type::Infer)
+		if matches!(expected, Type::Error | Type::InferVar(_))
+			|| matches!(found, Type::Error | Type::InferVar(_))
 		{
 			return None;
 		}
 		match (expected, found) {
-			(
-				Type::GenericParam {
-					frame: owner,
-					param_index,
-				},
-				_,
-			) => match frames.flat_slot(frame, *owner, *param_index) {
-				Some(slot) => {
-					let slot = args.get_mut(slot)?;
-					if *slot == TypeIndex::INFER {
-						*slot = actual;
-						Some(())
-					} else {
-						(*slot == actual).then_some(())
-					}
+			(Type::GenericParam { index, .. }, _) => {
+				match frames.flat_slot(frame, pattern, *index) {
+					Some(slot) => match args.get_mut(slot)? {
+						Some(known) => (*known == actual).then_some(()),
+						empty => {
+							*empty = Some(actual);
+							Some(())
+						}
+					},
+					None => (pattern == actual).then_some(()),
 				}
-				None => (pattern == actual).then_some(()),
-			},
+			}
 			(
 				Type::Struct {
 					struct_index: a,
@@ -823,7 +819,7 @@ impl TypeInterner {
 		found: &[TypeIndex],
 		frames: &GenericFrameArena,
 		frame: GenericFrameIdx,
-		args: &mut [TypeIndex],
+		args: &mut [Option<TypeIndex>],
 	) -> Option<()> {
 		if expected.len() != found.len() {
 			return None;
@@ -848,7 +844,6 @@ impl TypeInterner {
 		};
 		// Order must match the `TypeIndex` constants below.
 		for ty in [
-			Type::Infer,
 			Type::Error,
 			// `()` is the empty tuple, not a type of its own, so interning
 			// an empty tuple anywhere finds this slot.
@@ -888,7 +883,7 @@ impl TypeInterner {
 	/// that have none.
 	#[cfg(test)]
 	pub(super) fn for_tests() -> Self {
-		Self::new(EnumIdx::new(u32::MAX), StructIdx::new(u32::MAX))
+		Self::new(EnumIdx::new(u32::MAX - 1), StructIdx::new(u32::MAX - 1))
 	}
 
 	/// Interns a type whose list, if it has one, is already stored.
@@ -1173,7 +1168,7 @@ impl TypeInterner {
 	/// those of its parts, which are interned already.
 	fn flags_of(&self, ty: Type) -> TypeFlags {
 		match ty {
-			Type::Infer => TypeFlags::HAS_INFER,
+			Type::InferVar(_) => TypeFlags::HAS_INFER_VAR,
 			Type::Error => TypeFlags::HAS_ERROR,
 			Type::ConstInt | Type::ConstFloat | Type::ConstChar => {
 				TypeFlags::HAS_CONST_KIND
@@ -1223,9 +1218,9 @@ impl TypeInterner {
 		}
 	}
 
-	/// Whether something in `ty` is not known yet (an `Infer` anywhere in it).
-	pub(super) fn has_infer(&self, ty: TypeIndex) -> bool {
-		self.flags[usize::from(ty)].contains(TypeFlags::HAS_INFER)
+	/// Whether an `InferVar` is anywhere in `ty`.
+	pub(super) fn has_infer_var(&self, ty: TypeIndex) -> bool {
+		self.flags[usize::from(ty)].contains(TypeFlags::HAS_INFER_VAR)
 	}
 
 	/// Whether something in `ty` was reported (an `Error` anywhere in it).
@@ -1245,6 +1240,18 @@ impl TypeInterner {
 	}
 
 	/// Whether a const kind is anywhere in `ty`.
+	/// The declared type of the constant parameter `ty` is, or `None` when
+	/// `ty` is no constant parameter.
+	pub(super) fn const_param_type(&self, ty: TypeIndex) -> Option<TypeIndex> {
+		match *self.resolve(ty) {
+			Type::GenericParam {
+				kind: ParamKind::Const { ty },
+				..
+			} => Some(ty),
+			_ => None,
+		}
+	}
+
 	pub(super) fn has_const_kind(&self, ty: TypeIndex) -> bool {
 		self.flags[usize::from(ty)].contains(TypeFlags::HAS_CONST_KIND)
 	}
@@ -1311,183 +1318,28 @@ impl TypeInterner {
 		self.flags[usize::from(ty)].contains(TypeFlags::HAS_CONST_REF)
 	}
 
-	/// The type both `a` and `b` describe, where `Infer` is a part not known
-	/// yet and gives way to the other side: `Pair<_, u8>` and `Pair<u16, _>`
-	/// meet in `Pair<u16, u8>`. Parts meet where the constructors match. An
-	/// `Error` absorbs the other side, since it was reported. `None` when the
-	/// two disagree somewhere; `Integer` and `Float` are ordinary leaves.
-	pub(super) fn meet(
-		&mut self,
-		a: TypeIndex,
-		b: TypeIndex,
-	) -> Option<TypeIndex> {
-		if a == b || b == TypeIndex::INFER {
-			return Some(a);
-		}
-		if a == TypeIndex::INFER {
-			return Some(b);
-		}
-		if a == TypeIndex::ERROR || b == TypeIndex::ERROR {
-			return Some(TypeIndex::ERROR);
-		}
-		// Two distinct types with nothing unknown or reported in them differ.
-		if !self.has_infer(a) && !self.has_infer(b) {
-			return None;
-		}
-		match (*self.resolve(a), *self.resolve(b)) {
-			(Type::Tuple { elements: a }, Type::Tuple { elements: b }) => {
-				let elements = self.meet_lists(a, b)?;
-				Some(self.intern_tuple(&elements))
-			}
-			(
-				Type::Struct {
-					struct_index,
-					type_args: a,
-				},
-				Type::Struct {
-					struct_index: other,
-					type_args: b,
-				},
-			) if struct_index == other => {
-				let type_args = self.meet_lists(a, b)?;
-				Some(self.intern_struct(struct_index, &type_args))
-			}
-			(
-				Type::Enum {
-					enum_index,
-					type_args: a,
-				},
-				Type::Enum {
-					enum_index: other,
-					type_args: b,
-				},
-			) if enum_index == other => {
-				let type_args = self.meet_lists(a, b)?;
-				Some(self.intern_enum(enum_index, &type_args))
-			}
-			(
-				Type::Memory {
-					memory_index,
-					type_args: a,
-				},
-				Type::Memory {
-					memory_index: other,
-					type_args: b,
-				},
-			) if memory_index == other => {
-				let type_args = self.meet_lists(a, b)?;
-				Some(self.intern_memory(memory_index, &type_args))
-			}
-			(
-				Type::Global {
-					global_index,
-					type_args: a,
-				},
-				Type::Global {
-					global_index: other,
-					type_args: b,
-				},
-			) if global_index == other => {
-				let type_args = self.meet_lists(a, b)?;
-				Some(self.intern_global(global_index, &type_args))
-			}
-			(
-				Type::Function {
-					func_index,
-					type_args: a,
-				},
-				Type::Function {
-					func_index: other,
-					type_args: b,
-				},
-			) if func_index == other => {
-				let type_args = self.meet_lists(a, b)?;
-				Some(self.intern_function(func_index, &type_args))
-			}
-			(
-				Type::ConstRef {
-					constant,
-					type_args: a,
-				},
-				Type::ConstRef {
-					constant: other,
-					type_args: b,
-				},
-			) if constant == other => {
-				let type_args = self.meet_lists(a, b)?;
-				Some(self.intern_const_ref(constant, &type_args))
-			}
-			(
-				Type::TypedFuncref { param, result },
-				Type::TypedFuncref {
-					param: other_param,
-					result: other_result,
-				},
-			) => {
-				let param = self.meet(param, other_param)?;
-				let result = self.meet(result, other_result)?;
-				Some(self.intern(Type::TypedFuncref { param, result }))
-			}
-			(
-				Type::Pointer {
-					to,
-					memory,
-					ownership,
-				},
-				Type::Pointer {
-					to: other_to,
-					memory: other_memory,
-					ownership: other_ownership,
-				},
-			) if ownership == other_ownership => {
-				let to = self.meet(to, other_to)?;
-				let memory = self.meet(memory, other_memory)?;
-				Some(self.intern(Type::Pointer {
-					to,
-					memory,
-					ownership,
-				}))
-			}
-			(
-				Type::Array { of, length },
-				Type::Array {
-					of: other_of,
-					length: other_length,
-				},
-			) => {
-				let of = self.meet(of, other_of)?;
-				let length = self.meet(length, other_length)?;
-				Some(self.intern(Type::Array { of, length }))
-			}
-			(Type::Slice { of }, Type::Slice { of: other_of }) => {
-				let of = self.meet(of, other_of)?;
-				Some(self.intern(Type::Slice { of }))
-			}
-			(
-				Type::Alias { alias, args: a },
-				Type::Alias {
-					alias: other,
-					args: b,
-				},
-			) if alias == other => {
-				let args = self.meet_lists(a, b)?;
-				Some(self.intern_alias(alias, &args))
-			}
-			_ => None,
-		}
-	}
-
 	/// Learns parameters of `frame` from a value: walks `declared`, a type
-	/// written in `frame`, beside `actual`, the value's type, and meets each of
-	/// `frame`'s parameters' slot with the part of `actual` at its position.
+	/// written in `frame`, beside `actual`, the value's type, and fills each
+	/// of `frame`'s parameters' empty slot with the part of `actual` at its
+	/// position.
 	/// Parts that do not line up teach nothing; the value's own check against
 	/// the declared type reports them. A value with an untyped literal in it
 	/// is not known yet, so it teaches nothing either.
 	pub(super) fn learn(
-		&mut self,
+		&self,
+		frames: &GenericFrameArena,
+		slots: &mut [Option<TypeIndex>],
+		declared: FrameType,
+		actual: TypeIndex,
+	) {
+		self.learn_parts(frames, declared.frame, slots, declared.ty, actual);
+	}
+
+	fn learn_parts(
+		&self,
 		frames: &GenericFrameArena,
 		frame: GenericFrameIdx,
-		slots: &mut [TypeIndex],
+		slots: &mut [Option<TypeIndex>],
 		declared: TypeIndex,
 		actual: TypeIndex,
 	) {
@@ -1495,20 +1347,12 @@ impl TypeInterner {
 			return;
 		}
 		match (*self.resolve(declared), *self.resolve(actual)) {
-			(
-				Type::GenericParam {
-					frame: owner,
-					param_index,
-				},
-				_,
-			) => {
-				let Some(slot) = frames.flat_slot(frame, owner, param_index)
+			(Type::GenericParam { index, .. }, _) => {
+				let Some(slot) = frames.flat_slot(frame, declared, index)
 				else {
 					return;
 				};
-				if let Some(met) = self.meet(slots[slot], actual) {
-					slots[slot] = met;
-				}
+				learn_slot(&mut slots[slot], actual);
 			}
 			(
 				Type::Tuple { elements: declared },
@@ -1593,8 +1437,8 @@ impl TypeInterner {
 					result: other_result,
 				},
 			) => {
-				self.learn(frames, frame, slots, param, other_param);
-				self.learn(frames, frame, slots, result, other_result);
+				self.learn_parts(frames, frame, slots, param, other_param);
+				self.learn_parts(frames, frame, slots, result, other_result);
 			}
 			(
 				Type::Pointer {
@@ -1613,11 +1457,11 @@ impl TypeInterner {
 				|| (ownership == crate::ast::Ownership::Shared
 					&& other_ownership == crate::ast::Ownership::Exclusive) =>
 			{
-				self.learn(frames, frame, slots, to, other_to);
-				self.learn(frames, frame, slots, memory, other_memory);
+				self.learn_parts(frames, frame, slots, to, other_to);
+				self.learn_parts(frames, frame, slots, memory, other_memory);
 			}
 			(Type::Slice { of }, Type::Slice { of: other_of }) => {
-				self.learn(frames, frame, slots, of, other_of);
+				self.learn_parts(frames, frame, slots, of, other_of);
 			}
 			(
 				Type::Array { of, length },
@@ -1626,8 +1470,8 @@ impl TypeInterner {
 					length: other_length,
 				},
 			) => {
-				self.learn(frames, frame, slots, of, other_of);
-				self.learn(frames, frame, slots, length, other_length);
+				self.learn_parts(frames, frame, slots, of, other_of);
+				self.learn_parts(frames, frame, slots, length, other_length);
 			}
 			// A projection's value is not its base: `<T as Tr>::X` being `u8`
 			// says nothing of `T`.
@@ -1636,12 +1480,11 @@ impl TypeInterner {
 	}
 
 	/// `learn` over two lists, element by element, when their lengths agree.
-	/// Each pair is read just before it is learned from, as in `meet_lists`.
 	fn learn_lists(
-		&mut self,
+		&self,
 		frames: &GenericFrameArena,
 		frame: GenericFrameIdx,
-		slots: &mut [TypeIndex],
+		slots: &mut [Option<TypeIndex>],
 		declared: TypeList,
 		actual: TypeList,
 	) {
@@ -1651,27 +1494,8 @@ impl TypeInterner {
 		for at in 0..declared.len() {
 			let (part, other) =
 				(self.list(declared)[at], self.list(actual)[at]);
-			self.learn(frames, frame, slots, part, other);
+			self.learn_parts(frames, frame, slots, part, other);
 		}
-	}
-
-	/// Two lists meeting element by element; `None` when their lengths or any
-	/// pair of elements disagree. Each pair is read just before it meets: a
-	/// meeting can intern, and so grow `lists`, but never change a list.
-	fn meet_lists(
-		&mut self,
-		a: TypeList,
-		b: TypeList,
-	) -> Option<SmallVec<[TypeIndex; 4]>> {
-		if a.len() != b.len() {
-			return None;
-		}
-		let mut met = SmallVec::with_capacity(a.len());
-		for at in 0..a.len() {
-			let (left, right) = (self.list(a)[at], self.list(b)[at]);
-			met.push(self.meet(left, right)?);
-		}
-		Some(met)
 	}
 
 	#[inline]
@@ -1702,6 +1526,29 @@ impl TypeInterner {
 		}
 	}
 
+	/// `ty` with `args` for the parameters of its frame's chain, every one
+	/// of them.
+	pub(super) fn instantiate(
+		&mut self,
+		ty: FrameType,
+		frames: &GenericFrameArena,
+		args: &[TypeIndex],
+	) -> TypeIndex {
+		debug_assert_eq!(
+			args.len(),
+			frames.generic_count(ty.frame),
+			"an instantiation gives every parameter of the chain"
+		);
+		self.substitute(
+			ty.ty,
+			Substitution {
+				frames,
+				frame: ty.frame,
+				args,
+			},
+		)
+	}
+
 	pub(super) fn substitute(
 		&mut self,
 		ty: TypeIndex,
@@ -1711,9 +1558,9 @@ impl TypeInterner {
 			return ty;
 		}
 		match *self.resolve(ty) {
-			Type::GenericParam { frame, param_index } => match substitution
+			Type::GenericParam { index, .. } => match substitution
 				.frames
-				.flat_slot(substitution.frame, frame, param_index)
+				.flat_slot(substitution.frame, ty, index)
 			{
 				Some(slot) => *substitution.args.get(slot).expect(
 					"substitution is missing an argument for its parameter chain",
@@ -1824,7 +1671,7 @@ impl TypeInterner {
 				}
 			}
 			Type::Error
-			| Type::Infer
+			| Type::InferVar(_)
 			| Type::Never
 			| Type::ConstInt
 			| Type::ConstFloat
@@ -1868,12 +1715,126 @@ impl TypeInterner {
 // A `Copy` handle into a `GenericFrameArena` — see that type's doc comment.
 index_newtype!(GenericFrameIdx);
 
+/// A type in terms of the parameters of `frame`'s chain, as a signature
+/// states it. It is a type only inside `frame` or a frame nested in it
+/// (`in_frame`); anywhere else it is instantiated with arguments for the
+/// chain (`Semantics::instantiate`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FrameType {
+	frame: GenericFrameIdx,
+	ty: TypeIndex,
+}
+
+impl FrameType {
+	pub(super) fn new(frame: GenericFrameIdx, ty: TypeIndex) -> Self {
+		Self { frame, ty }
+	}
+
+	pub fn frame(self) -> GenericFrameIdx {
+		self.frame
+	}
+
+	/// The type read in `reader`, which is `frame` or nested inside it.
+	pub(super) fn in_frame(
+		self,
+		frames: &GenericFrameArena,
+		reader: GenericFrameIdx,
+	) -> TypeIndex {
+		debug_assert!(
+			frames.encloses(self.frame, reader),
+			"a frame's type is read outside it"
+		);
+		self.ty
+	}
+
+	/// The type read in the frame it is written in, as its declaration's
+	/// own checks read it.
+	pub(super) fn in_own_frame(self) -> TypeIndex {
+		self.ty
+	}
+
+	/// The type in its frame's own terms, to show it or read its shape:
+	/// never compared with a type of another frame.
+	pub fn as_written(self) -> TypeIndex {
+		self.ty
+	}
+}
+
+/// A list of types in terms of the parameters of `frame`'s chain, as
+/// `FrameType` is one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FrameTypeList {
+	frame: GenericFrameIdx,
+	list: TypeList,
+}
+
+impl FrameTypeList {
+	pub(super) fn new(frame: GenericFrameIdx, list: TypeList) -> Self {
+		Self { frame, list }
+	}
+
+	pub fn frame(self) -> GenericFrameIdx {
+		self.frame
+	}
+
+	pub fn len(self) -> usize {
+		self.list.len()
+	}
+
+	pub fn is_empty(self) -> bool {
+		self.list.is_empty()
+	}
+
+	pub fn get(self, types: &TypeInterner, at: usize) -> FrameType {
+		FrameType::new(self.frame, types.list(self.list)[at])
+	}
+
+	/// The types after the first `skip`.
+	pub(super) fn suffix(self, skip: usize) -> Self {
+		Self::new(self.frame, self.list.suffix(skip))
+	}
+
+	/// Their tuple, in the same frame.
+	pub(super) fn tuple(self, types: &mut TypeInterner) -> FrameType {
+		FrameType::new(
+			self.frame,
+			types.intern(Type::Tuple {
+				elements: self.list,
+			}),
+		)
+	}
+
+	/// The list read in `reader`, which is `frame` or nested inside it.
+	pub(super) fn in_frame(
+		self,
+		frames: &GenericFrameArena,
+		reader: GenericFrameIdx,
+	) -> TypeList {
+		debug_assert!(
+			frames.encloses(self.frame, reader),
+			"a frame's types are read outside it"
+		);
+		self.list
+	}
+
+	/// The list read in the frame it is written in, as
+	/// `FrameType::in_own_frame`.
+	pub(super) fn in_own_frame(self) -> TypeList {
+		self.list
+	}
+
+	/// The list in its frame's own terms, as `FrameType::as_written`.
+	pub fn as_written(self) -> TypeList {
+		self.list
+	}
+}
+
 /// Replacements for every parameter on `frame`'s chain: `args` is the chain's
-/// flat argument list, outer frames first, so `GenericParam { frame: e, i }` is
-/// replaced by `args[parent_count(e) + i]` for each frame `e` on the chain
-/// (`GenericFrameArena::flat_slot`). Parameters of any other frame, including a
-/// frame nested inside `frame`, are untouched, so instantiating an outer frame
-/// alone is a partial substitution. This borrows an instantiation's arguments
+/// flat argument list, outer frames first, so `GenericParam { index, .. }` is
+/// replaced by `args[index]` (`GenericFrameArena::flat_slot`). The parameters
+/// of a frame nested inside `frame` come after the chain's and are untouched,
+/// so instantiating an outer frame alone is a partial substitution. The type
+/// must be written in `frame` or a frame nested inside it. This borrows an instantiation's arguments
 /// without changing the original lexical environment. Replacement types may
 /// themselves contain parameters.
 #[derive(Clone, Copy)]
@@ -1981,7 +1942,7 @@ impl GenericFrameOwner {
 /// own explicit `<T>`. Every frame declares parameters, and nothing else.
 ///
 /// A parameter is a `T` from `<T: Bound>`, or a trait's or typeset's own
-/// `Self`, interned as `Type::GenericParam { frame, param_index }` the moment its
+/// `Self`, interned as `Type::GenericParam` at its flat position the moment its
 /// frame is built. An impl's `Self` is not a parameter: it names the impl's
 /// target, found through the impl's frame (`GenericFrameArena::enclosing_impl`).
 /// No bounds here: those are a resolved-signature fact (see `signatures.rs`'s
@@ -2046,8 +2007,8 @@ pub struct GenericParamDecl {
 /// slot like a type's, and its argument is a constant in a type
 /// (`Type::Value`, `Type::ConstRef`, or another constant parameter), as an
 /// array's length is.
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(any(debug_assertions, test), derive(Debug))]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
 pub enum ParamKind {
 	Type,
 	/// `ty` is resolved in the frame right after it is pushed
@@ -2059,11 +2020,9 @@ pub enum ParamKind {
 
 impl GenericFrameIdx {
 	/// The always-present slot-0 frame — a [`GenericFrame::Root`]. A sentinel
-	/// constant on the id type itself, same as `TypeIndex::INFER`/`ERROR`/…
-	/// below rather than on the arena that produces the rest — built via the
-	/// tuple constructor directly since `GenericFrameIdx::new` isn't `const fn`,
-	/// the one place within this module that's allowed to reach past it.
-	pub const ROOT: GenericFrameIdx = GenericFrameIdx(0);
+	/// constant on the id type itself, same as `TypeIndex::ERROR`/`UNIT`/…,
+	/// rather than on the arena that produces the rest.
+	pub const ROOT: GenericFrameIdx = GenericFrameIdx::new(0);
 }
 
 impl GenericFrameArena {
@@ -2085,8 +2044,7 @@ impl GenericFrameArena {
 	/// fresh `<T, U>` list and a single-entry abstract `Self` frame (trait,
 	/// typeset); it is the only way a frame is made.
 	///
-	/// Interns each name's own `Type::GenericParam` against the frame's id
-	/// before the frame exists, predicted from the arena's length.
+	/// Interns each parameter's own `Type::GenericParam` at its flat position.
 	#[inline]
 	pub(super) fn push_param_frame(
 		&mut self,
@@ -2103,12 +2061,16 @@ impl GenericFrameArena {
 		let len = self.params.len() - params_start;
 		let types_start = self.types.len();
 		self.types.extend_from_within(self.identity_range(parent));
-		self.types.extend((0..len).map(|index| {
-			types.intern(Type::GenericParam {
-				frame,
-				param_index: u32::try_from(index).unwrap(),
-			})
-		}));
+		self.types
+			.extend(self.params[params_start..].iter().enumerate().map(
+				|(at, param)| {
+					types.intern(Type::GenericParam {
+						index: u32::try_from(parent_count + at).unwrap(),
+						name: param.name.inner,
+						kind: param.kind,
+					})
+				},
+			));
 		self.frames.push(GenericFrame::Item {
 			owner,
 			parent,
@@ -2147,37 +2109,42 @@ impl GenericFrameArena {
 
 	/// Gives `frame`'s own constant parameter `index` its declared type, once
 	/// it is resolved in the frame, right after the frame is pushed.
+	/// The parameter's own type is interned again with it, before any frame
+	/// nested inside copies it.
 	pub(super) fn resolve_const_kind(
 		&mut self,
+		types: &mut TypeInterner,
 		frame: GenericFrameIdx,
 		index: u32,
 		ty: TypeIndex,
 	) {
-		let GenericFrame::Item { params_start, .. } =
-			self.frames[usize::from(frame)]
+		let GenericFrame::Item {
+			parent_count,
+			params_start,
+			types_start,
+			..
+		} = self.frames[usize::from(frame)]
 		else {
 			unreachable!("the root frame declares none")
 		};
+		debug_assert!(
+			(usize::from(frame) + 1..self.frames.len()).all(|nested| {
+				!self
+					.chain(GenericFrameIdx::new(nested as u32))
+					.any(|on_chain| on_chain == frame)
+			}),
+			"a nested frame copied the parameter before its kind was resolved"
+		);
 		let param = &mut self.params[params_start as usize + index as usize];
 		debug_assert!(matches!(param.kind, ParamKind::Const { .. }));
 		param.kind = ParamKind::Const { ty };
-	}
-
-	/// The declared type of the constant parameter `ty` names, or `None`
-	/// when `ty` is no constant parameter.
-	pub(super) fn const_param_type(
-		&self,
-		types: &TypeInterner,
-		ty: TypeIndex,
-	) -> Option<TypeIndex> {
-		let Type::GenericParam { frame, param_index } = *types.resolve(ty)
-		else {
-			return None;
-		};
-		match self.param_kind(frame, param_index) {
-			ParamKind::Const { ty } => Some(ty),
-			ParamKind::Type => None,
-		}
+		let flat = parent_count + index;
+		self.types[(types_start + flat) as usize] =
+			types.intern(Type::GenericParam {
+				index: flat,
+				name: param.name.inner,
+				kind: param.kind,
+			});
 	}
 
 	/// The types of `frame`'s own parameters.
@@ -2243,6 +2210,16 @@ impl GenericFrameArena {
 		self.identity_args(frame).len()
 	}
 
+	/// Whether `inner` is `outer` or nested inside it.
+	pub(super) fn encloses(
+		&self,
+		outer: GenericFrameIdx,
+		inner: GenericFrameIdx,
+	) -> bool {
+		outer == GenericFrameIdx::ROOT
+			|| self.chain(inner).any(|frame| frame == outer)
+	}
+
 	/// `frame` and the frames above it, innermost first, without `Root`.
 	pub(super) fn chain(
 		&self,
@@ -2252,18 +2229,20 @@ impl GenericFrameArena {
 			.take_while(|&frame| frame != GenericFrameIdx::ROOT)
 	}
 
-	/// The position of `GenericParam { frame: owner, param_index }` in the
-	/// flat argument list of `frame`'s chain, or `None` when `owner` is not
-	/// on it.
+	/// The slot of `param`, the parameter at `index`, in the flat argument
+	/// list of `frame`'s chain, or `None` for a parameter of a frame nested
+	/// inside `frame`, which comes after the chain's.
 	pub(super) fn flat_slot(
 		&self,
 		frame: GenericFrameIdx,
-		owner: GenericFrameIdx,
-		param_index: u32,
+		param: TypeIndex,
+		index: u32,
 	) -> Option<usize> {
-		self.chain(frame)
-			.any(|on_chain| on_chain == owner)
-			.then(|| self.parent_count(owner) + param_index as usize)
+		let identity = self.identity_args(frame);
+		let slot = index as usize;
+		let own = identity.get(slot)?;
+		debug_assert_eq!(*own, param, "a parameter is read outside its frame");
+		Some(slot)
 	}
 
 	/// `frame` if it is owned by `expected`, else `GenericFrameIdx::ROOT`.
@@ -2406,48 +2385,21 @@ mod tests {
 	use crate::diagnostics::{TextOffset, TextSpan};
 
 	#[test]
-	fn types_meet_where_the_unknown_parts_give_way() {
+	fn a_type_has_infer_var_or_error_when_one_is_anywhere_in_it() {
 		let mut types = TypeInterner::for_tests();
-		let pair = |types: &mut TypeInterner, a, b| {
-			types.intern_struct(StructIdx::new(0), &[a, b])
-		};
-		let left = pair(&mut types, TypeIndex::INFER, TypeIndex::U8);
-		let right = pair(&mut types, TypeIndex::U16, TypeIndex::INFER);
-		let both = pair(&mut types, TypeIndex::U16, TypeIndex::U8);
-		assert_eq!(types.meet(left, right), Some(both));
-		assert_eq!(types.meet(TypeIndex::INFER, both), Some(both));
-		assert_eq!(types.meet(both, both), Some(both));
-		// Nested: `(Pair<_, u8>, _)` and `(Pair<u16, _>, bool)`.
-		let outer = types.intern_tuple(&[left, TypeIndex::INFER]);
-		let other = types.intern_tuple(&[right, TypeIndex::BOOL]);
-		let met = types.intern_tuple(&[both, TypeIndex::BOOL]);
-		assert_eq!(types.meet(outer, other), Some(met));
-		// A part known on both sides must agree, and so must the shapes.
-		let wide = pair(&mut types, TypeIndex::INFER, TypeIndex::U32);
-		assert_eq!(types.meet(left, wide), None);
-		assert_eq!(types.meet(TypeIndex::U8, TypeIndex::U16), None);
-		let long =
-			types.intern_tuple(&[left, TypeIndex::BOOL, TypeIndex::BOOL]);
-		assert_eq!(types.meet(outer, long), None);
-		// A reported part takes the other side with it.
-		assert_eq!(types.meet(TypeIndex::ERROR, both), Some(TypeIndex::ERROR));
-	}
-
-	#[test]
-	fn a_type_has_infer_or_error_when_one_is_anywhere_in_it() {
-		let mut types = TypeInterner::for_tests();
-		let open = types.intern_tuple(&[TypeIndex::INFER, TypeIndex::U8]);
+		let var = types.intern(Type::InferVar(InferVarIdx::new(0)));
+		let open = types.intern_tuple(&[var, TypeIndex::U8]);
 		let nested = types.intern_tuple(&[open, TypeIndex::U16]);
 		let closed = types.intern_tuple(&[TypeIndex::U16, TypeIndex::U8]);
 		let broken =
 			types.intern_struct(StructIdx::new(0), &[closed, TypeIndex::ERROR]);
-		assert!(types.has_infer(TypeIndex::INFER));
-		assert!(types.has_infer(open));
-		assert!(types.has_infer(nested));
-		assert!(!types.has_infer(closed));
-		assert!(!types.has_infer(TypeIndex::UNIT));
+		assert!(types.has_infer_var(var));
+		assert!(types.has_infer_var(open));
+		assert!(types.has_infer_var(nested));
+		assert!(!types.has_infer_var(closed));
+		assert!(!types.has_infer_var(TypeIndex::UNIT));
 		assert!(types.has_error(broken));
-		assert!(!types.has_infer(broken));
+		assert!(!types.has_infer_var(broken));
 		assert!(!types.has_error(nested));
 	}
 
@@ -2489,7 +2441,8 @@ mod tests {
 	#[test]
 	fn a_type_has_a_param_or_projection_when_one_is_anywhere_in_it() {
 		let mut types = TypeInterner::for_tests();
-		let t = parameter(&mut types, GenericFrameIdx::new(1), 0);
+		let envs = root_frames(&mut types);
+		let t = parameter(&envs, GenericFrameIdx::new(1), 0);
 		let wrapped = types.intern_struct(StructIdx::new(0), &[t]);
 		let projection = |types: &mut TypeInterner, base| {
 			types.intern_projection(AliasIdx::new(0), base)
@@ -2513,19 +2466,20 @@ mod tests {
 		assert!(!types.has_projection(make_point));
 	}
 
-	/// Two unrelated root frames: `GenericFrameIdx(1)` with two parameters and
-	/// `GenericFrameIdx(2)` with one.
+	/// A root frame, `GenericFrameIdx(1)`, with two parameters, and
+	/// `GenericFrameIdx(2)` nested inside it with one of its own.
 	fn root_frames(types: &mut TypeInterner) -> GenericFrameArena {
 		let mut envs = GenericFrameArena::new();
 		let name = Spanned {
 			inner: Keyword::SelfPascal.symbol(),
 			span: TextSpan::empty_at(TextOffset::ZERO),
 		};
+		let mut parent = GenericFrameIdx::ROOT;
 		for count in [2, 1] {
-			envs.push_param_frame(
+			parent = envs.push_param_frame(
 				types,
 				GenericFrameOwner::Function(FunctionIdx::new(0)),
-				GenericFrameIdx::ROOT,
+				parent,
 				vec![
 					GenericParamDecl {
 						name,
@@ -2539,11 +2493,11 @@ mod tests {
 	}
 
 	fn parameter(
-		types: &mut TypeInterner,
+		envs: &GenericFrameArena,
 		frame: GenericFrameIdx,
-		param_index: u32,
+		param_index: usize,
 	) -> TypeIndex {
-		types.intern(Type::GenericParam { frame, param_index })
+		envs.param_types(frame)[param_index]
 	}
 
 	#[test]
@@ -2551,9 +2505,9 @@ mod tests {
 		let mut types = TypeInterner::for_tests();
 		let envs = root_frames(&mut types);
 		let frame = GenericFrameIdx::new(1);
-		let t = parameter(&mut types, frame, 0);
-		let u = parameter(&mut types, frame, 1);
-		let other = parameter(&mut types, GenericFrameIdx::new(2), 0);
+		let t = parameter(&envs, frame, 0);
+		let u = parameter(&envs, frame, 1);
+		let other = parameter(&envs, GenericFrameIdx::new(2), 0);
 		let original = types.intern_tuple(&[t, u, other]);
 		let expected =
 			types.intern_tuple(&[TypeIndex::I32, TypeIndex::BOOL, other]);
@@ -2622,8 +2576,8 @@ mod tests {
 		let mut types = TypeInterner::for_tests();
 		let envs = root_frames(&mut types);
 		let frame = GenericFrameIdx::new(1);
-		let t = parameter(&mut types, frame, 0);
-		let m = parameter(&mut types, frame, 1);
+		let t = parameter(&envs, frame, 0);
+		let m = parameter(&envs, frame, 1);
 		let memory = types.intern_memory(MemoryIdx::new(0), &[]);
 		let original = nested_signature(&mut types, t, m);
 
@@ -2646,8 +2600,8 @@ mod tests {
 		let mut types = TypeInterner::for_tests();
 		let envs = root_frames(&mut types);
 		let frame = GenericFrameIdx::new(1);
-		let t = parameter(&mut types, frame, 0);
-		let m = parameter(&mut types, frame, 1);
+		let t = parameter(&envs, frame, 0);
+		let m = parameter(&envs, frame, 1);
 		let original = nested_signature(&mut types, t, m);
 		let count = types.entries.len();
 
@@ -2656,7 +2610,7 @@ mod tests {
 				original,
 				Substitution {
 					frames: &envs,
-					frame: GenericFrameIdx::new(2),
+					frame: GenericFrameIdx::ROOT,
 					args: &[]
 				},
 			),
@@ -2681,8 +2635,8 @@ mod tests {
 		let mut types = TypeInterner::for_tests();
 		let envs = root_frames(&mut types);
 		let frame = GenericFrameIdx::new(1);
-		let t = parameter(&mut types, frame, 0);
-		let u = parameter(&mut types, frame, 1);
+		let t = parameter(&envs, frame, 0);
+		let u = parameter(&envs, frame, 1);
 		let substitution = Substitution {
 			frames: &envs,
 			frame,
@@ -2715,7 +2669,7 @@ mod tests {
 		let mut types = TypeInterner::for_tests();
 		let envs = root_frames(&mut types);
 		let frame = GenericFrameIdx::new(1);
-		let t = parameter(&mut types, frame, 0);
+		let t = parameter(&envs, frame, 0);
 		let substitution = Substitution {
 			frames: &envs,
 			frame,
@@ -2765,8 +2719,8 @@ mod tests {
 		let mut types = TypeInterner::for_tests();
 		let envs = root_frames(&mut types);
 		let frame = GenericFrameIdx::new(1);
-		let t = parameter(&mut types, frame, 0);
-		let u = parameter(&mut types, frame, 1);
+		let t = parameter(&envs, frame, 0);
+		let u = parameter(&envs, frame, 1);
 		let original = types.intern_tuple(&[t, u]);
 		let replacement = types.intern_tuple(&[t, t]);
 		let expected = types.intern_tuple(&[u, replacement]);
@@ -2790,7 +2744,7 @@ mod tests {
 		let mut types = TypeInterner::for_tests();
 		let envs = root_frames(&mut types);
 		let frame = GenericFrameIdx::new(1);
-		let subject = parameter(&mut types, frame, 0);
+		let subject = parameter(&envs, frame, 0);
 		let projection = types.intern_projection(AliasIdx::new(0), subject);
 		let result = types.substitute(
 			projection,
@@ -2822,7 +2776,6 @@ mod tests {
 		let envs = root_frames(&mut types);
 		let leaves = [
 			Type::Error,
-			Type::Infer,
 			Type::Never,
 			Type::ConstInt,
 			Type::ConstFloat,
@@ -2885,8 +2838,8 @@ mod tests {
 		let mut types = TypeInterner::for_tests();
 		let envs = root_frames(&mut types);
 		let frame = GenericFrameIdx::new(1);
-		let t = parameter(&mut types, frame, 0);
-		let u = parameter(&mut types, frame, 1);
+		let t = parameter(&envs, frame, 0);
+		let u = parameter(&envs, frame, 1);
 
 		let enum_ = types.intern_enum(EnumIdx::new(0), &[t]);
 		assert_eq!(
@@ -2926,8 +2879,9 @@ mod tests {
 		let mut types = TypeInterner::for_tests();
 		let envs = root_frames(&mut types);
 		let frame = GenericFrameIdx::new(1);
-		let t = parameter(&mut types, frame, 0);
-		for replacement in [TypeIndex::ERROR, TypeIndex::INFER] {
+		let t = parameter(&envs, frame, 0);
+		let var = types.intern(Type::InferVar(InferVarIdx::new(0)));
+		for replacement in [TypeIndex::ERROR, var] {
 			assert_eq!(
 				types.substitute(
 					t,
@@ -2950,7 +2904,7 @@ mod tests {
 		let mut types = TypeInterner::for_tests();
 		let envs = root_frames(&mut types);
 		let frame = GenericFrameIdx::new(1);
-		let u = parameter(&mut types, frame, 1);
+		let u = parameter(&envs, frame, 1);
 		types.substitute(
 			u,
 			Substitution {

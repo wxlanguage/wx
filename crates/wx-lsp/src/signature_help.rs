@@ -38,7 +38,7 @@ pub(crate) fn signature_help(
 	// A child is stored before its parent. Choosing the narrowest argument
 	// list finds the innermost call, even when the surrounding file is broken.
 	let (call, arguments) = (0..ast.exprs.kinds.len())
-		.map(|index| ExprId(index as u32))
+		.map(|index| ExprId::new(index as u32))
 		.filter_map(|expr| match ast.expr(expr) {
 			Expression::Call { arguments, .. } => Some((expr, arguments)),
 			_ => None,

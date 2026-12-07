@@ -1102,7 +1102,8 @@ impl Semantics {
 			args: &args,
 		};
 		// An untyped constant's value is one exact number of its kind.
-		let declared = self.constants[usize::from(const_index)].ty;
+		let declared =
+			self.constants[usize::from(const_index)].ty().as_written();
 		let untyped = declared.is_const_kind();
 		let scalars = if untyped {
 			Ok(Vec::new())
@@ -1420,7 +1421,7 @@ impl Semantics {
 			ExprKind::Const { constant, .. }
 				if matches!(self.types.resolve(ty), Type::Pointer { .. })
 					&& self.types.is_unplaced(
-						self.constants[usize::from(constant)].ty,
+						self.constants[usize::from(constant)].ty().as_written(),
 					) =>
 			{
 				if let BodyOwner::Function(function) = owner.body {
@@ -1435,9 +1436,9 @@ impl Semantics {
 			// other data it is its elements, read from its body as each
 			// placed use reads it.
 			ExprKind::Const { constant, .. }
-				if self
-					.types
-					.is_unplaced(self.constants[usize::from(constant)].ty) =>
+				if self.types.is_unplaced(
+					self.constants[usize::from(constant)].ty().as_written(),
+				) =>
 			{
 				let root = match self.const_bodies[usize::from(constant)] {
 					ConstBody::Built(body) => self.body(body).root(),
@@ -2050,6 +2051,28 @@ impl Semantics {
 		owner: Owner<'_>,
 		ty: TypeIndex,
 	) -> TypeIndex {
+		let ty = if self.types.has_infer_var(ty) {
+			let body_idx = match owner.body {
+				BodyOwner::Const(c) => {
+					match self.const_bodies[usize::from(c)] {
+						ConstBody::Built(idx) => Some(idx),
+						_ => None,
+					}
+				}
+				BodyOwner::Function(f) => {
+					self.function_implementations[usize::from(f)].body()
+				}
+				BodyOwner::Global(g) => self.global_bodies[usize::from(g)],
+			};
+			if let Some(body_idx) = body_idx {
+				let Self { bodies, types, .. } = self;
+				bodies[usize::from(body_idx)].resolve_ty(types, ty)
+			} else {
+				ty
+			}
+		} else {
+			ty
+		};
 		if owner.args.is_empty() {
 			return ty;
 		}
@@ -2356,7 +2379,8 @@ impl Semantics {
 		owner: Owner<'_>,
 	) -> Result<Vec<Primitive>, ConstValueState> {
 		let signature = &self.constants[usize::from(const_index)];
-		let (ty, frame) = (signature.ty, signature.generic_params);
+		let (ty, frame) =
+			(signature.ty().in_own_frame(), signature.generic_params);
 		let ty = self.instance_type(strings, owner, ty);
 		let mut scalars = Vec::new();
 		let normalized_env = self.normalize_env(strings, frame);

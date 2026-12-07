@@ -149,7 +149,7 @@ fn profile_signature_help() {
 			.rev()
 			.filter_map(|index| {
 				let wx_compiler::ast::Expression::Call { arguments, .. } =
-					ast.expr(wx_compiler::ast::ExprId(index as u32))
+					ast.expr(wx_compiler::ast::ExprId::new(index as u32))
 				else {
 					return None;
 				};

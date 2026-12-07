@@ -777,7 +777,9 @@ impl Semantics {
 		else {
 			unreachable!("only a trait's constant resolves to `Abstract`")
 		};
-		if self.constants[usize::from(constant)].ty != TypeIndex::CONST_INT {
+		if self.constants[usize::from(constant)].ty().as_written()
+			!= TypeIndex::CONST_INT
+		{
 			return Ok(UntypedValue::Abstract(MemberValues::Unknown));
 		}
 		let position = self.trait_receiver_position(trait_index);

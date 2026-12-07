@@ -249,22 +249,14 @@ impl Semantics {
 				struct_index,
 				type_args,
 			} => {
-				let signature = &self.structs[usize::from(struct_index)];
-				let (frame, fields) =
-					(signature.generic_params, signature.field_types);
+				let fields =
+					self.structs[usize::from(struct_index)].field_types();
 				let args = ImplArgs::from(self.types.list(type_args));
-				// Read one field at a time: substituting may store more lists.
+				// Read one field at a time: instantiating may store more lists.
 				(0..fields.len())
 					.map(|at| {
-						let field = self.types.list(fields)[at];
-						part(self.types.substitute(
-							field,
-							Substitution {
-								frames: &self.generic_frames,
-								frame,
-								args: &args,
-							},
-						))
+						let field = fields.get(&self.types, at);
+						part(self.instantiate(field, &args))
 					})
 					.collect()
 			}
@@ -384,7 +376,7 @@ impl Semantics {
 		start: usize,
 	) -> Result<Expansion, SolverError> {
 		let fields = self.structs[usize::from(self.step_struct(owner))]
-			.field_types
+			.field_types()
 			.len();
 		let mut deps = FoundDeps::default();
 		for at in 0..fields {
@@ -518,7 +510,7 @@ impl Semantics {
 				Ok(true)
 			}
 			Type::Error
-			| Type::Infer
+			| Type::InferVar(_)
 			| Type::Never
 			| Type::ConstInt
 			| Type::ConstFloat
@@ -758,26 +750,17 @@ impl Semantics {
 	/// The type of the step's field: as written for a definition, with the
 	/// instance's arguments substituted for an instance.
 	fn step_field_type(&mut self, step: Step) -> TypeIndex {
-		let signature =
-			&self.structs[usize::from(self.step_struct(step.owner))];
-		let (decl_frame, fields) =
-			(signature.generic_params, signature.field_types);
-		let field = self.types.list(fields)[usize::from(step.field)];
+		let field = self.structs[usize::from(self.step_struct(step.owner))]
+			.field_types()
+			.get(&self.types, usize::from(step.field));
 		let StepOwner::Instance(key) = step.owner else {
-			return field;
+			return field.in_own_frame();
 		};
 		let Type::Struct { type_args, .. } = *self.types.resolve(key.ty) else {
 			unreachable!("an instance owner is a struct")
 		};
 		let args = ImplArgs::from(self.types.list(type_args));
-		self.types.substitute(
-			field,
-			Substitution {
-				frames: &self.generic_frames,
-				frame: decl_frame,
-				args: &args,
-			},
-		)
+		self.instantiate(field, &args)
 	}
 
 	/// Finds how `ty` stores an instance of `goal` directly, through finished
@@ -805,7 +788,7 @@ impl Semantics {
 				}
 				let owner = StepOwner::Instance(self.instance_key(env, ty));
 				let fields =
-					self.structs[usize::from(struct_index)].field_types.len();
+					self.structs[usize::from(struct_index)].field_types().len();
 				for at in 0..fields {
 					let step = Step {
 						owner,

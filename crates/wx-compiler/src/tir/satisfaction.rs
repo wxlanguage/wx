@@ -297,8 +297,8 @@ impl Semantics {
 				}
 				return false;
 			}
-			// Reported where it was resolved, or left to inference.
-			_ if *arg == TypeIndex::ERROR || *arg == TypeIndex::INFER => {
+			// Reported where it was resolved.
+			_ if *arg == TypeIndex::ERROR => {
 				return true;
 			}
 			// A named constant: its type is checked once types are known.
@@ -742,17 +742,13 @@ impl Semantics {
 		args: GenericArgs,
 		mut written: TypeIndex,
 	) -> Option<TextSpan> {
-		let (frame, param_index) = loop {
+		let slot = loop {
 			match *self.types.resolve(written) {
-				Type::GenericParam { frame, param_index } => {
-					break (frame, param_index);
-				}
+				Type::GenericParam { index, .. } => break index as usize,
 				Type::Alias { args, .. } => written = self.types.list(args)[0],
 				_ => return None,
 			}
 		};
-		let slot =
-			self.generic_frames.parent_count(frame) + param_index as usize;
 		Some(self.generic_args.spans(args)[slot])
 	}
 
@@ -1182,7 +1178,6 @@ mod tests {
 	use crate::tir::paths::PathResolver;
 	use crate::tir::resolutions::NameResolutions;
 	use crate::tir::signatures::tests::source_graph;
-	use crate::tir::types::Type;
 
 	/// A checked `Semantics` over the embedded core, with its interner.
 	struct TestCase {
@@ -1276,10 +1271,8 @@ mod tests {
 			};
 			let frame =
 				self.sema.functions[usize::from(function_index)].generic_params;
-			let param = self
-				.sema
-				.types
-				.intern(Type::GenericParam { frame, param_index });
+			let param = self.sema.generic_frames.param_types(frame)
+				[param_index as usize];
 			(param, self.sema.assumption_envs.normalized(frame))
 		}
 
@@ -1302,15 +1295,13 @@ mod tests {
 	}
 
 	#[test]
-	fn error_and_infer_are_recovery_not_proofs() {
+	fn error_is_recovery_not_proof() {
 		let mut case = TestCase::new("trait Foo {}");
 		let foo = case.trait_index("Foo");
-		for receiver in [TypeIndex::ERROR, TypeIndex::INFER] {
-			assert_eq!(
-				case.implements(AssumptionEnvIdx::ROOT, receiver, foo),
-				Err(SolverError::Poisoned)
-			);
-		}
+		assert_eq!(
+			case.implements(AssumptionEnvIdx::ROOT, TypeIndex::ERROR, foo),
+			Err(SolverError::Poisoned)
+		);
 	}
 
 	#[test]

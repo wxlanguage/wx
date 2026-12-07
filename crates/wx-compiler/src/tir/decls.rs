@@ -91,7 +91,7 @@ index_newtype!(PackageInstanceIdx);
 index_newtype!(PackageChainIdx);
 
 impl PackageChainIdx {
-	pub(super) const EMPTY: Self = Self(0);
+	pub(super) const EMPTY: Self = Self::new(0);
 }
 
 /// One package instance: either the implicit self-instance of a package
@@ -962,7 +962,7 @@ pub struct InherentMemberDecl {
 impl DeclIdx {
 	/// A package's own entry, the first in its table, which `self` and
 	/// `package` at its root, and `super` in its top-level modules, name.
-	pub(super) const SELF: Self = DeclIdx(0);
+	pub(super) const SELF: Self = DeclIdx::new(0);
 }
 
 /// One declaration as written: its node, by id in the tree of `file_id`.
@@ -4923,7 +4923,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 			ast::Item::ModuleDeclaration { .. } => {}
 			ast::Item::Trait { name, items, .. } => {
 				let trait_index =
-					TraitIdx(u32::try_from(self.traits.len()).unwrap());
+					TraitIdx::new(u32::try_from(self.traits.len()).unwrap());
 				let loc = self.push_decl(
 					Namespace::from(namespace),
 					ItemDecl::new(
@@ -5191,7 +5191,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				let mut members: Vec<InherentMemberDecl> = Vec::new();
 				let mut bindings: FxHashMap<SymbolU32, MemberIdx> =
 					FxHashMap::default();
-				let block_index = InherentImplIdx(
+				let block_index = InherentImplIdx::new(
 					u32::try_from(self.inherent_impls.len()).unwrap(),
 				);
 				self.ast_nodes.push(AstEntry {
@@ -5660,7 +5660,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				// Its trait is generated: a row of its own, with the typeset's
 				// name and visibility and an empty span at the typeset's name.
 				let trait_index =
-					TraitIdx(u32::try_from(self.traits.len()).unwrap());
+					TraitIdx::new(u32::try_from(self.traits.len()).unwrap());
 				let trait_decl = self.push_decl(
 					Namespace::from(namespace),
 					ItemDecl::new(

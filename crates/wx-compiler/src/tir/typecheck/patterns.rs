@@ -21,6 +21,7 @@
 //! are reported; an aggregate that has one still needs aggregate matching,
 //! which is a later checkpoint. Such values can always be bound instead.
 
+use smallvec::SmallVec;
 use std::ops::Range;
 
 use codespan_reporting::diagnostic::{Diagnostic, Label};
@@ -43,7 +44,9 @@ use crate::tir::paths::PathTarget;
 use crate::tir::resolutions::{Definition, Reference, Site};
 use crate::tir::signatures::{InferPolicy, Semantics};
 use crate::tir::solver::SolverError;
-use crate::tir::types::{GenericArgs, GenericFrameOwner, Type, TypeIndex};
+use crate::tir::types::{
+	GenericArgs, GenericFrameOwner, INLINE_GENERIC_ARGS, Type, TypeIndex,
+};
 use crate::vfs::FileId;
 
 /// Validate a positional pattern list and return the element range covered by
@@ -241,6 +244,12 @@ impl BodyBuilder<'_, '_> {
 	) -> PatIdx {
 		let ast = self.ast();
 		let span = ast.pattern_span(pattern);
+		let expected = match ast.pattern(pattern) {
+			ast::Pattern::Wildcard | ast::Pattern::Binding { .. } => {
+				self.infer.resolve(&mut self.sema.types, expected)
+			}
+			_ => self.require_known_head(expected),
+		};
 		match ast.pattern(pattern) {
 			ast::Pattern::Wildcard => {
 				self.body
@@ -335,7 +344,6 @@ impl BodyBuilder<'_, '_> {
 		match *self.sema.types.resolve(normalized) {
 			// A literal or inference placeholder has its own diagnostic.
 			Type::Error
-			| Type::Infer
 			| Type::ConstInt
 			| Type::ConstFloat
 			| Type::ConstChar => return Ok(()),
@@ -497,7 +505,10 @@ impl BodyBuilder<'_, '_> {
 							),
 					);
 				}
-				if self.sema.types.meet(bound.ty, expected).is_none() {
+				if bound.ty != expected
+					&& bound.ty != TypeIndex::ERROR
+					&& expected != TypeIndex::ERROR
+				{
 					let diagnostic = self.binding_mismatch(
 						bound.ty,
 						expected,
@@ -1156,7 +1167,7 @@ impl BodyBuilder<'_, '_> {
 					key,
 					&instances,
 					segment,
-					InferPolicy::Allow,
+					&mut InferPolicy::Allow(&mut self.infer),
 				);
 				return self.pattern_type_owner(ty, segment, span, expected);
 			}
@@ -1186,15 +1197,19 @@ impl BodyBuilder<'_, '_> {
 				self.sema.decls.package_id(key),
 			);
 			let own_len = self.sema.generic_frames.params(own).len();
-			let mut written = vec![TypeIndex::INFER; pkg_args.len() + own_len]
-				.into_boxed_slice();
-			written[..pkg_args.len()].copy_from_slice(&pkg_args);
+			let mut slots: SmallVec<[Option<TypeIndex>; INLINE_GENERIC_ARGS]> =
+				(pkg_args.iter())
+					.map(|&arg| Some(arg))
+					.chain(std::iter::repeat_n(None, own_len))
+					.collect();
 			self.write_type_args(
 				segment,
 				own,
 				GenericFrameOwner::Struct(struct_index),
-				&mut written,
+				&mut slots,
 			);
+			let written: Box<[TypeIndex]> =
+				self.fill_infer_vars(params, segment.ident.span, &slots);
 			(struct_index, written)
 		};
 		self.pattern_struct_from_args(struct_index, &written, span, expected)
@@ -1264,17 +1279,35 @@ impl BodyBuilder<'_, '_> {
 	) -> Option<(FieldOwner, TypeIndex, Vec<TypeIndex>)> {
 		let named = self.sema.types.intern_struct(struct_index, written);
 		let ty = if expected == TypeIndex::ERROR {
+			self.infer.bind_to_error(&self.sema.types, named);
 			TypeIndex::ERROR
-		} else {
-			match self.sema.types.meet(expected, named) {
-				Some(ty) => ty,
-				None => {
-					let diagnostic =
-						self.context().mismatch_at(expected, named, span);
-					self.sema.diagnostics.push(diagnostic);
-					return None;
-				}
+		} else if self.sema.types.has_infer_var(named)
+			|| self.sema.types.has_infer_var(expected)
+		{
+			let expected_norm = self.try_normalize(expected);
+			let named_norm = self.try_normalize(named);
+			if self
+				.infer
+				.unify(&self.sema.types, expected_norm, named_norm)
+			{
+				self.infer.resolve(&mut self.sema.types, expected_norm)
+			} else {
+				self.infer.bind_to_error(&self.sema.types, named);
+				let expected_disp =
+					self.infer.resolve(&mut self.sema.types, expected);
+				let named_disp =
+					self.infer.resolve(&mut self.sema.types, named);
+				let diagnostic =
+					self.context().mismatch_at(expected_disp, named_disp, span);
+				self.sema.diagnostics.push(diagnostic);
+				return None;
 			}
+		} else if expected == named {
+			named
+		} else {
+			let diagnostic = self.context().mismatch_at(expected, named, span);
+			self.sema.diagnostics.push(diagnostic);
+			return None;
 		};
 		let type_args: Vec<TypeIndex> = match *self.sema.types.resolve(ty) {
 			Type::Struct { type_args, .. } => {
@@ -1283,7 +1316,7 @@ impl BodyBuilder<'_, '_> {
 			_ => vec![TypeIndex::ERROR; written.len()],
 		};
 		let count = self.sema.structs[usize::from(struct_index)]
-			.field_types
+			.field_types()
 			.len();
 		let types = (0..count)
 			.map(|field| {
@@ -1372,18 +1405,12 @@ impl BodyBuilder<'_, '_> {
 			.package_id(self.sema.decls.enums[usize::from(enum_index)].loc);
 		let pkg_frame = self.sema.package_frame(pkg_id);
 		let named = self.sema.types.intern_enum(enum_index, pkg_args);
-		let ty = if expected == TypeIndex::ERROR {
-			TypeIndex::ERROR
+		let ty = if expected == TypeIndex::ERROR || expected == named {
+			expected
 		} else {
-			match self.sema.types.meet(expected, named) {
-				Some(ty) => ty,
-				None => {
-					let diagnostic =
-						self.context().mismatch_at(expected, named, span);
-					self.sema.diagnostics.push(diagnostic);
-					return None;
-				}
-			}
+			let diagnostic = self.context().mismatch_at(expected, named, span);
+			self.sema.diagnostics.push(diagnostic);
+			return None;
 		};
 		let types = self
 			.sema
@@ -1594,27 +1621,17 @@ impl BodyBuilder<'_, '_> {
 							segments,
 							target_pkg,
 						);
-						let (ty, generic_params) = {
-							let signature =
-								&self.sema.constants[usize::from(constant)];
-							(signature.ty, signature.generic_params)
-						};
+						let declared =
+							self.sema.constants[usize::from(constant)].ty();
+						let ty = self.sema.instantiate(declared, &pkg_args);
 						let (ty, type_args) = if pkg_args.is_empty() {
 							let env = self
 								.sema
 								.assumption_envs
-								.normalized(generic_params);
+								.normalized(declared.frame());
 							let ty = self.context().normalized_in(ty, env);
 							(ty, GenericArgs::EMPTY)
 						} else {
-							let ty = self.sema.types.substitute(
-								ty,
-								crate::tir::types::Substitution {
-									frames: &self.sema.generic_frames,
-									frame: generic_params,
-									args: &pkg_args,
-								},
-							);
 							let ty = self.context().normalized(ty);
 							let type_args = self
 								.sema
@@ -1659,7 +1676,7 @@ impl BodyBuilder<'_, '_> {
 				}
 			}
 			Ok(ValuePath::Member(path)) => {
-				match self.select_constant(path, expected) {
+				match self.select_constant(path, Some(expected)) {
 					Some((
 						ExprKind::Const {
 							constant,

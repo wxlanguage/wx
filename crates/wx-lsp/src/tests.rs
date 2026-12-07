@@ -4915,6 +4915,19 @@ fn signature_help_instantiates_types_and_keeps_unknown_generic_names() {
 	}
 }
 
+/// The constructed type is in the caller's terms already: its parameters are
+/// not the struct's to substitute again.
+#[test]
+fn signature_help_shows_a_constructed_type_in_the_callers_parameters() {
+	let source = "struct Pair<A: StackValue, B: StackValue>(first: A, second: B);\n\
+		func f<T: StackValue, U: StackValue>(t: T, u: U) { Pair(u, $0t); }";
+	let help = signature_help(source, true).unwrap();
+	assert_eq!(
+		help.signatures[0].label,
+		"Pair(first: U, second: T) -> Pair<U, T>"
+	);
+}
+
 #[test]
 fn signature_help_supports_function_items_references_and_tuple_parameters() {
 	for (body, expected, active) in [

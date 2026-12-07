@@ -451,7 +451,7 @@ impl Shapes for BodyContext<'_> {
 			} => {
 				let type_args = self.sema.types.list(type_args).to_vec();
 				let count = self.sema.structs[usize::from(struct_index)]
-					.field_types
+					.field_types()
 					.len();
 				(0..count)
 					.map(|field| {

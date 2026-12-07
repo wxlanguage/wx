@@ -303,15 +303,18 @@ impl Semantics {
 			Definition::Member(MemberKind::AssociatedType(index)) => {
 				self.alias(index)?.value?
 			}
-			Definition::InherentImplTarget(index) => {
-				self.inherent_impls[usize::from(index)]
-					.as_ref()?
-					.target
-					.inner
-			}
-			Definition::TraitImplTarget(index) => {
-				self.trait_impls[usize::from(index)].as_ref()?.target.inner
-			}
+			Definition::InherentImplTarget(index) => self.inherent_impls
+				[usize::from(index)]
+			.as_ref()?
+			.target()
+			.inner
+			.as_written(),
+			Definition::TraitImplTarget(index) => self.trait_impls
+				[usize::from(index)]
+			.as_ref()?
+			.target()
+			.inner
+			.as_written(),
 			_ => return None,
 		};
 		match *self.types.resolve(target) {
@@ -374,12 +377,12 @@ impl Semantics {
 				let header =
 					self.inherent_impls[usize::from(index)].as_ref()?;
 				let file = decls.inherent_impls[usize::from(index)].file_id;
-				Some(SourceSpan::new(file, header.target.span))
+				Some(SourceSpan::new(file, header.target().span))
 			}
 			Definition::TraitImplTarget(index) => {
 				let header = self.trait_impls[usize::from(index)].as_ref()?;
 				let file = decls.trait_impls[usize::from(index)].file_id;
-				Some(SourceSpan::new(file, header.target.span))
+				Some(SourceSpan::new(file, header.target().span))
 			}
 			Definition::Parameter {
 				function,

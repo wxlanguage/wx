@@ -30,8 +30,8 @@ use super::solver::{
 	SolverError, Verdict,
 };
 use super::types::{
-	GenericArgs, GenericFrameIdx, GenericFrameOwner, ImplKind, ParamKind,
-	Substitution, Type, TypeIndex,
+	GenericArgs, GenericFrameIdx, GenericFrameOwner, ImplKind, ParamKind, Type,
+	TypeIndex,
 };
 use crate::ast::StringInterner;
 use crate::diagnostics::{DiagnosticCode, SourceSpan};
@@ -924,10 +924,8 @@ impl Semantics {
 				constant,
 				type_args,
 			} => (constant, type_args),
-			Type::GenericParam { frame, param_index } => {
-				let ParamKind::Const { ty } =
-					self.generic_frames.param_kind(frame, param_index)
-				else {
+			Type::GenericParam { kind, .. } => {
+				let ParamKind::Const { ty } = kind else {
 					unreachable!("a type parameter is no constant")
 				};
 				return Ok(match ty {
@@ -987,26 +985,18 @@ impl Semantics {
 		constant: ConstIdx,
 		args: &[TypeIndex],
 	) -> Result<TypeIndex, SolverError> {
-		let signature = &self.constants[usize::from(constant)];
-		let (ty, frame) = (signature.ty, signature.generic_params);
+		let declared = self.constants[usize::from(constant)].ty();
 		if args.is_empty() {
-			let env = self.normalize_env(strings, frame);
+			let env = self.normalize_env(strings, declared.frame());
 			return self.normalize(
 				strings,
 				env,
-				ty,
+				declared.in_own_frame(),
 				NormalizationDepth::Deep,
 				RewriteMode::TypesAndValues,
 			);
 		}
-		let ty = self.types.substitute(
-			ty,
-			Substitution {
-				frames: &self.generic_frames,
-				frame,
-				args,
-			},
-		);
+		let ty = self.instantiate(declared, args);
 		self.normalize(
 			strings,
 			assumption_context,
@@ -1022,13 +1012,7 @@ impl Semantics {
 			Type::ConstRef { constant, .. } => {
 				Some(NamedConstant::Item(constant))
 			}
-			Type::GenericParam { frame, param_index } => {
-				Some(NamedConstant::Param(
-					self.generic_frames.params(frame)[param_index as usize]
-						.name
-						.inner,
-				))
-			}
+			Type::GenericParam { name, .. } => Some(NamedConstant::Param(name)),
 			_ => None,
 		}
 	}
@@ -1077,8 +1061,8 @@ impl Semantics {
 				(ty, Some((constant, args)))
 			}
 			_ => (
-				self.generic_frames
-					.const_param_type(&self.types, constant)
+				self.types
+					.const_param_type(constant)
 					.expect("a named constant is an item or a parameter"),
 				None,
 			),

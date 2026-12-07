@@ -142,10 +142,15 @@ impl Semantics {
 		else {
 			unreachable!("requirements are final once every signature exists")
 		};
-		if own.len() == 0 {
+		let parent_written = self.assumption_envs.written(parent);
+		// A trait's own `Self: Trait` is in its env even when it states no
+		// clause.
+		let own_reflexive = (written != parent_written)
+			.then(|| self.assumption_envs.get(written).reflexive)
+			.flatten();
+		if own.len() == 0 && own_reflexive.is_none() {
 			return parent_env;
 		}
-		let parent_written = self.assumption_envs.written(parent);
 		let parent_kept = parent_env == parent_written;
 		if parent_kept && !self.may_rewrite(written, own) {
 			return written;
@@ -159,8 +164,11 @@ impl Semantics {
 		let rewriting_env = if parent_kept {
 			written
 		} else {
-			self.assumption_envs
-				.push_final(parent_env, None, written_own)
+			self.assumption_envs.push_final(
+				parent_env,
+				own_reflexive,
+				written_own,
+			)
 		};
 		self.assumption_envs.set_normalization(
 			frame,
@@ -230,16 +238,16 @@ impl Semantics {
 				Clause::Trait(TraitClause { subject, .. })
 				| Clause::Representable(RepresentableClause {
 					subject, ..
-				}) => self.root_frame(subject).is_none(),
+				}) => self.root_param(subject).is_none(),
 			})
 	}
 
-	/// The frame whose parameter `ty`'s projection path starts at; `None`
-	/// for a path that starts at no parameter.
-	fn root_frame(&self, mut ty: TypeIndex) -> Option<GenericFrameIdx> {
+	/// The flat index of the parameter `ty`'s projection path starts at;
+	/// `None` for a path that starts at no parameter.
+	fn root_param(&self, mut ty: TypeIndex) -> Option<u32> {
 		loop {
 			match *self.types.resolve(ty) {
-				Type::GenericParam { frame, .. } => return Some(frame),
+				Type::GenericParam { index, .. } => return Some(index),
 				Type::Alias { args, .. } => ty = self.types.list(args)[0],
 				_ => return None,
 			}
@@ -367,9 +375,16 @@ impl Semantics {
 					// About the frame's own parameters, the parent knows
 					// nothing and the frame's own rules must not apply.
 					Provenance::Own
-						if scope.own_frame.is_some()
-							&& self.root_frame(written.projection)
-								== scope.own_frame =>
+						if scope.own_frame.is_some_and(|frame| {
+							self.root_param(written.projection).is_some_and(
+								|index| {
+									index as usize
+										>= self
+											.generic_frames
+											.parent_count(frame)
+								},
+							)
+						}) =>
 					{
 						written.projection
 					}

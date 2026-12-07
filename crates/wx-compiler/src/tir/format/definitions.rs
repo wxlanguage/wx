@@ -94,7 +94,9 @@ impl<'a> DefinitionFormatter<'a> {
 			Reference::Return { function } => {
 				f.push_str(Keyword::Return.as_str());
 				f.push('(');
-				let result = sema.functions[usize::from(function)].return_type;
+				let result = sema.functions[usize::from(function)]
+					.return_type()
+					.as_written();
 				this.write_values(&mut f, result);
 			}
 			_ => return None,
@@ -299,12 +301,12 @@ impl<'a> DefinitionFormatter<'a> {
 				let header =
 					sema.inherent_impls[usize::from(index)].as_ref()?;
 				f.push_str("type Self = ");
-				self.write_type(f, header.target.inner);
+				self.write_type(f, header.target().inner.as_written());
 			}
 			Definition::TraitImplTarget(index) => {
 				let header = sema.trait_impls[usize::from(index)].as_ref()?;
 				f.push_str("type Self = ");
-				self.write_type(f, header.target.inner);
+				self.write_type(f, header.target().inner.as_written());
 			}
 			Definition::Label { .. } => return None,
 			Definition::JumpTarget { owner, target } => {
@@ -346,8 +348,10 @@ impl<'a> DefinitionFormatter<'a> {
 				let decl = &sema.decls.functions[usize::from(function)];
 				let signature = &sema.functions[usize::from(function)];
 				let parameter = usize::from(parameter);
-				let &ty =
-					sema.types.list(signature.param_types).get(parameter)?;
+				let &ty = sema
+					.types
+					.list(signature.param_types().as_written())
+					.get(parameter)?;
 				let name = sema
 					.decls
 					.params
@@ -383,7 +387,7 @@ impl<'a> DefinitionFormatter<'a> {
 					f.push('(');
 					write_separated(
 						f,
-						sema.types.list(signature.field_types),
+						sema.types.list(signature.field_types().as_written()),
 						|f, &ty| self.write_type(f, ty),
 					);
 					f.push(')');
@@ -404,7 +408,7 @@ impl<'a> DefinitionFormatter<'a> {
 		f.push('(');
 		let params = sema
 			.types
-			.list(signature.param_types)
+			.list(signature.param_types().as_written())
 			.iter()
 			.zip(sema.decls.params.names(decl.params));
 		write_separated(f, params, |f, (&ty, &name)| {
@@ -413,7 +417,7 @@ impl<'a> DefinitionFormatter<'a> {
 			}
 			self.write_type(f, ty);
 		});
-		self.write_result(f, signature.return_type);
+		self.write_result(f, signature.return_type().as_written());
 		Some(())
 	}
 
@@ -658,7 +662,7 @@ impl<'a> DefinitionFormatter<'a> {
 		f.push_str(" { ");
 		let members = (decl.member_impls.iter()).filter_map(|&member| {
 			let header = self.sema.trait_impls[usize::from(member)].as_ref()?;
-			Some(header.target.inner)
+			Some(header.target().inner.as_written())
 		});
 		write_separated(f, members, |f, ty| self.write_type(f, ty));
 		f.push_str(" }");
@@ -685,8 +689,12 @@ impl<'a> DefinitionFormatter<'a> {
 		f.push_str(self.name(self.sema.decls.item(decl.loc).name));
 		self.write_generic_params(f, self.own_generic_params(function));
 		f.push('(');
-		let params = (self.sema.types.list(signature.param_types).iter())
-			.zip(self.sema.decls.params.names(decl.params));
+		let params = (self
+			.sema
+			.types
+			.list(signature.param_types().as_written())
+			.iter())
+		.zip(self.sema.decls.params.names(decl.params));
 		write_separated(f, params, |f, (&ty, name)| {
 			if let Some(name) = name {
 				f.push_str(self.symbol(*name));
@@ -694,7 +702,7 @@ impl<'a> DefinitionFormatter<'a> {
 			}
 			self.write_type(f, ty);
 		});
-		self.write_result(f, signature.return_type);
+		self.write_result(f, signature.return_type().as_written());
 	}
 
 	/// A trait's or an impl's header, an impl's read in its own scope.
@@ -724,7 +732,7 @@ impl<'a> DefinitionFormatter<'a> {
 					),
 				);
 				f.push(' ');
-				this.write_type(f, header.target.inner);
+				this.write_type(f, header.target().inner.as_written());
 			}
 			MemberOwner::TraitImpl(index) => {
 				let header = sema.trait_impls[usize::from(index)].as_ref()?;
@@ -742,7 +750,7 @@ impl<'a> DefinitionFormatter<'a> {
 				f.push(' ');
 				f.push_str(self.name(sema.decls.item(decl.loc).name));
 				f.push_str(" for ");
-				this.write_type(f, header.target.inner);
+				this.write_type(f, header.target().inner.as_written());
 			}
 		}
 		Some(())
@@ -761,7 +769,7 @@ impl<'a> DefinitionFormatter<'a> {
 			),
 		);
 		f.push('(');
-		let fields = self.sema.types.list(signature.field_types);
+		let fields = self.sema.types.list(signature.field_types().as_written());
 		write_separated(f, fields.iter().enumerate(), |f, (at, &ty)| {
 			let field = FieldIdx::new(at as u32);
 			self.write_field_declaration(
@@ -801,7 +809,7 @@ impl<'a> DefinitionFormatter<'a> {
 		f.push_str("const ");
 		f.push_str(self.name(self.sema.decls.item(constant.loc).name));
 		f.push_str(": ");
-		self.write_type(f, signature.ty);
+		self.write_type(f, signature.ty().as_written());
 	}
 
 	/// `type Name: Bounds = Value`: a declaration's bounds and default, or
@@ -829,7 +837,7 @@ impl<'a> DefinitionFormatter<'a> {
 		let &Type::Enum { enum_index, .. } = self
 			.sema
 			.types
-			.resolve(self.sema.constants[usize::from(index)].ty)
+			.resolve(self.sema.constants[usize::from(index)].ty().as_written())
 		else {
 			return None;
 		};
@@ -845,9 +853,9 @@ impl<'a> DefinitionFormatter<'a> {
 	/// The types of `owner`'s fields, in declaration order.
 	fn field_types(&self, owner: FieldOwner) -> TypeList {
 		match owner {
-			FieldOwner::Struct(index) => {
-				self.sema.structs[usize::from(index)].field_types
-			}
+			FieldOwner::Struct(index) => self.sema.structs[usize::from(index)]
+				.field_types()
+				.as_written(),
 			FieldOwner::Enum(index) => {
 				self.sema.enums[usize::from(index)].field_types
 			}

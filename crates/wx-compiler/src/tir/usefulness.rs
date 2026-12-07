@@ -87,7 +87,7 @@ pub(super) struct Patterns {
 }
 
 impl Patterns {
-	pub(super) const WILD: PatId = PatId(0);
+	pub(super) const WILD: PatId = PatId::new(0);
 
 	pub(super) fn new() -> Self {
 		Self {

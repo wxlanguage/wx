@@ -850,7 +850,7 @@ impl Semantics {
 		let assumption_context = ty.env();
 		let form = match *self.types.resolve(ty.ty()) {
 			Type::Error
-			| Type::Infer
+			| Type::InferVar(_)
 			| Type::ConstInt
 			| Type::ConstFloat
 			| Type::ConstChar
@@ -1119,9 +1119,9 @@ mod tests {
 		}
 
 		fn param_types(&self, name: &str) -> &[TypeIndex] {
-			self.sema
-				.types
-				.list(self.function_signature(name).param_types)
+			self.sema.types.list(
+				self.function_signature(name).param_types().in_own_frame(),
+			)
 		}
 	}
 	/// The declarations a layout test builds on: a 32-bit and a 64-bit

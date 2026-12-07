@@ -28,16 +28,21 @@ mod blocks;
 mod calls;
 mod decide;
 mod exhaustiveness;
+mod infer;
 mod members;
 mod patterns;
 mod places;
 
+pub(super) use infer::InferVarOrigin;
+pub use infer::InferenceTable;
 pub use patterns::{FieldListShape, positional_pattern_gap};
 
 use calls::{CallTarget, Callee, GivenArgument};
+use infer::{InferVarInfo, PendingCheck};
 use members::{MemberPath, RootedPath};
 
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 
 use codespan_reporting::diagnostic::{Diagnostic, Label};
 use string_interner::symbol::SymbolU32;
@@ -71,8 +76,8 @@ use super::signatures::{
 };
 use super::solver::{NormalizationDepth, RewriteMode, SolverError};
 use super::types::{
-	GenericArgs, GenericFrameIdx, GenericFrameOwner, ImplKind, ParamKind,
-	Substitution, Type, TypeIndex,
+	GenericArgs, GenericFrameIdx, GenericFrameOwner, INLINE_GENERIC_ARGS,
+	ImplKind, ParamKind, Type, TypeIndex, learn_slot,
 };
 use crate::ast::{
 	self, AST, ArgumentList, BinaryOp, Keyword, Ownership, Spanned,
@@ -80,7 +85,6 @@ use crate::ast::{
 };
 use crate::diagnostics::{DiagnosticCode, SourceSpan, TextSpan};
 use crate::vfs::FileId;
-use members::Expected;
 
 /// A body in the scope it is written in: what is valid on it whatever wrote
 /// it. It normalizes, compares, reports, checks usefulness and decides what
@@ -127,6 +131,11 @@ pub(super) struct BodyBuilder<'a, 'ast> {
 	/// What each scope's value is checked against, index-aligned with the
 	/// body's scopes.
 	scope_types: Vec<ScopeType>,
+	/// Function-scoped inference variables and their union-find table.
+	/// Moved onto `Body` once settled in `finish()`.
+	infer: InferenceTable,
+	/// Checks that met an unresolved `InferVar` and wait until `finish()`.
+	pending_checks: Vec<PendingCheck>,
 }
 
 /// Whether a local a name finds can be used where the name is written.
@@ -159,11 +168,11 @@ struct OpenTarget {
 /// The type a scope's value is held to while its block is checked.
 #[derive(Clone, Copy)]
 struct ScopeType {
-	/// What the context expects of the scope's value; `INFER` for nothing.
-	expected: TypeIndex,
+	/// What the context expects of the scope's value, if anything.
+	expected: Option<TypeIndex>,
 	/// The type the first value given to the scope settled on (its result,
-	/// a `break`, a `return`); `INFER` until one does.
-	ty: TypeIndex,
+	/// a `break`, a `return`); `None` until one does.
+	ty: Option<TypeIndex>,
 	/// The state a `continue` restarting the scope gives it: its parameters'
 	/// types as one, `()` for a scope without any.
 	state: TypeIndex,
@@ -253,9 +262,8 @@ impl<'a> BodyContext<'a> {
 		}
 	}
 
-	/// Whether two types are equal once `facts` have rewritten both, where a
-	/// part of `expected` not known yet (`INFER`, a written `_`) fits any
-	/// part. `Err` means one does not normalize and that is explained: by
+	/// Whether two types are equal once `facts` have rewritten both. `Err`
+	/// means one does not normalize and that is explained: by
 	/// its owner, or here, at `site`.
 	fn equality(
 		&mut self,
@@ -264,7 +272,7 @@ impl<'a> BodyContext<'a> {
 		facts: RewriteMode,
 		site: TextSpan,
 	) -> Result<TypeEquality, ()> {
-		if self.fits(expected, actual) {
+		if expected == actual {
 			return Ok(TypeEquality::Equal);
 		}
 		if !self.sema.types.has_projection(expected)
@@ -274,7 +282,7 @@ impl<'a> BodyContext<'a> {
 		}
 		let expected = self.normalize_at(expected, facts, site)?;
 		let actual = self.normalize_at(actual, facts, site)?;
-		Ok(if self.fits(expected, actual) {
+		Ok(if expected == actual {
 			TypeEquality::Equal
 		} else if facts == RewriteMode::Types
 			&& (self.sema.types.has_const_ref(expected)
@@ -286,37 +294,18 @@ impl<'a> BodyContext<'a> {
 		})
 	}
 
-	/// Whether `actual` is `expected` as it is written: the same type, or
-	/// one that fills its parts not known yet.
-	fn fits(&mut self, expected: TypeIndex, actual: TypeIndex) -> bool {
-		expected == actual
-			|| self.sema.types.has_infer(expected)
-				&& self.sema.types.meet(expected, actual).is_some()
-	}
-
 	/// A field's type, as expected of the value given for it: as declared,
-	/// with the struct's type arguments `args` for its parameters. An argument
-	/// not known yet leaves its parts `INFER`, which expect nothing.
+	/// with the struct's type arguments `args` for its parameters.
 	fn field_type(
 		&mut self,
 		struct_index: StructIdx,
 		args: &[TypeIndex],
 		field: usize,
 	) -> TypeIndex {
-		let ty = self
-			.sema
-			.types
-			.list(self.sema.structs[usize::from(struct_index)].field_types)
-			[field];
-		let ty = self.sema.types.substitute(
-			ty,
-			Substitution {
-				frames: &self.sema.generic_frames,
-				frame: self.sema.structs[usize::from(struct_index)]
-					.generic_params,
-				args,
-			},
-		);
+		let declared = self.sema.structs[usize::from(struct_index)]
+			.field_types()
+			.get(&self.sema.types, field);
+		let ty = self.sema.instantiate(declared, args);
 		let ty = self.normalized(ty);
 		self.sema.types.collapse_error(ty)
 	}
@@ -455,6 +444,8 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			finished_targets: Vec::new(),
 			lookup: FxHashMap::default(),
 			scope_types: Vec::new(),
+			infer: InferenceTable::default(),
+			pending_checks: Vec::new(),
 		}
 	}
 
@@ -466,7 +457,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		span: TextSpan,
 		build: impl FnOnce(&mut Self) -> R,
 	) -> R {
-		let scope = self.enter_scope(ScopeKind::Static, span, TypeIndex::INFER);
+		let scope = self.enter_scope(ScopeKind::Static, span, None);
 		let built = build(self);
 		self.leave_scope(scope);
 		built
@@ -495,10 +486,158 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		self.finish()
 	}
 
+	/// Settles all inference variables and queued checks for this body once,
+	/// at `finish()`: reports any remaining unbound roots (E2003), flattens
+	/// the inference table, runs queued checks in order, and moves the table
+	/// onto `Body` for lazy on-demand resolution.
+	fn settle_body(&mut self) {
+		if self.infer.is_empty() && self.pending_checks.is_empty() {
+			return;
+		}
+		let unresolved = self.infer.settle_unbound();
+		for info in unresolved {
+			self.report_unresolved_infer_var(info);
+		}
+		self.infer.flatten(&mut self.sema.types);
+		let pending = std::mem::take(&mut self.pending_checks);
+		for check in pending {
+			match check {
+				PendingCheck::Settle { expr, expected } => {
+					let expected =
+						self.infer.resolve(&mut self.sema.types, expected);
+					let expected = self.sema.types.collapse_error(expected);
+					let expected = self.context().normalized(expected);
+					self.settle(expr, expected);
+				}
+				PendingCheck::StackValue { ty, span } => {
+					let ty = self.infer.resolve(&mut self.sema.types, ty);
+					let ty = self.sema.types.collapse_error(ty);
+					let _ = self.require_stack_value(ty, span);
+				}
+				PendingCheck::UnusedValue { expr } => {
+					self.check_expression_statement_value(expr);
+				}
+			}
+		}
+		self.body.set_infer(std::mem::take(&mut self.infer));
+	}
+
+	fn report_unresolved_infer_var(&mut self, info: InferVarInfo) {
+		match info.origin {
+			InferVarOrigin::TypeParam { name } => {
+				let name = self.builder.strings.resolve(name).unwrap();
+				self.sema.diagnostics.push(
+					Diagnostic::error()
+						.with_code(
+							DiagnosticCode::TypeAnnotationRequired.code(),
+						)
+						.with_message(format!(
+							"cannot infer type for type parameter `{name}`"
+						))
+						.with_label(
+							Label::primary(self.scope.file_id, info.span)
+								.with_message("type annotation required"),
+						),
+				);
+			}
+			InferVarOrigin::Placeholder | InferVarOrigin::ArrayElement => {
+				self.sema.diagnostics.push(
+					Diagnostic::error()
+						.with_code(
+							DiagnosticCode::TypeAnnotationRequired.code(),
+						)
+						.with_message("type annotation required")
+						.with_label(
+							Label::primary(self.scope.file_id, info.span)
+								.with_message("cannot infer type"),
+						),
+				);
+			}
+		}
+	}
+
+	/// Resolves `ty` and requires its outermost head to be known (not an
+	/// unbound `InferVar`). If it is an unbound `InferVar`, reports E2003 at
+	/// its origin, binds it to `ERROR`, and returns `TypeIndex::ERROR`.
+	pub(super) fn require_known_head(&mut self, ty: TypeIndex) -> TypeIndex {
+		let ty = self.infer.resolve(&mut self.sema.types, ty);
+		if let Type::InferVar(var) = *self.sema.types.resolve(ty) {
+			if let Some(info) = self.infer.take_unbound_for_error(var) {
+				self.report_unresolved_infer_var(info);
+			}
+			return TypeIndex::ERROR;
+		}
+		ty
+	}
+
+	/// Normalizes `ty` in this body's scope if possible; leaves it as-is on
+	/// `Pending` or any reported error so callers can decide whether to unify
+	/// or queue.
+	pub(super) fn try_normalize(&mut self, ty: TypeIndex) -> TypeIndex {
+		if !self.sema.types.has_projection(ty) {
+			return ty;
+		}
+		match self.sema.normalize(
+			self.builder.strings,
+			self.assumption_env,
+			ty,
+			NormalizationDepth::Deep,
+			RewriteMode::Types,
+		) {
+			Ok(normalized) => normalized,
+			Err(_) => ty,
+		}
+	}
+
+	/// `args` (for `params_frame`'s chain) with every empty slot filled by a
+	/// fresh `InferVar` naming that parameter at `span`.
+	pub(super) fn fill_infer_vars<Args: FromIterator<TypeIndex>>(
+		&mut self,
+		params_frame: GenericFrameIdx,
+		span: TextSpan,
+		args: &[Option<TypeIndex>],
+	) -> Args {
+		(args.iter().enumerate())
+			.map(|(at, arg)| match *arg {
+				Some(arg) => arg,
+				None => self.param_infer_var(params_frame, span, at),
+			})
+			.collect()
+	}
+
+	/// A fresh `InferVar` for the parameter at flat slot `at` of
+	/// `params_frame`'s chain, at `span`.
+	fn param_infer_var(
+		&mut self,
+		params_frame: GenericFrameIdx,
+		span: TextSpan,
+		at: usize,
+	) -> TypeIndex {
+		let frame = self
+			.sema
+			.generic_frames
+			.chain(params_frame)
+			.find(|&frame| self.sema.generic_frames.parent_count(frame) <= at)
+			.unwrap();
+		let index = at - self.sema.generic_frames.parent_count(frame);
+		let name = self.sema.generic_frames.params(frame)[index].name.inner;
+		let (_, ty) = self.infer.fresh(
+			&mut self.sema.types,
+			InferVarOrigin::TypeParam { name },
+			span,
+		);
+		ty
+	}
+
 	/// The body, with its jump targets, all of them left by now, in
 	/// `TargetIdx` order.
 	fn finish(mut self) -> (Body, Obligations) {
+		self.settle_body();
 		debug_assert!(self.open_targets.is_empty());
+		debug_assert!(
+			self.pending_checks.is_empty(),
+			"unfinished pending checks at body end"
+		);
 		self.finished_targets
 			.sort_unstable_by_key(|&(index, _)| u32::from(index));
 		debug_assert!(
@@ -516,8 +655,8 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		let root = self.body.push_scope(ScopeKind::Ordinary, None, span);
 		debug_assert_eq!(root, ScopeIdx::ROOT);
 		self.scope_types.push(ScopeType {
-			expected,
-			ty: TypeIndex::INFER,
+			expected: Some(expected),
+			ty: None,
 			state: TypeIndex::UNIT,
 		});
 	}
@@ -570,9 +709,9 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 
 	/// Builds `expr` and holds it to `expected`: an untyped literal takes that
 	/// type, any other type must equal it, and `!` fits any type, since no
-	/// value ever arrives. `INFER` and `ERROR` expect nothing.
+	/// value ever arrives. `ERROR` expects nothing.
 	fn check(&mut self, expr: ast::ExprId, expected: TypeIndex) -> ExprIdx {
-		let built = self.build(expr, expected);
+		let built = self.build(expr, Some(expected));
 		self.expect(built, expected)
 	}
 
@@ -584,6 +723,52 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 	/// holds the node this returns. Anything else is `settle`d in place.
 	#[must_use]
 	fn expect(&mut self, expr: ExprIdx, expected: TypeIndex) -> ExprIdx {
+		let expected = self.infer.resolve(&mut self.sema.types, expected);
+		let actual =
+			self.infer.resolve(&mut self.sema.types, self.body.ty(expr));
+		if actual != self.body.ty(expr) {
+			self.body.set_ty(expr, actual);
+		}
+		if (self.sema.types.has_infer_var(expected)
+			|| self.sema.types.has_infer_var(actual))
+			&& expected != TypeIndex::ERROR
+			&& actual != TypeIndex::ERROR
+			&& actual != TypeIndex::NEVER
+			&& !self.sema.types.needs_context(actual)
+		{
+			let expected_norm = self.try_normalize(expected);
+			let actual_norm = self.try_normalize(actual);
+			if self.infer.unify_from_value(
+				&self.sema.types,
+				expected_norm,
+				actual_norm,
+			) {
+				let expected =
+					self.infer.resolve(&mut self.sema.types, expected_norm);
+				let actual =
+					self.infer.resolve(&mut self.sema.types, actual_norm);
+				if let (
+					Type::Pointer {
+						to: expected_to,
+						memory: expected_memory,
+						ownership: Ownership::Shared,
+					},
+					Type::Pointer {
+						to,
+						memory,
+						ownership: Ownership::Exclusive,
+					},
+				) = (
+					*self.sema.types.resolve(expected),
+					*self.sema.types.resolve(actual),
+				) && expected_to == to
+					&& expected_memory == memory
+				{
+					return self.shared_receiver(expr, to, memory);
+				}
+				return expr;
+			}
+		}
 		if let (
 			Type::Pointer {
 				to: expected_to,
@@ -597,7 +782,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			},
 		) = (
 			*self.sema.types.resolve(expected),
-			*self.sema.types.resolve(self.body.ty(expr)),
+			*self.sema.types.resolve(actual),
 		) && expected_to == to
 			&& expected_memory == memory
 		{
@@ -610,19 +795,65 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 	/// Holds `expr` to `expected` in place, which works after the node
 	/// holding it exists too: an untyped value takes the type (`coerce`), a
 	/// typed one must be it already, and `!` fits any type, since no value
-	/// ever arrives. `INFER` and `ERROR` expect nothing.
+	/// ever arrives. `ERROR` expects nothing.
 	fn settle(&mut self, expr: ExprIdx, expected: TypeIndex) {
-		if expected == TypeIndex::INFER || expected == TypeIndex::ERROR {
+		let orig_expected = expected;
+		let mut expected = self.infer.resolve(&mut self.sema.types, expected);
+		if self.sema.types.has_infer_var(orig_expected) {
+			expected = self.sema.types.collapse_error(expected);
+		}
+		if expected == TypeIndex::ERROR {
 			return;
 		}
-		let actual = self.body.ty(expr);
+		let orig_actual = self.body.ty(expr);
+		let mut actual = self.infer.resolve(&mut self.sema.types, orig_actual);
+		if self.sema.types.has_infer_var(orig_actual) {
+			actual = self.sema.types.collapse_error(actual);
+		}
 		if self.sema.types.needs_context(actual) {
+			if self.sema.types.has_infer_var(expected) {
+				// An array/string literal against `[T; ?N]` can coerce now
+				// and teach `?N` its length when element type and memory are
+				// already known.
+				let can_coerce_static = self.sema.types.is_unplaced(actual)
+					&& self.context().static_target(expected).is_some_and(
+						|parts| {
+							!self.sema.types.has_infer_var(parts.of)
+								&& parts.memory.is_none_or(|memory| {
+									!self.sema.types.has_infer_var(memory)
+								})
+						},
+					);
+				if !can_coerce_static {
+					self.pending_checks
+						.push(PendingCheck::Settle { expr, expected });
+					return;
+				}
+			}
 			return self.coerce(expr, expected);
 		}
 		if actual == TypeIndex::ERROR
 			|| actual == TypeIndex::NEVER
 			|| actual == expected
 		{
+			return;
+		}
+		if self.sema.types.has_infer_var(expected)
+			|| self.sema.types.has_infer_var(actual)
+		{
+			let expected_norm = self.try_normalize(expected);
+			let actual_norm = self.try_normalize(actual);
+			if self
+				.infer
+				.unify(&self.sema.types, expected_norm, actual_norm)
+			{
+				return;
+			}
+			// Defer any mismatch that still mentions an `InferVar` until
+			// `finish()`: either a later unification or E2003 error collapse
+			// resolves it, and we never print raw `?0` in a mismatch.
+			self.pending_checks
+				.push(PendingCheck::Settle { expr, expected });
 			return;
 		}
 		let span = self.body.span(expr);
@@ -647,12 +878,16 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		}
 	}
 
-	/// Lowers `expr`. `expected` is the type the context hints at this site:
-	/// `INFER` is no constraint, and a type with `INFER` positions in it
-	/// (`Wrapper<_>`) constrains only the others. A construct whose meaning
-	/// depends on its type reads it; the node's type may still differ, which
-	/// is `expect`'s to report. An untyped literal stays untyped.
-	fn build(&mut self, expr: ast::ExprId, expected: TypeIndex) -> ExprIdx {
+	/// Lowers `expr`. `expected` is the type the context hints at this site,
+	/// if any; a type with `InferVar` positions in it (`Wrapper<_>`)
+	/// constrains only the others. A construct whose meaning depends on its
+	/// type reads it; the node's type may still differ, which is `expect`'s to
+	/// report. An untyped literal stays untyped.
+	fn build(
+		&mut self,
+		expr: ast::ExprId,
+		expected: Option<TypeIndex>,
+	) -> ExprIdx {
 		let ast = self.ast();
 		let span = ast.expr_span(expr);
 		match ast.expr(expr) {
@@ -720,7 +955,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			ast::Expression::Call { callee, arguments } => self.build_call(
 				callee,
 				Arguments::of(ast, arguments),
-				Expected::Type(expected),
+				expected,
 				span,
 			),
 			ast::Expression::Tuple { elements } => {
@@ -861,31 +1096,33 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 	fn build_tuple(
 		&mut self,
 		elements: &[ast::ExprId],
-		expected: TypeIndex,
+		expected: Option<TypeIndex>,
 		span: TextSpan,
 	) -> ExprIdx {
 		if let [element] = *elements {
 			return self.build(element, expected);
 		}
-		let hints = match *self.sema.types.resolve(expected) {
-			Type::Tuple { elements: hints }
-				if hints.len() == elements.len() =>
-			{
-				Some(hints)
+		let hints = expected.and_then(|expected| {
+			match *self.sema.types.resolve(expected) {
+				Type::Tuple { elements: hints }
+					if hints.len() == elements.len() =>
+				{
+					Some(hints)
+				}
+				_ => None,
 			}
-			_ => None,
-		};
+		});
 		let mut values = Vec::with_capacity(elements.len());
 		let mut types = Vec::with_capacity(elements.len());
 		for (at, &element) in elements.iter().enumerate() {
-			let hint = match hints {
-				Some(hints) => self.sema.types.list(hints)[at],
-				None => TypeIndex::INFER,
-			};
+			let hint = hints.map(|hints| self.sema.types.list(hints)[at]);
 			// Held to its part here, before the tuple holding it exists; a
 			// part not known yet holds it to nothing.
 			let value = self.build(element, hint);
-			let value = self.expect(value, hint);
+			let value = match hint {
+				Some(hint) => self.expect(value, hint),
+				None => value,
+			};
 			values.push(value);
 			types.push(self.body.ty(value));
 		}
@@ -907,10 +1144,11 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 	fn build_array(
 		&mut self,
 		elements: &[ast::ExprId],
-		expected: TypeIndex,
+		expected: Option<TypeIndex>,
 		span: TextSpan,
 	) -> ExprIdx {
-		let hint = self.array_element_hint(expected);
+		let hint =
+			expected.and_then(|expected| self.array_element_hint(expected));
 		let values: Vec<ExprIdx> = self.static_scope(span, |this| {
 			(elements.iter())
 				.map(|&element| this.build(element, hint))
@@ -921,7 +1159,15 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			.map(|&value| self.body.ty(value))
 			.find(|&ty| !self.sema.types.has_const_kind(ty))
 			.or_else(|| values.first().map(|&value| self.body.ty(value)))
-			.unwrap_or(hint);
+			.or(hint)
+			.unwrap_or_else(|| {
+				let (_, of) = self.infer.fresh(
+					&mut self.sema.types,
+					InferVarOrigin::ArrayElement,
+					span,
+				);
+				of
+			});
 		let bits = u64::try_from(values.len()).unwrap();
 		let length = self.sema.types.intern(Type::Value { bits });
 		let ty = self.sema.types.intern(Type::Array { of, length });
@@ -939,17 +1185,28 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		&mut self,
 		value: ast::ExprId,
 		count: ast::ConstId,
-		expected: TypeIndex,
+		expected: Option<TypeIndex>,
 		span: TextSpan,
 	) -> ExprIdx {
-		let hint = self.array_element_hint(expected);
+		let hint =
+			expected.and_then(|expected| self.array_element_hint(expected));
 		let value = self.static_scope(span, |this| this.build(value, hint));
 		// The count is a length, which `repeat_length` holds to a literal or
 		// a constant.
+		let count_span = self.ast().const_span(count);
 		let count = self.build_repeat_count(count);
 		let of = self.body.ty(value);
 		let length = match count {
-			None => TypeIndex::INFER,
+			// A reported element leaves nothing to learn the length for.
+			None if of == TypeIndex::ERROR => TypeIndex::ERROR,
+			None => {
+				let (_, length) = self.infer.fresh(
+					&mut self.sema.types,
+					InferVarOrigin::Placeholder,
+					count_span,
+				);
+				length
+			}
 			Some(count) => self.repeat_length(count),
 		};
 		let ty = if length == TypeIndex::ERROR {
@@ -994,19 +1251,15 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 				);
 				Some(self.body.push(ExprKind::Error, TypeIndex::ERROR, span))
 			}
-			ast::ConstArgument::Path(segments) => Some(self.build_path(
-				ast.list(segments),
-				TypeIndex::INFER,
-				span,
-			)),
+			ast::ConstArgument::Path(segments) => {
+				Some(self.build_path(ast.list(segments), None, span))
+			}
 			ast::ConstArgument::QualifiedPath { .. }
 			| ast::ConstArgument::Grouped { .. } => {
 				let rooted =
 					RootedPath::of_constant(ast, ast.constant(count)).unwrap();
 				Some(match self.resolve_rooted_path(rooted, span) {
-					Ok(path) => {
-						self.build_member_value(path, TypeIndex::INFER, span)
-					}
+					Ok(path) => self.build_member_value(path, None, span),
 					Err(error) => error,
 				})
 			}
@@ -1048,14 +1301,14 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 
 	/// The element type an expected array or slice, or a pointer to one,
 	/// gives its literal's elements; no constraint otherwise.
-	fn array_element_hint(&self, expected: TypeIndex) -> TypeIndex {
+	fn array_element_hint(&self, expected: TypeIndex) -> Option<TypeIndex> {
 		let expected = match *self.sema.types.resolve(expected) {
 			Type::Pointer { to, .. } => to,
 			_ => expected,
 		};
 		match *self.sema.types.resolve(expected) {
-			Type::Array { of, .. } | Type::Slice { of } => of,
-			_ => TypeIndex::INFER,
+			Type::Array { of, .. } | Type::Slice { of } => Some(of),
+			_ => None,
 		}
 	}
 
@@ -1109,7 +1362,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 	fn build_path(
 		&mut self,
 		segments: &[ast::PathSegment],
-		expected: TypeIndex,
+		expected: Option<TypeIndex>,
 		span: TextSpan,
 	) -> ExprIdx {
 		if let [segment] = segments
@@ -1132,7 +1385,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 						&mut self.obligations.types,
 						self.scope,
 						arg,
-						InferPolicy::Allow,
+						&mut InferPolicy::Allow(&mut self.infer),
 					);
 				}
 				let declared = SourceSpan::new(
@@ -1178,7 +1431,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 								&mut self.obligations.types,
 								self.scope,
 								arg,
-								InferPolicy::Allow,
+								&mut InferPolicy::Allow(&mut self.infer),
 							);
 						}
 						self.sema.diagnostics.push(
@@ -1294,24 +1547,20 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		match kind {
 			DeclKind::Const(const_index)
 			| DeclKind::EnumVariant(const_index) => {
-				let signature = &self.sema.constants[usize::from(const_index)];
-				let (ty, generic_params) =
-					(signature.ty, signature.generic_params);
-				let pkg_frame =
-					self.sema.generic_frames.package_frame(generic_params);
+				let declared =
+					self.sema.constants[usize::from(const_index)].ty();
 				let pkg_args = self.sema.compose_path_package_args(
 					self.scope.namespace,
 					segments,
 					self.sema.decls.package_id(key),
 				);
+				let ty = self.sema.instantiate(declared, &pkg_args);
 				let ty = if pkg_args.is_empty() {
 					let env =
-						self.sema.assumption_envs.normalized(generic_params);
+						self.sema.assumption_envs.normalized(declared.frame());
 					self.context().normalized_in(ty, env)
 				} else {
-					let substituted =
-						self.sema.substitute_type(ty, pkg_frame, &pkg_args);
-					self.context().normalized(substituted)
+					self.context().normalized(ty)
 				};
 				let type_args = if pkg_args.is_empty() {
 					GenericArgs::EMPTY
@@ -1497,7 +1746,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 				&mut self.obligations.types,
 				self.scope,
 				prefix,
-				InferPolicy::Allow,
+				&mut InferPolicy::Allow(&mut self.infer),
 			);
 			return Ok(ValuePath::Member(MemberPath::new(receiver, member)));
 		}
@@ -1546,9 +1795,13 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 					&instances,
 					self.sema.decls.package_id(key),
 				);
-				let mut args = Vec::with_capacity(pkg_args.len() + count);
-				args.extend_from_slice(&pkg_args);
-				args.resize(pkg_args.len() + count, TypeIndex::INFER);
+				let slots: SmallVec<[Option<TypeIndex>; INLINE_GENERIC_ARGS]> =
+					(pkg_args.iter())
+						.map(|&arg| Some(arg))
+						.chain(std::iter::repeat_n(None, count))
+						.collect();
+				let args: Vec<TypeIndex> =
+					self.fill_infer_vars(params, stopped.ident.span, &slots);
 				let receiver =
 					self.sema.types.intern_struct(struct_index, &args);
 				return Ok(ValuePath::Member(MemberPath::new(
@@ -1563,7 +1816,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			key,
 			&instances,
 			stopped,
-			InferPolicy::Allow,
+			&mut InferPolicy::Allow(&mut self.infer),
 		);
 		let receiver = self.builder.resolve_type_member_path(
 			self.sema,
@@ -1571,7 +1824,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			self.scope,
 			head,
 			&prefix[stop + 1..],
-			InferPolicy::Allow,
+			&mut InferPolicy::Allow(&mut self.infer),
 		);
 		Ok(ValuePath::Member(MemberPath::new(receiver, member)))
 	}
@@ -1602,7 +1855,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		&mut self,
 		callee: ast::ExprId,
 		arguments: Arguments<'_>,
-		expected: Expected,
+		expected: Option<TypeIndex>,
 		span: TextSpan,
 	) -> ExprIdx {
 		let ast = self.ast();
@@ -1627,7 +1880,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		&mut self,
 		callee: ast::ExprId,
 		arguments: Arguments<'_>,
-		expected: Expected,
+		expected: Option<TypeIndex>,
 		span: TextSpan,
 	) -> ExprIdx {
 		let ast = self.ast();
@@ -1652,7 +1905,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 				};
 			}
 			_ => {
-				let callee = self.build(callee, TypeIndex::INFER);
+				let callee = self.build(callee, None);
 				return self.build_value_call(callee, arguments, span);
 			}
 		};
@@ -1665,8 +1918,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 					.resolve(self.scope.generic_frame, segment.ident.inner)
 					.is_some())
 		{
-			let callee =
-				self.build_path(segments, TypeIndex::INFER, callee_span);
+			let callee = self.build_path(segments, None, callee_span);
 			return self.build_value_call(callee, arguments, span);
 		}
 		// `Self(..)` constructs the struct the impl around it is for, with
@@ -1680,11 +1932,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 				return self.body.push(ExprKind::Error, TypeIndex::ERROR, span);
 			};
 			if let Some(expr) = self.try_build_type_construction(
-				target,
-				segment,
-				arguments,
-				expected.ty(),
-				span,
+				target, segment, arguments, expected, span,
 			) {
 				return expr;
 			}
@@ -1743,14 +1991,10 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 				key,
 				&instances,
 				segment,
-				InferPolicy::Allow,
+				&mut InferPolicy::Allow(&mut self.infer),
 			);
 			if let Some(expr) = self.try_build_type_construction(
-				ty,
-				segment,
-				arguments,
-				expected.ty(),
-				span,
+				ty, segment, arguments, expected, span,
 			) {
 				return expr;
 			}
@@ -1760,8 +2004,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		}
 		// Any other item is called as the value it names.
 		if !matches!(kind, DeclKind::Struct(_) | DeclKind::Function(_)) {
-			let callee =
-				self.build_path(segments, TypeIndex::INFER, callee_span);
+			let callee = self.build_path(segments, None, callee_span);
 			return self.build_value_call(callee, arguments, span);
 		}
 		let DeclKind::Struct(struct_index) = kind else {
@@ -1815,19 +2058,15 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			segments,
 			self.sema.decls.package_id(key),
 		);
-		let type_args = self.struct_type_args(
-			struct_index,
-			&pkg_args,
-			segment,
-			expected.ty(),
-		);
+		let type_args =
+			self.struct_type_args(struct_index, &pkg_args, segment, expected);
 		self.build_construction(
 			struct_index,
 			type_args,
 			segment.ident.span,
 			segment.type_args,
 			arguments,
-			expected.ty(),
+			expected,
 			span,
 		)
 	}
@@ -1840,7 +2079,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		ty: TypeIndex,
 		segment: &ast::PathSegment,
 		arguments: Arguments<'_>,
-		expected: TypeIndex,
+		expected: Option<TypeIndex>,
 		span: TextSpan,
 	) -> Option<ExprIdx> {
 		let ty = self.context().normalized(ty);
@@ -1857,8 +2096,13 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 					);
 					self.sema.diagnostics.push(diagnostic);
 				}
-				let mut type_args: Box<[TypeIndex]> =
-					self.sema.types.list(type_args).into();
+				let mut type_args: SmallVec<
+					[Option<TypeIndex>; INLINE_GENERIC_ARGS],
+				> = (self.sema.types)
+					.list(type_args)
+					.iter()
+					.map(|&arg| Some(arg))
+					.collect();
 				self.hint_struct_type_args(
 					struct_index,
 					&mut type_args,
@@ -1912,19 +2156,38 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 	}
 
 	/// The construction of `struct_index` from `arguments`, its type
-	/// arguments as known before the fields are (`INFER` where unknown).
+	/// arguments as known before the fields are (`None` where unknown).
 	#[allow(clippy::too_many_arguments)]
 	fn build_construction(
 		&mut self,
 		struct_index: StructIdx,
-		mut type_args: Box<[TypeIndex]>,
+		type_args: SmallVec<[Option<TypeIndex>; INLINE_GENERIC_ARGS]>,
 		name_span: TextSpan,
 		written_type_args: ast::List<ast::GenericArgument>,
 		arguments: Arguments<'_>,
-		expected: TypeIndex,
+		expected: Option<TypeIndex>,
 		span: TextSpan,
 	) -> ExprIdx {
 		let target = CallTarget::struct_constructor(self.sema, struct_index);
+		let mut type_args: Box<[TypeIndex]> =
+			self.fill_infer_vars(target.generic_frame(), name_span, &type_args);
+		let expected = expected
+			.map(|expected| self.infer.resolve(&mut self.sema.types, expected));
+		if let Some(expected) = expected
+			&& expected != TypeIndex::ERROR
+		{
+			let expected = self.context().normalized(expected);
+			let constructed =
+				self.sema.types.intern_struct(struct_index, &type_args);
+			let _ = self.infer.unify_from_value(
+				&self.sema.types,
+				expected,
+				constructed,
+			);
+			for arg in &mut type_args {
+				*arg = self.infer.resolve(&mut self.sema.types, *arg);
+			}
+		}
 		let mut given = Vec::new();
 		let reported = self.build_arguments(
 			&target,
@@ -1934,18 +2197,20 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			span,
 		);
 		// A reported argument list may be why a type argument stays unknown.
-		let already_reported = expected == TypeIndex::ERROR
+		let already_reported = expected == Some(TypeIndex::ERROR)
 			|| reported
 			|| given.iter().any(|argument| {
 				self.sema.types.has_error(self.body.ty(argument.value))
 			});
-		self.settle_uninferred(
-			target.generic_frame,
-			name_span,
-			already_reported,
-			&mut type_args,
-		);
-		self.expect_arguments(&target, &type_args, &mut given);
+		if already_reported {
+			for arg in &mut type_args {
+				self.infer.bind_to_error(&self.sema.types, *arg);
+			}
+		}
+		for arg in &mut type_args {
+			*arg = self.infer.resolve(&mut self.sema.types, *arg);
+		}
+		self.expect_arguments(&type_args, &mut given);
 		let args = self.use_args(
 			&target,
 			name_span,
@@ -1982,16 +2247,16 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 
 	/// What a constructed struct's type arguments are known to be before its
 	/// fields are: the ones written on its name (`Wrapper<u32>(..)`, a `_`
-	/// anywhere in one unknown), met with the expected type's when that is this
-	/// struct. `INFER` per parameter when none are written; `ERROR` per
+	/// anywhere in one unknown), else the expected type's when that is this
+	/// struct. `None` per parameter when neither gives one; `ERROR` per
 	/// parameter when the written count is wrong.
 	fn struct_type_args(
 		&mut self,
 		struct_index: StructIdx,
 		pkg_args: &[TypeIndex],
 		segment: &ast::PathSegment,
-		expected: TypeIndex,
-	) -> Box<[TypeIndex]> {
+		expected: Option<TypeIndex>,
+	) -> SmallVec<[Option<TypeIndex>; INLINE_GENERIC_ARGS]> {
 		let params_frame =
 			self.sema.structs[usize::from(struct_index)].generic_params;
 		let own = self
@@ -1999,9 +2264,11 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			.generic_frames
 			.own_frame(params_frame, GenericFrameOwner::Struct(struct_index));
 		let own_len = self.sema.generic_frames.params(own).len();
-		let mut type_args =
-			vec![TypeIndex::INFER; pkg_args.len() + own_len].into_boxed_slice();
-		type_args[..pkg_args.len()].copy_from_slice(pkg_args);
+		let mut type_args: SmallVec<[Option<TypeIndex>; INLINE_GENERIC_ARGS]> =
+			(pkg_args.iter())
+				.map(|&arg| Some(arg))
+				.chain(std::iter::repeat_n(None, own_len))
+				.collect();
 		self.write_type_args(
 			segment,
 			own,
@@ -2015,12 +2282,12 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 	fn hint_struct_type_args(
 		&mut self,
 		struct_index: StructIdx,
-		type_args: &mut [TypeIndex],
-		expected: TypeIndex,
+		type_args: &mut [Option<TypeIndex>],
+		expected: Option<TypeIndex>,
 	) {
-		if expected == TypeIndex::INFER {
+		let Some(expected) = expected else {
 			return;
-		}
+		};
 		// A disagreement teaches nothing: the construction's own type is held
 		// to the expected one where the call is checked.
 		let expected = self.context().normalized(expected);
@@ -2031,25 +2298,21 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			&& hinted == struct_index
 		{
 			for (at, arg) in type_args.iter_mut().enumerate() {
-				let hint = self.sema.types.list(hints)[at];
-				if let Some(met) = self.sema.types.meet(*arg, hint) {
-					*arg = met;
-				}
+				learn_slot(arg, self.sema.types.list(hints)[at]);
 			}
 		}
 	}
 
 	/// Writes the type arguments written on `segment` for the parameters of
 	/// `params_frame` into their slots of `type_args`, the flat list of its
-	/// chain. A `_` written as a whole argument leaves its slot as it is (`_`
-	/// inside one, `W<_>`, is written); a wrong count makes every slot of the
-	/// frame `ERROR`.
+	/// chain. A written `_` is an `InferVar`; a wrong count makes every slot
+	/// of the frame `ERROR`.
 	fn write_type_args(
 		&mut self,
 		segment: &ast::PathSegment,
 		params_frame: GenericFrameIdx,
 		owner: GenericFrameOwner,
-		type_args: &mut [TypeIndex],
+		type_args: &mut [Option<TypeIndex>],
 	) {
 		if segment.type_args.is_empty() {
 			return;
@@ -2059,20 +2322,15 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		let slots = &mut type_args[start..start + len];
 		// Every written argument is resolved, extra ones too, for their own
 		// diagnostics.
-		for (at, &arg) in self.ast().list(segment.type_args).iter().enumerate()
-		{
-			let ty = self.builder.resolve_type_argument(
+		let mut written = SmallVec::<[TypeIndex; 4]>::new();
+		for &arg in self.ast().list(segment.type_args) {
+			written.push(self.builder.resolve_type_argument(
 				self.sema,
 				&mut self.obligations.types,
 				self.scope,
 				arg,
-				InferPolicy::Allow,
-			);
-			if let Some(slot) = slots.get_mut(at)
-				&& ty != TypeIndex::INFER
-			{
-				*slot = ty;
-			}
+				&mut InferPolicy::Allow(&mut self.infer),
+			));
 		}
 		if !self.sema.check_type_arg_count(
 			self.builder.strings,
@@ -2082,7 +2340,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			params_frame,
 			owner,
 		) {
-			slots.fill(TypeIndex::ERROR);
+			slots.fill(Some(TypeIndex::ERROR));
 			return;
 		}
 		self.sema.check_argument_kinds(
@@ -2092,8 +2350,11 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			self.builder.asts,
 			segment,
 			params_frame,
-			slots,
+			&mut written,
 		);
+		for (slot, ty) in slots.iter_mut().zip(written) {
+			*slot = Some(ty);
+		}
 	}
 
 	/// The flat `type_args` of a use of `target` through `segment`, each
@@ -2108,7 +2369,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		type_args: &[TypeIndex],
 		given: &[GivenArgument],
 	) -> GenericArgs {
-		let frame = target.generic_frame;
+		let frame = target.generic_frame();
 		let written_from = (frame != GenericFrameIdx::ROOT
 			&& self.sema.generic_frames.owner(frame) == target.kind.owner())
 		.then(|| self.sema.generic_frames.parent_count(frame));
@@ -2124,7 +2385,9 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			}
 			given
 				.iter()
-				.find(|argument| argument.declared == identity[slot])
+				.find(|argument| {
+					argument.declared.as_written() == identity[slot]
+				})
 				.map_or(name_span, |argument| body.span(argument.value))
 		};
 		self.sema.generic_args.push(
@@ -2145,7 +2408,12 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		name_span: TextSpan,
 		args: GenericArgs,
 	) {
-		self.check_frame_bounds(target.generic_frame, proven, name_span, args);
+		self.check_frame_bounds(
+			target.generic_frame(),
+			proven,
+			name_span,
+			args,
+		);
 	}
 
 	/// Proves, for a use's final `args`, the bounds of each frame on `frame`'s
@@ -2173,51 +2441,6 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 				);
 			}
 			frame = self.sema.generic_frames.parent(frame).unwrap();
-		}
-	}
-
-	/// Makes `ERROR` each argument in the flat `args` for `params_frame`'s
-	/// chain that is still not fully known (an `INFER` anywhere in it), and
-	/// reports its parameter. Nothing is reported when `already_reported`
-	/// (an `ERROR` expectation, an argument that failed, a mismatched item):
-	/// whatever failed has said why, and may be why nothing was learned.
-	fn settle_uninferred(
-		&mut self,
-		params_frame: GenericFrameIdx,
-		span: TextSpan,
-		already_reported: bool,
-		args: &mut [TypeIndex],
-	) {
-		for (at, arg) in args.iter_mut().enumerate() {
-			if !self.sema.types.has_infer(*arg) {
-				continue;
-			}
-			*arg = TypeIndex::ERROR;
-			if already_reported {
-				continue;
-			}
-			let frame = self
-				.sema
-				.generic_frames
-				.chain(params_frame)
-				.find(|&frame| {
-					self.sema.generic_frames.parent_count(frame) <= at
-				})
-				.unwrap();
-			let index = at - self.sema.generic_frames.parent_count(frame);
-			let name = self.sema.generic_frames.params(frame)[index].name.inner;
-			let name = self.builder.strings.resolve(name).unwrap();
-			self.sema.diagnostics.push(
-				Diagnostic::error()
-					.with_code(DiagnosticCode::TypeAnnotationRequired.code())
-					.with_message(format!(
-						"cannot infer type for type parameter `{name}`"
-					))
-					.with_label(
-						Label::primary(self.scope.file_id, span)
-							.with_message("type annotation required"),
-					),
-			);
 		}
 	}
 
@@ -2407,14 +2630,17 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		&mut self,
 		op: Spanned<UnaryOp>,
 		operand: ast::ExprId,
-		expected: TypeIndex,
+		expected: Option<TypeIndex>,
 		span: TextSpan,
 	) -> ExprIdx {
 		// Every unary operator's method returns `Self`: the operand is expected
 		// to have the result's type, and an untyped operand leaves the node
 		// untyped until context coerces both.
 		let operand = self.build(operand, expected);
-		let ty = self.body.ty(operand);
+		let ty = self.require_known_head(self.body.ty(operand));
+		if ty == TypeIndex::ERROR {
+			return self.body.push(ExprKind::Error, TypeIndex::ERROR, span);
+		}
 		if ty == TypeIndex::NEVER {
 			// The operand never produces a value, so no operator is applied
 			// and the unary expression itself diverges.
@@ -2453,7 +2679,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		op: Spanned<BinaryOp>,
 		left: ast::ExprId,
 		right: ast::ExprId,
-		expected: TypeIndex,
+		expected: Option<TypeIndex>,
 		span: TextSpan,
 	) -> ExprIdx {
 		match op.inner {
@@ -2491,7 +2717,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		// expected to have the result's type; a comparison returns `Bool`
 		// whatever they are.
 		let expected = if is_comparison(op.inner) {
-			TypeIndex::INFER
+			None
 		} else {
 			expected
 		};
@@ -2499,7 +2725,8 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		// `rhs: Self`): a typed left side is what the right one is expected to
 		// be, and below, a typed side gives its type to an untyped one.
 		let lhs = self.build(left, expected);
-		let left_ty = self.body.ty(lhs);
+		let left_ty =
+			self.infer.resolve(&mut self.sema.types, self.body.ty(lhs));
 		// A diverging left operand has no type to lend the right one, so it
 		// must not become the right side's expectation.
 		let rhs = if self.sema.types.needs_context(left_ty)
@@ -2507,9 +2734,13 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		{
 			self.build(right, expected)
 		} else {
-			self.build(right, left_ty)
+			self.build(right, Some(left_ty))
 		};
-		let right_ty = self.body.ty(rhs);
+		let left_ty = self.require_known_head(self.body.ty(lhs));
+		let right_ty = self.require_known_head(self.body.ty(rhs));
+		if left_ty == TypeIndex::ERROR || right_ty == TypeIndex::ERROR {
+			return self.body.push(ExprKind::Error, TypeIndex::ERROR, span);
+		}
 		if left_ty == TypeIndex::NEVER || right_ty == TypeIndex::NEVER {
 			return self
 				.build_diverging_binary(op, lhs, rhs, left_ty, right_ty, span);
@@ -3219,20 +3450,24 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 	/// target's element type. Placed, a repeat's count is a length in the
 	/// memory, of its `Size`.
 	fn coerce_static(&mut self, expr: ExprIdx, target: TypeIndex) {
-		let Type::Array { length, .. } =
-			*self.sema.types.resolve(self.body.ty(expr))
+		let literal = self.body.ty(expr);
+		let Type::Array {
+			of: literal_of,
+			length,
+		} = *self.sema.types.resolve(literal)
 		else {
 			unreachable!("a literal is an array")
 		};
 		// Only an array's length can be left to the literal.
 		let parts = self.context().static_target(target);
 		let known = parts.is_some_and(|parts| {
-			!self.sema.types.has_infer(parts.of)
+			!self.sema.types.has_infer_var(parts.of)
 				&& parts
 					.memory
-					.is_none_or(|memory| !self.sema.types.has_infer(memory))
+					.is_none_or(|memory| !self.sema.types.has_infer_var(memory))
 		});
-		if self.sema.types.has_infer(target) && !known {
+		if self.sema.types.has_infer_var(target) && !known {
+			self.infer.bind_to_error(&self.sema.types, literal);
 			self.report_annotation_required(expr);
 			return self.body.set_ty(expr, TypeIndex::ERROR);
 		}
@@ -3251,6 +3486,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 				.report_found_mismatch(expr, target)
 				.with_note(note);
 			self.sema.diagnostics.push(diagnostic);
+			self.infer.bind_to_error(&self.sema.types, literal);
 			return self.body.set_ty(expr, TypeIndex::ERROR);
 		};
 		match kind {
@@ -3259,6 +3495,14 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 				for at in 0..elements.len() {
 					let element = self.body.args(elements)[at];
 					self.settle(element, parts.of);
+				}
+				// An empty literal's element type is what it becomes.
+				if elements.len() == 0 {
+					let _ = self.infer.unify(
+						&self.sema.types,
+						literal_of,
+						parts.of,
+					);
 				}
 			}
 			ExprKind::ArrayRepeat { value, count } => {
@@ -3270,12 +3514,19 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 				// `[value; _]` is as long as the array it becomes.
 				if count.is_none() {
 					return match parts.shape {
-						StaticShape::Array { length }
-							if length != TypeIndex::INFER =>
-						{
+						StaticShape::Array {
+							length: target_length,
+						} if !self.sema.types.has_infer_var(target_length) => {
+							let _ = self.infer.unify(
+								&self.sema.types,
+								length,
+								target_length,
+							);
 							self.body.set_ty(expr, target)
 						}
 						_ => {
+							self.infer.bind_to_error(&self.sema.types, length);
+							self.infer.bind_to_error(&self.sema.types, target);
 							self.report_annotation_required(expr);
 							self.body.set_ty(expr, TypeIndex::ERROR)
 						}
@@ -3298,7 +3549,8 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 				type_args,
 			} if type_args.is_empty()
 				&& !self.sema.constants[usize::from(constant)]
-					.ty
+					.ty()
+					.as_written()
 					.is_const_kind() =>
 			{
 				self.sema.types.intern_const_ref(constant, &[])
@@ -3377,7 +3629,10 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		else {
 			return self.body.set_ty(expr, target);
 		};
-		if target_length == TypeIndex::INFER {
+		let target_length =
+			self.infer.resolve(&mut self.sema.types, target_length);
+		if let Type::InferVar(_) = *self.sema.types.resolve(target_length) {
+			let _ = self.infer.unify(&self.sema.types, target_length, length);
 			let of = parts.of;
 			let mut ty = self.sema.types.intern(Type::Array { of, length });
 			if let Some(memory) = parts.memory {
@@ -3716,10 +3971,18 @@ mod tests {
 				.to_string()
 		}
 
+		fn display_in(&self, body: &Body, ty: TypeIndex) -> String {
+			self.sema
+				.type_formatter(&self.strings)
+				.with_infer(Some(body.infer()))
+				.display_type(ty)
+				.to_string()
+		}
+
 		/// The type of `name`'s whole block.
 		fn body_type(&self, name: &str) -> String {
 			let body = self.body(name);
-			self.display(body.ty(body.root()))
+			self.display_in(body, body.ty(body.root()))
 		}
 
 		/// The function `name`'s block as an S-expression; see `render`.
@@ -3768,7 +4031,9 @@ mod tests {
 		}
 
 		fn param_count(&self, function: FunctionIdx) -> usize {
-			self.sema.functions[usize::from(function)].param_types.len()
+			self.sema.functions[usize::from(function)]
+				.param_types()
+				.len()
 		}
 
 		/// Renders a node without types: `(block (local x 1) => (+ x 2))`.
@@ -3811,13 +4076,13 @@ mod tests {
 				ExprKind::Const {
 					constant,
 					type_args,
-				} => self.constant_name(constant, type_args),
+				} => self.constant_name(body, constant, type_args),
 				ExprKind::AbstractConst {
 					constant,
 					type_args,
 				} => format!(
 					"(abstract {})",
-					self.constant_name(constant, type_args)
+					self.constant_name(body, constant, type_args)
 				),
 				ExprKind::NextDiscriminant(index) => {
 					name(self.sema.decls.name(index).inner).to_string()
@@ -3832,7 +4097,7 @@ mod tests {
 				ExprKind::Function {
 					function,
 					type_args,
-				} => self.callee(function, type_args),
+				} => self.callee(body, function, type_args),
 				ExprKind::PrimitiveUnary { op, operand } => {
 					list(op.as_str(), &[operand])
 				}
@@ -3844,7 +4109,7 @@ mod tests {
 					type_args,
 					args,
 				} => {
-					let callee = self.callee(function, type_args);
+					let callee = self.callee(body, function, type_args);
 					self.render_arguments(
 						body,
 						&format!("call {callee}"),
@@ -3857,7 +4122,7 @@ mod tests {
 					type_args,
 					args,
 				} => {
-					let callee = self.callee(method, type_args);
+					let callee = self.callee(body, method, type_args);
 					self.render_arguments(
 						body,
 						&format!("abstract {callee}"),
@@ -3871,7 +4136,7 @@ mod tests {
 					receiver,
 					args,
 				} => {
-					let callee = self.callee(function, type_args);
+					let callee = self.callee(body, function, type_args);
 					let head = format!(
 						"call {callee} {}",
 						self.render(body, receiver)
@@ -3889,7 +4154,7 @@ mod tests {
 					receiver,
 					args,
 				} => {
-					let callee = self.callee(method, type_args);
+					let callee = self.callee(body, method, type_args);
 					let head = format!(
 						"abstract {callee} {}",
 						self.render(body, receiver)
@@ -3915,7 +4180,7 @@ mod tests {
 				} => {
 					let name = name(self.sema.decls.name(struct_index).inner);
 					let count = self.sema.structs[usize::from(struct_index)]
-						.field_types
+						.field_types()
 						.len();
 					self.render_arguments(body, name, count, fields)
 				}
@@ -4020,7 +4285,10 @@ mod tests {
 					target,
 					value,
 				} => list(
-					&format!("assign call {}", self.callee(method, type_args)),
+					&format!(
+						"assign call {}",
+						self.callee(body, method, type_args)
+					),
 					&[target, value],
 				),
 				ExprKind::AbstractCompoundAssign {
@@ -4031,7 +4299,7 @@ mod tests {
 				} => list(
 					&format!(
 						"assign abstract {}",
-						self.callee(method, type_args)
+						self.callee(body, method, type_args)
 					),
 					&[target, value],
 				),
@@ -4050,7 +4318,7 @@ mod tests {
 					value,
 				} => format!(
 					"(store call {} {} {})",
-					self.callee(method, type_args),
+					self.callee(body, method, type_args),
 					self.render_place(body, place),
 					self.render(body, value)
 				),
@@ -4061,7 +4329,7 @@ mod tests {
 					value,
 				} => format!(
 					"(store abstract {} {} {})",
-					self.callee(method, type_args),
+					self.callee(body, method, type_args),
 					self.render_place(body, place),
 					self.render(body, value)
 				),
@@ -4119,13 +4387,13 @@ mod tests {
 				PatternKind::Constant {
 					constant,
 					type_args,
-				} => self.constant_name(constant, type_args),
+				} => self.constant_name(body, constant, type_args),
 				PatternKind::AbstractConstant {
 					constant,
 					type_args,
 				} => format!(
 					"(abstract {})",
-					self.constant_name(constant, type_args)
+					self.constant_name(body, constant, type_args)
 				),
 				PatternKind::Or(alternatives) => {
 					list("|", body.patterns(alternatives))
@@ -4160,25 +4428,32 @@ mod tests {
 		/// A constant's name, with its type arguments when it has any.
 		fn constant_name(
 			&self,
+			body: &Body,
 			index: super::ConstIdx,
 			type_args: super::GenericArgs,
 		) -> String {
 			let name = self.sema.decls.name(index).inner;
-			self.with_type_args(self.strings.resolve(name).unwrap(), type_args)
+			self.with_type_args(
+				body,
+				self.strings.resolve(name).unwrap(),
+				type_args,
+			)
 		}
 
 		/// A called function's name, with its type arguments when it has
 		/// any: `add`, `id<u8>`.
 		fn callee(
 			&self,
+			body: &Body,
 			index: super::FunctionIdx,
 			type_args: super::GenericArgs,
 		) -> String {
-			self.with_type_args(self.function_name(index), type_args)
+			self.with_type_args(body, self.function_name(index), type_args)
 		}
 
 		fn with_type_args(
 			&self,
+			body: &Body,
 			name: &str,
 			type_args: super::GenericArgs,
 		) -> String {
@@ -4186,8 +4461,10 @@ mod tests {
 			if type_args.is_empty() {
 				return name.to_string();
 			}
-			let type_args: Vec<String> =
-				type_args.iter().map(|&ty| self.display(ty)).collect();
+			let type_args: Vec<String> = type_args
+				.iter()
+				.map(|&ty| self.display_in(body, ty))
+				.collect();
 			format!("{name}<{}>", type_args.join(", "))
 		}
 
@@ -4229,12 +4506,12 @@ mod tests {
 		/// The `(name, type)` of every local of `function`, in declaration
 		/// order.
 		fn locals(&self, function: &str) -> Vec<(String, String)> {
-			self.body(function)
-				.locals()
+			let body = self.body(function);
+			body.locals()
 				.iter()
 				.map(|local| {
 					let name = self.strings.resolve(local.name.inner).unwrap();
-					(name.to_string(), self.display(local.ty))
+					(name.to_string(), self.display_in(body, local.ty))
 				})
 				.collect()
 		}
@@ -4938,7 +5215,7 @@ mod tests {
 				}
 			"});
 		case.diagnostics()
-			.assert_codes(&[DiagnosticCode::TraitBoundViolation]);
+			.assert_codes(&[DiagnosticCode::TypeAnnotationRequired]);
 
 		let case = TestCase::new(indoc! {"
 				func f(n: u32) {
@@ -7172,6 +7449,31 @@ mod tests {
 	}
 
 	#[test]
+	fn an_empty_array_takes_its_element_type_from_where_it_is_placed() {
+		let case = TestCase::new(indoc! {r#"
+				memory heap: u32;
+				func placed() { local a: heap::&[u8; 0] = []; }
+				func repeated() { local b: heap::&[u8; 4] = [7; _]; }
+				func unplaced() { local c = []; }
+			"#});
+		// Only the empty array with nothing to place it in is not known.
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::TypeAnnotationRequired]);
+	}
+
+	#[test]
+	fn a_repeat_of_a_reported_element_reports_nothing_more() {
+		let case = TestCase::new(indoc! {r#"
+				func f() {
+					local v: u8 = 1;
+					local y = [v; _];
+				}
+			"#});
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::LocalInStaticData]);
+	}
+
+	#[test]
 	fn an_array_type_length_is_an_integer_literal_or_a_constant() {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
@@ -7622,7 +7924,7 @@ mod tests {
 		let signature = &case.sema.functions[usize::from(index)];
 		(
 			signature.generic_params,
-			case.sema.types.list(signature.param_types)[0],
+			case.sema.types.list(signature.param_types().in_own_frame())[0],
 		)
 	}
 
@@ -11408,7 +11710,7 @@ mod tests {
 	#[test]
 	fn associated_constant_infers_receiver_args_and_checks_impl_bounds() {
 		let ok = TestCase::new(indoc! {"
-			trait Tag {}
+			trait Tag: StackValue {}
 			impl Tag for u32 {}
 			struct Wrap<T>(v: u32);
 			impl<T: Tag> Wrap<T> {
@@ -11422,7 +11724,7 @@ mod tests {
 		ok.diagnostics().assert_none();
 
 		let bad = TestCase::new(indoc! {"
-			trait Tag {}
+			trait Tag: StackValue {}
 			impl Tag for u32 {}
 			struct Wrap<T>(v: u32);
 			impl<T: Tag> Wrap<T> {
@@ -11649,5 +11951,136 @@ mod tests {
 		diagnostics.assert_error_saying(
 			"type arguments are not allowed on constant parameter `N`",
 		);
+	}
+
+	#[test]
+	fn infer_vars_propagate_across_method_chains_and_sibling_arguments() {
+		let case = TestCase::new(indoc! {"
+			use core::ptr::RawPtr;
+
+			memory heap: u32;
+
+			struct W<T>(v: T);
+			impl<T: StackValue> W<T> {
+				func empty() -> Self { loop {} }
+				func new(v: T) -> Self { W(v) }
+				func push(self: Self, v: T) -> Self { W(v) }
+			}
+
+			func pair<T: StackValue>(a: W<T>, b: W<T>) -> (W<T>, W<T>) {
+				(a, b)
+			}
+
+			func chain(n: u32) -> heap::*u8 {
+				RawPtr::from_addr(n).add(1).as_ptr()
+			}
+
+			func siblings() -> (W<u8>, W<u8>) {
+				pair(W::empty(), W::new(5: u8))
+			}
+
+			func across_statements() -> W<u8> {
+				local w = W::empty();
+				w.push(5: u8)
+			}
+		"});
+		case.diagnostics().assert_none();
+		assert_eq!(
+			case.locals("across_statements"),
+			[("w".into(), "W<u8>".into())]
+		);
+	}
+
+	#[test]
+	fn infer_vars_defer_projection_checks_and_never_learn_through_projections()
+	{
+		let case = TestCase::new(indoc! {"
+			use core::ptr::RawPtr;
+
+			memory heap: u32;
+
+			func make<U: StackValue>() -> U { loop {} }
+
+			func wrong_size(n: u64) -> heap::*u8 {
+				RawPtr::from_addr(n).add(1).as_ptr()
+			}
+
+			func projection_does_not_infer_base(n: u32) {
+				_ = RawPtr::<_, u8>::from_addr(n);
+			}
+		"});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::TypeMistmatch,
+			DiagnosticCode::TypeAnnotationRequired,
+		]);
+	}
+
+	#[test]
+	fn infer_vars_select_trait_members_by_head_and_require_known_heads() {
+		let case = TestCase::new(indoc! {"
+			trait Tag: StackValue {
+				func tag(self: Self) -> u32;
+			}
+			struct W<T>(v: T);
+			impl<T: StackValue> W<T> {
+				func empty() -> Self { loop {} }
+				func take(self: Self, v: T) {}
+			}
+			impl<T: StackValue> Tag for W<T> {
+				func tag(self: Self) -> u32 { 1 }
+			}
+
+			func ok() -> u32 {
+				local w = W::empty();
+				local t = w.tag();
+				w.take(5: u8);
+				t
+			}
+
+			func make<T: StackValue>() -> T { loop {} }
+			func bare_method() {
+				_ = make().tag();
+			}
+			func bare_operator() {
+				_ = make() + 1;
+			}
+		"});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::TypeAnnotationRequired,
+			DiagnosticCode::TypeAnnotationRequired,
+		]);
+	}
+
+	#[test]
+	fn written_placeholder_in_generic_type_alias_is_one_infer_var() {
+		let case = TestCase::new(indoc! {"
+			trait Marker {}
+			struct Pair<A, B>(first: A, second: B);
+			struct Unit();
+			type Same<T> = Pair<T, T>;
+			type Bounded<T: Marker> = Pair<T, T>;
+
+			func ok(p: Pair<i32, i32>) -> Pair<i32, i32> {
+				local Same::<_>(a, b) = p;
+				Same::<_>(a, b)
+			}
+
+			func bad_ctor() {
+				_ = Same::<_>(1: i32, 2: u32);
+			}
+
+			func bad_pat(p: Pair<i32, u32>) {
+				local Same::<_>(_, _) = p;
+			}
+
+			func bad_bound() {
+				_ = Bounded::<_>(Unit(), Unit());
+			}
+		"});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::TypeMistmatch,
+			DiagnosticCode::TypeMistmatch,
+			DiagnosticCode::TraitBoundViolation,
+		]);
 	}
 }

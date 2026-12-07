@@ -121,7 +121,7 @@ impl ImplTarget {
 			Type::Global { global_index, .. } => Self::Global(*global_index),
 			Type::Function { func_index, .. } => Self::Function(*func_index),
 			Type::Error
-			| Type::Infer
+			| Type::InferVar(_)
 			| Type::Never
 			| Type::ConstInt
 			| Type::ConstFloat

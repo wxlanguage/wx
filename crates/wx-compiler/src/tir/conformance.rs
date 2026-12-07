@@ -1025,8 +1025,13 @@ impl<'ast> SemanticsBuilder<'ast> {
 		let header = sema.trait_impls[usize::from(impl_index)]
 			.as_ref()
 			.expect("every signature exists when declarations are checked");
-		let (frame, header_trait_args, target) =
-			(header.generic_params, header.trait_args, header.target);
+		let (frame, header_trait_args) =
+			(header.generic_params, header.trait_args);
+		let written = header.target();
+		let target = Spanned {
+			inner: written.inner.in_own_frame(),
+			span: written.span,
+		};
 		let file_id = sema.decls.trait_impls[usize::from(impl_index)].file_id;
 		let at_target = SourceSpan::new(file_id, target.span);
 		let owner = GenericFrameOwner::Trait(trait_index);
@@ -1169,7 +1174,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			let span = sema.trait_impls[usize::from(written)]
 				.as_ref()
 				.expect("every signature exists when declarations are checked")
-				.target
+				.target()
 				.span;
 			let ty = sema
 				.type_formatter_in(
@@ -1205,22 +1210,13 @@ impl<'ast> SemanticsBuilder<'ast> {
 		else {
 			return Ok(());
 		};
-		let signature = &sema.structs[usize::from(struct_index)];
-		let (struct_frame, fields) =
-			(signature.generic_params, signature.field_types);
+		let fields = sema.structs[usize::from(struct_index)].field_types();
 		let args = ImplArgs::from(sema.types.list(type_args));
-		// Read one field at a time: substituting may store more lists.
+		// Read one field at a time: instantiating may store more lists.
 		let field_types: Vec<TypeIndex> = (0..fields.len())
 			.map(|at| {
-				let field = sema.types.list(fields)[at];
-				sema.types.substitute(
-					field,
-					Substitution {
-						frames: &sema.generic_frames,
-						frame: struct_frame,
-						args: &args,
-					},
-				)
+				let field = fields.get(&sema.types, at);
+				sema.instantiate(field, &args)
 			})
 			.collect();
 		let owner = FieldOwner::Struct(struct_index);
@@ -1483,13 +1479,15 @@ impl<'ast> SemanticsBuilder<'ast> {
 			&sema.functions[usize::from(function)],
 		);
 		let (expected_params, expected_result) = (
-			expected_signature.param_types,
-			expected_signature.return_type,
+			expected_signature.param_types(),
+			expected_signature.return_type(),
 		);
-		let (found_params, found_result) =
-			(signature.param_types, signature.return_type);
+		let (found_params, found_result) = (
+			signature.param_types().in_own_frame(),
+			signature.return_type().in_own_frame(),
+		);
 		let params = sema.types.list(found_params).len();
-		let expected_count = sema.types.list(expected_params).len();
+		let expected_count = expected_params.len();
 		if expected_count != params {
 			sema.report_count_mismatch(
 				self.strings,
@@ -1510,7 +1508,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		for position in 0..=params {
 			let (expected, found) = if position < params {
 				(
-					sema.types.list(expected_params)[position],
+					expected_params.get(&sema.types, position),
 					sema.types.list(found_params)[position],
 				)
 			} else {
@@ -1519,7 +1517,9 @@ impl<'ast> SemanticsBuilder<'ast> {
 			// A type that failed to lower was reported where it is written,
 			// and the parameter is not understood well enough to compare,
 			// its name included.
-			if sema.types.has_error(expected) || sema.types.has_error(found) {
+			if sema.types.has_error(expected.as_written())
+				|| sema.types.has_error(found)
+			{
 				continue;
 			}
 			if position < params {
@@ -1557,14 +1557,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					return Ok(());
 				}
 			}
-			let expected = sema.types.substitute(
-				expected,
-				Substitution {
-					frames: &sema.generic_frames,
-					frame: declaration_frame,
-					args: &arguments,
-				},
-			);
+			let expected = sema.instantiate(expected, &arguments);
 			let expected = sema.normalize(
 				self.strings,
 				contract,
@@ -1647,21 +1640,13 @@ impl<'ast> SemanticsBuilder<'ast> {
 		trait_args: TypeList,
 		target: TypeIndex,
 	) -> Result<(), SolverError> {
-		let expected_signature = &sema.constants[usize::from(declaration)];
-		let (expected, declaration_frame) =
-			(expected_signature.ty, expected_signature.generic_params);
+		let expected = sema.constants[usize::from(declaration)].ty();
 		let signature = &sema.constants[usize::from(constant)];
-		let (found, frame) = (signature.ty, signature.generic_params);
+		let frame = signature.generic_params;
+		let found = signature.ty().in_own_frame();
 		let arguments =
 			sema.trait_member_substitution_args(trait_args, target, &[]);
-		let expected = sema.types.substitute(
-			expected,
-			Substitution {
-				frames: &sema.generic_frames,
-				frame: declaration_frame,
-				args: &arguments,
-			},
-		);
+		let expected = sema.instantiate(expected, &arguments);
 		let normalized_env = sema.normalize_env(self.strings, frame);
 		let expected = sema.normalize(
 			self.strings,

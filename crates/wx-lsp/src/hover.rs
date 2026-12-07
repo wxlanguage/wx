@@ -23,7 +23,7 @@ pub(crate) fn branch(
 ) -> Option<(SourceSpan, String)> {
 	let ast = snapshot.compilation.ast(file);
 	let (expr, keyword, on) = (0..ast.exprs.kinds.len())
-		.map(|index| ExprId(index as u32))
+		.map(|index| ExprId::new(index as u32))
 		.filter_map(|expr| match ast.expr(expr) {
 			Expression::IfElse { condition, .. } => {
 				Some((expr, Keyword::If, condition))
@@ -60,11 +60,11 @@ pub(crate) fn value_type(
 			Some(sema.owner_body(owner)?.local(local).ty)
 		}
 		Definition::Member(MemberKind::Constant(index)) => {
-			Some(sema.constants[usize::from(index)].ty)
+			Some(sema.constants[usize::from(index)].ty().as_written())
 		}
 		Definition::Item(loc) => match sema.declaration_kind(loc) {
 			DeclKind::Const(index) => {
-				Some(sema.constants[usize::from(index)].ty)
+				Some(sema.constants[usize::from(index)].ty().as_written())
 			}
 			_ => None,
 		},

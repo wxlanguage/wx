@@ -27,8 +27,8 @@ use crate::tir::decls::{
 };
 use crate::tir::impls::ImplTarget;
 use crate::tir::members::{
-	ApplicableMember, MemberLookup, ReceiverFit, TraitMemberSelection,
-	report_ambiguous_type_member,
+	ApplicableMember, MemberLookup, MemberProvider, ReceiverFit,
+	TraitMemberSelection, report_ambiguous_type_member,
 };
 use crate::tir::obligations::BoundRequirements;
 use crate::tir::resolutions::{Reference, Site};
@@ -38,36 +38,17 @@ use crate::tir::satisfaction::{
 use crate::tir::signatures::InferPolicy;
 use crate::tir::solver::SolverError;
 use crate::tir::types::{
-	GenericFrameOwner, Substitution, Type, TypeIndex, TypeList,
+	GenericFrameOwner, INLINE_GENERIC_ARGS, ImplArgs, ImplKind, Substitution,
+	Type, TypeIndex, TypeList,
 };
 
-/// What a call's context expects of it.
+/// Where a selected inherent member's impl bounds are proved: recorded at
+/// selection, for arguments the receiver determines, or by the call, once
+/// arguments learned from a partly unknown receiver are known.
 #[derive(Clone, Copy)]
-pub(super) enum Expected {
-	/// A type (`INFER` for none).
-	Type(TypeIndex),
-	/// The call is the receiver of a method call, `f(x).method(..)`, which
-	/// expects of it what the method takes as `self`
-	/// (`BodyBuilder::receiver_expectation`).
-	Receiver(ReceiverOf),
-}
-
-impl Expected {
-	/// The type expected, without reading a method's: `INFER` for a
-	/// receiver.
-	pub(super) fn ty(self) -> TypeIndex {
-		match self {
-			Self::Type(ty) => ty,
-			Self::Receiver(_) => TypeIndex::INFER,
-		}
-	}
-}
-
-/// A method call's name and the type expected of the method call.
-#[derive(Clone, Copy)]
-pub(super) struct ReceiverOf {
-	pub(super) method: SymbolU32,
-	pub(super) expected: TypeIndex,
+enum InherentBounds {
+	AtSelection,
+	AtCall,
 }
 
 /// A member of a type a path names.
@@ -188,7 +169,7 @@ impl BodyBuilder<'_, '_> {
 					&mut self.obligations.types,
 					self.scope,
 					inner,
-					InferPolicy::Allow,
+					&mut InferPolicy::Allow(&mut self.infer),
 				);
 				let receiver = self.builder.resolve_type_member_path(
 					self.sema,
@@ -196,7 +177,7 @@ impl BodyBuilder<'_, '_> {
 					self.scope,
 					root,
 					prefix,
-					InferPolicy::Allow,
+					&mut InferPolicy::Allow(&mut self.infer),
 				);
 				MemberPath::new(receiver, member)
 			}
@@ -212,7 +193,7 @@ impl BodyBuilder<'_, '_> {
 					&mut self.obligations.types,
 					self.scope,
 					root.self_type,
-					InferPolicy::Allow,
+					&mut InferPolicy::Allow(&mut self.infer),
 				);
 				let trait_segments = self.ast().list(root.trait_path);
 				let qualified = self.sema.resolve_trait_bound_path(
@@ -258,7 +239,7 @@ impl BodyBuilder<'_, '_> {
 	pub(super) fn build_member_value(
 		&mut self,
 		path: MemberPath<'_>,
-		expected: TypeIndex,
+		expected: Option<TypeIndex>,
 		span: TextSpan,
 	) -> ExprIdx {
 		match self.select_member(&path) {
@@ -322,7 +303,7 @@ impl BodyBuilder<'_, '_> {
 		constant: ConstIdx,
 		type_args: SmallVec<[TypeIndex; 4]>,
 		proven: usize,
-		expected: TypeIndex,
+		expected: Option<TypeIndex>,
 		member: &ast::PathSegment,
 		span: TextSpan,
 	) -> ExprIdx {
@@ -337,7 +318,7 @@ impl BodyBuilder<'_, '_> {
 	pub(super) fn select_constant(
 		&mut self,
 		path: MemberPath<'_>,
-		expected: TypeIndex,
+		expected: Option<TypeIndex>,
 	) -> Option<(ExprKind, TypeIndex)> {
 		match self.select_member(&path)? {
 			Member::Constant {
@@ -399,7 +380,7 @@ impl BodyBuilder<'_, '_> {
 		constant: ConstIdx,
 		mut type_args: SmallVec<[TypeIndex; 4]>,
 		proven: usize,
-		expected: TypeIndex,
+		expected: Option<TypeIndex>,
 		member: &ast::PathSegment,
 	) -> (ExprKind, TypeIndex) {
 		if !member.type_args.is_empty() {
@@ -412,41 +393,38 @@ impl BodyBuilder<'_, '_> {
 				TypeArgsNotAllowedOn::Declaration(DeclKind::Const(constant)),
 			));
 		}
-		let (declared, frame) = {
-			let signature = &self.sema.constants[usize::from(constant)];
-			(signature.ty, signature.generic_params)
-		};
+		let declared = self.sema.constants[usize::from(constant)].ty();
+		let frame = declared.frame();
 		debug_assert_eq!(
 			self.sema.generic_frames.generic_count(frame),
 			type_args.len()
 		);
 		let needs_bounds = proven < type_args.len();
 		if needs_bounds {
-			if expected != TypeIndex::INFER && expected != TypeIndex::ERROR {
+			let expected = expected.map(|expected| {
+				self.infer.resolve(&mut self.sema.types, expected)
+			});
+			if let Some(expected) = expected
+				&& expected != TypeIndex::ERROR
+			{
 				let expected = self.context().normalized(expected);
-				self.sema.types.learn(
-					&self.sema.generic_frames,
-					frame,
-					&mut type_args,
-					declared,
+				let instantiated = self.instantiate(declared, &type_args);
+				let _ = self.infer.unify_from_value(
+					&self.sema.types,
 					expected,
+					instantiated,
 				);
 			}
-			self.settle_uninferred(
-				frame,
-				member.ident.span,
-				expected == TypeIndex::ERROR,
-				&mut type_args,
-			);
+			if expected == Some(TypeIndex::ERROR) {
+				for arg in &mut type_args {
+					self.infer.bind_to_error(&self.sema.types, *arg);
+				}
+			}
+			for arg in &mut type_args {
+				*arg = self.infer.resolve(&mut self.sema.types, *arg);
+			}
 		}
-		let ty = self.sema.types.substitute(
-			declared,
-			Substitution {
-				frames: &self.sema.generic_frames,
-				frame,
-				args: &type_args,
-			},
-		);
+		let ty = self.sema.instantiate(declared, &type_args);
 		let ty = self.context().normalized(ty);
 		let ty = self.sema.types.collapse_error(ty);
 		let owner = self.sema.decls.constants[usize::from(constant)].owner;
@@ -483,7 +461,7 @@ impl BodyBuilder<'_, '_> {
 		path: MemberPath<'_>,
 		callee_span: TextSpan,
 		arguments: Arguments<'_>,
-		expected: Expected,
+		expected: Option<TypeIndex>,
 		span: TextSpan,
 	) -> ExprIdx {
 		match self.select_member(&path) {
@@ -505,7 +483,7 @@ impl BodyBuilder<'_, '_> {
 					constant,
 					type_args,
 					proven,
-					TypeIndex::INFER,
+					None,
 					path.member,
 					callee_span,
 				);
@@ -516,7 +494,7 @@ impl BodyBuilder<'_, '_> {
 					ty,
 					path.member,
 					arguments,
-					expected.ty(),
+					expected,
 					span,
 				) {
 					return expr;
@@ -536,28 +514,6 @@ impl BodyBuilder<'_, '_> {
 		}
 	}
 
-	/// A method call's receiver. A call there learns its type arguments from
-	/// what the method expects of it (`receiver_expectation`), since nothing
-	/// else gives the receiver an expected type; any other receiver expects
-	/// nothing.
-	fn build_receiver(
-		&mut self,
-		object: ast::ExprId,
-		receiver_of: ReceiverOf,
-	) -> ExprIdx {
-		let ast = self.ast();
-		let span = ast.expr_span(object);
-		match ast.expr(object) {
-			ast::Expression::Call { callee, arguments } => self.build_call(
-				callee,
-				Arguments::of(ast, arguments),
-				Expected::Receiver(receiver_of),
-				span,
-			),
-			_ => self.build(object, TypeIndex::INFER),
-		}
-	}
-
 	/// `receiver.method(a, b)` or `receiver.method({ b, a })`: a call of the
 	/// method the receiver's type has, the receiver its first argument. A
 	/// pointer is not dereferenced: a method of the pointee is found only when
@@ -570,19 +526,15 @@ impl BodyBuilder<'_, '_> {
 		object: ast::ExprId,
 		method: &ast::PathSegment,
 		arguments: Arguments<'_>,
-		expected: Expected,
+		expected: Option<TypeIndex>,
 		span: TextSpan,
 	) -> ExprIdx {
-		// A method call that is itself a receiver expects nothing it can
-		// pass on: its method is selected only once its receiver is built.
-		let receiver = self.build_receiver(
-			object,
-			ReceiverOf {
-				method: method.ident.inner,
-				expected: expected.ty(),
-			},
-		);
-		let receiver_ty = self.body.ty(receiver);
+		let receiver = self.build(object, None);
+		let receiver_ty = self.require_known_head(self.body.ty(receiver));
+		if receiver_ty == TypeIndex::ERROR {
+			self.build_unchecked_arguments(arguments);
+			return self.body.push(ExprKind::Error, TypeIndex::ERROR, span);
+		}
 		if self.sema.types.needs_context(receiver_ty) {
 			self.report_annotation_required(receiver);
 			self.build_unchecked_arguments(arguments);
@@ -590,7 +542,18 @@ impl BodyBuilder<'_, '_> {
 		}
 		let receiver_ty = self.context().normalized(receiver_ty);
 		let pointee = match *self.sema.types.resolve(receiver_ty) {
-			Type::Pointer { to, .. } => Some(to),
+			Type::Pointer { to, .. } => {
+				let to = self.require_known_head(to);
+				if to == TypeIndex::ERROR {
+					self.build_unchecked_arguments(arguments);
+					return self.body.push(
+						ExprKind::Error,
+						TypeIndex::ERROR,
+						span,
+					);
+				}
+				Some(to)
+			}
 			_ => None,
 		};
 		let path = MemberPath::new(pointee.unwrap_or(receiver_ty), method);
@@ -672,9 +635,7 @@ impl BodyBuilder<'_, '_> {
 			});
 		}
 		let name = member.ident.inner;
-		// The impl's arguments, learned from a receiver with arguments still
-		// unknown; the call proves its bounds once it knows them.
-		let mut learned = None;
+		let mut inherent_bounds = InherentBounds::AtSelection;
 		let lookup = match qualified {
 			// The named trait alone is searched; that the receiver implements
 			// it is checked, and reported, here.
@@ -694,11 +655,11 @@ impl BodyBuilder<'_, '_> {
 					Err(()) => MemberLookup::Error,
 				}
 			}
-			None if self.sema.types.has_infer(receiver) => {
-				let (found, impl_args) =
-					self.select_inherent_with_holes(receiver, name, member)?;
-				learned = Some(impl_args);
-				MemberLookup::Found(found)
+			None if self.sema.types.has_infer_var(receiver) => {
+				inherent_bounds = InherentBounds::AtCall;
+				MemberLookup::Found(
+					self.select_member_with_holes(receiver, name, member)?,
+				)
 			}
 			// A path's projection receiver selects through its declared
 			// bounds only, never through its value, as a type path does
@@ -774,52 +735,48 @@ impl BodyBuilder<'_, '_> {
 				return None;
 			}
 		};
-		self.sema.resolutions.record(
-			Site::Name(reference),
-			Reference::Member(found.selected_kind(&self.sema.decls)),
-		);
-		self.check_member_access(&found, name, member);
+		let selected = found.selected_kind(&self.sema.decls);
+		self.sema
+			.resolutions
+			.record(Site::Name(reference), Reference::Member(selected));
+		self.check_member_access(found.provider(), selected, name, member);
 		let receiver = self.context().normalized(receiver);
 		// The impl's arguments, whether the selection proved them, and the
 		// trait's associated-type declaration when the member comes from a
 		// trait; a trait's declaration is selected over `[Self]` instead.
 		let (kind, impl_args, proven, trait_assoc_decl) = match found {
-			ApplicableMember::Inherent { kind, .. }
-				if let Some(impl_args) = learned =>
-			{
-				(kind, Some(impl_args), false, None)
-			}
-			ApplicableMember::Inherent { impl_index, kind } => {
-				let header = self.sema.inherent_impls[usize::from(impl_index)]
-					.as_ref()
-					.expect("a selected impl has a header");
-				let frame = header.generic_params;
-				// The lookup matched this impl's target to the receiver.
-				let leading = self
-					.sema
-					.types
-					.match_impl_target(
-						header.target.inner,
-						receiver,
-						&self.sema.generic_frames,
-						frame,
-					)
-					.expect("the selected impl's target matches the receiver");
+			ApplicableMember::Inherent {
+				impl_index,
+				kind,
+				args,
+			} => match inherent_bounds {
+				// Learned from a receiver with arguments still unknown: the
+				// call proves the bounds once it knows them.
+				InherentBounds::AtCall => (kind, Some(args), false, None),
 				// Selected by name alone: the impl's bounds are this use's
 				// to prove, for a constant or alias as for a function.
-				let args = self
-					.sema
-					.generic_args
-					.push(leading.iter().map(|&ty| (ty, member.ident.span)));
-				self.sema.record_bounds_check(
-					&mut self.obligations.types,
-					self.scope.generic_frame,
-					BoundRequirements::Frame { frame, args },
-					reference,
-					GenericFrameOwner::InherentImpl(impl_index),
-				);
-				(kind, Some(leading), true, None)
-			}
+				InherentBounds::AtSelection => {
+					let frame = self
+						.sema
+						.impl_frame(ImplKind::Inherent(impl_index))
+						.expect("a selected impl has a header");
+					let pushed = self
+						.sema
+						.generic_args
+						.push(args.iter().map(|&ty| (ty, member.ident.span)));
+					self.sema.record_bounds_check(
+						&mut self.obligations.types,
+						self.scope.generic_frame,
+						BoundRequirements::Frame {
+							frame,
+							args: pushed,
+						},
+						reference,
+						GenericFrameOwner::InherentImpl(impl_index),
+					);
+					(kind, Some(args), true, None)
+				}
+			},
 			ApplicableMember::TraitImplMember {
 				impl_index,
 				args,
@@ -836,7 +793,7 @@ impl BodyBuilder<'_, '_> {
 					.select_trait_member(impl_index, declaration)
 				{
 					TraitMemberSelection::Impl(kind) => {
-						(kind, Some(args.into_boxed_slice()), true, trait_assoc)
+						(kind, Some(args), true, trait_assoc)
 					}
 					TraitMemberSelection::TraitDeclaration(declaration) => {
 						let header = self.sema.trait_impls
@@ -847,24 +804,26 @@ impl BodyBuilder<'_, '_> {
 							Some((impl_frame, header_trait_args))
 								if !header_trait_args.is_empty() =>
 							{
-								let raw = self
-									.sema
-									.types
-									.list(header_trait_args)
-									.to_vec();
 								let subst = Substitution {
 									frames: &self.sema.generic_frames,
 									frame: impl_frame,
 									args: &args,
 								};
-								let mut v: Vec<TypeIndex> = raw
-									.into_iter()
-									.map(|ty| {
-										self.sema.types.substitute(ty, subst)
-									})
-									.collect();
-								v.push(receiver);
-								Some(v.into_boxed_slice())
+								let mut leading = ImplArgs::with_capacity(
+									header_trait_args.len() + 1,
+								);
+								for at in 0..header_trait_args.len() {
+									let written =
+										self.sema.types.list(header_trait_args)
+											[at];
+									leading.push(
+										self.sema
+											.types
+											.substitute(written, subst),
+									);
+								}
+								leading.push(receiver);
+								Some(leading)
 							}
 							_ => None,
 						};
@@ -899,33 +858,26 @@ impl BodyBuilder<'_, '_> {
 									.map(|c| c.trait_args)
 							})
 					});
-				let trait_args = match found_args {
-					Some(args) => args,
+				let mut leading = match found_args {
+					Some(args) => {
+						ImplArgs::from_slice(self.sema.types.list(args))
+					}
 					None => {
 						let trait_pkg = self
 							.sema
 							.decls
 							.package_id(trait_index.loc(&self.sema.decls));
-						let identity = self
-							.sema
-							.generic_frames
-							.identity_args(self.sema.package_frame(trait_pkg))
-							.to_vec();
-						if identity.is_empty() {
-							TypeList::EMPTY
-						} else {
-							self.sema.types.push_list(&identity)
-						}
+						ImplArgs::from_slice(
+							self.sema.generic_frames.identity_args(
+								self.sema.package_frame(trait_pkg),
+							),
+						)
 					}
 				};
-				let leading = if trait_args.is_empty() {
-					None
-				} else {
-					let mut v: Vec<TypeIndex> =
-						self.sema.types.list(trait_args).to_vec();
-					v.push(receiver);
-					Some(v.into_boxed_slice())
-				};
+				let leading = (!leading.is_empty()).then(|| {
+					leading.push(receiver);
+					leading
+				});
 				(declaration, leading, true, trait_assoc)
 			}
 		};
@@ -948,10 +900,7 @@ impl BodyBuilder<'_, '_> {
 			)),
 			MemberKind::Constant(constant) => Member::Constant {
 				constant,
-				type_args: impl_args.map_or_else(
-					|| smallvec![receiver],
-					|args| SmallVec::from_slice(&args),
-				),
+				type_args: impl_args.unwrap_or_else(|| smallvec![receiver]),
 				proven: proven_count,
 			},
 			MemberKind::AssociatedType(alias) => {
@@ -972,6 +921,7 @@ impl BodyBuilder<'_, '_> {
 								),
 							),
 					);
+					self.infer.bind_to_error(&self.sema.types, receiver);
 					return None;
 				}
 				if !member.type_args.is_empty() {
@@ -981,8 +931,9 @@ impl BodyBuilder<'_, '_> {
 						self.scope,
 						member,
 						alias,
-						InferPolicy::Allow,
+						&mut InferPolicy::Allow(&mut self.infer),
 					);
+					self.infer.bind_to_error(&self.sema.types, receiver);
 					return None;
 				}
 				let ty = match trait_assoc_decl {
@@ -1011,18 +962,17 @@ impl BodyBuilder<'_, '_> {
 		})
 	}
 
-	/// The inherent member `key` of `receiver`, a type whose arguments are
-	/// partly unknown (`Layout<_>`), and the impl's arguments as far as the
-	/// receiver gives them. An impl is a candidate when its target, with what
-	/// the receiver teaches its parameters, still meets the receiver; its
-	/// bounds wait for the call, which learns the rest. Trait members are not
-	/// looked up on such a receiver yet.
-	fn select_inherent_with_holes(
+	/// Selects an inherent or in-scope trait member `name` on `receiver`, a
+	/// type whose arguments are partly unknown (`Layout<_>` or `RawPtr<?0, ?1>`).
+	/// Because WX allows at most one impl per trait per type constructor, a
+	/// trait member can also be selected by the receiver's head alone, unifying
+	/// the impl's arguments with the receiver and recording its bounds.
+	fn select_member_with_holes(
 		&mut self,
 		receiver: TypeIndex,
 		name: SymbolU32,
 		member: &ast::PathSegment,
-	) -> Option<(ApplicableMember, Box<[TypeIndex]>)> {
+	) -> Option<ApplicableMember> {
 		let Some(target) =
 			ImplTarget::from_type(self.sema.types.resolve(receiver))
 		else {
@@ -1037,114 +987,139 @@ impl BodyBuilder<'_, '_> {
 		if candidates.len() > 1 {
 			return None;
 		}
-		let Some((impl_index, kind, impl_args)) = candidates.pop() else {
-			let is_trait_member =
-				self.sema.impl_dispatch.trait_candidates(target).iter().any(
-					|&(trait_index, _)| {
-						self.sema
-							.decls
-							.declared_trait_member(trait_index, name)
-							.is_some()
-					},
-				);
-			if is_trait_member {
-				self.report_unsupported(
+		if let Some(found) = candidates.pop() {
+			return Some(found);
+		}
+		// When `receiver` contains `InferVar`s, an inherent impl whose target
+		// unifies with `receiver` (e.g. `impl<T> Pair<T, T>` on `Pair<?0, ?1>`
+		// or `impl W<u32>` on `W<?0>`) may not have matched via `learn`.
+		if self.sema.types.has_infer_var(receiver) {
+			let mut inherent = SmallVec::<[_; 2]>::new();
+			for &impl_index in
+				self.sema.impl_dispatch.inherent_candidates(target)
+			{
+				let impl_decl =
+					&self.sema.decls.inherent_impls[usize::from(impl_index)];
+				if let Some(&member_index) = impl_decl.bindings.get(&name) {
+					let kind =
+						impl_decl.members[usize::from(member_index)].kind;
+					inherent.push((impl_index, kind));
+				}
+			}
+			if let [(impl_index, kind)] = inherent[..]
+				&& let Some(header) =
+					&self.sema.inherent_impls[usize::from(impl_index)]
+			{
+				let pattern = header.target().inner;
+				let frame = pattern.frame();
+				let count = self.sema.generic_frames.generic_count(frame);
+				let mut args: ImplArgs = self.fill_infer_vars(
+					frame,
 					member.ident.span,
-					"a trait member of a type without its type arguments",
+					&SmallVec::<[Option<TypeIndex>; INLINE_GENERIC_ARGS]>::from_elem(None, count),
 				);
-			} else {
-				self.report_no_member(receiver, member);
+				let instantiated = self.instantiate(pattern, &args);
+				if self.infer.unify(&self.sema.types, instantiated, receiver) {
+					for arg in &mut args {
+						*arg = self.infer.resolve(&mut self.sema.types, *arg);
+					}
+					return Some(ApplicableMember::Inherent {
+						impl_index,
+						kind,
+						args,
+					});
+				}
 			}
-			return None;
-		};
-		Some((ApplicableMember::Inherent { impl_index, kind }, impl_args))
-	}
-
-	/// What a method call expects of its receiver, before the receiver has
-	/// settled its type arguments: `shape` is the receiver's type as far as
-	/// it knows it (`RawPtr<_, _>`), and the method `receiver_of` names,
-	/// found on that shape, learns its arguments from the type expected of
-	/// the call (`heap::*u8` against `Mem::*T`) and instantiates its `self`
-	/// (`RawPtr<heap, u8>`). Only a hint: the method is selected again, and
-	/// reported, once the receiver is built. `INFER` when the shape is known
-	/// already or the method is not found on it.
-	pub(super) fn receiver_expectation(
-		&mut self,
-		shape: TypeIndex,
-		receiver_of: ReceiverOf,
-	) -> TypeIndex {
-		let ReceiverOf { method, expected } = receiver_of;
-		if !self.sema.types.has_infer(shape)
-			|| expected == TypeIndex::INFER
-			|| expected == TypeIndex::ERROR
+		}
+		// Trait member by head: coherence guarantees at most one impl per
+		// trait per type constructor.
+		let lexical_traits = self.sema.trait_scopes.get(self.scope.namespace);
+		let mut trait_matches = SmallVec::<[_; 2]>::new();
+		for &(trait_index, impl_index) in
+			self.sema.impl_dispatch.trait_candidates(target)
 		{
-			return TypeIndex::INFER;
-		}
-		let pointer = match *self.sema.types.resolve(shape) {
-			Type::Pointer { to, ownership, .. } => Some((to, ownership)),
-			_ => None,
-		};
-		let selected = pointer.map_or(shape, |(to, _)| to);
-		let Some(target) =
-			ImplTarget::from_type(self.sema.types.resolve(selected))
-		else {
-			return TypeIndex::INFER;
-		};
-		let mut candidates = self
-			.sema
-			.inherent_candidates_with_holes(target, selected, method);
-		// More than one is a duplicate, reported where it is declared.
-		if candidates.len() != 1 {
-			return TypeIndex::INFER;
-		}
-		let (_, kind, impl_args) = candidates.pop().unwrap();
-		let MemberKind::Method(function) = kind else {
-			return TypeIndex::INFER;
-		};
-		let Callee { mut type_args, .. } =
-			Callee::new(self.sema, function, &impl_args, 0);
-		let (env, _) = self.function_frames(function);
-		let signature = &self.sema.functions[usize::from(function)];
-		let (return_type, params) =
-			(signature.return_type, signature.param_types);
-		let expected = self.context().normalized(expected);
-		self.sema.types.learn(
-			&self.sema.generic_frames,
-			env,
-			&mut type_args,
-			return_type,
-			expected,
-		);
-		let Some(&declared) = self.sema.types.list(params).first() else {
-			return TypeIndex::INFER;
-		};
-		let hint = self.instantiate(declared, env, &type_args);
-		// A receiver's pointer gives a method taking `self` by either kind
-		// of pointer (`*` for `&` is `receiver.*.&`), so its own kind is
-		// kept: the parts are what the call learns from.
-		match (pointer, *self.sema.types.resolve(hint)) {
-			(Some((_, ownership)), Type::Pointer { to, memory, .. }) => {
-				self.sema.types.intern(Type::Pointer {
-					to,
-					memory,
-					ownership,
-				})
+			if lexical_traits.contains(&trait_index)
+				&& let Some(declaration) =
+					self.sema.decls.declared_trait_member(trait_index, name)
+			{
+				trait_matches.push((trait_index, impl_index, declaration));
 			}
-			(None, Type::Pointer { .. }) | (Some(_), _) => TypeIndex::INFER,
-			(None, _) => hint,
 		}
+		if trait_matches.len() > 1 {
+			let candidates: Vec<ApplicableMember> = trait_matches
+				.iter()
+				.map(|&(trait_index, impl_index, declaration)| {
+					ApplicableMember::TraitImplMember {
+						trait_index,
+						impl_index,
+						args: SmallVec::new(),
+						declaration,
+					}
+				})
+				.collect();
+			self.sema.diagnostics.push(report_ambiguous_type_member(
+				self.scope.file_id,
+				self.builder.strings,
+				&self.sema.decls,
+				member.ident,
+				&candidates,
+			));
+			return None;
+		}
+		if let [(trait_index, impl_index, declaration)] = trait_matches[..]
+			&& let Some(header) =
+				&self.sema.trait_impls[usize::from(impl_index)]
+		{
+			let pattern = header.target().inner;
+			let frame = pattern.frame();
+			let count = self.sema.generic_frames.generic_count(frame);
+			let mut impl_args: ImplArgs = self.fill_infer_vars(
+				frame,
+				member.ident.span,
+				&SmallVec::<[Option<TypeIndex>; INLINE_GENERIC_ARGS]>::from_elem(None, count),
+			);
+			let instantiated = self.instantiate(pattern, &impl_args);
+			if self.infer.unify(&self.sema.types, instantiated, receiver) {
+				for arg in &mut impl_args {
+					*arg = self.infer.resolve(&mut self.sema.types, *arg);
+				}
+				let reference =
+					SourceSpan::new(self.scope.file_id, member.ident.span);
+				let args = self
+					.sema
+					.generic_args
+					.push(impl_args.iter().map(|&ty| (ty, member.ident.span)));
+				self.sema.record_bounds_check(
+					&mut self.obligations.types,
+					self.scope.generic_frame,
+					BoundRequirements::Frame { frame, args },
+					reference,
+					GenericFrameOwner::TraitImpl(impl_index),
+				);
+				return Some(ApplicableMember::TraitImplMember {
+					trait_index,
+					impl_index,
+					args: impl_args,
+					declaration,
+				});
+			}
+		}
+		self.report_no_member(receiver, member);
+		None
 	}
 
 	/// Reports a member not visible here (`Semantics::member_accessible`).
 	fn check_member_access(
 		&mut self,
-		found: &ApplicableMember,
+		provider: MemberProvider,
+		selected: MemberKind,
 		name: SymbolU32,
 		member: &ast::PathSegment,
 	) {
 		self.sema.check_member_access(
 			self.builder.strings,
-			found,
+			provider,
+			selected,
 			name,
 			self.scope.namespace,
 			SourceSpan::new(self.scope.file_id, member.ident.span),

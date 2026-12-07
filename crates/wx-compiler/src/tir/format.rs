@@ -34,6 +34,7 @@ use super::decls::{ConstIdx, DeclKind, MemberKind, MemberOwner, TraitIdx};
 use super::members::{ApplicableMember, MemberLookup};
 use super::resolutions::Definition;
 use super::signatures::Semantics;
+use super::typecheck::InferenceTable;
 use super::types::{GenericFrameIdx, Type, TypeIndex};
 
 pub use self::definitions::DefinitionFormatter;
@@ -62,6 +63,9 @@ pub struct TypeFormatter<'a> {
 	/// `AssumptionEnvIdx::ROOT`, which assumes nothing, it is qualified
 	/// (`<T as Memory>::Size`).
 	env: AssumptionEnvIdx,
+	/// Optional body inference table for formatting `Type::InferVar` lazily
+	/// without mutating `TypeInterner`.
+	infer: Option<&'a InferenceTable>,
 }
 
 /// Formats declared source bounds, preserving their order and bindings.
@@ -92,6 +96,7 @@ impl Semantics {
 			strings,
 			budget: TYPE_DISPLAY_BUDGET,
 			env,
+			infer: None,
 		}
 	}
 
@@ -102,7 +107,9 @@ impl Semantics {
 		owner: BodyOwner,
 	) -> TypeFormatter<'a> {
 		let frame = self.owner_scope(owner).generic_frame;
+		let infer = self.owner_body(owner).map(|body| body.infer());
 		self.type_formatter_in(strings, self.assumption_envs.written(frame))
+			.with_infer(infer)
 	}
 
 	pub fn bound_formatter<'a>(
@@ -114,6 +121,13 @@ impl Semantics {
 }
 
 impl<'a> TypeFormatter<'a> {
+	/// Attaches a body's inference table so `Type::InferVar` formats as its
+	/// resolved type (or `?N` when unbound).
+	pub fn with_infer(mut self, infer: Option<&'a InferenceTable>) -> Self {
+		self.infer = infer;
+		self
+	}
+
 	/// A bound formatter writing types as this one does.
 	pub(super) fn bounds(self) -> BoundFormatter<'a> {
 		BoundFormatter {
@@ -292,7 +306,15 @@ impl<'a> TypeFormatter<'a> {
 		}
 		match self.sema.types.resolve(ty) {
 			Type::Error => f.push_str("{unknown}"),
-			Type::Infer => f.push('_'),
+			Type::InferVar(var) => {
+				if let Some(bound) =
+					self.infer.and_then(|infer| infer.get(*var))
+				{
+					self.write_part(f, limit, bound);
+				} else {
+					let _ = write!(f, "?{}", u32::from(*var));
+				}
+			}
 			Type::Never => f.push('!'),
 			Type::ConstInt => f.push_str("const_int"),
 			Type::ConstFloat => f.push_str("const_float"),
@@ -451,15 +473,7 @@ impl<'a> TypeFormatter<'a> {
 				};
 				self.write_type_args(f, limit, own);
 			}
-			Type::GenericParam {
-				frame, param_index, ..
-			} => {
-				let symbol = self.sema.generic_frames.params(*frame)
-					[*param_index as usize]
-					.name
-					.inner;
-				f.push_str(self.symbol(symbol));
-			}
+			Type::GenericParam { name, .. } => f.push_str(self.symbol(*name)),
 			Type::Alias { alias, args } => {
 				let path = TraitMemberPath {
 					receiver: self.sema.types.list(*args)[0],
@@ -619,6 +633,7 @@ mod tests {
 	use crate::tir::signatures::tests::source_graph;
 	use crate::tir::signatures::{QueryInfo, SemanticsBuilder};
 	use crate::tir::types::GenericFrameIdx;
+	use crate::tir::types::InferVarIdx;
 
 	/// A `Semantics` with every signature built and no body checked, and
 	/// its interner.
@@ -759,7 +774,11 @@ mod tests {
 				&self.sema.functions[usize::from(self.function(function))];
 			let env =
 				self.sema.assumption_envs.written(signature.generic_params);
-			(self.sema.types.list(signature.param_types)[index], env)
+			(
+				self.sema.types.list(signature.param_types().in_own_frame())
+					[index],
+				env,
+			)
 		}
 
 		/// `function`'s parameter at `index`, as read in its own scope and
@@ -865,14 +884,15 @@ mod tests {
 			.sema
 			.types
 			.intern_tuple(&[TypeIndex::I32, TypeIndex::ERROR]);
-		let param = case.sema.types.intern_tuple(&[tuple, TypeIndex::INFER]);
+		let var = case.sema.types.intern(Type::InferVar(InferVarIdx::new(0)));
+		let param = case.sema.types.intern_tuple(&[tuple, var]);
 		let function = case.sema.types.intern(Type::TypedFuncref {
 			param,
 			result: TypeIndex::NEVER,
 		});
 		assert_eq!(
 			case.type_formatter().display_type(function),
-			"func((i32, {unknown}), _) -> !"
+			"func((i32, {unknown}), ?0) -> !"
 		);
 	}
 

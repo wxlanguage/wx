@@ -31,7 +31,8 @@ use super::intrinsics::Intrinsic;
 use super::numbers::DecimalFloat;
 use super::obligations::TypeObligation;
 use super::signatures::Semantics;
-use super::types::{GenericArgs, TypeIndex};
+use super::typecheck::InferenceTable;
+use super::types::{GenericArgs, TypeIndex, TypeInterner};
 use crate::ast::{
 	self, AST, BinaryOp, ExprId, Expression, Ownership, Spanned, UnaryOp,
 };
@@ -53,7 +54,7 @@ index_newtype!(PatIdx);
 impl ScopeIdx {
 	/// Every body's outermost scope: a function's parameters are declared in
 	/// it, and `return` leaves it.
-	pub(super) const ROOT: ScopeIdx = ScopeIdx(0);
+	pub(super) const ROOT: ScopeIdx = ScopeIdx::new(0);
 }
 
 /// The definition a body belongs to.
@@ -739,6 +740,9 @@ pub struct Body {
 	/// The string and array literals, in arena order (an inner one before the one
 	/// holding it): the static data lowering evaluates.
 	statics: Vec<ExprIdx>,
+	/// Settled inference variables for this body, kept so consumers can resolve
+	/// `Type::InferVar` lazily on demand or inspect inference results.
+	infer: InferenceTable,
 }
 
 impl Body {
@@ -1226,6 +1230,35 @@ impl Body {
 	pub(super) fn set_ty(&mut self, expr: ExprIdx, ty: TypeIndex) {
 		self.types[usize::from(expr)] = ty;
 	}
+
+	pub(super) fn set_infer(&mut self, infer: InferenceTable) {
+		self.infer = infer;
+	}
+
+	/// The settled inference variable table for this body.
+	pub fn infer(&self) -> &InferenceTable {
+		&self.infer
+	}
+
+	/// Resolves any `Type::InferVar`s in `ty` using this body's inference
+	/// table, interning substituted compound types into `types` on demand.
+	pub fn resolve_ty(
+		&self,
+		types: &mut TypeInterner,
+		ty: TypeIndex,
+	) -> TypeIndex {
+		let resolved = self.infer.resolve_readonly(types, ty);
+		types.collapse_error(resolved)
+	}
+
+	/// Resolves a top-level `Type::InferVar` in `ty` without mutating `types`.
+	pub fn shallow_resolve_ty(
+		&self,
+		types: &TypeInterner,
+		ty: TypeIndex,
+	) -> TypeIndex {
+		self.infer.shallow_resolve_readonly(types, ty)
+	}
 }
 
 #[cfg(test)]
@@ -1486,7 +1519,7 @@ mod tests {
 			.iter()
 			.enumerate()
 			.filter(|&(_, &at)| at == span)
-			.map(|(index, _)| ExprId(index as u32))
+			.map(|(index, _)| ExprId::new(index as u32))
 			.next_back()
 			.unwrap_or_else(|| panic!("no expression `{object}`"));
 		let body = case.body(function);
@@ -1648,7 +1681,7 @@ mod tests {
 				.spans
 				.iter()
 				.position(|&span| span == body.span(value))
-				.map(|index| ExprId(index as u32))
+				.map(|index| ExprId::new(index as u32))
 				.unwrap();
 			let Expression::Call { arguments, .. } = ast.expr(expr) else {
 				panic!("`{object}` is not written as a call");

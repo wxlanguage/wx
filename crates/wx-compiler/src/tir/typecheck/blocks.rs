@@ -10,6 +10,7 @@ use codespan_reporting::diagnostic::{Diagnostic, Label};
 use string_interner::symbol::SymbolU32;
 
 use super::calls::{NamedMatch, NamedOwner};
+use super::infer::PendingCheck;
 use super::patterns::PatternContext;
 use super::{BodyBuilder, OpenTarget, ScopeType};
 use crate::ast::{self, Spanned};
@@ -37,8 +38,12 @@ impl BodyBuilder<'_, '_> {
 		block: ast::BlockId,
 	) -> (Body, Obligations) {
 		let function = &self.sema.functions[usize::from(function_index)];
-		let (param_types, return_type) =
-			(function.param_types, function.return_type);
+		let frames = &self.sema.generic_frames;
+		let reader = self.scope.generic_frame;
+		let (param_types, return_type) = (
+			function.param_types().in_frame(frames, reader),
+			function.return_type().in_frame(frames, reader),
+		);
 		// A type with a reported part in it expects nothing more.
 		let return_type = self.context().normalized(return_type);
 		let return_type = self.sema.types.collapse_error(return_type);
@@ -69,12 +74,12 @@ impl BodyBuilder<'_, '_> {
 		&mut self,
 		kind: ScopeKind,
 		span: TextSpan,
-		expected: TypeIndex,
+		expected: Option<TypeIndex>,
 	) -> ScopeIdx {
 		let scope = self.body.push_scope(kind, Some(self.current), span);
 		self.scope_types.push(ScopeType {
 			expected,
-			ty: TypeIndex::INFER,
+			ty: None,
 			state: TypeIndex::UNIT,
 		});
 		self.current = scope;
@@ -141,7 +146,7 @@ impl BodyBuilder<'_, '_> {
 	pub(super) fn build_block(
 		&mut self,
 		block: ast::BlockId,
-		expected: TypeIndex,
+		expected: Option<TypeIndex>,
 		span: TextSpan,
 	) -> ExprIdx {
 		let scope = self.enter_scope(ScopeKind::Ordinary, span, expected);
@@ -155,7 +160,7 @@ impl BodyBuilder<'_, '_> {
 		&mut self,
 		label: Option<Spanned<SymbolU32>>,
 		block: ast::BlockId,
-		expected: TypeIndex,
+		expected: Option<TypeIndex>,
 		span: TextSpan,
 	) -> ExprIdx {
 		let scope = self.enter_scope(ScopeKind::Ordinary, span, expected);
@@ -190,10 +195,9 @@ impl BodyBuilder<'_, '_> {
 				// Whether it reaches its end is not known, so neither is
 				// what it gives there.
 				StatementFlow::Unknown => {
-					let slot = &mut self.scope_types[usize::from(scope)];
-					if slot.ty == TypeIndex::INFER {
-						slot.ty = TypeIndex::ERROR;
-					}
+					self.scope_types[usize::from(scope)]
+						.ty
+						.get_or_insert(TypeIndex::ERROR);
 				}
 			}
 		}
@@ -291,8 +295,24 @@ impl BodyBuilder<'_, '_> {
 
 	/// An expression as a statement: its value, if it has one, must be used.
 	fn build_expression_statement(&mut self, expr: ast::ExprId) -> ExprIdx {
-		let value = self.build(expr, TypeIndex::INFER);
-		let ty = self.body.ty(value);
+		let value = self.build(expr, None);
+		let ty = self
+			.infer
+			.resolve(&mut self.sema.types, self.body.ty(value));
+		if self.sema.types.has_infer_var(ty) {
+			self.pending_checks
+				.push(PendingCheck::UnusedValue { expr: value });
+		} else {
+			self.check_expression_statement_value(value);
+		}
+		value
+	}
+
+	pub(super) fn check_expression_statement_value(&mut self, value: ExprIdx) {
+		let ty = self
+			.infer
+			.resolve(&mut self.sema.types, self.body.ty(value));
+		let ty = self.sema.types.collapse_error(ty);
 		if self.sema.types.needs_context(ty) {
 			self.report_annotation_required(value);
 		} else if ty != TypeIndex::UNIT
@@ -313,7 +333,6 @@ impl BodyBuilder<'_, '_> {
 					),
 			);
 		}
-		value
 	}
 
 	/// `(value: ty)`: the value checked as a local of that type would be. The
@@ -328,7 +347,7 @@ impl BodyBuilder<'_, '_> {
 			&mut self.obligations.types,
 			self.scope,
 			ty,
-			InferPolicy::Allow,
+			&mut InferPolicy::Allow(&mut self.infer),
 		);
 		let ty = self.context().normalized(ty);
 		self.check(value, ty)
@@ -348,8 +367,7 @@ impl BodyBuilder<'_, '_> {
 		block_end: TextOffset,
 	) -> ExprIdx {
 		let pattern_span = self.ast().pattern_span(pattern);
-		let (value, local_ty) =
-			self.build_initial(ty, value, pattern_span, InitializerKind::Local);
+		let (value, local_ty) = self.build_initial(ty, value, pattern_span);
 		let ty = if self.body.ty(value) == TypeIndex::NEVER {
 			TypeIndex::NEVER
 		} else {
@@ -358,7 +376,7 @@ impl BodyBuilder<'_, '_> {
 		self.enter_scope(
 			ScopeKind::Ordinary,
 			TextSpan::new(span.end, block_end),
-			TypeIndex::INFER,
+			None,
 		);
 		let pattern =
 			self.check_pattern(pattern, local_ty, &mut PatternContext::local());
@@ -366,25 +384,22 @@ impl BodyBuilder<'_, '_> {
 			.push(ExprKind::LocalDeclaration { pattern, value }, ty, span)
 	}
 
-	/// The type a binding is declared with: as written, its `_` parts
-	/// `INFER`, or all of it `INFER` when none is written.
-	fn declared_type(&mut self, ty: Option<ast::TypeId>) -> TypeIndex {
-		let Some(ty) = ty else {
-			return TypeIndex::INFER;
-		};
+	/// The type a binding is declared with, if one is written: its `_` parts
+	/// `InferVar`s.
+	fn declared_type(&mut self, ty: ast::TypeId) -> TypeIndex {
 		let ty = self.builder.resolve_value_type(
 			self.sema,
 			&mut self.obligations.types,
 			self.scope,
 			ty,
-			InferPolicy::Allow,
+			&mut InferPolicy::Allow(&mut self.infer),
 		);
 		self.context().normalized(ty)
 	}
 
 	/// `value`, the initial value of a binding declared `ty`, held to it, and
-	/// the type the binding takes: the declared one completed by the value's.
-	/// No part of it may be left unknown (E2003), and it must be a
+	/// the type the binding takes: the declared one, else the value's. It must
+	/// be a
 	/// `StackValue`: no untyped constant (a literal), and no data in no memory
 	/// that the value brought (E2046; a written slice or array is reported
 	/// where it is written). One that is not is reported at `span`, the
@@ -394,33 +409,28 @@ impl BodyBuilder<'_, '_> {
 		ty: Option<ast::TypeId>,
 		value: ast::ExprId,
 		span: TextSpan,
-		kind: InitializerKind,
 	) -> (ExprIdx, TypeIndex) {
-		let declared = self.declared_type(ty);
+		let declared = ty.map(|ty| self.declared_type(ty));
 		let value = self.build(value, declared);
-		let value = self.expect(value, declared);
-		let actual = self.body.ty(value);
-		let ty = self.sema.types.meet(declared, actual).unwrap_or(declared);
-		if self.sema.types.has_infer(ty) {
-			let binding = match kind {
-				InitializerKind::Local => "local",
-				InitializerKind::LoopParam => "parameter",
-			};
-			self.sema.diagnostics.push(
-				Diagnostic::error()
-					.with_code(DiagnosticCode::TypeAnnotationRequired.code())
-					.with_message("type annotation required")
-					.with_label(
-						Label::primary(self.scope.file_id, span).with_message(
-							format!("cannot infer the type of this {binding}"),
-						),
-					),
-			);
-			return (value, TypeIndex::ERROR);
-		}
+		let value = match declared {
+			Some(declared) => self.expect(value, declared),
+			None => value,
+		};
+		let actual = self
+			.infer
+			.resolve(&mut self.sema.types, self.body.ty(value));
+		// A reported value takes the binding with it.
+		let ty = match declared {
+			Some(declared) if actual != TypeIndex::ERROR => {
+				self.infer.resolve(&mut self.sema.types, declared)
+			}
+			_ => actual,
+		};
 		let types = &self.sema.types;
 		let held = !types.has_const_kind(ty)
-			&& (!types.has_unplaced(ty) || types.has_unplaced(declared));
+			&& (!types.has_unplaced(ty)
+				|| declared
+					.is_some_and(|declared| types.has_unplaced(declared)));
 		if held {
 			return (value, ty);
 		}
@@ -435,11 +445,11 @@ impl BodyBuilder<'_, '_> {
 		&mut self,
 		scrutinee: ast::ExprId,
 		arms: &[ast::MatchArm],
-		expected: TypeIndex,
+		expected: Option<TypeIndex>,
 		span: TextSpan,
 	) -> ExprIdx {
-		let scrutinee = self.build(scrutinee, TypeIndex::INFER);
-		let mut scrutinee_ty = self.body.ty(scrutinee);
+		let scrutinee = self.build(scrutinee, None);
+		let mut scrutinee_ty = self.require_known_head(self.body.ty(scrutinee));
 		if self.sema.types.needs_context(scrutinee_ty) {
 			self.report_annotation_required(scrutinee);
 			scrutinee_ty = TypeIndex::ERROR;
@@ -454,7 +464,7 @@ impl BodyBuilder<'_, '_> {
 					ast.pattern_span(pattern).end,
 					ast.branch_span(body).end,
 				),
-				TypeIndex::INFER,
+				None,
 			);
 			let pattern = self.check_pattern(
 				pattern,
@@ -527,14 +537,13 @@ impl BodyBuilder<'_, '_> {
 		condition: ast::ExprId,
 		then_block: ast::BlockId,
 		else_block: Option<ast::Branch>,
-		expected: TypeIndex,
+		expected: Option<TypeIndex>,
 		span: TextSpan,
 	) -> ExprIdx {
 		let condition = self.check(condition, TypeIndex::BOOL);
 		let then_span = self.ast().block_span(then_block);
 		let Some(else_block) = else_block else {
-			let then_block =
-				self.build_block(then_block, TypeIndex::INFER, then_span);
+			let then_block = self.build_block(then_block, None, then_span);
 			let then_ty = self.body.ty(then_block);
 			let mut ty = TypeIndex::UNIT;
 			if then_ty != TypeIndex::UNIT
@@ -591,14 +600,17 @@ impl BodyBuilder<'_, '_> {
 	fn build_branch(
 		&mut self,
 		branch: ast::Branch,
-		expected: TypeIndex,
+		expected: Option<TypeIndex>,
 	) -> ExprIdx {
 		match branch {
 			ast::Branch::Block(block) => {
 				let span = self.ast().block_span(block);
 				self.build_block(block, expected, span)
 			}
-			ast::Branch::Expression(expr) => self.check(expr, expected),
+			ast::Branch::Expression(expr) => match expected {
+				Some(expected) => self.check(expr, expected),
+				None => self.build(expr, None),
+			},
 		}
 	}
 
@@ -664,7 +676,7 @@ impl BodyBuilder<'_, '_> {
 		&mut self,
 		header: Option<ast::LoopHeaderId>,
 		block: ast::BlockId,
-		expected: TypeIndex,
+		expected: Option<TypeIndex>,
 		label: Option<Spanned<SymbolU32>>,
 		span: TextSpan,
 	) -> ExprIdx {
@@ -685,12 +697,7 @@ impl BodyBuilder<'_, '_> {
 			let mut types = Vec::with_capacity(params.len());
 			for (param, &initial) in params.iter().zip(initials) {
 				let span = param.binding.name.span;
-				let (value, ty) = self.build_initial(
-					param.ty,
-					initial,
-					span,
-					InitializerKind::LoopParam,
-				);
+				let (value, ty) = self.build_initial(param.ty, initial, span);
 				values.push(value);
 				// A parameter whose name the parser reported missing makes the
 				// state an error, which nothing reports again.
@@ -715,7 +722,7 @@ impl BodyBuilder<'_, '_> {
 		});
 		let state = self.scope_types[usize::from(scope)].state;
 		let target = self.enter_target(TargetKind::Loop, label, scope);
-		let body = self.build_block(block, state, block_span);
+		let body = self.build_block(block, Some(state), block_span);
 		self.leave_scope(scope);
 		// A first state that never arrives never starts the loop.
 		let ty = match entry {
@@ -806,7 +813,7 @@ impl BodyBuilder<'_, '_> {
 				},
 			);
 			let ty = self.body.local(local).ty;
-			let value = self.build_named_argument(argument, ty);
+			let value = self.build_named_argument(argument, Some(ty));
 			let value = self.expect(value, ty);
 			types[param as usize] = self.body.ty(value);
 			values.push(value);
@@ -834,7 +841,7 @@ impl BodyBuilder<'_, '_> {
 		span: TextSpan,
 	) -> ExprIdx {
 		for argument in arguments {
-			self.build_named_argument(argument, TypeIndex::ERROR);
+			self.build_named_argument(argument, Some(TypeIndex::ERROR));
 		}
 		self.body.push(ExprKind::Error, TypeIndex::ERROR, span)
 	}
@@ -850,7 +857,7 @@ impl BodyBuilder<'_, '_> {
 		let Some(target) = self.jump_target(label, span, Jump::Break) else {
 			// Its value is still checked, against nothing.
 			if let Some(value) = value {
-				self.build(value, TypeIndex::ERROR);
+				self.build(value, Some(TypeIndex::ERROR));
 			}
 			return self.body.push(ExprKind::Error, TypeIndex::ERROR, span);
 		};
@@ -894,7 +901,7 @@ impl BodyBuilder<'_, '_> {
 						ast.expr_span(value),
 					);
 				} else {
-					self.build(value, TypeIndex::ERROR);
+					self.build(value, Some(TypeIndex::ERROR));
 				}
 			}
 			return self.body.push(ExprKind::Error, TypeIndex::ERROR, span);
@@ -910,7 +917,7 @@ impl BodyBuilder<'_, '_> {
 						ast.list(arguments),
 						ast.expr_span(value),
 					),
-				_ => self.build(value, state),
+				_ => self.build(value, Some(state)),
 			};
 			self.expect(value, state)
 		});
@@ -1043,19 +1050,18 @@ impl BodyBuilder<'_, '_> {
 
 	/// What a value given to `scope` is expected to be: the type an earlier
 	/// value settled on, else the context's expectation.
-	fn scope_hint(&self, scope: ScopeIdx) -> TypeIndex {
+	fn scope_hint(&self, scope: ScopeIdx) -> Option<TypeIndex> {
 		let ScopeType { expected, ty, .. } =
 			self.scope_types[usize::from(scope)];
-		if ty != TypeIndex::INFER { ty } else { expected }
+		ty.or(expected)
 	}
 
 	/// The scope's type once its block is checked: `!` when nothing gave it
 	/// a value.
 	fn scope_type(&self, scope: ScopeIdx) -> TypeIndex {
-		match self.scope_types[usize::from(scope)].ty {
-			TypeIndex::INFER => TypeIndex::NEVER,
-			ty => ty,
-		}
+		self.scope_types[usize::from(scope)]
+			.ty
+			.unwrap_or(TypeIndex::NEVER)
 	}
 
 	/// Holds `value`, given to `scope`, to its type, or settles the scope's
@@ -1074,33 +1080,35 @@ impl BodyBuilder<'_, '_> {
 		if ty == TypeIndex::NEVER {
 			return value;
 		}
-		let hint = self.scope_hint(scope);
-		let slot = &mut self.scope_types[usize::from(scope)];
-		if hint != TypeIndex::INFER {
-			if slot.ty == TypeIndex::INFER {
-				slot.ty = hint;
-			}
+		if let Some(hint) = self.scope_hint(scope) {
+			self.scope_types[usize::from(scope)].ty.get_or_insert(hint);
 			return self.expect(value, hint);
 		}
-		if self.sema.types.needs_context(ty) && !allow_untyped {
+		let settled = if self.sema.types.needs_context(ty) && !allow_untyped {
 			self.report_annotation_required(value);
-			self.scope_types[usize::from(scope)].ty = TypeIndex::ERROR;
-			return value;
-		}
-		self.scope_types[usize::from(scope)].ty = ty;
+			TypeIndex::ERROR
+		} else {
+			ty
+		};
+		self.scope_types[usize::from(scope)].ty = Some(settled);
 		value
 	}
 
 	/// `give` for a `()` with no node of its own: a block without a result,
 	/// a bare `break` or `return`, reported at `span`.
 	fn give_unit(&mut self, scope: ScopeIdx, span: TextSpan) {
-		let hint = self.scope_hint(scope);
-		let slot = &mut self.scope_types[usize::from(scope)];
-		if hint == TypeIndex::INFER || hint == TypeIndex::UNIT {
-			slot.ty = TypeIndex::UNIT;
+		let Some(hint) = self.scope_hint(scope) else {
+			self.scope_types[usize::from(scope)].ty = Some(TypeIndex::UNIT);
+			return;
+		};
+		if hint == TypeIndex::UNIT
+			|| (self.sema.types.has_infer_var(hint)
+				&& self.infer.unify(&self.sema.types, hint, TypeIndex::UNIT))
+		{
+			self.scope_types[usize::from(scope)].ty = Some(TypeIndex::UNIT);
 			return;
 		}
-		slot.ty = TypeIndex::ERROR;
+		self.scope_types[usize::from(scope)].ty = Some(TypeIndex::ERROR);
 		if hint == TypeIndex::ERROR {
 			return;
 		}
@@ -1108,13 +1116,6 @@ impl BodyBuilder<'_, '_> {
 			self.context().mismatch_at(hint, TypeIndex::UNIT, span);
 		self.sema.diagnostics.push(diagnostic);
 	}
-}
-
-/// What an initial value is given to (`BodyBuilder::build_initial`).
-#[derive(Clone, Copy)]
-enum InitializerKind {
-	Local,
-	LoopParam,
 }
 
 /// How control flows through a block's statements.

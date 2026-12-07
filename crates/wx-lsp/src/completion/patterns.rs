@@ -486,11 +486,11 @@ impl PatternContext<'_> {
 	) -> Option<TypeIndex> {
 		let ty = match fields.owner {
 			FieldOwner::Struct(index) => {
-				let signature = &self.sema.structs[usize::from(index)];
-				let ty = self.sema.types.list(signature.field_types)[field];
-				let frame = signature.generic_params;
+				let ty = self.sema.structs[usize::from(index)]
+					.field_types()
+					.get(&self.sema.types, field);
 				let args = self.sema.types.list(fields.args).to_vec();
-				self.sema.substitute_type(ty, frame, &args)
+				self.sema.instantiate(ty, &args)
 			}
 			FieldOwner::Enum(index) => self
 				.sema
@@ -597,7 +597,7 @@ mod tests {
 				.kinds
 				.iter()
 				.position(|kind| matches!(kind, ast::Expression::Match { .. }))
-				.map(|at| ast::ExprId(at as u32))
+				.map(|at| ast::ExprId::new(at as u32))
 				.unwrap();
 			Self {
 				source: source.into(),

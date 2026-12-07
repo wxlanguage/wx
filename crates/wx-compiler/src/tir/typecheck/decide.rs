@@ -12,6 +12,7 @@ use crate::tir::literals::{
 	ExactValue, NotRepresentable, Represented, UntypedValue,
 };
 use crate::tir::numbers::DecimalFloat;
+use crate::tir::obligations::{BoundRequirements, TypeObligation};
 use crate::tir::solver::RewriteMode;
 use crate::tir::types::TypeIndex;
 
@@ -21,33 +22,129 @@ impl BodyContext<'_> {
 	/// what fails.
 	pub(in crate::tir) fn decide(&mut self, obligations: Obligations) {
 		for obligation in &obligations.types {
+			let resolved = self.resolve_type_obligation(*obligation);
 			self.sema
-				.check_obligation(self.strings, obligation)
+				.check_obligation(self.strings, &resolved)
 				.expect("every signature and every constant body exists");
 		}
 		for check in obligations.exprs {
 			match check {
 				ExprObligation::Equal { expr, expected } => {
+					let expected =
+						self.body.resolve_ty(&mut self.sema.types, expected);
 					self.decide_equal(expr, expected);
 				}
 				ExprObligation::StaticLength {
 					expr,
 					target,
 					length,
-				} => self.decide_static_length(expr, target, length),
+				} => {
+					let target =
+						self.body.resolve_ty(&mut self.sema.types, target);
+					let length =
+						self.body.resolve_ty(&mut self.sema.types, length);
+					self.decide_static_length(expr, target, length);
+				}
 				ExprObligation::Match(expr) => {
 					self.check_match_usefulness(expr)
 				}
 				ExprObligation::Representable { expr, target } => {
-					self.decide_representable(expr, target)
+					let target =
+						self.body.resolve_ty(&mut self.sema.types, target);
+					self.decide_representable(expr, target);
 				}
 			}
 		}
 	}
 
+	/// Resolves any `Type::InferVar`s in `obligation` using `self.body.infer()`
+	/// before handing it to the solver's obligation checker.
+	fn resolve_type_obligation(
+		&mut self,
+		mut obligation: TypeObligation,
+	) -> TypeObligation {
+		if self.body.infer().is_empty() {
+			return obligation;
+		}
+		match &mut obligation {
+			TypeObligation::ReceiverType { ty, self_type, .. } => {
+				*ty = self.body.resolve_ty(&mut self.sema.types, *ty);
+				*self_type =
+					self.body.resolve_ty(&mut self.sema.types, *self_type);
+			}
+			TypeObligation::Bounds {
+				requirements: BoundRequirements::Frame { args, .. },
+				..
+			} => {
+				let has_var = self
+					.sema
+					.generic_args
+					.types(*args)
+					.iter()
+					.any(|&ty| self.sema.types.has_infer_var(ty));
+				if has_var {
+					let pairs: Vec<_> = self
+						.sema
+						.generic_args
+						.types(*args)
+						.iter()
+						.copied()
+						.zip(
+							self.sema.generic_args.spans(*args).iter().copied(),
+						)
+						.collect();
+					let resolved = pairs.into_iter().map(|(ty, span)| {
+						(self.body.resolve_ty(&mut self.sema.types, ty), span)
+					});
+					*args = self.sema.generic_args.push(resolved);
+				}
+			}
+			TypeObligation::Bounds {
+				requirements:
+					BoundRequirements::AssociatedType {
+						receiver, value, ..
+					},
+				..
+			} => {
+				*receiver =
+					self.body.resolve_ty(&mut self.sema.types, *receiver);
+				*value = self.body.resolve_ty(&mut self.sema.types, *value);
+			}
+			TypeObligation::TraitMembership { subject, .. } => {
+				*subject = self.body.resolve_ty(&mut self.sema.types, *subject);
+			}
+			TypeObligation::WellFormed { ty, .. }
+			| TypeObligation::ValueType { ty, .. } => {
+				*ty = self.body.resolve_ty(&mut self.sema.types, *ty);
+			}
+			TypeObligation::LengthFits { length, size, .. } => {
+				*length = self.body.resolve_ty(&mut self.sema.types, *length);
+				*size = self.body.resolve_ty(&mut self.sema.types, *size);
+			}
+			TypeObligation::ConstantType {
+				constant, expected, ..
+			} => {
+				*constant =
+					self.body.resolve_ty(&mut self.sema.types, *constant);
+				*expected =
+					self.body.resolve_ty(&mut self.sema.types, *expected);
+			}
+			TypeObligation::ProjectionMember { projection, .. } => {
+				*projection =
+					self.body.resolve_ty(&mut self.sema.types, *projection);
+			}
+			TypeObligation::Bounds { .. }
+			| TypeObligation::AssocValue { .. }
+			| TypeObligation::ImplRequirements { .. } => {}
+		}
+		obligation
+	}
+
 	/// Decides a recorded `Equal`, now that constants have values.
 	fn decide_equal(&mut self, expr: ExprIdx, expected: TypeIndex) {
-		let actual = self.body.ty(expr);
+		let actual = self
+			.body
+			.resolve_ty(&mut self.sema.types, self.body.ty(expr));
 		let span = self.body.span(expr);
 		match self.equality(expected, actual, RewriteMode::TypesAndValues, span)
 		{
@@ -73,7 +170,7 @@ impl BodyContext<'_> {
 			}
 			UntypedValue::Abstract(_) | UntypedValue::Failed => return,
 		};
-		let kind = self.sema.constants[usize::from(constant)].ty;
+		let kind = self.sema.constants[usize::from(constant)].ty().as_written();
 		let value = match kind {
 			TypeIndex::CONST_CHAR => {
 				match u32::try_from(value).ok().and_then(char::from_u32) {
@@ -129,7 +226,7 @@ impl BodyContext<'_> {
 			// its kind.
 			Err(NotRepresentable::WrongKind) => self.report_type_mismatch(
 				target,
-				self.sema.constants[usize::from(constant)].ty,
+				self.sema.constants[usize::from(constant)].ty().as_written(),
 				expr,
 			),
 		};

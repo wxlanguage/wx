@@ -16,10 +16,9 @@
 //! final unless it had an unknown part.
 
 use codespan_reporting::diagnostic::{Diagnostic, Label};
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 use string_interner::symbol::SymbolU32;
 
-use super::members::Expected;
 use super::{Arguments, BodyBuilder};
 use crate::ast::{self, ArgumentList, StringInterner};
 use crate::diagnostics::{DiagnosticCode, SourceSpan, TextSpan};
@@ -33,18 +32,20 @@ use crate::tir::resolutions::{Definition, Reference, Site};
 use crate::tir::signatures::Semantics;
 use crate::tir::solver::SolverError;
 use crate::tir::types::{
-	GenericArgs, GenericFrameIdx, GenericFrameOwner, Type, TypeIndex, TypeList,
+	FrameType, FrameTypeList, GenericArgs, GenericFrameIdx, GenericFrameOwner,
+	INLINE_GENERIC_ARGS, Type, TypeIndex, TypeInterner, TypeList,
 };
 use crate::vfs::FileId;
 
 /// A function a path or a value selects, with its flat type arguments,
-/// every frame on its chain outer first: what the selection knows, `INFER`
+/// every frame on its chain outer first: what the selection knows, `None`
 /// where it knows nothing. The bounds of the first `proven` arguments were
 /// proven where it was selected; the call proves the frames after them once
 /// it has learned them.
 pub(super) struct Callee {
 	pub(super) function: FunctionIdx,
-	pub(super) type_args: SmallVec<[TypeIndex; 4]>,
+	/// The flat arguments known so far; `None` where a call learns one.
+	pub(super) type_args: SmallVec<[Option<TypeIndex>; INLINE_GENERIC_ARGS]>,
 	pub(super) proven: usize,
 }
 
@@ -69,16 +70,25 @@ impl Callee {
 		mut proven: usize,
 	) -> Self {
 		let frame = sema.functions[usize::from(function)].generic_params;
-		let mut type_args = smallvec![TypeIndex::INFER; sema.generic_frames.generic_count(frame)];
-		if leading.is_empty() {
+		let mut type_args =
+			SmallVec::<[Option<TypeIndex>; INLINE_GENERIC_ARGS]>::from_elem(
+				None,
+				sema.generic_frames.generic_count(frame),
+			);
+		let known = if leading.is_empty() {
 			let pkg_frame = sema.generic_frames.package_frame(frame);
-			if pkg_frame != GenericFrameIdx::ROOT {
+			if pkg_frame == GenericFrameIdx::ROOT {
+				&[]
+			} else {
 				let pkg_args = sema.generic_frames.identity_args(pkg_frame);
-				type_args[..pkg_args.len()].copy_from_slice(pkg_args);
 				proven = proven.max(pkg_args.len());
+				pkg_args
 			}
 		} else {
-			type_args[..leading.len()].copy_from_slice(leading);
+			leading
+		};
+		for (slot, &arg) in type_args.iter_mut().zip(known) {
+			*slot = Some(arg);
 		}
 		Self {
 			function,
@@ -102,14 +112,14 @@ impl Dispatch {
 /// An argument a call gives, as checked: the parameter it is for, or `None`
 /// for one value written for every parameter left (`f(p)`); the type that is
 /// declared for it, written with the target's parameters; its value; and the
-/// type it was built with, which it is held to at the end unless an unknown
-/// part of it needs instantiating again.
+/// type it was built with, if any, which it is held to at the end unless an
+/// unknown part of it needs instantiating again.
 #[derive(Clone, Copy)]
 pub(super) struct GivenArgument {
 	pub(super) param: Option<ParamIdx>,
-	pub(super) declared: TypeIndex,
+	pub(super) declared: FrameType,
 	pub(super) value: ExprIdx,
-	pub(super) expected: TypeIndex,
+	pub(super) expected: Option<TypeIndex>,
 }
 
 /// What declares the names a named list gives: a call's target, or a
@@ -133,32 +143,36 @@ pub(super) struct NamedMatch {
 /// are checked against either the same way, by position or by name.
 pub(super) struct CallTarget {
 	pub(super) kind: CallTargetKind,
-	/// The frames the parameter types are written with: the whole chain the
-	/// call's flat type arguments instantiate.
-	pub(super) generic_frame: GenericFrameIdx,
-	/// Each parameter's type as declared, `self` included.
-	pub(super) param_types: TypeList,
+	/// Each parameter's type as declared, `self` included, in the frame
+	/// whose chain the call's flat type arguments instantiate.
+	pub(super) param_types: FrameTypeList,
 }
 
 impl CallTarget {
 	pub(super) fn function(sema: &Semantics, function: FunctionIdx) -> Self {
-		let signature = &sema.functions[usize::from(function)];
 		Self {
 			kind: CallTargetKind::Function(function),
-			generic_frame: signature.generic_params,
-			param_types: signature.param_types,
+			param_types: sema.functions[usize::from(function)].param_types(),
 		}
+	}
+
+	/// The frame whose chain the call's flat type arguments instantiate.
+	pub(super) fn generic_frame(&self) -> GenericFrameIdx {
+		self.param_types.frame()
+	}
+
+	/// The declared type of `param`.
+	fn param_type(&self, types: &TypeInterner, param: ParamIdx) -> FrameType {
+		self.param_types.get(types, usize::from(param))
 	}
 
 	pub(super) fn struct_constructor(
 		sema: &Semantics,
 		struct_index: StructIdx,
 	) -> Self {
-		let signature = &sema.structs[usize::from(struct_index)];
 		Self {
 			kind: CallTargetKind::StructConstructor(struct_index),
-			generic_frame: signature.generic_params,
-			param_types: signature.field_types,
+			param_types: sema.structs[usize::from(struct_index)].field_types(),
 		}
 	}
 
@@ -328,12 +342,12 @@ impl BodyBuilder<'_, '_> {
 		&mut self,
 		callee: Callee,
 		segment: &ast::PathSegment,
-		expected: TypeIndex,
+		expected: Option<TypeIndex>,
 		span: TextSpan,
 	) -> ExprIdx {
 		let Callee {
 			function,
-			mut type_args,
+			type_args: mut slots,
 			proven,
 		} = callee;
 		let (env, own) = self.function_frames(function);
@@ -341,44 +355,58 @@ impl BodyBuilder<'_, '_> {
 			segment,
 			own,
 			GenericFrameOwner::Function(function),
-			&mut type_args,
+			&mut slots,
 		);
+		let mut type_args: SmallVec<[TypeIndex; 4]> =
+			self.fill_infer_vars(env, segment.ident.span, &slots);
 		let mut mismatched = false;
-		if expected != TypeIndex::INFER && expected != TypeIndex::ERROR {
+		if let Some(expected) = expected
+			&& expected != TypeIndex::ERROR
+		{
+			let expected = self.infer.resolve(&mut self.sema.types, expected);
 			let expected = self.context().normalized(expected);
-			let declared = self.sema.types.intern_function(
-				function,
-				self.sema.generic_frames.identity_args(env),
-			);
-			self.sema.types.learn(
-				&self.sema.generic_frames,
-				env,
-				&mut type_args,
-				declared,
+			let declared =
+				self.sema.types.intern_function(function, &type_args);
+			let unified = self.infer.unify_from_value(
+				&self.sema.types,
 				expected,
+				declared,
 			);
+			for arg in &mut type_args {
+				*arg = self.infer.resolve(&mut self.sema.types, *arg);
+			}
 			// No item of another type can teach its arguments: what is wrong
 			// is the type, not a missing annotation.
 			let same_item = matches!(
 				*self.sema.types.resolve(expected),
 				Type::Function { func_index, .. } if func_index == function
 			);
-			if !same_item
-				&& !self.sema.types.has_infer(expected)
-				&& type_args.iter().any(|&arg| self.sema.types.has_infer(arg))
+			if !unified
+				&& !same_item
+				&& !self.sema.types.has_infer_var(expected)
+				&& type_args
+					.iter()
+					.any(|&arg| self.sema.types.has_infer_var(arg))
 			{
-				let diagnostic =
-					self.context().mismatch_at(expected, declared, span);
+				let declared_identity = self.sema.types.intern_function(
+					function,
+					self.sema.generic_frames.identity_args(env),
+				);
+				let diagnostic = self.context().mismatch_at(
+					expected,
+					declared_identity,
+					span,
+				);
 				self.sema.diagnostics.push(diagnostic);
 				mismatched = true;
 			}
 		}
-		self.settle_uninferred(
-			env,
-			segment.ident.span,
-			mismatched,
-			&mut type_args,
-		);
+		if mismatched || expected == Some(TypeIndex::ERROR) {
+			for arg in &mut type_args {
+				self.infer.bind_to_error(&self.sema.types, *arg);
+				*arg = self.infer.resolve(&mut self.sema.types, *arg);
+			}
+		}
 		let target = CallTarget::function(self.sema, function);
 		let args = self.use_args(
 			&target,
@@ -406,56 +434,56 @@ impl BodyBuilder<'_, '_> {
 		segment: &ast::PathSegment,
 		receiver: Option<ExprIdx>,
 		arguments: Arguments<'_>,
-		expected: Expected,
+		expected: Option<TypeIndex>,
 		span: TextSpan,
 	) -> ExprIdx {
 		let Callee {
 			function,
-			mut type_args,
+			type_args: mut slots,
 			proven,
 		} = callee;
 		let target = CallTarget::function(self.sema, function);
 		let return_type =
-			self.sema.functions[usize::from(function)].return_type;
+			self.sema.functions[usize::from(function)].return_type();
 		let (env, own) = self.function_frames(function);
 		self.write_type_args(
 			segment,
 			own,
 			GenericFrameOwner::Function(function),
-			&mut type_args,
+			&mut slots,
 		);
-		// A method's receiver is expected to be what the method takes as
-		// `self`, as far as the method call's own expected type tells.
-		let expected = match expected {
-			Expected::Type(ty) => ty,
-			Expected::Receiver(receiver_of) => {
-				let shape = self.instantiate(return_type, env, &type_args);
-				self.receiver_expectation(shape, receiver_of)
-			}
-		};
+		let mut type_args: SmallVec<[TypeIndex; 4]> =
+			self.fill_infer_vars(env, segment.ident.span, &slots);
 		// The result is learned from first: a disagreement teaches nothing,
 		// and the call's own type is held to the expected one by the caller.
-		if expected != TypeIndex::INFER && expected != TypeIndex::ERROR {
+		let expected = expected
+			.map(|expected| self.infer.resolve(&mut self.sema.types, expected));
+		if let Some(expected) = expected
+			&& expected != TypeIndex::ERROR
+		{
 			let expected = self.context().normalized(expected);
-			self.sema.types.learn(
-				&self.sema.generic_frames,
-				env,
-				&mut type_args,
-				return_type,
+			let instantiated_return = self.instantiate(return_type, &type_args);
+			let _ = self.infer.unify_from_value(
+				&self.sema.types,
 				expected,
+				instantiated_return,
 			);
+			for arg in &mut type_args {
+				*arg = self.infer.resolve(&mut self.sema.types, *arg);
+			}
 		}
 		let mut given = Vec::new();
 		if let Some(receiver) = receiver {
-			let declared = self.sema.types.list(target.param_types)[0];
-			self.learn_argument(&target, &mut type_args, declared, receiver);
+			let declared =
+				target.param_type(&self.sema.types, ParamIdx::new(0));
+			self.learn_argument(&mut type_args, declared, receiver);
 			// Checked before its parameter's type was instantiated, so it is
 			// held to that type at the end.
 			given.push(GivenArgument {
 				param: Some(ParamIdx::new(0)),
 				declared,
 				value: receiver,
-				expected: TypeIndex::INFER,
+				expected: None,
 			});
 		}
 		let reported = self.build_arguments(
@@ -466,18 +494,20 @@ impl BodyBuilder<'_, '_> {
 			span,
 		);
 		// A reported argument list may be why a type argument stays unknown.
-		let already_reported = expected == TypeIndex::ERROR
+		let already_reported = expected == Some(TypeIndex::ERROR)
 			|| reported
 			|| given.iter().any(|argument| {
 				self.sema.types.has_error(self.body.ty(argument.value))
 			});
-		self.settle_uninferred(
-			env,
-			segment.ident.span,
-			already_reported,
-			&mut type_args,
-		);
-		self.expect_arguments(&target, &type_args, &mut given);
+		if already_reported {
+			for arg in &mut type_args {
+				self.infer.bind_to_error(&self.sema.types, *arg);
+			}
+		}
+		for arg in &mut type_args {
+			*arg = self.infer.resolve(&mut self.sema.types, *arg);
+		}
+		self.expect_arguments(&type_args, &mut given);
 		// Held to its parameter with the rest, which may have shared it.
 		let receiver = receiver.map(|_| given[0].value);
 		// One stored list for the bound checks and the node.
@@ -498,7 +528,7 @@ impl BodyBuilder<'_, '_> {
 			reported,
 			arguments.span,
 		);
-		let ty = self.instantiate(return_type, env, &type_args);
+		let ty = self.instantiate(return_type, &type_args);
 		let ty = self.sema.types.collapse_error(ty);
 		let kind = self.call_node(function, use_args, receiver, args);
 		self.body.push(kind, ty, span)
@@ -580,7 +610,7 @@ impl BodyBuilder<'_, '_> {
 			TypeIndex::ERROR
 		} else {
 			let declared = self.declared_after(target, skipped);
-			self.instantiate(declared, target.generic_frame, type_args)
+			self.instantiate(declared, type_args)
 		};
 		self.pack(given.iter().map(|argument| argument.value), order, ty, span)
 	}
@@ -591,10 +621,11 @@ impl BodyBuilder<'_, '_> {
 		&mut self,
 		target: &CallTarget,
 		skipped: usize,
-	) -> TypeIndex {
-		self.sema.types.intern(Type::Tuple {
-			elements: target.param_types.suffix(skipped),
-		})
+	) -> FrameType {
+		target
+			.param_types
+			.suffix(skipped)
+			.tuple(&mut self.sema.types)
 	}
 
 	/// The arguments of a call of `target`, appended to `given` after the
@@ -632,19 +663,15 @@ impl BodyBuilder<'_, '_> {
 	/// are instantiated again.
 	pub(super) fn expect_arguments(
 		&mut self,
-		target: &CallTarget,
 		type_args: &[TypeIndex],
 		given: &mut [GivenArgument],
 	) {
 		for argument in given {
-			let ty = if self.sema.types.has_infer(argument.expected) {
-				self.instantiate(
-					argument.declared,
-					target.generic_frame,
-					type_args,
-				)
-			} else {
-				argument.expected
+			let ty = match argument.expected {
+				Some(expected) if !self.sema.types.has_infer_var(expected) => {
+					expected
+				}
+				_ => self.instantiate(argument.declared, type_args),
 			};
 			argument.value = self.expect(argument.value, ty);
 		}
@@ -654,19 +681,35 @@ impl BodyBuilder<'_, '_> {
 	/// call's type arguments.
 	fn learn_argument(
 		&mut self,
-		target: &CallTarget,
 		type_args: &mut [TypeIndex],
-		declared: TypeIndex,
+		declared: FrameType,
 		value: ExprIdx,
 	) {
-		let actual = self.body.ty(value);
-		self.sema.types.learn(
-			&self.sema.generic_frames,
-			target.generic_frame,
-			type_args,
-			declared,
-			actual,
-		);
+		let actual = self
+			.infer
+			.resolve(&mut self.sema.types, self.body.ty(value));
+		// A reported argument takes the type arguments it gives with it.
+		if self.sema.types.has_error(actual) {
+			let mut slots: SmallVec<[Option<TypeIndex>; INLINE_GENERIC_ARGS]> =
+				type_args.iter().map(|&arg| Some(arg)).collect();
+			self.sema.types.learn(
+				&self.sema.generic_frames,
+				&mut slots,
+				declared,
+				actual,
+			);
+			for (arg, slot) in type_args.iter_mut().zip(slots) {
+				*arg = slot.expect("every argument is filled before learning");
+			}
+			return;
+		}
+		let expected = self.instantiate(declared, type_args);
+		let _ = self
+			.infer
+			.unify_from_value(&self.sema.types, expected, actual);
+		for arg in type_args.iter_mut() {
+			*arg = self.infer.resolve(&mut self.sema.types, *arg);
+		}
 	}
 
 	/// `f(a, b)`: the n-th argument gives the n-th parameter after those
@@ -709,21 +752,19 @@ impl BodyBuilder<'_, '_> {
 		given.reserve_exact(arguments.len().min(open));
 		for (at, argument) in arguments.iter().enumerate() {
 			if at >= open {
-				self.build(*argument, TypeIndex::INFER);
+				self.build(*argument, None);
 				continue;
 			}
 			let param = ParamIdx::new((skipped + at) as u32);
-			let declared =
-				self.sema.types.list(target.param_types)[usize::from(param)];
-			let hint =
-				self.instantiate(declared, target.generic_frame, type_args);
-			let value = self.build(*argument, hint);
-			self.learn_argument(target, type_args, declared, value);
+			let declared = target.param_type(&self.sema.types, param);
+			let hint = self.instantiate(declared, type_args);
+			let value = self.build(*argument, Some(hint));
+			self.learn_argument(type_args, declared, value);
 			given.push(GivenArgument {
 				param: Some(param),
 				declared,
 				value,
-				expected: hint,
+				expected: Some(hint),
 			});
 		}
 		reported
@@ -744,8 +785,8 @@ impl BodyBuilder<'_, '_> {
 		let skipped = given.len();
 		let open = target.param_types.len() - skipped;
 		let declared = self.declared_after(target, skipped);
-		let hint = self.instantiate(declared, target.generic_frame, type_args);
-		let value = self.build(argument, hint);
+		let hint = self.instantiate(declared, type_args);
+		let value = self.build(argument, Some(hint));
 		let actual = self.body.ty(value);
 		let is_tuple =
 			matches!(self.sema.types.resolve(actual), Type::Tuple { .. });
@@ -755,12 +796,12 @@ impl BodyBuilder<'_, '_> {
 			}
 			return true;
 		}
-		self.learn_argument(target, type_args, declared, value);
+		self.learn_argument(type_args, declared, value);
 		given.push(GivenArgument {
 			param: None,
 			declared,
 			value,
-			expected: hint,
+			expected: Some(hint),
 		});
 		false
 	}
@@ -778,19 +819,18 @@ impl BodyBuilder<'_, '_> {
 		arguments_span: TextSpan,
 	) -> bool {
 		let param = ParamIdx::new(given.len() as u32);
-		let declared =
-			self.sema.types.list(target.param_types)[usize::from(param)];
-		let hint = self.instantiate(declared, target.generic_frame, type_args);
+		let declared = target.param_type(&self.sema.types, param);
+		let hint = self.instantiate(declared, type_args);
 		let fits = match *self.sema.types.resolve(hint) {
 			Type::Tuple { elements } => elements.len() == arguments.len(),
-			_ => self.sema.types.has_infer(hint),
+			_ => self.sema.types.has_infer_var(hint),
 		};
 		if !fits {
 			if hint != TypeIndex::ERROR {
 				self.report_argument_count(target, 1, arguments.len(), span);
 			}
 			for argument in arguments {
-				self.build(*argument, TypeIndex::INFER);
+				self.build(*argument, None);
 			}
 			return true;
 		}
@@ -804,13 +844,13 @@ impl BodyBuilder<'_, '_> {
 			}
 			_ => arguments_span,
 		};
-		let value = self.build_tuple(arguments, hint, span);
-		self.learn_argument(target, type_args, declared, value);
+		let value = self.build_tuple(arguments, Some(hint), span);
+		self.learn_argument(type_args, declared, value);
 		given.push(GivenArgument {
 			param: Some(param),
 			declared,
 			value,
-			expected: hint,
+			expected: Some(hint),
 		});
 		false
 	}
@@ -839,17 +879,15 @@ impl BodyBuilder<'_, '_> {
 				)),
 				target.reference(param),
 			);
-			let declared =
-				self.sema.types.list(target.param_types)[usize::from(param)];
-			let hint =
-				self.instantiate(declared, target.generic_frame, type_args);
-			let value = self.build_named_argument(argument, hint);
-			self.learn_argument(target, type_args, declared, value);
+			let declared = target.param_type(&self.sema.types, param);
+			let hint = self.instantiate(declared, type_args);
+			let value = self.build_named_argument(argument, Some(hint));
+			self.learn_argument(type_args, declared, value);
 			given.push(GivenArgument {
 				param: Some(param),
 				declared,
 				value,
-				expected: hint,
+				expected: Some(hint),
 			});
 		}
 		matches.len() != arguments.len() || matches.len() != names.len()
@@ -922,7 +960,7 @@ impl BodyBuilder<'_, '_> {
 				}
 			};
 			self.sema.diagnostics.push(diagnostic);
-			self.build_named_argument(argument, TypeIndex::INFER);
+			self.build_named_argument(argument, None);
 		}
 		let missing: Vec<String> = (names.iter().enumerate())
 			.filter(|&(at, name)| {
@@ -989,7 +1027,7 @@ impl BodyBuilder<'_, '_> {
 	pub(super) fn build_named_argument(
 		&mut self,
 		argument: &ast::NamedArgument,
-		hint: TypeIndex,
+		hint: Option<TypeIndex>,
 	) -> ExprIdx {
 		match argument.value {
 			Some(value) => self.build(value, hint),
@@ -1020,15 +1058,14 @@ impl BodyBuilder<'_, '_> {
 	}
 
 	/// `ty`, written with the parameters of `frame`, with `args` for them. A
-	/// type argument not known yet leaves its parts `INFER`, which expect
-	/// nothing; one that failed makes the whole type `ERROR`.
+	/// type argument that failed makes the whole type `ERROR`.
 	pub(super) fn instantiate(
 		&mut self,
-		ty: TypeIndex,
-		frame: GenericFrameIdx,
+		ty: FrameType,
 		args: &[TypeIndex],
 	) -> TypeIndex {
-		let ty = self.sema.substitute_type(ty, frame, args);
+		let ty = self.sema.instantiate(ty, args);
+		let ty = self.infer.resolve(&mut self.sema.types, ty);
 		let ty = self.context().normalized(ty);
 		self.sema.types.collapse_error(ty)
 	}
@@ -1091,7 +1128,11 @@ impl BodyBuilder<'_, '_> {
 		arguments: Arguments<'_>,
 		span: TextSpan,
 	) -> ExprIdx {
-		let ty = self.body.ty(value);
+		let ty = self.require_known_head(self.body.ty(value));
+		if ty == TypeIndex::ERROR {
+			self.build_unchecked_arguments(arguments);
+			return self.body.push(ExprKind::Error, TypeIndex::ERROR, span);
+		}
 		let ty = self.context().normalized(ty);
 		let callee = self.value_callee(value, ty);
 		let item = match *self.sema.types.resolve(ty) {
@@ -1161,10 +1202,14 @@ impl BodyBuilder<'_, '_> {
 			(None, ArgumentList::Named(_)) => unreachable!("reported above"),
 		};
 		let value_span = self.body.span(value);
-		let type_args = self
-			.sema
-			.generic_args
-			.push(callee.type_args.iter().map(|&arg| (arg, value_span)));
+		let type_args =
+			self.sema
+				.generic_args
+				.push(callee.type_args.iter().map(|&arg| {
+					let arg = arg
+						.expect("a `Call` method has no parameters of its own");
+					(arg, value_span)
+				}));
 		let kind =
 			self.call_node(callee.function, type_args, Some(value), packed);
 		self.body.push(kind, result, span)
@@ -1193,11 +1238,10 @@ impl BodyBuilder<'_, '_> {
 			&mut given,
 			span,
 		);
-		self.expect_arguments(&target, &type_args, &mut given);
+		self.expect_arguments(&type_args, &mut given);
 		let return_type =
-			self.sema.functions[usize::from(function)].return_type;
-		let result =
-			self.instantiate(return_type, target.generic_frame, &type_args);
+			self.sema.functions[usize::from(function)].return_type();
+		let result = self.instantiate(return_type, &type_args);
 		let args = self.arguments_value(
 			&target,
 			&type_args,
@@ -1353,7 +1397,7 @@ impl BodyBuilder<'_, '_> {
 		arguments_span: TextSpan,
 	) -> ExprIdx {
 		if let [argument] = arguments {
-			let value = self.build(*argument, args_type);
+			let value = self.build(*argument, Some(args_type));
 			return self.expect(value, args_type);
 		}
 		let element_types = match *self.sema.types.resolve(args_type) {
@@ -1378,7 +1422,7 @@ impl BodyBuilder<'_, '_> {
 				let hint = element_types.map_or(TypeIndex::ERROR, |types| {
 					self.sema.types.list(types)[at]
 				});
-				let value = self.build(*argument, hint);
+				let value = self.build(*argument, Some(hint));
 				self.expect(value, hint)
 			})
 			.collect();
@@ -1398,12 +1442,12 @@ impl BodyBuilder<'_, '_> {
 		match arguments.kind {
 			ArgumentList::Positional(arguments) => {
 				for argument in arguments {
-					self.build(*argument, TypeIndex::ERROR);
+					self.build(*argument, Some(TypeIndex::ERROR));
 				}
 			}
 			ArgumentList::Named(arguments) => {
 				for argument in arguments {
-					self.build_named_argument(argument, TypeIndex::ERROR);
+					self.build_named_argument(argument, Some(TypeIndex::ERROR));
 				}
 			}
 		}

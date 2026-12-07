@@ -66,15 +66,15 @@ use super::resolutions::{NameResolutions, Reference, Route, Site};
 use super::satisfaction::{
 	TypeArgsNotAllowedOn, report_argument_kind, report_type_args_not_allowed,
 };
-use super::solver::{
-	ImplMember, NormalizationDepth, RewriteMode, Solver, SolverError,
-};
+use super::solver::{ImplMember, RewriteMode, Solver, SolverError};
 use super::trait_scopes::TraitScopes;
-use super::typecheck::{BodyBuilder, BodyContext};
+use super::typecheck::{
+	BodyBuilder, BodyContext, InferVarOrigin, InferenceTable,
+};
 use super::types::{
-	GenericArgArena, GenericFrameArena, GenericFrameIdx, GenericParamDecl,
-	ImplArgs, ImplKind, ParamKind, Substitution, Type, TypeIndex, TypeInterner,
-	TypeList,
+	FrameType, FrameTypeList, GenericArgArena, GenericFrameArena,
+	GenericFrameIdx, GenericParamDecl, ImplArgs, ImplKind, ParamKind,
+	Substitution, Type, TypeIndex, TypeInterner, TypeList,
 };
 
 /// One accepted bound occurrence, decided once by
@@ -186,9 +186,19 @@ pub struct FunctionSignature {
 	/// The parameter types as written, `self` included: a run of the
 	/// interner's lists, which the function's `Call::Args` tuple is built
 	/// from.
-	pub param_types: TypeList,
+	param_types: TypeList,
 	/// `TypeIndex::UNIT` when the source omits `-> Result`.
-	pub return_type: TypeIndex,
+	return_type: TypeIndex,
+}
+
+impl FunctionSignature {
+	pub fn param_types(&self) -> FrameTypeList {
+		FrameTypeList::new(self.generic_params, self.param_types)
+	}
+
+	pub fn return_type(&self) -> FrameType {
+		FrameType::new(self.generic_params, self.return_type)
+	}
 }
 
 /// Field *types* only — names/dedup/lookup already settled in
@@ -199,7 +209,13 @@ pub struct StructSignature {
 	pub generic_params: GenericFrameIdx,
 	/// The field types as written, in declaration order: a run of the
 	/// interner's lists, like a function's `param_types`.
-	pub field_types: TypeList,
+	field_types: TypeList,
+}
+
+impl StructSignature {
+	pub fn field_types(&self) -> FrameTypeList {
+		FrameTypeList::new(self.generic_params, self.field_types)
+	}
 }
 
 /// The repr every variant's value is held in. A variant is a constant
@@ -231,10 +247,16 @@ pub struct TypeSetSignature {
 /// which doesn't exist in this architecture yet (see `EnumSignature::repr`,
 /// deferred for the identical reason).
 pub struct ConstantSignature {
-	pub ty: TypeIndex,
+	ty: TypeIndex,
 	/// The type scope the constant is declared in, where its type and
 	/// initializer are read.
 	pub generic_params: GenericFrameIdx,
+}
+
+impl ConstantSignature {
+	pub fn ty(&self) -> FrameType {
+		FrameType::new(self.generic_params, self.ty)
+	}
 }
 
 /// The resolved header of `impl<...> Target { ... }`. Member signatures are
@@ -242,7 +264,16 @@ pub struct ConstantSignature {
 pub struct InherentImplSignature {
 	/// See `AliasSignature::generic_params`.
 	pub generic_params: GenericFrameIdx,
-	pub target: Spanned<TypeIndex>,
+	target: Spanned<TypeIndex>,
+}
+
+impl InherentImplSignature {
+	pub fn target(&self) -> Spanned<FrameType> {
+		Spanned {
+			inner: FrameType::new(self.generic_params, self.target.inner),
+			span: self.target.span,
+		}
+	}
 }
 
 /// The resolved header of `impl<...> Trait for Target { ... }`.
@@ -252,7 +283,16 @@ pub struct TraitImplSignature {
 	/// Applied package arguments of the implemented trait (empty when the trait
 	/// is in an unparameterized package).
 	pub trait_args: TypeList,
-	pub target: Spanned<TypeIndex>,
+	target: Spanned<TypeIndex>,
+}
+
+impl TraitImplSignature {
+	pub fn target(&self) -> Spanned<FrameType> {
+		Spanned {
+			inner: FrameType::new(self.generic_params, self.target.inner),
+			span: self.target.span,
+		}
+	}
 }
 
 #[derive(Clone, Copy)]
@@ -282,12 +322,11 @@ impl InferSignatureKind {
 	}
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum InferPolicy {
+pub(super) enum InferPolicy<'a> {
 	Reject(InferSignatureKind),
-	/// Used by type-resolution contexts that can infer a written `_`.
-	#[allow(dead_code)] // No such caller yet.
-	Allow,
+	/// Used by body type-resolution contexts: each written `_` allocates a
+	/// fresh `InferVar` in the body's `InferenceTable`.
+	Allow(&'a mut InferenceTable),
 }
 
 /// A resolved export target, indexed in the corresponding definition arena.
@@ -742,6 +781,16 @@ impl Semantics {
 		)
 	}
 
+	/// `ty` with `args` for the parameters of its frame's chain, every one
+	/// of them.
+	pub fn instantiate(
+		&mut self,
+		ty: FrameType,
+		args: &[TypeIndex],
+	) -> TypeIndex {
+		self.types.instantiate(ty, &self.generic_frames, args)
+	}
+
 	/// Reduce a type using the assumptions of a body's owner. The query
 	/// emits no diagnostic; an unavailable normalization has no answer.
 	pub fn normalize_in_body(
@@ -1105,63 +1154,21 @@ impl Semantics {
 		}
 	}
 
-	pub(super) fn match_inherent_impl_candidate_query(
-		&mut self,
-		strings: &StringInterner,
-		assumption_context: AssumptionEnvIdx,
+	/// Inherent impl `impl_index`'s arguments when its target matches
+	/// `receiver`, deeply normalized, its bounds aside: a member selected by
+	/// name proves them at its use.
+	pub(super) fn match_inherent_impl_target(
+		&self,
 		impl_index: InherentImplIdx,
 		receiver: TypeIndex,
-	) -> Result<bool, SolverError> {
-		let Some(header) =
-			self.inherent_impls[usize::from(impl_index)].as_ref()
-		else {
-			return Err(SolverError::Pending);
-		};
-		Ok(self
-			.match_impl_target_and_bounds(
-				strings,
-				assumption_context,
-				ImplKind::Inherent(impl_index),
-				header.generic_params,
-				header.target.inner,
-				receiver,
-				(TypeList::EMPTY, TypeList::EMPTY),
-			)?
-			.is_some())
-	}
-
-	/// Whether inherent impl `impl_index`'s target matches `receiver`, its
-	/// bounds aside: a member selected by name proves them at its use.
-	pub(super) fn match_inherent_impl_target_query(
-		&mut self,
-		strings: &StringInterner,
-		assumption_context: AssumptionEnvIdx,
-		impl_index: InherentImplIdx,
-		receiver: TypeIndex,
-	) -> Result<bool, SolverError> {
-		let Some(header) =
-			self.inherent_impls[usize::from(impl_index)].as_ref()
-		else {
-			return Err(SolverError::Pending);
-		};
-		let (impl_frame, target) = (header.generic_params, header.target.inner);
-		let receiver = self.normalize(
-			strings,
-			assumption_context,
-			receiver,
-			NormalizationDepth::Deep,
-			RewriteMode::TypesAndValues,
-		)?;
-		let mut args = ImplArgs::from_elem(
-			TypeIndex::INFER,
-			self.generic_frames.generic_count(impl_frame),
-		);
-		Ok(self.types.match_impl_target_into(
-			target,
+	) -> Result<Option<ImplArgs>, SolverError> {
+		let header = self.inherent_impls[usize::from(impl_index)]
+			.as_ref()
+			.ok_or(SolverError::Pending)?;
+		Ok(self.types.match_impl_target(
+			header.target().inner,
 			receiver,
 			&self.generic_frames,
-			impl_frame,
-			&mut args,
 		))
 	}
 
@@ -1491,13 +1498,14 @@ impl Semantics {
 	/// memory's `Size` for one a pointer holds. Nothing for `_` or a length
 	/// already reported.
 	fn record_length(
+		&self,
 		obligations: &mut Vec<TypeObligation>,
 		scope: LexicalScope,
 		size: TypeIndex,
 		length: TypeIndex,
 		site: SourceSpan,
 	) {
-		if length != TypeIndex::INFER && length != TypeIndex::ERROR {
+		if !self.types.has_infer_var(length) && length != TypeIndex::ERROR {
 			obligations.push(TypeObligation::LengthFits {
 				frame: scope.generic_frame,
 				length,
@@ -1541,10 +1549,7 @@ impl Semantics {
 		matches!(
 			self.types.resolve(ty),
 			Type::Value { .. } | Type::ConstRef { .. }
-		) || self
-			.generic_frames
-			.const_param_type(&self.types, ty)
-			.is_some()
+		) || self.types.const_param_type(ty).is_some()
 	}
 
 	/// Resolves a bound's own path to the trait it names — shared between a
@@ -1613,13 +1618,17 @@ fn resolve_infer(
 	sema: &mut Semantics,
 	file_id: FileId,
 	span: TextSpan,
-	infer_policy: InferPolicy,
+	infer_policy: &mut InferPolicy<'_>,
 ) -> TypeIndex {
 	match infer_policy {
-		InferPolicy::Allow => TypeIndex::INFER,
+		InferPolicy::Allow(infer) => {
+			infer
+				.fresh(&mut sema.types, InferVarOrigin::Placeholder, span)
+				.1
+		}
 		InferPolicy::Reject(kind) => {
 			sema.diagnostics
-				.push(report_infer_in_signature(file_id, span, kind));
+				.push(report_infer_in_signature(file_id, span, *kind));
 			TypeIndex::ERROR
 		}
 	}
@@ -2000,6 +2009,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 							ty,
 						);
 						sema.generic_frames.resolve_const_kind(
+							&mut sema.types,
 							frame,
 							u32::try_from(slot).unwrap(),
 							resolved,
@@ -2202,7 +2212,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		let mut args: SmallVec<[Option<PackageArgument>; 4]> =
 			smallvec::smallvec![None; param_count];
 		let infer_policy =
-			InferPolicy::Reject(InferSignatureKind::PackageInstanceArg);
+			&mut InferPolicy::Reject(InferSignatureKind::PackageInstanceArg);
 
 		for spanned in self.ast(file_id).spanned(arguments) {
 			let binding = spanned.inner;
@@ -2425,7 +2435,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		let ast = self.ast(scope.file_id);
 		let span = ast.generic_argument_span(written);
 		let infer_policy =
-			InferPolicy::Reject(InferSignatureKind::PackageInstanceArg);
+			&mut InferPolicy::Reject(InferSignatureKind::PackageInstanceArg);
 		let site = SourceSpan::new(scope.file_id, span);
 		let value = match (param.kind, written) {
 			(ParamKind::Type, ast::GenericArgument::Type(ty)) => {
@@ -2436,11 +2446,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					ty,
 					infer_policy,
 				);
-				if sema
-					.generic_frames
-					.const_param_type(&sema.types, value)
-					.is_some()
-				{
+				if sema.types.const_param_type(value).is_some() {
 					sema.diagnostics.push(report_argument_kind(
 						self.strings,
 						site,
@@ -2914,6 +2920,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					ty,
 				);
 				sema.generic_frames.resolve_const_kind(
+					&mut sema.types,
 					generic_frame,
 					u32::try_from(index).unwrap(),
 					ty,
@@ -3168,7 +3175,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			params_frame,
 			&pkg_args,
 			GenericFrameOwner::Struct(struct_index),
-			InferPolicy::Reject(InferSignatureKind::AssocBinding),
+			&mut InferPolicy::Reject(InferSignatureKind::AssocBinding),
 			true,
 		);
 		sema.types.intern_struct(struct_index, &args)
@@ -3323,7 +3330,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 				if receiver {
 					return TypeIndex::ERROR;
 				}
-				let policy = InferPolicy::Reject(InferSignatureKind::Function);
+				let policy =
+					&mut InferPolicy::Reject(InferSignatureKind::Function);
 				// A type left out is `_`, which a signature rejects; a slot
 				// whose name is missing was reported by the parser.
 				let Some(ty) = param.ty else {
@@ -3361,7 +3369,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					generic_frame,
 				},
 				*result,
-				InferPolicy::Reject(InferSignatureKind::ReturnType),
+				&mut InferPolicy::Reject(InferSignatureKind::ReturnType),
 			),
 			None => TypeIndex::UNIT,
 		};
@@ -3413,7 +3421,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 			.list(signature.params)
 			.iter()
 			.map(|param| {
-				let policy = InferPolicy::Reject(InferSignatureKind::Function);
+				let policy =
+					&mut InferPolicy::Reject(InferSignatureKind::Function);
 				// A type left out is `_`, which a signature rejects; a slot
 				// whose name is missing was reported by the parser.
 				let Some(ty) = param.ty else {
@@ -3475,7 +3484,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					generic_frame: frame,
 				},
 				*result,
-				InferPolicy::Reject(InferSignatureKind::ReturnType),
+				&mut InferPolicy::Reject(InferSignatureKind::ReturnType),
 			),
 			None => TypeIndex::UNIT,
 		};
@@ -3830,7 +3839,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 										generic_frame,
 									},
 									*body,
-									InferPolicy::Reject(
+									&mut InferPolicy::Reject(
 										InferSignatureKind::TypeAlias,
 									),
 								),
@@ -4069,7 +4078,9 @@ impl<'ast> SemanticsBuilder<'ast> {
 							generic_frame: self_frame,
 						},
 						*value,
-						InferPolicy::Reject(InferSignatureKind::AssocBinding),
+						&mut InferPolicy::Reject(
+							InferSignatureKind::AssocBinding,
+						),
 					)
 				});
 				sema.aliases[usize::from(assoc_type_index)] =
@@ -4360,7 +4371,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					Vec::with_capacity(fields.len());
 				for f in self.ast(file_id).list(*fields) {
 					let policy =
-						InferPolicy::Reject(InferSignatureKind::Struct);
+						&mut InferPolicy::Reject(InferSignatureKind::Struct);
 					// A type left out is `_`, which a signature rejects; a slot
 					// whose name is missing was reported by the parser.
 					let Some(ty_expr) = f.ty else {
@@ -4611,7 +4622,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					obligations,
 					scope,
 					ty,
-					InferPolicy::Reject(InferSignatureKind::TypeAlias),
+					&mut InferPolicy::Reject(InferSignatureKind::TypeAlias),
 				);
 				sema.aliases[usize::from(alias_index)] =
 					Some(self.claimed_alias(
@@ -4776,8 +4787,9 @@ impl<'ast> SemanticsBuilder<'ast> {
 					.list(*repr)
 					.iter()
 					.map(|field| {
-						let policy =
-							InferPolicy::Reject(InferSignatureKind::EnumRepr);
+						let policy = &mut InferPolicy::Reject(
+							InferSignatureKind::EnumRepr,
+						);
 						// A type left out is `_`, which a signature rejects; a slot
 						// whose name is missing was reported by the parser.
 						let Some(ty) = field.ty else {
@@ -4998,7 +5010,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		obligations: &mut Vec<TypeObligation>,
 		scope: LexicalScope,
 		segments: &[ast::PathSegment],
-		infer_policy: InferPolicy,
+		infer_policy: &mut InferPolicy<'_>,
 	) -> TypeIndex {
 		let ty = self.resolve_type_path(
 			sema,
@@ -5044,7 +5056,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		scope: LexicalScope,
 		memory: Option<&[ast::PathSegment]>,
 		span: TextSpan,
-		infer_policy: InferPolicy,
+		infer_policy: &mut InferPolicy<'_>,
 	) -> Result<TypeIndex, ()> {
 		match memory {
 			Some(segments) => Ok(self.resolve_memory_tag(
@@ -5077,7 +5089,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		obligations: &mut Vec<TypeObligation>,
 		scope: LexicalScope,
 		arg: ast::GenericArgument,
-		infer_policy: InferPolicy,
+		infer_policy: &mut InferPolicy<'_>,
 	) -> TypeIndex {
 		match arg {
 			ast::GenericArgument::Type(ty) => {
@@ -5117,7 +5129,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		obligations: &mut Vec<TypeObligation>,
 		scope: LexicalScope,
 		arg: ast::GenericArgument,
-		infer_policy: InferPolicy,
+		infer_policy: &mut InferPolicy<'_>,
 	) -> TypeIndex {
 		match arg {
 			ast::GenericArgument::Type(ty) => self.resolve_type_expression_in(
@@ -5149,7 +5161,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		obligations: &mut Vec<TypeObligation>,
 		scope: LexicalScope,
 		constant: ast::ConstId,
-		infer_policy: InferPolicy,
+		infer_policy: &mut InferPolicy<'_>,
 	) -> TypeIndex {
 		let ast = self.ast(scope.file_id);
 		let ast::ConstArgument::Literal(literal) = ast.constant(constant)
@@ -5218,7 +5230,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		scope: LexicalScope,
 		element: ast::TypeId,
 		length: ast::ConstId,
-		infer_policy: InferPolicy,
+		infer_policy: &mut InferPolicy<'_>,
 	) -> TypeIndex {
 		let of = self.resolve_type_expression(
 			sema,
@@ -5244,7 +5256,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		obligations: &mut Vec<TypeObligation>,
 		scope: LexicalScope,
 		length: ast::ConstId,
-		infer_policy: InferPolicy,
+		infer_policy: &mut InferPolicy<'_>,
 	) -> TypeIndex {
 		let ast = self.ast(scope.file_id);
 		let site = SourceSpan::new(scope.file_id, ast.const_span(length));
@@ -5255,9 +5267,17 @@ impl<'ast> SemanticsBuilder<'ast> {
 			// Reported by the parser.
 			ast::ConstArgument::Error => return TypeIndex::ERROR,
 			ast::ConstArgument::Infer => match infer_policy {
-				InferPolicy::Allow => return TypeIndex::INFER,
+				InferPolicy::Allow(infer) => {
+					return infer
+						.fresh(
+							&mut sema.types,
+							InferVarOrigin::Placeholder,
+							site.span,
+						)
+						.1;
+				}
 				InferPolicy::Reject(kind) => {
-					report_infer_in_signature(scope.file_id, site.span, kind)
+					report_infer_in_signature(scope.file_id, site.span, *kind)
 				}
 			},
 			ast::ConstArgument::Literal(ast::Literal::NegInt(_)) => {
@@ -5322,7 +5342,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		obligations: &mut Vec<TypeObligation>,
 		scope: LexicalScope,
 		type_expr: ast::TypeId,
-		infer_policy: InferPolicy,
+		infer_policy: &mut InferPolicy<'_>,
 	) -> TypeIndex {
 		let ty = self.resolve_type_expression(
 			sema,
@@ -5349,7 +5369,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		obligations: &mut Vec<TypeObligation>,
 		scope: LexicalScope,
 		type_expr: ast::TypeId,
-		infer_policy: InferPolicy,
+		infer_policy: &mut InferPolicy<'_>,
 	) -> TypeIndex {
 		let ty = self.resolve_type(
 			sema,
@@ -5427,7 +5447,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		type_expr: ast::TypeId,
 	) -> TypeIndex {
 		let infer_policy =
-			InferPolicy::Reject(InferSignatureKind::AssocBinding);
+			&mut InferPolicy::Reject(InferSignatureKind::AssocBinding);
 		let declaration = sema
 			.impl_dispatch
 			.trait_header(impl_index)
@@ -5473,7 +5493,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		obligations: &mut Vec<TypeObligation>,
 		scope: LexicalScope,
 		segments: &[ast::PathSegment],
-		infer_policy: InferPolicy,
+		infer_policy: &mut InferPolicy<'_>,
 	) -> TypeIndex {
 		self.resolve_type_path_in(
 			sema,
@@ -5491,7 +5511,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		obligations: &mut Vec<TypeObligation>,
 		scope: LexicalScope,
 		segments: &[ast::PathSegment],
-		infer_policy: InferPolicy,
+		infer_policy: &mut InferPolicy<'_>,
 		mode: MemberMode,
 	) -> TypeIndex {
 		// The first segment tries `GenericFrame` regardless of how many
@@ -5739,7 +5759,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		scope: LexicalScope,
 		root: ast::QualifiedPathRoot,
 		segments: &[ast::PathSegment],
-		infer_policy: InferPolicy,
+		infer_policy: &mut InferPolicy<'_>,
 		mode: MemberMode,
 	) -> TypeIndex {
 		let ast = self.ast(scope.file_id);
@@ -5819,7 +5839,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		params_frame: GenericFrameIdx,
 		pkg_args: &[TypeIndex],
 		owner: GenericFrameOwner,
-		infer_policy: InferPolicy,
+		infer_policy: &mut InferPolicy<'_>,
 		check_well_formed: bool,
 	) -> SmallVec<[TypeIndex; 4]> {
 		let own = sema.generic_frames.own_frame(params_frame, owner);
@@ -5877,7 +5897,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		loc: ItemLoc,
 		instances: &[PackageInstanceIdx],
 		stopped: &ast::PathSegment,
-		infer_policy: InferPolicy,
+		infer_policy: &mut InferPolicy<'_>,
 	) -> TypeIndex {
 		match loc.symbol_kind(&sema.decls) {
 			kind @ DeclKind::PackageType(param_index) => {
@@ -6209,7 +6229,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		function: FunctionIdx,
 		parent_args: &[TypeIndex],
 		segment: &ast::PathSegment,
-		infer_policy: InferPolicy,
+		infer_policy: &mut InferPolicy<'_>,
 	) -> SmallVec<[TypeIndex; 4]> {
 		let query = SignatureQuery::Function(function);
 		if matches!(self.query_state[&query].state, QueryState::Pending) {
@@ -6273,7 +6293,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		scope: LexicalScope,
 		segment: &ast::PathSegment,
 		assoc_type_index: AliasIdx,
-		infer_policy: InferPolicy,
+		infer_policy: &mut InferPolicy<'_>,
 	) {
 		for &arg in self.ast(scope.file_id).list(segment.type_args) {
 			self.resolve_type_argument_expression(
@@ -6305,7 +6325,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		obligations: &mut Vec<TypeObligation>,
 		scope: LexicalScope,
 		type_expr: ast::TypeId,
-		infer_policy: InferPolicy,
+		infer_policy: &mut InferPolicy<'_>,
 	) -> TypeIndex {
 		self.resolve_type_expression_in(
 			sema,
@@ -6323,7 +6343,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		obligations: &mut Vec<TypeObligation>,
 		scope: LexicalScope,
 		type_expr: ast::TypeId,
-		infer_policy: InferPolicy,
+		infer_policy: &mut InferPolicy<'_>,
 		mode: MemberMode,
 	) -> TypeIndex {
 		let ast = self.ast(scope.file_id);
@@ -6499,7 +6519,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 						}
 						_ => ast.type_span(inner),
 					};
-					Semantics::record_length(
+					sema.record_length(
 						obligations,
 						scope,
 						size,
@@ -6536,7 +6556,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				if let Type::Array { length: count, .. } =
 					*sema.types.resolve(ty)
 				{
-					Semantics::record_length(
+					sema.record_length(
 						obligations,
 						scope,
 						TypeIndex::U64,
@@ -6575,7 +6595,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		scope: LexicalScope,
 		type_expr: ast::TypeId,
 	) -> TypeIndex {
-		let policy = InferPolicy::Reject(InferSignatureKind::Const);
+		let policy = &mut InferPolicy::Reject(InferSignatureKind::Const);
 		let ast = self.ast(scope.file_id);
 		let ast::TypeExpression::Path(segments) = ast.ty(type_expr) else {
 			return self.resolve_type(
@@ -7238,7 +7258,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 							obligations,
 							scope,
 							*ty,
-							InferPolicy::Reject(
+							&mut InferPolicy::Reject(
 								InferSignatureKind::AssocBinding,
 							),
 						);
@@ -7293,7 +7313,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 							obligations,
 							scope,
 							*ty,
-							InferPolicy::Reject(
+							&mut InferPolicy::Reject(
 								InferSignatureKind::AssocBinding,
 							),
 						);
@@ -10109,11 +10129,8 @@ pub(super) mod tests {
 			panic!("expected outer function type");
 		};
 		assert_eq!(
-			case.sema.types.resolve(*param),
-			&Type::GenericParam {
-				frame: alias.generic_params,
-				param_index: 0,
-			}
+			*param,
+			case.sema.generic_frames.param_types(alias.generic_params)[0]
 		);
 		assert!(matches!(
 			case.sema.types.resolve(*result),
@@ -16107,10 +16124,7 @@ pub(super) mod tests {
 		else {
 			panic!("expected an `Equals` binding kind");
 		};
-		assert!(matches!(
-			case.sema.types.resolve(ty.inner),
-			Type::GenericParam { param_index: 1, .. }
-		));
+		assert_eq!(ty.inner, case.sema.generic_frames.param_types(frame)[1]);
 	}
 
 	#[test]
@@ -16945,34 +16959,27 @@ pub(super) mod tests {
 					MemberKind::AssociatedType(index) => index,
 					_ => unreachable!(),
 				};
-				for base in [
-					sema.types.intern(Type::GenericParam {
-						frame,
-						param_index: 0,
-					}),
-					TypeIndex::INFER,
-				] {
-					let projection =
-						sema.types.intern_projection(declaration, base);
-					assert_eq!(
-						sema.normalize_head(
-							builder.strings,
-							AssumptionEnvIdx::ROOT,
-							projection,
-							reference
-						),
-						projection
-					);
-					assert_eq!(
-						sema.normalize_type(
-							builder.strings,
-							AssumptionEnvIdx::ROOT,
-							projection,
-							reference
-						),
-						projection
-					);
-				}
+				let base = sema.generic_frames.param_types(frame)[0];
+				let projection =
+					sema.types.intern_projection(declaration, base);
+				assert_eq!(
+					sema.normalize_head(
+						builder.strings,
+						AssumptionEnvIdx::ROOT,
+						projection,
+						reference
+					),
+					projection
+				);
+				assert_eq!(
+					sema.normalize_type(
+						builder.strings,
+						AssumptionEnvIdx::ROOT,
+						projection,
+						reference
+					),
+					projection
+				);
 				let error =
 					sema.types.intern_projection(declaration, TypeIndex::ERROR);
 				assert_eq!(
@@ -17259,10 +17266,7 @@ pub(super) mod tests {
 					_ => unreachable!(),
 				};
 				sema.solver.set_limit_for_test(6);
-				let mut nested = sema.types.intern(Type::GenericParam {
-					frame,
-					param_index: 0,
-				});
+				let mut nested = sema.generic_frames.param_types(frame)[0];
 				for _ in 0..8 {
 					nested = sema.types.intern_projection(declaration, nested);
 				}
@@ -17826,24 +17830,13 @@ pub(super) mod tests {
 		match case.projection(value.inner) {
 			Some((trait_index, Projection { base, .. })) => {
 				assert_eq!(trait_index, container_index);
-				match case.sema.types.resolve(base) {
-					Type::GenericParam { frame, param_index } => {
-						assert_eq!(
-							*frame,
-							case.sema.traits[usize::from(container_index)]
-								.generic_params
-						);
-						assert_eq!(
-							*param_index, 0,
-							"should resolve to the trait's own Self"
-						);
-					}
-					other => {
-						panic!(
-							"expected base to be Self (a GenericParam), got {other:?}"
-						)
-					}
-				}
+				let frame = case.sema.traits[usize::from(container_index)]
+					.generic_params;
+				assert_eq!(
+					base,
+					case.sema.generic_frames.param_types(frame)[0],
+					"should resolve to the trait's own Self"
+				);
 			}
 			other => panic!("expected a projection, got {other:?}"),
 		}
@@ -18286,9 +18279,7 @@ pub(super) mod tests {
 		for name in ["f", "g"] {
 			let frame = case.function_signature(name).generic_params;
 			let ty = case.normalized_param(name, 0);
-			assert!(
-				matches!(case.sema.types.resolve(ty), Type::GenericParam { frame: of, param_index: 0 } if *of == frame)
-			);
+			assert!(ty == case.sema.generic_frames.param_types(frame)[0]);
 		}
 	}
 
@@ -18341,9 +18332,7 @@ pub(super) mod tests {
 		);
 		let frame = case.function_signature("f").generic_params;
 		let ty = case.normalized_param("f", 0);
-		assert!(
-			matches!(case.sema.types.resolve(ty), Type::GenericParam { frame: of, param_index: 0 } if *of == frame)
-		);
+		assert!(ty == case.sema.generic_frames.param_types(frame)[0]);
 	}
 
 	#[test]
@@ -18360,9 +18349,7 @@ pub(super) mod tests {
 		);
 		let frame = case.function_signature("f").generic_params;
 		let ty = case.normalized_param("f", 0);
-		assert!(
-			matches!(case.sema.types.resolve(ty), Type::GenericParam { frame: of, param_index: 0 } if *of == frame)
-		);
+		assert!(ty == case.sema.generic_frames.param_types(frame)[0]);
 	}
 
 	#[test]
@@ -18422,9 +18409,7 @@ pub(super) mod tests {
 		for name in ["f", "g"] {
 			let frame = case.function_signature(name).generic_params;
 			let ty = case.normalized_param(name, 0);
-			assert!(
-				matches!(case.sema.types.resolve(ty), Type::GenericParam { frame: of, param_index: 0 } if *of == frame)
-			);
+			assert!(ty == case.sema.generic_frames.param_types(frame)[0]);
 		}
 		assert_eq!(case.normalized_param("concrete", 0), TypeIndex::U8);
 	}
@@ -18548,9 +18533,7 @@ pub(super) mod tests {
 		);
 		let frame = case.function_signature("f").generic_params;
 		let ty = case.normalized_param("f", 0);
-		assert!(
-			matches!(case.sema.types.resolve(ty), Type::GenericParam { frame: of, param_index: 0 } if *of == frame)
-		);
+		assert!(ty == case.sema.generic_frames.param_types(frame)[0]);
 	}
 
 	#[test]
@@ -18666,7 +18649,11 @@ pub(super) mod tests {
 				panic!("source must retain U::Item");
 			};
 			assert!(
-				matches!(types.resolve(base), Type::GenericParam { frame, param_index } if *frame == signature.generic_params && *param_index == u_index)
+				base == case
+					.sema
+					.generic_frames
+					.param_types(signature.generic_params)
+					[u_index as usize]
 			);
 			let (frame, written) = (
 				signature.generic_params,
@@ -18731,7 +18718,8 @@ pub(super) mod tests {
 		};
 		assert_eq!(*struct_index, case.struct_index("Later"));
 		assert!(
-			matches!(case.sema.types.resolve(case.sema.types.list(*type_args)[0]), Type::GenericParam { frame: of, param_index: 1 } if *of == frame)
+			case.sema.types.list(*type_args)[0]
+				== case.sema.generic_frames.param_types(frame)[1]
 		);
 	}
 
@@ -21976,8 +21964,8 @@ pub(super) mod tests {
 	}
 
 	/// A method's chain is the impl's frame, then its own: one flat argument
-	/// list `[T, U]` instantiates both, an outer frame alone instantiates
-	/// only its own parameters, and another declaration's are never touched.
+	/// list `[T, U]` instantiates both, and an outer frame alone instantiates
+	/// only its own parameters, leaving the nested frame's.
 	#[test]
 	fn substitution_and_matching_cover_a_methods_whole_chain() {
 		let mut case = TestCase::new(indoc! {"
@@ -22003,7 +21991,6 @@ pub(super) mod tests {
 		let envs = &case.sema.generic_frames;
 		let t = envs.param_types(outer)[0];
 		let u = envs.param_types(method)[0];
-		let v = envs.param_types(free)[0];
 
 		// Counts: rustc's `parent_count`, and the whole chain's length.
 		assert_eq!(envs.parent(method), Some(outer));
@@ -22020,16 +22007,15 @@ pub(super) mod tests {
 
 		let types = &mut case.sema.types;
 		let (i32_, bool_) = (TypeIndex::I32, TypeIndex::BOOL);
-		let triple = types.intern_tuple(&[t, u, v]);
 		let full = types.substitute(
-			triple,
+			pair,
 			Substitution {
 				frames: envs,
 				frame: method,
 				args: &[i32_, bool_],
 			},
 		);
-		assert_eq!(full, types.intern_tuple(&[i32_, bool_, v]));
+		assert_eq!(full, types.intern_tuple(&[i32_, bool_]));
 		let partial = types.substitute(
 			pair,
 			Substitution {
@@ -22040,12 +22026,12 @@ pub(super) mod tests {
 		);
 		assert_eq!(partial, types.intern_tuple(&[i32_, u]));
 
-		// Matching fills the same flat slots; a parameter outside the chain
-		// is an ordinary identity.
+		// Matching fills the same flat slots; a nested frame's parameter is
+		// an ordinary identity.
 		let concrete = types.intern_tuple(&[i32_, bool_]);
 		assert_eq!(
 			types
-				.match_impl_target(pair, concrete, envs, method)
+				.match_impl_target(FrameType::new(method, pair), concrete, envs)
 				.as_deref(),
 			Some(&[i32_, bool_][..])
 		);
@@ -22054,22 +22040,32 @@ pub(super) mod tests {
 		let inconsistent = types.intern_tuple(&[i32_, bool_, bool_]);
 		assert!(
 			types
-				.match_impl_target(repeated, consistent, envs, method)
+				.match_impl_target(
+					FrameType::new(method, repeated),
+					consistent,
+					envs
+				)
 				.is_some()
 		);
 		assert!(
 			types
-				.match_impl_target(repeated, inconsistent, envs, method)
+				.match_impl_target(
+					FrameType::new(method, repeated),
+					inconsistent,
+					envs
+				)
 				.is_none()
 		);
 		assert!(
 			types
-				.match_impl_target(pair, concrete, envs, outer)
+				.match_impl_target(FrameType::new(outer, pair), concrete, envs)
 				.is_none()
 		);
 		let half = types.intern_tuple(&[i32_, u]);
 		assert_eq!(
-			types.match_impl_target(pair, half, envs, outer).as_deref(),
+			types
+				.match_impl_target(FrameType::new(outer, pair), half, envs)
+				.as_deref(),
 			Some(&[i32_][..])
 		);
 
@@ -22085,10 +22081,9 @@ pub(super) mod tests {
 			case.sema
 				.types
 				.match_impl_target(
-					pair,
+					FrameType::new(method, pair),
 					concrete,
-					&case.sema.generic_frames,
-					method
+					&case.sema.generic_frames
 				)
 				.as_deref(),
 			Some(&[i32_, bool_][..])
@@ -22099,10 +22094,12 @@ pub(super) mod tests {
 					&case.strings,
 					AssumptionEnvIdx::ROOT,
 					impl_kind,
-					method,
-					pair,
+					FrameType::new(method, pair),
 					concrete,
-					(TypeList::EMPTY, TypeList::EMPTY),
+					crate::tir::solver::ImplTraitArgs {
+						written: TypeList::EMPTY,
+						required: TypeList::EMPTY,
+					},
 				)
 				.map(|args| args.is_some()),
 			Ok(true)
@@ -22113,10 +22110,12 @@ pub(super) mod tests {
 					&case.strings,
 					AssumptionEnvIdx::ROOT,
 					impl_kind,
-					method,
-					pair,
+					FrameType::new(method, pair),
 					swapped,
-					(TypeList::EMPTY, TypeList::EMPTY),
+					crate::tir::solver::ImplTraitArgs {
+						written: TypeList::EMPTY,
+						required: TypeList::EMPTY,
+					},
 				)
 				.map(|args| args.is_some()),
 			Ok(false)

@@ -88,8 +88,8 @@ impl Lowerer<'_> {
 		match data.kind {
 			PlaceKind::Deref { pointer, .. } => {
 				let pointer = self.lower_expr(body, state, pointer)?;
-				let memory =
-					self.substitute(data.memory, state.frame, &state.args);
+				let memory = body.resolve_ty(&mut self.sema.types, data.memory);
+				let memory = self.substitute(memory, state.frame, &state.args);
 				let memory = self.memory_of_type(memory);
 				// A pointer with counts is held in locals: its address first.
 				if state.ty(pointer) == mir::ValueType::Never
@@ -116,7 +116,8 @@ impl Lowerer<'_> {
 			}
 			PlaceKind::Field { object, field, .. } => {
 				let address = self.lower_place(body, state, object)?;
-				let object_ty = body.place(object).ty;
+				let object_ty = body
+					.resolve_ty(&mut self.sema.types, body.place(object).ty);
 				let object_ty =
 					self.substitute(object_ty, state.frame, &state.args);
 				let object_ty =
@@ -325,12 +326,15 @@ impl Lowerer<'_> {
 	) -> Result<Address, ()> {
 		let (file_id, span) = (state.file_id, element.span);
 		let sequence = *body.place(object);
-		let memory = self.substitute(sequence.memory, state.frame, &state.args);
+		let memory = body.resolve_ty(&mut self.sema.types, sequence.memory);
+		let memory = self.substitute(memory, state.frame, &state.args);
 		let memory = self.memory_of_type(memory);
+		let sequence_ty = body.resolve_ty(&mut self.sema.types, sequence.ty);
 		let sequence_ty =
-			self.substitute(sequence.ty, state.frame, &state.args);
+			self.substitute(sequence_ty, state.frame, &state.args);
 		let sequence_ty = self.normalize_type(sequence_ty, file_id, span)?;
-		let element_ty = self.substitute(element.ty, state.frame, &state.args);
+		let element_ty = body.resolve_ty(&mut self.sema.types, element.ty);
+		let element_ty = self.substitute(element_ty, state.frame, &state.args);
 		let element_ty = self.normalize_type(element_ty, file_id, span)?;
 		let Address {
 			pointer,
@@ -558,7 +562,8 @@ impl Lowerer<'_> {
 		place: PlaceIdx,
 	) -> Result<PlaceValue, ()> {
 		let data = *body.place(place);
-		let ty = self.substitute(data.ty, state.frame, &state.args);
+		let ty = body.resolve_ty(&mut self.sema.types, data.ty);
+		let ty = self.substitute(ty, state.frame, &state.args);
 		let ty = self.normalize_type(ty, state.file_id, data.span)?;
 		let lowered = self.lower_type(ty, state.file_id, data.span)?;
 		let form = match lowered {
@@ -860,12 +865,12 @@ impl Lowerer<'_> {
 			}
 			Operation::Method { method, type_args } => {
 				let (callee, callee_id) =
-					self.callee(state, method, type_args, span)?;
+					self.callee(body, state, method, type_args, span)?;
 				// The checked signature's count; nothing about the callee is
 				// lowered for it.
 				let param_count = self.sema.functions
 					[usize::from(callee.function)]
-				.param_types
+				.param_types()
 				.len();
 				if param_count != 2 {
 					self.unsupported(

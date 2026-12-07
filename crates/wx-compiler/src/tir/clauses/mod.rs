@@ -72,8 +72,8 @@ use super::signatures::{
 	TraitSignature,
 };
 use super::types::{
-	GenericFrameArena, GenericFrameIdx, GenericFrameOwner, Projection,
-	Substitution, Type, TypeIndex, TypeInterner, TypeList,
+	GenericFrameArena, GenericFrameIdx, Projection, Substitution, Type,
+	TypeIndex, TypeInterner, TypeList,
 };
 
 mod normalization;
@@ -407,7 +407,7 @@ pub(super) struct AssumptionEnvArena {
 }
 
 impl AssumptionEnvIdx {
-	pub(super) const ROOT: AssumptionEnvIdx = AssumptionEnvIdx(0);
+	pub(super) const ROOT: AssumptionEnvIdx = AssumptionEnvIdx::new(0);
 }
 
 impl AssumptionEnvArena {
@@ -1037,15 +1037,13 @@ impl<'a> ClauseTables<'a> {
 		receiver: TypeIndex,
 		recursion_budget: usize,
 	) -> DeclarationSources<'a, 't> {
-		let reflexive_trait = match *types.resolve(receiver) {
-			Type::GenericParam { frame, .. } => {
-				match self.generic_frames.owner(frame) {
-					GenericFrameOwner::Trait(index) => Some(index),
-					_ => None,
-				}
-			}
-			_ => None,
-		};
+		let reflexive_trait = self
+			.assumption_envs
+			.chain(assumption_context)
+			.find_map(|env| env.reflexive)
+			.and_then(|(self_type, trait_index)| {
+				(self_type == receiver).then_some(trait_index)
+			});
 		let mut sources = DeclarationSources {
 			tables: *self,
 			types,
@@ -1318,7 +1316,6 @@ pub(super) fn known_distinct(
 		// A type without a fixed outer constructor could still become either.
 		(
 			Type::Error
-			| Type::Infer
 			| Type::ConstInt
 			| Type::ConstFloat
 			| Type::ConstChar
@@ -1329,7 +1326,6 @@ pub(super) fn known_distinct(
 		| (
 			_,
 			Type::Error
-			| Type::Infer
 			| Type::ConstInt
 			| Type::ConstFloat
 			| Type::ConstChar
@@ -1621,12 +1617,22 @@ mod tests {
 		}
 	}
 
+	/// A value with no fixed constructor: it could still equal any other.
+	fn symbolic() -> Type {
+		Type::GenericParam {
+			index: 0,
+			name: crate::symbols::Keyword::SelfPascal.symbol(),
+			kind: crate::tir::types::ParamKind::Type,
+		}
+	}
+
 	/// Pushes each value as a clause on one projection, returning the values
 	/// kept and the conflicts found.
-	fn push(values: &[TypeIndex]) -> (Vec<EqualityClause>, usize) {
-		let types = TypeInterner::for_tests();
+	fn push(values: &[Type]) -> (Vec<EqualityClause>, usize) {
+		let mut types = TypeInterner::for_tests();
 		let (mut out, mut conflicts) = (Vec::new(), Vec::new());
 		for (index, &value) in values.iter().enumerate() {
+			let value = types.intern(value);
 			let written_since = out.len();
 			push_equality_clause(
 				&types,
@@ -1641,7 +1647,7 @@ mod tests {
 
 	#[test]
 	fn the_same_value_is_kept_once_with_its_first_source() {
-		let (kept, conflicts) = push(&[TypeIndex::U32, TypeIndex::U32]);
+		let (kept, conflicts) = push(&[Type::U32, Type::U32]);
 		assert_eq!(conflicts, 0);
 		assert_eq!(kept.len(), 1);
 		assert_eq!(kept[0].source.index, 0);
@@ -1649,14 +1655,14 @@ mod tests {
 
 	#[test]
 	fn a_distinct_concrete_value_conflicts_and_both_stay() {
-		let (kept, conflicts) = push(&[TypeIndex::U32, TypeIndex::U64]);
+		let (kept, conflicts) = push(&[Type::U32, Type::U64]);
 		assert_eq!(conflicts, 1);
 		assert_eq!(kept.len(), 2);
 	}
 
 	#[test]
 	fn a_symbolic_value_stays_beside_a_concrete_one() {
-		let (kept, conflicts) = push(&[TypeIndex::U32, TypeIndex::INFER]);
+		let (kept, conflicts) = push(&[Type::U32, symbolic()]);
 		assert_eq!(conflicts, 0);
 		assert_eq!(kept.len(), 2);
 	}
@@ -1665,8 +1671,7 @@ mod tests {
 	/// each value is compared with every value already known.
 	#[test]
 	fn a_concrete_conflict_is_found_past_a_symbolic_value() {
-		let (_, conflicts) =
-			push(&[TypeIndex::U32, TypeIndex::INFER, TypeIndex::U64]);
+		let (_, conflicts) = push(&[Type::U32, symbolic(), Type::U64]);
 		assert_eq!(conflicts, 1);
 	}
 
@@ -1703,8 +1708,7 @@ mod tests {
 	/// Each value that conflicts with an earlier one is its own report.
 	#[test]
 	fn each_conflicting_value_is_reported() {
-		let (kept, conflicts) =
-			push(&[TypeIndex::U32, TypeIndex::U64, TypeIndex::U16]);
+		let (kept, conflicts) = push(&[Type::U32, Type::U64, Type::U16]);
 		assert_eq!(conflicts, 2);
 		assert_eq!(kept.len(), 3);
 	}

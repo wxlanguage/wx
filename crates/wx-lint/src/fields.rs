@@ -137,7 +137,10 @@ impl<'a> Written<'a> {
 		while let ExprKind::FieldAccess { object, field, .. } =
 			body.kind(target)
 		{
-			self.mark(body.ty(object), field);
+			self.mark(
+				body.shallow_resolve_ty(&self.sema.types, body.ty(object)),
+				field,
+			);
 			target = object;
 		}
 	}
@@ -147,7 +150,13 @@ impl<'a> Written<'a> {
 		loop {
 			match body.place(place).kind {
 				PlaceKind::Field { object, field, .. } => {
-					self.mark(body.place(object).ty, field);
+					self.mark(
+						body.shallow_resolve_ty(
+							&self.sema.types,
+							body.place(object).ty,
+						),
+						field,
+					);
 					place = object;
 				}
 				PlaceKind::Element { object, .. } => place = object,

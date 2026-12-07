@@ -605,6 +605,7 @@ impl Lowerer<'_> {
 			let args = written
 				.into_iter()
 				.map(|arg| {
+					let arg = body.resolve_ty(&mut self.sema.types, arg);
 					let arg = self.substitute(arg, state.frame, &state.args);
 					self.normalize_type(arg, file_id, span)
 				})

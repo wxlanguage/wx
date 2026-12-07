@@ -60,7 +60,8 @@ use super::signatures::Semantics;
 use super::solver::{NormalizationDepth, RewriteMode};
 use super::types::Primitive;
 use super::types::{
-	GenericArgs, GenericFrameIdx, Substitution, Type, TypeIndex, TypeList,
+	FrameType, GenericArgs, GenericFrameIdx, Substitution, Type, TypeIndex,
+	TypeList,
 };
 use crate::ast::{BinaryOp, Spanned, StringInterner, UnaryOp};
 use crate::diagnostics::{DiagnosticCode, TextSpan};
@@ -379,6 +380,7 @@ impl<'a> Lowerer<'a> {
 	/// declaration, the member the impl its `Self` selects provides.
 	fn resolve_call(
 		&mut self,
+		body: &Body,
 		state: &FunctionState,
 		function: FunctionIdx,
 		type_args: GenericArgs,
@@ -389,6 +391,7 @@ impl<'a> Lowerer<'a> {
 		let mut args = SmallVec::with_capacity(type_args.len());
 		for index in 0..type_args.len() {
 			let arg = self.sema.generic_args.types(type_args)[index];
+			let arg = body.resolve_ty(&mut self.sema.types, arg);
 			let arg = self.substitute(arg, state.frame, &state.args);
 			args.push(self.normalize_type(arg, state.file_id, span)?);
 		}
@@ -417,13 +420,14 @@ impl<'a> Lowerer<'a> {
 	/// trait's method, which is never a function item's `Call::call`.
 	fn callee(
 		&mut self,
+		body: &Body,
 		state: &FunctionState,
 		function: FunctionIdx,
 		type_args: GenericArgs,
 		span: TextSpan,
 	) -> Result<(FunctionInstance, mir::FunctionId), ()> {
 		let (instance, dispatch) =
-			self.resolve_call(state, function, type_args, span)?;
+			self.resolve_call(body, state, function, type_args, span)?;
 		debug_assert!(matches!(dispatch, Dispatch::Direct));
 		let id = self.enqueue_from(state, instance, span)?;
 		Ok((instance, id))
@@ -890,8 +894,8 @@ impl<'a> Lowerer<'a> {
 			let signature = &self.sema.functions[usize::from(function)];
 			(
 				signature.generic_params,
-				signature.param_types,
-				signature.return_type,
+				signature.param_types(),
+				signature.return_type(),
 			)
 		};
 		let file_id = self
@@ -912,11 +916,11 @@ impl<'a> Lowerer<'a> {
 		// Read one parameter by index before lowering may grow the type arena.
 		let mut param_types = Vec::with_capacity(param_list.len());
 		for at in 0..param_list.len() {
-			let ty = self.sema.types.list(param_list)[at];
-			let ty = self.substitute(ty, generic_params, args);
+			let ty = param_list.get(&self.sema.types, at);
+			let ty = self.instantiate(ty, args);
 			param_types.push(self.lower_type(ty, file_id, name_span)?);
 		}
-		let return_type = self.substitute(return_type, generic_params, args);
+		let return_type = self.instantiate(return_type, args);
 		let result_type = self.lower_type(return_type, file_id, name_span)?;
 
 		// Each parameter is its scalars, as its locals are, and so is the
@@ -933,6 +937,16 @@ impl<'a> Lowerer<'a> {
 
 	/// `ty`, written where `frame`'s parameters are in scope, with `args` for
 	/// them. Not normalized: `lower_type` normalizes what it lowers.
+	/// A signature's type in an instance: concrete.
+	fn instantiate(&mut self, ty: FrameType, args: &[TypeIndex]) -> TypeIndex {
+		let ty = self.sema.instantiate(ty, args);
+		debug_assert!(
+			!self.sema.types.has_param(ty),
+			"an instance's types are concrete"
+		);
+		ty
+	}
+
 	fn substitute(
 		&mut self,
 		ty: TypeIndex,
@@ -961,7 +975,9 @@ impl<'a> Lowerer<'a> {
 		state: &FunctionState,
 		pattern: PatIdx,
 	) -> TypeIndex {
-		self.substitute(body.pattern_ty(pattern), state.frame, &state.args)
+		let ty =
+			body.resolve_ty(&mut self.sema.types, body.pattern_ty(pattern));
+		self.substitute(ty, state.frame, &state.args)
 	}
 
 	/// The primitive `expr`'s type is held as, in this instance (an enum's
@@ -1012,7 +1028,8 @@ impl<'a> Lowerer<'a> {
 		state: &FunctionState,
 		expr: ExprIdx,
 	) -> TypeIndex {
-		self.substitute(body.ty(expr), state.frame, &state.args)
+		let ty = body.resolve_ty(&mut self.sema.types, body.ty(expr));
+		self.substitute(ty, state.frame, &state.args)
 	}
 
 	fn lower_body(
@@ -1071,7 +1088,8 @@ impl<'a> Lowerer<'a> {
 			{
 				continue;
 			}
-			let ty = self.substitute(local.ty, frame, &state.args);
+			let ty = body.resolve_ty(&mut self.sema.types, local.ty);
+			let ty = self.substitute(ty, frame, &state.args);
 			let ty = self.lower_type(ty, file_id, local.name.span)?;
 			let mutability = if local.mut_span.is_some() {
 				mir::Mutability::Mutable
@@ -1353,7 +1371,9 @@ impl<'a> Lowerer<'a> {
 			// A constant holding data in no memory, placed here.
 			ExprKind::Const { constant, .. }
 				if self.sema.types.is_unplaced(
-					self.sema.constants[usize::from(constant)].ty,
+					self.sema.constants[usize::from(constant)]
+						.ty()
+						.as_written(),
 				) =>
 			{
 				self.lower_static(body, state, expr, ty)
@@ -1621,7 +1641,7 @@ impl<'a> Lowerer<'a> {
 	) -> Result<mir::ExprId, ()> {
 		let span = body.span(expr);
 		let (callee, dispatch) =
-			self.resolve_call(state, function, type_args, span)?;
+			self.resolve_call(body, state, function, type_args, span)?;
 		if matches!(dispatch, Dispatch::Supplied)
 			&& let Some(ne) = self.supplied_equality(callee.function)
 		{
@@ -1668,7 +1688,7 @@ impl<'a> Lowerer<'a> {
 		// The checked signature's count; nothing about the callee is
 		// lowered for it.
 		let param_count = self.sema.functions[usize::from(callee.function)]
-			.param_types
+			.param_types()
 			.len();
 		// A lone remaining parameter is its value, so it must not be
 		// unpacked even when that value is itself a tuple.
@@ -2212,11 +2232,11 @@ impl<'a> Lowerer<'a> {
 		let (set, operand) = self.spill(state, value);
 		let read = self.read_target(body, state, target, target_ty)?;
 		let (callee, callee_id) =
-			self.callee(state, method, type_args, span)?;
+			self.callee(body, state, method, type_args, span)?;
 		// The checked signature's count; nothing about the callee is
 		// lowered for it.
 		let param_count = self.sema.functions[usize::from(callee.function)]
-			.param_types
+			.param_types()
 			.len();
 		if param_count != 2 {
 			self.unsupported(
@@ -2428,24 +2448,14 @@ impl<'a> Lowerer<'a> {
 					),
 					"checking reports every infinite struct"
 				);
-				let (signature_env, field_list) = {
-					let signature =
-						&self.sema.structs[usize::from(struct_index)];
-					(signature.generic_params, signature.field_types)
-				};
+				let field_list =
+					self.sema.structs[usize::from(struct_index)].field_types();
 				let args: SmallVec<[TypeIndex; 4]> =
 					self.sema.types.list(type_args).into();
 				let mut fields = Vec::with_capacity(field_list.len());
 				for at in 0..field_list.len() {
-					let field = self.sema.types.list(field_list)[at];
-					fields.push(self.sema.types.substitute(
-						field,
-						Substitution {
-							frames: &self.sema.generic_frames,
-							frame: signature_env,
-							args: &args,
-						},
-					));
+					let field = field_list.get(&self.sema.types, at);
+					fields.push(self.sema.instantiate(field, &args));
 				}
 				Ok(fields)
 			}
@@ -11316,7 +11326,7 @@ mod tests {
 		let take = free_function(&sema, &strings, "take");
 		let signature = &sema.functions[usize::from(take)];
 		let env = sema.assumption_envs.normalized(signature.generic_params);
-		let item = sema.types.list(signature.param_types)[0];
+		let item = sema.types.list(signature.param_types().in_own_frame())[0];
 		assert!(sema.types.has_projection(item));
 		let symbol = strings.get("WIDTH").unwrap();
 		let width = ConstIdx::new(
@@ -11394,9 +11404,11 @@ mod tests {
 		let broken = free_function(&sema, &strings, "broken");
 		let fine = free_function(&sema, &strings, "fine");
 		for function in [broken, fine] {
-			let params = sema
-				.types
-				.list(sema.functions[usize::from(function)].param_types);
+			let params = sema.types.list(
+				sema.functions[usize::from(function)]
+					.param_types()
+					.as_written(),
+			);
 			assert!(matches!(
 				sema.types.resolve(params[0]),
 				Type::Struct { .. }
@@ -12066,6 +12078,50 @@ mod tests {
 			assert_eq!(call(&mut store, "run_aliases"), 53);
 			// (10 + 5) + (20 + 3) = 38
 			assert_eq!(call(&mut store, "run_consts"), 38);
+		}
+	}
+
+	#[test]
+	fn inferred_chains_and_locals_lower_and_execute() {
+		let source = r#"
+			use core::ptr::RawPtr;
+
+			memory heap: u32;
+
+			struct W<T>(v: T);
+			impl<T: StackValue> W<T> {
+				func make(v: T) -> Self { W(v) }
+				func swap(self: Self, next: T) -> Self { W(next) }
+				func get(self: Self) -> T { self.v }
+			}
+
+			func pair_sum(a: W<i32>, b: W<i32>) -> i32 {
+				a.get() + b.get()
+			}
+
+			func run_infer() -> i32 {
+				_ = heap.grow(1);
+				local p: heap::*i32 = RawPtr::from_addr(16).add(4).as_ptr();
+				p.* = 7;
+				local w = W::make(10);
+				local w2 = w.swap(25);
+				local sum = pair_sum(w, w2);
+				sum + p.*
+			}
+
+			export {
+				run_infer as "run_infer",
+			}
+		"#;
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
+			let (mut store, instance) = instantiate_with_policy(source, policy);
+			let result = instance
+				.get_typed_func::<(), i32>(&mut store, "run_infer")
+				.unwrap()
+				.call(&mut store, ())
+				.unwrap();
+			// 10 + 25 + 7 = 42
+			assert_eq!(result, 42);
 		}
 	}
 }

@@ -35,8 +35,9 @@ use super::literals::{RejectedValue, UntypedValue};
 use super::members::{TraitImplLookup, TraitMemberSelection};
 use super::signatures::Semantics;
 use super::types::{
-	GenericFrameArena, GenericFrameIdx, ImplArgs, ImplKind, Projection,
-	Substitution, Type, TypeIndex, TypeInterner, TypeList,
+	FrameType, GenericFrameArena, GenericFrameIdx, INLINE_GENERIC_ARGS,
+	ImplArgs, ImplKind, Projection, Substitution, Type, TypeIndex,
+	TypeInterner, TypeList,
 };
 
 /// Why the solver (normalization and impl selection, which are one recursive
@@ -443,6 +444,14 @@ impl ImplMember {
 	fn order(self) -> (usize, usize) {
 		(usize::from(self.impl_index), usize::from(self.declaration))
 	}
+}
+
+/// A trait impl's trait arguments as `written` in its header, matched
+/// against the `required` ones; an inherent impl has none.
+#[derive(Clone, Copy)]
+pub(super) struct ImplTraitArgs {
+	pub(super) written: TypeList,
+	pub(super) required: TypeList,
 }
 
 /// What the solver has concluded about a `Definition`, judged on first use
@@ -1085,7 +1094,7 @@ impl Semantics {
 		else {
 			return Err(SolverError::Pending);
 		};
-		let target = header.target.inner;
+		let target = header.target().inner.in_own_frame();
 		match self.decls.select_trait_member(
 			member.impl_index,
 			MemberKind::AssociatedType(member.declaration),
@@ -1256,6 +1265,7 @@ impl Semantics {
 		if !self.types.has_projection(ty) {
 			return Ok(ty);
 		}
+		let has_infer_var = self.types.has_infer_var(ty);
 		let normalization = Normalization::new(
 			&self.types,
 			assumption_context,
@@ -1264,16 +1274,18 @@ impl Semantics {
 			facts,
 		);
 		let frame = self.solver.state.frames.len();
-		match self.solver.normalized.get(&normalization).copied() {
-			// Unless a tautology is unwinding past it, which needs the frames
-			// it reads marked (`normalize_uncached`).
-			Some(Normalized::Cyclic)
-				if self.solver.state.blocked_at.is_none() =>
-			{
-				return Err(SolverError::Poisoned);
+		if !has_infer_var {
+			match self.solver.normalized.get(&normalization).copied() {
+				// Unless a tautology is unwinding past it, which needs the frames
+				// it reads marked (`normalize_uncached`).
+				Some(Normalized::Cyclic)
+					if self.solver.state.blocked_at.is_none() =>
+				{
+					return Err(SolverError::Poisoned);
+				}
+				Some(Normalized::Type(normalized)) => return Ok(normalized),
+				_ => {}
 			}
-			Some(Normalized::Type(normalized)) => return Ok(normalized),
-			_ => {}
 		}
 		let outer = std::mem::replace(
 			&mut self.solver.state.dependence,
@@ -1292,16 +1304,24 @@ impl Semantics {
 		debug_assert!(frame != 0 || self.solver.state.blocked_at.is_none());
 		// A loop is read only to fail silently, so it is stored even when its
 		// own unanswered steps would find it again.
-		let answer = match result {
-			Ok(normalized) if dependence.is_final_after(frame) => {
-				Some(Normalized::Type(normalized))
+		let answer = if has_infer_var {
+			None
+		} else {
+			match result {
+				Ok(normalized)
+					if dependence.is_final_after(frame)
+						&& !self.types.has_infer_var(normalized) =>
+				{
+					Some(Normalized::Type(normalized))
+				}
+				Err(SolverError::Cycle(ref cycle))
+					if cycle.owner.is_none()
+						&& dependence.holds_after(frame) =>
+				{
+					Some(Normalized::Cyclic)
+				}
+				_ => None,
 			}
-			Err(SolverError::Cycle(ref cycle))
-				if cycle.owner.is_none() && dependence.holds_after(frame) =>
-			{
-				Some(Normalized::Cyclic)
-			}
-			_ => None,
 		};
 		if let Some(answer) = answer {
 			self.solver.normalized.insert(normalization, answer);
@@ -1668,9 +1688,10 @@ impl Semantics {
 			depth,
 			facts,
 		} = request;
-		if self.types.is_param_or_projection(base)
-			|| matches!(self.types.resolve(base), Type::Infer)
-		{
+		if self.types.has_infer_var(base) {
+			return Err(SolverError::Pending);
+		}
+		if self.types.is_param_or_projection(base) {
 			return Ok(projection);
 		}
 		// A missing provider stays silent: the construct requiring the trait
@@ -1941,7 +1962,7 @@ impl Semantics {
 				)
 			}
 			Type::Error
-			| Type::Infer
+			| Type::InferVar(_)
 			| Type::Never
 			| Type::ConstInt
 			| Type::ConstFloat
@@ -1987,7 +2008,10 @@ impl Semantics {
 		required_trait: TraitIdx,
 		required_trait_args: TypeList,
 	) -> Result<Option<TraitImplLookup>, SolverError> {
-		if matches!(self.types.resolve(receiver), Type::Error | Type::Infer) {
+		if self.types.has_infer_var(receiver) {
+			return Err(SolverError::Pending);
+		}
+		if receiver == TypeIndex::ERROR {
 			return Err(SolverError::Poisoned);
 		}
 		// Every type is a stack value by its structure, whatever impls exist.
@@ -2264,10 +2288,9 @@ impl Semantics {
 			Type::ConstInt | Type::ConstFloat | Type::ConstChar => {
 				return Ok(Some(ty.ty()));
 			}
-			Type::Error
-			| Type::Infer
-			| Type::Value { .. }
-			| Type::ConstRef { .. } => return Err(SolverError::Poisoned),
+			Type::Error | Type::Value { .. } | Type::ConstRef { .. } => {
+				return Err(SolverError::Poisoned);
+			}
 			_ => {}
 		}
 		Ok(None)
@@ -2511,8 +2534,8 @@ impl Semantics {
 		let lowered = match *self.types.resolve(ty.ty()) {
 			// A constant is no value's type; lowering puts one only where a
 			// constant is expected.
+			Type::InferVar(_) => return Err(SolverError::Pending),
 			Type::Error
-			| Type::Infer
 			| Type::ConstInt
 			| Type::ConstFloat
 			| Type::ConstChar
@@ -2602,7 +2625,8 @@ impl Semantics {
 			} => self
 				.memory_size_type(memory_index, type_args)
 				.ok_or(SolverError::Pending)?,
-			Type::Error | Type::Infer => return Err(SolverError::Poisoned),
+			Type::InferVar(_) => return Err(SolverError::Pending),
+			Type::Error => return Err(SolverError::Poisoned),
 			_ => self.memory_size(memory).ok_or(SolverError::Poisoned)?,
 		};
 		Ok(size)
@@ -2707,8 +2731,8 @@ impl Semantics {
 			self.normalize_finite(strings, ty, NormalizationDepth::Shallow)?;
 		let env = ty.env();
 		match *self.types.resolve(ty.ty()) {
+			Type::InferVar(_) => Err(SolverError::Pending),
 			Type::Error
-			| Type::Infer
 			| Type::ConstInt
 			| Type::ConstFloat
 			| Type::ConstChar
@@ -2974,39 +2998,65 @@ impl Semantics {
 		else {
 			return Err(SolverError::Pending);
 		};
-		let (impl_frame, header_trait_args, target) = (
-			header.generic_params,
-			header.trait_args,
-			header.target.inner,
-		);
+		let (header_trait_args, target) =
+			(header.trait_args, header.target().inner);
 		self.match_impl_target_and_bounds(
 			strings,
 			assumption_context,
 			ImplKind::Trait(impl_index),
-			impl_frame,
 			target,
 			receiver,
-			(header_trait_args, required_trait_args),
+			ImplTraitArgs {
+				written: header_trait_args,
+				required: required_trait_args,
+			},
 		)
 	}
 
 	/// The candidate impl's arguments for `receiver`, when its target matches
 	/// and its requirements hold for them. `assumption_context` is the
-	/// caller's; `impl_frame` is the candidate impl's own parameter frame (for
-	/// a synthetic impl, the frame it is generic over). The impl's
-	/// requirements are proved in the caller's assumptions, never the
-	/// candidate's.
-	#[allow(clippy::too_many_arguments)]
+	/// caller's; the impl's requirements are proved in the caller's
+	/// assumptions, never the candidate's.
 	pub(super) fn match_impl_target_and_bounds(
 		&mut self,
 		strings: &StringInterner,
 		assumption_context: AssumptionEnvIdx,
 		impl_kind: ImplKind,
-		impl_frame: GenericFrameIdx,
-		target: TypeIndex,
+		target: FrameType,
 		receiver: TypeIndex,
-		trait_args: (TypeList, TypeList),
+		trait_args: ImplTraitArgs,
 	) -> Result<Option<ImplArgs>, SolverError> {
+		let Some(args) = self.match_impl_args(
+			strings,
+			assumption_context,
+			target,
+			receiver,
+			trait_args,
+		)?
+		else {
+			return Ok(None);
+		};
+		let holds = self.impl_requirements_hold(
+			strings,
+			assumption_context,
+			impl_kind,
+			&args,
+		)?;
+		Ok(holds.then_some(args))
+	}
+
+	/// The impl's arguments, when `target`, written in the impl's frame,
+	/// matches `receiver` and its trait arguments match the required ones.
+	fn match_impl_args(
+		&mut self,
+		strings: &StringInterner,
+		assumption_context: AssumptionEnvIdx,
+		target: FrameType,
+		receiver: TypeIndex,
+		trait_args: ImplTraitArgs,
+	) -> Result<Option<ImplArgs>, SolverError> {
+		let impl_frame = target.frame();
+		let target = target.in_own_frame();
 		// Structural matching below compares `receiver`'s nested children
 		// against `target`'s pattern directly, with no normalization of its
 		// own (`TypeInterner::match_pattern` is `&self`, with no access to
@@ -3025,10 +3075,11 @@ impl Semantics {
 			NormalizationDepth::Deep,
 			RewriteMode::TypesAndValues,
 		)?;
-		let mut args = ImplArgs::from_elem(
-			TypeIndex::INFER,
-			self.generic_frames.generic_count(impl_frame),
-		);
+		let mut slots =
+			SmallVec::<[Option<TypeIndex>; INLINE_GENERIC_ARGS]>::from_elem(
+				None,
+				self.generic_frames.generic_count(impl_frame),
+			);
 		if self
 			.types
 			.match_pattern(
@@ -3036,26 +3087,23 @@ impl Semantics {
 				receiver,
 				&self.generic_frames,
 				impl_frame,
-				&mut args,
+				&mut slots,
 			)
 			.is_none()
 		{
 			return Ok(None);
 		}
-		let (pattern_trait_args, required_trait_args) = trait_args;
-		if !pattern_trait_args.is_empty() && !required_trait_args.is_empty() {
-			let patterns: smallvec::SmallVec<[TypeIndex; 4]> =
-				self.types.list(pattern_trait_args).into();
-			let requireds: smallvec::SmallVec<[TypeIndex; 4]> =
-				self.types.list(required_trait_args).into();
-			if patterns.len() != requireds.len() {
+		let ImplTraitArgs { written, required } = trait_args;
+		if !written.is_empty() && !required.is_empty() {
+			if written.len() != required.len() {
 				return Ok(None);
 			}
-			for (pattern, actual) in patterns.into_iter().zip(requireds) {
+			for at in 0..written.len() {
+				let pattern = self.types.list(written)[at];
 				let actual = self.normalize(
 					strings,
 					assumption_context,
-					actual,
+					self.types.list(required)[at],
 					NormalizationDepth::Deep,
 					RewriteMode::TypesAndValues,
 				)?;
@@ -3066,7 +3114,7 @@ impl Semantics {
 						actual,
 						&self.generic_frames,
 						impl_frame,
-						&mut args,
+						&mut slots,
 					)
 					.is_none()
 				{
@@ -3074,32 +3122,42 @@ impl Semantics {
 				}
 			}
 		}
-		if args.contains(&TypeIndex::INFER) {
-			return Ok(None);
-		}
-		// The impl's requirements are a definition, judged once before any
-		// selection relies on them. While they are judged, the impl's own
-		// instantiation is that judgement; any other is proved as usual.
+		Ok(slots.into_iter().collect())
+	}
+
+	/// Whether `impl_kind`'s requirements hold for `args` under the caller's
+	/// `assumption_context`. The requirements are a definition, judged once
+	/// before any selection relies on them; while they are judged, the
+	/// impl's own instantiation is that judgement and any other is proved
+	/// as usual.
+	pub(super) fn impl_requirements_hold(
+		&mut self,
+		strings: &StringInterner,
+		assumption_context: AssumptionEnvIdx,
+		impl_kind: ImplKind,
+		args: &[TypeIndex],
+	) -> Result<bool, SolverError> {
+		let impl_frame =
+			self.impl_frame(impl_kind).ok_or(SolverError::Pending)?;
 		if *self.solver.verdict(Definition::Requirements(impl_kind))
 			== Verdict::InProgress
 		{
 			if assumption_context == self.normalize_env(strings, impl_frame)
-				&& *args == *self.generic_frames.identity_args(impl_frame)
+				&& args == self.generic_frames.identity_args(impl_frame)
 			{
 				self.solver.reenter_requirements(impl_kind)?;
-				return Ok(Some(args));
+				return Ok(true);
 			}
 		} else {
 			self.requirements_verdict(strings, impl_kind)?;
 		}
-		let holds = self.prove_requirements(
+		self.prove_requirements(
 			strings,
 			assumption_context,
 			impl_frame,
-			&args,
+			args,
 			None,
-		)?;
-		Ok(holds.then_some(args))
+		)
 	}
 
 	/// `impl_kind`'s requirements, judged once: proved for its own parameters

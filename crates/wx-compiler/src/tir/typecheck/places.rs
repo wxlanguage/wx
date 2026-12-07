@@ -15,6 +15,7 @@
 use codespan_reporting::diagnostic::{Diagnostic, Label};
 use string_interner::symbol::SymbolU32;
 
+use super::infer::PendingCheck;
 use super::{BodyBuilder, SelectedMethod};
 use crate::ast::{self, BinaryOp, Ownership, Spanned};
 use crate::diagnostics::{DiagnosticCode, SourceSpan, TextSpan};
@@ -80,19 +81,17 @@ impl BodyBuilder<'_, '_> {
 			ast::Expression::Index { object, index } => {
 				self.build_index(object, index, span)
 			}
-			ast::Expression::Path(segments) => Operand::Value(self.build_path(
-				ast.list(segments),
-				TypeIndex::INFER,
-				span,
-			)),
-			_ => Operand::Value(self.build(expr, TypeIndex::INFER)),
+			ast::Expression::Path(segments) => {
+				Operand::Value(self.build_path(ast.list(segments), None, span))
+			}
+			_ => Operand::Value(self.build(expr, None)),
 		}
 	}
 
 	/// `pointer.*`: the place the pointer points at, in its memory.
 	fn build_deref(&mut self, pointer: ast::ExprId, span: TextSpan) -> Operand {
-		let pointer = self.build(pointer, TypeIndex::INFER);
-		let pointer_ty = self.body.ty(pointer);
+		let pointer = self.build(pointer, None);
+		let pointer_ty = self.require_known_head(self.body.ty(pointer));
 		match *self.sema.types.resolve(pointer_ty) {
 			Type::Pointer {
 				to,
@@ -172,13 +171,15 @@ impl BodyBuilder<'_, '_> {
 			);
 		}
 		let mut object = self.build_operand(object);
-		let mut object_ty = self.body.operand_ty(object);
+		let mut object_ty =
+			self.require_known_head(self.body.operand_ty(object));
 		if let Type::Pointer {
 			to,
 			memory,
 			ownership,
 		} = *self.sema.types.resolve(object_ty)
 		{
+			let to = self.require_known_head(to);
 			let to = self.require_pointee(to, memory, span);
 			if to == TypeIndex::ERROR {
 				return Operand::Value(self.body.push(
@@ -247,21 +248,26 @@ impl BodyBuilder<'_, '_> {
 		let object_span = self.ast().expr_span(object);
 		let object = match self.build_operand(object) {
 			Operand::Place(place) => {
-				let ty = self.body.place(place).ty;
-				let ty = self.context().normalized(ty);
-				match *self.sema.types.resolve(ty) {
-					Type::Pointer { .. } => Some(self.load(place)),
-					_ => match self.sequence_element(ty, object_span) {
-						Ok(Some(element)) => {
-							return self
-								.build_element(place, element, index, span);
-						}
-						Ok(None) => {
-							self.report_cannot_index(ty, object_span, None);
-							None
-						}
-						Err(()) => None,
-					},
+				let ty = self.require_known_head(self.body.place(place).ty);
+				if ty == TypeIndex::ERROR {
+					None
+				} else {
+					let ty = self.context().normalized(ty);
+					match *self.sema.types.resolve(ty) {
+						Type::Pointer { .. } => Some(self.load(place)),
+						_ => match self.sequence_element(ty, object_span) {
+							Ok(Some(element)) => {
+								return self.build_element(
+									place, element, index, span,
+								);
+							}
+							Ok(None) => {
+								self.report_cannot_index(ty, object_span, None);
+								None
+							}
+							Err(()) => None,
+						},
+					}
 				}
 			}
 			Operand::Value(value) => Some(value),
@@ -269,7 +275,7 @@ impl BodyBuilder<'_, '_> {
 		let Some((pointer, (to, element, memory, ownership))) = object
 			.and_then(|pointer| Some((pointer, self.indexed_slice(pointer)?)))
 		else {
-			self.build(index, TypeIndex::ERROR);
+			self.build(index, Some(TypeIndex::ERROR));
 			return Operand::Value(self.body.push(
 				ExprKind::Error,
 				TypeIndex::ERROR,
@@ -314,7 +320,7 @@ impl BodyBuilder<'_, '_> {
 		&mut self,
 		pointer: ExprIdx,
 	) -> Option<(TypeIndex, TypeIndex, TypeIndex, Ownership)> {
-		let ty = self.body.ty(pointer);
+		let ty = self.require_known_head(self.body.ty(pointer));
 		if ty == TypeIndex::ERROR {
 			return None;
 		}
@@ -548,7 +554,13 @@ impl BodyBuilder<'_, '_> {
 		ty: TypeIndex,
 		span: TextSpan,
 	) -> TypeIndex {
+		let ty = self.infer.resolve(&mut self.sema.types, ty);
 		if ty == TypeIndex::ERROR {
+			return ty;
+		}
+		if self.sema.types.has_infer_var(ty) {
+			self.pending_checks
+				.push(PendingCheck::StackValue { ty, span });
 			return ty;
 		}
 		let site = SourceSpan::new(self.scope.file_id, span);
@@ -590,6 +602,7 @@ impl BodyBuilder<'_, '_> {
 		object_ty: TypeIndex,
 		member: Spanned<SymbolU32>,
 	) -> Option<(FieldIdx, TypeIndex)> {
+		let object_ty = self.require_known_head(object_ty);
 		// No name is written (`x.` unfinished): the parser reported it.
 		if object_ty == TypeIndex::ERROR
 			|| member.inner == Keyword::Error.symbol()
@@ -734,7 +747,7 @@ impl BodyBuilder<'_, '_> {
 		span: TextSpan,
 	) -> ExprIdx {
 		if let ast::Expression::Placeholder = self.ast().expr(target) {
-			let value = self.build(value, TypeIndex::INFER);
+			let value = self.build(value, None);
 			let ty = self.body.ty(value);
 			if self.sema.types.needs_context(ty) {
 				self.report_annotation_required(value);
@@ -759,7 +772,7 @@ impl BodyBuilder<'_, '_> {
 			}
 			Operand::Value(target) => {
 				if !self.check_assignable(target) {
-					self.build(value, TypeIndex::ERROR);
+					self.build(value, Some(TypeIndex::ERROR));
 					return self.body.push(
 						ExprKind::Error,
 						TypeIndex::UNIT,
@@ -797,6 +810,7 @@ impl BodyBuilder<'_, '_> {
 					span: target_span,
 					..
 				} = *self.body.place(place);
+				let ty = self.require_known_head(ty);
 				let value = self.check(value, ty);
 				let Some(method) =
 					self.compound_method(op, plain, ty, target_span)
@@ -838,7 +852,7 @@ impl BodyBuilder<'_, '_> {
 			}
 			Operand::Value(target) => {
 				if !self.check_assignable(target) {
-					self.build(value, TypeIndex::ERROR);
+					self.build(value, Some(TypeIndex::ERROR));
 					return self.body.push(
 						ExprKind::Error,
 						TypeIndex::UNIT,

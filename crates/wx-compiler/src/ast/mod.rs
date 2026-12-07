@@ -666,7 +666,7 @@ pub enum TypeExpression {
 	/// resolves to `ERROR` without a word.
 	Error,
 	/// `_` — explicit inference placeholder; type-resolution context decides
-	/// whether it stays `INFER` or is rejected as `ERROR`.
+	/// whether it is an `InferVar` or is rejected as `ERROR`.
 	Infer,
 	/// `!`, the type of an expression that never produces a value.
 	Never,
@@ -1392,7 +1392,7 @@ index_newtype!(
 );
 index_newtype!(
 	/// An expression, in its file's [`AST`].
-	pub ExprId
+	ExprId
 );
 index_newtype!(
 	/// A statement, in its file's [`AST`].

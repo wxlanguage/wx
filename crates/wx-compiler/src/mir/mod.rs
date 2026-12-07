@@ -59,7 +59,7 @@ index_newtype!(
 impl SignatureIndex {
 	/// `[] -> []`, every table's first entry: the type of a loop without
 	/// parameters.
-	pub const EMPTY: Self = Self(0);
+	pub const EMPTY: Self = Self::new(0);
 }
 
 // `Debug` is gated on `debug_assertions` as well as `test`, so that panics in

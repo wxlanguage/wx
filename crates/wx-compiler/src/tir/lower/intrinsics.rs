@@ -22,7 +22,7 @@ impl Lowerer<'_> {
 		// A lone argument is its parameter's value, so it must not be
 		// unpacked even when that value is itself a tuple (`transmute((a, b))`).
 		let params =
-			self.sema.functions[usize::from(callee.function)].param_types;
+			self.sema.functions[usize::from(callee.function)].param_types();
 		let arguments = if params.len() == 1 {
 			vec![self.lower_expr(body, state, args)?]
 		} else {

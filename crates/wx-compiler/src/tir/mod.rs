@@ -58,8 +58,8 @@ use self::signatures::SemanticsBuilder;
 pub use self::signatures::{AliasSignature, Semantics};
 pub use self::typecheck::{FieldListShape, positional_pattern_gap};
 pub use self::types::{
-	GenericArgs, GenericFrameIdx, GenericFrameOwner, ParamKind, Primitive,
-	Type, TypeIndex, TypeList,
+	FrameType, FrameTypeList, GenericArgs, GenericFrameIdx, GenericFrameOwner,
+	ParamKind, Primitive, Type, TypeIndex, TypeList,
 };
 
 /// Checks declarations and bodies into a live [`Semantics`], which holds
