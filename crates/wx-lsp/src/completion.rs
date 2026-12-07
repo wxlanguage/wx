@@ -32,7 +32,7 @@ use wx_compiler::ast::{
 };
 use wx_compiler::diagnostics::{SourceSpan, TextOffset, TextSpan};
 use wx_compiler::tir::{
-	DeclKind, Definition, MemberKind, NameUse, ParamKind, Scope, Tier, TraitIdx,
+	DeclKind, Definition, MemberKind, NameUse, ParamKind, Scope, TraitIdx,
 };
 use wx_compiler::vfs::FileId;
 
@@ -397,16 +397,6 @@ pub(crate) enum Entry {
 	Constant,
 }
 
-impl Entry {
-	fn tiers(self) -> &'static [Tier] {
-		match self {
-			Self::Unmarked => &[Tier::Type, Tier::Value],
-			Self::Type => &[Tier::Type],
-			Self::Constant => &[Tier::Value],
-		}
-	}
-}
-
 /// What an item inserts: its name, or, for a function, method or constructor in
 /// a value position, its call (when the client takes snippets).
 #[derive(Clone, Copy)]
@@ -468,20 +458,20 @@ pub(crate) enum ReferenceSite {
 pub(crate) enum SlotSite {
 	/// The name of an entry of a bound's `where { .. }` block, the `entry`
 	/// at the cursor: a member of the trait whose name is written at `bound`,
-	/// not among the `written` ones (by tier).
+	/// not among the `written` ones.
 	Binding {
 		bound: TextSpan,
 		entry: Entry,
-		written: Vec<(Tier, SymbolU32)>,
+		written: Vec<SymbolU32>,
 	},
 	/// The name of a parameter in a `package "dep" as alias { .. }` block,
 	/// the `entry` at the cursor: a parameter of the target package of the
 	/// instance whose alias is written at `alias`, not among the `written`
-	/// ones (by tier).
+	/// ones.
 	PackageParam {
 		alias: TextSpan,
 		entry: Entry,
-		written: Vec<(Tier, SymbolU32)>,
+		written: Vec<SymbolU32>,
 	},
 	/// The name of a field in the struct pattern `pattern`, with braces: one
 	/// of the fields of the struct or enum whose last name is written at
@@ -1073,13 +1063,7 @@ impl Cursor<'_> {
 			entry,
 			written: (list.iter().enumerate())
 				.filter(|&(index, _)| Some(index) != at)
-				.map(|(_, binding)| {
-					let tier = match self.entry(binding) {
-						Entry::Constant => Tier::Value,
-						Entry::Unmarked | Entry::Type => Tier::Type,
-					};
-					(tier, binding.name.inner)
-				})
+				.map(|(_, binding)| binding.name.inner)
 				.collect(),
 		}))
 	}
@@ -1127,13 +1111,7 @@ impl Cursor<'_> {
 			entry,
 			written: (list.iter().enumerate())
 				.filter(|&(index, _)| Some(index) != at)
-				.map(|(_, binding)| {
-					let tier = match self.entry(binding) {
-						Entry::Constant => Tier::Value,
-						Entry::Unmarked | Entry::Type => Tier::Type,
-					};
-					(tier, binding.name.inner)
-				})
+				.map(|(_, binding)| binding.name.inner)
 				.collect(),
 		}))
 	}

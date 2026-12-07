@@ -16,6 +16,7 @@
 //! final unless it had an unknown part.
 
 use codespan_reporting::diagnostic::{Diagnostic, Label};
+use smallvec::{SmallVec, smallvec};
 use string_interner::symbol::SymbolU32;
 
 use super::members::Expected;
@@ -43,7 +44,7 @@ use crate::vfs::FileId;
 /// it has learned them.
 pub(super) struct Callee {
 	pub(super) function: FunctionIdx,
-	pub(super) type_args: Box<[TypeIndex]>,
+	pub(super) type_args: SmallVec<[TypeIndex; 4]>,
 	pub(super) proven: usize,
 }
 
@@ -68,9 +69,7 @@ impl Callee {
 		mut proven: usize,
 	) -> Self {
 		let frame = sema.functions[usize::from(function)].generic_params;
-		let mut type_args =
-			vec![TypeIndex::INFER; sema.generic_frames.generic_count(frame)]
-				.into_boxed_slice();
+		let mut type_args = smallvec![TypeIndex::INFER; sema.generic_frames.generic_count(frame)];
 		if leading.is_empty() {
 			let pkg_frame = sema.generic_frames.package_frame(frame);
 			if pkg_frame != GenericFrameIdx::ROOT {
@@ -195,56 +194,40 @@ impl CallTarget {
 }
 
 impl Semantics {
-	/// What `Self(..)` calls in an impl for `target`: the struct's
-	/// constructor, as `impl_self_struct` reads it.
-	fn self_constructor(
-		&self,
-		target: Option<TypeIndex>,
-	) -> Option<CallTarget> {
-		match *self.types.resolve(target?) {
-			Type::Struct { struct_index, .. } => {
-				Some(CallTarget::struct_constructor(self, struct_index))
-			}
-			_ => None,
-		}
-	}
-
 	/// The names a call by name of `callee` can give, with what each names,
 	/// in its parameters' order after the first `given` (a method call's
 	/// receiver, which its object gives and no name can), as the checker
 	/// matches them (`CallTarget::param_names`): a function's own, or a
-	/// struct's fields (named, or `Self` in an impl for it). Nothing for a
-	/// target with a name the parser reported missing, or for a callee that
-	/// is no function or struct.
+	/// struct's fields (named directly, through `Self`, or through an alias).
+	/// Nothing for a target with a name the parser reported missing, or for a
+	/// callee that is no function or struct.
 	pub fn argument_names(
 		&self,
 		callee: Definition,
 		given: usize,
 	) -> Vec<(SymbolU32, Definition)> {
 		let target = match callee {
-			Definition::Item(loc) => match self.declaration_kind(loc) {
-				DeclKind::Function(function) => {
-					Some(CallTarget::function(self, function))
-				}
-				DeclKind::Struct(struct_index) => {
+			Definition::Item(loc)
+				if matches!(
+					self.declaration_kind(loc),
+					DeclKind::Function(_)
+				) =>
+			{
+				let DeclKind::Function(function) = self.declaration_kind(loc)
+				else {
+					unreachable!()
+				};
+				Some(CallTarget::function(self, function))
+			}
+			Definition::Member(
+				MemberKind::Function(function) | MemberKind::Method(function),
+			) => Some(CallTarget::function(self, function)),
+			_ => match self.field_owner_of(callee) {
+				Some(crate::tir::decls::FieldOwner::Struct(struct_index)) => {
 					Some(CallTarget::struct_constructor(self, struct_index))
 				}
 				_ => None,
 			},
-			Definition::Member(
-				MemberKind::Function(function) | MemberKind::Method(function),
-			) => Some(CallTarget::function(self, function)),
-			Definition::InherentImplTarget(index) => self.self_constructor(
-				self.inherent_impls[usize::from(index)]
-					.as_ref()
-					.map(|header| header.target.inner),
-			),
-			Definition::TraitImplTarget(index) => self.self_constructor(
-				self.trait_impls[usize::from(index)]
-					.as_ref()
-					.map(|header| header.target.inner),
-			),
-			_ => None,
 		};
 		let Some(target) = target else {
 			return Vec::new();
@@ -397,8 +380,14 @@ impl BodyBuilder<'_, '_> {
 			&mut type_args,
 		);
 		let target = CallTarget::function(self.sema, function);
-		let args = self.use_args(&target, segment, &type_args, &[]);
-		self.check_use_bounds(&target, proven, segment, args);
+		let args = self.use_args(
+			&target,
+			segment.ident.span,
+			segment.type_args,
+			&type_args,
+			&[],
+		);
+		self.check_use_bounds(&target, proven, segment.ident.span, args);
 		let ty = self.sema.types.intern_function(function, &type_args);
 		let ty = self.sema.types.collapse_error(ty);
 		let kind = ExprKind::Function {
@@ -492,8 +481,14 @@ impl BodyBuilder<'_, '_> {
 		// Held to its parameter with the rest, which may have shared it.
 		let receiver = receiver.map(|_| given[0].value);
 		// One stored list for the bound checks and the node.
-		let use_args = self.use_args(&target, segment, &type_args, &given);
-		self.check_use_bounds(&target, proven, segment, use_args);
+		let use_args = self.use_args(
+			&target,
+			segment.ident.span,
+			segment.type_args,
+			&type_args,
+			&given,
+		);
+		self.check_use_bounds(&target, proven, segment.ident.span, use_args);
 		let skipped = usize::from(receiver.is_some());
 		let args = self.arguments_value(
 			&target,

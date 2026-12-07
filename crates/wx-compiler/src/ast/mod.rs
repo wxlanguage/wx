@@ -939,15 +939,16 @@ pub enum ImplItem {
 		value: ExprId,
 		attributes: List<Attribute>,
 	},
+	/// A trait impl's value for an associated type, or an inherent impl's
+	/// alias.
 	AssocType {
-		/// Always an error to have set — an associated type is only legal in
-		/// a trait impl, where visibility comes from the trait. Recorded
-		/// anyway so the qualifier can be reported and round-tripped:
-		/// dropping it here made the formatter delete `pub` from the source.
+		/// An inherent alias's visibility. In a trait impl visibility comes
+		/// from the trait, so it is reported there, and kept so the formatter
+		/// round-trips it.
 		pub_at: Option<TextOffset>,
 		name: Spanned<SymbolU32>,
-		/// Parsed as on a type alias and reported: the trait declares what the
-		/// associated type satisfies.
+		/// An inherent alias's claim, as on a type alias. Reported in a trait
+		/// impl: the trait declares what the associated type satisfies.
 		bounds: Option<BoundId>,
 		ty: TypeId,
 		attributes: List<Attribute>,

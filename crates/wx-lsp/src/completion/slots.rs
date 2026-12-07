@@ -9,7 +9,7 @@ use tower_lsp_server::ls_types::{CompletionItem, CompletionItemLabelDetails};
 use wx_compiler::diagnostics::SourceSpan;
 use wx_compiler::symbols::Keyword;
 use wx_compiler::tir::{
-	BodyOwner, DeclKind, Definition, MemberKind, Tier, TypeFormatter, TypeIndex,
+	BodyOwner, DeclKind, Definition, MemberKind, TypeFormatter, TypeIndex,
 };
 
 use super::{
@@ -136,10 +136,20 @@ pub(super) fn complete(
 			let Definition::Item(bound) = reference.definition() else {
 				return None;
 			};
-			let bindings = snapshot.sema.binding_names(bound, entry.tiers());
+			let bindings = snapshot.sema.binding_names(bound);
 			let items = (bindings.into_iter())
 				.filter(|binding| {
-					!written.contains(&(binding.member.tier(), binding.name))
+					let allowed = match entry {
+						Entry::Unmarked => true,
+						Entry::Type => matches!(
+							binding.member,
+							MemberKind::AssociatedType(_)
+						),
+						Entry::Constant => {
+							matches!(binding.member, MemberKind::Constant(_))
+						}
+					};
+					allowed && !written.contains(&binding.name)
 				})
 				.enumerate()
 				.map(|(at, binding)| {
@@ -200,14 +210,13 @@ pub(super) fn complete(
 						snapshot.sema.declaration_kind(param.loc),
 						DeclKind::PackageConst(_)
 					);
-					let tier = if is_const { Tier::Value } else { Tier::Type };
 					let allowed = match entry {
 						Entry::Unmarked => true,
 						Entry::Type => !is_const,
 						Entry::Constant => is_const,
 					};
 					let name = snapshot.sema.decls.item(param.loc).name.inner;
-					(allowed && !written.contains(&(tier, name)))
+					(allowed && !written.contains(&name))
 						.then_some((name, param.loc, is_const))
 				})
 				.enumerate()

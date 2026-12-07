@@ -18,7 +18,7 @@ use smallvec::SmallVec;
 use super::clauses::{AssumptionEnvIdx, PublishedClauses, SourceClauseId};
 use string_interner::symbol::SymbolU32;
 
-use super::decls::{BindingKey, DeclKind, Declarations, Tier, TraitIdx};
+use super::decls::{DeclKind, Declarations, TraitIdx};
 use super::eval::const_param_bits;
 use super::impls::ImplTarget;
 use super::literals::{
@@ -167,13 +167,7 @@ impl Semantics {
 				self.generic_frames.param_kind(params_frame, index),
 				written,
 			) {
-				// A bare constant parameter (`Buf<N>`) is written as a type.
-				(ParamKind::Type, ast::GenericArgument::Type(_))
-					if self
-						.generic_frames
-						.const_param_type(&self.types, *arg)
-						.is_some() =>
-				{
+				(ParamKind::Type, _) if self.is_constant_type(*arg) => {
 					self.diagnostics.push(report_argument_kind(
 						strings,
 						site,
@@ -184,11 +178,24 @@ impl Semantics {
 					false
 				}
 				(ParamKind::Type, ast::GenericArgument::Type(_)) => true,
+				(ParamKind::Type, ast::GenericArgument::Const(_)) => {
+					self.diagnostics.push(report_argument_kind(
+						strings,
+						site,
+						param,
+						"a type",
+						"a constant",
+					));
+					false
+				}
+				// `_` leaves either kind to be inferred.
+				(ParamKind::Const { .. }, ast::GenericArgument::Type(ty))
+					if matches!(ast.ty(ty), ast::TypeExpression::Infer) =>
+				{
+					true
+				}
 				(ParamKind::Const { ty }, ast::GenericArgument::Type(_))
-					if self
-						.generic_frames
-						.const_param_type(&self.types, *arg)
-						.is_some() =>
+					if self.is_constant_type(*arg) =>
 				{
 					if ty != TypeIndex::ERROR {
 						obligations.push(TypeObligation::ConstantType {
@@ -200,35 +207,14 @@ impl Semantics {
 					}
 					true
 				}
-				// `_` leaves either kind to be inferred.
-				(ParamKind::Const { .. }, ast::GenericArgument::Type(ty))
-					if matches!(ast.ty(ty), ast::TypeExpression::Infer) =>
-				{
-					true
-				}
-				(ParamKind::Type, ast::GenericArgument::Const(_)) => {
+				(ParamKind::Const { .. }, ast::GenericArgument::Type(_)) => {
 					self.diagnostics.push(report_argument_kind(
 						strings,
 						site,
 						param,
-						"a type",
 						"a constant",
+						"a type",
 					));
-					false
-				}
-				(ParamKind::Const { .. }, ast::GenericArgument::Type(_)) => {
-					self.diagnostics.push(
-						report_argument_kind(
-							strings,
-							site,
-							param,
-							"a constant",
-							"a type",
-						)
-						.with_note(
-							"a constant named by a path is written `const NAME`",
-						),
-					);
 					false
 				}
 				(
@@ -782,20 +768,17 @@ impl Semantics {
 		strings: &StringInterner,
 		assumption_context: AssumptionEnvIdx,
 		projection: TypeIndex,
-		key: BindingKey,
+		name: SymbolU32,
+		noun: &'static str,
 		reference: SourceSpan,
 	) -> Result<(), SolverError> {
-		let noun = match key.tier {
-			Tier::Type => "associated type",
-			Tier::Value => "associated constant",
-		};
 		let ident = Spanned {
-			inner: key.symbol,
+			inner: name,
 			span: reference.span,
 		};
 		let declared_anywhere = (0..self.decls.traits.len()).any(|index| {
 			self.decls
-				.declared_trait_member(TraitIdx::new(index as u32), key)
+				.declared_trait_member(TraitIdx::new(index as u32), name)
 				.is_some()
 		});
 		let normalized = match self.normalize(
@@ -834,13 +817,13 @@ impl Semantics {
 						|&impl_index| {
 							self.decls.inherent_impls[usize::from(impl_index)]
 								.bindings
-								.contains_key(&key)
+								.contains_key(&name)
 						},
 					);
 				for trait_index in self.trait_candidates(target) {
 					if self
 						.decls
-						.declared_trait_member(trait_index, key)
+						.declared_trait_member(trait_index, name)
 						.is_some()
 					{
 						traits.push(trait_index);
@@ -862,7 +845,7 @@ impl Semantics {
 				match Semantics::select_declared_member(
 					&self.decls,
 					declared,
-					key,
+					name,
 				) {
 					MemberLookup::Found(member) => {
 						traits.extend(
@@ -888,7 +871,7 @@ impl Semantics {
 			));
 			return Err(SolverError::Poisoned);
 		}
-		let name = strings.resolve(key.symbol).unwrap();
+		let name = strings.resolve(name).unwrap();
 		let formatter = self.type_formatter_in(strings, assumption_context);
 		let receiver = formatter.display_type(projection);
 		let value = formatter.display_type(normalized);
@@ -1034,7 +1017,10 @@ pub(super) enum TypeArgsNotAllowedOn<'a> {
 	GenericParam {
 		owner: GenericFrameOwner,
 		name: &'a Spanned<SymbolU32>,
+		kind: ParamKind,
 	},
+	/// A local variable or value parameter in a body.
+	Local(SourceSpan),
 }
 
 /// Type arguments on a name that never takes any, as opposed to a wrong
@@ -1051,14 +1037,17 @@ pub(super) fn report_type_args_not_allowed(
 		TypeArgsNotAllowedOn::Declaration(kind) => {
 			(kind.noun(), kind.declared_at(decls))
 		}
-		TypeArgsNotAllowedOn::GenericParam { owner, name } => (
+		TypeArgsNotAllowedOn::GenericParam { owner, name, kind } => (
 			if name.inner == Keyword::SelfPascal.symbol() {
 				"self type"
+			} else if matches!(kind, ParamKind::Const { .. }) {
+				"constant parameter"
 			} else {
 				"type parameter"
 			},
 			Some(SourceSpan::new(owner.file_id(decls), name.span)),
 		),
+		TypeArgsNotAllowedOn::Local(span) => ("local", Some(span)),
 	};
 	let name = strings.resolve(segment.ident.inner).unwrap();
 	let mut labels = vec![
@@ -1189,7 +1178,7 @@ mod tests {
 	use crate::ast::{self, Spanned};
 	use crate::diagnostics::TextOffset;
 	use crate::diagnostics::TextSpan;
-	use crate::tir::decls::{DeclKind, Tier};
+	use crate::tir::decls::DeclKind;
 	use crate::tir::paths::PathResolver;
 	use crate::tir::resolutions::NameResolutions;
 	use crate::tir::signatures::tests::source_graph;
@@ -1210,9 +1199,9 @@ mod tests {
 			Self { strings, sema }
 		}
 
-		/// Resolves `path` (`::`-separated) as a `tier`-tier path from the
-		/// root namespace, the same mechanism a written bound or type uses.
-		fn resolve(&self, tier: Tier, path: &str) -> DeclKind {
+		/// Resolves `path` (`::`-separated) from the root namespace, the same
+		/// mechanism a written bound or type uses.
+		fn resolve(&self, path: &str) -> DeclKind {
 			let root = self
 				.sema
 				.decls
@@ -1240,7 +1229,7 @@ mod tests {
 				&self.sema.decls,
 				&[],
 			)
-			.resolve_path(file_id, root, &segments, tier)
+			.resolve_path(file_id, root, &segments)
 			.loc()
 			.unwrap_or_else(|| {
 				panic!("expected `{path}` to resolve: {diagnostics:?}")
@@ -1249,8 +1238,7 @@ mod tests {
 		}
 
 		fn trait_index(&self, path: &str) -> TraitIdx {
-			let DeclKind::Trait(trait_index) = self.resolve(Tier::Type, path)
-			else {
+			let DeclKind::Trait(trait_index) = self.resolve(path) else {
 				panic!("expected `{path}` to be a trait");
 			};
 			trait_index
@@ -1259,9 +1247,7 @@ mod tests {
 		/// The compiler-generated backing trait of the typeset `path`: what
 		/// a `T: <path>` bound naming it resolves to.
 		fn typeset_trait_index(&self, path: &str) -> TraitIdx {
-			let DeclKind::TypeSet(typeset_index) =
-				self.resolve(Tier::Type, path)
-			else {
+			let DeclKind::TypeSet(typeset_index) = self.resolve(path) else {
 				panic!("expected `{path}` to be a typeset");
 			};
 			self.sema.decls.typesets[usize::from(typeset_index)].trait_index
@@ -1269,8 +1255,7 @@ mod tests {
 
 		/// The type of the non-generic struct `path`.
 		fn struct_type(&mut self, path: &str) -> TypeIndex {
-			let DeclKind::Struct(struct_index) = self.resolve(Tier::Type, path)
-			else {
+			let DeclKind::Struct(struct_index) = self.resolve(path) else {
 				panic!("expected `{path}` to be a struct");
 			};
 			self.sema.types.intern_struct(struct_index, &[])
@@ -1285,7 +1270,7 @@ mod tests {
 			param_index: u32,
 		) -> (TypeIndex, AssumptionEnvIdx) {
 			let DeclKind::Function(function_index) =
-				self.resolve(Tier::Value, function_path)
+				self.resolve(function_path)
 			else {
 				panic!("expected `{function_path}` to be a function");
 			};

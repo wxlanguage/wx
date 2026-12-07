@@ -8,8 +8,8 @@ use tower_lsp_server::ls_types::{
 	CompletionItem, CompletionItemLabelDetails, InsertTextFormat,
 };
 use wx_compiler::tir::{
-	DeclKind, Definition, MemberKind, MemberOwner, NameUse, TargetKind,
-	TypeIndex,
+	DeclKind, Definition, FieldOwner, MemberKind, MemberOwner, NameUse,
+	TargetKind, TypeIndex,
 };
 
 use super::{
@@ -265,11 +265,21 @@ pub(super) fn arguments(
 			DeclKind::Function(function) => {
 				Some(decls.functions[usize::from(function)].params.len())
 			}
-			DeclKind::Struct(index) => {
-				Some(decls.structs[usize::from(index)].fields.len())
-			}
-			_ => None,
+			_ => match snapshot.sema.field_owner_of(definition) {
+				Some(FieldOwner::Struct(index)) => {
+					Some(decls.structs[usize::from(index)].fields.len())
+				}
+				_ => None,
+			},
 		},
+		Definition::Member(MemberKind::AssociatedType(_)) => {
+			match snapshot.sema.field_owner_of(definition) {
+				Some(FieldOwner::Struct(index)) => {
+					Some(decls.structs[usize::from(index)].fields.len())
+				}
+				_ => None,
+			}
+		}
 		_ => None,
 	}
 }

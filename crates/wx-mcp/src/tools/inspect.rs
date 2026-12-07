@@ -146,11 +146,10 @@ pub(crate) fn inspect(
 }
 
 /// Which of the roles one written name plays is the one it means there:
-/// the value, then the type, then the label.
+/// the resolved name, then the label.
 fn priority(site: Site) -> u8 {
 	match site {
-		Site::Value(_) => 2,
-		Site::Type(_) => 1,
+		Site::Name(_) => 1,
 		Site::Label(_) => 0,
 	}
 }

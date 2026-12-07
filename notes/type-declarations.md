@@ -3,7 +3,10 @@
 Status: designed 2026-11-29. Steps 1–3 implemented; steps 1 and 2 together,
 as one index needs one signature table. Lands before stage 4 of
 `package-instantiation.md`, and gives `inherent-associated-types.md` its
-storage.
+storage. Step 4, lazy free and inherent aliases, is not scheduled
+(2026-12-06, see "Steps"): free and inherent aliases are expanded where
+written, so only a trait's declaration is interned as `Type::Alias`, and
+"Every alias is interned" below describes a form not adopted.
 
 ## The problem
 
@@ -141,6 +144,7 @@ pub struct AliasSignature {
 |---|---|---|---|
 | `Trait` | assumptions on the projection | published | default, if any |
 | `Free` | a claim, proven at the declaration | `NONE` | always |
+| `InherentImpl` | a claim, proven at the declaration in the impl's scope | `NONE` | always |
 | `TraitImpl` | none (E2120) | `NONE` | always |
 
 - A claim needs no published form: the value is a witness, so it is proven
@@ -180,8 +184,8 @@ is `None` until its query reaches it.
    `DeclKind::Const` and `DeclKind::EnumVariant` share `ConstIdx`: import
    resolution and diagnostics read a row's kind before the declaration
    tables exist, and the roles differ there (a free alias is a pattern
-   path's prefix, its noun is "type alias"). An inherent impl's associated
-   type still reports, until its plan lands.
+   path's prefix, its noun is "type alias"). An inherent impl's alias is a
+   row with `owner: InherentImpl` and the `AssocType` role.
 2. **Signatures** (done). One `Semantics::aliases` table of
    `Option<AliasSignature>`, read through `Semantics::alias`, and one
    `SignatureQuery::Alias`.
@@ -191,14 +195,18 @@ is `None` until its query reaches it.
    `intern_projection` builds one; `Declarations::alias_trait` gives the
    trait from the declaration's owner, so no projection stores it. Trait
    declarations only, so behavior is unchanged.
-4. **Lazy free and inherent aliases.** Type path resolution interns
-   `Type::Alias` instead of substituting the value; normalization reduces
-   it from its signature. Work through "What lazy aliases must keep", then
-   evaluate expanding where written.
-5. **Tooling.** Hover, completion and the MCP server print an interned
-   free or inherent alias by its name.
-6. **Inherent associated types** then follow their own plan with
-   `owner: InherentImpl`; update its "Decisions" 1 (storage).
+4. **Lazy free and inherent aliases: not scheduled** (decided 2026-12-06).
+   Interning `Type::Alias` for a free or inherent alias would only keep its
+   name in diagnostics and hover ("expected `Bytes`"). It makes no program
+   valid that expansion rejects: neither owner needs the assumption env to
+   reduce. It costs the audit in "What lazy aliases must keep", a
+   normalization on every comparison of an alias, and a rule for printing a
+   private alias in another package's messages. Expansion happens at one
+   place, resolution, so adopting it later replaces only that substitution.
+5. **Tooling** for interned free or inherent aliases: with step 4.
+6. **Inherent associated types** follow their own plan
+   (`inherent-associated-types.md`), stored as `AliasDecl` with
+   `owner: InherentImpl` and expanded where written, as free aliases are.
 
 Each step keeps the tests passing.
 

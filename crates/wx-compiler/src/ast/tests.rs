@@ -3366,33 +3366,32 @@ fn a_constant_parameter_is_marked_and_typed() {
 }
 
 #[test]
-fn a_type_argument_is_a_constant_when_it_is_a_literal_or_marked() {
+fn a_type_argument_is_a_constant_only_when_it_is_a_literal() {
 	let case = TestCase::new(indoc! {"
         func f() {
-            g::<u32, 5, -1, const True, 'a', const SIZE, const T::N, _>();
+            g::<u32, 5, -1, True, 'a', SIZE, T::N, _>();
         }
     "});
 	case.diagnostics().assert_none();
 	assert_eq!(
 		call_type_args(&case, 0),
 		[
-			"type", "literal", "literal", "True", "literal", "SIZE", "T::N",
+			"type", "literal", "literal", "type", "literal", "type", "type",
 			"type"
 		]
 	);
 }
 
 #[test]
-fn a_const_marker_on_a_literal_or_an_inferred_argument_is_accepted() {
-	let case = TestCase::new("func f() { g::<const 5, const _>(); }");
-	case.diagnostics().assert_none();
-	assert_eq!(call_type_args(&case, 0), ["literal", "type"]);
+fn a_const_marker_on_a_type_argument_is_rejected() {
+	let case = TestCase::new("func f() { g::<const 5, const SIZE>(); }");
+	case.diagnostics()
+		.assert_error(DiagnosticCode::ReservedIdentifier);
 }
 
 #[test]
 fn a_type_path_takes_constant_arguments() {
-	let case =
-		TestCase::new("func f<const N: u32>(b: Buffer<u8, const N, 4>) {}");
+	let case = TestCase::new("func f<const N: u32>(b: Buffer<u8, N, 4>) {}");
 	case.diagnostics().assert_none();
 	let TypeExpression::Path(segments) = case.ast.ty(case
 		.ast
@@ -3407,9 +3406,9 @@ fn a_type_path_takes_constant_arguments() {
 		case.ast.list(segments[0].type_args),
 		&[
 			GenericArgument::Type(_),
-			GenericArgument::Const(path),
+			GenericArgument::Type(path),
 			GenericArgument::Const(literal),
-		] if matches!(case.ast.constant(path), ConstArgument::Path(_))
+		] if matches!(case.ast.ty(path), TypeExpression::Path(_))
 			&& matches!(
 				case.ast.constant(literal),
 				ConstArgument::Literal(Literal::Int(4))
@@ -3445,10 +3444,11 @@ fn an_array_length_is_a_literal_or_a_path() {
 	};
 	assert!(matches!(case.ast.constant(count), ConstArgument::Path(_)));
 
-	// Only a constant can be a length, so `const` says nothing; and a
+	// Only a constant can be a length, so a `const` marker is rejected; and a
 	// computation is not one.
 	let case = TestCase::new("func f(a: heap::&[u8; const N]) {}");
-	case.diagnostics().assert_none();
+	case.diagnostics()
+		.assert_error(DiagnosticCode::ReservedIdentifier);
 	let case = TestCase::new("func f(a: heap::&[u8; N + 1]) {}");
 	case.diagnostics()
 		.assert_error(DiagnosticCode::UnexpectedToken);
@@ -3460,7 +3460,7 @@ fn a_constant_path_may_start_from_a_bracketed_type() {
         func f(
             a: heap::&[u8; <T as Array>::SIZE],
             b: heap::&[u8; <heap::&[u8; 4]>::SIZE],
-            c: Buffer<const <<T as Tr>::Item as Array>::SIZE>,
+            c: Buffer<<<T as Tr>::Item as Array>::SIZE>,
         ) {
             local d = [0; <T as Array>::SIZE];
         }
@@ -3486,10 +3486,10 @@ fn a_constant_path_may_start_from_a_bracketed_type() {
 	};
 	assert!(matches!(
 		case.ast.list(case.ast.list(segments)[0].type_args),
-		&[GenericArgument::Const(constant)]
+		&[GenericArgument::Type(ty)]
 			if matches!(
-				case.ast.constant(constant),
-				ConstArgument::QualifiedPath { .. }
+				case.ast.ty(ty),
+				TypeExpression::QualifiedPath { .. }
 			)
 	));
 	let Expression::ArrayRepeat { count, .. } =
@@ -3505,9 +3505,7 @@ fn a_constant_path_may_start_from_a_bracketed_type() {
 
 #[test]
 fn an_array_length_can_be_left_to_its_context() {
-	let case = TestCase::new(
-		"func f() { local a: heap::&[u8; _] = [0; _]; local b = [0; const _]; }",
-	);
+	let case = TestCase::new("func f() { local a: heap::&[u8; _] = [0; _]; }");
 	case.diagnostics().assert_none();
 	let Entry::Statement(Statement::LocalDefinition { ty: Some(ty), .. }) =
 		case.function_block(0)[0]
@@ -3520,14 +3518,16 @@ fn an_array_length_can_be_left_to_its_context() {
 		panic!("expected an array type")
 	};
 	assert!(matches!(case.ast.constant(length), ConstArgument::Infer));
-	for at in [0, 1] {
-		let Expression::ArrayRepeat { count, .. } =
-			case.local_definition_value(&case.function_block(0), at)
-		else {
-			panic!("expected an array repeat")
-		};
-		assert!(matches!(case.ast.constant(count), ConstArgument::Infer));
-	}
+	let Expression::ArrayRepeat { count, .. } =
+		case.local_definition_value(&case.function_block(0), 0)
+	else {
+		panic!("expected an array repeat")
+	};
+	assert!(matches!(case.ast.constant(count), ConstArgument::Infer));
+
+	let case = TestCase::new("func f() { local b = [0; const _]; }");
+	case.diagnostics()
+		.assert_error(DiagnosticCode::ReservedIdentifier);
 }
 
 #[test]
@@ -5382,6 +5382,54 @@ fn a_use_path_continues_through_super() {
 	let case = TestCase::new("use super::super::a;");
 	case.diagnostics().assert_none();
 	assert_eq!(case.tree(), "(use super::super::a)\n");
+}
+
+#[test]
+fn self_path_root_is_rejected_and_recovered_as_mod() {
+	for (source, expected_tree) in [
+		("use self::a::b;", Some("(use mod::a::b)\n")),
+		("use self::{a, b};", Some("(use (group mod a b))\n")),
+		("use self::*;", Some("(use mod::*)\n")),
+		("func f(x: self::P) {}", None),
+		("func f(p: P) { local self::P(x) = p; }", None),
+		("func f() { self::a::b(); }", None),
+		("impl self::Tr for self::S {}", None),
+	] {
+		let case = TestCase::new(source);
+		let expected_count = source.matches("self::").count();
+		assert_eq!(case.diagnostics.len(), expected_count, "{source}");
+		for diag in &case.diagnostics {
+			assert_eq!(
+				diag.code.as_deref(),
+				Some(DiagnosticCode::ReservedIdentifier.code()),
+				"{source}: {diag:?}"
+			);
+			assert!(
+				diag.notes.iter().any(|note| note.contains("use `mod`")),
+				"{source}: {diag:?}"
+			);
+		}
+		if let Some(expected_tree) = expected_tree {
+			assert_eq!(case.tree(), expected_tree, "{source}");
+		}
+	}
+
+	// Bare `self` without `::` in type / use positions is a plain reserved
+	// keyword (not recovered to `mod`); in expressions `self` and `self::<T>`
+	// parse without the path-root error.
+	for source in ["func f(x: self) {}", "use self;", "use a::{self, b};"] {
+		let case = TestCase::new(source);
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::ReservedIdentifier]);
+		assert!(case.diagnostics[0].notes.is_empty(), "{source}");
+	}
+	for source in [
+		"func f(self: Self) { self; }",
+		"func f(self: Self) { self::<u32>; }",
+	] {
+		let case = TestCase::new(source);
+		case.diagnostics().assert_none();
+	}
 }
 
 #[test]

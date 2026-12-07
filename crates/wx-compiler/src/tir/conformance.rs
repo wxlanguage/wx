@@ -33,9 +33,8 @@ use super::clauses::{
 	TraitClause,
 };
 use super::decls::{
-	AstNodeRef, BindingKey, ConstIdx, DeclKind, FieldIdx, FieldOwner,
-	FunctionIdx, MemberIdx, MemberKind, SignatureQuery, Tier, TraitIdx,
-	TraitImplIdx,
+	AstNodeRef, ConstIdx, DeclKind, FieldIdx, FieldOwner, FunctionIdx,
+	MemberIdx, MemberKind, SignatureQuery, TraitIdx, TraitImplIdx,
 };
 use super::impls::ImplTarget;
 use super::members::TraitMemberSelection;
@@ -765,7 +764,7 @@ impl Semantics {
 						.last()
 						.expect("a path is never empty");
 					let site =
-						Site::Type(SourceSpan::new(file_id, last.ident.span));
+						Site::Name(SourceSpan::new(file_id, last.ident.span));
 					let spells_its_arguments = self
 						.resolutions
 						.get(site)
@@ -1309,26 +1308,14 @@ impl<'ast> SemanticsBuilder<'ast> {
 			let member = impl_decl.members[index].kind;
 			let name = sema.decls.name(member);
 			// A second member of one name was reported as a duplicate.
-			if impl_decl
-				.bindings
-				.get(&BindingKey::new(member.tier(), name.inner))
+			if impl_decl.bindings.get(&name.inner)
 				!= Some(&MemberIdx::new(index as u32))
 			{
 				continue;
 			}
 			let at_member = SourceSpan::new(impl_file, name.span);
-			let other_tier = match member.tier() {
-				Tier::Type => Tier::Value,
-				Tier::Value => Tier::Type,
-			};
 			let trait_decl = &sema.decls.traits[usize::from(trait_index)];
-			let Some(declaration_index) =
-				[member.tier(), other_tier].into_iter().find_map(|tier| {
-					trait_decl
-						.bindings
-						.get(&BindingKey::new(tier, name.inner))
-						.copied()
-				})
+			let Some(&declaration_index) = trait_decl.bindings.get(&name.inner)
 			else {
 				sema.report_not_a_member(
 					self.strings,

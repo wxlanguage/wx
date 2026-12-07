@@ -16,17 +16,16 @@ use crate::{
 };
 
 use super::decls::{
-	Binding, BindingKey, BindingLookup, BindingTarget, DeclKind, Declarations,
+	Binding, BindingLookup, BindingTarget, DeclKind, Declarations,
 	DuplicateDefinitionDiagnostic, GlobCandidate, GlobImport, ItemLoc,
 	Namespace, NamespaceDeclarations, Namespaces, NotFoundReason,
-	PackageChainIdx, Scope, Tier, UseItemDecl, UseItemIndex, UseItemKind,
+	PackageChainIdx, Scope, UseItemDecl, UseItemIndex, UseItemKind,
 	UsePathIndex, UsePathSegment, Visibility,
 };
 use super::paths::explain_not_found;
 use super::resolutions::{NameResolutions, Reference, Site};
 
-/// Outcome of looking up one `BindingKey` slot for a `use` leaf's target
-/// name. Kept distinct from a plain `Option<ItemLoc>` so the caller can
+/// Outcome of looking up a `use` leaf's target name. Kept distinct from a plain `Option<ItemLoc>` so the caller can
 /// tell "nothing by this name here" apart from "something's here, but not
 /// visible" — resolution proceeds either way (both carry the `ItemLoc`),
 /// but only `Absent` means there's truly nothing to install.
@@ -34,7 +33,7 @@ use super::resolutions::{NameResolutions, Reference, Site};
 enum ImportSlot {
 	Accessible(ItemLoc, Visibility, PackageChainIdx),
 	Inaccessible(ItemLoc, Visibility, PackageChainIdx),
-	/// No binding for this key at all — genuinely nothing by this name;
+	/// No binding of this name at all — genuinely nothing by this name;
 	/// `NotFoundReason` says why.
 	Absent(NotFoundReason),
 	/// A binding exists, but it's an `Error`-recovery placeholder from an
@@ -51,14 +50,17 @@ impl ImportSlot {
 	/// the new binding's visibility (see [`Visibility::cap`]), so a `pub
 	/// use` can't escalate a private item's reach. `None` when there's
 	/// nothing to install at all; a poisoned slot installs an error, so its
-	/// uses stay silent.
+	/// uses stay silent. An `Inaccessible` slot must be reported and recovered
+	/// before calling this.
 	fn resolved(self) -> Option<(BindingTarget, Visibility, PackageChainIdx)> {
 		match self {
 			Self::Accessible(key, visibility, chain) => {
 				Some((BindingTarget::Accessible(key), visibility, chain))
 			}
-			Self::Inaccessible(key, visibility, chain) => {
-				Some((BindingTarget::Inaccessible(key), visibility, chain))
+			Self::Inaccessible(..) => {
+				unreachable!(
+					"inaccessible import leaves are recovered before installation"
+				)
 			}
 			Self::Poisoned => Some((
 				BindingTarget::Error,
@@ -92,8 +94,6 @@ pub(super) struct UnresolvedImport {
 	prefix: Option<UsePathIndex>,
 	name: SymbolU32,
 	span: SourceSpan,
-	/// The tier `reason` was found in.
-	tier: Tier,
 	reason: NotFoundReason,
 }
 
@@ -226,38 +226,38 @@ impl<'r> ImportResolver<'r> {
 		resolver.unresolved_imports
 	}
 
-	/// What `key` binds for `accessor` in `target`, or, for a path's first
+	/// What `name` binds for `accessor` in `target`, or, for a path's first
 	/// segment (`None`), unqualified: in `accessor` itself, else in the core
 	/// prelude. Each scope read is settled first.
 	fn lookup(
 		&mut self,
 		accessor: Scope,
 		target: Option<Namespace>,
-		key: BindingKey,
+		name: SymbolU32,
 		current: UseItemIndex,
 	) -> BindingLookup {
 		match target {
 			Some(target) => {
 				if let Some(scope) = self.namespaces.as_scope(target) {
-					self.settle(scope, key.symbol, current);
+					self.settle(scope, name, current);
 				}
 				self.namespaces.lookup_interning(
 					self.use_items,
 					accessor,
 					target,
-					key,
+					name,
 				)
 			}
 			None => {
 				let prelude = self
 					.namespaces
 					.package_scope(self.namespaces.core_package());
-				self.settle(accessor, key.symbol, current);
-				self.settle(prelude, key.symbol, current);
+				self.settle(accessor, name, current);
+				self.settle(prelude, name, current);
 				self.namespaces.lookup_unqualified_interning(
 					self.use_items,
 					accessor,
-					key,
+					name,
 				)
 			}
 		}
@@ -281,7 +281,7 @@ impl<'r> ImportResolver<'r> {
 	fn settle(&mut self, scope: Scope, name: SymbolU32, current: UseItemIndex) {
 		// A glob may bring in any name, so every one in `scope` is resolved,
 		// but one already being resolved is left to finish: its path is what
-		// asks (`pub use self::b::*;`), and a cycle through globs is
+		// asks (`pub use mod::b::*;`), and a cycle through globs is
 		// `compute_glob_import`'s to report.
 		if let Some(globs) = self.pending_glob_targets.get(&scope) {
 			for &glob in globs {
@@ -305,11 +305,12 @@ impl<'r> ImportResolver<'r> {
 				self.item_state[usize::from(candidate)],
 				ResolveStatus::Resolving
 			) {
-				let bindings = &self.namespaces.symbols(scope.into()).bindings;
-				let defined = [BindingKey::ty(name), BindingKey::value(name)]
-					.iter()
-					.filter_map(|key| bindings.get(key))
-					.any(|binding| {
+				let defined = self
+					.namespaces
+					.symbols(scope.into())
+					.bindings
+					.get(&name)
+					.is_some_and(|binding| {
 						!matches!(binding.target, BindingTarget::Error)
 					});
 				if defined {
@@ -323,49 +324,24 @@ impl<'r> ImportResolver<'r> {
 	fn insert_binding(
 		&mut self,
 		scope: Scope,
-		key: BindingKey,
+		name: SymbolU32,
 		binding: Binding,
 		span: TextSpan,
 	) {
 		let namespace = Namespace::from(scope);
 		if self
 			.namespaces
-			.try_insert_binding(namespace, key, binding)
+			.try_insert_binding(namespace, name, binding)
 			.is_err()
 		{
-			self.report_duplicate(scope, key, span);
-		}
-	}
-
-	/// Binds a `use` leaf's local name in both tiers. The leaf is one
-	/// declaration, so a clash in either tier is reported once, the
-	/// value's first.
-	fn insert_type_and_value(
-		&mut self,
-		scope: Scope,
-		symbol: SymbolU32,
-		ty: Binding,
-		value: Binding,
-		span: TextSpan,
-	) {
-		let namespace = Namespace::from(scope);
-		let value_key = BindingKey::value(symbol);
-		let type_key = BindingKey::ty(symbol);
-		let value = self
-			.namespaces
-			.try_insert_binding(namespace, value_key, value);
-		let ty = self.namespaces.try_insert_binding(namespace, type_key, ty);
-		match (value, ty) {
-			(Err(_), _) => self.report_duplicate(scope, value_key, span),
-			(Ok(()), Err(_)) => self.report_duplicate(scope, type_key, span),
-			(Ok(()), Ok(())) => {}
+			self.report_duplicate(scope, name, span);
 		}
 	}
 
 	fn report_duplicate(
 		&mut self,
 		scope: Scope,
-		key: BindingKey,
+		name: SymbolU32,
 		span: TextSpan,
 	) {
 		let namespace = Namespace::from(scope);
@@ -373,7 +349,7 @@ impl<'r> ImportResolver<'r> {
 			.namespaces
 			.symbols(namespace)
 			.bindings
-			.get(&key)
+			.get(&name)
 			.expect(
 				"a rejected insertion must leave the existing binding in place",
 			)
@@ -381,7 +357,7 @@ impl<'r> ImportResolver<'r> {
 		self.diagnostics.push(
 			DuplicateDefinitionDiagnostic {
 				strings: self.strings,
-				key,
+				name,
 				definitions: (
 					collision_span,
 					SourceSpan::new(self.namespaces.file_id(namespace), span),
@@ -420,17 +396,15 @@ impl<'r> ImportResolver<'r> {
 						);
 						self.diagnostics.push(diagnostic);
 
-						let binding = Binding::import(
-							BindingTarget::Error,
-							visibility,
-							index,
-							PackageChainIdx::EMPTY,
-						);
-						self.insert_type_and_value(
+						self.insert_binding(
 							namespace,
 							local_name.inner,
-							binding.clone(),
-							binding,
+							Binding::import(
+								BindingTarget::Error,
+								visibility,
+								index,
+								PackageChainIdx::EMPTY,
+							),
 							local_name.span,
 						);
 					}
@@ -504,119 +478,74 @@ impl<'r> ImportResolver<'r> {
 			return;
 		}
 
-		let (mut type_decl, type_ambiguity) = self.resolve_member_decl(
+		let (mut decl, ambiguity) = self.resolve_member_decl(
 			namespace,
 			scope,
 			prefix_chain,
-			BindingKey::ty(name.inner),
+			name.inner,
 			name.span,
 			index,
 		);
-		let (mut value_decl, value_ambiguity) = self.resolve_member_decl(
-			namespace,
-			scope,
-			prefix_chain,
-			BindingKey::value(name.inner),
-			name.span,
-			index,
-		);
-		// Both tiers can name the same candidates (a function is a type and
-		// a value), but the leaf is one name: report its ambiguity once.
-		if let Some(diagnostic) = value_ambiguity.or(type_ambiguity) {
+		if let Some(diagnostic) = ambiguity {
 			self.diagnostics.push(diagnostic);
 		}
 
 		let local_name = alias.unwrap_or(name);
 		let declared_visibility = Visibility::from(item.pub_at);
 
-		// A leaf imports whatever it can. An inaccessible namespace next to an
-		// accessible one is installed `Inaccessible`, unreported: the type of
-		// `pub struct P(x: u32)` is importable though its constructor is not,
-		// and whoever uses the constructor reports it. With nothing accessible
-		// the `use` itself is the error, reported once, here, and installed
-		// `Accessible`: having been reported, there is nothing left to defer.
-		match (type_decl, value_decl) {
-			(ImportSlot::Accessible(..), _)
-			| (_, ImportSlot::Accessible(..)) => {}
-			(ImportSlot::Inaccessible(loc, _, _), _)
-			| (_, ImportSlot::Inaccessible(loc, _, _)) => {
-				let file_id = self.namespaces.file_id(namespace.into());
-				let diagnostic = report_private_identifier(
-					self.namespaces,
-					self.strings,
-					name.inner,
-					SourceSpan::new(file_id, name.span),
-					Some(loc),
-				);
-				self.diagnostics.push(diagnostic);
-				type_decl = type_decl.recovered();
-				value_decl = value_decl.recovered();
-			}
-			_ => {}
+		// An inaccessible leaf is the `use` itself's error, reported once,
+		// here, and installed `Accessible`: having been reported, there is
+		// nothing left to defer.
+		if let ImportSlot::Inaccessible(loc, _, _) = decl {
+			let file_id = self.namespaces.file_id(namespace.into());
+			let diagnostic = report_private_identifier(
+				self.namespaces,
+				self.strings,
+				name.inner,
+				SourceSpan::new(file_id, name.span),
+				Some(loc),
+			);
+			self.diagnostics.push(diagnostic);
+			decl = decl.recovered();
 		}
 
-		// Nothing usable came out of either namespace — either genuinely
-		// nothing by this name exists (`Absent`), or it does but is
-		// itself an already-diagnosed `Errored` placeholder. Only the
-		// former gets a fresh report, here, at the `use` site — but
-		// either way, this item installs its *own* `Error` placeholder
-		// under its local name, so a later `use` re-exporting it finds
-		// `Errored` too and stays silent, however many hops deep the
-		// chain goes, instead of hitting genuine `Absent` again and
-		// reporting the same underlying problem a second time.
-		if matches!(type_decl, ImportSlot::Absent(_) | ImportSlot::Poisoned)
-			&& matches!(
-				value_decl,
-				ImportSlot::Absent(_) | ImportSlot::Poisoned
-			) {
-			if let (
-				ImportSlot::Absent(type_reason),
-				ImportSlot::Absent(value_reason),
-			) = (type_decl, value_decl)
-			{
-				// The type tier's reason, unless only the value tier has one.
-				let (tier, reason) = match type_reason {
-					NotFoundReason::Unbound => (Tier::Value, value_reason),
-					_ => (Tier::Type, type_reason),
-				};
+		// Nothing by this name exists (`Absent`), or it is an
+		// already-diagnosed `Errored` placeholder. Only the former gets a
+		// fresh report, here, at the `use` site — but either way, this item
+		// installs its *own* `Error` placeholder under its local name, so a
+		// later `use` re-exporting it finds `Errored` too and stays silent,
+		// however many hops deep the chain goes, instead of hitting genuine
+		// `Absent` again and reporting the same underlying problem a second
+		// time.
+		let Some((target, source_visibility, chain)) = decl.resolved() else {
+			if let ImportSlot::Absent(reason) = decl {
 				let file_id = self.namespaces.file_id(namespace.into());
 				self.unresolved_imports.push(UnresolvedImport {
 					accessor: namespace,
 					prefix,
 					name: name.inner,
 					span: SourceSpan::new(file_id, name.span),
-					tier,
 					reason,
 				});
 			}
-			let binding = Binding::import(
-				BindingTarget::Error,
-				declared_visibility,
-				index,
-				PackageChainIdx::EMPTY,
-			);
-			self.insert_type_and_value(
+			self.insert_binding(
 				namespace,
 				local_name.inner,
-				binding.clone(),
-				binding,
+				Binding::import(
+					BindingTarget::Error,
+					declared_visibility,
+					index,
+					PackageChainIdx::EMPTY,
+				),
 				local_name.span,
 			);
 			return;
-		}
+		};
 
-		let (type_decl, value_decl) =
-			(type_decl.resolved(), value_decl.resolved());
-		// One leaf re-exports one name, however many tiers it fills.
-		let reexports_private = [type_decl, value_decl]
-			.into_iter()
-			.flatten()
-			.any(|(target, source_visibility, _)| {
-				declared_visibility == Visibility::Public
-					&& source_visibility == Visibility::Private
-					&& matches!(target, BindingTarget::Accessible(_))
-			});
-		if reexports_private {
+		if declared_visibility == Visibility::Public
+			&& source_visibility == Visibility::Private
+			&& matches!(target, BindingTarget::Accessible(_))
+		{
 			let file_id = self.namespaces.file_id(Namespace::from(namespace));
 			let diagnostic = self.report_private_reexport(
 				name.inner,
@@ -624,42 +553,17 @@ impl<'r> ImportResolver<'r> {
 			);
 			self.diagnostics.push(diagnostic);
 		}
-		let binding = |(target, source_visibility, chain): (
-			BindingTarget,
-			Visibility,
-			PackageChainIdx,
-		)| {
+		self.insert_binding(
+			namespace,
+			local_name.inner,
 			Binding::import(
 				target,
 				declared_visibility.cap(source_visibility),
 				index,
 				chain,
-			)
-		};
-		match (type_decl.map(binding), value_decl.map(binding)) {
-			(Some(ty), Some(value)) => self.insert_type_and_value(
-				namespace,
-				local_name.inner,
-				ty,
-				value,
-				local_name.span,
 			),
-			(Some(ty), None) => self.insert_binding(
-				namespace,
-				BindingKey::ty(local_name.inner),
-				ty,
-				local_name.span,
-			),
-			(None, Some(value)) => self.insert_binding(
-				namespace,
-				BindingKey::value(local_name.inner),
-				value,
-				local_name.span,
-			),
-			(None, None) => unreachable!(
-				"a leaf with nothing in either tier returned above"
-			),
-		}
+			local_name.span,
+		);
 	}
 
 	/// Resolves a glob's path and the target's glob edges. Rejects cycles
@@ -764,7 +668,7 @@ impl<'r> ImportResolver<'r> {
 		true
 	}
 
-	/// A single `BindingKey` slot lookup — deliberately simpler than
+	/// A single name lookup — deliberately simpler than
 	/// `binding_to_import_scope`: the terminal leaf of a `use` can be any
 	/// def kind (function, struct, const...), not just a namespace, so
 	/// there's no namespace-entry requirement here, just visibility and
@@ -774,7 +678,7 @@ impl<'r> ImportResolver<'r> {
 		accessor: Scope,
 		scope: Option<Namespace>,
 		prefix_chain: PackageChainIdx,
-		key: BindingKey,
+		name: SymbolU32,
 		span: TextSpan,
 		current: UseItemIndex,
 	) -> (ImportSlot, Option<Diagnostic<FileId>>) {
@@ -782,7 +686,7 @@ impl<'r> ImportResolver<'r> {
 			SourceSpan::new(self.namespaces.file_id(accessor.into()), span);
 
 		let (target, visibility, reachable, member_chain) =
-			match self.lookup(accessor, scope, key, current) {
+			match self.lookup(accessor, scope, name, current) {
 				BindingLookup::NotFound { reason } => {
 					return (ImportSlot::Absent(reason), None);
 				}
@@ -795,7 +699,7 @@ impl<'r> ImportResolver<'r> {
 				} => {
 					if let Some(loc) = target.loc() {
 						self.resolutions.record(
-							Site::new(key.tier, source_span),
+							Site::Name(source_span),
 							Reference::from_lookup(loc, import),
 						);
 					}
@@ -806,7 +710,7 @@ impl<'r> ImportResolver<'r> {
 					let ambiguity = report_ambiguous_identifier(
 						self.namespaces,
 						self.strings,
-						key.symbol,
+						name,
 						source_span,
 						&mut candidates,
 					);
@@ -816,15 +720,9 @@ impl<'r> ImportResolver<'r> {
 		let chain = self
 			.namespaces
 			.concat_package_chains(prefix_chain, member_chain);
-		// Nothing is reported here: whether an inaccessible slot is an error
-		// depends on the leaf's other namespace (`compute_named_import`), and
-		// an ambiguity is the leaf's to report once.
+		// Nothing is reported here: the leaf reports an inaccessible slot
+		// and an ambiguity (`compute_named_import`).
 		let slot = match target {
-			// Already inaccessible at an earlier link in a re-export chain —
-			// can't become more accessible by being re-exported further.
-			BindingTarget::Inaccessible(loc) => {
-				ImportSlot::Inaccessible(loc, visibility, chain)
-			}
 			BindingTarget::Accessible(loc) if reachable => {
 				ImportSlot::Accessible(loc, visibility, chain)
 			}
@@ -930,7 +828,7 @@ impl<'r> ImportResolver<'r> {
 		current_item: UseItemIndex,
 	) -> Result<(Namespace, PackageChainIdx), ()> {
 		let segment = self.use_paths[usize::from(path)];
-		let key = BindingKey::ty(segment.segment.inner);
+		let name = segment.segment.inner;
 
 		let source_span = SourceSpan::new(
 			self.namespaces.file_id(accessor.into()),
@@ -938,14 +836,13 @@ impl<'r> ImportResolver<'r> {
 		);
 
 		let (target, reachable, lookup_chain) =
-			match self.lookup(accessor, target_namespace, key, current_item) {
+			match self.lookup(accessor, target_namespace, name, current_item) {
 				BindingLookup::NotFound { reason } => {
 					self.unresolved_imports.push(UnresolvedImport {
 						accessor,
 						prefix: segment.parent,
-						name: segment.segment.inner,
+						name,
 						span: source_span,
-						tier: Tier::Type,
 						reason,
 					});
 					return Err(());
@@ -959,7 +856,7 @@ impl<'r> ImportResolver<'r> {
 				} => {
 					if let Some(loc) = target.loc() {
 						self.resolutions.record(
-							Site::new(key.tier, source_span),
+							Site::Name(source_span),
 							Reference::from_lookup(loc, import),
 						);
 					}
@@ -979,13 +876,10 @@ impl<'r> ImportResolver<'r> {
 			};
 
 		if !reachable {
-			// Reported here and now, not deferred like a leaf's
-			// `BindingTarget::Inaccessible` — this *is* the reference
-			// site, so there's nothing to defer to. Walking continues
-			// past it (rather than bailing) so a genuinely separate
-			// problem further down the path — the next segment, or the
-			// leaf, not existing — still gets its own diagnostic instead
-			// of being silently swallowed by this one.
+			// Reported here and now — walking continues past it (rather than
+			// bailing) so a genuinely separate problem further down the path —
+			// the next segment, or the leaf, not existing — still gets its own
+			// diagnostic instead of being silently swallowed by this one.
 			let diagnostic = report_private_identifier(
 				self.namespaces,
 				self.strings,
@@ -1207,7 +1101,6 @@ pub(super) fn report_unresolved_imports(
 			strings,
 			import.accessor,
 			import.name,
-			import.tier,
 			import.reason,
 			diagnostic,
 		));
@@ -1298,7 +1191,7 @@ mod tests {
 
 	use super::*;
 	use crate::testing::DiagnosticView;
-	use crate::tir::decls::{Declarations, Tier};
+	use crate::tir::decls::Declarations;
 	use crate::vfs;
 
 	/// Builds definitions and inspects the bindings installed by `use` resolution.
@@ -1394,7 +1287,6 @@ mod tests {
 		fn direct_binding(
 			&self,
 			namespace: Namespace,
-			tier: Tier,
 			name: &str,
 		) -> Option<&Binding> {
 			let symbol = self.strings.get(name)?;
@@ -1402,23 +1294,21 @@ mod tests {
 				.namespaces
 				.symbols(namespace)
 				.bindings
-				.get(&BindingKey::new(tier, symbol))
+				.get(&symbol)
 		}
 
 		#[track_caller]
 		fn expect_direct_decl(
 			&self,
 			namespace: Namespace,
-			tier: Tier,
 			name: &str,
 		) -> ItemLoc {
 			let target = self
-				.direct_binding(namespace, tier, name)
+				.direct_binding(namespace, name)
 				.map(|binding| binding.target);
 			let Some(BindingTarget::Accessible(key)) = target else {
 				panic!(
-					"expected an Accessible direct {} binding for `{name}` in {namespace:?}, got {target:?}",
-					tier.noun(),
+					"expected an Accessible direct binding for `{name}` in {namespace:?}, got {target:?}",
 				);
 			};
 			key
@@ -1432,7 +1322,7 @@ mod tests {
 			namespace: Namespace,
 			name: &str,
 		) -> Namespace {
-			let key = self.expect_direct_decl(namespace, Tier::Type, name);
+			let key = self.expect_direct_decl(namespace, name);
 			self.decls.entered_by(key).unwrap_or_else(|| {
 				panic!(
 					"`{name}` is not a namespace: {:?}",
@@ -1470,8 +1360,8 @@ mod tests {
 
 		let root = case.root_namespace();
 		let inner = case.child_namespace(root, "inner");
-		let original = case.expect_direct_decl(inner, Tier::Value, "helper");
-		let imported = case.expect_direct_decl(root, Tier::Value, "helper");
+		let original = case.expect_direct_decl(inner, "helper");
+		let imported = case.expect_direct_decl(root, "helper");
 		assert_eq!(imported, original);
 	}
 
@@ -1485,8 +1375,8 @@ mod tests {
 
 		let root = case.root_namespace();
 		let color = case.child_namespace(root, "Color");
-		let original = case.expect_direct_decl(color, Tier::Value, "Red");
-		let imported = case.expect_direct_decl(root, Tier::Value, "Red");
+		let original = case.expect_direct_decl(color, "Red");
+		let imported = case.expect_direct_decl(root, "Red");
 		assert_eq!(imported, original);
 	}
 
@@ -1513,8 +1403,8 @@ mod tests {
 
 		let root = case.root_namespace();
 		let math = case.child_namespace(root, "math");
-		let original = case.expect_direct_decl(math, Tier::Value, "add");
-		let imported = case.expect_direct_decl(root, Tier::Value, "add");
+		let original = case.expect_direct_decl(math, "add");
+		let imported = case.expect_direct_decl(root, "add");
 		assert_eq!(imported, original);
 	}
 
@@ -1527,8 +1417,8 @@ mod tests {
 		case.diagnostics().assert_none();
 
 		let root = case.root_namespace();
-		let original = case.expect_direct_decl(root, Tier::Value, "add");
-		let aliased = case.expect_direct_decl(root, Tier::Value, "sub");
+		let original = case.expect_direct_decl(root, "add");
+		let aliased = case.expect_direct_decl(root, "sub");
 		assert_eq!(aliased, original);
 	}
 
@@ -1555,11 +1445,11 @@ mod tests {
 		);
 
 		let root = case.root_namespace();
-		case.expect_direct_decl(root, Tier::Value, "secret");
+		case.expect_direct_decl(root, "secret");
 	}
 
 	#[test]
-	fn use_imports_both_namespaces_when_a_name_occupies_both() {
+	fn a_use_imports_the_one_declaration_its_name_binds() {
 		let case = TestCase::new(indoc! {"
 			mod x {
 				pub type Y = u32;
@@ -1569,11 +1459,15 @@ mod tests {
 
 			use x::Y;
 		"});
-		case.diagnostics().assert_none();
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::DuplicateDefinition]);
 
 		let root = case.root_namespace();
-		case.expect_direct_decl(root, Tier::Type, "Y");
-		case.expect_direct_decl(root, Tier::Value, "Y");
+		let x = case.child_namespace(root, "x");
+		assert_eq!(
+			case.expect_direct_decl(root, "Y"),
+			case.expect_direct_decl(x, "Y"),
+		);
 	}
 
 	#[test]
@@ -1759,7 +1653,7 @@ mod tests {
 	}
 
 	#[test]
-	fn pending_import_still_fills_the_other_symbol_namespace() {
+	fn a_pending_import_clashing_with_a_definition_is_reported_once() {
 		let case = TestCase::new(indoc! {"
 			use a::X;
 
@@ -1772,11 +1666,15 @@ mod tests {
 				pub type X = u32;
 			}
 		"});
-		case.diagnostics().assert_none();
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::DuplicateDefinition]);
 
 		let root = case.root_namespace();
-		case.expect_direct_decl(root, Tier::Type, "X");
-		case.expect_direct_decl(root, Tier::Value, "X");
+		let a = case.child_namespace(root, "a");
+		assert_eq!(
+			case.expect_direct_decl(root, "X"),
+			case.expect_direct_decl(a, "X"),
+		);
 	}
 
 	/// Both definitions competing here are the local `use` declarations. The
@@ -1835,8 +1733,8 @@ mod tests {
 		let root = case.root_namespace();
 		let a = case.child_namespace(root, "a");
 		let b = case.child_namespace(a, "b");
-		let original = case.expect_direct_decl(b, Tier::Value, "f");
-		let reexported = case.expect_direct_decl(root, Tier::Value, "f");
+		let original = case.expect_direct_decl(b, "f");
+		let reexported = case.expect_direct_decl(root, "f");
 		assert_eq!(reexported, original);
 	}
 
@@ -1901,8 +1799,8 @@ mod tests {
 		case.diagnostics().assert_none();
 
 		let root = case.root_namespace();
-		case.expect_direct_decl(root, Tier::Value, "add");
-		case.expect_direct_decl(root, Tier::Value, "sub");
+		case.expect_direct_decl(root, "add");
+		case.expect_direct_decl(root, "sub");
 	}
 
 	#[test]
@@ -1916,15 +1814,15 @@ mod tests {
 		case.diagnostics().assert_none();
 
 		let root = case.root_namespace();
-		case.expect_direct_decl(root, Tier::Value, "helper");
+		case.expect_direct_decl(root, "helper");
 	}
 
 	#[test]
-	fn use_via_self_crate_and_super() {
+	fn use_via_mod_package_and_super() {
 		let case = TestCase::new(indoc! {"
 			mod outer {
 				pub func helper() -> i32 { 1 }
-				use self::helper as via_self;
+				use mod::helper as via_mod;
 				mod inner {
 					use super::helper as via_super;
 					use package::outer::helper as via_crate;
@@ -1937,9 +1835,9 @@ mod tests {
 		let outer = case.child_namespace(root, "outer");
 		let inner = case.child_namespace(outer, "inner");
 
-		case.expect_direct_decl(outer, Tier::Value, "via_self");
-		case.expect_direct_decl(inner, Tier::Value, "via_super");
-		case.expect_direct_decl(inner, Tier::Value, "via_crate");
+		case.expect_direct_decl(outer, "via_mod");
+		case.expect_direct_decl(inner, "via_super");
+		case.expect_direct_decl(inner, "via_crate");
 	}
 
 	#[test]
@@ -1961,8 +1859,8 @@ mod tests {
 			.into();
 		let ordering = case.child_namespace(core, "Ordering");
 		assert_eq!(
-			case.expect_direct_decl(root, Tier::Value, "Less"),
-			case.expect_direct_decl(ordering, Tier::Value, "Less"),
+			case.expect_direct_decl(root, "Less"),
+			case.expect_direct_decl(ordering, "Less"),
 		);
 		assert_eq!(
 			case.glob_targets(root),
@@ -1970,8 +1868,8 @@ mod tests {
 		);
 		let inner = case.child_namespace(root, "inner");
 		assert_eq!(
-			case.expect_direct_decl(inner, Tier::Type, "Order"),
-			case.expect_direct_decl(core, Tier::Type, "Ordering"),
+			case.expect_direct_decl(inner, "Order"),
+			case.expect_direct_decl(core, "Ordering"),
 		);
 	}
 
@@ -1988,13 +1886,13 @@ mod tests {
 		let root = case.root_namespace();
 		let own = case.child_namespace(root, "Ordering");
 		assert_eq!(
-			case.expect_direct_decl(root, Tier::Value, "Less"),
-			case.expect_direct_decl(own, Tier::Value, "Less"),
+			case.expect_direct_decl(root, "Less"),
+			case.expect_direct_decl(own, "Less"),
 		);
 	}
 
 	#[test]
-	fn import_only_claims_the_namespace_it_occupies() {
+	fn an_import_clashes_with_a_definition_of_another_kind() {
 		let case = TestCase::new(indoc! {"
 			const Y: i32 = 1;
 
@@ -2004,11 +1902,8 @@ mod tests {
 
 			use x::Y;
 		"});
-		case.diagnostics().assert_none();
-
-		let root = case.root_namespace();
-		case.expect_direct_decl(root, Tier::Value, "Y");
-		case.expect_direct_decl(root, Tier::Type, "Y");
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::DuplicateDefinition]);
 	}
 
 	#[test]
@@ -2025,7 +1920,7 @@ mod tests {
 		case.diagnostics().assert_none();
 
 		let root = case.root_namespace();
-		case.expect_direct_decl(root, Tier::Value, "public_helper");
+		case.expect_direct_decl(root, "public_helper");
 	}
 
 	#[test]
@@ -2051,7 +1946,7 @@ mod tests {
 		]);
 
 		let root = case.root_namespace();
-		case.expect_direct_decl(root, Tier::Value, "public_secret");
+		case.expect_direct_decl(root, "public_secret");
 	}
 
 	#[test]
@@ -2075,8 +1970,8 @@ mod tests {
 			.assert_codes(&[DiagnosticCode::PrivateItem]);
 
 		let root = case.root_namespace();
-		case.expect_direct_decl(root, Tier::Value, "ping");
-		case.expect_direct_decl(root, Tier::Value, "secret");
+		case.expect_direct_decl(root, "ping");
+		case.expect_direct_decl(root, "secret");
 	}
 
 	#[test]
@@ -2097,7 +1992,7 @@ mod tests {
 		case.diagnostics().assert_none();
 
 		let root = case.root_namespace();
-		case.expect_direct_decl(root, Tier::Value, "helper");
+		case.expect_direct_decl(root, "helper");
 	}
 
 	#[test]
@@ -2133,7 +2028,7 @@ mod tests {
 		let math = case.child_namespace(root, "math");
 		assert_eq!(case.glob_targets(root), vec![math]);
 		// A plain glob never installs a binding — only the fallback edge.
-		assert!(case.direct_binding(root, Tier::Value, "add").is_none());
+		assert!(case.direct_binding(root, "add").is_none());
 	}
 
 	#[test]
@@ -2216,8 +2111,8 @@ mod tests {
 
 		let root = case.root_namespace();
 		let a = case.child_namespace(root, "a");
-		let original = case.expect_direct_decl(a, Tier::Value, "helper");
-		let reexported = case.expect_direct_decl(root, Tier::Value, "helper");
+		let original = case.expect_direct_decl(a, "helper");
+		let reexported = case.expect_direct_decl(root, "helper");
 		assert_eq!(reexported, original);
 	}
 
@@ -2237,8 +2132,8 @@ mod tests {
 		let root = case.root_namespace();
 		let a = case.child_namespace(root, "a");
 		assert_eq!(
-			case.expect_direct_decl(root, Tier::Value, "helper"),
-			case.expect_direct_decl(a, Tier::Value, "helper"),
+			case.expect_direct_decl(root, "helper"),
+			case.expect_direct_decl(a, "helper"),
 		);
 	}
 
@@ -2261,8 +2156,8 @@ mod tests {
 		let inner =
 			case.child_namespace(case.child_namespace(root, "a"), "inner");
 		assert_eq!(
-			case.expect_direct_decl(root, Tier::Value, "helper"),
-			case.expect_direct_decl(inner, Tier::Value, "helper"),
+			case.expect_direct_decl(root, "helper"),
+			case.expect_direct_decl(inner, "helper"),
 		);
 	}
 
@@ -2273,7 +2168,7 @@ mod tests {
 		let case = TestCase::new(indoc! {"
 			use a::helper;
 			mod a {
-				pub use self::inner::*;
+				pub use mod::inner::*;
 				pub mod inner {
 					pub func helper() -> i32 { 1 }
 				}
@@ -2286,15 +2181,14 @@ mod tests {
 		let inner = case.child_namespace(a, "inner");
 		assert_eq!(case.glob_targets(a), [inner]);
 		assert_eq!(
-			case.expect_direct_decl(root, Tier::Value, "helper"),
-			case.expect_direct_decl(inner, Tier::Value, "helper"),
+			case.expect_direct_decl(root, "helper"),
+			case.expect_direct_decl(inner, "helper"),
 		);
 	}
 
 	#[test]
 	fn an_ambiguous_use_is_recovered_as_an_error() {
-		// Only the value tier is ambiguous: a constant is a value, a
-		// function both a value and a type.
+		// The name is ambiguous, whatever kinds the candidates are.
 		let case = TestCase::new(indoc! {"
 			mod a {
 				pub func pick() -> i32 { 1 }
@@ -2312,13 +2206,8 @@ mod tests {
 			.assert_codes(&[DiagnosticCode::AmbiguousIdentifier]);
 
 		let root = case.root_namespace();
-		let value = case.direct_binding(root, Tier::Value, "pick").unwrap();
-		assert!(matches!(value.target, BindingTarget::Error));
-		let a = case.child_namespace(root, "a");
-		assert_eq!(
-			case.expect_direct_decl(root, Tier::Type, "pick"),
-			case.expect_direct_decl(a, Tier::Type, "pick"),
-		);
+		let binding = case.direct_binding(root, "pick").unwrap();
+		assert!(matches!(binding.target, BindingTarget::Error));
 	}
 
 	#[test]
@@ -2430,8 +2319,8 @@ mod tests {
 
 		let root = case.root_namespace();
 		let a = case.child_namespace(root, "a");
-		let original = case.expect_direct_decl(a, Tier::Value, "helper");
-		let imported = case.expect_direct_decl(root, Tier::Value, "helper");
+		let original = case.expect_direct_decl(a, "helper");
+		let imported = case.expect_direct_decl(root, "helper");
 		assert_eq!(imported, original);
 	}
 
@@ -2510,8 +2399,8 @@ mod tests {
 
 		let root = case.root_namespace();
 		let a = case.child_namespace(root, "a");
-		let a_pick = case.expect_direct_decl(a, Tier::Value, "pick");
-		let resolved = case.expect_direct_decl(root, Tier::Value, "pick");
+		let a_pick = case.expect_direct_decl(a, "pick");
+		let resolved = case.expect_direct_decl(root, "pick");
 		assert_eq!(resolved, a_pick);
 	}
 
@@ -2544,8 +2433,8 @@ mod tests {
 
 		let root = case.root_namespace();
 		let a = case.child_namespace(root, "a");
-		let a_pick = case.expect_direct_decl(a, Tier::Value, "pick");
-		let resolved = case.expect_direct_decl(root, Tier::Value, "pick");
+		let a_pick = case.expect_direct_decl(a, "pick");
+		let resolved = case.expect_direct_decl(root, "pick");
 		assert_eq!(resolved, a_pick);
 	}
 
@@ -2565,9 +2454,9 @@ mod tests {
 		case.diagnostics().assert_none();
 
 		let root = case.root_namespace();
-		let local = case.expect_direct_decl(root, Tier::Value, "X");
+		let local = case.expect_direct_decl(root, "X");
 		assert_eq!(local.namespace, root);
-		let selected = case.expect_direct_decl(root, Tier::Value, "selected");
+		let selected = case.expect_direct_decl(root, "selected");
 		assert_eq!(selected, local);
 	}
 
@@ -2654,8 +2543,8 @@ mod tests {
 
 		let root = case.root_namespace();
 		let b = case.child_namespace(root, "b");
-		let b_pick = case.expect_direct_decl(b, Tier::Value, "pick");
-		let resolved = case.expect_direct_decl(root, Tier::Value, "pick");
+		let b_pick = case.expect_direct_decl(b, "pick");
+		let resolved = case.expect_direct_decl(root, "pick");
 		assert_eq!(resolved, b_pick);
 	}
 
@@ -2723,7 +2612,7 @@ mod tests {
 		case.diagnostics().assert_none();
 
 		let root = case.root_namespace();
-		case.expect_direct_decl(root, Tier::Value, "c");
+		case.expect_direct_decl(root, "c");
 
 		let a = case.child_namespace(root, "a");
 		let b = case.child_namespace(a, "b");
@@ -2742,7 +2631,7 @@ mod tests {
 		// the package root.
 		let case = TestCase::new(indoc! {"
 			mod inner {
-				pub use self::*;
+				pub use mod::*;
 			}
 		"});
 
@@ -2761,7 +2650,7 @@ mod tests {
 		// self-referential edge from ever being recorded.
 		let case = TestCase::new(indoc! {"
 			mod inner {
-				use self::*;
+				use mod::*;
 				use undefined_name;
 			}
 		"});
@@ -2838,8 +2727,8 @@ mod tests {
 		let root = case.root_namespace();
 		let a = case.child_namespace(root, "a");
 		let b = case.child_namespace(root, "b");
-		let original = case.expect_direct_decl(a, Tier::Value, "only_in_a");
-		let selected = case.expect_direct_decl(b, Tier::Value, "selected");
+		let original = case.expect_direct_decl(a, "only_in_a");
+		let selected = case.expect_direct_decl(b, "selected");
 		assert_eq!(selected, original);
 	}
 

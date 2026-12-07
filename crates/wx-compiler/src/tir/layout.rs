@@ -1048,7 +1048,7 @@ mod tests {
 	use crate::diagnostics::TextOffset;
 	use crate::diagnostics::{DiagnosticCode, TextSpan};
 	use crate::testing::DiagnosticView;
-	use crate::tir::decls::{DeclKind, FunctionIdx, Tier};
+	use crate::tir::decls::{DeclKind, FunctionIdx};
 	use crate::tir::paths::PathResolver;
 	use crate::tir::resolutions::NameResolutions;
 	use crate::tir::signatures::FunctionSignature;
@@ -1103,7 +1103,7 @@ mod tests {
 				&self.sema.decls,
 				&[],
 			)
-			.resolve_path(file_id, root, &[segment], Tier::Value);
+			.resolve_path(file_id, root, &[segment]);
 			let loc = target.loc().unwrap_or_else(|| {
 				panic!("expected `{name}` to resolve: {scratch:?}")
 			});

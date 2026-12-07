@@ -27,11 +27,10 @@ pub(crate) fn references(sema: &Semantics) -> References {
 }
 
 /// Which of the entries at one name is the one it means where it is used:
-/// the value, then the type, then the label.
+/// the resolved name, then the label.
 fn priority(site: Site) -> u8 {
 	match site {
-		Site::Value(_) => 2,
-		Site::Type(_) => 1,
+		Site::Name(_) => 1,
 		Site::Label(_) => 0,
 	}
 }
@@ -84,7 +83,7 @@ pub(crate) fn resolutions_in(
 ) -> impl Iterator<Item = (SourceSpan, Reference)> + '_ {
 	// The least site of `file`: the empty span at its start, first role.
 	let start =
-		Site::Type(SourceSpan::new(file, TextSpan::empty_at(TextOffset::ZERO)));
+		Site::Name(SourceSpan::new(file, TextSpan::empty_at(TextOffset::ZERO)));
 	let mut entries = references
 		.range(start..)
 		.take_while(move |(site, _)| site.span().file_id == file)
@@ -114,7 +113,7 @@ pub(crate) fn references_at(
 	span: SourceSpan,
 ) -> impl Iterator<Item = Reference> + '_ {
 	references
-		.range(Site::Type(span)..=Site::Label(span))
+		.range(Site::Name(span)..=Site::Label(span))
 		.map(|(_, &reference)| reference)
 }
 
@@ -473,14 +472,14 @@ mod tests {
 		}
 
 		fn ty(&self, context: &str, name: &str) -> Reference {
-			self.get(Site::Type(self.span(context, name)))
+			self.get(Site::Name(self.span(context, name)))
 				.unwrap_or_else(|| {
 					panic!("type `{name}` in `{context}` was not recorded")
 				})
 		}
 
 		fn value(&self, context: &str, name: &str) -> Reference {
-			self.get(Site::Value(self.span(context, name)))
+			self.get(Site::Name(self.span(context, name)))
 				.unwrap_or_else(|| {
 					panic!("`{name}` in `{context}` was not recorded")
 				})

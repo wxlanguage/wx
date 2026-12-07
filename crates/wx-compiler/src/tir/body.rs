@@ -2123,7 +2123,7 @@ mod tests {
 		.assert_codes(&[DiagnosticCode::RefutablePatternInLocal]);
 		assert_eq!(error_pattern_types(&case, "const N"), ["Bool"]);
 		let start = case.source.rfind("N =").unwrap() as u32;
-		let site = Site::Value(SourceSpan::new(
+		let site = Site::Name(SourceSpan::new(
 			case.file,
 			TextSpan::from(start..start + 1),
 		));

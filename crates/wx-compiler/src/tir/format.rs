@@ -30,9 +30,7 @@ use super::clauses::{
 	AssumptionEnvIdx, BindingRequirement, SourceClause, SourceClauseArena,
 	SourceClauseId,
 };
-use super::decls::{
-	BindingKey, ConstIdx, DeclKind, MemberKind, MemberOwner, TraitIdx,
-};
+use super::decls::{ConstIdx, DeclKind, MemberKind, MemberOwner, TraitIdx};
 use super::members::{ApplicableMember, MemberLookup};
 use super::resolutions::Definition;
 use super::signatures::Semantics;
@@ -43,12 +41,12 @@ pub use self::definitions::DefinitionFormatter;
 /// The bytes a type may take in a message, as rustc shortens a long type.
 const TYPE_DISPLAY_BUDGET: usize = 64;
 
-/// A trait member as a type names it: `<receiver as Trait<trait_args>>::key`.
+/// A trait member as a type names it: `<receiver as Trait<trait_args>>::name`.
 struct TraitMemberPath<'t> {
 	receiver: TypeIndex,
 	trait_index: TraitIdx,
 	trait_args: &'t [TypeIndex],
-	key: BindingKey,
+	name: SymbolU32,
 }
 
 pub struct TypeFormatter<'a> {
@@ -441,7 +439,7 @@ impl<'a> TypeFormatter<'a> {
 							receiver,
 							trait_index,
 							trait_args,
-							key: BindingKey::value(name),
+							name,
 						};
 						self.write_trait_member(f, limit, path);
 						own
@@ -467,7 +465,7 @@ impl<'a> TypeFormatter<'a> {
 					receiver: self.sema.types.list(*args)[0],
 					trait_index: self.sema.decls.alias_trait(*alias),
 					trait_args: &[],
-					key: BindingKey::ty(self.sema.decls.name(*alias).inner),
+					name: self.sema.decls.name(*alias).inner,
 				};
 				self.write_trait_member(f, limit, path);
 			}
@@ -504,7 +502,7 @@ impl<'a> TypeFormatter<'a> {
 					receiver: rest[0],
 					trait_index,
 					trait_args,
-					key: BindingKey::value(name),
+					name,
 				};
 				self.write_trait_member(f, limit, path);
 			}
@@ -539,11 +537,11 @@ impl<'a> TypeFormatter<'a> {
 			receiver,
 			trait_index,
 			trait_args,
-			key,
+			name,
 		} = path;
 		let selected = trait_args.is_empty()
 			&& matches!(
-				self.sema.declared_bound_member(self.env, receiver, key),
+				self.sema.declared_bound_member(self.env, receiver, name),
 				MemberLookup::Found(ApplicableMember::AbstractTraitMember {
 					trait_index: found,
 					..
@@ -561,7 +559,7 @@ impl<'a> TypeFormatter<'a> {
 			f.push('>');
 		}
 		f.push_str("::");
-		f.push_str(self.symbol(key.symbol));
+		f.push_str(self.symbol(name));
 	}
 
 	fn write_type_args(
@@ -614,7 +612,7 @@ mod tests {
 	use super::*;
 	use crate::testing::DiagnosticView;
 	use crate::tir::decls::{
-		AliasIdx, BindingTarget, Declarations, FunctionIdx, Tier,
+		AliasIdx, BindingTarget, Declarations, FunctionIdx,
 	};
 	use crate::tir::impls::ImplDispatch;
 	use crate::tir::resolutions::NameResolutions;
@@ -697,7 +695,7 @@ mod tests {
 			Self { strings, sema }
 		}
 
-		fn definition(&self, tier: Tier, name: &str) -> DeclKind {
+		fn definition(&self, name: &str) -> DeclKind {
 			let symbol =
 				self.strings.get(name).expect("expected a fixture name");
 			let root = self
@@ -707,8 +705,7 @@ mod tests {
 				.package_scope(self.sema.decls.root_package)
 				.into();
 			let BindingTarget::Accessible(key) =
-				self.sema.decls.namespaces.symbols(root).bindings
-					[&BindingKey::new(tier, symbol)]
+				self.sema.decls.namespaces.symbols(root).bindings[&symbol]
 					.target
 			else {
 				panic!("expected `{name}` to be accessible");
@@ -717,8 +714,7 @@ mod tests {
 		}
 
 		fn function(&self, name: &str) -> FunctionIdx {
-			let DeclKind::Function(index) = self.definition(Tier::Value, name)
-			else {
+			let DeclKind::Function(index) = self.definition(name) else {
 				panic!("expected `{name}` to be a function");
 			};
 			index
@@ -843,10 +839,8 @@ mod tests {
 				.get(name)
 				.expect("already interned from source");
 			let trait_decl = &self.sema.decls.traits[usize::from(trait_index)];
-			let &member_index = trait_decl
-				.bindings
-				.get(&BindingKey::ty(symbol))
-				.unwrap_or_else(|| {
+			let &member_index =
+				trait_decl.bindings.get(&symbol).unwrap_or_else(|| {
 					panic!(
 						"expected the trait to have an associated type `{name}`"
 					)
@@ -920,9 +914,7 @@ mod tests {
 			func iterate<T: Iterable>() {}
 		"});
 		let param = case.type_param("iterate", "T");
-		let DeclKind::Trait(trait_index) =
-			case.definition(Tier::Type, "Iterable")
-		else {
+		let DeclKind::Trait(trait_index) = case.definition("Iterable") else {
 			panic!("expected Iterable to be a trait");
 		};
 		let assoc_type_index = case.assoc_type_index(trait_index, "Item");
@@ -996,16 +988,12 @@ mod tests {
 			trait Array { const LEN: u32; }
 			func f<A: Array>() {}
 		"});
-		let DeclKind::Trait(trait_index) = case.definition(Tier::Type, "Array")
-		else {
+		let DeclKind::Trait(trait_index) = case.definition("Array") else {
 			panic!("expected Array to be a trait");
 		};
 		let symbol = case.strings.get("LEN").unwrap();
 		let Some(MemberKind::Constant(constant)) =
-			case.sema.decls.declared_trait_member(
-				trait_index,
-				BindingKey::new(Tier::Value, symbol),
-			)
+			case.sema.decls.declared_trait_member(trait_index, symbol)
 		else {
 			panic!("expected Array to declare LEN");
 		};

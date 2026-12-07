@@ -17,11 +17,12 @@ use crate::{
 use super::{
 	clauses::report_not_a_trait_bound,
 	decls::{
-		AliasIdx, AstEntry, AstNodeRef, BindingKey, DeclKind, Declarations,
+		AliasIdx, AstEntry, AstNodeRef, DeclKind, Declarations,
 		DuplicateDefinitionDiagnostic, InherentImplIdx, IntrinsicDefs, ItemLoc,
-		MemberIdx, Scope, Tier, TraitIdx, TraitImplIdx,
+		Scope, TraitIdx, TraitImplIdx,
 	},
-	paths::PathResolver,
+	imports::{report_cannot_use_as_namespace, report_private_identifier},
+	paths::{PathResolver, PathTarget},
 	resolutions::NameResolutions,
 	signatures::Semantics,
 	types::{Type, TypeIndex},
@@ -731,41 +732,50 @@ impl<'a, 'ast> ImplDispatchBuilder<'a, 'ast> {
 			self.inherent.get(&bucket).map(Vec::as_slice).unwrap_or(&[]);
 
 		// Sorted by source position so a diagnostic here can't depend on
-		// `HashMap` iteration order. A function is bound in both tiers but is
-		// one definition: its value key comes first, and it is reported once.
-		let mut new_members: Vec<(BindingKey, MemberIdx, TextSpan)> = new_impl
+		// `HashMap` iteration order.
+		let mut new_members: Vec<(SymbolU32, TextSpan)> = new_impl
 			.bindings
 			.iter()
-			.map(|(&key, &member)| {
-				(key, member, new_impl.members[usize::from(member)].span)
+			.map(|(&name, &member)| {
+				(name, new_impl.members[usize::from(member)].span)
 			})
 			.collect();
-		new_members.sort_by_key(|&(key, _, span)| {
-			(span.start, key.tier == Tier::Type)
-		});
-		let mut reported: Vec<MemberIdx> = Vec::new();
+		new_members.sort_by_key(|&(_, span)| span.start);
 
-		for (key, member, span) in new_members {
-			if reported.contains(&member) {
-				continue;
-			}
-			let collision = earlier_in_bucket.iter().find_map(|&earlier| {
-				let earlier_impl = &decls.inherent_impls[usize::from(earlier)];
-				earlier_impl.bindings.get(&key).map(|&member| {
-					(
-						earlier_impl.file_id,
-						earlier_impl.members[usize::from(member)].span,
-					)
-				})
-			});
-			if let Some((earlier_file, earlier_span)) = collision {
-				reported.push(member);
+		let enum_variants = match bucket {
+			ImplTarget::Enum(enum_index) => Some(
+				&decls
+					.namespaces
+					.symbols(decls.enums[usize::from(enum_index)].namespace)
+					.bindings,
+			),
+			_ => None,
+		};
+
+		for (name, span) in new_members {
+			let collision = enum_variants
+				.and_then(|variants| variants.get(&name))
+				.and_then(|binding| binding.target.loc())
+				.map(|loc| loc.source_span(&decls.namespaces))
+				.or_else(|| {
+					earlier_in_bucket.iter().find_map(|&earlier| {
+						let earlier_impl =
+							&decls.inherent_impls[usize::from(earlier)];
+						earlier_impl.bindings.get(&name).map(|&member| {
+							SourceSpan::new(
+								earlier_impl.file_id,
+								earlier_impl.members[usize::from(member)].span,
+							)
+						})
+					})
+				});
+			if let Some(earlier_span) = collision {
 				self.diagnostics.push(
 					DuplicateDefinitionDiagnostic {
 						strings: self.strings,
-						key,
+						name,
 						definitions: (
-							SourceSpan::new(earlier_file, earlier_span),
+							earlier_span,
 							SourceSpan::new(file_id, span),
 						),
 					}
@@ -907,15 +917,58 @@ impl<'a, 'ast> ImplDispatchBuilder<'a, 'ast> {
 			);
 			return Err(());
 		}
-		let definition = PathResolver::new(
+		let walk = PathResolver::new(
 			self.diagnostics,
 			self.resolutions,
 			self.strings,
 			self.decls,
 			self.asts,
 		)
-		.resolve_definition(file_id, namespace, segments, Tier::Type);
-		let definition = definition?;
+		.walk_path(file_id, namespace, segments);
+		if !walk.is_complete(segments) {
+			if let Some(loc) = walk.target.loc() {
+				if matches!(
+					loc.symbol_kind(self.decls),
+					DeclKind::Struct(_)
+						| DeclKind::Enum(_)
+						| DeclKind::TypeAlias(_)
+				) {
+					self.diagnostics.push(
+						Diagnostic::error()
+							.with_code(DiagnosticCode::InvalidImplTarget.code())
+							.with_message(
+								"cannot use an associated type as an impl target",
+							)
+							.with_label(
+								SourceSpan::new(file_id, path.span(ast))
+									.primary_label(),
+							)
+							.with_note("write the underlying type directly"),
+					);
+				} else {
+					let stopped = &segments[walk.stopped_at as usize];
+					self.diagnostics.push(report_cannot_use_as_namespace(
+						&self.decls.namespaces,
+						self.strings,
+						stopped.ident.inner,
+						SourceSpan::new(file_id, stopped.ident.span),
+						loc,
+					));
+				}
+			}
+			return Err(());
+		}
+		if let PathTarget::Inaccessible(loc) = walk.target {
+			let segment = segments.last().unwrap();
+			self.diagnostics.push(report_private_identifier(
+				&self.decls.namespaces,
+				self.strings,
+				segment.ident.inner,
+				SourceSpan::new(file_id, segment.ident.span),
+				Some(loc),
+			));
+		}
+		let definition = walk.target.loc().ok_or(())?;
 		let kind = definition.symbol_kind(self.decls);
 		// Only a type is written as an impl target; a memory, a global or a
 		// function has its impls generated with it.
@@ -958,14 +1011,17 @@ impl<'a, 'ast> ImplDispatchBuilder<'a, 'ast> {
 			self.decls,
 			self.asts,
 		)
-		.resolve_definition(file_id, namespace, segments, Tier::Type);
-		match definition.ok()?.symbol_kind(self.decls) {
+		.resolve_definition(file_id, namespace, segments);
+		let loc = definition.ok()?;
+		match loc.symbol_kind(self.decls) {
 			DeclKind::Trait(idx) => Some(idx),
 			other => {
 				self.diagnostics.push(report_not_a_trait_bound(
+					&self.decls.namespaces,
 					file_id,
 					self.strings,
 					segments.last().unwrap().ident,
+					loc,
 					other,
 				));
 				None
@@ -1447,5 +1503,18 @@ mod tests {
 		builder.set_core(root);
 		let case = TestCase::from_graph(builder.build(root), strings);
 		case.diagnostics().assert_none();
+	}
+
+	#[test]
+	fn inherent_member_clashing_with_enum_variant_is_duplicate() {
+		for member in
+			["const A: u8 = 7;", "func A() -> u8 { 7 }", "type A = u8;"]
+		{
+			let source =
+				format!("enum E(u8) {{ A = 1 }} impl E {{ {member} }}");
+			TestCase::new(&source)
+				.diagnostics()
+				.assert_codes(&[DiagnosticCode::DuplicateDefinition]);
+		}
 	}
 }

@@ -67,9 +67,8 @@ use crate::{
 };
 
 use super::decls::{
-	BindingKey, BindingLookup, BindingTarget, DeclKind, Declarations, ItemLoc,
-	ItemPath, Namespace, NotFoundReason, PackageChainIdx, PackageInstanceIdx,
-	Scope, Tier,
+	BindingLookup, BindingTarget, DeclKind, Declarations, ItemLoc, ItemPath,
+	Namespace, NotFoundReason, PackageChainIdx, PackageInstanceIdx, Scope,
 };
 use super::imports::{
 	report_ambiguous_identifier, report_cannot_use_as_namespace,
@@ -123,6 +122,37 @@ struct PathResolution {
 	first_namespace_with_type_args: Option<(u32, ItemLoc)>,
 }
 
+/// What [`PathResolver::walk_path`] or [`PathResolver::resolve_path`] reached.
+/// Separate from [`BindingTarget`]: a `SymbolTable` never stores an
+/// inaccessible binding, whereas a path walk defers reporting an inaccessible
+/// final segment to its caller so the caller can name the kind of use (for
+/// example, a struct constructor vs. a plain identifier).
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(any(debug_assertions, test), derive(Debug))]
+pub(super) enum PathTarget {
+	Accessible(ItemLoc),
+	Inaccessible(ItemLoc),
+	Error,
+}
+
+impl PathTarget {
+	pub(super) fn loc(self) -> Option<ItemLoc> {
+		match self {
+			Self::Accessible(key) | Self::Inaccessible(key) => Some(key),
+			Self::Error => None,
+		}
+	}
+}
+
+impl From<BindingTarget> for PathTarget {
+	fn from(target: BindingTarget) -> Self {
+		match target {
+			BindingTarget::Accessible(loc) => Self::Accessible(loc),
+			BindingTarget::Error => Self::Error,
+		}
+	}
+}
+
 /// [`PathResolver::walk_path`]'s result: the target reached, and which
 /// segment it was reached at. Whether the whole path was consumed is a
 /// plain comparison ([`Self::is_complete`]) rather than its own variant
@@ -131,7 +161,7 @@ struct PathResolution {
 /// point its own diagnostic at the right segment.
 #[derive(Clone, Copy)]
 pub(super) struct PathWalk {
-	pub(super) target: BindingTarget,
+	pub(super) target: PathTarget,
 	pub(super) stopped_at: u32,
 }
 
@@ -175,10 +205,7 @@ impl<'r> PathResolver<'r> {
 
 	/// Resolves `segments`, starting from `accessor` — both the namespace
 	/// the path is written in and the identity privacy is checked against,
-	/// since those are always the same thing. `tier` applies to the *last*
-	/// segment only: every earlier one is always looked up in the `Type`
-	/// tier, since a module — the only thing a non-final segment can ever
-	/// name — always lives there.
+	/// since those are always the same thing.
 	///
 	/// Private: [`Self::resolve_path`] is the surface other modules
 	/// use — see [`PathResolution`]'s own doc comment for why.
@@ -187,7 +214,6 @@ impl<'r> PathResolver<'r> {
 		file_id: FileId,
 		accessor: Scope,
 		segments: &[PathSegment],
-		tier: Tier,
 	) -> PathResolution {
 		debug_assert!(
 			!segments.is_empty(),
@@ -201,24 +227,19 @@ impl<'r> PathResolver<'r> {
 		let mut first_namespace_with_type_args = None;
 		for (index, segment) in segments.iter().enumerate() {
 			let is_last = index + 1 == segments.len();
-			let seg_tier = if is_last { tier } else { Tier::Type };
-			let key = BindingKey::new(seg_tier, segment.ident.inner);
+			let name = segment.ident.inner;
 
 			// The first segment is unqualified: its scope, then the core
 			// prelude. Every later one is looked up only in `base`.
+			let namespaces = &self.decls.namespaces;
 			let outcome = if index == 0 {
-				self.decls.namespaces.lookup_unqualified(
+				namespaces.lookup_unqualified(
 					&self.decls.use_items,
 					accessor,
-					key,
+					name,
 				)
 			} else {
-				self.decls.namespaces.lookup(
-					&self.decls.use_items,
-					accessor,
-					base,
-					key,
-				)
+				namespaces.lookup(&self.decls.use_items, accessor, base, name)
 			};
 
 			match &outcome {
@@ -237,10 +258,10 @@ impl<'r> PathResolver<'r> {
 					let loc = target.loc();
 					if let Some(loc) = loc {
 						self.resolutions.record(
-							Site::new(
-								seg_tier,
-								SourceSpan::new(file_id, segment.ident.span),
-							),
+							Site::Name(SourceSpan::new(
+								file_id,
+								segment.ident.span,
+							)),
 							Reference::from_lookup(loc, *import),
 						);
 					}
@@ -341,7 +362,7 @@ impl<'r> PathResolver<'r> {
 	///
 	/// The last segment's own visibility is not reported here: an item not
 	/// visible to `accessor`, whether named directly or through an import
-	/// that could not make it so, comes back `BindingTarget::Inaccessible`,
+	/// that could not make it so, comes back `PathTarget::Inaccessible`,
 	/// and the caller reports it, as only the caller knows what the item is
 	/// used for ([`Self::resolve_definition`] is the plain report).
 	///
@@ -360,16 +381,10 @@ impl<'r> PathResolver<'r> {
 		file_id: FileId,
 		accessor: Scope,
 		segments: &[PathSegment],
-		tier: Tier,
 	) -> PathWalk {
-		let resolution =
-			self.try_resolve_path(file_id, accessor, segments, tier);
+		let resolution = self.try_resolve_path(file_id, accessor, segments);
 		let stopped_at = resolution.stopped_at;
 		let is_last = stopped_at as usize + 1 == segments.len();
-		// Every segment but the last is always looked up in the `Type`
-		// tier (see `try_resolve_path`) — `tier` only applies once we've
-		// actually reached the last one.
-		let seg_tier = if is_last { tier } else { Tier::Type };
 		let span = segments[stopped_at as usize].ident.span;
 
 		if let Some((index, loc)) = resolution.first_namespace_with_type_args {
@@ -391,7 +406,7 @@ impl<'r> PathResolver<'r> {
 					// The named item itself is not visible here: the caller, which
 					// knows what it is used for, reports it.
 					Some((bad, loc)) if is_last && bad == stopped_at => {
-						BindingTarget::Inaccessible(loc)
+						PathTarget::Inaccessible(loc)
 					}
 					Some((bad, loc)) => {
 						self.diagnostics.push(report_private_identifier(
@@ -404,9 +419,9 @@ impl<'r> PathResolver<'r> {
 							),
 							Some(loc),
 						));
-						target
+						PathTarget::from(target)
 					}
-					None => target,
+					None => PathTarget::from(target),
 				}
 			}
 			BindingLookup::NotFound { reason } => {
@@ -414,25 +429,19 @@ impl<'r> PathResolver<'r> {
 				// reported it.
 				if !segments[stopped_at as usize].is_missing() {
 					let name = segments[stopped_at as usize].ident.inner;
-					let diagnostic = report_not_found(
-						self.strings,
-						file_id,
-						span,
-						seg_tier,
-						name,
-					);
+					let diagnostic =
+						report_not_found(self.strings, file_id, span, name);
 					let diagnostic = explain_not_found(
 						self.decls,
 						self.strings,
 						accessor,
 						name,
-						seg_tier,
 						reason,
 						diagnostic,
 					);
 					self.diagnostics.push(diagnostic);
 				}
-				BindingTarget::Error
+				PathTarget::Error
 			}
 			BindingLookup::Ambiguous(mut candidates) => {
 				self.diagnostics.push(report_ambiguous_identifier(
@@ -442,7 +451,7 @@ impl<'r> PathResolver<'r> {
 					SourceSpan::new(file_id, span),
 					&mut candidates,
 				));
-				BindingTarget::Error
+				PathTarget::Error
 			}
 		};
 
@@ -459,14 +468,13 @@ impl<'r> PathResolver<'r> {
 		file_id: FileId,
 		accessor: Scope,
 		segments: &[PathSegment],
-		tier: Tier,
-	) -> BindingTarget {
-		let walk = self.walk_path(file_id, accessor, segments, tier);
+	) -> PathTarget {
+		let walk = self.walk_path(file_id, accessor, segments);
 		if walk.is_complete(segments) {
 			return walk.target;
 		}
 		// `None` here means an already-errored placeholder
-		// (`BindingTarget::Error`) mid-path — already diagnosed by
+		// (`PathTarget::Error`) mid-path — already diagnosed by
 		// whoever caused that, nothing new to report.
 		if let Some(loc) = walk.target.loc() {
 			self.diagnostics.push(report_cannot_use_as_namespace(
@@ -480,7 +488,7 @@ impl<'r> PathResolver<'r> {
 				loc,
 			));
 		}
-		BindingTarget::Error
+		PathTarget::Error
 	}
 
 	/// [`Self::resolve_path`] for a caller that only needs the definition and
@@ -493,10 +501,9 @@ impl<'r> PathResolver<'r> {
 		file_id: FileId,
 		accessor: Scope,
 		segments: &[PathSegment],
-		tier: Tier,
 	) -> Result<ItemLoc, ()> {
-		let target = self.resolve_path(file_id, accessor, segments, tier);
-		if let BindingTarget::Inaccessible(loc) = target {
+		let target = self.resolve_path(file_id, accessor, segments);
+		if let PathTarget::Inaccessible(loc) = target {
 			let segment = segments.last().unwrap();
 			self.diagnostics.push(report_private_identifier(
 				&self.decls.namespaces,
@@ -523,7 +530,7 @@ pub enum ItemReach {
 }
 
 impl Declarations {
-	/// How code written in `accessor` can name `item`, used as `tier` says.
+	/// How code written in `accessor` can name `item`.
 	///
 	/// The path is `item`'s declared path ([`Self::declared_path`]): from
 	/// `package` for an item of `accessor`'s own package, from the prelude
@@ -531,13 +538,8 @@ impl Declarations {
 	/// `accessor` would be, and must be visible there and name the
 	/// declaration it stands for. An item of another package is
 	/// `Unreachable`, as is one only a re-export would make visible.
-	pub fn import_path(
-		&self,
-		accessor: Scope,
-		item: ItemLoc,
-		tier: Tier,
-	) -> ItemReach {
-		let name = BindingKey::new(tier, self.item(item).name.inner);
+	pub fn import_path(&self, accessor: Scope, item: ItemLoc) -> ItemReach {
+		let name = self.item(item).name.inner;
 		if self
 			.is_usable_binding_of(self.lookup_unqualified(accessor, name), item)
 		{
@@ -547,9 +549,8 @@ impl Declarations {
 		let path = self.declared_path(item);
 
 		let mut base = if path.package == self.accessor_package(accessor) {
-			let root = BindingKey::ty(Keyword::Package.symbol());
 			let BindingLookup::Found { target, .. } =
-				self.lookup_unqualified(accessor, root)
+				self.lookup_unqualified(accessor, Keyword::Package.symbol())
 			else {
 				unreachable!("every scope binds `package`")
 			};
@@ -560,18 +561,16 @@ impl Declarations {
 			return ItemReach::Unreachable;
 		};
 
-		for (index, &step) in path.steps.iter().enumerate() {
-			let tier = if index + 1 == path.steps.len() {
-				tier
-			} else {
-				Tier::Type
-			};
-			let key = BindingKey::new(tier, self.item(step).name.inner);
+		for &step in &path.steps {
+			let name = self.item(step).name.inner;
 			let found = match base {
-				None => self.lookup_unqualified(accessor, key),
-				Some(base) => {
-					self.namespaces.lookup(&self.use_items, accessor, base, key)
-				}
+				None => self.lookup_unqualified(accessor, name),
+				Some(base) => self.namespaces.lookup(
+					&self.use_items,
+					accessor,
+					base,
+					name,
+				),
 			};
 			if !self.is_usable_binding_of(found, step) {
 				return ItemReach::Unreachable;
@@ -584,10 +583,10 @@ impl Declarations {
 	fn lookup_unqualified(
 		&self,
 		accessor: Scope,
-		key: BindingKey,
+		name: SymbolU32,
 	) -> BindingLookup {
 		self.namespaces
-			.lookup_unqualified(&self.use_items, accessor, key)
+			.lookup_unqualified(&self.use_items, accessor, name)
 	}
 
 	/// `path`, which [`Self::import_path`] found for `accessor`, as a `use`
@@ -630,16 +629,14 @@ impl Declarations {
 	}
 }
 
-/// `diagnostic`, which says nothing visible binds `name` in `accessor` as
-/// `tier` looks it up, with what `reason` explains: the private binding a
-/// glob passed over, or where an item core binds privately can be imported
-/// from.
+/// `diagnostic`, which says nothing visible binds `name` in `accessor`,
+/// with what `reason` explains: the private binding a glob passed over, or
+/// where an item core binds privately can be imported from.
 pub(super) fn explain_not_found(
 	decls: &Declarations,
 	strings: &StringInterner,
 	accessor: Scope,
 	name: SymbolU32,
-	tier: Tier,
 	reason: NotFoundReason,
 	diagnostic: Diagnostic<FileId>,
 ) -> Diagnostic<FileId> {
@@ -656,8 +653,7 @@ pub(super) fn explain_not_found(
 			)))
 		}
 		NotFoundReason::PrivateInCoreRoot(item) => {
-			let ItemReach::Importable(path) =
-				decls.import_path(accessor, item, tier)
+			let ItemReach::Importable(path) = decls.import_path(accessor, item)
 			else {
 				return diagnostic;
 			};
@@ -677,22 +673,17 @@ pub(super) fn collect_package_instances(
 	decls: &Declarations,
 	accessor: Scope,
 	segments: &[PathSegment],
-	final_tier: Tier,
 ) -> SmallVec<[PackageInstanceIdx; 4]> {
 	let mut instances = SmallVec::new();
 	let mut base = Namespace::from(accessor);
 	for (index, segment) in segments.iter().enumerate() {
 		let is_last = index + 1 == segments.len();
-		let seg_tier = if is_last { final_tier } else { Tier::Type };
-		let key = BindingKey::new(seg_tier, segment.ident.inner);
+		let name = segment.ident.inner;
+		let namespaces = &decls.namespaces;
 		let outcome = if index == 0 {
-			decls
-				.namespaces
-				.lookup_unqualified(&decls.use_items, accessor, key)
+			namespaces.lookup_unqualified(&decls.use_items, accessor, name)
 		} else {
-			decls
-				.namespaces
-				.lookup(&decls.use_items, accessor, base, key)
+			namespaces.lookup(&decls.use_items, accessor, base, name)
 		};
 		let BindingLookup::Found { target, chain, .. } = outcome else {
 			break;
@@ -720,23 +711,16 @@ pub(super) fn collect_package_instances(
 	instances
 }
 
-/// One code regardless of tier — matches rustc, which reports both
-/// "cannot find type `X`" and "cannot find value `X`" as the same E0425,
-/// only the noun in the message differing.
 fn report_not_found(
 	strings: &StringInterner,
 	file_id: FileId,
 	span: TextSpan,
-	tier: Tier,
 	name: SymbolU32,
 ) -> Diagnostic<FileId> {
 	let name = strings.resolve(name).unwrap();
 	Diagnostic::error()
 		.with_code(DiagnosticCode::UndeclaredIdentifier.code())
-		.with_message(format!(
-			"cannot find {} `{name}` in this scope",
-			tier.noun()
-		))
+		.with_message(format!("cannot find `{name}` in this scope"))
 		.with_label(SourceSpan::new(file_id, span).primary_label())
 }
 
@@ -765,12 +749,12 @@ mod tests {
 	#[must_use]
 	struct ResolutionResult<'a> {
 		case: &'a TestCase,
-		target: BindingTarget,
+		target: PathTarget,
 		diagnostics: Vec<Diagnostic<FileId>>,
 	}
 
 	impl ResolutionResult<'_> {
-		fn target(&self) -> BindingTarget {
+		fn target(&self) -> PathTarget {
 			self.target
 		}
 
@@ -785,7 +769,7 @@ mod tests {
 		#[track_caller]
 		fn expect_success(&self) -> ItemLoc {
 			self.diagnostics().assert_none();
-			let BindingTarget::Accessible(key) = self.target else {
+			let PathTarget::Accessible(key) = self.target else {
 				panic!(
 					"expected an accessible definition, got {:?}",
 					self.target
@@ -894,12 +878,7 @@ mod tests {
 		}
 
 		/// Inspects the raw outcome, including partial paths and inaccessible hops.
-		fn try_resolve(
-			&mut self,
-			from: Scope,
-			tier: Tier,
-			path: &str,
-		) -> PathResolution {
+		fn try_resolve(&mut self, from: Scope, path: &str) -> PathResolution {
 			let segments = self.segments(path, None);
 			let file_id = self.decls.namespaces.file_id(from.into());
 			PathResolver::new(
@@ -909,26 +888,20 @@ mod tests {
 				&self.decls,
 				&self.graph.asts,
 			)
-			.try_resolve_path(file_id, from, &segments, tier)
+			.try_resolve_path(file_id, from, &segments)
 		}
 
 		/// Uses the complete-path API: stopping early produces an error target.
-		fn resolve(
-			&mut self,
-			from: Scope,
-			tier: Tier,
-			path: &str,
-		) -> ResolutionResult<'_> {
+		fn resolve(&mut self, from: Scope, path: &str) -> ResolutionResult<'_> {
 			let file_id = self.decls.namespaces.file_id(from.into());
 			let segments = self.segments(path, None);
-			self.resolve_segments(file_id, from, tier, &segments)
+			self.resolve_segments(file_id, from, &segments)
 		}
 
 		fn resolve_segments(
 			&self,
 			file_id: FileId,
 			from: Scope,
-			tier: Tier,
 			segments: &[PathSegment],
 		) -> ResolutionResult<'_> {
 			let mut diagnostics = Vec::new();
@@ -940,7 +913,7 @@ mod tests {
 				&self.decls,
 				&self.graph.asts,
 			)
-			.resolve_path(file_id, from, segments, tier);
+			.resolve_path(file_id, from, segments);
 			ResolutionResult {
 				case: self,
 				target,
@@ -957,8 +930,8 @@ mod tests {
 
 		// Core imports `RawPtr` privately: outside core the name is not
 		// there, and the error says where the item is public.
-		let result = case.resolve(root, Tier::Type, "RawPtr");
-		assert!(matches!(result.target(), BindingTarget::Error));
+		let result = case.resolve(root, "RawPtr");
+		assert!(matches!(result.target(), PathTarget::Error));
 		let diagnostics = result.diagnostics();
 		diagnostics.assert_codes(&[DiagnosticCode::UndeclaredIdentifier]);
 		diagnostics.assert_error_with(
@@ -966,7 +939,7 @@ mod tests {
 			|diagnostic| {
 				assert_eq!(
 					diagnostic.message,
-					"cannot find type `RawPtr` in this scope"
+					"cannot find `RawPtr` in this scope"
 				);
 				assert_eq!(
 					diagnostic.notes,
@@ -977,7 +950,7 @@ mod tests {
 		);
 
 		// A private declaration of core's root has no public path to suggest.
-		let result = case.resolve(root, Tier::Value, "ASCII_CASE_MASK");
+		let result = case.resolve(root, "ASCII_CASE_MASK");
 		let diagnostics = result.diagnostics();
 		diagnostics.assert_codes(&[DiagnosticCode::UndeclaredIdentifier]);
 		diagnostics.assert_error_with(
@@ -986,23 +959,22 @@ mod tests {
 		);
 
 		// Naming core's root explicitly still finds the private binding.
-		let result = case.resolve(root, Tier::Type, "core::RawPtr");
-		assert!(matches!(result.target(), BindingTarget::Inaccessible(_)));
+		let result = case.resolve(root, "core::RawPtr");
+		assert!(matches!(result.target(), PathTarget::Inaccessible(_)));
 
 		// Inside core, its root's private names are still in reach.
 		let core = case
 			.decls
 			.namespaces
 			.package_scope(case.decls.namespaces.core_package());
-		let string = case.resolve(core, Tier::Type, "string").expect_success();
+		let string = case.resolve(core, "string").expect_success();
 		let string = case
 			.decls
 			.namespaces
 			.as_scope(case.decls.entered_by(string).unwrap())
 			.unwrap();
-		case.resolve(string, Tier::Value, "ASCII_CASE_MASK")
-			.expect_success();
-		case.resolve(string, Tier::Type, "RawPtr").expect_success();
+		case.resolve(string, "ASCII_CASE_MASK").expect_success();
+		case.resolve(string, "RawPtr").expect_success();
 	}
 
 	impl TestCase {
@@ -1013,14 +985,14 @@ mod tests {
 		}
 
 		fn module_scope(&mut self, from: Scope, path: &str) -> Scope {
-			let loc = self.resolve(from, Tier::Type, path).expect_success();
+			let loc = self.resolve(from, path).expect_success();
 			let namespace = self.decls.entered_by(loc).unwrap();
 			self.decls.namespaces.as_scope(namespace).unwrap()
 		}
 
 		/// How `accessor` can name `item`, as a test reads it.
-		fn reach(&self, accessor: Scope, item: ItemLoc, tier: Tier) -> String {
-			match self.decls.import_path(accessor, item, tier) {
+		fn reach(&self, accessor: Scope, item: ItemLoc) -> String {
+			match self.decls.import_path(accessor, item) {
 				ItemReach::InScope => "in scope".to_string(),
 				ItemReach::Importable(path) => {
 					self.decls.use_path_text(accessor, &path, &self.strings)
@@ -1034,13 +1006,11 @@ mod tests {
 	fn a_core_item_is_imported_from_the_prelude_or_already_in_scope() {
 		let mut case = TestCase::new("");
 		let (root, core) = (case.root_namespace(), case.core_namespace());
-		let raw_ptr = case
-			.resolve(core, Tier::Type, "ptr::RawPtr")
-			.expect_success();
-		assert_eq!(case.reach(root, raw_ptr, Tier::Type), "ptr::RawPtr");
+		let raw_ptr = case.resolve(core, "ptr::RawPtr").expect_success();
+		assert_eq!(case.reach(root, raw_ptr), "ptr::RawPtr");
 
-		let option = case.resolve(core, Tier::Type, "Option").expect_success();
-		assert_eq!(case.reach(root, option, Tier::Type), "in scope");
+		let option = case.resolve(core, "Option").expect_success();
+		assert_eq!(case.reach(root, option), "in scope");
 	}
 
 	#[test]
@@ -1051,20 +1021,19 @@ mod tests {
 			 struct Local();",
 		);
 		let root = case.root_namespace();
-		let circle = case
-			.resolve(root, Tier::Type, "shapes::round::Circle")
-			.expect_success();
+		let circle =
+			case.resolve(root, "shapes::round::Circle").expect_success();
 		let user = case.module_scope(root, "user");
 		for accessor in [root, user] {
 			assert_eq!(
-				case.reach(accessor, circle, Tier::Type),
+				case.reach(accessor, circle),
 				"package::shapes::round::Circle"
 			);
 		}
 
-		let local = case.resolve(root, Tier::Type, "Local").expect_success();
-		assert_eq!(case.reach(root, local, Tier::Type), "in scope");
-		assert_eq!(case.reach(user, local, Tier::Type), "package::Local");
+		let local = case.resolve(root, "Local").expect_success();
+		assert_eq!(case.reach(root, local), "in scope");
+		assert_eq!(case.reach(user, local), "package::Local");
 	}
 
 	#[test]
@@ -1075,16 +1044,12 @@ mod tests {
 		);
 		let (root, core) = (case.root_namespace(), case.core_namespace());
 		let shapes = case.module_scope(root, "shapes");
-		let square = case
-			.resolve(shapes, Tier::Type, "hidden::Square")
-			.expect_success();
-		assert_eq!(case.reach(root, square, Tier::Type), "unreachable");
+		let square = case.resolve(shapes, "hidden::Square").expect_success();
+		assert_eq!(case.reach(root, square), "unreachable");
 
 		// The program's own `ptr` hides core's from the prelude.
-		let raw_ptr = case
-			.resolve(core, Tier::Type, "ptr::RawPtr")
-			.expect_success();
-		assert_eq!(case.reach(root, raw_ptr, Tier::Type), "unreachable");
+		let raw_ptr = case.resolve(core, "ptr::RawPtr").expect_success();
+		assert_eq!(case.reach(root, raw_ptr), "unreachable");
 	}
 
 	#[test]
@@ -1097,9 +1062,7 @@ mod tests {
 		case.diagnostics().assert_none();
 
 		let root = case.root_namespace();
-		let key = case
-			.resolve(root, Tier::Type, "inner::Widget")
-			.expect_success();
+		let key = case.resolve(root, "inner::Widget").expect_success();
 		assert!(matches!(key.symbol_kind(&case.decls), DeclKind::Struct(_)));
 	}
 
@@ -1114,10 +1077,8 @@ mod tests {
 		case.diagnostics().assert_none();
 
 		let root = case.root_namespace();
-		let key = case.resolve(root, Tier::Type, "Widget").expect_success();
-		let original = case
-			.resolve(root, Tier::Type, "inner::Widget")
-			.expect_success();
+		let key = case.resolve(root, "Widget").expect_success();
+		let original = case.resolve(root, "inner::Widget").expect_success();
 		assert_eq!(key, original);
 	}
 
@@ -1136,14 +1097,13 @@ mod tests {
 		case.diagnostics().assert_none();
 
 		let root = case.root_namespace();
-		let inner_key =
-			case.resolve(root, Tier::Type, "inner").expect_success();
+		let inner_key = case.resolve(root, "inner").expect_success();
 		let DeclKind::Module(inner) = inner_key.symbol_kind(&case.decls) else {
 			panic!("expected a module");
 		};
 		let inner_namespace = case.decls.modules[usize::from(inner)].scope;
 
-		let resolution = case.try_resolve(inner_namespace, Tier::Type, "Outer");
+		let resolution = case.try_resolve(inner_namespace, "Outer");
 		assert_eq!(resolution.stopped_at, 0);
 		assert!(matches!(
 			resolution.stopped_with,
@@ -1162,8 +1122,7 @@ mod tests {
 		case.diagnostics().assert_none();
 
 		let root = case.root_namespace();
-		let resolution =
-			case.try_resolve(root, Tier::Type, "inner::deeper::Outer");
+		let resolution = case.try_resolve(root, "inner::deeper::Outer");
 		assert_eq!(resolution.stopped_at, 2);
 		assert!(matches!(
 			resolution.stopped_with,
@@ -1179,13 +1138,13 @@ mod tests {
 		case.diagnostics().assert_none();
 
 		let root = case.root_namespace();
-		let key = case.resolve(root, Tier::Type, "i32").expect_success();
+		let key = case.resolve(root, "i32").expect_success();
 		assert!(matches!(
 			key.symbol_kind(&case.decls),
 			DeclKind::TypeAlias(_)
 		));
 
-		let resolution = case.try_resolve(root, Tier::Type, "inner::i32");
+		let resolution = case.try_resolve(root, "inner::i32");
 		assert_eq!(resolution.stopped_at, 1);
 		assert!(matches!(
 			resolution.stopped_with,
@@ -1199,7 +1158,7 @@ mod tests {
 		case.diagnostics().assert_none();
 
 		let root = case.root_namespace();
-		let key = case.resolve(root, Tier::Type, "i32").expect_success();
+		let key = case.resolve(root, "i32").expect_success();
 		assert_eq!(key.namespace, root.into());
 		assert!(matches!(key.symbol_kind(&case.decls), DeclKind::Struct(_)));
 	}
@@ -1213,7 +1172,7 @@ mod tests {
 		case.diagnostics().assert_none();
 
 		let root = case.root_namespace();
-		let key = case.resolve(root, Tier::Type, "core::i32").expect_success();
+		let key = case.resolve(root, "core::i32").expect_success();
 		let core = case
 			.decls
 			.namespaces
@@ -1234,7 +1193,7 @@ mod tests {
 		case.diagnostics().assert_none();
 
 		let root = case.root_namespace();
-		let key = case.resolve(root, Tier::Type, "core").expect_success();
+		let key = case.resolve(root, "core").expect_success();
 		assert_eq!(key.namespace, root.into());
 		assert!(matches!(
 			key.symbol_kind(&case.decls),
@@ -1252,9 +1211,7 @@ mod tests {
 		case.diagnostics().assert_none();
 
 		let root = case.root_namespace();
-		let key = case
-			.resolve(root, Tier::Type, "kernel::i32")
-			.expect_success();
+		let key = case.resolve(root, "kernel::i32").expect_success();
 		let core = case
 			.decls
 			.namespaces
@@ -1271,24 +1228,22 @@ mod tests {
 		case.diagnostics().assert_none();
 
 		let root = case.root_namespace();
-		let module = case
-			.resolve(root, Tier::Type, "core::intrinsics")
-			.expect_success();
+		let module = case.resolve(root, "core::intrinsics").expect_success();
 		let DeclKind::Module(module) = module.symbol_kind(&case.decls) else {
 			panic!("`core::intrinsics` is a module")
 		};
 		let intrinsics =
 			Namespace::from(case.decls.modules[usize::from(module)].scope);
 		for path in ["intrinsics::i32_add", "core::intrinsics::i32_add"] {
-			let key = case.resolve(root, Tier::Value, path).expect_success();
+			let key = case.resolve(root, path).expect_success();
 			assert_eq!(key.namespace, intrinsics, "{path}");
 		}
-		let unqualified = case.try_resolve(root, Tier::Value, "i32_add");
+		let unqualified = case.try_resolve(root, "i32_add");
 		assert!(matches!(
 			unqualified.stopped_with,
 			BindingLookup::NotFound { .. }
 		));
-		let trap = case.resolve(root, Tier::Value, "trap").expect_success();
+		let trap = case.resolve(root, "trap").expect_success();
 		assert_eq!(trap.namespace, intrinsics);
 	}
 
@@ -1303,9 +1258,7 @@ mod tests {
 		case.diagnostics().assert_none();
 
 		let root = case.root_namespace();
-		let original = case
-			.resolve(root, Tier::Type, "inner::Point")
-			.expect_success();
+		let original = case.resolve(root, "inner::Point").expect_success();
 		let file_id = case.decls.namespaces.file_id(root.into());
 		let path = "inner::Point::member";
 		let segments = case.segments(path, Some(source.find(path).unwrap()));
@@ -1318,19 +1271,18 @@ mod tests {
 			&case.decls,
 			&case.graph.asts,
 		)
-		.walk_path(file_id, root, &segments, Tier::Type);
+		.walk_path(file_id, root, &segments);
 
 		DiagnosticView::new("walk", &diagnostics, &case.graph.files)
 			.assert_none();
 		assert_eq!(walk.stopped_at, 1);
-		let BindingTarget::Accessible(key) = walk.target else {
+		let PathTarget::Accessible(key) = walk.target else {
 			panic!("expected Point, got {:?}", walk.target);
 		};
 		assert_eq!(key, original);
 
-		let result =
-			case.resolve_segments(file_id, root, Tier::Type, &segments);
-		assert!(matches!(result.target(), BindingTarget::Error));
+		let result = case.resolve_segments(file_id, root, &segments);
+		assert!(matches!(result.target(), PathTarget::Error));
 		result
 			.diagnostics()
 			.assert_codes(&[DiagnosticCode::CannotUseAsNamespace]);
@@ -1394,8 +1346,8 @@ mod tests {
 
 		let root = case.root_namespace();
 		for path in ["i32", "i32::member"] {
-			let result = case.resolve(root, Tier::Type, path);
-			assert!(matches!(result.target(), BindingTarget::Error), "{path}");
+			let result = case.resolve(root, path);
+			assert!(matches!(result.target(), PathTarget::Error), "{path}");
 			result.diagnostics().assert_none();
 		}
 	}
@@ -1406,7 +1358,7 @@ mod tests {
 		case.diagnostics().assert_none();
 
 		let root = case.root_namespace();
-		let resolution = case.try_resolve(root, Tier::Type, "DoesNotExist");
+		let resolution = case.try_resolve(root, "DoesNotExist");
 		assert_eq!(resolution.stopped_at, 0);
 		assert!(matches!(
 			resolution.stopped_with,
@@ -1429,9 +1381,7 @@ mod tests {
 		case.diagnostics().assert_none();
 
 		let root = case.root_namespace();
-		let key = case
-			.resolve(root, Tier::Value, "math::add")
-			.expect_success();
+		let key = case.resolve(root, "math::add").expect_success();
 		assert!(matches!(
 			key.symbol_kind(&case.decls),
 			DeclKind::Function(_)
@@ -1448,9 +1398,7 @@ mod tests {
 		case.diagnostics().assert_none();
 
 		let root = case.root_namespace();
-		let key = case
-			.resolve(root, Tier::Value, "inner::helper")
-			.expect_success();
+		let key = case.resolve(root, "inner::helper").expect_success();
 		assert!(matches!(
 			key.symbol_kind(&case.decls),
 			DeclKind::Function(_)
@@ -1472,7 +1420,7 @@ mod tests {
 		case.diagnostics().assert_none();
 
 		let root = case.root_namespace();
-		let resolution = case.try_resolve(root, Tier::Type, "a::b::C");
+		let resolution = case.try_resolve(root, "a::b::C");
 		assert_eq!(resolution.stopped_at, 2);
 		let BindingLookup::Found {
 			target: BindingTarget::Accessible(target),
@@ -1498,8 +1446,7 @@ mod tests {
 			.name;
 		assert_eq!(case.strings.resolve(name.inner), Some("b"));
 		let namespace = case.decls.modules[usize::from(module)].scope;
-		let original =
-			case.resolve(namespace, Tier::Type, "C").expect_success();
+		let original = case.resolve(namespace, "C").expect_success();
 		assert_eq!(target, original);
 	}
 
@@ -1515,7 +1462,7 @@ mod tests {
 		case.diagnostics().assert_none();
 
 		let root = case.root_namespace();
-		let resolution = case.try_resolve(root, Tier::Type, "a::b::C");
+		let resolution = case.try_resolve(root, "a::b::C");
 		assert_eq!(resolution.first_inaccessible, None);
 		assert_eq!(resolution.stopped_at, 2);
 		let BindingLookup::Found {
@@ -1547,12 +1494,11 @@ mod tests {
 		let file_id = case.decls.namespaces.file_id(root.into());
 		let path_start = source.rfind("DoesNotExist").unwrap();
 		let segments = case.segments("DoesNotExist", Some(path_start));
-		let result =
-			case.resolve_segments(file_id, root, Tier::Value, &segments);
+		let result = case.resolve_segments(file_id, root, &segments);
 		let target = result.target();
 		let diagnostics = result.diagnostics();
 
-		assert!(matches!(target, BindingTarget::Error));
+		assert!(matches!(target, PathTarget::Error));
 		diagnostics.assert_codes(&[DiagnosticCode::UndeclaredIdentifier]);
 		diagnostics.assert_error_with(
 			DiagnosticCode::UndeclaredIdentifier,
@@ -1564,7 +1510,7 @@ mod tests {
 				);
 				assert_eq!(
 					diagnostic.message,
-					"cannot find value `DoesNotExist` in this scope"
+					"cannot find `DoesNotExist` in this scope"
 				);
 			},
 		);
@@ -1591,12 +1537,11 @@ mod tests {
 		let file_id = case.decls.namespaces.file_id(root.into());
 		let path_start = source.rfind("i32").unwrap();
 		let segments = case.segments("i32", Some(path_start));
-		let result =
-			case.resolve_segments(file_id, root, Tier::Type, &segments);
+		let result = case.resolve_segments(file_id, root, &segments);
 		let target = result.target();
 		let diagnostics = result.diagnostics();
 
-		assert!(matches!(target, BindingTarget::Error));
+		assert!(matches!(target, PathTarget::Error));
 		diagnostics.assert_codes(&[DiagnosticCode::AmbiguousIdentifier]);
 		diagnostics.assert_error_with(
 			DiagnosticCode::AmbiguousIdentifier,
@@ -1631,9 +1576,8 @@ mod tests {
 		let segments = case.segments("a::C", Some(path_start));
 
 		// The walk answers the item inaccessible and reports nothing...
-		let result =
-			case.resolve_segments(file_id, root, Tier::Type, &segments);
-		assert!(matches!(result.target(), BindingTarget::Inaccessible(_)));
+		let result = case.resolve_segments(file_id, root, &segments);
+		assert!(matches!(result.target(), PathTarget::Inaccessible(_)));
 		result.diagnostics().assert_none();
 
 		// ...and the plain caller reports it once, still with its definition.
@@ -1645,7 +1589,7 @@ mod tests {
 			&case.decls,
 			&case.graph.asts,
 		)
-		.resolve_definition(file_id, root, &segments, Tier::Type);
+		.resolve_definition(file_id, root, &segments);
 		assert!(definition.is_ok());
 		let diagnostics =
 			DiagnosticView::new("resolve", &diagnostics, &case.graph.files);
@@ -1669,12 +1613,11 @@ mod tests {
 		let file_id = case.decls.namespaces.file_id(root.into());
 		let path_start = source.rfind("a::b::C").unwrap();
 		let segments = case.segments("a::b::C", Some(path_start));
-		let result =
-			case.resolve_segments(file_id, root, Tier::Type, &segments);
+		let result = case.resolve_segments(file_id, root, &segments);
 		let target = result.target();
 		let diagnostics = result.diagnostics();
 
-		let BindingTarget::Accessible(key) = target else {
+		let PathTarget::Accessible(key) = target else {
 			panic!("expected Accessible, got {target:?}");
 		};
 
@@ -1712,12 +1655,11 @@ mod tests {
 		let file_id = case.decls.namespaces.file_id(root.into());
 		let path_start = source.rfind("Point::x").unwrap();
 		let segments = case.segments("Point::x", Some(path_start));
-		let result =
-			case.resolve_segments(file_id, root, Tier::Type, &segments);
+		let result = case.resolve_segments(file_id, root, &segments);
 		let target = result.target();
 		let diagnostics = result.diagnostics();
 
-		assert!(matches!(target, BindingTarget::Error));
+		assert!(matches!(target, PathTarget::Error));
 		diagnostics.assert_codes(&[DiagnosticCode::CannotUseAsNamespace]);
 		diagnostics.assert_error_with(
 			DiagnosticCode::CannotUseAsNamespace,
@@ -1822,14 +1764,12 @@ mod tests {
 				case.decls.namespaces.file_id(root.into()),
 				root,
 				&segments,
-				Tier::Value,
 			);
 			assert!(walk.is_complete(&segments), "{path}");
 			let collected = collect_package_instances(
 				&case.decls,
 				root,
 				&segments[..=walk.stopped_at as usize],
-				Tier::Value,
 			);
 			assert_eq!(
 				instance_names(&case, &collected),
@@ -1838,8 +1778,8 @@ mod tests {
 			);
 		}
 
-		// Partial walk stopping at an enum for an associated member in `Tier::Value`
-		// must look up the stopped enum segment in `Tier::Type`.
+		// Partial walk stopping at an enum for an associated member
+		// collects package instances up to the stopped enum segment.
 		let assoc_segments = case.segments("E::ASSOC", None);
 		let walk = PathResolver::new(
 			&mut Vec::new(),
@@ -1852,19 +1792,12 @@ mod tests {
 			case.decls.namespaces.file_id(root.into()),
 			root,
 			&assoc_segments,
-			Tier::Value,
 		);
 		assert!(!walk.is_complete(&assoc_segments));
-		let final_tier = if walk.is_complete(&assoc_segments) {
-			Tier::Value
-		} else {
-			Tier::Type
-		};
 		let collected = collect_package_instances(
 			&case.decls,
 			root,
 			&assoc_segments[..=walk.stopped_at as usize],
-			final_tier,
 		);
 		assert_eq!(instance_names(&case, &collected), ["mid", "inn"]);
 	}

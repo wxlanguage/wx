@@ -1381,22 +1381,27 @@ pub(super) fn known_distinct(
 }
 
 pub(super) fn report_not_a_trait_bound(
+	namespaces: &super::decls::Namespaces,
 	file_id: FileId,
 	strings: &StringInterner,
 	name: Spanned<SymbolU32>,
+	loc: super::decls::ItemLoc,
 	kind: DeclKind,
 ) -> Diagnostic<FileId> {
 	let name_str = strings.resolve(name.inner).unwrap();
+	let noun = kind.noun();
 	Diagnostic::error()
 		.with_code(DiagnosticCode::NotATraitBound.code())
-		.with_message(format!(
-			"expected trait, found {} `{name_str}`",
-			kind.noun()
-		))
+		.with_message(format!("expected trait, found {noun} `{name_str}`"))
 		.with_label(
 			SourceSpan::new(file_id, name.span)
 				.primary_label()
 				.with_message("not a trait"),
+		)
+		.with_label(
+			loc.source_span(namespaces).secondary_label().with_message(
+				format!("`{name_str}` is the {noun} declared here"),
+			),
 		)
 }
 

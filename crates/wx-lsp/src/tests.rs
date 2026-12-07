@@ -1077,6 +1077,28 @@ fn hover_renders_a_type_alias_with_its_bounds() {
 	assert_eq!(hover("Plain", 1), wx("type Plain = u32"));
 }
 
+/// An inherent alias named off its impl's target hovers as written, under
+/// the impl, and goes to its declaration.
+#[test]
+fn an_inherent_alias_hovers_and_goes_to_its_declaration() {
+	let root = PathBuf::from("/test/main.wx");
+	let source = indoc::indoc! {"
+		struct W<T>(value: T);
+		impl<T> W<T> { type Inner: Eq = T; }
+		func f(x: W<u8>::Inner) {}
+	"};
+	let (state, _) = analyzed(&root, source);
+	let uri = Uri::from_file_path(&root).unwrap();
+	let hover = hover_text(&state, &uri, source, "Inner", 1)
+		.expect("a hover on the use");
+	assert_eq!(hover, "```wx\nimpl<T> W<T>\ntype Inner: Eq = T\n```");
+	let location = scalar(requests::goto_definition(
+		&state,
+		&definition_params(&uri, position_of(source, "Inner", 1)),
+	));
+	assert_eq!(location.range.start, position_of(source, "Inner", 0));
+}
+
 #[test]
 fn hover_renders_a_constant_parameter_as_a_constant() {
 	let root = PathBuf::from("/test/main.wx");
@@ -2518,9 +2540,9 @@ fn completion_of_a_use_path_starts_in_its_scope_and_the_prelude() {
 		"fmt",
 		"intrinsics",
 		"iter",
+		"mod",
 		"package",
 		"ptr",
-		"self",
 		"shapes",
 		"string",
 	];
@@ -2542,9 +2564,9 @@ fn completion_of_a_use_path_starts_in_its_scope_and_the_prelude() {
 			"fmt",
 			"intrinsics",
 			"iter",
+			"mod",
 			"package",
 			"ptr",
-			"self",
 			"string",
 			"super"
 		]
@@ -2558,9 +2580,9 @@ fn completion_of_a_use_path_starts_in_its_scope_and_the_prelude() {
 			"fmt",
 			"intrinsics",
 			"iter",
+			"mod",
 			"package",
 			"ptr",
-			"self",
 			"string",
 			"super"
 		]
@@ -2571,7 +2593,7 @@ fn completion_of_a_use_path_starts_in_its_scope_and_the_prelude() {
 fn completion_of_a_use_path_continues_into_namespaces() {
 	assert_eq!(
 		use_completions("use shapes::in$0ner::deep;\n").unwrap(),
-		["Kind", "inner", "package", "self"]
+		["Kind", "inner", "mod", "package"]
 	);
 	assert_eq!(
 		use_completions("use shapes::Kind::$0;\n").unwrap(),
@@ -2605,7 +2627,7 @@ fn completion_of_a_use_leaf_offers_anything_once() {
 	);
 	assert_eq!(
 		use_completions("use shapes::{area, in$0ner::deep};\n").unwrap(),
-		["Kind", "inner", "package", "self"]
+		["Kind", "inner", "mod", "package"]
 	);
 }
 
@@ -2662,18 +2684,27 @@ fn completion_of_a_value_offers_the_namespaces_a_path_starts_with() {
 	assert_eq!(shapes.insert_text, None, "a module is not called");
 	let labels: Vec<_> = items.into_iter().map(|item| item.label).collect();
 	// The root module has no `super`.
-	assert_offers(&labels, &["core", "package", "self"], &["super"]);
-	// A local of the module's name does not hide it: a path's prefix is
-	// read as a type.
-	let shadowed = completions(
+	assert_offers(&labels, &["core", "mod", "package"], &["super"]);
+	// A local of the module's name does not hide it: a multi-segment path
+	// (`shapes::...`) never resolves local variables.
+	let shadowed = completion_items(
 		&source.replace("    sha$0", "    local shapes: u32 = 1;\n    sha$0"),
+		true,
 	)
 	.unwrap();
-	assert_eq!(
-		shadowed.iter().filter(|label| *label == "shapes").count(),
-		2,
-		"{shadowed:?}"
-	);
+	let shapes_items: Vec<_> = shadowed
+		.iter()
+		.filter(|item| item.label == "shapes")
+		.collect();
+	assert_eq!(shapes_items.len(), 2, "{shadowed:?}");
+	assert!(shapes_items.iter().any(|item| {
+		item.kind
+			== Some(tower_lsp_server::ls_types::CompletionItemKind::VARIABLE)
+	}));
+	assert!(shapes_items.iter().any(|item| {
+		item.kind
+			== Some(tower_lsp_server::ls_types::CompletionItemKind::MODULE)
+	}));
 }
 
 #[test]
@@ -2846,6 +2877,266 @@ fn completion_after_a_type_in_a_signature_offers_associated_types() {
 	)
 	.expect("a type segment after a type parameter");
 	assert_eq!(labels, ["Item"]);
+}
+
+#[test]
+fn completion_after_a_type_in_type_position_offers_inherent_aliases() {
+	// Concrete struct, same module: sees its inherent alias (not its const/func).
+	let labels = completions(
+		"struct S();\nimpl S {\n    type Alias = u32;\n    const N: u32 = 1;\n    func f() {}\n}\nfunc use_sig(x: S::$0) {}\n",
+	)
+	.expect("a type segment after a struct in a signature");
+	assert_eq!(labels, ["Alias"]);
+
+	// Inside a body type annotation and across a module boundary (respects `pub`).
+	let labels = completions(
+		"mod m {\n    pub struct S();\n    impl S {\n        pub type Public = u32;\n        type Secret = u32;\n        pub const N: u32 = 1;\n    }\n}\nfunc use_body() {\n    local x: m::S::$0 = 1;\n}\n",
+	)
+	.expect("a type segment after a qualified struct in a body");
+	assert_eq!(labels, ["Public"]);
+
+	// `Self::` inside a generic impl, and `Wrap<u8>::` outside.
+	let labels = completions(
+		"struct Wrap<T>(v: T);\nimpl<T> Wrap<T> {\n    pub type Inner = T;\n    func take(x: Self::$0) {}\n}\n",
+	)
+	.expect("a type segment after Self in an inherent impl");
+	assert_eq!(labels, ["Inner"]);
+
+	let labels = completions(
+		"struct Wrap<T>(v: T);\nimpl<T> Wrap<T> {\n    pub type Inner = T;\n}\nfunc take(x: Wrap<u8>::$0) {}\n",
+	)
+	.expect("a type segment after a generic struct");
+	assert_eq!(labels, ["Inner"]);
+
+	// Chaining past a concrete inherent alias (`S::P::`) completes its target's members.
+	let labels = completions(
+		"struct P();\nimpl P { pub type Leaf = u32; }\nstruct S();\nimpl S { pub type P = P; }\nfunc chain(x: S::P::$0) {}\n",
+	)
+	.expect("a type segment after an inherent alias");
+	assert_eq!(labels, ["Leaf"]);
+}
+
+#[test]
+fn hover_and_definition_work_on_alias_constructors_patterns_and_bare_const_args()
+ {
+	let root = PathBuf::from("/test/main.wx");
+	let source = indoc::indoc! {"
+		struct Point(x: i32);
+		struct S();
+		impl S {
+			pub type P = Point;
+			pub const N: u32 = 4;
+		}
+		func take<const K: u32>() -> u32 { K }
+		func f() -> i32 {
+			_ = take::<S::N>();
+			local p = S::P(1);
+			local S::P(x) = p;
+			x
+		}
+	"};
+	let (state, _) = analyzed(&root, source);
+	let uri = Uri::from_file_path(&root).unwrap();
+
+	// Constructor `S::P(1)` and pattern `S::P(x)` both hover and go to `type P`.
+	let decl_p = position_of(source, "P = Point", 0);
+	for occ in [1, 2] {
+		let pos = position_of(source, "P(", occ - 1);
+		let hover = hover_text(&state, &uri, source, "P(", occ - 1)
+			.expect("hover on alias head");
+		assert_eq!(hover, "```wx\nimpl S\ntype P = Point\n```");
+		let location = scalar(requests::goto_definition(
+			&state,
+			&definition_params(&uri, pos),
+		));
+		assert_eq!(location.range.start, decl_p);
+	}
+
+	// Bare associated constant generic argument `take::<S::N>()`.
+	let decl_n = position_of(source, "N: u32", 0);
+	let hover_n = hover_text(&state, &uri, source, "N>()", 0)
+		.expect("hover on bare associated const arg");
+	assert_eq!(hover_n, "```wx\nimpl S\nconst N: u32\n```");
+	let loc_n = scalar(requests::goto_definition(
+		&state,
+		&definition_params(&uri, position_of(source, "N>()", 0)),
+	));
+	assert_eq!(loc_n.range.start, decl_n);
+}
+
+#[test]
+fn alias_and_enum_self_completions_match_direct_types() {
+	let declarations = indoc::indoc! {"
+		mod secret {
+			pub struct Hidden(x: u32);
+		}
+		struct Point(x: u32, flag: Bool);
+		enum Signal(pub number: i32) { Off = 0, On }
+		type FP = Point;
+		type Sig = Signal;
+		type Raw = u32;
+		type HiddenAlias = secret::Hidden;
+		struct S();
+		impl S {
+			pub type P = Point;
+			pub type Sig = Signal;
+			pub type Raw = u32;
+			pub type HiddenAlias = secret::Hidden;
+			pub func make() -> u32 { 1 }
+		}
+	"};
+
+	// Named constructor arguments through free and inherent aliases.
+	assert_eq!(
+		completions(&format!(
+			"{declarations}func f() {{ _ = FP{{ x: 1, $0 }}; }}\n"
+		))
+		.unwrap(),
+		["flag"]
+	);
+	assert_eq!(
+		completions(&format!(
+			"{declarations}func f() {{ _ = S::P{{ $0 }}; }}\n"
+		))
+		.unwrap(),
+		["x", "flag"]
+	);
+
+	// Named pattern fields through free aliases, inherent aliases, and enum `Self`.
+	assert_eq!(
+		completions(&format!(
+			"{declarations}func f(p: Point) {{ local FP{{ x, $0 }} = p; }}\n"
+		))
+		.unwrap(),
+		["flag"]
+	);
+	assert_eq!(
+		completions(&format!(
+			"{declarations}func f(p: Point) {{ local S::P{{ $0 }} = p; }}\n"
+		))
+		.unwrap(),
+		["x", "flag"]
+	);
+	assert_eq!(
+		completions(&format!(
+			"{declarations}func f(s: Signal) {{ local Sig{{ $0 }} = s; }}\n"
+		))
+		.unwrap(),
+		["number"]
+	);
+	assert_eq!(
+		completions(&format!(
+			"{declarations}func f(s: Signal) {{ local S::Sig{{ $0 }} = s; }}\n"
+		))
+		.unwrap(),
+		["number"]
+	);
+	assert_eq!(
+		completions(&format!(
+			"{declarations}impl Signal {{ func f(self: Self) {{ local Self{{ $0 }} = self; }} }}\n"
+		))
+		.unwrap(),
+		["number"]
+	);
+
+	// Positional pattern completions follow alias heads.
+	for pattern in ["FP(_, Tr$0)", "S::P(_, Tr$0)"] {
+		assert_eq!(
+			completions(&format!(
+				"{declarations}func f(p: Point) {{ match (p) {{ {pattern} => () }} }}\n"
+			))
+			.unwrap(),
+			["_", "False", "True"],
+			"{pattern}"
+		);
+	}
+
+	// Pattern head & enum variant completions through aliases and enum `Self`.
+	let match_point = completions(&format!(
+		"{declarations}func f(p: Point) {{ match (p) {{ $0 }} }}\n"
+	))
+	.unwrap();
+	assert_offers(
+		&match_point,
+		&["_", "Point", "FP"],
+		&["Raw", "HiddenAlias", "Sig"],
+	);
+	assert_eq!(
+		completions(&format!(
+			"{declarations}func f(p: Point) {{ match (p) {{ S::$0 }} }}\n"
+		))
+		.unwrap(),
+		["P"]
+	);
+	for source in [
+		format!(
+			"{declarations}func f(s: Signal) {{ match (s) {{ Sig::$0 }} }}\n"
+		),
+		format!(
+			"{declarations}func f(s: Signal) {{ match (s) {{ S::Sig::$0 }} }}\n"
+		),
+		format!(
+			"{declarations}impl Signal {{ func f(self: Self) {{ match (self) {{ Self::$0 }} }} }}\n"
+		),
+	] {
+		assert_eq!(completions(&source).unwrap(), ["Off", "On"], "{source}");
+	}
+	// When only an enum alias is in scope, variant completions qualify with it.
+	let alias_only = indoc::indoc! {"
+		mod m {
+			pub enum Signal(value: u8) { Off = 0, On = 1 }
+			pub type Sig = Signal;
+		}
+		use m::Sig;
+		func f(s: Sig) { match (s) { $0 } }
+	"};
+	let items = completion_items(alias_only, false).unwrap();
+	let on = items.iter().find(|item| item.label == "On").unwrap();
+	assert_eq!(on.insert_text.as_deref(), Some("Sig::On"));
+
+	// Value completions offer accessible struct/enum aliases, not primitive or
+	// private-constructor aliases, and insert struct aliases as calls.
+	let bare_values =
+		completion_items(&format!("{declarations}func f() {{ $0 }}\n"), true)
+			.unwrap();
+	let bare_names: Vec<String> = bare_values
+		.iter()
+		.map(|item| {
+			item.filter_text
+				.clone()
+				.unwrap_or_else(|| item.label.clone())
+		})
+		.collect();
+	assert_offers(&bare_names, &["FP", "Sig"], &["Raw", "HiddenAlias"]);
+	let fp = bare_values
+		.iter()
+		.find(|item| item.filter_text.as_deref() == Some("FP"))
+		.unwrap();
+	assert_eq!(fp.insert_text.as_deref(), Some("FP($1)"));
+
+	let member_values = completion_items(
+		&format!("{declarations}func f() {{ S::$0 }}\n"),
+		true,
+	)
+	.unwrap();
+	let member_names: Vec<String> = member_values
+		.iter()
+		.map(|item| {
+			item.filter_text
+				.clone()
+				.unwrap_or_else(|| item.label.clone())
+		})
+		.collect();
+	assert_offers(
+		&member_names,
+		&["P", "Sig", "make"],
+		&["Raw", "HiddenAlias"],
+	);
+	let sp = member_values
+		.iter()
+		.find(|item| item.filter_text.as_deref() == Some("P"))
+		.unwrap();
+	assert_eq!(sp.insert_text.as_deref(), Some("P($1)"));
 }
 
 const QUALIFIED_ITEMS: &str = "trait Base: StackValue {

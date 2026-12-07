@@ -53,15 +53,19 @@ impl<Mem: Memory> BumpAllocator<Mem> {
 }
 
 impl<Mem: Memory> BumpAllocator<Mem> {
+    /// A saved position in the arena, returned by `mark` and given back to
+    /// `release`.
+    pub type Mark = RawPtr<Mem, u8>;
+
     /// The current end of the allocations, to give back to `release`.
-    pub func mark(self: Mem::*Self) -> RawPtr<Mem, u8> {
+    pub func mark(self: Mem::*Self) -> Self::Mark {
         self.next
     }
 
     /// Frees everything allocated since `mark` returned it, which makes the
     /// allocator a stack: scratch space a function needs for one call. A
     /// pointer into what was freed must not be used afterwards.
-    pub func release(self: Mem::*Self, mark: RawPtr<Mem, u8>) {
+    pub func release(self: Mem::*Self, mark: Self::Mark) {
         self.next = mark;
     }
 }

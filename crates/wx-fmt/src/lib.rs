@@ -3429,25 +3429,12 @@ impl<'a> Builder<'a> {
 		self.arena.concat(&items)
 	}
 
-	/// One `<...>` argument. A literal is printed as written, without the
-	/// redundant `const` the parser dropped; a constant path keeps its own.
+	/// One `<...>` argument.
 	fn build_type_argument(&mut self, arg: ast::GenericArgument) -> NodeId {
 		match arg {
 			ast::GenericArgument::Type(ty) => self.build_type_expression(ty),
 			ast::GenericArgument::Const(constant) => {
-				match self.ast.constant(constant) {
-					ast::ConstArgument::Literal(_)
-					| ast::ConstArgument::Infer => self.build_const_argument(constant),
-					ast::ConstArgument::Error => unreachable!(),
-					// Without its marker, a path is read as a type.
-					ast::ConstArgument::Path(_)
-					| ast::ConstArgument::QualifiedPath { .. }
-					| ast::ConstArgument::Grouped { .. } => {
-						let marker = self.text(Text::Const);
-						let path = self.build_const_argument(constant);
-						self.arena.concat(&[marker, path])
-					}
-				}
+				self.build_const_argument(constant)
 			}
 		}
 	}

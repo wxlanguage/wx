@@ -2773,6 +2773,32 @@ mod tests {
 		);
 	}
 
+	/// An inherent alias names its value with the impl's arguments, in
+	/// generic code and in the instance it is monomorphized into alike.
+	#[test]
+	fn an_inherent_alias_runs_through_generic_code() {
+		let source = r#"
+			struct S();
+			impl S {
+				type X = u32;
+				func next(x: Self::X) -> Self::X { x + 1 }
+			}
+			struct W<T>(value: T);
+			impl<T: StackValue> W<T> {
+				type Inner = T;
+				func get(self: Self) -> Self::Inner { local W(x) = self; x }
+			}
+			func unwrap<T: StackValue>(w: W<T>) -> W<T>::Inner { w.get() }
+			func run(x: S::X) -> W<u32>::Inner { S::next(unwrap(W(x))) }
+			export { run as "run" }
+		"#;
+		let (mut store, instance) = instantiate(source);
+		let run = instance
+			.get_typed_func::<u32, u32>(&mut store, "run")
+			.unwrap();
+		assert_eq!(run.call(&mut store, 41).unwrap(), 42);
+	}
+
 	fn instantiate(source: &str) -> (wasmtime::Store<()>, wasmtime::Instance) {
 		instantiate_with_policy(source, Some(opt::inline::Policy::DEFAULT))
 	}
@@ -9675,9 +9701,9 @@ mod tests {
 			func narrow<const N: i32>() -> i32 { N }
 			func sum() -> u32 { add::<3>(4) * 100 + add::<10>(0) }
 			func wide() -> i64 { neg::<-5>() }
-			func picked() -> i32 { pick::<const True>(1, 2) * 10 + pick::<const False>(1, 2) }
+			func picked() -> i32 { pick::<True>(1, 2) * 10 + pick::<False>(1, 2) }
 			func code() -> u32 { transmute(letter::<'a'>()) }
-			func named() -> i32 { narrow::<-1>() * 10 + narrow::<const NEG>() }
+			func named() -> i32 { narrow::<-1>() * 10 + narrow::<NEG>() }
 			export { sum, wide, picked, code, named }
 		"#;
 		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
@@ -9707,7 +9733,7 @@ mod tests {
 		let source = r#"
 			const NEG: i32 = -1;
 			func narrow<const N: i32>() -> i32 { N }
-			func both() -> i32 { narrow::<-1>() + narrow::<const NEG>() }
+			func both() -> i32 { narrow::<-1>() + narrow::<NEG>() }
 			export { both }
 		"#;
 		let mut strings = crate::symbols::Keyword::create_interner();
@@ -11964,5 +11990,82 @@ mod tests {
 			// BUF len = 16, PAIR_ALIGN = 8
 			assert_eq!(call(store, "buf_len"), 16 * 10 + 8);
 		});
+	}
+
+	#[test]
+	fn constructors_and_patterns_through_aliases_and_bare_const_args_execute() {
+		let source = r#"
+			struct Pair<A, B>(first: A, second: B);
+			enum Code(pub v: u32) { Ok = 7 }
+
+			type IntPair = Pair<i32, i32>;
+			type CodeAlias = Code;
+
+			const OFFSET: i32 = 5;
+			struct Scale();
+			impl Scale {
+				pub const FACTOR: i32 = 3;
+				pub type Boxed = Pair<i32, i32>;
+				pub type CodeTy = Code;
+				pub func build(x: i32) -> i32 {
+					local p = Self::Boxed(x, x + 1);
+					local Self::Boxed(a, b) = p;
+					a + b
+				}
+			}
+
+			struct Wrap<T>(v: T);
+			impl<T: StackValue> Wrap<T> {
+				pub type Twin = Pair<T, T>;
+				pub func make_twin(a: T, b: T) -> Pair<T, T> {
+					local p = Self::Twin(a, b);
+					local Self::Twin(x, y) = p;
+					Pair(x, y)
+				}
+			}
+
+			func add_const<const N: i32>(x: i32) -> i32 { x + N }
+
+			func generic_twin<T: StackValue>(a: T, b: T) -> Pair<T, T> {
+				local p = Wrap::<T>::Twin(a, b);
+				local Wrap::<T>::Twin(x, y) = p;
+				Wrap::<T>::make_twin(x, y)
+			}
+
+			func run_aliases() -> i32 {
+				local p = IntPair(10, 20);
+				local IntPair(a, b) = p;
+				local q = Scale::Boxed(a, b);
+				local Scale::Boxed(c, d) = q;
+				local t = generic_twin::<i32>(c, d);
+				local Wrap::<i32>::Twin(e, f) = t;
+				local CodeAlias(c1) = Code::Ok;
+				local Scale::CodeTy(c2) = CodeAlias::Ok;
+				e + f + Scale::build(4) + transmute(c1 + c2)
+			}
+
+			func run_consts() -> i32 {
+				add_const::<OFFSET>(10) + add_const::<Scale::FACTOR>(20)
+			}
+
+			export {
+				run_aliases as "run_aliases",
+				run_consts as "run_consts",
+			}
+		"#;
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
+			let (mut store, instance) = instantiate_with_policy(source, policy);
+			let call = |store: &mut wasmtime::Store<()>, name: &str| {
+				instance
+					.get_typed_func::<(), i32>(&mut *store, name)
+					.unwrap()
+					.call(&mut *store, ())
+					.unwrap()
+			};
+			// 10 + 20 + (4 + 5) + (7 + 7) = 53
+			assert_eq!(call(&mut store, "run_aliases"), 53);
+			// (10 + 5) + (20 + 3) = 38
+			assert_eq!(call(&mut store, "run_consts"), 38);
+		}
 	}
 }

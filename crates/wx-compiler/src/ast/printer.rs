@@ -1188,19 +1188,11 @@ impl<'a> Printer<'a> {
 		}
 	}
 
-	/// A generic argument; a constant named by a path is marked `const`, which
-	/// is what tells it from a type.
+	/// A generic argument.
 	fn type_argument(&self, argument: GenericArgument) -> String {
 		match argument {
 			GenericArgument::Type(ty) => self.ty(ty),
-			GenericArgument::Const(constant) => {
-				match self.ast.constant(constant) {
-					ConstArgument::Path(_) => {
-						format!("const {}", self.constant(constant))
-					}
-					_ => self.constant(constant),
-				}
-			}
+			GenericArgument::Const(constant) => self.constant(constant),
 		}
 	}
 

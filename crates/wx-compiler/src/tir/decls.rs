@@ -50,7 +50,7 @@ struct DeclarationsBuilder<'ast, 'ctx> {
 	import_entries: FxHashMap<ItemLoc, ImportEntry>,
 	/// Each package's `package type`/`package const` members by key,
 	/// indexed by `PackageId`, to report one key declared in two modules.
-	package_members: Vec<FxHashMap<BindingKey, PackageMember>>,
+	package_members: Vec<FxHashMap<SymbolU32, PackageMember>>,
 	traits: Vec<TraitDecl>,
 	trait_impls: Vec<TraitImplDecl>,
 	inherent_impls: Vec<InherentImplDecl>,
@@ -147,30 +147,9 @@ pub struct UseItemDecl {
 	pub kind: UseItemKind,
 }
 
-/// Which of a namespace's two sets of names a binding lives in: types or
-/// values. One name can be bound once in each, as a struct is (its type and
-/// its constructor).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-#[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
-pub enum Tier {
-	Type,
-	Value,
-}
-
-impl Tier {
-	pub(super) fn noun(self) -> &'static str {
-		match self {
-			Tier::Type => "type",
-			Tier::Value => "value",
-		}
-	}
-}
-
-/// What a path's final name must denote in its context. `Type`, `Bound`,
-/// `Trait` and `Namespace` all use the type tier, but accept different
-/// declarations: `resolve_type_path`, `resolve_trait_bound_path` and
-/// `resolve_trait` make those decisions in the checker, and import
-/// resolution `Namespace`'s.
+/// What a path's final name must denote in its context: `resolve_type_path`,
+/// `resolve_trait_bound_path` and `resolve_trait` make those decisions in the
+/// checker, and import resolution `Namespace`'s.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug))]
 pub enum NameUse {
@@ -192,30 +171,26 @@ pub enum NameUse {
 	/// the path continues into.
 	Namespace,
 	/// A `use` path's last segment after a prefix: anything, since the leaf
-	/// binds the name in both tiers.
+	/// binds whatever the name binds.
 	Import,
 }
 
 impl NameUse {
-	/// Whether the name is looked up in `tier`.
-	fn looked_up_in(self, tier: Tier) -> bool {
-		match self {
-			NameUse::Value | NameUse::Constant | NameUse::Pattern => {
-				tier == Tier::Value
-			}
-			NameUse::Import => true,
-			NameUse::Type
-			| NameUse::Bound
-			| NameUse::Trait
-			| NameUse::Namespace => tier == Tier::Type,
-		}
-	}
-
-	/// Whether a declaration can end a path in this context. In the value
-	/// tier, every declaration found by lookup is a value.
+	/// Whether a declaration can end a path in this context.
 	pub(super) fn takes(self, kind: DeclKind) -> bool {
 		match (self, kind.type_role()) {
-			(NameUse::Value | NameUse::Import, _) => true,
+			(NameUse::Import, _) => true,
+			(NameUse::Value, _) => matches!(
+				kind,
+				DeclKind::Struct(_)
+					| DeclKind::Enum(_)
+					| DeclKind::Function(_)
+					| DeclKind::Memory(_)
+					| DeclKind::Global(_)
+					| DeclKind::EnumVariant(_)
+					| DeclKind::Const(_)
+					| DeclKind::PackageConst(_)
+			),
 			(NameUse::Constant, _) => {
 				matches!(
 					kind,
@@ -265,28 +240,11 @@ impl NameUse {
 		}
 	}
 
-	/// The tiers completion lists names from: the ones the name is looked up
-	/// in, and for a value the type tier too, since a path's prefix is read
-	/// as a type (`shapes::area`).
-	pub(super) fn listed_tiers(self) -> &'static [Tier] {
-		match self {
-			NameUse::Value
-			| NameUse::Constant
-			| NameUse::Pattern
-			| NameUse::Import => &[Tier::Value, Tier::Type],
-			NameUse::Type
-			| NameUse::Bound
-			| NameUse::Trait
-			| NameUse::Namespace => &[Tier::Type],
-		}
-	}
-
-	/// Whether completion may offer this declaration, found in `tier`: it
-	/// can end the path, found where the name is looked up, or it is a
-	/// namespace the path can continue into (`shapes::Square`). A constant
-	/// is reached through a type with members too (`Kind::A`,
-	/// `Point::SIZE`).
-	pub(super) fn admits(self, tier: Tier, kind: DeclKind) -> bool {
+	/// Whether completion may offer this declaration: it can end the path, or
+	/// it is a namespace the path can continue into (`shapes::Square`). A
+	/// value, pattern, or constant can also start from or construct/match
+	/// through a type alias or package type (`FP(1)`, `Point::SIZE`).
+	pub(super) fn admits(self, kind: DeclKind) -> bool {
 		let prefix = match self {
 			NameUse::Constant => matches!(
 				kind,
@@ -295,10 +253,7 @@ impl NameUse {
 					| DeclKind::TypeAlias(_)
 					| DeclKind::PackageType(_)
 			),
-			// Constructors are listed from the value tier, where constructor
-			// accessibility is recorded. Listing their type bindings too
-			// would duplicate them or offer an inaccessible constructor.
-			NameUse::Pattern => {
+			NameUse::Value | NameUse::Pattern => {
 				matches!(
 					kind,
 					DeclKind::TypeAlias(_) | DeclKind::PackageType(_)
@@ -306,16 +261,16 @@ impl NameUse {
 			}
 			_ => false,
 		};
-		(self.looked_up_in(tier) && self.takes(kind))
+		self.takes(kind)
 			|| kind.type_role() == Some(TypeRole::Namespace)
-			|| (tier == Tier::Type && prefix)
+			|| prefix
 	}
 }
 
-/// A declaration's role in the type tier, independent of where it is used.
-/// `NameUse` determines which roles a context accepts. A typeset supplies
-/// a generated trait for bounds, but cannot be implemented directly. A
-/// namespace can only be a prefix of a path to a type, trait or typeset.
+/// A declaration's role in type-like positions, independent of where it is
+/// used. `NameUse` determines which roles a context accepts. A typeset
+/// supplies a generated trait for bounds, but cannot be implemented directly.
+/// A namespace can only be a prefix of a path to a type, trait or typeset.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug))]
 pub enum TypeRole {
@@ -323,33 +278,6 @@ pub enum TypeRole {
 	Trait,
 	TypeSet,
 	Namespace,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
-pub(super) struct BindingKey {
-	pub(super) tier: Tier,
-	pub(super) symbol: SymbolU32,
-}
-
-impl BindingKey {
-	pub(super) fn new(tier: Tier, symbol: SymbolU32) -> Self {
-		Self { tier, symbol }
-	}
-
-	pub(super) fn ty(symbol: SymbolU32) -> Self {
-		Self {
-			tier: Tier::Type,
-			symbol,
-		}
-	}
-
-	pub(super) fn value(symbol: SymbolU32) -> Self {
-		Self {
-			tier: Tier::Value,
-			symbol,
-		}
-	}
 }
 
 #[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
@@ -364,7 +292,7 @@ pub struct TraitDecl {
 		test,
 		serde(serialize_with = "crate::testing::serialize_sorted_map")
 	)]
-	pub(super) bindings: FxHashMap<BindingKey, MemberIdx>,
+	pub(super) bindings: FxHashMap<SymbolU32, MemberIdx>,
 	pub members: Vec<TraitMemberDecl>,
 }
 
@@ -377,7 +305,7 @@ pub struct TraitImplDecl {
 		test,
 		serde(serialize_with = "crate::testing::serialize_sorted_map")
 	)]
-	pub(super) bindings: FxHashMap<BindingKey, MemberIdx>,
+	pub(super) bindings: FxHashMap<SymbolU32, MemberIdx>,
 }
 
 #[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
@@ -388,7 +316,7 @@ pub struct InherentImplDecl {
 		test,
 		serde(serialize_with = "crate::testing::serialize_sorted_map")
 	)]
-	pub(super) bindings: FxHashMap<BindingKey, MemberIdx>,
+	pub(super) bindings: FxHashMap<SymbolU32, MemberIdx>,
 	pub members: Vec<InherentMemberDecl>,
 }
 
@@ -972,7 +900,7 @@ pub struct ConstDecl {
 }
 
 /// A declared type that stands for another: a free type alias, a trait's
-/// associated type, or an impl's value for one. A trait's declaration and
+/// associated type, an impl's value for one, or an inherent impl's alias. A trait's declaration and
 /// each impl's value have identities of their own; declared bounds and impl
 /// target types remain in the AST for resolution.
 #[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
@@ -981,8 +909,7 @@ pub struct AliasDecl {
 	/// written in (or its generator, for a function's, memory's or global's
 	/// impl).
 	pub loc: ItemLoc,
-	/// `Free` for a type alias, a primitive included; never an inherent
-	/// impl's yet.
+	/// `Free` for a type alias, a primitive included.
 	pub owner: MemberOwner,
 }
 
@@ -1141,6 +1068,11 @@ pub(super) enum AstNodeRef {
 		item: ast::ImplItemId,
 		block_index: InherentImplIdx,
 	},
+	InherentImplAssocType {
+		alias_index: AliasIdx,
+		item: ast::ImplItemId,
+		block_index: InherentImplIdx,
+	},
 	ImportedMemory {
 		memory_index: MemoryIdx,
 		import_entry: ast::ImportEntryId,
@@ -1210,6 +1142,10 @@ impl AstNodeRef {
 			}
 			| Self::TraitImplAssocType {
 				assoc_type_index, ..
+			}
+			| Self::InherentImplAssocType {
+				alias_index: assoc_type_index,
+				..
 			} => SignatureQuery::Alias(assoc_type_index),
 			Self::TraitImplBlock { block_index, .. } => {
 				SignatureQuery::TraitImpl(block_index)
@@ -1768,7 +1704,7 @@ pub struct SymbolTable {
 		test,
 		serde(serialize_with = "crate::testing::serialize_sorted_map")
 	)]
-	pub bindings: FxHashMap<BindingKey, Binding>,
+	pub bindings: FxHashMap<SymbolU32, Binding>,
 	pub items: Vec<ItemDecl>,
 }
 
@@ -2168,13 +2104,6 @@ impl CandidateMerge {
 					.expect("a real candidate always carries a DefKey");
 
 				if first_key == loc && first.chain == candidate.chain {
-					if matches!(candidate.target, BindingTarget::Accessible(_))
-						&& matches!(
-							first.target,
-							BindingTarget::Inaccessible(_)
-						) {
-						*first = candidate;
-					}
 					return;
 				}
 
@@ -2197,24 +2126,11 @@ impl CandidateMerge {
 				if !candidate.reachable {
 					return;
 				}
-				let slot = items.iter_mut().find(|item| {
+				if !items.iter().any(|item| {
 					item.target.loc() == Some(loc)
 						&& item.chain == candidate.chain
-				});
-				match slot {
-					Some(slot)
-						if matches!(
-							candidate.target,
-							BindingTarget::Accessible(_)
-						) && matches!(
-							slot.target,
-							BindingTarget::Inaccessible(_)
-						) =>
-					{
-						*slot = candidate;
-					}
-					Some(_) => {}
-					None => items.push(candidate),
+				}) {
+					items.push(candidate);
 				}
 			}
 		}
@@ -2392,18 +2308,17 @@ impl Namespaces {
 				DeclIdx::SELF,
 			)
 		};
-		for (name, target) in [
-			(Keyword::SelfLower, data.declaration),
-			(Keyword::Package, root),
-		] {
+		for (name, target) in
+			[(Keyword::Mod, data.declaration), (Keyword::Package, root)]
+		{
 			symbols.bindings.insert(
-				BindingKey::ty(name.symbol()),
+				name.symbol(),
 				Binding::definition(target, Visibility::Public),
 			);
 		}
 		if let Some(parent) = data.parent {
 			symbols.bindings.insert(
-				BindingKey::ty(Keyword::Super.symbol()),
+				Keyword::Super.symbol(),
 				Binding::definition(
 					self.scope(parent).declaration,
 					Visibility::Private,
@@ -2540,7 +2455,7 @@ impl Namespaces {
 		}
 	}
 
-	/// Inserts `binding` under `key` in `namespace`. `Err` carries the
+	/// Binds `name` to `binding` in `namespace`. `Err` carries the
 	/// colliding `ItemLoc` when one was already there and both count as
 	/// real occupants of the name — this is an error state, not merely an
 	/// optional value, hence `Result` over `Option`. No diagnostics here —
@@ -2551,77 +2466,48 @@ impl Namespaces {
 	pub(super) fn try_insert_binding(
 		&mut self,
 		namespace: Namespace,
-		key: BindingKey,
+		name: SymbolU32,
 		binding: Binding,
 	) -> Result<(), ItemLoc> {
 		use std::collections::hash_map::Entry;
 
-		match self.symbols_mut(namespace).bindings.entry(key) {
+		match self.symbols_mut(namespace).bindings.entry(name) {
 			Entry::Vacant(entry) => {
 				entry.insert(binding);
 				Ok(())
 			}
 			Entry::Occupied(mut entry) => {
 				match (entry.get().target, binding.target) {
-					// Two equally-legitimate bindings compete for the same
-					// name.
+					// Two real bindings compete for the same name.
 					(
 						BindingTarget::Accessible(collision),
 						BindingTarget::Accessible(_),
-					)
-					| (
-						BindingTarget::Inaccessible(collision),
-						BindingTarget::Inaccessible(_),
 					) => Err(collision),
-					// An accessible binding always wins over an
-					// inaccessible one, silently — an inaccessible claim
-					// isn't a real competing declaration, so this isn't a
-					// collision to report either way.
-					(
-						BindingTarget::Inaccessible(_),
-						BindingTarget::Accessible(_),
-					) => {
-						entry.insert(binding);
-						Ok(())
-					}
-					(
-						BindingTarget::Accessible(_),
-						BindingTarget::Inaccessible(_),
-					) => Ok(()),
 					// A real binding replaces previous recovery state.
-					(
-						BindingTarget::Error,
-						BindingTarget::Accessible(_)
-						| BindingTarget::Inaccessible(_),
-					) => {
+					(BindingTarget::Error, BindingTarget::Accessible(_)) => {
 						entry.insert(binding);
 						Ok(())
 					}
 					// Recovery state must never hide a real binding.
-					(
-						BindingTarget::Accessible(_)
-						| BindingTarget::Inaccessible(_),
-						BindingTarget::Error,
-					) => Ok(()),
-					// Nothing useful to diagnose here.
-					(BindingTarget::Error, BindingTarget::Error) => Ok(()),
+					(BindingTarget::Accessible(_), BindingTarget::Error)
+					| (BindingTarget::Error, BindingTarget::Error) => Ok(()),
 				}
 			}
 		}
 	}
 
-	/// `namespace`'s own binding for `key` — a direct declaration or a
+	/// `namespace`'s own binding of `name` — a direct declaration or a
 	/// resolved named `use`. No glob involved, so no ambiguity is
-	/// possible: a `HashMap` has at most one entry per key. Accessor-blind
+	/// possible: a `HashMap` has at most one entry per name. Accessor-blind
 	/// by design — filtering happens one level up, once multiple
 	/// candidates are actually competing.
 	#[cfg(test)]
 	pub(super) fn direct_lookup(
 		&self,
 		namespace: Namespace,
-		key: BindingKey,
+		name: SymbolU32,
 	) -> Option<&Binding> {
-		self.symbols(namespace).bindings.get(&key)
+		self.symbols(namespace).bindings.get(&name)
 	}
 
 	/// Where the glob `index` is written.
@@ -2643,7 +2529,7 @@ impl Namespaces {
 		use_items: &[UseItemDecl],
 		accessor: Scope,
 		target: Namespace,
-		key: BindingKey,
+		name: SymbolU32,
 	) -> BindingLookup {
 		lookup_in(
 			&self.entries,
@@ -2651,7 +2537,7 @@ impl Namespaces {
 			&mut ChainSink::ReadOnly(&self.package_chains),
 			accessor,
 			target,
-			key,
+			name,
 		)
 	}
 
@@ -2662,7 +2548,7 @@ impl Namespaces {
 		use_items: &[UseItemDecl],
 		accessor: Scope,
 		target: Namespace,
-		key: BindingKey,
+		name: SymbolU32,
 	) -> BindingLookup {
 		lookup_in(
 			&self.entries,
@@ -2670,11 +2556,11 @@ impl Namespaces {
 			&mut ChainSink::Intern(&mut self.package_chains),
 			accessor,
 			target,
-			key,
+			name,
 		)
 	}
 
-	/// What an unqualified name `key` written in `accessor` binds: in the
+	/// What an unqualified `name` written in `accessor` binds: in the
 	/// scope itself (its declarations, `use`s and globs), else in the core
 	/// prelude, and never in an enclosing scope. The first segment of every
 	/// path, and nothing else, is looked up this way.
@@ -2682,7 +2568,7 @@ impl Namespaces {
 		&self,
 		use_items: &[UseItemDecl],
 		accessor: Scope,
-		key: BindingKey,
+		name: SymbolU32,
 	) -> BindingLookup {
 		lookup_unqualified_in(
 			&self.entries,
@@ -2691,7 +2577,7 @@ impl Namespaces {
 			use_items,
 			&mut ChainSink::ReadOnly(&self.package_chains),
 			accessor,
-			key,
+			name,
 		)
 	}
 
@@ -2699,7 +2585,7 @@ impl Namespaces {
 		&mut self,
 		use_items: &[UseItemDecl],
 		accessor: Scope,
-		key: BindingKey,
+		name: SymbolU32,
 	) -> BindingLookup {
 		lookup_unqualified_in(
 			&self.entries,
@@ -2708,7 +2594,7 @@ impl Namespaces {
 			use_items,
 			&mut ChainSink::Intern(&mut self.package_chains),
 			accessor,
-			key,
+			name,
 		)
 	}
 }
@@ -2780,13 +2666,13 @@ fn lookup_unqualified_in(
 	use_items: &[UseItemDecl],
 	chains: &mut ChainSink<'_>,
 	accessor: Scope,
-	key: BindingKey,
+	name: SymbolU32,
 ) -> BindingLookup {
 	let own = Namespace::from(accessor);
-	match lookup_in(entries, use_items, chains, accessor, own, key) {
+	match lookup_in(entries, use_items, chains, accessor, own, name) {
 		BindingLookup::NotFound { reason } => {
 			let prelude = packages[core_package.as_usize()].into();
-			match lookup_in(entries, use_items, chains, accessor, prelude, key)
+			match lookup_in(entries, use_items, chains, accessor, prelude, name)
 			{
 				// What the scope's own globs skipped explains the failure.
 				BindingLookup::NotFound { .. } => {
@@ -2819,9 +2705,9 @@ fn lookup_in(
 	chains: &mut ChainSink<'_>,
 	accessor: Scope,
 	target: Namespace,
-	key: BindingKey,
+	name: SymbolU32,
 ) -> BindingLookup {
-	match entries[usize::from(target)].symbols.bindings.get(&key) {
+	match entries[usize::from(target)].symbols.bindings.get(&name) {
 		Some(binding) => BindingLookup::Found {
 			target: binding.target,
 			visibility: binding.visibility,
@@ -2841,7 +2727,7 @@ fn lookup_in(
 			},
 		},
 		None => indirect_lookup_in(
-			entries, use_items, chains, accessor, target, key,
+			entries, use_items, chains, accessor, target, name,
 		),
 	}
 }
@@ -2852,7 +2738,7 @@ fn indirect_lookup_in(
 	chains: &mut ChainSink<'_>,
 	accessor: Scope,
 	target: Namespace,
-	key: BindingKey,
+	name: SymbolU32,
 ) -> BindingLookup {
 	let Some(target) = entry_as_scope(entries, target) else {
 		return BindingLookup::NotFound {
@@ -2880,7 +2766,7 @@ fn indirect_lookup_in(
 			chains,
 			accessor,
 			glob.namespace,
-			key,
+			name,
 		) {
 			BindingLookup::NotFound { reason } => {
 				if let NotFoundReason::SkippedByGlob(skipped) = reason {
@@ -2946,12 +2832,6 @@ fn indirect_lookup_in(
 #[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
 pub(super) enum BindingTarget {
 	Accessible(ItemLoc),
-	/// Resolved to a real def, but the source wasn't visible from the
-	/// writing namespace when a `use` resolved it. Not poisoned like
-	/// `Error` — whatever already enforces privacy at reference sites for
-	/// direct qualified paths should apply the same check here, reporting
-	/// (or not) each time this binding is actually used, not just once.
-	Inaccessible(ItemLoc),
 	Error,
 }
 
@@ -2961,7 +2841,7 @@ impl BindingTarget {
 	/// failure rather than a reference to anything real.
 	pub(super) fn loc(self) -> Option<ItemLoc> {
 		match self {
-			Self::Accessible(key) | Self::Inaccessible(key) => Some(key),
+			Self::Accessible(key) => Some(key),
 			Self::Error => None,
 		}
 	}
@@ -3030,8 +2910,7 @@ impl Binding {
 		match self.source {
 			BindingSource::Definition => {
 				let loc = match self.target {
-					BindingTarget::Accessible(key)
-					| BindingTarget::Inaccessible(key) => key,
+					BindingTarget::Accessible(key) => key,
 					// Only a binding that rejected an insertion is asked
 					// for its declaration, and an `Error` one never does.
 					BindingTarget::Error => {
@@ -3136,15 +3015,6 @@ impl MemberKind {
 				| (Self::AssociatedType(_), Self::AssociatedType(_))
 		)
 	}
-
-	pub fn tier(self) -> Tier {
-		match self {
-			Self::AssociatedType(_) => Tier::Type,
-			Self::Function(_) | Self::Method(_) | Self::Constant(_) => {
-				Tier::Value
-			}
-		}
-	}
 }
 
 /// A typed index of a declaration: reaches its row through its arena entry's
@@ -3238,13 +3108,13 @@ impl ItemLoc {
 
 pub(super) struct DuplicateDefinitionDiagnostic<'strings> {
 	pub(super) strings: &'strings ast::StringInterner,
-	pub(super) key: BindingKey,
+	pub(super) name: SymbolU32,
 	pub(super) definitions: (SourceSpan, SourceSpan),
 }
 
 impl DuplicateDefinitionDiagnostic<'_> {
 	pub(super) fn report(self) -> Diagnostic<FileId> {
-		let name = self.strings.resolve(self.key.symbol).unwrap();
+		let name = self.strings.resolve(self.name).unwrap();
 
 		let (a, b) = self.definitions;
 		// Most declarations in one namespace share a file, but file modules and
@@ -3267,10 +3137,11 @@ impl DuplicateDefinitionDiagnostic<'_> {
 					.primary_label()
 					.with_message(format!("`{name}` redefined here")),
 			)
-			.with_label(first.secondary_label().with_message(format!(
-				"previous definition of the {} `{name}` here",
-				self.key.tier.noun(),
-			)))
+			.with_label(
+				first.secondary_label().with_message(format!(
+					"previous definition of `{name}` here"
+				)),
+			)
 	}
 }
 
@@ -3364,6 +3235,25 @@ impl Declarations {
 	/// variants use the scope surrounding their enum, not its variant table.
 	pub fn scope(&self, loc: ItemLoc) -> Scope {
 		self.namespaces.lexical_scope(loc.namespace)
+	}
+
+	/// Whether code in `accessor` can construct or destructure the struct:
+	/// its constructor is as visible as the struct and every one of its
+	/// fields, and the struct's own visibility is its binding's.
+	pub fn constructor_accessible(
+		&self,
+		accessor: Scope,
+		struct_index: StructIdx,
+	) -> bool {
+		let decl = &self.structs[usize::from(struct_index)];
+		let owner = Namespace::from(self.scope(decl.loc));
+		self.fields
+			.visibility(decl.fields)
+			.iter()
+			.all(|&visibility| {
+				self.namespaces
+					.is_accessible_from(accessor, owner, visibility)
+			})
 	}
 
 	/// The file `loc` is declared in: its table's, since every namespace is
@@ -3695,7 +3585,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 						self.diagnostics.push(
 							DuplicateDefinitionDiagnostic {
 								strings: self.strings,
-								key: BindingKey::ty(declaration.name.inner),
+								name: declaration.name.inner,
 								definitions: (
 									self.definition_span(collision),
 									SourceSpan::new(
@@ -3793,10 +3683,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				kind: MemberKind::AssociatedType(size_assoc_type_index),
 				span: name_span,
 			}],
-			bindings: FxHashMap::from_iter([(
-				BindingKey::ty(size_symbol),
-				MemberIdx::new(0),
-			)]),
+			bindings: FxHashMap::from_iter([(size_symbol, MemberIdx::new(0))]),
 		});
 		(trait_impl_index, size_assoc_type_index)
 	}
@@ -3826,10 +3713,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				kind: MemberKind::AssociatedType(value_assoc_type_index),
 				span: name_span,
 			}],
-			bindings: FxHashMap::from_iter([(
-				BindingKey::ty(value_symbol),
-				MemberIdx::new(0),
-			)]),
+			bindings: FxHashMap::from_iter([(value_symbol, MemberIdx::new(0))]),
 		});
 		// `GlobalMut` declares no members of its own (`func set` has a
 		// default body reusing `Global::Value`) — an empty impl is enough
@@ -3886,8 +3770,8 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				},
 			],
 			bindings: FxHashMap::from_iter([
-				(BindingKey::ty(args_symbol), MemberIdx::new(0)),
-				(BindingKey::ty(result_symbol), MemberIdx::new(1)),
+				(args_symbol, MemberIdx::new(0)),
+				(result_symbol, MemberIdx::new(1)),
 			]),
 		});
 		let function_impl_index = self.push_trait_impl(TraitImplDecl {
@@ -4144,14 +4028,14 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 	fn insert_binding(
 		&mut self,
 		namespace: Namespace,
-		key: BindingKey,
+		name: SymbolU32,
 		binding: Binding,
 		span: TextSpan,
 	) {
 		if let Err(collision_key) =
-			self.namespaces.try_insert_binding(namespace, key, binding)
+			self.namespaces.try_insert_binding(namespace, name, binding)
 		{
-			self.report_duplicate(namespace, key, collision_key, span);
+			self.report_duplicate(namespace, name, collision_key, span);
 		}
 	}
 
@@ -4199,45 +4083,17 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 		}
 	}
 
-	/// Binds one declaration under its name in both tiers, as a struct,
-	/// function or memory is. It is one definition, so a clash in either
-	/// tier is reported once, the value's first.
-	fn insert_type_and_value(
-		&mut self,
-		namespace: Namespace,
-		symbol: SymbolU32,
-		ty: Binding,
-		value: Binding,
-		span: TextSpan,
-	) {
-		let value_key = BindingKey::value(symbol);
-		let type_key = BindingKey::ty(symbol);
-		let value = self
-			.namespaces
-			.try_insert_binding(namespace, value_key, value);
-		let ty = self.namespaces.try_insert_binding(namespace, type_key, ty);
-		match (value, ty) {
-			(Err(collision_key), _) => {
-				self.report_duplicate(namespace, value_key, collision_key, span)
-			}
-			(Ok(()), Err(collision_key)) => {
-				self.report_duplicate(namespace, type_key, collision_key, span)
-			}
-			(Ok(()), Ok(())) => {}
-		}
-	}
-
 	fn report_duplicate(
 		&mut self,
 		namespace: Namespace,
-		key: BindingKey,
+		name: SymbolU32,
 		collision_key: ItemLoc,
 		span: TextSpan,
 	) {
 		self.diagnostics.push(
 			DuplicateDefinitionDiagnostic {
 				strings: self.strings,
-				key,
+				name,
 				definitions: (
 					self.definition_span(collision_key),
 					SourceSpan::new(self.namespaces.file_id(namespace), span),
@@ -4252,20 +4108,19 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 		file_id: FileId,
 		namespace: Scope,
 		name: Spanned<SymbolU32>,
-		key: BindingKey,
 		next_slot: u32,
 	) -> Option<u32> {
 		let package = self.namespaces.scope(namespace).package_id;
 		let source = SourceSpan::new(file_id, name.span);
 		let members = &mut self.package_members[package.as_usize()];
-		match members.get(&key) {
+		match members.get(&name.inner) {
 			// The ordinary namespace already reports same-module collisions.
 			Some(previous) => {
 				if previous.namespace != namespace {
 					self.diagnostics.push(
 						DuplicateDefinitionDiagnostic {
 							strings: self.strings,
-							key,
+							name: name.inner,
 							definitions: (previous.source, source),
 						}
 						.report(),
@@ -4275,7 +4130,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 			}
 			None => {
 				members.insert(
-					key,
+					name.inner,
 					PackageMember {
 						namespace,
 						source,
@@ -4296,7 +4151,6 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 		pub_at: Option<TextOffset>,
 		name: Spanned<SymbolU32>,
 		generic_params_span: Option<TextSpan>,
-		key: BindingKey,
 		kind: PackageParamKind,
 	) {
 		let package = self.namespaces.scope(namespace).package_id;
@@ -4317,7 +4171,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 			);
 			self.insert_binding(
 				Namespace::from(namespace),
-				key,
+				name.inner,
 				Binding::poisoned(Visibility::from(pub_at)),
 				name.span,
 			);
@@ -4346,7 +4200,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 		);
 		self.insert_binding(
 			Namespace::from(namespace),
-			key,
+			name.inner,
 			Binding::definition(loc, Visibility::from(pub_at)),
 			name.span,
 		);
@@ -4354,7 +4208,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 			u32::try_from(self.package_param_lists[package.as_usize()].len())
 				.unwrap();
 		let slot = match self
-			.record_crate_member(file_id, namespace, name, key, next_slot)
+			.record_crate_member(file_id, namespace, name, next_slot)
 		{
 			Some(existing_slot) => existing_slot,
 			None => {
@@ -4444,7 +4298,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 		};
 		self.insert_binding(
 			Namespace::from(namespace),
-			BindingKey::ty(alias.inner),
+			alias.inner,
 			binding,
 			alias.span,
 		);
@@ -4544,7 +4398,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 	) -> Result<(), ItemLoc> {
 		self.namespaces.try_insert_binding(
 			parent.into(),
-			BindingKey::ty(name),
+			name,
 			Binding::definition(child, visibility),
 		)
 	}
@@ -4658,10 +4512,9 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				// one is a zero-sized type of its own (`foo<i32>`).
 				let binding =
 					Binding::definition(loc, Visibility::from(pub_at));
-				self.insert_type_and_value(
+				self.insert_binding(
 					Namespace::from(namespace),
 					signature.name.inner,
-					binding.clone(),
 					binding,
 					signature.name.span,
 				);
@@ -4721,10 +4574,9 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				// type, the one `Global` is implemented for.
 				let binding =
 					Binding::definition(loc, Visibility::from(pub_at));
-				self.insert_type_and_value(
+				self.insert_binding(
 					Namespace::from(namespace),
 					name.inner,
-					binding.clone(),
 					binding,
 					name.span,
 				);
@@ -4748,21 +4600,15 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 						Visibility::from(pub_at),
 					),
 				);
-				// The name is also the struct's constructor, called like a
-				// function. Constructing it takes every field, so it is only
-				// as visible as the struct and every one of its fields.
+				// The name is also the struct's constructor, which is as
+				// visible as the struct and every one of its fields; a
+				// construction checks the fields.
 				let spans = ast.spans(*fields);
 				let fields = ast.list(*fields);
-				let constructor_visibility = fields
-					.iter()
-					.fold(Visibility::from(pub_at), |visibility, f| {
-						visibility.cap(Visibility::from(f.pub_at))
-					});
-				self.insert_type_and_value(
+				self.insert_binding(
 					Namespace::from(namespace),
 					name.inner,
 					Binding::definition(loc, Visibility::from(pub_at)),
-					Binding::definition(loc, constructor_visibility),
 					name.span,
 				);
 
@@ -4868,10 +4714,9 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				// a construction, which an enum never allows.
 				let binding =
 					Binding::definition(loc, Visibility::from(pub_at));
-				self.insert_type_and_value(
+				self.insert_binding(
 					Namespace::from(namespace),
 					name.inner,
-					binding.clone(),
 					binding,
 					name.span,
 				);
@@ -4895,7 +4740,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					);
 					self.insert_binding(
 						own_namespace,
-						BindingKey::value(variant.name.inner),
+						variant.name.inner,
 						Binding::definition(variant_key, Visibility::Public),
 						variant.name.span,
 					);
@@ -4922,7 +4767,6 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					pub_at,
 					*name,
 					*generic_params_span,
-					BindingKey::ty(name.inner),
 					PackageParamKind::Type,
 				);
 			}
@@ -4940,7 +4784,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				);
 				self.insert_binding(
 					Namespace::from(namespace),
-					BindingKey::ty(name.inner),
+					name.inner,
 					Binding::definition(loc, Visibility::from(pub_at)),
 					name.span,
 				);
@@ -4987,10 +4831,9 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				});
 				let binding =
 					Binding::definition(loc, Visibility::from(pub_at));
-				self.insert_type_and_value(
+				self.insert_binding(
 					Namespace::from(namespace),
 					name.inner,
-					binding.clone(),
 					binding,
 					name.span,
 				);
@@ -5011,7 +4854,6 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					pub_at,
 					*name,
 					None,
-					BindingKey::value(name.inner),
 					PackageParamKind::Const,
 				);
 			}
@@ -5032,7 +4874,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				});
 				self.insert_binding(
 					Namespace::from(namespace),
-					BindingKey::value(name.inner),
+					name.inner,
 					Binding::definition(loc, Visibility::from(pub_at)),
 					name.span,
 				);
@@ -5057,7 +4899,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					self.diagnostics.push(
 						DuplicateDefinitionDiagnostic {
 							strings: self.strings,
-							key: BindingKey::ty(name.inner),
+							name: name.inner,
 							definitions: (
 								self.definition_span(collision),
 								SourceSpan::new(file_id, name.span),
@@ -5092,7 +4934,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				);
 				self.insert_binding(
 					Namespace::from(namespace),
-					BindingKey::ty(name.inner),
+					name.inner,
 					Binding::definition(loc, Visibility::from(pub_at)),
 					name.span,
 				);
@@ -5113,7 +4955,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				});
 
 				let mut members: Vec<TraitMemberDecl> = Vec::new();
-				let mut bindings: FxHashMap<BindingKey, MemberIdx> =
+				let mut bindings: FxHashMap<SymbolU32, MemberIdx> =
 					FxHashMap::default();
 				for (member_id, item) in ast.ids(*items).zip(ast.list(*items)) {
 					let (ast::TraitItem::Function { pub_at, .. }
@@ -5186,7 +5028,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 									},
 									span: signature.name.span,
 								},
-								BindingKey::value(signature.name.inner),
+								signature.name.inner,
 							)
 						}
 						ast::TraitItem::Const { name, .. } => {
@@ -5219,7 +5061,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 									kind: MemberKind::Constant(const_index),
 									span: name.span,
 								},
-								BindingKey::value(name.inner),
+								name.inner,
 							)
 						}
 						ast::TraitItem::AssociatedType { name, .. } => {
@@ -5254,28 +5096,15 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 									),
 									span: name.span,
 								},
-								BindingKey::ty(name.inner),
+								name.inner,
 							)
 						}
 					};
-					// A function is also its own type, so it holds the name in both
-					// tiers, and a clash in either is one duplicate definition.
-					let type_key = matches!(
-						member.kind,
-						MemberKind::Function(_) | MemberKind::Method(_)
-					)
-					.then(|| BindingKey::ty(key.symbol));
-					let collision =
-						std::iter::once(key).chain(type_key).find_map(|key| {
-							bindings
-								.get(&key)
-								.map(|&collision| (key, collision))
-						});
-					if let Some((key, collision)) = collision {
+					if let Some(&collision) = bindings.get(&key) {
 						self.diagnostics.push(
 							DuplicateDefinitionDiagnostic {
 								strings: self.strings,
-								key,
+								name: key,
 								definitions: (
 									SourceSpan::new(
 										file_id,
@@ -5288,27 +5117,23 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 						);
 					} else {
 						bindings.insert(key, member_index);
-						if let Some(type_key) = type_key {
-							bindings.insert(type_key, member_index);
-						}
 					}
 					members.push(member);
 				}
 
 				// A name never interned is no member's.
-				let member = |key: fn(SymbolU32) -> BindingKey, name: &str| {
-					let key = key(self.strings.get(name)?);
+				let member = |name: &str| {
+					let key = self.strings.get(name)?;
 					Some(members[usize::from(*bindings.get(&key)?)].kind)
 				};
-				let declared = |name: &str| match member(BindingKey::ty, name) {
+				let declared = |name: &str| match member(name) {
 					Some(MemberKind::AssociatedType(assoc)) => Some(assoc),
 					_ => None,
 				};
-				let constant =
-					|name: &str| match member(BindingKey::value, name) {
-						Some(MemberKind::Constant(constant)) => Some(constant),
-						_ => None,
-					};
+				let constant = |name: &str| match member(name) {
+					Some(MemberKind::Constant(constant)) => Some(constant),
+					_ => None,
+				};
 				let this = Some(trait_index);
 				if self.intrinsics.call == this {
 					self.intrinsics.call_args = declared("Args");
@@ -5329,14 +5154,13 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					self.intrinsics.function_self = constant("SELF");
 				} else if self.intrinsics.slice == this {
 					self.intrinsics.slice_value = declared("Value");
-					let function =
-						|name: &str| match member(BindingKey::value, name) {
-							Some(
-								MemberKind::Function(function)
-								| MemberKind::Method(function),
-							) => Some(function),
-							_ => None,
-						};
+					let function = |name: &str| match member(name) {
+						Some(
+							MemberKind::Function(function)
+							| MemberKind::Method(function),
+						) => Some(function),
+						_ => None,
+					};
 					self.intrinsics.slice_len = function("len");
 					self.intrinsics.slice_as_ref = function("as_ref");
 					self.intrinsics.slice_as_mut = function("as_mut");
@@ -5365,7 +5189,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					);
 				}
 				let mut members: Vec<InherentMemberDecl> = Vec::new();
-				let mut bindings: FxHashMap<BindingKey, MemberIdx> =
+				let mut bindings: FxHashMap<SymbolU32, MemberIdx> =
 					FxHashMap::default();
 				let block_index = InherentImplIdx(
 					u32::try_from(self.inherent_impls.len()).unwrap(),
@@ -5441,7 +5265,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 									},
 									span: signature.name.span,
 								},
-								BindingKey::value(signature.name.inner),
+								signature.name.inner,
 								member_index,
 							)
 						}
@@ -5475,47 +5299,52 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 									kind: MemberKind::Constant(const_index),
 									span: name.span,
 								},
-								BindingKey::value(name.inner),
+								name.inner,
 								member_index,
 							)
 						}
-						ast::ImplItem::AssocType { name, .. } => {
-							self.diagnostics.push(
-								Diagnostic::error()
-									.with_code(
-										DiagnosticCode::InherentAssociatedType
-											.code(),
-									)
-									.with_message(
-										"associated types are not allowed in \
-										 inherent impls",
-									)
-									.with_label(
-										SourceSpan::new(file_id, name.span)
-											.primary_label(),
-									),
+						ast::ImplItem::AssocType { name, pub_at, .. } => {
+							let alias_index = AliasIdx::new(
+								u32::try_from(self.aliases.len()).unwrap(),
 							);
-							continue;
+							let loc = self.push_decl(
+								Namespace::from(namespace),
+								ItemDecl::new(
+									DeclKind::AssocType(alias_index),
+									*name,
+									Visibility::from(*pub_at),
+								),
+							);
+							self.aliases.push(AliasDecl {
+								loc,
+								owner: MemberOwner::InherentImpl(block_index),
+							});
+							self.ast_nodes.push(AstEntry {
+								file_id,
+								namespace,
+								node: AstNodeRef::InherentImplAssocType {
+									alias_index,
+									item: member_id,
+									block_index,
+								},
+							});
+							(
+								InherentMemberDecl {
+									kind: MemberKind::AssociatedType(
+										alias_index,
+									),
+									span: name.span,
+								},
+								name.inner,
+								member_index,
+							)
 						}
 					};
-					// A function is also its own type, so it holds the name in both
-					// tiers, and a clash in either is one duplicate definition.
-					let type_key = matches!(
-						member.kind,
-						MemberKind::Function(_) | MemberKind::Method(_)
-					)
-					.then(|| BindingKey::ty(key.symbol));
-					let collision =
-						std::iter::once(key).chain(type_key).find_map(|key| {
-							bindings
-								.get(&key)
-								.map(|&collision| (key, collision))
-						});
-					if let Some((key, collision)) = collision {
+					if let Some(&collision) = bindings.get(&key) {
 						self.diagnostics.push(
 							DuplicateDefinitionDiagnostic {
 								strings: self.strings,
-								key,
+								name: key,
 								definitions: (
 									SourceSpan::new(
 										file_id,
@@ -5528,9 +5357,6 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 						);
 					} else {
 						bindings.insert(key, binding);
-						if let Some(type_key) = type_key {
-							bindings.insert(type_key, binding);
-						}
 					}
 					members.push(member);
 				}
@@ -5575,7 +5401,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					self.diagnostics.push(
 						DuplicateDefinitionDiagnostic {
 							strings: self.strings,
-							key: BindingKey::ty(internal_name.inner),
+							name: internal_name.inner,
 							definitions: (
 								self.definition_span(collision),
 								SourceSpan::new(file_id, internal_name.span),
@@ -5651,10 +5477,9 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 							});
 							let binding =
 								Binding::definition(loc, Visibility::Public);
-							self.insert_type_and_value(
+							self.insert_binding(
 								own_namespace,
 								name.inner,
-								binding.clone(),
 								binding,
 								name.span,
 							);
@@ -5709,10 +5534,9 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 							);
 							let binding =
 								Binding::definition(loc, Visibility::Public);
-							self.insert_type_and_value(
+							self.insert_binding(
 								own_namespace,
 								signature.name.inner,
-								binding.clone(),
 								binding,
 								signature.name.span,
 							);
@@ -5765,10 +5589,9 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 							);
 							let binding =
 								Binding::definition(loc, Visibility::Public);
-							self.insert_type_and_value(
+							self.insert_binding(
 								own_namespace,
 								name.inner,
-								binding.clone(),
 								binding,
 								name.span,
 							);
@@ -5830,7 +5653,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				);
 				self.insert_binding(
 					Namespace::from(namespace),
-					BindingKey::ty(name.inner),
+					name.inner,
 					Binding::definition(loc, Visibility::from(pub_at)),
 					name.span,
 				);
@@ -5904,7 +5727,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					);
 				}
 				let mut members: Vec<TraitMemberDecl> = Vec::new();
-				let mut bindings: FxHashMap<BindingKey, MemberIdx> =
+				let mut bindings: FxHashMap<SymbolU32, MemberIdx> =
 					FxHashMap::default();
 				// Reserved before the members, whose synthetic impls (each
 				// function's `Call` and `Function`) take slots after it.
@@ -5981,7 +5804,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 									},
 									span: signature.name.span,
 								},
-								BindingKey::value(signature.name.inner),
+								signature.name.inner,
 							)
 						}
 						ast::ImplItem::Constant { name, .. } => {
@@ -6014,7 +5837,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 									kind: MemberKind::Constant(const_index),
 									span: name.span,
 								},
-								BindingKey::value(name.inner),
+								name.inner,
 							)
 						}
 						ast::ImplItem::AssocType { name, bounds, .. } => {
@@ -6075,29 +5898,16 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 									),
 									span: name.span,
 								},
-								BindingKey::ty(name.inner),
+								name.inner,
 							)
 						}
 					};
 
-					// A function is also its own type, so it holds the name in both
-					// tiers, and a clash in either is one duplicate definition.
-					let type_key = matches!(
-						member.kind,
-						MemberKind::Function(_) | MemberKind::Method(_)
-					)
-					.then(|| BindingKey::ty(key.symbol));
-					let collision =
-						std::iter::once(key).chain(type_key).find_map(|key| {
-							bindings
-								.get(&key)
-								.map(|&collision| (key, collision))
-						});
-					if let Some((key, collision)) = collision {
+					if let Some(&collision) = bindings.get(&key) {
 						self.diagnostics.push(
 							DuplicateDefinitionDiagnostic {
 								strings: self.strings,
-								key,
+								name: key,
 								definitions: (
 									SourceSpan::new(
 										file_id,
@@ -6110,9 +5920,6 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 						);
 					} else {
 						bindings.insert(key, member_index);
-						if let Some(type_key) = type_key {
-							bindings.insert(type_key, member_index);
-						}
 					}
 					members.push(member);
 				}
@@ -6485,18 +6292,19 @@ mod tests {
 
 	use indoc::indoc;
 
-	use super::super::paths::PathResolver;
+	use super::super::paths::{PathResolver, PathTarget};
 	use super::*;
 	use crate::testing::DiagnosticView;
 	use crate::vfs;
 
 	#[test]
-	fn package_members_of_different_tiers_share_a_name_across_modules() {
+	fn package_members_of_different_kinds_clash_across_modules() {
 		let case = TestCase::new(indoc! {"
 			mod first { pub package type Shared; }
 			mod second { package const Shared: i32; }
 		"});
-		case.diagnostics().assert_none();
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::DuplicateDefinition]);
 	}
 
 	#[test]
@@ -6605,7 +6413,7 @@ mod tests {
 		case: &'a TestCase,
 		member: &str,
 	) -> &'a TraitImplDecl {
-		let key = BindingKey::value(case.strings.get(member).unwrap());
+		let key = case.strings.get(member).unwrap();
 		case.decls
 			.trait_impls
 			.iter()
@@ -6616,12 +6424,12 @@ mod tests {
 	#[must_use]
 	struct ResolutionResult<'a> {
 		case: &'a TestCase,
-		target: BindingTarget,
+		target: PathTarget,
 		diagnostics: Vec<Diagnostic<FileId>>,
 	}
 
 	impl ResolutionResult<'_> {
-		fn target(&self) -> BindingTarget {
+		fn target(&self) -> PathTarget {
 			self.target
 		}
 
@@ -6636,7 +6444,7 @@ mod tests {
 		/// The namespace the resolved definition leads into.
 		fn expect_namespace(&self) -> Namespace {
 			self.expect_success();
-			let BindingTarget::Accessible(key) = self.target else {
+			let PathTarget::Accessible(key) = self.target else {
 				unreachable!("`expect_success` found an accessible definition")
 			};
 			self.case
@@ -6647,7 +6455,7 @@ mod tests {
 
 		fn expect_success(&self) -> DeclKind {
 			self.diagnostics().assert_none();
-			let BindingTarget::Accessible(key) = self.target else {
+			let PathTarget::Accessible(key) = self.target else {
 				panic!(
 					"expected an accessible definition, got {:?}",
 					self.target
@@ -6761,14 +6569,13 @@ mod tests {
 
 		/// String queries use synthetic spans. Use `resolve_segments` with
 		/// source path segments when asserting diagnostic locations.
-		fn resolve(&mut self, tier: Tier, path: &str) -> ResolutionResult<'_> {
-			self.resolve_from(self.root_namespace(), tier, path)
+		fn resolve(&mut self, path: &str) -> ResolutionResult<'_> {
+			self.resolve_from(self.root_namespace(), path)
 		}
 
 		fn resolve_from(
 			&mut self,
 			namespace: Scope,
-			tier: Tier,
 			path: &str,
 		) -> ResolutionResult<'_> {
 			let file_id = self.decls.namespaces.file_id(namespace.into());
@@ -6781,14 +6588,13 @@ mod tests {
 					})
 				})
 				.collect();
-			self.resolve_segments(file_id, namespace, tier, &segments)
+			self.resolve_segments(file_id, namespace, &segments)
 		}
 
 		fn resolve_segments(
 			&self,
 			file_id: FileId,
 			namespace: Scope,
-			tier: Tier,
 			segments: &[ast::PathSegment],
 		) -> ResolutionResult<'_> {
 			let mut diagnostics = Vec::new();
@@ -6800,7 +6606,7 @@ mod tests {
 				&self.decls,
 				&[],
 			)
-			.resolve_path(file_id, namespace, segments, tier);
+			.resolve_path(file_id, namespace, segments);
 			ResolutionResult {
 				case: self,
 				target,
@@ -6809,7 +6615,7 @@ mod tests {
 		}
 
 		fn namespace(&mut self, path: &str) -> Namespace {
-			self.resolve(Tier::Type, path).expect_namespace()
+			self.resolve(path).expect_namespace()
 		}
 
 		fn scope(&mut self, path: &str) -> Scope {
@@ -6828,14 +6634,14 @@ mod tests {
 		case.diagnostics()
 			.assert_error(DiagnosticCode::DuplicateParameter);
 
-		let missing = case.resolve(Tier::Value, "missing");
+		let missing = case.resolve("missing");
 		missing
 			.diagnostics()
 			.assert_error(DiagnosticCode::UndeclaredIdentifier);
-		assert!(matches!(missing.target(), BindingTarget::Error));
+		assert!(matches!(missing.target(), PathTarget::Error));
 
 		assert!(matches!(
-			case.resolve(Tier::Value, "f").expect_success(),
+			case.resolve("f").expect_success(),
 			DeclKind::Function(_)
 		));
 		assert_eq!(case.diagnostics().all().len(), 1);
@@ -6867,7 +6673,6 @@ mod tests {
 		let result = case.resolve_segments(
 			module.file_id,
 			case.root_namespace(),
-			Tier::Type,
 			segments,
 		);
 		result.diagnostics().assert_error_with(
@@ -6880,7 +6685,7 @@ mod tests {
 				);
 			},
 		);
-		let BindingTarget::Accessible(key) = result.target() else {
+		let PathTarget::Accessible(key) = result.target() else {
 			panic!("expected the public terminal definition to be recovered");
 		};
 		assert!(matches!(key.symbol_kind(&case.decls), DeclKind::Struct(_)));
@@ -6892,8 +6697,7 @@ mod tests {
 	 {
 		let mut case =
 			TestCase::new("mod outer { mod hidden { pub struct Visible(); } }");
-		case.resolve(Tier::Type, "outer::hidden::Visible")
-			.expect_success();
+		case.resolve("outer::hidden::Visible").expect_success();
 	}
 
 	#[test]
@@ -7089,8 +6893,8 @@ mod tests {
 		for (path, name, namespace) in
 			[("heap", "heap", root), ("host::shared", "shared", imported)]
 		{
-			let kind = case.resolve(Tier::Type, path).expect_success();
-			assert_eq!(kind, case.resolve(Tier::Value, path).expect_success());
+			let kind = case.resolve(path).expect_success();
+			assert_eq!(kind, case.resolve(path).expect_success());
 			let DeclKind::Memory(index) = kind else {
 				panic!("expected `{path}` to be a memory");
 			};
@@ -7107,14 +6911,12 @@ mod tests {
 			indices.push(index);
 		}
 		assert_ne!(indices[0], indices[1]);
-		for tier in [Tier::Type, Tier::Value] {
-			assert_eq!(
-				case.resolve(tier, "shared_alias").expect_success(),
-				DeclKind::Memory(indices[1]),
-			);
-		}
+		assert_eq!(
+			case.resolve("shared_alias").expect_success(),
+			DeclKind::Memory(indices[1]),
+		);
 		let DeclKind::Function(index) =
-			case.resolve(Tier::Value, "host::log").expect_success()
+			case.resolve("host::log").expect_success()
 		else {
 			panic!("expected an imported function");
 		};
@@ -7126,7 +6928,7 @@ mod tests {
 			Some("log")
 		);
 		assert!(matches!(
-			case.resolve(Tier::Value, "host::counter").expect_success(),
+			case.resolve("host::counter").expect_success(),
 			DeclKind::Global(_),
 		));
 	}
@@ -7141,11 +6943,11 @@ mod tests {
 		"#});
 		case.diagnostics().assert_none();
 		assert!(matches!(
-			case.resolve(Tier::Value, "sin::sin").expect_success(),
+			case.resolve("sin::sin").expect_success(),
 			DeclKind::Function(_),
 		));
 		assert!(matches!(
-			case.resolve(Tier::Type, "cos::cos").expect_success(),
+			case.resolve("cos::cos").expect_success(),
 			DeclKind::Struct(_),
 		));
 	}
@@ -7157,27 +6959,21 @@ mod tests {
 		"#});
 		case.diagnostics().assert_none();
 		assert!(matches!(
-			case.resolve(Tier::Value, "host::log").expect_success(),
+			case.resolve("host::log").expect_success(),
 			DeclKind::Function(_),
 		));
-		let host = case.resolve(Tier::Type, "host").expect_success();
-		assert_eq!(
-			case.resolve(Tier::Type, "host::self").expect_success(),
-			host
-		);
+		let host = case.resolve("host").expect_success();
+		assert_eq!(case.resolve("host::mod").expect_success(), host);
 		let root = DeclKind::PackageInstance(
 			case.decls.namespaces.self_instance(case.decls.root_package),
 		);
-		assert_eq!(
-			case.resolve(Tier::Type, "host::package").expect_success(),
-			root
-		);
+		assert_eq!(case.resolve("host::package").expect_success(), root);
 		// `super` is private to the block: from outside it is no path.
 		assert!(matches!(
-			case.resolve(Tier::Type, "host::super").target,
-			BindingTarget::Inaccessible(_)
+			case.resolve("host::super").target,
+			PathTarget::Inaccessible(_)
 		));
-		case.resolve(Tier::Type, "host::host")
+		case.resolve("host::host")
 			.diagnostics()
 			.assert_error(DiagnosticCode::UndeclaredIdentifier);
 	}
@@ -7201,7 +6997,7 @@ mod tests {
 			TextSpan::from(start..start + u32::try_from(text.len()).unwrap())
 		};
 		let mut entry = |path: &str| {
-			let loc = case.resolve(Tier::Value, path).target().loc().unwrap();
+			let loc = case.resolve(path).target().loc().unwrap();
 			let entry = case.decls.import_entry(loc).unwrap();
 			let field = case.strings.resolve(entry.field.inner).unwrap();
 			(field.to_owned(), entry.field.span, entry.span.start)
@@ -7286,11 +7082,10 @@ mod tests {
 		"#};
 		let mut case = TestCase::new(source);
 		case.diagnostics().assert_none();
-		let mut key =
-			|path| case.resolve(Tier::Type, path).target().loc().unwrap();
+		let mut key = |path| case.resolve(path).target().loc().unwrap();
 		let (geo, host) = (key("geo"), key("geo::host"));
-		assert_eq!(key("geo::self"), geo);
-		assert_eq!(key("geo::host::self"), host);
+		assert_eq!(key("geo::mod"), geo);
+		assert_eq!(key("geo::host::mod"), host);
 		assert_eq!(key("geo::host::super"), geo);
 		let root = case.decls.root_package;
 		assert_eq!(
@@ -7516,11 +7311,10 @@ mod tests {
 		] {
 			let mut case = TestCase::new(&format!("{block} {imports}"));
 			case.diagnostics().assert_none();
-			let original =
-				case.resolve(Tier::Value, "console::log").expect_success();
+			let original = case.resolve("console::log").expect_success();
 			assert!(matches!(original, DeclKind::Function(_)), "{imports}");
 			assert_eq!(
-				case.resolve(Tier::Value, "log").expect_success(),
+				case.resolve("log").expect_success(),
 				original,
 				"{imports}"
 			);
@@ -7554,7 +7348,7 @@ mod tests {
 		case.diagnostics().assert_no_errors();
 
 		let DeclKind::Const(free_constant) =
-			case.resolve(Tier::Value, "VALUE").expect_success()
+			case.resolve("VALUE").expect_success()
 		else {
 			panic!("expected a free constant");
 		};
@@ -7608,31 +7402,41 @@ mod tests {
 	}
 
 	#[test]
-	fn type_and_value_definitions_can_share_a_name() {
-		let mut case = TestCase::new("trait Item {} const Item: i32 = 1;");
+	fn a_type_and_a_value_cannot_share_a_name() {
+		for source in [
+			"trait Item {} const Item: i32 = 1;",
+			"struct P(x: i32); type Item = P; const Item: i32 = 1;",
+			"mod Item {} const Item: i32 = 1;",
+			"typeset Item { i32 } const Item: i32 = 1;",
+		] {
+			TestCase::new(source)
+				.diagnostics()
+				.assert_codes(&[DiagnosticCode::DuplicateDefinition]);
+		}
+	}
+
+	#[test]
+	fn a_name_of_another_kind_is_what_lookup_finds() {
+		// The constant is the nearest `u8`; the type in the prelude is not
+		// looked up past it, and the path walk returns the constant directly.
+		let mut case = TestCase::new("const u8: i32 = 1;");
 		case.diagnostics().assert_none();
 		assert!(matches!(
-			case.resolve(Tier::Type, "Item").expect_success(),
-			DeclKind::Trait(_)
-		));
-		assert!(matches!(
-			case.resolve(Tier::Value, "Item").expect_success(),
+			case.resolve("u8").expect_success(),
 			DeclKind::Const(_)
 		));
 	}
 
 	#[test]
 	fn a_function_name_is_also_its_type() {
-		// A function is its own zero-sized type, so its name is bound in
-		// both tiers, and a clash in either is one duplicate definition.
+		// A function is its own zero-sized type, and any other declaration of
+		// its name is a duplicate definition.
 		let mut case = TestCase::new("func f() {}");
 		case.diagnostics().assert_none();
-		for tier in [Tier::Type, Tier::Value] {
-			assert!(matches!(
-				case.resolve(tier, "f").expect_success(),
-				DeclKind::Function(_)
-			));
-		}
+		assert!(matches!(
+			case.resolve("f").expect_success(),
+			DeclKind::Function(_)
+		));
 		for source in [
 			"trait Item {} func Item() {}",
 			"func Item() {} const Item: i32 = 1;",
@@ -7645,13 +7449,15 @@ mod tests {
 	}
 
 	#[test]
-	fn a_member_function_name_is_also_a_type_member() {
-		// A member function is its own type too, so it holds its name in the
-		// member table's type tier, where an associated type of the same
-		// name is a duplicate definition.
+	fn trait_and_impl_members_share_one_namespace() {
+		// Any two members with the same name in a trait, trait impl, or
+		// inherent impl are a duplicate definition, regardless of kind.
 		for source in [
 			"trait T { type X; func X(); }",
+			"trait T { type X; const X: i32; }",
 			"trait T {} struct S(); impl T for S { type X = (); func X() {} }",
+			"trait T {} struct S(); impl T for S { type X = (); const X: i32 = 1; }",
+			"struct S(); impl S { type X = (); const X: i32 = 1; }",
 		] {
 			TestCase::new_core(source)
 				.diagnostics()
@@ -7661,25 +7467,20 @@ mod tests {
 		case.diagnostics().assert_none();
 		let symbol = case.strings.get("f").unwrap();
 		let owner = &case.decls.inherent_impls[0];
-		assert_eq!(
-			owner.bindings[&BindingKey::ty(symbol)],
-			owner.bindings[&BindingKey::value(symbol)]
-		);
+		assert!(owner.bindings.contains_key(&symbol));
 	}
 
 	#[test]
 	fn a_struct_name_is_also_its_constructor() {
-		// A struct is constructed by calling its name, so the name is a value
-		// as well as a type, and a function cannot share it. (The constructor
-		// is accessible where every field is, so the field is `pub`.)
+		// A struct is constructed by calling its name, and a function cannot
+		// share it. (The constructor is accessible where every field is, so
+		// the field is `pub`.)
 		let mut case = TestCase::new("struct Item(pub x: i32);");
 		case.diagnostics().assert_none();
-		for namespace in [Tier::Type, Tier::Value] {
-			assert!(matches!(
-				case.resolve(namespace, "Item").expect_success(),
-				DeclKind::Struct(_)
-			));
-		}
+		assert!(matches!(
+			case.resolve("Item").expect_success(),
+			DeclKind::Struct(_)
+		));
 		let case = TestCase::new("struct Item(); func Item() {}");
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::DuplicateDefinition]);
@@ -7705,8 +7506,7 @@ mod tests {
 				assert_eq!(diagnostic.labels[1].range, first..first + 1);
 			},
 		);
-		let DeclKind::Function(index) =
-			case.resolve(Tier::Value, "f").expect_success()
+		let DeclKind::Function(index) = case.resolve("f").expect_success()
 		else {
 			panic!("expected a function");
 		};
@@ -7720,7 +7520,7 @@ mod tests {
 			Some("original")
 		);
 		assert!(matches!(
-			case.resolve(Tier::Value, "after").expect_success(),
+			case.resolve("after").expect_success(),
 			DeclKind::Function(_)
 		));
 	}
@@ -7756,12 +7556,11 @@ mod tests {
 			},
 		);
 		assert!(matches!(
-			case.resolve(Tier::Value, "clash::file_only")
-				.expect_success(),
+			case.resolve("clash::file_only").expect_success(),
 			DeclKind::Function(_)
 		));
 		assert!(matches!(
-			case.resolve(Tier::Value, "after").expect_success(),
+			case.resolve("after").expect_success(),
 			DeclKind::Function(_)
 		));
 	}
@@ -7772,7 +7571,7 @@ mod tests {
 		let mut case = TestCase::new(source);
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::DuplicateDefinition]);
-		let result = case.resolve(Tier::Value, "E::Same");
+		let result = case.resolve("E::Same");
 		let DeclKind::EnumVariant(same) = result.expect_success() else {
 			panic!("`E::Same` is an enum variant");
 		};
@@ -7783,14 +7582,13 @@ mod tests {
 			first..first + 4
 		);
 		let DeclKind::EnumVariant(after) =
-			case.resolve(Tier::Value, "E::After").expect_success()
+			case.resolve("E::After").expect_success()
 		else {
 			panic!("`E::After` is an enum variant");
 		};
 		// The duplicate keeps its slot, so the enum's run of constants
 		// matches the written list.
-		let DeclKind::Enum(enum_index) =
-			case.resolve(Tier::Type, "E").expect_success()
+		let DeclKind::Enum(enum_index) = case.resolve("E").expect_success()
 		else {
 			panic!("`E` is an enum");
 		};
@@ -7819,8 +7617,8 @@ mod tests {
 			let case = TestCase::new_core(source);
 			case.diagnostics()
 				.assert_codes(&[DiagnosticCode::DuplicateDefinition]);
-			let f = BindingKey::value(case.strings.get("f").unwrap());
-			let after = BindingKey::value(case.strings.get("after").unwrap());
+			let f = case.strings.get("f").unwrap();
+			let after = case.strings.get("after").unwrap();
 			let (original, later) =
 				if let Some(owner) = case.decls.inherent_impls.first() {
 					(
@@ -7870,29 +7668,7 @@ mod tests {
 	}
 
 	#[test]
-	fn tuple_struct_with_all_pub_fields_has_a_public_constructor() {
-		let mut case = TestCase::new(indoc! {"
-			pub struct Point(pub a: i32, pub b: i32);
-		"});
-		case.diagnostics().assert_none();
-
-		let point_symbol = case.strings.get_or_intern("Point");
-		let root_namespace = case.root_namespace();
-		let bindings = &case
-			.decls
-			.namespaces
-			.symbols(root_namespace.into())
-			.bindings;
-
-		let value_binding = bindings
-			.get(&BindingKey::value(point_symbol))
-			.expect("`Point` should be bound in the value namespace");
-		assert!(matches!(value_binding.target, BindingTarget::Accessible(_)));
-		assert_eq!(value_binding.visibility, Visibility::Public);
-	}
-
-	#[test]
-	fn tuple_struct_with_a_private_field_has_a_private_constructor() {
+	fn a_struct_is_bound_once_as_visible_as_it_is_declared() {
 		let mut case = TestCase::new(indoc! {"
 			pub struct Point(pub a: i32, b: i32);
 		"});
@@ -7900,26 +7676,15 @@ mod tests {
 
 		let point_symbol = case.strings.get_or_intern("Point");
 		let root_namespace = case.root_namespace();
-		let bindings = &case
+		// Its constructor is private, as the field `b` is; a construction
+		// checks the fields, so the binding is the struct's.
+		let binding = case
 			.decls
 			.namespaces
-			.symbols(root_namespace.into())
-			.bindings;
-
-		// The type itself is public...
-		let type_binding = bindings
-			.get(&BindingKey::ty(point_symbol))
-			.expect("`Point` should be bound in the type namespace");
-		assert!(matches!(type_binding.target, BindingTarget::Accessible(_)));
-		assert_eq!(type_binding.visibility, Visibility::Public);
-
-		// ...but the constructor is private, as the field it initializes is:
-		// usable where the field is visible, and nowhere else.
-		let value_binding = bindings
-			.get(&BindingKey::value(point_symbol))
-			.expect("`Point` should be bound in the value namespace");
-		assert!(matches!(value_binding.target, BindingTarget::Accessible(_)));
-		assert_eq!(value_binding.visibility, Visibility::Private);
+			.direct_lookup(root_namespace.into(), point_symbol)
+			.expect("`Point` should be bound");
+		assert!(matches!(binding.target, BindingTarget::Accessible(_)));
+		assert_eq!(binding.visibility, Visibility::Public);
 	}
 
 	#[test]
@@ -7938,7 +7703,7 @@ mod tests {
 		// (loaded by `TestCase::new`) declares its own structs (`Layout`,
 		// `RawPtr`), so look it up by name rather than assuming an index.
 		let DeclKind::Struct(point_struct_index) =
-			case.resolve(Tier::Type, "Point").expect_success()
+			case.resolve("Point").expect_success()
 		else {
 			panic!("expected `Point` to be a struct")
 		};
@@ -7973,8 +7738,7 @@ mod tests {
 				.assert_error(DiagnosticCode::DuplicateParameter);
 
 			// Duplicate names still keep their positional slots.
-			let DeclKind::Function(index) =
-				case.resolve(Tier::Value, path).expect_success()
+			let DeclKind::Function(index) = case.resolve(path).expect_success()
 			else {
 				panic!("expected `{path}` to be a function");
 			};
@@ -8150,7 +7914,7 @@ mod tests {
 		case.diagnostics().assert_none();
 
 		assert!(matches!(
-			case.resolve(Tier::Value, "math::add").expect_success(),
+			case.resolve("math::add").expect_success(),
 			DeclKind::Function(_)
 		));
 	}
@@ -8177,14 +7941,14 @@ mod tests {
 				&case.decls.use_items,
 				root,
 				root.into(),
-				BindingKey::value(helper),
+				helper,
 			),
 			BindingLookup::Found { .. }
 		));
 		assert!(
 			case.decls
 				.namespaces
-				.direct_lookup(root.into(), BindingKey::value(helper))
+				.direct_lookup(root.into(), helper)
 				.is_none(),
 			"a glob installs no binding of its own, so `direct_lookup` \
 			 must not find `helper` even though `lookup` does"
@@ -8218,7 +7982,7 @@ mod tests {
 				&case.decls.use_items,
 				root,
 				b.into(),
-				BindingKey::value(helper),
+				helper,
 			),
 			BindingLookup::NotFound { .. }
 		));
@@ -8256,7 +8020,7 @@ mod tests {
 		let mut case = TestCase::new(source);
 		case.diagnostics().assert_none();
 		assert!(matches!(
-			case.resolve(Tier::Value, "shared").expect_success(),
+			case.resolve("shared").expect_success(),
 			DeclKind::Function(_),
 		));
 		// What a glob skipped is named on it, from a first segment and from a
@@ -8265,21 +8029,16 @@ mod tests {
 			let start = source.find(text).unwrap();
 			start..start + text.len()
 		};
-		for (tier, path, label, at) in [
-			(Tier::Value, "private", "function `private`", "helpers::*"),
-			(Tier::Value, "named", "function `named`", "helpers::*"),
-			(Tier::Type, "super", "package `super`", "helpers::*"),
-			(
-				Tier::Value,
-				"outer::hidden",
-				"function `hidden`",
-				"inner::*",
-			),
+		for (path, label, at) in [
+			("private", "function `private`", "helpers::*"),
+			("named", "function `named`", "helpers::*"),
+			("super", "package `super`", "helpers::*"),
+			("outer::hidden", "function `hidden`", "inner::*"),
 			// Skipped behind a glob another glob leads through: named on
 			// the one that skipped it.
-			(Tier::Value, "buried", "function `buried`", "deeper::*"),
+			("buried", "function `buried`", "deeper::*"),
 		] {
-			let result = case.resolve(tier, path);
+			let result = case.resolve(path);
 			result
 				.diagnostics()
 				.assert_codes(&[DiagnosticCode::UndeclaredIdentifier]);
@@ -8292,7 +8051,7 @@ mod tests {
 			);
 		}
 		// A name no glob skipped is reported plainly.
-		let result = case.resolve(Tier::Value, "nowhere");
+		let result = case.resolve("nowhere");
 		assert_eq!(result.diagnostics[0].labels.len(), 1);
 	}
 
@@ -8317,8 +8076,7 @@ mod tests {
 		case.diagnostics().assert_none();
 
 		let m = case.scope("m");
-		let inner =
-			case.resolve_from(m, Tier::Type, "inner").expect_namespace();
+		let inner = case.resolve_from(m, "inner").expect_namespace();
 		let inner = case.decls.namespaces.as_scope(inner).unwrap();
 		let helper = case.strings.get_or_intern("helper");
 
@@ -8326,7 +8084,7 @@ mod tests {
 			&case.decls.use_items,
 			inner,
 			m.into(),
-			BindingKey::value(helper),
+			helper,
 		) {
 			BindingLookup::Found {
 				target: BindingTarget::Accessible(_),
@@ -8360,10 +8118,7 @@ mod tests {
 		let Some(Binding {
 			target: BindingTarget::Accessible(original),
 			..
-		}) = case
-			.decls
-			.namespaces
-			.direct_lookup(a.into(), BindingKey::value(helper))
+		}) = case.decls.namespaces.direct_lookup(a.into(), helper)
 		else {
 			panic!("`a::helper` should resolve directly");
 		};
@@ -8372,7 +8127,7 @@ mod tests {
 			&case.decls.use_items,
 			root,
 			hub.into(),
-			BindingKey::value(helper),
+			helper,
 		) {
 			BindingLookup::Found {
 				target: BindingTarget::Accessible(found),
@@ -8411,7 +8166,7 @@ mod tests {
 		"});
 		case.diagnostics().assert_none();
 		let s = case.scope("n::s");
-		case.resolve_from(s, Tier::Value, "pick")
+		case.resolve_from(s, "pick")
 			.diagnostics()
 			.assert_error(DiagnosticCode::AmbiguousIdentifier);
 	}
@@ -8444,7 +8199,7 @@ mod tests {
 			&case.decls.use_items,
 			root,
 			hub.into(),
-			BindingKey::value(pick),
+			pick,
 		) {
 			BindingLookup::Ambiguous(candidates) => {
 				assert_eq!(candidates.len(), 2);
@@ -8479,10 +8234,7 @@ mod tests {
 		let Some(Binding {
 			target: BindingTarget::Accessible(direct),
 			..
-		}) = case
-			.decls
-			.namespaces
-			.direct_lookup(hub.into(), BindingKey::value(pick))
+		}) = case.decls.namespaces.direct_lookup(hub.into(), pick)
 		else {
 			panic!("`hub::pick` should be bound directly");
 		};
@@ -8491,7 +8243,7 @@ mod tests {
 			&case.decls.use_items,
 			root,
 			hub.into(),
-			BindingKey::value(pick),
+			pick,
 		) {
 			BindingLookup::Found {
 				target: BindingTarget::Accessible(found),
@@ -8843,7 +8595,7 @@ mod tests {
 		);
 
 		assert!(matches!(
-			case.resolve(Tier::Value, "m::add").expect_success(),
+			case.resolve("m::add").expect_success(),
 			DeclKind::Function(_)
 		));
 	}
@@ -8876,7 +8628,7 @@ mod tests {
 				Some(key)
 			);
 			assert!(matches!(
-				case.resolve(Tier::Value, "math::add").expect_success(),
+				case.resolve("math::add").expect_success(),
 				DeclKind::Function(_)
 			));
 		}
@@ -8902,7 +8654,7 @@ mod tests {
 		assert_eq!(items[0].package, items[1].package);
 		for path in ["math::add", "math2::add"] {
 			assert!(matches!(
-				case.resolve(Tier::Value, path).expect_success(),
+				case.resolve(path).expect_success(),
 				DeclKind::Function(_)
 			));
 		}
@@ -8921,8 +8673,8 @@ mod tests {
 		]);
 		case.diagnostics().assert_none();
 
-		let result = case.resolve(Tier::Value, "math::add");
-		assert!(matches!(result.target(), BindingTarget::Error));
+		let result = case.resolve("math::add");
+		assert!(matches!(result.target(), PathTarget::Error));
 		result
 			.diagnostics()
 			.assert_error(DiagnosticCode::UndeclaredIdentifier);
@@ -8942,13 +8694,12 @@ mod tests {
 		case.diagnostics().assert_none();
 
 		assert!(matches!(
-			case.resolve(Tier::Value, "outer::inner::m::add")
-				.expect_success(),
+			case.resolve("outer::inner::m::add").expect_success(),
 			DeclKind::Function(_)
 		));
 		// Bound in `inner`, not at the root.
-		let result = case.resolve(Tier::Value, "m::add");
-		assert!(matches!(result.target(), BindingTarget::Error));
+		let result = case.resolve("m::add");
+		assert!(matches!(result.target(), PathTarget::Error));
 	}
 
 	#[test]
@@ -8961,7 +8712,7 @@ mod tests {
 		]);
 		case.diagnostics().assert_none();
 
-		case.resolve(Tier::Value, "inner::m::add")
+		case.resolve("inner::m::add")
 			.diagnostics()
 			.assert_error(DiagnosticCode::PrivateItem);
 	}
@@ -9026,16 +8777,14 @@ mod inner {
 			manifest_case(&files(r#"pub package "math" as math;"#));
 		public.diagnostics().assert_none();
 		assert!(matches!(
-			public
-				.resolve(Tier::Value, "mid::math::add")
-				.expect_success(),
+			public.resolve("mid::math::add").expect_success(),
 			DeclKind::Function(_)
 		));
 
 		let mut private = manifest_case(&files(r#"package "math" as math;"#));
 		private.diagnostics().assert_none();
 		private
-			.resolve(Tier::Value, "mid::math::add")
+			.resolve("mid::math::add")
 			.diagnostics()
 			.assert_error(DiagnosticCode::PrivateItem);
 	}
@@ -9063,8 +8812,8 @@ mod inner {
 		// The alias is still bound, to a poisoned binding: a path through it
 		// ends in `Error` without a second diagnostic, since the one at the
 		// item already says what is wrong.
-		let result = case.resolve(Tier::Value, "nope::add");
-		assert!(matches!(result.target(), BindingTarget::Error));
+		let result = case.resolve("nope::add");
+		assert!(matches!(result.target(), PathTarget::Error));
 		result.diagnostics().assert_none();
 	}
 
@@ -9113,7 +8862,7 @@ mod inner {
 		case.diagnostics().assert_none();
 
 		let DeclKind::PackageInstance(index) =
-			case.resolve(Tier::Type, "m").expect_success()
+			case.resolve("m").expect_success()
 		else {
 			panic!("expected a package instance");
 		};
@@ -9131,7 +8880,7 @@ mod inner {
 		);
 
 		assert!(matches!(
-			case.resolve(Tier::Value, "add").expect_success(),
+			case.resolve("add").expect_success(),
 			DeclKind::Function(_)
 		));
 	}
@@ -9146,7 +8895,7 @@ mod inner {
 		case.diagnostics().assert_none();
 
 		assert!(matches!(
-			case.resolve(Tier::Type, "core::Memory").expect_success(),
+			case.resolve("core::Memory").expect_success(),
 			DeclKind::Trait(_)
 		));
 	}
@@ -9170,7 +8919,7 @@ mod inner {
 		]);
 		ambiguous.diagnostics().assert_none();
 		ambiguous
-			.resolve(Tier::Value, "add")
+			.resolve("add")
 			.diagnostics()
 			.assert_error(DiagnosticCode::AmbiguousIdentifier);
 
@@ -9193,7 +8942,7 @@ mod inner {
 		]);
 		diamond.diagnostics().assert_none();
 		assert!(matches!(
-			diamond.resolve(Tier::Value, "user::add").expect_success(),
+			diamond.resolve("user::add").expect_success(),
 			DeclKind::Function(_)
 		));
 	}
@@ -9237,12 +8986,10 @@ mod inner {
 
 		let root = case.root_namespace();
 		let add = case.strings.get("add").unwrap();
-		let BindingLookup::Found { chain, .. } =
-			case.decls.namespaces.lookup_unqualified(
-				&case.decls.use_items,
-				root,
-				BindingKey::value(add),
-			)
+		let BindingLookup::Found { chain, .. } = case
+			.decls
+			.namespaces
+			.lookup_unqualified(&case.decls.use_items, root, add)
 		else {
 			panic!(
 				"expected `add` to resolve through `mid::*` -> `sub1::*` -> `m1::*`"
@@ -9276,7 +9023,7 @@ mod inner {
 		assert_eq!(chain_names, ["mid", "m1"]);
 
 		let split = case.scope("split");
-		case.resolve_from(split, Tier::Value, "add")
+		case.resolve_from(split, "add")
 			.diagnostics()
 			.assert_error(DiagnosticCode::AmbiguousIdentifier);
 	}

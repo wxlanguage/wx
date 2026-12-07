@@ -18,7 +18,7 @@ use codespan_reporting::diagnostic::Diagnostic;
 use string_interner::symbol::SymbolU32;
 
 use super::clauses::{AssumptionEnvIdx, PublishedClauses};
-use super::decls::{AliasIdx, BindingKey, ConstIdx, TraitIdx};
+use super::decls::{AliasIdx, ConstIdx, TraitIdx};
 use super::eval::{EvaluatedConst, ResolvedConstant};
 use super::literals::{
 	ExactValue, MemberValues, NotRepresentable, Represented, UntypedValue,
@@ -161,7 +161,8 @@ pub(super) enum TypeObligation {
 	ProjectionMember {
 		frame: GenericFrameIdx,
 		projection: TypeIndex,
-		key: BindingKey,
+		name: SymbolU32,
+		noun: &'static str,
 		reference: SourceSpan,
 	},
 }
@@ -543,12 +544,13 @@ impl Semantics {
 			TypeObligation::ProjectionMember {
 				frame,
 				projection,
-				key,
+				name,
+				noun,
 				reference,
 			} => {
 				let env = self.normalize_env(strings, frame);
 				match self.check_projection_member(
-					strings, env, projection, key, reference,
+					strings, env, projection, name, noun, reference,
 				) {
 					Ok(_) => Ok(()),
 					Err(SolverError::Cycle(cycle)) => {
@@ -1060,23 +1062,26 @@ impl Semantics {
 		let Some(named) = self.named_constant(constant) else {
 			unreachable!("a constant checked for its type is named")
 		};
-		let found = match *self.types.resolve(constant) {
+		let (found, const_ref) = match *self.types.resolve(constant) {
 			Type::ConstRef {
 				constant,
 				type_args,
 			} => {
 				let args: Box<[TypeIndex]> = self.types.list(type_args).into();
-				self.declared_constant_type(
+				let ty = self.declared_constant_type(
 					strings,
 					assumption_context,
 					constant,
 					&args,
-				)?
+				)?;
+				(ty, Some((constant, args)))
 			}
-			_ => self
-				.generic_frames
-				.const_param_type(&self.types, constant)
-				.expect("a named constant is an item or a parameter"),
+			_ => (
+				self.generic_frames
+					.const_param_type(&self.types, constant)
+					.expect("a named constant is an item or a parameter"),
+				None,
+			),
 		};
 		let expected = self.normalize(
 			strings,
@@ -1095,27 +1100,57 @@ impl Semantics {
 		// An untyped integer constant takes the parameter's type, if its value
 		// is representable as it.
 		if found == TypeIndex::CONST_INT
-			&& let NamedConstant::Item(constant) = named
+			&& let Some((const_index, args)) = const_ref
 		{
-			let Ok(value) = self.exact_value(strings, constant) else {
-				return Ok(());
-			};
-			return match self.check_representable(
+			return match self.untyped_value(
 				strings,
 				assumption_context,
-				expected,
-				ExactValue::Integer(value),
-				Represented::Named(name),
-				reference,
-			) {
-				Ok(()) => Ok(()),
-				Err(NotRepresentable::Report(diagnostic)) => {
+				const_index,
+				&args,
+			)? {
+				UntypedValue::Known(value) => match self.check_representable(
+					strings,
+					assumption_context,
+					expected,
+					ExactValue::Integer(value),
+					Represented::Named(name),
+					reference,
+				) {
+					Ok(()) => Ok(()),
+					Err(NotRepresentable::Report(diagnostic)) => {
+						self.diagnostics.push(diagnostic);
+						Err(SolverError::Poisoned)
+					}
+					Err(NotRepresentable::WrongKind) => {
+						unreachable!(
+							"a constant parameter's type is an integer"
+						)
+					}
+				},
+				UntypedValue::Abstract(members) => {
+					let Some(rejected) = self.abstract_constant_rejection(
+						strings,
+						assumption_context,
+						(args[0], const_index),
+						members,
+						expected,
+					)?
+					else {
+						return Ok(());
+					};
+					let diagnostic = self.report_unrepresentable_constant(
+						strings,
+						assumption_context,
+						reference,
+						(args[0], const_index),
+						expected,
+						rejected,
+						None,
+					);
 					self.diagnostics.push(diagnostic);
 					Err(SolverError::Poisoned)
 				}
-				Err(NotRepresentable::WrongKind) => {
-					unreachable!("a constant parameter's type is an integer")
-				}
+				UntypedValue::KnownFloat(_) | UntypedValue::Failed => Ok(()),
 			};
 		}
 		self.diagnostics.push(self.report_mismatch(

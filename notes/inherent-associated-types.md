@@ -1,9 +1,11 @@
 # Inherent associated types
 
-Status as of 2026-11-18: **planned**, nothing implemented. `impl S { type X
-= i32; }` parses, but checking panics at the `unimplemented!` for
-`ImplItem::AssocType` in `decls.rs`; `E2035 AssociatedTypeInInherentImpl`
-is defined and never reported.
+Status as of 2026-12-07: all stages (1–7) implemented alongside
+`one-namespace.md` steps 2–5. `impl S { type X = i32; }` is declared, its
+claims proven, `S::X` / `Self::X` / `W<T>::X` expand in types, constructors,
+and patterns, rejections and cycle diagnostics are covered, LSP completion /
+hover / go-to-definition work on inherent aliases, and `examples/alloc` uses
+`pub type Mark = RawPtr<Mem, u8>;`.
 
 Motivation: a name for a type that depends on an impl's parameters,
 written once beside the methods that use it. `examples/arena` repeats
@@ -11,25 +13,25 @@ written once beside the methods that use it. `examples/arena` repeats
 
 ## Why Rust has not stabilized them
 
-`inherent_associated_types` (tracking issue #8995, open since 2013) is an
-incomplete feature. From memory, not rechecked against current rustc:
+`inherent_associated_types` (tracking issue rust-lang/rust#8995, open since
+2013) is labelled `S-tracking-impl-incomplete`. Checked against the issue on
+2026-12-06:
 
-- **Selection while lowering written types.** rustc resolves `Foo::X`
-  before type checking, with no inference context. Rust lets disjoint
-  impls share a name (`impl Foo<i32> { type X = u8; }` beside
+- **Stated there: query cycles.** The major blocker named in 2023 was
+  rust-lang/rust#108491: an inherent associated type in a struct's fields or
+  a where clause (`struct Foo { bar: Self::Bar }`) failed with E0391. rustc
+  selects the impl while lowering written types, and that used trait solving
+  in the item's own param env, which needs the type being lowered.
+  rust-lang/rust#140247 (2025) works around it; its author called the fix
+  "not as principled", and an alternative approach is being tried.
+- **Follows from Rust's rules, not listed as a blocker in the issue:**
+  disjoint impls may share a name (`impl Foo<i32> { type X = u8; }` beside
   `impl Foo<u32> { type X = u16; }`), so choosing needs unification and
-  where-clause evaluation; the prototype builds a temporary inference
-  context in lowering, which breaks on `Foo<_>::X` and in generic code.
-- **A new alias kind** (`ty::Inherent`), normalized lazily, meeting the old
-  solver's eager normalization; a steady source of ICEs.
-- **Regions:** higher-ranked types (`for<'a> fn(S<'a>::X)`), implied
-  bounds and well-formedness, with regions unknown at selection.
-- **Query cycles:** an impl's where-clauses, a struct's fields or bounds
-  naming the alias; selecting needs the impl's predicates, which mention it.
-- **Bounds:** free type aliases do not enforce theirs (`lazy_type_alias`);
-  an inherent one must.
-- **Precedence** against a trait's associated type of the same name.
-- Low priority: module aliases and helper traits work around it.
+  where-clause evaluation during lowering, with no inference context.
+- **From memory, not rechecked:** the new alias kind (`ty::Inherent`) meeting
+  eager normalization, regions and higher-ranked types, implied bounds,
+  bounds that free aliases do not enforce (`lazy_type_alias`), and
+  precedence against a trait's associated type of the same name.
 
 ## What wx already has
 
@@ -61,55 +63,85 @@ problem. Type-level functions over instances belong in traits.
 
 ## Decisions
 
-1. **An impl-owned type alias, expanded where written.** The member is a
-   type alias whose generic frame is its impl's; resolving `Foo<A>::X`
-   matches the impl target, substitutes the impl arguments into the value,
-   and returns the result. No `Type` variant: MIR and codegen never see it.
-   A lazy variant would only help if the receiver could be unknown when the
-   path is resolved, which unique names rule out.
-   Superseded by `type-declarations.md`: the member is an `AliasDecl`
-   with `owner: InherentImpl`, beside trait and free ones. Originally:
-   the type alias declaration (`TypeAliasIdx`) with an impl owner
-   and a `MemberKind` for it, not `AssocTypeIdx`: `AssocTypeSignature`'s
-   `declared_bounds` and `clauses` have no meaning here, and an
-   `AssocTypeIdx` inside a `TypeProjection` must name a trait declaration.
-2. **Inherent first**, as for values and in Rust. In
-   `impl Iterator for S { type Item = i32; }` beside `impl S { type Item =
-   u8; }`, `Self::Item` is `u8`; `<Self as Iterator>::Item` names the
-   trait's. A conformance error caused by this shadowing gets a note
-   pointing at the qualified form.
-3. **No parameters** (`type Ptr<M> = ...`), as GATs are deferred
-   (`generic-associated-types.md`); reported, likely as E2035.
-4. **No bounds on the member.** The impl syntax has none; the impl's own
-   bounds are checked at every use.
+Settled 2026-12-06.
+
+1. **An impl-owned alias, expanded where written.** The member is an
+   `AliasDecl` with `owner: InherentImpl` (`type-declarations.md`), beside
+   trait and free ones, so its storage and signature are shared. Resolving
+   `Foo<A>::X` matches the impl target, substitutes the impl's arguments into
+   the value and returns the result, as a free alias is resolved today. No
+   `Type::Alias` is interned for it: lazy aliases (`type-declarations.md`,
+   step 4) are not scheduled, since they would only keep the alias's name in
+   diagnostics and hover, and expansion needs no assumption env here (names
+   are unique per head). Switching later replaces only the substitution at
+   resolution.
+2. **One name per head** (1A). An inherent member name, type or value, is
+   defined in at most one inherent impl of a head, whatever the targets, as
+   `register_inherent` enforces for functions and constants. Resolution is a
+   lookup and a one-sided match; a failed one is final, in generic code too.
+   Rejected: disjoint targets sharing a name (Rust's rule), which needs
+   unification at resolution and leaves `Wrap<T>::X` undecided until
+   monomorphization; a type that depends on the instance is a trait's.
+3. **Inherent first** (2A), as for values. In `impl Iterator for S { type
+   Item = i32; }` beside `impl S { type Item = u8; }`, `S::Item` and
+   `Self::Item` are `u8`; `<S as Iterator>::Item` names the trait's. A
+   conformance error caused by this shadowing gets a note pointing at the
+   qualified form. Only concrete receivers are affected: a parameter has no
+   inherent impls. Rejected: an ambiguity error (types and values would
+   disagree), a meaning of `Self::Item` that depends on the enclosing impl,
+   and rejecting the declaration when a trait the head implements declares
+   the name (impls elsewhere could break it later).
+4. **Bounds are a claim** (3a B), as on a free alias: `type X: Ord = u32;`
+   is proven at the declaration, in the impl's scope, so
+   `impl<T> W<T> { type X: Ord = T; }` needs `T: Ord` on the impl. Uses see
+   the value, never the claim. Trait impls keep rejecting bounds (E2120).
+5. **No parameters on the member** (3b A): `type Ptr<M> = ...` does not
+   parse, as in a trait impl. Not for the reason GATs are deferred (an
+   expanded inherent alias with parameters is a generic alias nested in the
+   impl's frame, as a method's parameters are), but because nothing needs
+   it yet; allowing it later breaks nothing.
 
 ## Stages
 
-1. **Declarations** (`decls.rs`, `ImplItem::AssocType` in an inherent
-   impl): register the alias under `BindingKey::ty`, keeping its `pub`.
+1. **Declarations** (done; `decls.rs`, `ImplItem::AssocType` in an
+   inherent impl): register the alias under `BindingKey::ty`, keeping its
+   `pub`, as `AstNodeRef::InherentImplAssocType`.
    The duplicate checks in the impl's `bindings` and in `register_inherent`
-   then cover clashes with a function of the same name. A trait impl's
+   then cover clashes with a function of the same name. E2126 is no longer
+   reported for the member itself. A trait impl's
    associated type still rejects `pub`; update the doc comment on
    `ast::ImplItem::AssocType`.
-2. **Signature query:** the value resolved in the impl's frame, `Self` its
-   target. Preserve the query-stack unwind on every path after pushing a
+2. **Signature query** (done; `claimed_alias` in `signatures.rs`, shared
+   with free aliases): the value resolved in the impl's frame, `Self` its
+   target, and the claimed bounds proven against it there, as for a free
+   alias. Preserve the query-stack unwind on every path after pushing a
    frame.
-3. **Selection:** generalize `select_inherent_function` into a type-tier
+3. **Selection** (done; `select_inherent_type_member` and
+   `expand_inherent_alias` in `members.rs`): generalize `select_inherent_function` into a type-tier
    inherent lookup returning a function type or the substituted alias;
    update the `unreachable!`s that assume a type-tier inherent member is a
    function. Check visibility (`member_accessible`) on the type path and
-   record the resolution for hover and go-to-definition.
-4. **Value paths and patterns:** `Self::X::new()`, `S::X::Y`, and
-   constructors or patterns through the alias, as free type aliases
-   behave.
-5. **Rejections:** an alias as an impl target (`impl S::X`,
-   `impl Tr for S::X`: `ImplDispatch` is built before signatures, and only
-   intrinsic aliases are targets today); arguments on the member
-   (`S::X<i32>`); the member in value position.
-6. **LSP:** completion of inherent aliases after `Foo::` in type position.
-   The formatter already round-trips the syntax.
-7. **Examples:** use it in `examples/arena`; check and build the touched
-   examples.
+   record the resolution for hover and go-to-definition. The visibility
+   check, in `select_inherent_member`, also covers inherent functions and
+   constants in types, which were not checked before. Arguments on the
+   member (`S::X<i32>`) are reported here too (E2082).
+4. **Value paths and patterns** (done): `Self::X::new()`, `S::X::ZERO`,
+   `S::X::Y`, variants (`FE::A`, `S::IE::A`, `Self::A`), and constructors
+   and patterns through free and inherent aliases (`FP(2)`, `S::X(2)`,
+   `Self::X(2)`, `local FP(x) = p`, `local S::X(x) = p`, enum repr
+   destructuring) all work with full constructor and repr visibility checks.
+5. **Rejections** (done): an associated type as an impl target (`impl S::X`,
+   `impl Tr for S::X`) reports `E2045` (`InvalidImplTarget`); bare value
+   position reports `E2081`; impl bounds naming their own alias report
+   `E2069` (`CyclicTypeAlias`); edge cases in the table below are covered by
+   tests.
+6. **LSP** (done): completion after `Foo::`, `Self::`, `Wrap<u8>::`, and
+   chained `S::P::` in type position offers inherent aliases (respecting
+   `pub`); hover and go-to-definition work on inherent aliases in types,
+   constructors, and patterns. The formatter round-trips the syntax.
+7. **Examples** (done): `examples/alloc/main.wx` (`BumpAllocator<Mem>`) uses
+   `pub type Mark = RawPtr<Mem, u8>;` (`examples/arena/main.wx` is currently
+   a commented-out scratch file); affected examples check and build.
 
 ## Edge cases
 
@@ -125,10 +157,14 @@ problem. Type-level functions over instances belong in traits.
 | `type Inner = Node` as a field of `Node` | infinite size, from layout |
 | A struct's bounds name its own alias | cycle diagnostic |
 | A projection as the value: `impl<I: Iterator> P<I> { type Item = I::Item; }` | substituted, then normalized by the solver |
-| A projection as the receiver: `T::Out::X` with `T: Tr<Out = Wrap<i32>>` | selected through the assumed equality |
-| `<i32 as Tr>::Out::X` | to verify: `select_inherent_member` normalizes with `RewriteFlags::EQUALITIES` only |
-| `func X()` and `type X` in one impl, or in two impls of one head | E2001 |
+| A projection as the receiver: `T::Out::X` with `T: Tr<Out = Wrap<i32>>` | E2075, as for any member through a projection: "write `Wrap<i32>::X`" |
+| `<i32 as Tr>::Out::X` | E2075: "write `Wrap<u8>::X`" |
+| `func X()` and `type X` in one impl, or in two impls of one head | E2000 |
 | A private alias in a public signature | accepted: expansion leaves only the underlying type |
+| `impl S { type X: Ord = u32; }` | accepted; `type X: Ord = S` without `S: Ord` is an error at the declaration |
+| `impl<T> W<T> { type X: Ord = T; }` without `T: Ord` on the impl | error at the declaration |
+| `impl Wrap<i32> { type X = u8; }` and `impl Wrap<u32> { type X = u16; }` | E2000, as for functions |
+| `type Ptr<M: Memory> = M::&u8` in an inherent impl | a parse error: an impl member's `type` takes no parameters |
 | `pub type` in a trait impl | still an error |
 | An inherent `Item` where a trait requires `Item` | does not satisfy the trait |
 | `<S as Tr>::X` beside an inherent `X` | the trait's: the qualified path skips inherent lookup |

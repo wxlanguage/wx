@@ -49,8 +49,8 @@ use super::body::{
 };
 use super::clauses::AssumptionEnvIdx;
 use super::decls::{
-	BindingTarget, ConstIdx, DeclKind, FunctionIdx, ItemLoc, MemberKind,
-	StructIdx, Tier, Visibility,
+	ConstIdx, DeclKind, EnumIdx, FunctionIdx, ItemLoc, MemberKind, StructIdx,
+	Visibility,
 };
 use super::imports::report_private_identifier;
 use super::literals::{
@@ -63,8 +63,9 @@ use super::obligations::{BoundRequirements, TypeObligation};
 use super::operators::{
 	OperatorMethod, is_comparison, is_primitive_binary, is_primitive_unary,
 };
-use super::paths::{PathResolver, PathWalk};
+use super::paths::{PathResolver, PathTarget, PathWalk};
 use super::resolutions::{Reference, Site};
+use super::satisfaction::{TypeArgsNotAllowedOn, report_type_args_not_allowed};
 use super::signatures::{
 	InferPolicy, LexicalScope, Semantics, SemanticsBuilder,
 };
@@ -1112,11 +1113,10 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		span: TextSpan,
 	) -> ExprIdx {
 		if let [segment] = segments
-			&& segment.type_args.is_empty()
 			&& let Some((local, reach)) = self.lookup_local(segment.ident.inner)
 		{
 			self.sema.resolutions.record(
-				Site::Value(SourceSpan::new(
+				Site::Name(SourceSpan::new(
 					self.scope.file_id,
 					segment.ident.span,
 				)),
@@ -1125,6 +1125,29 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 					local,
 				},
 			);
+			if !segment.type_args.is_empty() {
+				for &arg in self.ast().list(segment.type_args) {
+					self.builder.resolve_type_argument_expression(
+						self.sema,
+						&mut self.obligations.types,
+						self.scope,
+						arg,
+						InferPolicy::Allow,
+					);
+				}
+				let declared = SourceSpan::new(
+					self.scope.file_id,
+					self.body.local(local).name.span,
+				);
+				self.sema.diagnostics.push(report_type_args_not_allowed(
+					self.builder.strings,
+					&self.sema.decls,
+					self.ast(),
+					self.scope.file_id,
+					segment,
+					TypeArgsNotAllowedOn::Local(declared),
+				));
+			}
 			if reach == LocalReach::BehindStatic {
 				self.report_local_in_static_data(span);
 				return self.body.push(ExprKind::Error, TypeIndex::ERROR, span);
@@ -1133,33 +1156,114 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			return self.body.push(ExprKind::Local(local), ty, span);
 		}
 		if let [segment] = segments
-			&& segment.type_args.is_empty()
 			&& let Some((frame, index)) = self
 				.sema
 				.generic_frames
 				.resolve(self.scope.generic_frame, segment.ident.inner)
-			&& let ParamKind::Const { ty } =
-				self.sema.generic_frames.param_kind(frame, index)
 		{
 			self.sema.resolutions.record(
-				Site::Value(SourceSpan::new(
+				Site::Name(SourceSpan::new(
 					self.scope.file_id,
 					segment.ident.span,
 				)),
 				Reference::GenericParam { frame, index },
 			);
-			let param =
-				self.sema.generic_frames.param_types(frame)[index as usize];
-			return self.body.push(ExprKind::ConstParam { param }, ty, span);
+			let kind = self.sema.generic_frames.param_kind(frame, index);
+			return match kind {
+				ParamKind::Const { ty } => {
+					if !segment.type_args.is_empty() {
+						for &arg in self.ast().list(segment.type_args) {
+							self.builder.resolve_type_argument_expression(
+								self.sema,
+								&mut self.obligations.types,
+								self.scope,
+								arg,
+								InferPolicy::Allow,
+							);
+						}
+						self.sema.diagnostics.push(
+							report_type_args_not_allowed(
+								self.builder.strings,
+								&self.sema.decls,
+								self.ast(),
+								self.scope.file_id,
+								segment,
+								TypeArgsNotAllowedOn::GenericParam {
+									owner: self
+										.sema
+										.generic_frames
+										.owner(frame),
+									name: &self
+										.sema
+										.generic_frames
+										.params(frame)
+										[index as usize]
+										.name,
+									kind,
+								},
+							),
+						);
+					}
+					let param = self.sema.generic_frames.param_types(frame)
+						[index as usize];
+					self.body.push(ExprKind::ConstParam { param }, ty, span)
+				}
+				ParamKind::Type => {
+					let name = self
+						.builder
+						.strings
+						.resolve(segment.ident.inner)
+						.unwrap();
+					self.sema.diagnostics.push(
+						Diagnostic::error()
+							.with_code(DiagnosticCode::StructUsedAsValue.code())
+							.with_message(format!(
+								"expected a value, found type parameter `{name}`"
+							))
+							.with_label(Label::primary(
+								self.scope.file_id,
+								span,
+							)),
+					);
+					self.body.push(ExprKind::Error, TypeIndex::ERROR, span)
+				}
+			};
 		}
 		if let [segment] = segments
 			&& segment.ident.inner == Keyword::SelfPascal.symbol()
+			&& let Some(target) = self.impl_self_target(segment)
 		{
-			if self.impl_self_struct(segment).is_some() {
-				self.report_struct_used_as_value(
-					Keyword::SelfPascal.symbol(),
-					span,
-				);
+			match *self.sema.types.resolve(target) {
+				Type::Struct { .. } => {
+					self.report_struct_used_as_value(
+						Keyword::SelfPascal.symbol(),
+						span,
+					);
+				}
+				Type::Enum { enum_index, .. } => {
+					self.report_enum_used_as_value(enum_index, span);
+				}
+				Type::Error => {}
+				_ => {
+					let rendered = self
+						.sema
+						.type_formatter_in(
+							self.builder.strings,
+							self.assumption_env,
+						)
+						.display_type(target);
+					self.sema.diagnostics.push(
+						Diagnostic::error()
+							.with_code(DiagnosticCode::StructUsedAsValue.code())
+							.with_message(format!(
+								"expected a value, found type `{rendered}`"
+							))
+							.with_label(Label::primary(
+								self.scope.file_id,
+								span,
+							)),
+					);
+				}
 			}
 			return self.body.push(ExprKind::Error, TypeIndex::ERROR, span);
 		}
@@ -1175,7 +1279,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		};
 		let kind = key.symbol_kind(&self.sema.decls);
 		// A bare struct name is an error of its own, whoever may construct it.
-		if let BindingTarget::Inaccessible(_) = walk.target
+		if let PathTarget::Inaccessible(_) = walk.target
 			&& !matches!(kind, DeclKind::Struct(_))
 		{
 			let segment = &segments[walk.stopped_at as usize];
@@ -1198,7 +1302,6 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 				let pkg_args = self.sema.compose_path_package_args(
 					self.scope.namespace,
 					segments,
-					Tier::Value,
 					self.sema.decls.package_id(key),
 				);
 				let ty = if pkg_args.is_empty() {
@@ -1236,7 +1339,6 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 				let pkg_args = self.sema.compose_path_package_args(
 					self.scope.namespace,
 					segments,
-					Tier::Value,
 					package,
 				);
 				let param = pkg_args[index as usize];
@@ -1273,26 +1375,13 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 				self.body.push(ExprKind::Error, TypeIndex::ERROR, span)
 			}
 			DeclKind::Enum(enum_index) => {
-				let name = self.sema.decls.name(enum_index).inner;
-				let name = self.builder.strings.resolve(name).unwrap();
-				self.sema.diagnostics.push(
-					Diagnostic::error()
-						.with_code(DiagnosticCode::StructUsedAsValue.code())
-						.with_message(format!(
-							"expected a value, found enum `{name}`"
-						))
-						.with_label(Label::primary(self.scope.file_id, span))
-						.with_note(format!(
-							"an enum's values are its variants: `{name}::Variant`"
-						)),
-				);
+				self.report_enum_used_as_value(enum_index, span);
 				self.body.push(ExprKind::Error, TypeIndex::ERROR, span)
 			}
 			DeclKind::Function(function_index) => {
 				let pkg_args = self.sema.compose_path_package_args(
 					self.scope.namespace,
 					segments,
-					Tier::Value,
 					self.sema.decls.package_id(key),
 				);
 				self.build_function_value(
@@ -1313,7 +1402,6 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 				let pkg_args = self.sema.compose_path_package_args(
 					self.scope.namespace,
 					segments,
-					Tier::Value,
 					self.sema.decls.package_id(key),
 				);
 				let ty = self.sema.types.intern_global(global_index, &pkg_args);
@@ -1324,23 +1412,71 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 				let pkg_args = self.sema.compose_path_package_args(
 					self.scope.namespace,
 					segments,
-					Tier::Value,
 					self.sema.decls.package_id(key),
 				);
 				let ty = self.sema.types.intern_memory(memory_index, &pkg_args);
 				self.body.push(ExprKind::Memory(memory_index), ty, span)
 			}
-			_ => {
-				self.unsupported(span, &format!("a path to a {}", kind.noun()))
+			other => {
+				let segment = segments.last().unwrap();
+				self.report_decl_not_a_value(key, other, segment, span);
+				self.body.push(ExprKind::Error, TypeIndex::ERROR, span)
 			}
 		}
 	}
 
+	fn report_enum_used_as_value(
+		&mut self,
+		enum_index: EnumIdx,
+		span: TextSpan,
+	) {
+		let name = self.sema.decls.name(enum_index).inner;
+		let name = self.builder.strings.resolve(name).unwrap();
+		self.sema.diagnostics.push(
+			Diagnostic::error()
+				.with_code(DiagnosticCode::StructUsedAsValue.code())
+				.with_message(format!("expected a value, found enum `{name}`"))
+				.with_label(Label::primary(self.scope.file_id, span))
+				.with_note(format!(
+					"an enum's values are its variants: `{name}::Variant`"
+				)),
+		);
+	}
+
+	fn report_decl_not_a_value(
+		&mut self,
+		key: ItemLoc,
+		kind: DeclKind,
+		segment: &ast::PathSegment,
+		span: TextSpan,
+	) {
+		let name = self.builder.strings.resolve(segment.ident.inner).unwrap();
+		let noun = kind.noun();
+		self.sema.diagnostics.push(
+			Diagnostic::error()
+				.with_code(DiagnosticCode::StructUsedAsValue.code())
+				.with_message(format!(
+					"expected a value, found {noun} `{name}`"
+				))
+				.with_label(Label::primary(self.scope.file_id, span))
+				.with_label(
+					key.source_span(&self.sema.decls.namespaces)
+						.secondary_label()
+						.with_message(format!(
+							"`{name}` is the {noun} declared here"
+						)),
+				),
+		);
+	}
+
 	/// Resolves a value path: an item the namespace walk reaches, or a member
 	/// of the type the segments before the last name (`Ordering::of`,
-	/// `Self::f`, `T::f`, `W::<u8>::new`). A path starting at a type parameter
-	/// or `Self` names a type from its first segment; any other walks the
-	/// namespace graph, and continues past a type where the walk stops at one.
+	/// `Self::f`, `T::f`, `W::<u8>::new`). Multi-segment paths never look up
+	/// local variables: `::` distinguishes path access from member access, and
+	/// a local can never be a module or type. A path starting at a type
+	/// parameter or `Self` names a type from its first segment; any other walks
+	/// the namespace graph, and continues past a type where the walk stops at
+	/// one.
 	fn resolve_value_path<'s>(
 		&mut self,
 		segments: &'s [ast::PathSegment],
@@ -1372,12 +1508,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			&self.sema.decls,
 			self.builder.asts,
 		)
-		.walk_path(
-			self.scope.file_id,
-			self.scope.namespace,
-			segments,
-			Tier::Value,
-		);
+		.walk_path(self.scope.file_id, self.scope.namespace, segments);
 		let Some(key) = walk.target.loc() else {
 			return Ok(ValuePath::Item(walk));
 		};
@@ -1390,7 +1521,6 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			&self.sema.decls,
 			self.scope.namespace,
 			&segments[..=stop],
-			Tier::Type,
 		);
 		// A generic struct named without its arguments leaves them to the
 		// call to learn, as its construction does (`Layout::of::<T>()`).
@@ -1527,8 +1657,13 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			}
 		};
 		if let [segment] = segments
-			&& segment.type_args.is_empty()
-			&& self.lookup_local(segment.ident.inner).is_some()
+			&& segment.ident.inner != Keyword::SelfPascal.symbol()
+			&& (self.lookup_local(segment.ident.inner).is_some()
+				|| self
+					.sema
+					.generic_frames
+					.resolve(self.scope.generic_frame, segment.ident.inner)
+					.is_some())
 		{
 			let callee =
 				self.build_path(segments, TypeIndex::INFER, callee_span);
@@ -1539,28 +1674,23 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		if let [segment] = segments
 			&& segment.ident.inner == Keyword::SelfPascal.symbol()
 		{
-			let Some((struct_index, type_args)) =
-				self.impl_self_struct(segment)
-			else {
+			let Some(target) = self.impl_self_target(segment) else {
+				self.report_self_not_in_impl(segment.ident.span);
 				self.build_unchecked_arguments(arguments);
 				return self.body.push(ExprKind::Error, TypeIndex::ERROR, span);
 			};
-			if !self.constructor_accessible(struct_index) {
-				let diagnostic = self.report_private_constructor(
-					struct_index,
-					None,
-					segment,
-				);
-				self.sema.diagnostics.push(diagnostic);
-			}
-			return self.build_construction(
-				struct_index,
-				type_args,
+			if let Some(expr) = self.try_build_type_construction(
+				target,
 				segment,
 				arguments,
 				expected.ty(),
 				span,
-			);
+			) {
+				return expr;
+			}
+			self.report_self_not_a_struct(target, segment.ident.span);
+			self.build_unchecked_arguments(arguments);
+			return self.body.push(ExprKind::Error, TypeIndex::ERROR, span);
 		}
 		let walk = match self.resolve_value_path(segments, span) {
 			Ok(ValuePath::Item(walk)) => walk,
@@ -1586,23 +1716,45 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		// An enum's values are its variants: it is never built from its
 		// repr, by position or by name, whoever may read the repr.
 		if let DeclKind::Enum(enum_index) = kind {
-			let name = self.sema.decls.name(enum_index).inner;
-			let name = self.builder.strings.resolve(name).unwrap();
-			self.sema.diagnostics.push(
-				Diagnostic::error()
-					.with_code(DiagnosticCode::EnumConstructedFromRepr.code())
-					.with_message(format!(
-						"enum `{name}` is not constructed from its repr"
-					))
-					.with_label(
-						Label::primary(self.scope.file_id, span)
-							.with_message("its values are its variants"),
-					)
-					.with_note(format!(
-						"name a variant, `{name}::Variant`; for a value of every \
-						 number, declare a struct holding it"
-					)),
+			self.report_enum_constructed_from_repr(enum_index, span);
+			self.build_unchecked_arguments(arguments);
+			return self.body.push(ExprKind::Error, TypeIndex::ERROR, span);
+		}
+		if matches!(kind, DeclKind::TypeAlias(_) | DeclKind::PackageType(_)) {
+			let segment = segments.last().unwrap();
+			if let PathTarget::Inaccessible(_) = walk.target {
+				self.sema.diagnostics.push(report_private_identifier(
+					&self.sema.decls.namespaces,
+					self.builder.strings,
+					segment.ident.inner,
+					SourceSpan::new(self.scope.file_id, segment.ident.span),
+					Some(key),
+				));
+			}
+			let instances = super::paths::collect_package_instances(
+				&self.sema.decls,
+				self.scope.namespace,
+				segments,
 			);
+			let ty = self.builder.resolve_named_type(
+				self.sema,
+				&mut self.obligations.types,
+				self.scope,
+				key,
+				&instances,
+				segment,
+				InferPolicy::Allow,
+			);
+			if let Some(expr) = self.try_build_type_construction(
+				ty,
+				segment,
+				arguments,
+				expected.ty(),
+				span,
+			) {
+				return expr;
+			}
+			self.report_decl_not_a_value(key, kind, segment, callee_span);
 			self.build_unchecked_arguments(arguments);
 			return self.body.push(ExprKind::Error, TypeIndex::ERROR, span);
 		}
@@ -1613,7 +1765,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			return self.build_value_call(callee, arguments, span);
 		}
 		let DeclKind::Struct(struct_index) = kind else {
-			if let BindingTarget::Inaccessible(_) = walk.target {
+			if let PathTarget::Inaccessible(_) = walk.target {
 				let segment = &segments[walk.stopped_at as usize];
 				self.sema.diagnostics.push(report_private_identifier(
 					&self.sema.decls.namespaces,
@@ -1629,7 +1781,6 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			let pkg_args = self.sema.compose_path_package_args(
 				self.scope.namespace,
 				segments,
-				Tier::Value,
 				self.sema.decls.package_id(key),
 			);
 			return self.build_function_call(
@@ -1647,7 +1798,9 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			);
 		};
 		let segment = segments.last().unwrap();
-		if let BindingTarget::Inaccessible(key) = walk.target {
+		if matches!(walk.target, PathTarget::Inaccessible(_))
+			|| !self.constructor_accessible(struct_index)
+		{
 			let diagnostic = self.report_private_constructor(
 				struct_index,
 				Some(key),
@@ -1660,7 +1813,6 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		let pkg_args = self.sema.compose_path_package_args(
 			self.scope.namespace,
 			segments,
-			Tier::Value,
 			self.sema.decls.package_id(key),
 		);
 		let type_args = self.struct_type_args(
@@ -1672,20 +1824,102 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		self.build_construction(
 			struct_index,
 			type_args,
-			segment,
+			segment.ident.span,
+			segment.type_args,
 			arguments,
 			expected.ty(),
 			span,
 		)
 	}
 
+	/// Constructs a struct named through a type alias, package type, or
+	/// associated type; rejects an enum with `EnumConstructedFromRepr` and
+	/// propagates `Type::Error`. Returns `None` when `ty` names any other type.
+	fn try_build_type_construction(
+		&mut self,
+		ty: TypeIndex,
+		segment: &ast::PathSegment,
+		arguments: Arguments<'_>,
+		expected: TypeIndex,
+		span: TextSpan,
+	) -> Option<ExprIdx> {
+		let ty = self.context().normalized(ty);
+		match *self.sema.types.resolve(ty) {
+			Type::Struct {
+				struct_index,
+				type_args,
+			} => {
+				if !self.constructor_accessible(struct_index) {
+					let diagnostic = self.report_private_constructor(
+						struct_index,
+						None,
+						segment,
+					);
+					self.sema.diagnostics.push(diagnostic);
+				}
+				let mut type_args: Box<[TypeIndex]> =
+					self.sema.types.list(type_args).into();
+				self.hint_struct_type_args(
+					struct_index,
+					&mut type_args,
+					expected,
+				);
+				Some(self.build_construction(
+					struct_index,
+					type_args,
+					segment.ident.span,
+					ast::List::EMPTY,
+					arguments,
+					expected,
+					span,
+				))
+			}
+			Type::Enum { enum_index, .. } => {
+				self.report_enum_constructed_from_repr(enum_index, span);
+				self.build_unchecked_arguments(arguments);
+				Some(self.body.push(ExprKind::Error, TypeIndex::ERROR, span))
+			}
+			Type::Error => {
+				self.build_unchecked_arguments(arguments);
+				Some(self.body.push(ExprKind::Error, TypeIndex::ERROR, span))
+			}
+			_ => None,
+		}
+	}
+
+	fn report_enum_constructed_from_repr(
+		&mut self,
+		enum_index: EnumIdx,
+		span: TextSpan,
+	) {
+		let name = self.sema.decls.name(enum_index).inner;
+		let name = self.builder.strings.resolve(name).unwrap();
+		self.sema.diagnostics.push(
+			Diagnostic::error()
+				.with_code(DiagnosticCode::EnumConstructedFromRepr.code())
+				.with_message(format!(
+					"enum `{name}` is not constructed from its repr"
+				))
+				.with_label(
+					Label::primary(self.scope.file_id, span)
+						.with_message("its values are its variants"),
+				)
+				.with_note(format!(
+					"name a variant, `{name}::Variant`; for a value of every \
+					 number, declare a struct holding it"
+				)),
+		);
+	}
+
 	/// The construction of `struct_index` from `arguments`, its type
 	/// arguments as known before the fields are (`INFER` where unknown).
+	#[allow(clippy::too_many_arguments)]
 	fn build_construction(
 		&mut self,
 		struct_index: StructIdx,
 		mut type_args: Box<[TypeIndex]>,
-		segment: &ast::PathSegment,
+		name_span: TextSpan,
+		written_type_args: ast::List<ast::GenericArgument>,
 		arguments: Arguments<'_>,
 		expected: TypeIndex,
 		span: TextSpan,
@@ -1707,17 +1941,23 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			});
 		self.settle_uninferred(
 			target.generic_frame,
-			segment.ident.span,
+			name_span,
 			already_reported,
 			&mut type_args,
 		);
 		self.expect_arguments(&target, &type_args, &mut given);
-		let args = self.use_args(&target, segment, &type_args, &given);
+		let args = self.use_args(
+			&target,
+			name_span,
+			written_type_args,
+			&type_args,
+			&given,
+		);
 		let pkg_frame = self.sema.generic_frames.package_frame(
 			self.sema.structs[usize::from(struct_index)].generic_params,
 		);
 		let proven = self.sema.generic_frames.generic_count(pkg_frame);
-		self.check_use_bounds(&target, proven, segment, args);
+		self.check_use_bounds(&target, proven, name_span, args);
 		let fields = self.arguments_value(
 			&target,
 			&type_args,
@@ -1768,8 +2008,18 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			GenericFrameOwner::Struct(struct_index),
 			&mut type_args,
 		);
+		self.hint_struct_type_args(struct_index, &mut type_args, expected);
+		type_args
+	}
+
+	fn hint_struct_type_args(
+		&mut self,
+		struct_index: StructIdx,
+		type_args: &mut [TypeIndex],
+		expected: TypeIndex,
+	) {
 		if expected == TypeIndex::INFER {
-			return type_args;
+			return;
 		}
 		// A disagreement teaches nothing: the construction's own type is held
 		// to the expected one where the call is checked.
@@ -1780,14 +2030,13 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		} = *self.sema.types.resolve(expected)
 			&& hinted == struct_index
 		{
-			for at in 0..type_args.len() {
+			for (at, arg) in type_args.iter_mut().enumerate() {
 				let hint = self.sema.types.list(hints)[at];
-				if let Some(met) = self.sema.types.meet(type_args[at], hint) {
-					type_args[at] = met;
+				if let Some(met) = self.sema.types.meet(*arg, hint) {
+					*arg = met;
 				}
 			}
 		}
-		type_args
 	}
 
 	/// Writes the type arguments written on `segment` for the parameters of
@@ -1854,7 +2103,8 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 	fn use_args(
 		&mut self,
 		target: &CallTarget,
-		segment: &ast::PathSegment,
+		name_span: TextSpan,
+		written_type_args: ast::List<ast::GenericArgument>,
 		type_args: &[TypeIndex],
 		given: &[GivenArgument],
 	) -> GenericArgs {
@@ -1868,16 +2118,14 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		let span_of = |slot: usize| {
 			if let Some(&written) = written_from
 				.and_then(|start| slot.checked_sub(start))
-				.and_then(|at| ast.list(segment.type_args).get(at))
+				.and_then(|at| ast.list(written_type_args).get(at))
 			{
 				return ast.generic_argument_span(written);
 			}
 			given
 				.iter()
 				.find(|argument| argument.declared == identity[slot])
-				.map_or(segment.ident.span, |argument| {
-					body.span(argument.value)
-				})
+				.map_or(name_span, |argument| body.span(argument.value))
 		};
 		self.sema.generic_args.push(
 			type_args
@@ -1894,10 +2142,21 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		&mut self,
 		target: &CallTarget,
 		proven: usize,
-		segment: &ast::PathSegment,
+		name_span: TextSpan,
 		args: GenericArgs,
 	) {
-		let mut frame = target.generic_frame;
+		self.check_frame_bounds(target.generic_frame, proven, name_span, args);
+	}
+
+	/// Proves, for a use's final `args`, the bounds of each frame on `frame`'s
+	/// chain after the first `proven` arguments: the selection proved those.
+	fn check_frame_bounds(
+		&mut self,
+		mut frame: GenericFrameIdx,
+		proven: usize,
+		name_span: TextSpan,
+		args: GenericArgs,
+	) {
 		while frame != GenericFrameIdx::ROOT {
 			let start = self.sema.generic_frames.parent_count(frame);
 			if start >= proven {
@@ -1909,7 +2168,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 						frame,
 						args: args.prefix(start + own),
 					},
-					SourceSpan::new(self.scope.file_id, segment.ident.span),
+					SourceSpan::new(self.scope.file_id, name_span),
 					self.sema.generic_frames.owner(frame),
 				);
 			}
@@ -1962,35 +2221,18 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		}
 	}
 
-	/// A struct's constructor is as visible as the struct and every one of
-	/// its fields. When the struct is visible, the private fields are why its
-	/// constructor is not, and the report says so.
-	/// The struct `Self` names here, the target of the impl around this
-	/// body, with that target's arguments; recorded as what `Self` refers to.
-	/// `None` when `Self` names no struct here (reported).
-	fn impl_self_struct(
+	/// The target type `Self` names inside an impl around this body, recorded
+	/// as what `Self` refers to, with any written type arguments reported.
+	/// `None` when not inside an impl.
+	fn impl_self_target(
 		&mut self,
 		segment: &ast::PathSegment,
-	) -> Option<(StructIdx, Box<[TypeIndex]>)> {
+	) -> Option<TypeIndex> {
 		let site = SourceSpan::new(self.scope.file_id, segment.ident.span);
-		let Some((impl_kind, target)) =
-			self.sema.resolve_impl_self(self.scope.generic_frame)
-		else {
-			// A trait's `Self` is the type implementing it, which is not
-			// known to be a struct; elsewhere `Self` names nothing.
-			self.sema.diagnostics.push(
-				Diagnostic::error()
-					.with_code(DiagnosticCode::CannotCallExpression.code())
-					.with_message("`Self` names no struct here")
-					.with_label(site.primary_label())
-					.with_note(
-						"`Self` is constructed only inside an impl for a struct",
-					),
-			);
-			return None;
-		};
+		let (impl_kind, target) =
+			self.sema.resolve_impl_self(self.scope.generic_frame)?;
 		self.sema.resolutions.record(
-			Site::Value(site),
+			Site::Name(site),
 			match impl_kind {
 				ImplKind::Inherent(index) => Reference::InherentImplSelf(index),
 				ImplKind::Trait(index) => Reference::TraitImplSelf(index),
@@ -2006,49 +2248,50 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			);
 			self.sema.diagnostics.push(diagnostic);
 		}
-		let Type::Struct {
-			struct_index,
-			type_args,
-		} = *self.sema.types.resolve(target)
-		else {
-			if target != TypeIndex::ERROR {
-				let target = self
-					.sema
-					.type_formatter_in(
-						self.builder.strings,
-						self.assumption_env,
-					)
-					.display_type(target);
-				self.sema.diagnostics.push(
-					Diagnostic::error()
-						.with_code(DiagnosticCode::CannotCallExpression.code())
-						.with_message(format!(
-							"`Self` is `{target}`, which is not a struct"
-						))
-						.with_label(site.primary_label())
-						.with_note(
-							"only a struct is constructed through `Self`",
-						),
-				);
-			}
-			return None;
-		};
-		Some((struct_index, self.sema.types.list(type_args).into()))
+		Some(target)
+	}
+
+	fn report_self_not_in_impl(&mut self, span: TextSpan) {
+		let site = SourceSpan::new(self.scope.file_id, span);
+		// A trait's `Self` is the type implementing it, which is not
+		// known to be a struct; elsewhere `Self` names nothing.
+		self.sema.diagnostics.push(
+			Diagnostic::error()
+				.with_code(DiagnosticCode::CannotCallExpression.code())
+				.with_message("`Self` names no struct here")
+				.with_label(site.primary_label())
+				.with_note(
+					"`Self` is constructed only inside an impl for a struct",
+				),
+		);
+	}
+
+	fn report_self_not_a_struct(&mut self, target: TypeIndex, span: TextSpan) {
+		if target == TypeIndex::ERROR {
+			return;
+		}
+		let site = SourceSpan::new(self.scope.file_id, span);
+		let target = self
+			.sema
+			.type_formatter_in(self.builder.strings, self.assumption_env)
+			.display_type(target);
+		self.sema.diagnostics.push(
+			Diagnostic::error()
+				.with_code(DiagnosticCode::CannotCallExpression.code())
+				.with_message(format!(
+					"`Self` is `{target}`, which is not a struct"
+				))
+				.with_label(site.primary_label())
+				.with_note("only a struct is constructed through `Self`"),
+		);
 	}
 
 	/// Whether every field of `struct_index` is visible here, which is where
 	/// its constructor is.
 	fn constructor_accessible(&self, struct_index: StructIdx) -> bool {
-		let decl = &self.sema.decls.structs[usize::from(struct_index)];
-		self.sema.decls.fields.visibility(decl.fields).iter().all(
-			|&visibility| {
-				self.sema.decls.namespaces.is_accessible_from(
-					self.scope.namespace,
-					self.sema.decls.scope(decl.loc).into(),
-					visibility,
-				)
-			},
-		)
+		self.sema
+			.decls
+			.constructor_accessible(self.scope.namespace, struct_index)
 	}
 
 	fn report_local_in_static_data(&mut self, span: TextSpan) {
@@ -3290,7 +3533,7 @@ mod tests {
 	use super::super::body::{
 		Body, ElementOrder, ExprIdx, ExprKind, ExprRange, PlaceIdx, PlaceKind,
 	};
-	use super::super::decls::{DeclKind, FunctionIdx, MemberOwner, Tier};
+	use super::super::decls::{DeclKind, FunctionIdx, MemberOwner};
 	use super::super::eval::{ConstScalar, ConstValueState, EvaluatedConst};
 	use super::super::paths::PathResolver;
 	use super::super::resolutions::{NameResolutions, Reference, Site};
@@ -3426,7 +3669,7 @@ mod tests {
 				&self.sema.decls,
 				&[],
 			)
-			.resolve_path(file_id, root, &segments, Tier::Value)
+			.resolve_path(file_id, root, &segments)
 			.loc()
 			.unwrap_or_else(|| panic!("expected `{name}` to resolve"))
 			.symbol_kind(&self.sema.decls)
@@ -4024,7 +4267,7 @@ mod tests {
 				.into(),
 		);
 		let start = SOURCE.find("a + b").unwrap() as u32;
-		let site = Site::Value(crate::diagnostics::SourceSpan::new(
+		let site = Site::Name(crate::diagnostics::SourceSpan::new(
 			file_id,
 			TextSpan::from(start..start + 1),
 		));
@@ -4145,27 +4388,247 @@ mod tests {
 		);
 	}
 
+	/// An inherent impl declares aliases beside its other members; a claim
+	/// on one is proven in the impl's scope.
 	#[test]
-	fn inherent_associated_types_report_errors_and_keep_other_members() {
+	fn an_inherent_impl_declares_aliases() {
+		let case = TestCase::new(indoc! {"
+				struct S();
+				struct W<T>(value: T);
+				impl S {
+				    type Before = u32;
+				    func value() -> u32 { Self::VALUE }
+				    pub type Number: Ord = u8;
+				    const VALUE: u32 = 42;
+				}
+				impl<T: Ord> W<T> {
+				    type Inner: Ord = T;
+				}
+				func run() -> u32 { S::value() }
+			"});
+		case.diagnostics().assert_none();
+	}
+
+	#[test]
+	fn an_inherent_alias_claim_that_does_not_hold_is_reported() {
+		for source in [
+			"struct S(); impl S { type X: Ord = S; }",
+			"struct W<T>(value: T); impl<T> W<T> { type X: Ord = T; }",
+		] {
+			let case = TestCase::new(source);
+			assert!(
+				case.diagnostics()
+					.codes()
+					.contains(&DiagnosticCode::TraitBoundViolation.code()),
+				"{source}: {:?}",
+				case.diagnostics().codes()
+			);
+		}
+	}
+
+	/// `S::X` is the alias's value with the impl's arguments substituted, in
+	/// a signature, a body and the impl's own members alike.
+	#[test]
+	fn an_inherent_alias_names_its_value() {
+		let case = TestCase::new(indoc! {"
+				memory heap: u32;
+				struct S();
+				impl S {
+				    type X = u32;
+				    func next(x: Self::X) -> Self::X { x + 1 }
+				}
+				struct W<T>(value: T);
+				impl<T: StackValue> W<T> {
+				    type Inner = T;
+				    type Ptr = heap::&T;
+				}
+				func concrete(x: S::X) -> u32 { x }
+				func generic<T: StackValue>(x: W<T>::Inner) -> T { x }
+				func applied(x: W<u8>::Inner) -> u8 { local y: W<u8>::Inner = x; y }
+				func pointer(p: W<i32>::Ptr) -> heap::&i32 { p }
+			"});
+		case.diagnostics().assert_none();
+	}
+
+	/// A value path through an inherent alias reaches the members of its
+	/// value, as through a free alias: `S::P::new()`, `Self::P::ZERO`, and an
+	/// alias of the value in a type (`S::P::Inner`).
+	#[test]
+	fn a_value_path_goes_through_an_inherent_alias() {
+		let case = TestCase::new(indoc! {"
+				struct P(x: u32);
+				impl P {
+				    type Inner = u32;
+				    func new(x: Self::Inner) -> P { P(x) }
+				    const ZERO: u32 = 0;
+				}
+				struct S();
+				impl S {
+				    type P = P;
+				    func make() -> P { Self::P::new(Self::P::ZERO) }
+				}
+				func call() -> P { S::P::new(1) }
+				func constant() -> u32 { S::P::ZERO }
+				func chained(x: S::P::Inner) -> u32 { x }
+			"});
+		case.diagnostics().assert_none();
+	}
+
+	/// A path through any type naming an enum reaches its variants, in an
+	/// expression and in a pattern: an alias's, an inherent alias's, and
+	/// `Self` in the enum's impl.
+	#[test]
+	fn a_variant_is_named_through_a_path_to_its_enum() {
+		let case = TestCase::new(indoc! {"
+				enum E(value: u8) { A = 1, B = 2 }
+				type F = E;
+				struct S();
+				impl S { type G = E; }
+				impl E {
+				    func first() -> E { Self::A }
+				    func is_a(self: Self) -> u8 { match (self) { Self::A => 1, _ => 0 } }
+				}
+				func free() -> E { F::B }
+				func inherent() -> E { S::G::A }
+				func matched(e: E) -> u8 {
+				    match (e) { F::A => 1, S::G::B => 2 }
+				}
+			"});
+		case.diagnostics().assert_none();
+	}
+
+	/// `mod` names the module a path is written in, in a value, a type and a
+	/// `use`, beside a method's receiver; `self` is only the receiver.
+	#[test]
+	fn mod_roots_a_path_in_the_current_module() {
+		let case = TestCase::new(indoc! {"
+				use mod::inner::helper;
+				mod inner {
+				    pub func helper() -> u32 { 1 }
+				    pub struct P(pub x: u32);
+				}
+				struct S(v: u32);
+				impl S {
+				    func get(self: Self) -> u32 { mod::inner::helper() + self.v }
+				}
+				func typed(p: mod::inner::P) -> u32 { local mod::inner::P(x) = p; x + helper() }
+			"});
+		case.diagnostics().assert_none();
+		// `self::` is rejected by the parser as a path root and recovered as
+		// `mod::`, so `use`, types, bounds, patterns, and expressions each
+		// report one diagnostic without cascading downstream errors.
+		let (case, parsed) = TestCase::recovered(indoc! {"
+				use self::inner::helper;
+				mod inner {
+				    pub trait Marker {}
+				    pub func helper() -> u32 { 1 }
+				    pub struct P(pub x: u32);
+				}
+				struct S(v: u32);
+				impl self::inner::Marker for S {}
+				impl S {
+				    func get(self: Self) -> u32 { self::inner::helper() + self.v }
+				}
+				func typed(p: self::inner::P) -> u32 {
+				    local self::inner::P(x) = p;
+				    x + helper()
+				}
+			"});
+		assert_eq!(parsed.len(), 5, "{parsed:?}");
+		for diag in &parsed {
+			assert_eq!(
+				diag.code.as_deref(),
+				Some(DiagnosticCode::ReservedIdentifier.code()),
+				"{diag:?}"
+			);
+			assert!(
+				diag.notes.iter().any(|note| note.contains("use `mod`")),
+				"{diag:?}"
+			);
+		}
+		case.diagnostics().assert_none();
+	}
+
+	/// An inherent alias comes before a trait's associated type of the same
+	/// name; the qualified path names the trait's.
+	#[test]
+	fn an_inherent_alias_comes_before_a_traits() {
+		let case = TestCase::new(indoc! {"
+				struct S();
+				trait Tr { type Item; }
+				impl Tr for S { type Item = i32; }
+				impl S { type Item = u8; }
+				func inherent(x: S::Item) -> u8 { x }
+				func traits(x: <S as Tr>::Item) -> i32 { x }
+			"});
+		case.diagnostics().assert_none();
+	}
+
+	#[test]
+	fn an_inherent_alias_naming_itself_is_a_cycle() {
+		for source in [
+			"struct C(); impl C { type A = Self::A; }",
+			"struct C(); impl C { type A = Self::B; type B = Self::A; }",
+		] {
+			let case = TestCase::new(source);
+			case.diagnostics()
+				.assert_codes(&[DiagnosticCode::CyclicTypeAlias]);
+		}
+	}
+
+	#[test]
+	fn an_inherent_alias_takes_no_arguments() {
 		let case = TestCase::new(
-			"struct S();
-			 impl S {
-			     type Before = u32;
-			     func value() -> u32 { Self::VALUE }
-			     type Middle = u8;
-			     const VALUE: u32 = 42;
-			     type After = u64;
-			 }
-			 func run() -> u32 { S::value() }",
+			"struct S(); impl S { type X = u32; } func f(x: S::X<u8>) {}",
 		);
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::TypeArgumentsNotAllowed]);
+	}
+
+	/// A type path reaches an inherent member only where it is visible: an
+	/// alias, a function or a constant alike.
+	#[test]
+	fn a_private_inherent_member_in_a_type_is_reported() {
+		let case = TestCase::new(indoc! {"
+				mod m {
+				    pub struct S();
+				    impl S {
+				        type X = u32;
+				        pub type Y = u32;
+				        func f() {}
+				    }
+				    func inside(x: S::X) {}
+				}
+				func alias(x: m::S::X) {}
+				func public(x: m::S::Y) {}
+				func function(x: m::S::f) {}
+			"});
 		case.diagnostics().assert_codes(&[
-			DiagnosticCode::InherentAssociatedType,
-			DiagnosticCode::InherentAssociatedType,
-			DiagnosticCode::InherentAssociatedType,
+			DiagnosticCode::PrivateItem,
+			DiagnosticCode::PrivateItem,
 		]);
-		case.diagnostics().assert_error_saying(
-			"associated types are not allowed in inherent impls",
-		);
+		case.diagnostics()
+			.assert_error_saying("associated type `X` is private");
+		case.diagnostics()
+			.assert_error_saying("associated function `f` is private");
+	}
+
+	/// An inherent alias holds its name in the type tier, which a function
+	/// holds too: one name per head, in one impl or two.
+	#[test]
+	fn an_inherent_alias_shares_its_name_with_no_function() {
+		for source in [
+			"struct S(); impl S { type X = u32; func X() {} }",
+			"struct S(); impl S { type X = u32; } impl S { func X() {} }",
+			"struct S(); impl S { type X = u32; type X = u8; }",
+			"struct W<T>(value: T);
+			 impl W<i32> { type X = u8; }
+			 impl W<u32> { type X = u16; }",
+		] {
+			let case = TestCase::new(source);
+			case.diagnostics()
+				.assert_codes(&[DiagnosticCode::DuplicateDefinition]);
+		}
 	}
 
 	#[test]
@@ -5976,8 +6439,8 @@ mod tests {
 				const BIG: u32 = 300;
 				func calls() {
 					_ = scaled::<4>(1);
-					_ = scaled::<const BIG>(1);
-					_ = flag::<const True>();
+					_ = scaled::<BIG>(1);
+					_ = flag::<True>();
 					_ = letter::<'a'>();
 				}
 			"#});
@@ -6057,11 +6520,11 @@ mod tests {
 				DiagnosticCode::TypeMistmatch,
 			),
 			(
-				"const W: u32 = 1; func f<const N: u8>() {} func g() { f::<const W>(); }",
+				"const W: u32 = 1; func f<const N: u8>() {} func g() { f::<W>(); }",
 				DiagnosticCode::TypeMistmatch,
 			),
 			(
-				"const W: const_int = 300; func f<const N: u8>() {} func g() { f::<const W>(); }",
+				"const W: const_int = 300; func f<const N: u8>() {} func g() { f::<W>(); }",
 				DiagnosticCode::ConstantOutOfRange,
 			),
 		] {
@@ -6070,7 +6533,7 @@ mod tests {
 		let case = TestCase::new(indoc! {r#"
 				const W: const_int = 200;
 				func f<const N: u8>() {}
-				func g() { f::<255>(); f::<'a'>(); f::<const W>(); }
+				func g() { f::<255>(); f::<'a'>(); f::<W>(); }
 				func h<const N: i8>() {}
 				func k() { h::<-128>(); }
 			"#});
@@ -6791,7 +7254,7 @@ mod tests {
 				func named_length(p: heap::&[u8; HUGE]) {}
 				func param<const N: u8>() {}
 				func argument() { param::<300>(); }
-				func named_argument() { param::<const BIG>(); }
+				func named_argument() { param::<BIG>(); }
 				func pattern(x: u8) { match (x) { 300 => {}, _ => {} } }
 				func flag<const F: Bool>() {}
 				func no_literal() { flag::<1>(); }
@@ -6847,7 +7310,7 @@ mod tests {
 					flag::<1>();
 					flag::<'a'>();
 					byte::<1.5>();
-					byte::<const W>();
+					byte::<W>();
 					byte::<"hi">();
 				}
 			"#});
@@ -8006,7 +8469,15 @@ mod tests {
 					func written() -> W { Self::<u8>(1) }
 				}
 				enum E(value: u8) { A = 0 }
-				impl E { func variant() -> E { Self(0) } }
+				impl E {
+					func variant() -> E { Self(0) }
+					func bare_enum() { local _ = Self; }
+				}
+				trait Make: StackValue { func prim() -> Self; func bare_prim(); }
+				impl Make for u32 {
+					func prim() -> Self { Self(0) }
+					func bare_prim() { local _ = Self; }
+				}
 				trait Tr: StackValue { func make() -> Self { Self() } }
 				func free() { Self(); }
 			"});
@@ -8014,14 +8485,23 @@ mod tests {
 			DiagnosticCode::PrivateItem,
 			DiagnosticCode::StructUsedAsValue,
 			DiagnosticCode::TypeArgumentsNotAllowed,
+			DiagnosticCode::EnumConstructedFromRepr,
+			DiagnosticCode::StructUsedAsValue,
 			DiagnosticCode::CannotCallExpression,
+			DiagnosticCode::StructUsedAsValue,
 			DiagnosticCode::CannotCallExpression,
 			DiagnosticCode::CannotCallExpression,
 		]);
 		case.diagnostics()
 			.assert_error_saying("the constructor of struct `P` is private");
 		case.diagnostics()
-			.assert_error_saying("`Self` is `E`, which is not a struct");
+			.assert_error_saying("enum `E` is not constructed from its repr");
+		case.diagnostics()
+			.assert_error_saying("expected a value, found enum `E`");
+		case.diagnostics()
+			.assert_error_saying("`Self` is `u32`, which is not a struct");
+		case.diagnostics()
+			.assert_error_saying("expected a value, found type `u32`");
 		case.diagnostics()
 			.assert_error_saying("`Self` names no struct here");
 	}
@@ -10564,6 +11044,610 @@ mod tests {
 		assert!(
 			rendered.contains("qualify it as `<Pair as StackValue>::Repr`"),
 			"expected StackValue qualification note, got:\n{rendered}"
+		);
+	}
+
+	#[test]
+	fn value_position_reports_wrong_kind_for_type_only_declarations() {
+		let case = TestCase::new(indoc! {"
+			trait T {}
+			mod m {}
+			type Alias = i32;
+			func f<U>() {
+				local _ = T;
+				local _ = m;
+				local _ = Alias;
+				local _ = U;
+			}
+		"});
+		let diagnostics = case.diagnostics();
+		diagnostics.assert_codes(&[
+			DiagnosticCode::StructUsedAsValue,
+			DiagnosticCode::StructUsedAsValue,
+			DiagnosticCode::StructUsedAsValue,
+			DiagnosticCode::StructUsedAsValue,
+		]);
+		diagnostics.assert_error_saying("expected a value, found trait `T`");
+		diagnostics.assert_error_labeled("`T` is the trait declared here");
+		diagnostics.assert_error_saying("expected a value, found module `m`");
+		diagnostics
+			.assert_error_saying("expected a value, found type alias `Alias`");
+		diagnostics
+			.assert_error_saying("expected a value, found type parameter `U`");
+	}
+
+	#[test]
+	fn a_local_does_not_shadow_a_module_or_type_in_a_qualified_path() {
+		let case = TestCase::new(indoc! {"
+			mod url {
+				pub const BASE: i32 = 1;
+				pub func parse() -> i32 { 1 }
+				pub func encode(x: i32) -> i32 { x }
+			}
+			struct S();
+			impl S {
+				pub func make() -> i32 { 2 }
+			}
+			func f() -> i32 {
+				local url = url::parse();
+				local a = url::encode(url) + url::BASE;
+				local S: i32 = 3;
+				a + S::make() + S
+			}
+		"});
+		case.diagnostics().assert_none();
+	}
+
+	#[test]
+	fn member_positions_report_wrong_member_kind() {
+		let case = TestCase::new(indoc! {"
+			trait Tr {
+				type Item;
+				const N: u32;
+			}
+			struct S();
+			impl S {
+				pub type Alias = i32;
+				pub const C: u32 = 4;
+				pub func f() {}
+			}
+			impl Tr for S {
+				type Item = i32;
+				const N: u32 = 4;
+			}
+			func bad_type_inherent(x: S::C) {}
+			func bad_type_trait<T: Tr>(x: T::N) {}
+			func bad_type_qualified(x: <S as Tr>::N) {}
+			func bad_value_inherent() { local _ = S::Alias; }
+			func bad_value_trait<T: Tr>() { local _ = T::Item; }
+			func bad_len_alias(x: [u8; S::Alias]) {}
+			func bad_len_func(x: [u8; S::f]) {}
+			func bad_len_trait<T: Tr>(x: [u8; T::Item]) {}
+		"});
+		let diagnostics = case.diagnostics();
+		diagnostics.assert_codes(&[
+			DiagnosticCode::NotAType,
+			DiagnosticCode::NotAType,
+			DiagnosticCode::NotAType,
+			DiagnosticCode::ArrayRepeatCountNotConst,
+			DiagnosticCode::ArrayRepeatCountNotConst,
+			DiagnosticCode::ArrayRepeatCountNotConst,
+			DiagnosticCode::StructUsedAsValue,
+			DiagnosticCode::StructUsedAsValue,
+		]);
+	}
+
+	#[test]
+	fn bare_constant_generic_arguments_and_alias_variants() {
+		let case = TestCase::new(indoc! {"
+			memory heap: u32;
+			const SIZE: u32 = 4;
+			type Flag = Bool;
+			trait HasLen { const LEN: u32; }
+			struct S();
+			impl S {
+				pub const LEN: u32 = 8;
+				pub type FlagTy = Bool;
+				pub func self_len() -> u32 { take::<Self::LEN>() }
+			}
+			impl HasLen for S { const LEN: u32 = 16; }
+			struct Buf<const N: u32>(data: heap::&[u8; N]);
+			func take<const N: u32>() -> u32 { N }
+			func flag<const F: Bool>() -> Bool { F }
+			func from_trait<T: HasLen>() -> u32 {
+				take::<T::LEN>() + take::<<T as HasLen>::LEN>()
+			}
+			func sized_len<T: Sized where { const SIZE: u32 }>() -> u32 {
+				take::<<T as Sized>::SIZE>()
+			}
+			func arrays(
+				c: Buf<SIZE>,
+				d: Buf<S::LEN>,
+				e: Buf<<S as HasLen>::LEN>,
+				f: Buf<<S>::LEN>,
+			) -> u32 {
+				let_use(c, d, e, f);
+				_ = flag::<True>();
+				_ = flag::<Bool::True>();
+				_ = flag::<Flag::True>();
+				_ = flag::<S::FlagTy::False>();
+				from_trait::<S>()
+					+ S::self_len()
+					+ sized_len::<u32>()
+					+ take::<<u32 as Sized>::SIZE>()
+			}
+			func let_use(
+				c: Buf<4>,
+				d: Buf<8>,
+				e: Buf<16>,
+				f: Buf<8>,
+			) {}
+		"});
+		case.diagnostics().assert_none();
+
+		// Without a representability clause, `<T as Sized>::SIZE` cannot be
+		// passed to a `u32` constant parameter.
+		let bad = TestCase::new(indoc! {"
+			func take<const N: u32>() -> u32 { N }
+			func unguarded<T: Sized>() -> u32 { take::<<T as Sized>::SIZE>() }
+		"});
+		bad.diagnostics()
+			.assert_codes(&[DiagnosticCode::UnrepresentableConstant]);
+	}
+
+	#[test]
+	fn constructors_and_patterns_through_free_and_inherent_aliases() {
+		let case = TestCase::new(indoc! {"
+			struct Point(x: i32, y: i32);
+			struct Pair<A, B>(first: A, second: B);
+			enum Code(pub v: i32) { Ok = 0, Err = 1 }
+
+			type FP = Point;
+			type IntPair<T> = Pair<i32, T>;
+			type FC = Code;
+
+			struct Holder();
+			impl Holder {
+				pub type P = Point;
+				pub type C = Code;
+				pub func roundtrip(x: i32, y: i32) -> i32 {
+					local p = Self::P(x, y);
+					local Self::P(a, b) = p;
+					local q = Self::P{ x: a, y: b };
+					local Self::P{ x: c, y: d } = q;
+					c + d
+				}
+			}
+
+			struct Outer();
+			struct Mid();
+			impl Outer { pub type Next = Mid; }
+			impl Mid { pub type Leaf = Point; }
+
+			struct Wrap<T>(v: T);
+			impl<T: StackValue> Wrap<T> {
+				pub type Doubled = Pair<T, T>;
+				pub func dup(x: T, y: T) -> Pair<T, T> {
+					local p = Self::Doubled(x, y);
+					local Self::Doubled(a, b) = p;
+					Pair(a, b)
+				}
+			}
+
+			trait HasOut { type Out; }
+			func via_trait<T: HasOut where { Out = Point }>(x: i32) -> i32 {
+				local p = T::Out(x, x + 1);
+				local T::Out(a, b) = p;
+				a + b
+			}
+
+			func free_alias() -> i32 {
+				local p = FP(1, 2);
+				local FP(a, b) = p;
+				local q = FP{ x: a, y: b };
+				local FP{ x, y } = q;
+				local r: Pair<i32, u8> = IntPair::<_>(x, 3);
+				local IntPair::<_>(m, n) = r;
+				local s = IntPair::<u8>(m, n);
+				s.first + y
+			}
+
+			func inherent_and_chained(c: Code) -> i32 {
+				local p = Holder::P(4, 5);
+				local Holder::P(a, b) = p;
+				local q = Outer::Next::Leaf(a, b);
+				local Outer::Next::Leaf(x, y) = q;
+				local d = Wrap::<i32>::Doubled(x, y);
+				local Wrap::<i32>::Doubled(u, v) = d;
+				local FC(code1) = c;
+				local Holder::C(code2) = c;
+				u + v + code1 + code2
+			}
+		"});
+		case.diagnostics().assert_none();
+	}
+
+	#[test]
+	fn constructors_and_patterns_through_aliases_enforce_visibility_and_kinds()
+	{
+		let case = TestCase::new(indoc! {"
+			mod m {
+				pub struct Hidden(x: i32);
+				pub struct Open(pub x: i32);
+				pub enum PrivRepr(v: u8) { A = 0 }
+
+				pub type PubHidden = Hidden;
+				type PrivAlias = Open;
+				pub type PubEnum = PrivRepr;
+
+				pub struct S();
+				impl S {
+					pub type Hidden = Hidden;
+					type PrivMember = Open;
+					pub type EnumAlias = PrivRepr;
+					pub type Num = i32;
+				}
+			}
+
+			struct Point(x: i32);
+			type Num = i32;
+			struct Wrap<T>(v: T);
+			impl<T> Wrap<T> { pub type P = Point; }
+
+			func hidden_fields(h: m::Hidden) {
+				_ = m::PubHidden(1);
+				local m::PubHidden(_) = h;
+				_ = m::S::Hidden(1);
+				local m::S::Hidden(_) = h;
+			}
+
+			func private_aliases(o: m::Open) {
+				_ = m::PrivAlias(1);
+				local m::PrivAlias(_) = o;
+				_ = m::S::PrivMember(1);
+				local m::S::PrivMember(_) = o;
+			}
+
+			func enum_errors(e: m::PrivRepr) {
+				_ = m::PubEnum(0);
+				_ = m::S::EnumAlias(0);
+				local m::PubEnum(_) = e;
+				local m::S::EnumAlias(_) = e;
+			}
+
+			func non_struct_aliases(x: i32) {
+				_ = Num(1);
+				_ = m::S::Num(1);
+				local Num(_) = x;
+				local m::S::Num(_) = x;
+				match (x) {
+					m::S::Num => {},
+					_ => {},
+				}
+			}
+
+			func inferred_receiver(p: Point) {
+				_ = Wrap::P(1);
+				_ = Wrap::<_>::P(1);
+				local Wrap::P(_) = p;
+			}
+		"});
+		case.diagnostics().assert_codes(&[
+			// hidden_fields: 4 private constructor errors
+			DiagnosticCode::PrivateItem,
+			DiagnosticCode::PrivateItem,
+			DiagnosticCode::PrivateItem,
+			DiagnosticCode::PrivateItem,
+			// private_aliases: 4 private item/member errors
+			DiagnosticCode::PrivateItem,
+			DiagnosticCode::PrivateItem,
+			DiagnosticCode::PrivateItem,
+			DiagnosticCode::PrivateItem,
+			// enum_errors: 2 EnumConstructedFromRepr + 2 PrivateStructField
+			DiagnosticCode::EnumConstructedFromRepr,
+			DiagnosticCode::EnumConstructedFromRepr,
+			DiagnosticCode::PrivateStructField,
+			DiagnosticCode::PrivateStructField,
+			// non_struct_aliases: 2 StructUsedAsValue + 3 InvalidMatchPattern
+			DiagnosticCode::StructUsedAsValue,
+			DiagnosticCode::StructUsedAsValue,
+			DiagnosticCode::InvalidMatchPattern,
+			DiagnosticCode::InvalidMatchPattern,
+			DiagnosticCode::InvalidMatchPattern,
+			// inferred_receiver: 3 TypeAnnotationRequired
+			DiagnosticCode::TypeAnnotationRequired,
+			DiagnosticCode::TypeAnnotationRequired,
+			DiagnosticCode::TypeAnnotationRequired,
+		]);
+	}
+
+	#[test]
+	fn self_pattern_destructures_enum_repr_with_visibility() {
+		let ok = TestCase::new(indoc! {"
+			mod m {
+				pub enum Priv(v: u8) { A = 0 }
+				pub enum Open(pub v: u8) { A = 0 }
+				impl Priv {
+					pub func raw(self: Self) -> u8 {
+						local Self(x) = self;
+						local Self{ v } = self;
+						x + v
+					}
+				}
+			}
+			impl m::Open {
+				func raw(self: Self) -> u8 {
+					local Self(x) = self;
+					local Self{ v } = self;
+					x + v
+				}
+			}
+		"});
+		ok.diagnostics().assert_none();
+
+		let bad = TestCase::new(indoc! {"
+			mod m {
+				pub enum Priv(v: u8) { A = 0 }
+			}
+			impl m::Priv {
+				func raw(self: Self) -> u8 {
+					local Self(x) = self;
+					x
+				}
+			}
+			func outside(x: i32) {
+				local Self(_) = x;
+			}
+		"});
+		bad.diagnostics().assert_codes(&[
+			DiagnosticCode::PrivateStructField,
+			DiagnosticCode::InvalidMatchPattern,
+		]);
+	}
+
+	#[test]
+	fn associated_constant_infers_receiver_args_and_checks_impl_bounds() {
+		let ok = TestCase::new(indoc! {"
+			trait Tag {}
+			impl Tag for u32 {}
+			struct Wrap<T>(v: u32);
+			impl<T: Tag> Wrap<T> {
+				pub const EMPTY: Self = Wrap(0);
+			}
+			func from_expected() -> Wrap<u32> {
+				local w: Wrap<u32> = Wrap::EMPTY;
+				w
+			}
+		"});
+		ok.diagnostics().assert_none();
+
+		let bad = TestCase::new(indoc! {"
+			trait Tag {}
+			impl Tag for u32 {}
+			struct Wrap<T>(v: u32);
+			impl<T: Tag> Wrap<T> {
+				pub const EMPTY: Self = Wrap(0);
+				pub const ZERO: u32 = 0;
+			}
+			func missing_arg() -> u32 { Wrap::ZERO }
+			func missing_expected() { _ = Wrap::EMPTY; }
+			func violated_bound() -> Wrap<i32> { Wrap::EMPTY }
+		"});
+		bad.diagnostics().assert_codes(&[
+			DiagnosticCode::TypeAnnotationRequired,
+			DiagnosticCode::TypeAnnotationRequired,
+			DiagnosticCode::TraitBoundViolation,
+		]);
+	}
+
+	#[test]
+	fn inherent_alias_edge_cases_and_rejections() {
+		// Accepted edge cases: recursive struct field via pointer alias,
+		// projection as alias value, private alias in public signature.
+		let ok = TestCase::new(indoc! {"
+			memory heap: u32;
+			struct Node(next: Node::Ptr);
+			impl Node { pub type Ptr = heap::&Node; }
+
+			trait Iter { type Item; }
+			struct P<I>(it: I);
+			impl<I: Iter> P<I> { pub type Item = I::Item; }
+			struct Range();
+			impl Iter for Range { type Item = u32; }
+			func projected(x: P<Range>::Item) -> u32 { x }
+
+			mod m {
+				pub struct S();
+				impl S { type Secret = u32; }
+				pub func exposed(x: S::Secret) -> u32 { x }
+			}
+			func uses_exposed() -> u32 { m::exposed(1) }
+		"});
+		ok.diagnostics().assert_none();
+
+		// Impl target cannot be an associated type (inherent or trait impl).
+		for source in [
+			"struct A(); struct S(); impl S { type X = A; } impl S::X {}",
+			"trait Tr {} struct A(); struct S(); impl S { type X = A; } impl Tr for S::X {}",
+		] {
+			let case = TestCase::new(source);
+			case.diagnostics()
+				.assert_codes(&[DiagnosticCode::InvalidImplTarget]);
+			case.diagnostics().assert_error_saying(
+				"cannot use an associated type as an impl target",
+			);
+		}
+
+		// Wrap<T>::X with only `impl Wrap<i32>` fails when checking generic code.
+		let concrete_only = TestCase::new(indoc! {"
+			struct Wrap<T>(v: T);
+			impl Wrap<i32> { type X = u8; }
+			func bad<T>(x: Wrap<T>::X) {}
+		"});
+		concrete_only
+			.diagnostics()
+			.assert_codes(&[DiagnosticCode::NotATraitMember]);
+
+		// Wrap<_>::X in type position is rejected (Infer matches no impl target).
+		let infer_receiver = TestCase::new(indoc! {"
+			struct Wrap<T>(v: T);
+			impl<T> Wrap<T> { type X = T; }
+			func bad(x: i32) { local _: Wrap<_>::X = x; }
+		"});
+		infer_receiver
+			.diagnostics()
+			.assert_codes(&[DiagnosticCode::NotATraitMember]);
+
+		// Impl bounds on an inherent alias are proven at the use site.
+		let bound_at_use = TestCase::new(indoc! {"
+			trait Marker {}
+			struct Unmarked();
+			struct Wrap<T>(v: T);
+			impl<T: Marker> Wrap<T> { type X = T; }
+			func bad(x: Wrap<Unmarked>::X) {}
+		"});
+		bound_at_use
+			.diagnostics()
+			.assert_codes(&[DiagnosticCode::TraitBoundViolation]);
+
+		// A struct field whose inherent alias expands to the struct itself is
+		// infinite size.
+		let infinite = TestCase::new(indoc! {"
+			struct Node(inner: Node::Inner);
+			impl Node { type Inner = Node; }
+		"});
+		infinite
+			.diagnostics()
+			.assert_codes(&[DiagnosticCode::RecursiveTypeWithoutIndirection]);
+
+		// Impl's bounds naming its own alias is a cycle.
+		let impl_cycle = TestCase::new(
+			"trait Tr { type A; } struct W<T>(v: T); impl<T: Tr where { A = W<T>::B }> W<T> { type B = i32; }",
+		);
+		impl_cycle
+			.diagnostics()
+			.assert_codes(&[DiagnosticCode::CyclicTypeAlias]);
+
+		// A struct's bounds naming its own alias is resolved cleanly once
+		// `StructParams` breaks recursion, or fails if the impl's header
+		// depends back on `W`'s bounds.
+		let struct_cycle = TestCase::new(
+			"trait Tr { type A; } struct W<T: Tr where { A = W<T>::B }>(v: T); impl<T: Tr where { A = i32 }> W<T> { type B = i32; }",
+		);
+		struct_cycle.diagnostics().assert_none();
+
+		// Projection as receiver (`T::Out::X` and `<i32 as Tr>::Out::X`) -> E2075.
+		let proj_receiver = TestCase::new(indoc! {"
+			struct Wrap<T>(v: T);
+			impl<T> Wrap<T> { pub type X = T; }
+			trait Tr { type Out; }
+			impl Tr for i32 { type Out = Wrap<u8>; }
+			func generic<T: Tr where { Out = Wrap<i32> }>(x: T::Out::X) {}
+			func concrete(x: <i32 as Tr>::Out::X) {}
+		"});
+		proj_receiver.diagnostics().assert_codes(&[
+			DiagnosticCode::TypeMemberNeedsQualification,
+			DiagnosticCode::TypeMemberNeedsQualification,
+		]);
+
+		// An inherent `Item` does not satisfy a trait's required `Item`.
+		let not_trait = TestCase::new(indoc! {"
+			trait Tr { type Item; }
+			struct S();
+			impl S { type Item = u32; }
+			impl Tr for S {}
+		"});
+		not_trait
+			.diagnostics()
+			.assert_codes(&[DiagnosticCode::IncompleteTraitImpl]);
+	}
+
+	#[test]
+	fn array_length_shares_type_path_resolution_and_diagnostics() {
+		// Chained trait-qualified path in an array length (`<T as Outer>::Inner::LEN`).
+		let chained = TestCase::new(indoc! {"
+			memory heap: u32;
+			trait HasLen { const LEN: u32; }
+			trait Outer { type Inner: HasLen; }
+			struct S();
+			impl HasLen for S { const LEN: u32 = 4; }
+			impl Outer for S { type Inner = S; }
+			func take<T: Outer>(x: heap::&[u8; <T as Outer>::Inner::LEN]) {}
+			func call(x: heap::&[u8; 4]) { take::<S>(x); }
+		"});
+		chained.diagnostics().assert_none();
+
+		// A private type prefix in an array length is reported once, not twice.
+		let private_prefix = TestCase::new(indoc! {"
+			memory heap: u32;
+			mod m {
+				struct Secret();
+				impl Secret {
+					pub const N: u32 = 4;
+				}
+			}
+			func f(x: heap::&[u8; m::Secret::N]) {}
+		"});
+		private_prefix
+			.diagnostics()
+			.assert_codes(&[DiagnosticCode::PrivateItem]);
+
+		// Generic arguments written on constants in array lengths are rejected.
+		let bad_args = TestCase::new(indoc! {"
+			memory heap: u32;
+			const K: u32 = 4;
+			enum E(v: u32) { A = 4 }
+			type Alias = E;
+			trait HasLen { const LEN: u32; }
+			func f<const N: u32, T: HasLen>(
+				a: heap::&[u8; N::<u32>],
+				b: heap::&[u8; K::<u32>],
+				c: heap::&[u8; E::A::<u32>],
+				d: heap::&[u8; Alias::A::<u32>],
+				e: heap::&[u8; <T as HasLen>::LEN::<u32>],
+			) {}
+		"});
+		bad_args.diagnostics().assert_codes(&[
+			DiagnosticCode::TypeArgumentsNotAllowed,
+			DiagnosticCode::TypeArgumentsNotAllowed,
+			DiagnosticCode::TypeArgumentsNotAllowed,
+			DiagnosticCode::TypeArgumentsNotAllowed,
+			DiagnosticCode::TypeArgumentsNotAllowed,
+		]);
+	}
+
+	#[test]
+	fn type_arguments_do_not_bypass_local_or_generic_param_shadowing() {
+		let case = TestCase::new(indoc! {"
+			func f<T: StackValue>(x: T) -> T { x }
+			func plain(x: i32) -> i32 { x }
+			struct Box<T>(v: T);
+
+			func demo<Box, const N: u32>() {
+				local f = plain;
+				_ = f::<i32>(1);
+				_ = Box::<i32>(2);
+				local x: i32 = 5;
+				_ = x::<u32>;
+				_ = N::<u32>;
+			}
+		"});
+		let diagnostics = case.diagnostics();
+		diagnostics.assert_codes(&[
+			DiagnosticCode::TypeArgumentsNotAllowed,
+			DiagnosticCode::StructUsedAsValue,
+			DiagnosticCode::TypeArgumentsNotAllowed,
+			DiagnosticCode::TypeArgumentsNotAllowed,
+		]);
+		diagnostics
+			.assert_error_saying("type arguments are not allowed on local `f`");
+		diagnostics.assert_error_saying(
+			"expected a value, found type parameter `Box`",
+		);
+		diagnostics
+			.assert_error_saying("type arguments are not allowed on local `x`");
+		diagnostics.assert_error_saying(
+			"type arguments are not allowed on constant parameter `N`",
 		);
 	}
 }

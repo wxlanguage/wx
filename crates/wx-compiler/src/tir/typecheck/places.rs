@@ -657,7 +657,7 @@ impl BodyBuilder<'_, '_> {
 			return None;
 		};
 		self.sema.resolutions.record(
-			Site::Value(SourceSpan::new(self.scope.file_id, member.span)),
+			Site::Name(SourceSpan::new(self.scope.file_id, member.span)),
 			Reference::Field { owner, field },
 		);
 		if !self

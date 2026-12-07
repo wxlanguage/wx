@@ -1,12 +1,12 @@
 //! Namespace name enumeration, shared by checking and tooling. The walk only
-//! discovers candidate keys; ordinary lookup selects their actual bindings.
+//! discovers candidate names; ordinary lookup selects their actual bindings.
 
 use smallvec::SmallVec;
 
 use super::decls::{
-	BindingKey, BindingLookup, DeclKind, Declarations, Namespace, Scope,
-	Visibility,
+	BindingLookup, DeclKind, Declarations, Namespace, Scope, Visibility,
 };
+use string_interner::symbol::SymbolU32;
 
 /// Caller-owned scratch, reusable across scopes. No namespace closures or
 /// lookup results are cached.
@@ -14,7 +14,7 @@ use super::decls::{
 pub(super) struct NameExplorer {
 	pending: SmallVec<[Namespace; 4]>,
 	visited: SmallVec<[Namespace; 4]>,
-	keys: Vec<BindingKey>,
+	names: Vec<SymbolU32>,
 }
 
 impl NameExplorer {
@@ -23,8 +23,8 @@ impl NameExplorer {
 		&'a mut self,
 		decls: &'a Declarations,
 		scope: Scope,
-		candidate: impl Fn(BindingKey, Option<DeclKind>) -> bool,
-	) -> impl Iterator<Item = (BindingKey, BindingLookup)> + 'a {
+		candidate: impl Fn(SymbolU32, Option<DeclKind>) -> bool,
+	) -> impl Iterator<Item = (SymbolU32, BindingLookup)> + 'a {
 		self.collect(
 			decls,
 			scope,
@@ -37,13 +37,13 @@ impl NameExplorer {
 			],
 			candidate,
 		);
-		self.keys.iter().copied().map(move |key| {
+		self.names.iter().copied().map(move |name| {
 			(
-				key,
+				name,
 				decls.namespaces.lookup_unqualified(
 					&decls.use_items,
 					scope,
-					key,
+					name,
 				),
 			)
 		})
@@ -55,17 +55,17 @@ impl NameExplorer {
 		decls: &'a Declarations,
 		accessor: Scope,
 		namespace: Namespace,
-		candidate: impl Fn(BindingKey, Option<DeclKind>) -> bool,
-	) -> impl Iterator<Item = (BindingKey, BindingLookup)> + 'a {
+		candidate: impl Fn(SymbolU32, Option<DeclKind>) -> bool,
+	) -> impl Iterator<Item = (SymbolU32, BindingLookup)> + 'a {
 		self.collect(decls, accessor, &[namespace], candidate);
-		self.keys.iter().copied().map(move |key| {
+		self.names.iter().copied().map(move |name| {
 			(
-				key,
+				name,
 				decls.namespaces.lookup(
 					&decls.use_items,
 					accessor,
 					namespace,
-					key,
+					name,
 				),
 			)
 		})
@@ -79,11 +79,11 @@ impl NameExplorer {
 		decls: &Declarations,
 		accessor: Scope,
 		roots: &[Namespace],
-		candidate: impl Fn(BindingKey, Option<DeclKind>) -> bool,
+		candidate: impl Fn(SymbolU32, Option<DeclKind>) -> bool,
 	) {
 		self.pending.clear();
 		self.visited.clear();
-		self.keys.clear();
+		self.names.clear();
 		self.pending.extend_from_slice(roots);
 		let namespaces = &decls.namespaces;
 		while let Some(namespace) = self.pending.pop() {
@@ -91,10 +91,10 @@ impl NameExplorer {
 				continue;
 			}
 			self.visited.push(namespace);
-			for (&key, binding) in &namespaces.symbols(namespace).bindings {
+			for (&name, binding) in &namespaces.symbols(namespace).bindings {
 				let kind = binding.target.loc().map(|loc| namespaces.kind(loc));
-				if candidate(key, kind) {
-					self.keys.push(key);
+				if candidate(name, kind) {
+					self.names.push(name);
 				}
 			}
 			if let Some(scope) = namespaces.as_scope(namespace) {
@@ -115,8 +115,8 @@ impl NameExplorer {
 				);
 			}
 		}
-		self.keys.sort_unstable();
-		self.keys.dedup();
+		self.names.sort_unstable();
+		self.names.dedup();
 	}
 }
 
@@ -125,7 +125,7 @@ mod tests {
 	use super::*;
 	use crate::ast::{Keyword, StringInterner};
 	use crate::testing::DiagnosticView;
-	use crate::tir::decls::{BindingTarget, Tier};
+	use crate::tir::decls::BindingTarget;
 	use crate::tir::resolutions::NameResolutions;
 
 	fn declarations(source: &str) -> (Declarations, StringInterner) {
@@ -177,10 +177,9 @@ mod tests {
 			 mod prelude_shadow { struct Add(); }",
 		);
 		let mut explorer = NameExplorer::default();
-		let trait_candidate = |key: BindingKey, kind| {
-			key.tier == Tier::Type && matches!(kind, Some(DeclKind::Trait(_)))
-		};
-		let extra = BindingKey::ty(strings.get("Extra").unwrap());
+		let trait_candidate =
+			|_, kind| matches!(kind, Some(DeclKind::Trait(_)));
+		let extra = strings.get("Extra").unwrap();
 		let lookup = explorer
 			.in_scope(
 				&decls,
@@ -212,8 +211,7 @@ mod tests {
 				trait_candidate,
 			)
 			.filter(|(key, _)| {
-				["Extra", "Renamed"]
-					.contains(&strings.resolve(key.symbol).unwrap())
+				["Extra", "Renamed"].contains(&strings.resolve(*key).unwrap())
 			})
 			.collect();
 		assert_eq!(aliases.len(), 2);
@@ -232,7 +230,7 @@ mod tests {
 			})
 			.collect();
 		assert_eq!(targets[0], targets[1]);
-		let add = BindingKey::ty(strings.get("Add").unwrap());
+		let add = strings.get("Add").unwrap();
 		let lookup = explorer
 			.in_scope(
 				&decls,
@@ -250,7 +248,7 @@ mod tests {
 	}
 
 	#[test]
-	fn candidate_deduplication_keeps_type_and_value_bindings_distinct() {
+	fn a_struct_is_one_candidate_where_it_is_declared_and_imported() {
 		let (decls, strings) = declarations(
 			"mod items { pub struct Token(); }
 			 use items::Token;",
@@ -259,37 +257,34 @@ mod tests {
 		let token = strings.get("Token").unwrap();
 		let mut explorer = NameExplorer::default();
 		let unqualified: Vec<_> = explorer
-			.in_scope(&decls, root, |key, _| key.symbol == token)
+			.in_scope(&decls, root, |name, _| name == token)
 			.collect();
 		let qualified: Vec<_> = explorer
 			.in_namespace(
 				&decls,
 				root,
 				module(&decls, &strings, "items").into(),
-				|key, _| key.symbol == token,
+				|name, _| name == token,
 			)
 			.collect();
-		for names in [unqualified, qualified] {
-			assert_eq!(
-				names.iter().map(|(key, _)| key.tier).collect::<Vec<_>>(),
-				[Tier::Type, Tier::Value],
-			);
-			let targets: Vec<_> = names
-				.into_iter()
-				.map(|(_, lookup)| {
-					let BindingLookup::Found {
-						target: BindingTarget::Accessible(loc),
-						reachable: true,
-						..
-					} = lookup
-					else {
-						panic!("both tiers should resolve to the struct")
-					};
-					loc
-				})
-				.collect();
-			assert_eq!(targets[0], targets[1]);
-		}
+		let targets: Vec<_> = [unqualified, qualified]
+			.into_iter()
+			.map(|names| {
+				let [(_, ref lookup)] = names[..] else {
+					panic!("the name should be one candidate")
+				};
+				let BindingLookup::Found {
+					target: BindingTarget::Accessible(loc),
+					reachable: true,
+					..
+				} = *lookup
+				else {
+					panic!("the name should resolve to the struct")
+				};
+				loc
+			})
+			.collect();
+		assert_eq!(targets[0], targets[1]);
 	}
 
 	#[test]
@@ -313,10 +308,7 @@ mod tests {
 				&decls,
 				root,
 				module(&decls, &strings, "facade").into(),
-				|key, kind| {
-					key.tier == Tier::Type
-						&& matches!(kind, Some(DeclKind::Trait(_)))
-				},
+				|_, kind| matches!(kind, Some(DeclKind::Trait(_))),
 			)
 			.map(|(key, lookup)| {
 				assert!(matches!(
@@ -326,7 +318,7 @@ mod tests {
 						..
 					}
 				));
-				strings.resolve(key.symbol).unwrap()
+				strings.resolve(key).unwrap()
 			})
 			.collect();
 		assert_eq!(names, ["Extra"]);
@@ -341,12 +333,9 @@ mod tests {
 				&decls,
 				root,
 				module(&decls, &strings, "hidden").into(),
-				|key, kind| {
-					key.tier == Tier::Type
-						&& matches!(kind, Some(DeclKind::Trait(_)))
-				},
+				|_, kind| matches!(kind, Some(DeclKind::Trait(_))),
 			)
-			.map(|(key, _)| strings.resolve(key.symbol).unwrap())
+			.map(|(key, _)| strings.resolve(key).unwrap())
 			.collect();
 		assert_eq!(names, ["Secret"]);
 		assert_eq!(explorer.visited.len(), 1);

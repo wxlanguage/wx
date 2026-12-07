@@ -817,9 +817,9 @@ fn an_enum_repr_is_formatted_as_a_struct_field() {
 }
 
 #[test]
-fn a_constant_parameter_and_arguments_keep_only_the_meaningful_const() {
+fn a_constant_parameter_and_arguments_format_without_const_on_arguments() {
 	let case = TestCase::new(
-		"func f<T: Add, const N: u32>(b: Buffer<u8, const N>) { g::<const 5, const SIZE, const _>(); }\n",
+		"func f<T: Add, const N: u32>(b: Buffer<u8, N>) { g::<5, SIZE, _>(); }\n",
 	);
 	let output = format(
 		&case.ast,
@@ -835,18 +835,18 @@ fn a_constant_parameter_and_arguments_keep_only_the_meaningful_const() {
 	assert_eq!(
 		output,
 		indoc! {"
-            func f<T: Add, const N: u32>(b: Buffer<u8, const N>) {
-                g::<5, const SIZE, _>();
+            func f<T: Add, const N: u32>(b: Buffer<u8, N>) {
+                g::<5, SIZE, _>();
             }
         "}
 	);
 }
 
 #[test]
-fn an_array_length_is_formatted_without_a_marker() {
+fn an_array_length_is_formatted_as_written() {
 	let case = TestCase::new(
-		"func f(a: heap::&[u8; const N]) { local b = [0; const T::SIZE]; \
-		 local c: heap::&[u8; const _] = [0; _]; }\n",
+		"func f(a: heap::&[u8; N]) { local b = [0; T::SIZE]; \
+		 local c: heap::&[u8; _] = [0; _]; }\n",
 	);
 	let output = format(
 		&case.ast,
@@ -873,7 +873,7 @@ fn an_array_length_is_formatted_without_a_marker() {
 #[test]
 fn a_bracketed_constant_path_is_formatted_as_written() {
 	let source = indoc! {"
-        func f(a: heap::&[u8; <T as Array>::SIZE], b: Buffer<const <A>::SIZE>) {
+        func f(a: heap::&[u8; <T as Array>::SIZE], b: Buffer<<A>::SIZE>) {
             local c = [0; <heap::&[u8; 4]>::SIZE];
         }
     "};

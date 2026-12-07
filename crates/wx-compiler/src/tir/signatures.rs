@@ -45,24 +45,23 @@ use super::clauses::{
 	report_not_a_trait_bound,
 };
 use super::decls::{
-	AliasIdx, AstEntry, AstNodeRef, BindingKey, BindingTarget, ConstIdx,
-	DeclKind, Declarations, Declared, EnumIdx, FunctionIdx, GlobalIdx,
-	InherentImplIdx, ItemLoc, ItemPath, MemberKind, MemberOwner, MemoryIdx,
-	PackageInstanceIdx, PackageParamIdx, Scope, SignatureQuery, StructIdx,
-	Tier, TraitIdx, TraitImplIdx, TypesetIdx,
+	AliasIdx, AstEntry, AstNodeRef, ConstIdx, DeclKind, Declarations, Declared,
+	EnumIdx, FunctionIdx, GlobalIdx, InherentImplIdx, ItemLoc, ItemPath,
+	MemberKind, MemberOwner, MemoryIdx, PackageInstanceIdx, PackageParamIdx,
+	Scope, SignatureQuery, StructIdx, TraitIdx, TraitImplIdx, TypesetIdx,
 };
 use super::impls::{ImplDispatch, ImplTarget};
 use super::imports::report_private_identifier;
 use super::intrinsics::Intrinsic;
 use super::literals::{parse_char_literal, unescape_string_literal};
 use super::members::{
-	ApplicableMember, ConstantTarget, MemberLookup, TraitMemberSelection,
-	TypeProjectionTarget, report_ambiguous_type_member,
+	ApplicableMember, ConstantTarget, MemberLookup, MemberMode,
+	TraitMemberSelection, TypeProjectionTarget, report_ambiguous_type_member,
 };
 use super::numbers::NumberStorage;
 use super::obligations::{BoundRequirements, TypeObligation};
 use super::operators::OperatorTraits;
-use super::paths::{PathResolver, collect_package_instances};
+use super::paths::{PathResolver, PathTarget, collect_package_instances};
 use super::resolutions::{NameResolutions, Reference, Route, Site};
 use super::satisfaction::{
 	TypeArgsNotAllowedOn, report_argument_kind, report_type_args_not_allowed,
@@ -365,18 +364,13 @@ impl Semantics {
 		&mut self,
 		accessor: Scope,
 		segments: &[ast::PathSegment],
-		final_tier: Tier,
 		target_pkg: PackageId,
 	) -> SmallVec<[TypeIndex; 4]> {
 		if self.package_frame(target_pkg) == GenericFrameIdx::ROOT {
 			return SmallVec::new();
 		}
-		let instances = collect_package_instances(
-			&self.decls,
-			accessor,
-			segments,
-			final_tier,
-		);
+		let instances =
+			collect_package_instances(&self.decls, accessor, segments);
 		self.compose_package_args(&instances, target_pkg)
 	}
 
@@ -459,7 +453,6 @@ impl Semantics {
 				file_id,
 				source.namespace,
 				&segments,
-				Tier::Value,
 			) else {
 				continue;
 			};
@@ -1254,9 +1247,8 @@ impl Semantics {
 				continue;
 			}
 			let name = self.decls.name(provider).inner;
-			let Some(MemberKind::AssociatedType(declaration)) = self
-				.decls
-				.declared_trait_member(call_trait, BindingKey::ty(name))
+			let Some(MemberKind::AssociatedType(declaration)) =
+				self.decls.declared_trait_member(call_trait, name)
 			else {
 				continue;
 			};
@@ -1427,9 +1419,8 @@ impl Semantics {
 		let value_symbol = strings
 			.get("Value")
 			.expect("interned by synthesize_global_impl during pre-scan");
-		let Some(MemberKind::AssociatedType(declared_value_index)) = self
-			.decls
-			.declared_trait_member(global_trait, BindingKey::ty(value_symbol))
+		let Some(MemberKind::AssociatedType(declared_value_index)) =
+			self.decls.declared_trait_member(global_trait, value_symbol)
 		else {
 			panic!("the core's `Global` trait must declare `type Value`")
 		};
@@ -1473,33 +1464,6 @@ impl Semantics {
 				});
 		}
 		SignatureLocation::Global(global_index)
-	}
-
-	/// A length named by a type's constant `member`, as its path `selected`
-	/// it (`None` once a failure is reported). A type's constant takes no
-	/// type arguments of its own.
-	fn type_constant_length(
-		&mut self,
-		strings: &StringInterner,
-		ast: &ast::AST,
-		scope: LexicalScope,
-		selected: Option<(ConstIdx, Vec<TypeIndex>)>,
-		member: &ast::PathSegment,
-	) -> TypeIndex {
-		let Some((constant, type_args)) = selected else {
-			return TypeIndex::ERROR;
-		};
-		if !member.type_args.is_empty() {
-			self.diagnostics.push(report_type_args_not_allowed(
-				strings,
-				&self.decls,
-				ast,
-				scope.file_id,
-				member,
-				TypeArgsNotAllowedOn::Declaration(DeclKind::Const(constant)),
-			));
-		}
-		self.types.intern_const_ref(constant, &type_args)
 	}
 
 	/// What a length names is not a constant: a `noun` called `name`.
@@ -1570,6 +1534,19 @@ impl Semantics {
 		}
 	}
 
+	/// Whether `ty` represents a compile-time constant (a literal value, a
+	/// reference to a constant/variant/associated constant, or a constant
+	/// generic parameter) rather than a type.
+	pub(super) fn is_constant_type(&self, ty: TypeIndex) -> bool {
+		matches!(
+			self.types.resolve(ty),
+			Type::Value { .. } | Type::ConstRef { .. }
+		) || self
+			.generic_frames
+			.const_param_type(&self.types, ty)
+			.is_some()
+	}
+
 	/// Resolves a bound's own path to the trait it names — shared between a
 	/// bare `Trait` bound and `WithBindings`'s left-hand `Trait` part.
 	/// `None` if the path failed to resolve to a real trait; already
@@ -1590,7 +1567,7 @@ impl Semantics {
 			&self.decls,
 			asts,
 		)
-		.resolve_definition(file_id, namespace, segments, Tier::Type)
+		.resolve_definition(file_id, namespace, segments)
 		.ok()?;
 		match loc.symbol_kind(&self.decls) {
 			DeclKind::Trait(trait_index) => Some(trait_index),
@@ -1616,7 +1593,12 @@ impl Semantics {
 					.last()
 					.expect("a path always has at least one segment");
 				self.diagnostics.push(report_not_a_trait_bound(
-					file_id, strings, last.ident, other,
+					&self.decls.namespaces,
+					file_id,
+					strings,
+					last.ident,
+					loc,
+					other,
 				));
 				None
 			}
@@ -1679,23 +1661,28 @@ fn report_const_param_as_type(
 		)
 }
 
-fn report_not_a_type(
+pub(super) fn report_not_a_type(
+	namespaces: &super::decls::Namespaces,
 	file_id: FileId,
 	strings: &StringInterner,
 	name: Spanned<SymbolU32>,
+	loc: ItemLoc,
 	kind: DeclKind,
 ) -> Diagnostic<FileId> {
 	let name_str = strings.resolve(name.inner).unwrap();
+	let noun = kind.noun();
 	Diagnostic::error()
 		.with_code(DiagnosticCode::NotAType.code())
-		.with_message(format!(
-			"expected type, found {} `{name_str}`",
-			kind.noun()
-		))
+		.with_message(format!("expected type, found {noun} `{name_str}`"))
 		.with_label(
 			SourceSpan::new(file_id, name.span)
 				.primary_label()
 				.with_message("not a type"),
+		)
+		.with_label(
+			loc.source_span(namespaces).secondary_label().with_message(
+				format!("`{name_str}` is the {noun} declared here"),
+			),
 		)
 }
 
@@ -2264,14 +2251,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 
 			let param_idx =
 				sema.decls.package_param_lists[target_pkg.as_usize()][slot];
-			let param_kind =
-				sema.generic_frames.param_kind(target_frame, slot as u32);
-			let tier = match param_kind {
-				ParamKind::Type => Tier::Type,
-				ParamKind::Const { .. } => Tier::Value,
-			};
 			sema.resolutions.record(
-				Site::new(tier, SourceSpan::new(file_id, binding.name.span)),
+				Site::Name(SourceSpan::new(file_id, binding.name.span)),
 				Reference::Item {
 					item: param_idx.loc(&sema.decls),
 					route: Route::Direct,
@@ -2535,15 +2516,10 @@ impl<'ast> SemanticsBuilder<'ast> {
 		sema: &mut Semantics,
 		scope: LexicalScope,
 		segments: &[ast::PathSegment],
-		final_tier: Tier,
 		reference: SourceSpan,
 	) -> Option<SmallVec<[PackageInstanceIdx; 4]>> {
-		let instances = collect_package_instances(
-			&sema.decls,
-			scope.namespace,
-			segments,
-			final_tier,
-		);
+		let instances =
+			collect_package_instances(&sema.decls, scope.namespace, segments);
 		for &inst in &instances {
 			let query = SignatureQuery::PackageInstance(inst);
 			match self.ensure_signature(
@@ -3176,7 +3152,6 @@ impl<'ast> SemanticsBuilder<'ast> {
 			sema,
 			scope,
 			segments,
-			Tier::Type,
 			SourceSpan::new(scope.file_id, ast::AST::path_span(segments)),
 		) else {
 			return TypeIndex::ERROR;
@@ -3711,7 +3686,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			let trait_decl = &sema.decls.traits[usize::from(memory_trait)];
 			let &member_index = trait_decl
 				.bindings
-				.get(&BindingKey::ty(size_symbol))
+				.get(&size_symbol)
 				.expect("the core's `Memory` trait must declare `Size`");
 			let MemberKind::AssociatedType(index) =
 				trait_decl.members[usize::from(member_index)].kind
@@ -3872,42 +3847,20 @@ impl<'ast> SemanticsBuilder<'ast> {
 						}
 					};
 
-				let mut bounds_resolved = Box::default();
-				// `type X: Ord = u32;` claims `u32: Ord`, proven here; `X`
-				// stays `u32` wherever it is named.
-				if let Some(bound) = *bounds
-					&& target != TypeIndex::ERROR
-				{
-					let scope = LexicalScope {
-						file_id,
-						namespace,
-						generic_frame: frame,
-					};
-					let (claimed, clauses) = self.resolve_subject_bounds(
+				sema.aliases[usize::from(type_alias_index)] =
+					Some(self.claimed_alias(
 						sema,
 						obligations,
-						scope,
-						Some(bound),
-						BoundSubject::Claim,
+						LexicalScope {
+							file_id,
+							namespace,
+							generic_frame: frame,
+						},
+						type_alias_index,
+						*name,
+						*bounds,
 						target,
-						name.inner,
-					);
-					sema.record_bounds_check(
-						obligations,
-						frame,
-						BoundRequirements::Claimed { frame, clauses },
-						SourceSpan::new(file_id, ast.bound_span(bound)),
-						GenericFrameOwner::TypeAlias(type_alias_index),
-					);
-					bounds_resolved = claimed;
-				}
-				sema.aliases[usize::from(type_alias_index)] =
-					Some(AliasSignature {
-						generic_params: frame,
-						bounds: bounds_resolved,
-						clauses: PublishedClauses::NONE,
-						value: Some(target),
-					});
+					));
 				SignatureLocation::Alias(type_alias_index)
 			}
 			AstNodeRef::Constant { const_index, item } => {
@@ -4625,6 +4578,53 @@ impl<'ast> SemanticsBuilder<'ast> {
 					*ty,
 				)
 			}
+			AstNodeRef::InherentImplAssocType {
+				alias_index,
+				item,
+				block_index,
+			} => {
+				let ast::ImplItem::AssocType {
+					name, bounds, ty, ..
+				} = ast.impl_item(item)
+				else {
+					unreachable!()
+				};
+				// See `InherentImplFunction`'s identical force.
+				let _ = self.ensure_signature(
+					sema,
+					QueryInfo {
+						query: SignatureQuery::InherentImpl(block_index),
+						requested_at: None,
+					},
+				);
+				let frame = sema.inherent_impls[usize::from(block_index)]
+					.as_ref()
+					.expect("inherent impl header is resolved")
+					.generic_params;
+				let scope = LexicalScope {
+					file_id,
+					namespace,
+					generic_frame: frame,
+				};
+				let target = self.resolve_type(
+					sema,
+					obligations,
+					scope,
+					ty,
+					InferPolicy::Reject(InferSignatureKind::TypeAlias),
+				);
+				sema.aliases[usize::from(alias_index)] =
+					Some(self.claimed_alias(
+						sema,
+						obligations,
+						scope,
+						alias_index,
+						name,
+						bounds,
+						target,
+					));
+				SignatureLocation::Alias(alias_index)
+			}
 			AstNodeRef::TraitImplBlock { item, block_index } => {
 				let item = &ast.item(item);
 				let ast::Item::TraitImpl {
@@ -4667,7 +4667,6 @@ impl<'ast> SemanticsBuilder<'ast> {
 								sema,
 								impl_scope,
 								trait_segments,
-								Tier::Type,
 								SourceSpan::new(
 									file_id,
 									trait_name.span(self.ast(file_id)),
@@ -5082,16 +5081,24 @@ impl<'ast> SemanticsBuilder<'ast> {
 	) -> TypeIndex {
 		match arg {
 			ast::GenericArgument::Type(ty) => {
-				match self.bare_const_param(sema, scope, ty) {
-					Some(param) => param,
-					None => self.resolve_type(
-						sema,
-						obligations,
-						scope,
-						ty,
-						infer_policy,
-					),
+				let resolved = self.resolve_type_expression_in(
+					sema,
+					obligations,
+					scope,
+					ty,
+					infer_policy,
+					MemberMode::TypeOrConst,
+				);
+				if resolved != TypeIndex::ERROR
+					&& !sema.is_constant_type(resolved)
+				{
+					obligations.push(TypeObligation::WellFormed {
+						frame: scope.generic_frame,
+						ty: resolved,
+						reference: self.type_site(scope.file_id, ty),
+					});
 				}
+				resolved
 			}
 			ast::GenericArgument::Const(constant) => self.constant_argument(
 				sema,
@@ -5104,7 +5111,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 	}
 
 	/// A written type argument as `resolve_type_expression` lowers a type.
-	fn resolve_type_argument_expression(
+	pub(super) fn resolve_type_argument_expression(
 		&mut self,
 		sema: &mut Semantics,
 		obligations: &mut Vec<TypeObligation>,
@@ -5113,18 +5120,14 @@ impl<'ast> SemanticsBuilder<'ast> {
 		infer_policy: InferPolicy,
 	) -> TypeIndex {
 		match arg {
-			ast::GenericArgument::Type(ty) => {
-				match self.bare_const_param(sema, scope, ty) {
-					Some(param) => param,
-					None => self.resolve_type_expression(
-						sema,
-						obligations,
-						scope,
-						ty,
-						infer_policy,
-					),
-				}
-			}
+			ast::GenericArgument::Type(ty) => self.resolve_type_expression_in(
+				sema,
+				obligations,
+				scope,
+				ty,
+				infer_policy,
+				MemberMode::TypeOrConst,
+			),
 			ast::GenericArgument::Const(constant) => self.constant_argument(
 				sema,
 				obligations,
@@ -5133,114 +5136,6 @@ impl<'ast> SemanticsBuilder<'ast> {
 				infer_policy,
 			),
 		}
-	}
-
-	/// A constant parameter written as a bare argument (`Buf<N>`): its
-	/// `Type::GenericParam`. The parser reads it as a type, but the checker knows
-	/// the name is a constant, so it needs no `const` as a named constant
-	/// does (`Buf<const SIZE>`). Also resolves a bare `package const` when no
-	/// type of that name is in scope. Whether its slot takes a constant is
-	/// checked with the other arguments (`Semantics::check_argument_kinds`).
-	fn bare_const_param(
-		&self,
-		sema: &mut Semantics,
-		scope: LexicalScope,
-		ty: ast::TypeId,
-	) -> Option<TypeIndex> {
-		let ast = self.ast(scope.file_id);
-		let ast::TypeExpression::Path(segments) = ast.ty(ty) else {
-			return None;
-		};
-		let segments = ast.list(segments);
-		if let [segment] = segments
-			&& segment.type_args.is_empty()
-			&& let Some((frame, index)) = sema
-				.generic_frames
-				.resolve(scope.generic_frame, segment.ident.inner)
-		{
-			let ParamKind::Const { .. } =
-				sema.generic_frames.param_kind(frame, index)
-			else {
-				return None;
-			};
-			sema.resolutions.record(
-				Site::Value(SourceSpan::new(scope.file_id, segment.ident.span)),
-				Reference::GenericParam { frame, index },
-			);
-			return Some(
-				sema.generic_frames.param_types(frame)[index as usize],
-			);
-		}
-		// Probe cleanly without emitting diagnostics: if a type with the same
-		// path is in scope, it wins as a type argument; otherwise a
-		// `package const` with no arguments can be written bare like `<const N>`.
-		let mut probe_diags = Vec::new();
-		let mut probe_res = NameResolutions::default();
-		let value_walk = PathResolver::new(
-			&mut probe_diags,
-			&mut probe_res,
-			self.strings,
-			&sema.decls,
-			self.asts,
-		)
-		.walk_path(
-			scope.file_id,
-			scope.namespace,
-			segments,
-			Tier::Value,
-		);
-		if !value_walk.is_complete(segments) {
-			return None;
-		}
-		let loc = value_walk.target.loc()?;
-		let DeclKind::PackageConst(param_index) = loc.symbol_kind(&sema.decls)
-		else {
-			return None;
-		};
-		let mut type_diags = Vec::new();
-		let mut type_res = NameResolutions::default();
-		let type_walk = PathResolver::new(
-			&mut type_diags,
-			&mut type_res,
-			self.strings,
-			&sema.decls,
-			self.asts,
-		)
-		.walk_path(
-			scope.file_id,
-			scope.namespace,
-			segments,
-			Tier::Type,
-		);
-		if type_walk.target.loc().is_some() {
-			return None;
-		}
-		let walk = PathResolver::new(
-			&mut sema.diagnostics,
-			&mut sema.resolutions,
-			self.strings,
-			&sema.decls,
-			self.asts,
-		)
-		.walk_path(
-			scope.file_id,
-			scope.namespace,
-			segments,
-			Tier::Value,
-		);
-		if let BindingTarget::Inaccessible(_) = walk.target {
-			let last = segments.last().unwrap().ident;
-			sema.diagnostics.push(report_private_identifier(
-				&sema.decls.namespaces,
-				self.strings,
-				last.inner,
-				SourceSpan::new(scope.file_id, last.span),
-				Some(loc),
-			));
-		}
-		let decl = &sema.decls.package_params[usize::from(param_index)];
-		let frame = sema.package_frame(decl.package);
-		Some(sema.generic_frames.param_types(frame)[decl.index as usize])
 	}
 
 	/// A written constant argument as a constant in a type: a literal is its
@@ -5378,20 +5273,16 @@ impl<'ast> SemanticsBuilder<'ast> {
 					site.primary_label().with_message("not an integer"),
 				),
 			ast::ConstArgument::Path(segments) => {
-				return self.constant_length(
+				return self.resolve_type_path_in(
 					sema,
 					obligations,
 					scope,
 					ast.list(segments),
-					site,
 					infer_policy,
+					MemberMode::ConstOnly,
 				);
 			}
 			ast::ConstArgument::Grouped { inner, segments } => {
-				let (member, prefix) = ast
-					.list(segments)
-					.split_last()
-					.expect("a path has a segment");
 				let root = self.resolve_type_expression(
 					sema,
 					obligations,
@@ -5399,212 +5290,30 @@ impl<'ast> SemanticsBuilder<'ast> {
 					inner,
 					infer_policy,
 				);
-				let receiver = self.resolve_type_member_path(
+				return self.resolve_type_member_path_in(
 					sema,
 					obligations,
 					scope,
 					root,
-					prefix,
+					ast.list(segments),
 					infer_policy,
-				);
-				let selected = self.select_type_constant(
-					sema,
-					obligations,
-					scope,
-					receiver,
-					member,
-				);
-				return sema.type_constant_length(
-					self.strings,
-					self.ast(scope.file_id),
-					scope,
-					selected,
-					member,
+					MemberMode::ConstOnly,
 				);
 			}
 			ast::ConstArgument::QualifiedPath { root, segments } => {
-				match ast.list(segments) {
-					[member] => {
-						let receiver = self.resolve_type_expression(
-							sema,
-							obligations,
-							scope,
-							ast.qualified_root(root).self_type,
-							infer_policy,
-						);
-						let selected = sema
-							.resolve_trait_bound_path(
-								self.strings,
-								self.asts,
-								scope.file_id,
-								scope.namespace,
-								ast.list(ast.qualified_root(root).trait_path),
-							)
-							.and_then(|required_trait| {
-								sema.select_qualified_constant(
-									self.strings,
-									obligations,
-									scope,
-									receiver,
-									required_trait,
-									member,
-								)
-							});
-						return sema.type_constant_length(
-							self.strings,
-							self.ast(scope.file_id),
-							scope,
-							selected,
-							member,
-						);
-					}
-					_ => Diagnostic::bug()
-						.with_code(DiagnosticCode::UnsupportedExpression.code())
-						.with_message(
-							"checking a path past a trait-qualified member is not \
-						 supported yet",
-						)
-						.with_label(site.primary_label()),
-				}
+				return self.resolve_qualified_type_path_in(
+					sema,
+					obligations,
+					scope,
+					ast.qualified_root(root),
+					ast.list(segments),
+					infer_policy,
+					MemberMode::ConstOnly,
+				);
 			}
 		};
 		sema.diagnostics.push(diagnostic);
 		TypeIndex::ERROR
-	}
-
-	/// A length named by a constant: the constant, whose value it means once
-	/// evaluated. One named through a type (`T::LEN`, `A::LEN`) is that
-	/// type's constant.
-	fn constant_length(
-		&mut self,
-		sema: &mut Semantics,
-		obligations: &mut Vec<TypeObligation>,
-		scope: LexicalScope,
-		segments: &[ast::PathSegment],
-		site: SourceSpan,
-		infer_policy: InferPolicy,
-	) -> TypeIndex {
-		let first = segments[0].ident.inner;
-		let param = sema.generic_frames.resolve(scope.generic_frame, first);
-		// A constant parameter is itself a constant in a type.
-		if let ([only], Some((frame, index))) = (segments, param)
-			&& let ParamKind::Const { .. } =
-				sema.generic_frames.param_kind(frame, index)
-		{
-			sema.resolutions.record(
-				Site::Value(SourceSpan::new(scope.file_id, only.ident.span)),
-				Reference::GenericParam { frame, index },
-			);
-			return sema.generic_frames.param_types(frame)[index as usize];
-		}
-		let through_type =
-			param.is_some() || first == Keyword::SelfPascal.symbol();
-		let walk = (!through_type).then(|| {
-			PathResolver::new(
-				&mut sema.diagnostics,
-				&mut sema.resolutions,
-				self.strings,
-				&sema.decls,
-				self.asts,
-			)
-			.walk_path(
-				scope.file_id,
-				scope.namespace,
-				segments,
-				Tier::Value,
-			)
-		});
-		let (target, instances) = match walk {
-			Some(walk) if walk.is_complete(segments) => {
-				let Some(instances) = self.ensure_package_instances(
-					sema,
-					scope,
-					segments,
-					Tier::Value,
-					site,
-				) else {
-					return TypeIndex::ERROR;
-				};
-				(walk.target, instances)
-			}
-			// Reported where the walk failed.
-			Some(walk) if walk.target.loc().is_none() => {
-				return TypeIndex::ERROR;
-			}
-			// A constant of a type: `T::SIZE`, `Self::SIZE`, `A::SIZE`.
-			_ => {
-				let (member, prefix) =
-					segments.split_last().expect("a path has a segment");
-				if prefix.is_empty() {
-					sema.report_length_not_constant(
-						self.strings,
-						"type",
-						member.ident.inner,
-						site,
-					);
-					return TypeIndex::ERROR;
-				}
-				let receiver = self.resolve_type_path(
-					sema,
-					obligations,
-					scope,
-					prefix,
-					infer_policy,
-				);
-				let selected = self.select_type_constant(
-					sema,
-					obligations,
-					scope,
-					receiver,
-					member,
-				);
-				return sema.type_constant_length(
-					self.strings,
-					self.ast(scope.file_id),
-					scope,
-					selected,
-					member,
-				);
-			}
-		};
-		let Some(key) = target.loc() else {
-			return TypeIndex::ERROR;
-		};
-		let name = segments.last().unwrap().ident;
-		if let BindingTarget::Inaccessible(_) = target {
-			sema.diagnostics.push(report_private_identifier(
-				&sema.decls.namespaces,
-				self.strings,
-				name.inner,
-				SourceSpan::new(scope.file_id, name.span),
-				Some(key),
-			));
-		}
-		let kind = key.symbol_kind(&sema.decls);
-		match kind {
-			DeclKind::PackageConst(param_index) => {
-				let decl = &sema.decls.package_params[usize::from(param_index)];
-				let (package, index) = (decl.package, decl.index);
-				let pkg_args = sema.compose_package_args(&instances, package);
-				pkg_args[index as usize]
-			}
-			DeclKind::Const(constant) | DeclKind::EnumVariant(constant) => {
-				let pkg_args = sema.compose_package_args(
-					&instances,
-					sema.decls.package_id(key),
-				);
-				sema.types.intern_const_ref(constant, &pkg_args)
-			}
-			_ => {
-				sema.report_length_not_constant(
-					self.strings,
-					kind.noun(),
-					name.inner,
-					site,
-				);
-				TypeIndex::ERROR
-			}
-		}
 	}
 
 	pub(super) fn resolve_type(
@@ -5654,6 +5363,54 @@ impl<'ast> SemanticsBuilder<'ast> {
 		ty
 	}
 
+	/// The signature of an alias written with its value, a free or an
+	/// inherent one, in `scope`. `type X: Ord = u32;` claims `u32: Ord`,
+	/// proven here; `X` stays `u32` wherever it is named.
+	#[allow(clippy::too_many_arguments)]
+	fn claimed_alias(
+		&mut self,
+		sema: &mut Semantics,
+		obligations: &mut Vec<TypeObligation>,
+		scope: LexicalScope,
+		alias: AliasIdx,
+		name: Spanned<SymbolU32>,
+		bounds: Option<ast::BoundId>,
+		target: TypeIndex,
+	) -> AliasSignature {
+		let frame = scope.generic_frame;
+		let mut claimed = Box::default();
+		if let Some(bound) = bounds
+			&& target != TypeIndex::ERROR
+		{
+			let clauses;
+			(claimed, clauses) = self.resolve_subject_bounds(
+				sema,
+				obligations,
+				scope,
+				Some(bound),
+				BoundSubject::Claim,
+				target,
+				name.inner,
+			);
+			sema.record_bounds_check(
+				obligations,
+				frame,
+				BoundRequirements::Claimed { frame, clauses },
+				SourceSpan::new(
+					scope.file_id,
+					self.ast(scope.file_id).bound_span(bound),
+				),
+				GenericFrameOwner::TypeAlias(alias),
+			);
+		}
+		AliasSignature {
+			generic_params: frame,
+			bounds: claimed,
+			clauses: PublishedClauses::NONE,
+			value: Some(target),
+		}
+	}
+
 	/// Resolve the value an impl supplies for an associated type: a written
 	/// member, or a memory's `Size` / a global's `Value`. Like `resolve_type`,
 	/// but the generic well-formedness check is replaced by the member's own
@@ -5677,10 +5434,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 			.trait_decl
 			.and_then(|trait_decl| {
 				let name = sema.decls.name(provider);
-				sema.decls.declared_trait_member(
-					trait_decl.inner,
-					BindingKey::ty(name.inner),
-				)
+				sema.decls
+					.declared_trait_member(trait_decl.inner, name.inner)
 			});
 		let Some(MemberKind::AssociatedType(declaration)) = declaration else {
 			return self.resolve_type(
@@ -5720,6 +5475,25 @@ impl<'ast> SemanticsBuilder<'ast> {
 		segments: &[ast::PathSegment],
 		infer_policy: InferPolicy,
 	) -> TypeIndex {
+		self.resolve_type_path_in(
+			sema,
+			obligations,
+			scope,
+			segments,
+			infer_policy,
+			MemberMode::TypeOnly,
+		)
+	}
+
+	fn resolve_type_path_in(
+		&mut self,
+		sema: &mut Semantics,
+		obligations: &mut Vec<TypeObligation>,
+		scope: LexicalScope,
+		segments: &[ast::PathSegment],
+		infer_policy: InferPolicy,
+		mode: MemberMode,
+	) -> TypeIndex {
 		// The first segment tries `GenericFrame` regardless of how many
 		// segments follow — `Self::Value`/`T::Size` never touch the
 		// scope.namespace graph at all for their own first hop, same as a
@@ -5729,22 +5503,39 @@ impl<'ast> SemanticsBuilder<'ast> {
 		// don't change what the name means: a parameter shadows an
 		// item of the same name with or without them, and takes none.
 		let first = &segments[0];
-		let site = Site::Type(SourceSpan::new(scope.file_id, first.ident.span));
+		let site = Site::Name(SourceSpan::new(scope.file_id, first.ident.span));
 		let (current, next) = if let Some((frame, index)) = sema
 			.generic_frames
 			.resolve(scope.generic_frame, first.ident.inner)
 		{
 			sema.resolutions
 				.record(site, Reference::GenericParam { frame, index });
-			if let ParamKind::Const { .. } =
-				sema.generic_frames.param_kind(frame, index)
-			{
-				sema.diagnostics.push(report_const_param_as_type(
-					scope.file_id,
-					self.strings,
-					first.ident,
-				));
-				return TypeIndex::ERROR;
+			match sema.generic_frames.param_kind(frame, index) {
+				ParamKind::Const { .. }
+					if !(mode.allows_const() && segments.len() == 1) =>
+				{
+					sema.diagnostics.push(report_const_param_as_type(
+						scope.file_id,
+						self.strings,
+						first.ident,
+					));
+					return TypeIndex::ERROR;
+				}
+				ParamKind::Type
+					if mode.requires_const() && segments.len() == 1 =>
+				{
+					sema.report_length_not_constant(
+						self.strings,
+						"type",
+						first.ident.inner,
+						SourceSpan::new(
+							scope.file_id,
+							ast::AST::path_span(segments),
+						),
+					);
+					return TypeIndex::ERROR;
+				}
+				_ => {}
 			}
 			if !first.type_args.is_empty() {
 				// Resolved only to report what is wrong inside them.
@@ -5757,6 +5548,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 						infer_policy,
 					);
 				}
+				let param_kind = sema.generic_frames.param_kind(frame, index);
 				sema.diagnostics.push(report_type_args_not_allowed(
 					self.strings,
 					&sema.decls,
@@ -5768,6 +5560,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 						name: &sema.generic_frames.params(frame)
 							[index as usize]
 							.name,
+						kind: param_kind,
 					},
 				));
 			}
@@ -5805,9 +5598,20 @@ impl<'ast> SemanticsBuilder<'ast> {
 				);
 				sema.diagnostics.push(diagnostic);
 			}
+			if mode.requires_const() && segments.len() == 1 {
+				sema.report_length_not_constant(
+					self.strings,
+					"type",
+					first.ident.inner,
+					SourceSpan::new(
+						scope.file_id,
+						ast::AST::path_span(segments),
+					),
+				);
+				return TypeIndex::ERROR;
+			}
 			(target, 1)
 		} else {
-			// TODO: this probably should be resolve_path instead of walk_path
 			let walk = PathResolver::new(
 				&mut sema.diagnostics,
 				&mut sema.resolutions,
@@ -5815,12 +5619,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				&sema.decls,
 				self.asts,
 			)
-			.walk_path(
-				scope.file_id,
-				scope.namespace,
-				segments,
-				Tier::Type,
-			);
+			.walk_path(scope.file_id, scope.namespace, segments);
 			let Some(loc) = walk.target.loc() else {
 				return TypeIndex::ERROR;
 			};
@@ -5829,13 +5628,12 @@ impl<'ast> SemanticsBuilder<'ast> {
 				sema,
 				scope,
 				&segments[..=stop],
-				Tier::Type,
 				SourceSpan::new(scope.file_id, ast::AST::path_span(segments)),
 			) else {
 				return TypeIndex::ERROR;
 			};
 			let stopped = &segments[stop];
-			if let BindingTarget::Inaccessible(_) = walk.target {
+			if let PathTarget::Inaccessible(_) = walk.target {
 				sema.diagnostics.push(report_private_identifier(
 					&sema.decls.namespaces,
 					self.strings,
@@ -5843,6 +5641,64 @@ impl<'ast> SemanticsBuilder<'ast> {
 					SourceSpan::new(scope.file_id, stopped.ident.span),
 					Some(loc),
 				));
+			}
+
+			if mode.allows_const() && walk.is_complete(segments) {
+				match loc.symbol_kind(&sema.decls) {
+					kind @ DeclKind::PackageConst(param_index) => {
+						if !stopped.type_args.is_empty() {
+							self.report_constant_type_args(
+								sema,
+								obligations,
+								scope,
+								stopped,
+								kind,
+								infer_policy,
+							);
+							return TypeIndex::ERROR;
+						}
+						let decl = &sema.decls.package_params
+							[usize::from(param_index)];
+						let (package, index) = (decl.package, decl.index);
+						let pkg_args =
+							sema.compose_package_args(&instances, package);
+						return pkg_args[index as usize];
+					}
+					kind @ (DeclKind::Const(constant)
+					| DeclKind::EnumVariant(constant)) => {
+						if !stopped.type_args.is_empty() {
+							self.report_constant_type_args(
+								sema,
+								obligations,
+								scope,
+								stopped,
+								kind,
+								infer_policy,
+							);
+							return TypeIndex::ERROR;
+						}
+						let pkg_args = sema.compose_package_args(
+							&instances,
+							sema.decls.package_id(loc),
+						);
+						return sema
+							.types
+							.intern_const_ref(constant, &pkg_args);
+					}
+					kind if mode.requires_const() => {
+						sema.report_length_not_constant(
+							self.strings,
+							kind.noun(),
+							stopped.ident.inner,
+							SourceSpan::new(
+								scope.file_id,
+								ast::AST::path_span(segments),
+							),
+						);
+						return TypeIndex::ERROR;
+					}
+					_ => {}
+				}
 			}
 
 			let resolved = self.resolve_named_type(
@@ -5861,13 +5717,91 @@ impl<'ast> SemanticsBuilder<'ast> {
 		// Whatever's left continues through impl dispatch or a
 		// bound instead of the scope.namespace graph — `members.rs`'s
 		// job, not this module's.
-		self.resolve_type_member_path(
+		self.resolve_type_member_path_in(
 			sema,
 			obligations,
 			scope,
 			current,
 			&segments[next..],
 			infer_policy,
+			mode,
+		)
+	}
+
+	/// `<SelfType as Trait>::segment[::...]` in a type, generic argument, or
+	/// array length: only the first segment is trait-qualified, and any later
+	/// segments continue through `resolve_type_member_path_in`.
+	#[allow(clippy::too_many_arguments)]
+	fn resolve_qualified_type_path_in(
+		&mut self,
+		sema: &mut Semantics,
+		obligations: &mut Vec<TypeObligation>,
+		scope: LexicalScope,
+		root: ast::QualifiedPathRoot,
+		segments: &[ast::PathSegment],
+		infer_policy: InferPolicy,
+		mode: MemberMode,
+	) -> TypeIndex {
+		let ast = self.ast(scope.file_id);
+		let base_ty = self.resolve_type_expression(
+			sema,
+			obligations,
+			scope,
+			root.self_type,
+			infer_policy,
+		);
+		if base_ty == TypeIndex::ERROR {
+			return TypeIndex::ERROR;
+		}
+		let Some(required_trait) = sema.resolve_trait_bound_path(
+			self.strings,
+			self.asts,
+			scope.file_id,
+			scope.namespace,
+			ast.list(root.trait_path),
+		) else {
+			return TypeIndex::ERROR;
+		};
+
+		let first = &segments[0];
+		let Ok(declaration) = sema.resolve_trait_qualified_type_member(
+			self.strings,
+			obligations,
+			scope.generic_frame,
+			base_ty,
+			required_trait,
+			first.ident,
+			scope.file_id,
+		) else {
+			return TypeIndex::ERROR;
+		};
+		let first_mode = if segments.len() == 1 {
+			mode
+		} else {
+			MemberMode::TypeOnly
+		};
+		let current = self.lower_trait_type_member(
+			sema,
+			obligations,
+			scope,
+			base_ty,
+			required_trait,
+			first,
+			declaration,
+			infer_policy,
+			first_mode,
+		);
+		if segments.len() == 1 {
+			return current;
+		}
+		self.resolve_type_member_path_in(
+			sema,
+			obligations,
+			scope,
+			current,
+			&segments[1..],
+			infer_policy,
+			mode,
 		)
 	}
 
@@ -6171,11 +6105,16 @@ impl<'ast> SemanticsBuilder<'ast> {
 			| DeclKind::PackageInstance(_)
 			| DeclKind::Import(_)
 			| DeclKind::Trait(_)
-			| DeclKind::TypeSet(_)) => {
+			| DeclKind::TypeSet(_)
+			| DeclKind::EnumVariant(_)
+			| DeclKind::Const(_)
+			| DeclKind::PackageConst(_)) => {
 				sema.diagnostics.push(report_not_a_type(
+					&sema.decls.namespaces,
 					scope.file_id,
 					self.strings,
 					stopped.ident,
+					loc,
 					kind,
 				));
 				TypeIndex::ERROR
@@ -6250,13 +6189,6 @@ impl<'ast> SemanticsBuilder<'ast> {
 					TypeIndex::ERROR
 				}
 			}
-			// Value-tier only — a `Tier::Type` walk
-			// can never stop on one of these.
-			DeclKind::EnumVariant(_)
-			| DeclKind::Const(_)
-			| DeclKind::PackageConst(_) => unreachable!(
-				"value-tier DefKind from a type-scope.namespace path walk"
-			),
 			// An associated type is a member: its row is never bound, so
 			// it is only ever reached through `resolve_type_member_path`'s
 			// own `MemberKind::AssociatedType`.
@@ -6375,6 +6307,25 @@ impl<'ast> SemanticsBuilder<'ast> {
 		type_expr: ast::TypeId,
 		infer_policy: InferPolicy,
 	) -> TypeIndex {
+		self.resolve_type_expression_in(
+			sema,
+			obligations,
+			scope,
+			type_expr,
+			infer_policy,
+			MemberMode::TypeOnly,
+		)
+	}
+
+	fn resolve_type_expression_in(
+		&mut self,
+		sema: &mut Semantics,
+		obligations: &mut Vec<TypeObligation>,
+		scope: LexicalScope,
+		type_expr: ast::TypeId,
+		infer_policy: InferPolicy,
+		mode: MemberMode,
+	) -> TypeIndex {
 		let ast = self.ast(scope.file_id);
 		match ast.ty(type_expr) {
 			// Reported by the parser.
@@ -6387,12 +6338,13 @@ impl<'ast> SemanticsBuilder<'ast> {
 			),
 			ast::TypeExpression::Never => TypeIndex::NEVER,
 			ast::TypeExpression::Path(segments) => {
-				let ty = self.resolve_type_path(
+				let ty = self.resolve_type_path_in(
 					sema,
 					obligations,
 					scope,
 					ast.list(segments),
 					infer_policy,
+					mode,
 				);
 				if !ty.is_const_kind() {
 					return ty;
@@ -6432,107 +6384,26 @@ impl<'ast> SemanticsBuilder<'ast> {
 					inner,
 					infer_policy,
 				);
-				self.resolve_type_member_path(
+				self.resolve_type_member_path_in(
 					sema,
 					obligations,
 					scope,
 					current,
 					ast.list(segments),
 					infer_policy,
+					mode,
 				)
 			}
-			ast::TypeExpression::QualifiedPath { root, segments } => {
-				let root = ast.qualified_root(root);
-				let segments = ast.list(segments);
-				let base_ty = self.resolve_type_expression(
+			ast::TypeExpression::QualifiedPath { root, segments } => self
+				.resolve_qualified_type_path_in(
 					sema,
 					obligations,
 					scope,
-					root.self_type,
+					ast.qualified_root(root),
+					ast.list(segments),
 					infer_policy,
-				);
-				if base_ty == TypeIndex::ERROR {
-					return TypeIndex::ERROR;
-				}
-				let Some(required_trait) = sema.resolve_trait_bound_path(
-					self.strings,
-					self.asts,
-					scope.file_id,
-					scope.namespace,
-					ast.list(root.trait_path),
-				) else {
-					return TypeIndex::ERROR;
-				};
-
-				// Only the first segment is ever trait-qualified — it pins
-				// down *which* trait provides that one name; everything
-				// after it is projected off whatever that named, same as
-				// `Grouped`/`Path`, through the ordinary
-				// `resolve_type_member_path`.
-				let first = &segments[0];
-				let Ok(declaration) = sema.resolve_trait_qualified_type_member(
-					self.strings,
-					obligations,
-					scope.generic_frame,
-					base_ty,
-					required_trait,
-					BindingKey::ty(first.ident.inner),
-					first.ident,
-					scope.file_id,
-				) else {
-					return TypeIndex::ERROR;
-				};
-				let current = match declaration {
-					MemberKind::AssociatedType(assoc_type_index) => {
-						if !first.type_args.is_empty() {
-							self.report_assoc_type_args(
-								sema,
-								obligations,
-								scope,
-								first,
-								assoc_type_index,
-								infer_policy,
-							);
-							return TypeIndex::ERROR;
-						}
-						sema.project_assoc_type(
-							base_ty,
-							TypeProjectionTarget {
-								trait_index: required_trait,
-								assoc_type_index,
-							},
-						)
-					}
-					// The declaration's own type over `base_ty`, whatever
-					// impl `base_ty` has.
-					MemberKind::Function(function)
-					| MemberKind::Method(function) => {
-						let mut type_args = self.member_function_type_args(
-							sema,
-							obligations,
-							scope,
-							function,
-							&[base_ty],
-							first,
-							infer_policy,
-						);
-						type_args.insert(0, base_ty);
-						sema.types.intern_function(function, &type_args)
-					}
-					MemberKind::Constant(_) => {
-						unreachable!("a constant is a value member")
-					}
-				};
-
-				self.resolve_type_member_path(
-					sema,
-					obligations,
-					scope,
-					current,
-					&segments[1..],
-					infer_policy,
-				)
-			}
+					mode,
+				),
 			ast::TypeExpression::Function { params, result, .. } => {
 				// One parameter type: a single one is itself, any other count
 				// is its tuple (`()` for none). Each is held by value.
@@ -6854,7 +6725,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		}
 	}
 
-	fn report_cyclic_type_alias(
+	pub(super) fn report_cyclic_type_alias(
 		&self,
 		sema: &Semantics,
 		query: SignatureQuery,
@@ -7130,13 +7001,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					sema.decls.namespaces.scope(namespace).package_id,
 				),
 			};
-			match self.ensure_package_instances(
-				sema,
-				scope,
-				segments,
-				Tier::Type,
-				span,
-			) {
+			match self.ensure_package_instances(sema, scope, segments, span) {
 				Some(instances) => {
 					let args = sema.compose_package_args(&instances, trait_pkg);
 					sema.types.push_list(&args)
@@ -7155,7 +7020,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		let mut occurrence_bindings = Vec::new();
 		for spanned_binding in ast.spanned(bindings) {
 			let binding = spanned_binding.inner;
-			let key = match binding.kind {
+			let is_const = match binding.kind {
 				ast::GenericBindingKind::ConstEquals(_)
 				| ast::GenericBindingKind::ConstTypeEquals(_, _) => {
 					sema.diagnostics.push(
@@ -7180,23 +7045,20 @@ impl<'ast> SemanticsBuilder<'ast> {
 					);
 					continue;
 				}
-				ast::GenericBindingKind::ConstType(_) => {
-					BindingKey::value(binding.name.inner)
-				}
+				ast::GenericBindingKind::ConstType(_) => true,
 				ast::GenericBindingKind::TypeEquals(_)
 				| ast::GenericBindingKind::TypeBound(_)
-				| ast::GenericBindingKind::TypeBoundEquals(_, _) => {
-					BindingKey::ty(binding.name.inner)
-				}
+				| ast::GenericBindingKind::TypeBoundEquals(_, _) => false,
 			};
-			let member = match self.binding_target(sema, trait_index, key, span)
-			{
+			let member = match self.binding_target(
+				sema,
+				trait_index,
+				binding.name.inner,
+				span,
+			) {
 				MemberLookup::Found(member) => {
 					sema.resolutions.record(
-						Site::new(
-							key.tier,
-							SourceSpan::new(file_id, binding.name.span),
-						),
+						Site::Name(SourceSpan::new(file_id, binding.name.span)),
 						Reference::Member(member.selected_kind(&sema.decls)),
 					);
 					Some(member)
@@ -7270,9 +7132,10 @@ impl<'ast> SemanticsBuilder<'ast> {
 				if binding.name.inner == Keyword::Error.symbol() {
 					continue;
 				}
-				let noun = match key.tier {
-					Tier::Type => "an associated type",
-					Tier::Value => "a constant",
+				let noun = if is_const {
+					"a constant"
+				} else {
+					"an associated type"
 				};
 				sema.diagnostics.push(report_not_a_binding_member(
 					file_id,
@@ -7469,17 +7332,16 @@ impl<'ast> SemanticsBuilder<'ast> {
 		&mut self,
 		sema: &mut Semantics,
 		trait_index: TraitIdx,
-		key: BindingKey,
+		name: SymbolU32,
 		reference: SourceSpan,
 	) -> MemberLookup {
 		let declared = |decls: &Declarations, trait_index| {
 			decls
-				.declared_trait_member(trait_index, key)
+				.declared_trait_member(trait_index, name)
 				.filter(|kind| {
 					matches!(
-						(key.tier, kind),
-						(Tier::Type, MemberKind::AssociatedType(_))
-							| (Tier::Value, MemberKind::Constant(_))
+						kind,
+						MemberKind::AssociatedType(_) | MemberKind::Constant(_)
 					)
 				})
 		};
@@ -7508,7 +7370,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			.filter(|clause| clause.subject == own_self)
 			.map(|clause| clause.trait_index)
 			.filter(|&supertrait| declared(&sema.decls, supertrait).is_some());
-		Semantics::select_declared_member(&sema.decls, supertraits, key)
+		Semantics::select_declared_member(&sema.decls, supertraits, name)
 	}
 }
 
@@ -7579,14 +7441,13 @@ pub(super) mod tests {
 				SOURCE.find(context).unwrap() + context.find(name).unwrap();
 			TextSpan::from(start as u32..(start + name.len()) as u32)
 		};
-		let at = |context: &str, name: &str| {
-			let site =
-				Site::Type(SourceSpan::new(file_id, span_of(context, name)));
-
-			case.sema.resolutions.get(site).unwrap_or_else(|| {
-				panic!("`{name}` in `{context}` is not recorded")
-			})
-		};
+		let at =
+			|context: &str, name: &str| {
+				let span = SourceSpan::new(file_id, span_of(context, name));
+				case.sema.resolutions.get(Site::Name(span)).unwrap_or_else(
+					|| panic!("`{name}` in `{context}` is not recorded"),
+				)
+			};
 		let declared = |referent: Reference| {
 			let Reference::Item {
 				item: loc,
@@ -7770,7 +7631,7 @@ pub(super) mod tests {
 
 		fn body<'c>(case: &'c TestCase, name: &str) -> &'c Body {
 			let (DeclKind::Const(index) | DeclKind::EnumVariant(index)) =
-				case.resolve(Tier::Value, name)
+				case.resolve(name)
 			else {
 				panic!("expected `{name}` to be a constant");
 			};
@@ -8088,7 +7949,7 @@ pub(super) mod tests {
 		/// A constant's evaluation state; `name` may be an enum variant.
 		fn state<'c>(case: &'c TestCase, name: &str) -> &'c ConstValueState {
 			let (DeclKind::Const(index) | DeclKind::EnumVariant(index)) =
-				case.resolve(Tier::Value, name)
+				case.resolve(name)
 			else {
 				panic!("expected `{name}` to be a constant");
 			};
@@ -9380,13 +9241,12 @@ pub(super) mod tests {
 		);
 		let reference = SourceSpan::new(file_id, TextSpan::from(0..1));
 		let name = builder.strings.get(name).unwrap();
-		let key = BindingKey::ty(name);
 		let MemberLookup::Found(member) = sema.resolve_applicable_member(
 			builder.strings,
 			AssumptionEnvIdx::ROOT,
 			sema.decls.namespaces.package_scope(sema.decls.root_package),
 			receiver,
-			key,
+			name,
 		) else {
 			panic!("expected one associated type");
 		};
@@ -9608,8 +9468,8 @@ pub(super) mod tests {
 		/// discarded — a path a test asks for is always expected to resolve
 		/// cleanly, so any diagnostic here would only ever be a bug in the
 		/// test, not something worth asserting on.
-		fn resolve(&self, tier: Tier, path: &str) -> DeclKind {
-			self.resolve_loc(tier, path).symbol_kind(&self.sema.decls)
+		fn resolve(&self, path: &str) -> DeclKind {
+			self.resolve_loc(path).symbol_kind(&self.sema.decls)
 		}
 
 		/// The paths of every row named `name`, any package's, as the
@@ -9643,7 +9503,7 @@ pub(super) mod tests {
 		}
 
 		/// The declaration [`Self::resolve`] finds, as its row.
-		fn resolve_loc(&self, tier: Tier, path: &str) -> ItemLoc {
+		fn resolve_loc(&self, path: &str) -> ItemLoc {
 			let root = self
 				.sema
 				.decls
@@ -9672,15 +9532,14 @@ pub(super) mod tests {
 				&self.sema.decls,
 				&[],
 			)
-			.resolve_path(file_id, root, &segments, tier);
+			.resolve_path(file_id, root, &segments);
 			target.loc().unwrap_or_else(|| {
 				panic!("expected `{path}` to resolve: {scratch:?}")
 			})
 		}
 
 		fn trait_index(&self, path: &str) -> TraitIdx {
-			let DeclKind::Trait(trait_index) = self.resolve(Tier::Type, path)
-			else {
+			let DeclKind::Trait(trait_index) = self.resolve(path) else {
 				panic!("expected `{path}` to be a trait");
 			};
 			trait_index
@@ -9704,9 +9563,7 @@ pub(super) mod tests {
 		}
 
 		fn typeset_index(&self, path: &str) -> TypesetIdx {
-			let DeclKind::TypeSet(typeset_index) =
-				self.resolve(Tier::Type, path)
-			else {
+			let DeclKind::TypeSet(typeset_index) = self.resolve(path) else {
 				panic!("expected `{path}` to be a typeset");
 			};
 			typeset_index
@@ -9763,10 +9620,8 @@ pub(super) mod tests {
 				.get(name)
 				.expect("already interned from source");
 			let trait_decl = &self.sema.decls.traits[usize::from(trait_index)];
-			let &member_index = trait_decl
-				.bindings
-				.get(&BindingKey::ty(symbol))
-				.unwrap_or_else(|| {
+			let &member_index =
+				trait_decl.bindings.get(&symbol).unwrap_or_else(|| {
 					panic!(
 						"expected `{trait_path}` to have an associated type `{name}`"
 					)
@@ -9794,10 +9649,8 @@ pub(super) mod tests {
 				.get(name)
 				.expect("already interned from source");
 			let trait_decl = &self.sema.decls.traits[usize::from(trait_index)];
-			let &member_index = trait_decl
-				.bindings
-				.get(&BindingKey::value(symbol))
-				.unwrap_or_else(|| {
+			let &member_index =
+				trait_decl.bindings.get(&symbol).unwrap_or_else(|| {
 					panic!(
 						"expected `{trait_path}` to have a function `{name}`"
 					)
@@ -9822,10 +9675,8 @@ pub(super) mod tests {
 				.get(name)
 				.expect("already interned from source");
 			let trait_decl = &self.sema.decls.traits[usize::from(trait_index)];
-			let &member_index = trait_decl
-				.bindings
-				.get(&BindingKey::value(symbol))
-				.unwrap_or_else(|| {
+			let &member_index =
+				trait_decl.bindings.get(&symbol).unwrap_or_else(|| {
 					panic!("expected `{trait_path}` to have a const `{name}`")
 				});
 			let member = &trait_decl.members[usize::from(member_index)];
@@ -9861,8 +9712,7 @@ pub(super) mod tests {
 			let symbol = self.strings.get(name).unwrap();
 			let definition =
 				&self.sema.decls.trait_impls[usize::from(impl_index)];
-			let &index =
-				definition.bindings.get(&BindingKey::value(symbol)).unwrap();
+			let &index = definition.bindings.get(&symbol).unwrap();
 			definition.members[usize::from(index)].kind
 		}
 
@@ -9914,10 +9764,8 @@ pub(super) mod tests {
 				.expect("already interned from source");
 			let impl_decl =
 				&self.sema.decls.inherent_impls[usize::from(impl_index)];
-			let &member_index = impl_decl
-				.bindings
-				.get(&BindingKey::value(symbol))
-				.unwrap_or_else(|| {
+			let &member_index =
+				impl_decl.bindings.get(&symbol).unwrap_or_else(|| {
 					panic!(
 						"expected `{struct_path}` to have a function `{name}`"
 					)
@@ -9943,10 +9791,8 @@ pub(super) mod tests {
 				.expect("already interned from source");
 			let impl_decl =
 				&self.sema.decls.inherent_impls[usize::from(impl_index)];
-			let &member_index = impl_decl
-				.bindings
-				.get(&BindingKey::value(symbol))
-				.unwrap_or_else(|| {
+			let &member_index =
+				impl_decl.bindings.get(&symbol).unwrap_or_else(|| {
 					panic!("expected `{struct_path}` to have a const `{name}`")
 				});
 			let member = &impl_decl.members[usize::from(member_index)];
@@ -9966,8 +9812,7 @@ pub(super) mod tests {
 		}
 
 		fn type_alias(&self, path: &str) -> &AliasSignature {
-			let DeclKind::TypeAlias(index) = self.resolve(Tier::Type, path)
-			else {
+			let DeclKind::TypeAlias(index) = self.resolve(path) else {
 				panic!("expected `{path}` to be a type alias");
 			};
 			self.sema.alias(index).expect("every alias is resolved")
@@ -9991,23 +9836,21 @@ pub(super) mod tests {
 		}
 
 		fn struct_index(&self, path: &str) -> StructIdx {
-			let DeclKind::Struct(struct_index) = self.resolve(Tier::Type, path)
-			else {
+			let DeclKind::Struct(struct_index) = self.resolve(path) else {
 				panic!("expected `{path}` to be a struct");
 			};
 			struct_index
 		}
 
 		fn enum_signature(&self, path: &str) -> &EnumSignature {
-			let DeclKind::Enum(enum_index) = self.resolve(Tier::Type, path)
-			else {
+			let DeclKind::Enum(enum_index) = self.resolve(path) else {
 				panic!("expected `{path}` to be an enum");
 			};
 			&self.sema.enums[usize::from(enum_index)]
 		}
 
 		fn constant_signature(&self, path: &str) -> &ConstantSignature {
-			let DeclKind::Const(index) = self.resolve(Tier::Value, path) else {
+			let DeclKind::Const(index) = self.resolve(path) else {
 				panic!("expected `{path}` to be a constant");
 			};
 			&self.sema.constants[usize::from(index)]
@@ -10084,8 +9927,7 @@ pub(super) mod tests {
 		}
 
 		fn function_signature(&self, path: &str) -> &FunctionSignature {
-			let DeclKind::Function(index) = self.resolve(Tier::Value, path)
-			else {
+			let DeclKind::Function(index) = self.resolve(path) else {
 				panic!("expected `{path}` to be a function");
 			};
 			&self.sema.functions[usize::from(index)]
@@ -11626,8 +11468,7 @@ pub(super) mod tests {
 		"#});
 		case.diagnostics().assert_none();
 		let implementation = |name| {
-			let DeclKind::Function(index) = case.resolve(Tier::Value, name)
-			else {
+			let DeclKind::Function(index) = case.resolve(name) else {
 				panic!("expected a function")
 			};
 			&case.sema.function_implementations[usize::from(index)]
@@ -11697,18 +11538,14 @@ pub(super) mod tests {
 			func f32_sqrt();
 		"});
 		case.diagnostics().assert_none();
-		let DeclKind::Function(trap) =
-			case.resolve(Tier::Value, "operations::trap")
-		else {
+		let DeclKind::Function(trap) = case.resolve("operations::trap") else {
 			panic!("expected the provided function")
 		};
 		assert!(matches!(
 			case.sema.function_implementations[usize::from(trap)],
 			FunctionImplementation::Intrinsic(Intrinsic::Trap)
 		));
-		let DeclKind::Function(ordinary) =
-			case.resolve(Tier::Value, "f32_sqrt")
-		else {
+		let DeclKind::Function(ordinary) = case.resolve("f32_sqrt") else {
 			panic!("expected the ordinary declaration")
 		};
 		assert!(matches!(
@@ -11724,14 +11561,10 @@ pub(super) mod tests {
 			package type Native;
 		"});
 		case.diagnostics().assert_no_errors();
-		let DeclKind::PackageConst(const_param) =
-			case.resolve(Tier::Value, "LIMIT")
-		else {
+		let DeclKind::PackageConst(const_param) = case.resolve("LIMIT") else {
 			panic!("LIMIT should resolve as a package constant")
 		};
-		let DeclKind::PackageType(type_param) =
-			case.resolve(Tier::Type, "Native")
-		else {
+		let DeclKind::PackageType(type_param) = case.resolve("Native") else {
 			panic!("Native should resolve as a package type")
 		};
 		let pkg_frame = case.sema.package_frame(case.sema.decls.root_package);
@@ -11810,7 +11643,7 @@ pub(super) mod tests {
 		assert_ne!(pkg_frame, GenericFrameIdx::ROOT);
 		assert_eq!(case.sema.generic_frames.params(pkg_frame).len(), 2);
 
-		let DeclKind::Struct(buf_idx) = case.resolve(Tier::Type, "Buf") else {
+		let DeclKind::Struct(buf_idx) = case.resolve("Buf") else {
 			panic!("expected Buf struct");
 		};
 		assert_eq!(
@@ -11818,8 +11651,7 @@ pub(super) mod tests {
 			pkg_frame
 		);
 
-		let DeclKind::Struct(wrap_idx) = case.resolve(Tier::Type, "Wrap")
-		else {
+		let DeclKind::Struct(wrap_idx) = case.resolve("Wrap") else {
 			panic!("expected Wrap struct");
 		};
 		let wrap_frame =
@@ -11918,8 +11750,7 @@ pub(super) mod tests {
 		]);
 		case.diagnostics().assert_no_errors();
 
-		let DeclKind::PackageInstance(inst) = case.resolve(Tier::Type, "dep")
-		else {
+		let DeclKind::PackageInstance(inst) = case.resolve("dep") else {
 			panic!("expected PackageInstance for dep");
 		};
 		let args = case
@@ -11927,8 +11758,7 @@ pub(super) mod tests {
 			.types
 			.list(case.sema.package_instance_args[usize::from(inst)]);
 		assert_eq!(args.len(), 4);
-		let DeclKind::Memory(heap_idx) = case.resolve(Tier::Type, "heap")
-		else {
+		let DeclKind::Memory(heap_idx) = case.resolve("heap") else {
 			panic!("expected heap memory");
 		};
 		assert!(matches!(
@@ -12161,8 +11991,7 @@ pub(super) mod tests {
 				("/app/main.wx", &source),
 			]);
 			case.diagnostics().assert_codes(expected);
-			let DeclKind::PackageInstance(instance) =
-				case.resolve(Tier::Type, "dep")
+			let DeclKind::PackageInstance(instance) = case.resolve("dep")
 			else {
 				panic!("expected a package instance");
 			};
@@ -12847,8 +12676,7 @@ pub(super) mod tests {
 			let case = TestCase::new(source);
 			let diagnostics = case.diagnostics();
 			diagnostics.assert_codes(&[DiagnosticCode::UndeclaredIdentifier]);
-			diagnostics
-				.assert_error_saying("cannot find type `x` in this scope");
+			diagnostics.assert_error_saying("cannot find `x` in this scope");
 		}
 	}
 
@@ -12975,9 +12803,7 @@ pub(super) mod tests {
 			"{:?}",
 			case.sema.diagnostics
 		);
-		let DeclKind::Enum(enum_index) =
-			case.resolve(Tier::Type, "colors::Color")
-		else {
+		let DeclKind::Enum(enum_index) = case.resolve("colors::Color") else {
 			panic!("expected Color to be an enum");
 		};
 		let signature = case.function_signature("f");
@@ -13055,7 +12881,7 @@ pub(super) mod tests {
 			);
 			assert_eq!(&source[name.range.clone()], "Color");
 			assert_eq!(name.message, "not allowed on enum `Color`");
-			let DeclKind::Enum(index) = case.resolve(Tier::Type, path) else {
+			let DeclKind::Enum(index) = case.resolve(path) else {
 				panic!("expected an enum");
 			};
 			let definition = &case.sema.decls.enums[usize::from(index)];
@@ -13233,15 +13059,12 @@ pub(super) mod tests {
 			enum Color(value: i32) { Red = 0, Green = 4 }
 		"});
 		case.diagnostics().assert_none();
-		let DeclKind::Enum(enum_index) = case.resolve(Tier::Type, "Color")
-		else {
+		let DeclKind::Enum(enum_index) = case.resolve("Color") else {
 			panic!("`Color` is an enum");
 		};
 		let color = case.sema.types.intern_enum(enum_index, &[]);
 		for path in ["Color::Red", "Color::Green"] {
-			let DeclKind::EnumVariant(const_index) =
-				case.resolve(Tier::Value, path)
-			else {
+			let DeclKind::EnumVariant(const_index) = case.resolve(path) else {
 				panic!("`{path}` is an enum variant");
 			};
 			let signature = &case.sema.constants[usize::from(const_index)];
@@ -13684,7 +13507,7 @@ pub(super) mod tests {
 			.expect("already interned from source");
 		let &member_index = impl_decl
 			.bindings
-			.get(&BindingKey::ty(item_symbol))
+			.get(&item_symbol)
 			.expect("impl provides `Item`");
 		let MemberKind::AssociatedType(assoc_type_index) =
 			impl_decl.members[usize::from(member_index)].kind
@@ -13740,7 +13563,7 @@ pub(super) mod tests {
 					let reference =
 						SourceSpan::new(file, TextSpan::from(at..at + 1));
 					let name = builder.strings.get(name).unwrap();
-					let key = BindingKey::new(Tier::Value, name);
+					let key = name;
 					let MemberLookup::Found(member) = sema
 						.resolve_applicable_member(
 							builder.strings,
@@ -13809,7 +13632,7 @@ pub(super) mod tests {
 					);
 					// The selected definition is what the written name means.
 					assert_eq!(
-						sema.resolutions.get(Site::Value(reference)),
+						sema.resolutions.get(Site::Name(reference)),
 						Some(Reference::Member(MemberKind::Function(actual)))
 					);
 				}
@@ -13823,7 +13646,7 @@ pub(super) mod tests {
 							.namespaces
 							.package_scope(sema.decls.root_package),
 						receiver,
-						BindingKey::ty(builder.strings.get("Extra").unwrap())
+						builder.strings.get("Extra").unwrap()
 					),
 					MemberLookup::NotFound
 				));
@@ -13854,7 +13677,7 @@ pub(super) mod tests {
 				);
 				assert_eq!(
 					sema.diagnostics.last().unwrap().message,
-					"`Extra` is not a value member of trait `Container`"
+					"`Extra` is not a member of trait `Container`"
 				);
 			},
 		);
@@ -13937,8 +13760,7 @@ pub(super) mod tests {
 			case.sema.diagnostics
 		);
 
-		let DeclKind::Memory(memory_index) = case.resolve(Tier::Type, "heap")
-		else {
+		let DeclKind::Memory(memory_index) = case.resolve("heap") else {
 			panic!("expected `heap` to be a memory");
 		};
 
@@ -13982,8 +13804,7 @@ pub(super) mod tests {
 			Some(DiagnosticCode::TraitBoundViolation.code())
 		);
 
-		let DeclKind::Memory(memory_index) = case.resolve(Tier::Type, "heap")
-		else {
+		let DeclKind::Memory(memory_index) = case.resolve("heap") else {
 			panic!("expected `heap` to be a memory");
 		};
 		let memory_decl = &case.sema.decls.memories[usize::from(memory_index)];
@@ -14012,9 +13833,7 @@ pub(super) mod tests {
 			case.sema.diagnostics
 		);
 
-		let DeclKind::Global(global_index) =
-			case.resolve(Tier::Value, "counter")
-		else {
+		let DeclKind::Global(global_index) = case.resolve("counter") else {
 			panic!("expected `counter` to be a global");
 		};
 
@@ -14053,9 +13872,7 @@ pub(super) mod tests {
 			case.sema.diagnostics
 		);
 
-		let DeclKind::Global(global_index) =
-			case.resolve(Tier::Value, "counter")
-		else {
+		let DeclKind::Global(global_index) = case.resolve("counter") else {
 			panic!("expected `counter` to be a global");
 		};
 		let global_mut_trait = case.trait_index("GlobalMut");
@@ -14087,9 +13904,7 @@ pub(super) mod tests {
 			Some(DiagnosticCode::MissingGlobalType.code())
 		);
 
-		let DeclKind::Global(global_index) =
-			case.resolve(Tier::Value, "counter")
-		else {
+		let DeclKind::Global(global_index) = case.resolve("counter") else {
 			panic!("expected `counter` to be a global");
 		};
 		let global_decl = &case.sema.decls.globals[usize::from(global_index)];
@@ -14118,8 +13933,7 @@ pub(super) mod tests {
 			"{:?}",
 			case.sema.diagnostics
 		);
-		let DeclKind::Memory(memory_index) =
-			case.resolve(Tier::Type, "host::shared")
+		let DeclKind::Memory(memory_index) = case.resolve("host::shared")
 		else {
 			panic!("expected `host::shared` to be a memory");
 		};
@@ -14368,8 +14182,7 @@ pub(super) mod tests {
 			"{:?}",
 			case.sema.diagnostics
 		);
-		let DeclKind::Global(global_index) =
-			case.resolve(Tier::Value, "host::counter")
+		let DeclKind::Global(global_index) = case.resolve("host::counter")
 		else {
 			panic!("expected `host::counter` to be a global");
 		};
@@ -14407,8 +14220,7 @@ pub(super) mod tests {
 			"{:?}",
 			case.sema.diagnostics
 		);
-		let DeclKind::Global(global_index) =
-			case.resolve(Tier::Value, "host::counter")
+		let DeclKind::Global(global_index) = case.resolve("host::counter")
 		else {
 			panic!("expected `host::counter` to be a global");
 		};
@@ -14435,8 +14247,7 @@ pub(super) mod tests {
 			"{:?}",
 			case.sema.diagnostics
 		);
-		let DeclKind::Function(function_index) =
-			case.resolve(Tier::Value, "host::log")
+		let DeclKind::Function(function_index) = case.resolve("host::log")
 		else {
 			panic!("expected `host::log` to be a function");
 		};
@@ -14461,12 +14272,10 @@ pub(super) mod tests {
 			"{:?}",
 			case.sema.diagnostics
 		);
-		let DeclKind::Function(function_index) = case.resolve(Tier::Value, "f")
-		else {
+		let DeclKind::Function(function_index) = case.resolve("f") else {
 			panic!("expected `f` to be a function");
 		};
-		let DeclKind::Memory(memory_index) = case.resolve(Tier::Type, "heap")
-		else {
+		let DeclKind::Memory(memory_index) = case.resolve("heap") else {
 			panic!("expected `heap` to be a memory");
 		};
 		let signature = &case.sema.functions[usize::from(function_index)];
@@ -14496,8 +14305,7 @@ pub(super) mod tests {
 		"});
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::PointerWithoutMemory]);
-		let DeclKind::Function(function_index) = case.resolve(Tier::Value, "f")
-		else {
+		let DeclKind::Function(function_index) = case.resolve("f") else {
 			panic!("expected `f` to be a function");
 		};
 		let signature = &case.sema.functions[usize::from(function_index)];
@@ -14550,12 +14358,10 @@ pub(super) mod tests {
 			"{:?}",
 			case.sema.diagnostics
 		);
-		let DeclKind::Function(function_index) = case.resolve(Tier::Value, "f")
-		else {
+		let DeclKind::Function(function_index) = case.resolve("f") else {
 			panic!("expected `f` to be a function");
 		};
-		let DeclKind::Memory(memory_index) = case.resolve(Tier::Type, "heap")
-		else {
+		let DeclKind::Memory(memory_index) = case.resolve("heap") else {
 			panic!("expected `heap` to be a memory");
 		};
 		let signature = &case.sema.functions[usize::from(function_index)];
@@ -14615,12 +14421,10 @@ pub(super) mod tests {
 			"{:?}",
 			case.sema.diagnostics
 		);
-		let DeclKind::Function(function_index) = case.resolve(Tier::Value, "f")
-		else {
+		let DeclKind::Function(function_index) = case.resolve("f") else {
 			panic!("expected `f` to be a function");
 		};
-		let DeclKind::Memory(heap2_index) = case.resolve(Tier::Type, "heap2")
-		else {
+		let DeclKind::Memory(heap2_index) = case.resolve("heap2") else {
 			panic!("expected `heap2` to be a memory");
 		};
 		let signature = &case.sema.functions[usize::from(function_index)];
@@ -15043,8 +14847,7 @@ pub(super) mod tests {
 		case.diagnostics().assert_none();
 		// `T::Item` means a pointer tagged with `U::Item`, which `U`'s equality
 		// makes `heap`, a memory.
-		let DeclKind::Memory(memory_index) = case.resolve(Tier::Type, "heap")
-		else {
+		let DeclKind::Memory(memory_index) = case.resolve("heap") else {
 			panic!("expected `heap` to be a memory");
 		};
 		let memory = case.sema.types.intern_memory(memory_index, &[]);
@@ -17336,8 +17139,7 @@ pub(super) mod tests {
 	fn pointer_metadata_uses_the_normalization_budget_and_cache() {
 		let mut case = TestCase::checked("memory heap: u32;");
 		case.diagnostics().assert_none();
-		let DeclKind::Memory(memory_index) = case.resolve(Tier::Type, "heap")
-		else {
+		let DeclKind::Memory(memory_index) = case.resolve("heap") else {
 			unreachable!()
 		};
 		let memory = case.sema.types.intern_memory(memory_index, &[]);
@@ -19967,8 +19769,7 @@ pub(super) mod tests {
 					assert!(
 						matches!(proof, TraitImplLookup::Concrete { impl_index, .. } if impl_index == TraitImplIdx::new(0))
 					);
-					let key =
-						BindingKey::ty(builder.strings.get("Output").unwrap());
+					let key = builder.strings.get("Output").unwrap();
 					let MemberLookup::Found(member) = sema
 						.resolve_applicable_member(
 							builder.strings,
@@ -20062,7 +19863,7 @@ pub(super) mod tests {
 							.namespaces
 							.package_scope(sema.decls.root_package),
 						ty,
-						BindingKey::ty(builder.strings.get("Output").unwrap())
+						builder.strings.get("Output").unwrap()
 					),
 					MemberLookup::Stuck(
 						crate::tir::solver::SolverError::Overflow
@@ -20079,7 +19880,7 @@ pub(super) mod tests {
 							.namespaces
 							.package_scope(sema.decls.root_package),
 						ty,
-						BindingKey::ty(builder.strings.get("Output").unwrap())
+						builder.strings.get("Output").unwrap()
 					),
 					MemberLookup::NotFound
 				));
@@ -20113,9 +19914,7 @@ pub(super) mod tests {
 					let signature = &sema.functions[index];
 					let frame = signature.generic_params;
 					let receiver = sema.types.list(signature.param_types)[0];
-					let key = BindingKey::value(
-						builder.strings.get("selected").unwrap(),
-					);
+					let key = builder.strings.get("selected").unwrap();
 					let MemberLookup::Found(member) = sema
 						.resolve_applicable_member(
 							builder.strings,
@@ -21248,8 +21047,7 @@ pub(super) mod tests {
 		for (external, path) in [("left", "left::f"), ("f", "right::f")] {
 			let export =
 				case.sema.exports[&case.strings.get(external).unwrap()];
-			let DeclKind::Function(index) = case.resolve(Tier::Value, path)
-			else {
+			let DeclKind::Function(index) = case.resolve(path) else {
 				panic!("expected a function");
 			};
 			assert_eq!(export, ExportedItem::Function(index));
@@ -21306,8 +21104,7 @@ pub(super) mod tests {
 			case.sema.diagnostics
 		);
 		assert_eq!(case.sema.exports.len(), 1);
-		let DeclKind::Function(index) = case.resolve(Tier::Value, "nested::f")
-		else {
+		let DeclKind::Function(index) = case.resolve("nested::f") else {
 			panic!("expected a function");
 		};
 		assert_eq!(
@@ -21349,16 +21146,13 @@ pub(super) mod tests {
         "});
 		case.diagnostics().assert_none();
 		assert_eq!(case.sema.exports.len(), 3);
-		let DeclKind::Function(function) =
-			case.resolve(Tier::Value, "inner::f")
-		else {
+		let DeclKind::Function(function) = case.resolve("inner::f") else {
 			panic!("expected a function");
 		};
-		let DeclKind::Memory(memory) = case.resolve(Tier::Value, "heap") else {
+		let DeclKind::Memory(memory) = case.resolve("heap") else {
 			panic!("expected a memory");
 		};
-		let DeclKind::Global(global) = case.resolve(Tier::Value, "counter")
-		else {
+		let DeclKind::Global(global) = case.resolve("counter") else {
 			panic!("expected a global");
 		};
 		assert_eq!(
@@ -21424,9 +21218,7 @@ pub(super) mod tests {
 				.namespaces
 				.symbols(case.sema.decls.namespaces.package_scope(dep).into())
 				.bindings
-				.contains_key(&BindingKey::value(
-					case.strings.get("run").unwrap()
-				))
+				.contains_key(&case.strings.get("run").unwrap())
 		);
 	}
 
@@ -21452,7 +21244,7 @@ pub(super) mod tests {
 	}
 
 	#[test]
-	fn export_names_resolve_only_in_the_value_namespace() {
+	fn export_rejects_non_exportable_declarations() {
 		let case = TestCase::new(
 			r#"
             struct S();
@@ -21460,29 +21252,42 @@ pub(super) mod tests {
             type Alias = S;
             enum E(value: i32) { A = 0 }
             mod inner {}
-            export { T, Alias, i32, inner }
+            export { S, T, Alias, E, i32, inner }
         "#,
 		);
-		// `S` and `E` are not here: a struct's name and an enum's are values
-		// too (a constructor, a pattern over the repr), so exporting one is
-		// `CannotExportItem` instead.
 		assert_eq!(
 			case.sema.diagnostics.len(),
-			4,
+			6,
 			"{:?}",
 			case.sema.diagnostics
 		);
 		for diagnostic in &*case.sema.diagnostics {
 			assert_eq!(
 				diagnostic.code.as_deref(),
-				Some(DiagnosticCode::UndeclaredIdentifier.code())
-			);
-			assert!(
-				diagnostic.message.contains("value"),
-				"{}",
-				diagnostic.message
+				Some(DiagnosticCode::CannotExportItem.code())
 			);
 		}
+	}
+
+	#[test]
+	fn type_and_bound_positions_report_wrong_kind_for_constants() {
+		let case = TestCase::new(indoc! {"
+			const u8: i32 = 1;
+			func f() -> u8 { loop {} }
+		"});
+		let diagnostics = case.diagnostics();
+		diagnostics.assert_codes(&[DiagnosticCode::NotAType]);
+		diagnostics.assert_error_saying("expected type, found constant `u8`");
+		diagnostics.assert_error_labeled("`u8` is the constant declared here");
+
+		let case = TestCase::new(indoc! {"
+			const T: i32 = 1;
+			func f<A: T>() {}
+		"});
+		let diagnostics = case.diagnostics();
+		diagnostics.assert_codes(&[DiagnosticCode::NotATraitBound]);
+		diagnostics.assert_error_saying("expected trait, found constant `T`");
+		diagnostics.assert_error_labeled("`T` is the constant declared here");
 	}
 
 	#[test]
@@ -21499,13 +21304,11 @@ pub(super) mod tests {
 			DiagnosticCode::TypeArgumentCountMismatch,
 			DiagnosticCode::TypeArgumentsNotAllowed,
 		]);
-		let DeclKind::Global(counter) = case.resolve(Tier::Value, "counter")
-		else {
+		let DeclKind::Global(counter) = case.resolve("counter") else {
 			panic!("expected `counter` to be a global");
 		};
 		let function = |path| {
-			let DeclKind::Function(index) = case.resolve(Tier::Value, path)
-			else {
+			let DeclKind::Function(index) = case.resolve(path) else {
 				panic!("expected `{path}` to be a function");
 			};
 			index
@@ -21910,8 +21713,8 @@ pub(super) mod tests {
 			func f() {}
 		"});
 		let sema = &case.sema;
-		let point = case.resolve_loc(Tier::Type, "Point");
-		let u8_alias = case.resolve_loc(Tier::Type, "u8");
+		let point = case.resolve_loc("Point");
+		let u8_alias = case.resolve_loc("u8");
 		assert_eq!(
 			case.root_inherent_impls()
 				.map(|index| sema.inherent_impl_target(index))
@@ -21925,16 +21728,13 @@ pub(super) mod tests {
 			.map(|index| sema.trait_impl_target(index))
 			.collect();
 		assert_eq!(marker_targets, [Some(point), Some(u8_alias)]);
-		let DeclKind::Function(f) = case.resolve(Tier::Value, "f") else {
+		let DeclKind::Function(f) = case.resolve("f") else {
 			panic!("expected `f` to be a function");
 		};
 		let call = sema.decls.functions[usize::from(f)]
 			.function_impls
 			.call_impl_index;
-		assert_eq!(
-			sema.trait_impl_target(call),
-			Some(case.resolve_loc(Tier::Value, "f"))
-		);
+		assert_eq!(sema.trait_impl_target(call), Some(case.resolve_loc("f")));
 	}
 
 	/// An impl whose written target names nothing has no declaration;
@@ -22133,7 +21933,7 @@ pub(super) mod tests {
 					.resolutions
 					.iter()
 					.find(
-						|(site, _)| matches!(site, Site::Type(site) if site.span == span),
+						|(site, _)| matches!(site, Site::Name(site) if site.span == span),
 					)
 					.map(|(_, reference)| reference)
 			})

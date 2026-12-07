@@ -704,17 +704,6 @@ impl Semantics {
 		}
 	}
 
-	/// The value of an untyped constant (`const X: const_int`), memoized and
-	/// read on the solver's stack as any constant's is. `Err` as
-	/// `const_value`'s.
-	pub(super) fn exact_value(
-		&mut self,
-		strings: &StringInterner,
-		const_index: ConstIdx,
-	) -> Result<i128, Unevaluable> {
-		self.exact_instance_value(strings, Instance::of(const_index))
-	}
-
 	pub(super) fn exact_instance_value(
 		&mut self,
 		strings: &StringInterner,
@@ -3266,7 +3255,7 @@ mod tests {
 	use crate::diagnostics::DiagnosticCode;
 	use crate::diagnostics::TextOffset;
 	use crate::testing::DiagnosticView;
-	use crate::tir::decls::{DeclKind, Tier};
+	use crate::tir::decls::DeclKind;
 	use crate::tir::paths::PathResolver;
 	use crate::tir::resolutions::NameResolutions;
 	use crate::vfs::{self, Files};
@@ -3339,9 +3328,8 @@ mod tests {
 			DiagnosticView::new("eval", &self.sema.diagnostics, &self.files)
 		}
 
-		/// What a root-level `name` resolves to in `tier`, by real path
-		/// resolution.
-		fn resolve(&self, tier: Tier, name: &str) -> DeclKind {
+		/// What a root-level `name` resolves to, by real path resolution.
+		fn resolve(&self, name: &str) -> DeclKind {
 			let root = self
 				.sema
 				.decls
@@ -3361,14 +3349,14 @@ mod tests {
 				&self.sema.decls,
 				&[],
 			)
-			.resolve_path(file_id, root, &[segment], tier)
+			.resolve_path(file_id, root, &[segment])
 			.loc()
 			.unwrap_or_else(|| panic!("expected `{name}` to resolve"))
 			.symbol_kind(&self.sema.decls)
 		}
 
 		fn state(&self, name: &str) -> &ConstValueState {
-			let DeclKind::Const(index) = self.resolve(Tier::Value, name) else {
+			let DeclKind::Const(index) = self.resolve(name) else {
 				panic!("expected `{name}` to be a constant");
 			};
 			&self.sema.solver.const_values[usize::from(index)]
@@ -3384,8 +3372,7 @@ mod tests {
 		}
 
 		fn memory(&self, name: &str) -> MemoryInstance {
-			let DeclKind::Memory(index) = self.resolve(Tier::Value, name)
-			else {
+			let DeclKind::Memory(index) = self.resolve(name) else {
 				panic!("expected `{name}` to be a memory");
 			};
 			MemoryInstance::of(index)
@@ -3868,7 +3855,7 @@ mod tests {
 		);
 		assert_eq!(case.value("Z"), [ConstScalar::f32(-0.0)]);
 		// The numeric value must not depend on retaining the original source.
-		let DeclKind::Const(index) = case.resolve(Tier::Value, "F") else {
+		let DeclKind::Const(index) = case.resolve("F") else {
 			unreachable!()
 		};
 		let file = case

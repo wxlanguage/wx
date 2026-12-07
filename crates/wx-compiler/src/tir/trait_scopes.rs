@@ -2,7 +2,7 @@
 
 use super::decls::{
 	BindingLookup, BindingTarget, DeclKind, Declarations, NamespaceIdx, Scope,
-	Tier, TraitIdx,
+	TraitIdx,
 };
 use super::names::NameExplorer;
 
@@ -29,11 +29,9 @@ impl TraitScopes {
 		for namespace in decls.namespaces.indices() {
 			traits.clear();
 			if let Some(scope) = decls.namespaces.as_scope(namespace) {
-				for (_, lookup) in
-					explorer.in_scope(decls, scope, |key, kind| {
-						key.tier == Tier::Type
-							&& matches!(kind, Some(DeclKind::Trait(_)))
-					}) {
+				for (_, lookup) in explorer.in_scope(decls, scope, |_, kind| {
+					matches!(kind, Some(DeclKind::Trait(_)))
+				}) {
 					if let BindingLookup::Found {
 						target: BindingTarget::Accessible(loc),
 						reachable: true,

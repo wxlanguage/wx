@@ -41,8 +41,8 @@ pub use self::decls::{
 	AliasIdx, ConstIdx, DeclKind, Declared, EnumIdx, FieldIdx, FieldOwner,
 	FunctionIdx, GlobalIdx, InherentImplIdx, ItemLoc, ItemPath, MemberKind,
 	MemberOwner, MemoryIdx, NameUse, NamespaceIdx, NamespaceOwner, Scope,
-	StructIdx, Tier, TraitIdx, TraitImplIdx, TypeRole, TypesetIdx,
-	UseItemIndex, Visibility,
+	StructIdx, TraitIdx, TraitImplIdx, TypeRole, TypesetIdx, UseItemIndex,
+	Visibility,
 };
 pub use self::eval::{AllocIdx, ConstScalar, Val};
 pub use self::format::{BoundFormatter, DefinitionFormatter, TypeFormatter};

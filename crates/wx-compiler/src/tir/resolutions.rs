@@ -23,24 +23,23 @@
 //! Identities are local to one compilation; locals and labels need their body
 //! owner, and fields need their struct because their indices are owner-relative.
 //!
-//! A written name can mean two things at one span: a `use` leaf names a type
-//! and a value, and a shorthand argument (`f({ x })`, `S({ x })`) is a label
-//! and the value it supplies. A `Site` says which role an entry is for,
-//! so each meaning has an entry of its own: `Type` and `Value` are the
-//! namespace tiers a name is looked up in, `Label` is a name that is not
-//! looked up at all.
+//! A written name can mean two things at one span: a shorthand argument
+//! (`f({ x })`, `S({ x })`) is a label and the value it supplies. A `Site`
+//! says which role an entry is for, so each meaning has an entry of its own:
+//! `Name` is any looked-up name, and `Label` is a name that is not looked up
+//! at all.
 
 use super::body::{BodyOwner, LocalIdx, ParamIdx, TargetIdx};
 use super::decls::Declared;
 use super::decls::{
-	BindingLookup, DeclKind, FieldIdx, FieldOwner, FunctionIdx,
-	InherentImplIdx, ItemLoc, MemberKind, NameUse, Scope, Tier, TraitIdx,
-	TraitImplIdx, UseItemIndex,
+	AliasIdx, BindingLookup, DeclKind, FieldIdx, FieldOwner, FunctionIdx,
+	InherentImplIdx, ItemLoc, MemberKind, NameUse, Scope, TraitIdx,
+	TraitImplIdx, TypeRole, UseItemIndex,
 };
 use super::members::MemberLookup;
 use super::names::NameExplorer;
 use super::signatures::Semantics;
-use super::types::{GenericFrameIdx, GenericFrameOwner, ImplKind};
+use super::types::{GenericFrameIdx, GenericFrameOwner, ImplKind, Type};
 use crate::ast::Keyword;
 use crate::diagnostics::{SourceSpan, TextOffset};
 use crate::vfs::FileId;
@@ -52,10 +51,8 @@ use string_interner::symbol::SymbolU32;
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug))]
 pub enum Site {
-	/// Looked up among types.
-	Type(SourceSpan),
-	/// Looked up among values.
-	Value(SourceSpan),
+	/// Looked up by name.
+	Name(SourceSpan),
 	/// What picks out a declaration by where it is written: a named
 	/// argument's parameter or field, a `break`'s label, the `break` or
 	/// `continue` keyword itself, or by what a manifest declares: a package
@@ -64,25 +61,16 @@ pub enum Site {
 }
 
 impl Site {
-	/// The site of a name looked up in `tier`.
-	pub(super) fn new(tier: Tier, span: SourceSpan) -> Self {
-		match tier {
-			Tier::Type => Site::Type(span),
-			Tier::Value => Site::Value(span),
-		}
-	}
-
 	pub fn span(self) -> SourceSpan {
 		match self {
-			Site::Type(span) | Site::Value(span) | Site::Label(span) => span,
+			Site::Name(span) | Site::Label(span) => span,
 		}
 	}
 
 	fn role(self) -> u8 {
 		match self {
-			Site::Type(_) => 0,
-			Site::Value(_) => 1,
-			Site::Label(_) => 2,
+			Site::Name(_) => 0,
+			Site::Label(_) => 1,
 		}
 	}
 }
@@ -300,6 +288,41 @@ impl Semantics {
 		loc.symbol_kind(&self.decls)
 	}
 
+	/// The struct or enum whose fields `definition` names — directly, through
+	/// `Self` in an impl, or through a free or associated type alias.
+	pub fn field_owner_of(&self, definition: Definition) -> Option<FieldOwner> {
+		let target = match definition {
+			Definition::Item(loc) => match self.declaration_kind(loc) {
+				DeclKind::Struct(index) => {
+					return Some(FieldOwner::Struct(index));
+				}
+				DeclKind::Enum(index) => return Some(FieldOwner::Enum(index)),
+				DeclKind::TypeAlias(index) => self.alias(index)?.value?,
+				_ => return None,
+			},
+			Definition::Member(MemberKind::AssociatedType(index)) => {
+				self.alias(index)?.value?
+			}
+			Definition::InherentImplTarget(index) => {
+				self.inherent_impls[usize::from(index)]
+					.as_ref()?
+					.target
+					.inner
+			}
+			Definition::TraitImplTarget(index) => {
+				self.trait_impls[usize::from(index)].as_ref()?.target.inner
+			}
+			_ => return None,
+		};
+		match *self.types.resolve(target) {
+			Type::Struct { struct_index, .. } => {
+				Some(FieldOwner::Struct(struct_index))
+			}
+			Type::Enum { enum_index, .. } => Some(FieldOwner::Enum(enum_index)),
+			_ => None,
+		}
+	}
+
 	/// Where `definition` is declared: the declaring name's span, or `None`
 	/// when the target has no written name.
 	pub fn definition_span(
@@ -503,7 +526,8 @@ impl Semantics {
 	/// local (`is_local`), of their name takes first. A trait, in a bound or
 	/// an impl, is looked up among the items alone, so no parameter is one
 	/// or hides one. A value also lists the namespaces a path can start
-	/// with, from the type tier, where no local hides them.
+	/// with, where no local hides them (a multi-segment path does not resolve
+	/// locals).
 	fn scope_names(
 		&self,
 		namespace: Scope,
@@ -553,34 +577,101 @@ impl Semantics {
 				found.push((self_name, definition));
 			}
 		}
-		// A local hides a value, and a type parameter a type, a value path's
-		// prefix included.
-		let hidden = |tier: Tier, name: SymbolU32| match (used_as, tier) {
-			(NameUse::Value, Tier::Value) => is_local(name),
-			(NameUse::Value | NameUse::Type | NameUse::Pattern, Tier::Type) => {
+		// A local hides a bare value of the same name, not a namespace that
+		// starts a qualified path (`ptr::slice_from_parts`); a generic
+		// parameter hides any module item of the same name.
+		let hidden = |name: SymbolU32, kind: DeclKind| match used_as {
+			NameUse::Value => {
+				(is_local(name)
+					&& kind.type_role() != Some(TypeRole::Namespace))
+					|| self.generic_frames.resolve(frame, name).is_some()
+			}
+			NameUse::Type | NameUse::Pattern | NameUse::Constant => {
 				self.generic_frames.resolve(frame, name).is_some()
 			}
 			_ => false,
 		};
+		let listed = |name: SymbolU32, kind: DeclKind| {
+			self.listed_as(namespace, used_as, kind) && !hidden(name, kind)
+		};
 		let mut explorer = NameExplorer::default();
-		for &tier in used_as.listed_tiers() {
-			for (key, lookup) in
-				explorer.in_scope(&self.decls, namespace, |key, kind| {
-					key.tier == tier
-						&& !hidden(tier, key.symbol)
-						&& kind.is_some_and(|kind| used_as.admits(tier, kind))
-				}) {
-				if let BindingLookup::Found {
-					target, reachable, ..
-				} = lookup
-					&& let Some(loc) = target.loc()
-					&& used_as.admits(tier, self.declaration_kind(loc))
-					&& reachable
-				{
-					found.push((key.symbol, Definition::Item(loc)));
-				}
+		for (name, lookup) in
+			explorer.in_scope(&self.decls, namespace, |name, kind| {
+				kind.is_some_and(|kind| listed(name, kind))
+			}) {
+			if let BindingLookup::Found {
+				target, reachable, ..
+			} = lookup
+				&& let Some(loc) = target.loc()
+				&& listed(name, self.declaration_kind(loc))
+				&& reachable
+			{
+				found.push((name, Definition::Item(loc)));
 			}
 		}
+	}
+
+	/// Whether an alias `index` resolves to a constructible struct or an enum
+	/// accessible from `accessor`, so completion offers it in value or pattern
+	/// positions (`FP(1)`, `S::P(1)`, `FC::Ok`, `local S::P(x) = p`).
+	pub(super) fn alias_is_value_head(
+		&self,
+		accessor: Scope,
+		index: AliasIdx,
+	) -> bool {
+		let Some(target) = self.alias(index).and_then(|alias| alias.value)
+		else {
+			return false;
+		};
+		match *self.types.resolve(target) {
+			Type::Struct { struct_index, .. } => {
+				self.decls.constructor_accessible(accessor, struct_index)
+			}
+			Type::Enum { .. } => true,
+			_ => false,
+		}
+	}
+
+	/// Whether completion in `accessor` offers a member of `kind`, used as
+	/// `used_as` says: beyond `NameUse::takes_member`, an associated type
+	/// aliasing an accessible struct or enum is offered in value and pattern
+	/// positions.
+	pub(super) fn lists_member(
+		&self,
+		accessor: Scope,
+		used_as: NameUse,
+		kind: MemberKind,
+	) -> bool {
+		used_as.takes_member(kind)
+			|| (matches!(used_as, NameUse::Value | NameUse::Pattern)
+				&& matches!(
+					kind,
+					MemberKind::AssociatedType(alias)
+						if self.alias_is_value_head(accessor, alias)
+				))
+	}
+
+	/// Whether completion in `accessor` offers a declaration of `kind`, used
+	/// as `used_as` says: a struct (or alias to one) is offered as a value or
+	/// pattern only where its constructor is accessible.
+	fn listed_as(
+		&self,
+		accessor: Scope,
+		used_as: NameUse,
+		kind: DeclKind,
+	) -> bool {
+		used_as.admits(kind)
+			&& match (used_as, kind) {
+				(
+					NameUse::Value | NameUse::Pattern,
+					DeclKind::Struct(struct_index),
+				) => self.decls.constructor_accessible(accessor, struct_index),
+				(
+					NameUse::Value | NameUse::Pattern,
+					DeclKind::TypeAlias(alias),
+				) => self.alias_is_value_head(accessor, alias),
+				_ => true,
+			}
 	}
 
 	/// Every name a path written in `accessor` can continue with, used as
@@ -589,9 +680,8 @@ impl Semantics {
 	/// namespace `prefix` enters (`Namespaces::lookup`), accessible from
 	/// `accessor`, that can be written there. Empty when `prefix` enters no
 	/// namespace: what follows a type is one of its members, which the member
-	/// search finds. A `use` leaf (`NameUse::Import`) binds its name in both
-	/// tiers, so each name is listed once, and never a path keyword: the
-	/// scope binds its own already.
+	/// search finds. A `use` leaf (`NameUse::Import`) never lists a path
+	/// keyword: the scope binds its own already.
 	pub fn names_in(
 		&self,
 		accessor: Scope,
@@ -602,33 +692,21 @@ impl Semantics {
 			return Vec::new();
 		};
 		let mut found: Vec<(SymbolU32, Definition)> = Vec::new();
+		let listed = |kind: DeclKind| self.listed_as(accessor, used_as, kind);
 		let mut explorer = NameExplorer::default();
-		for &tier in used_as.listed_tiers() {
-			for (key, lookup) in explorer.in_namespace(
-				&self.decls,
-				accessor,
-				base,
-				|key, kind| {
-					key.tier == tier
-						&& kind.is_some_and(|kind| used_as.admits(tier, kind))
-				},
-			) {
-				let name = key.symbol;
-				if used_as == NameUse::Import
-					&& (is_path_keyword(name)
-						|| found.iter().any(|&(listed, _)| listed == name))
-				{
-					continue;
-				}
-				if let BindingLookup::Found {
-					target, reachable, ..
-				} = lookup
-					&& let Some(loc) = target.loc()
-					&& used_as.admits(tier, self.declaration_kind(loc))
-					&& reachable
-				{
-					found.push((name, Definition::Item(loc)));
-				}
+		for (name, lookup) in
+			explorer.in_namespace(&self.decls, accessor, base, |name, kind| {
+				!(used_as == NameUse::Import && is_path_keyword(name))
+					&& kind.is_some_and(listed)
+			}) {
+			if let BindingLookup::Found {
+				target, reachable, ..
+			} = lookup
+				&& let Some(loc) = target.loc()
+				&& listed(self.declaration_kind(loc))
+				&& reachable
+			{
+				found.push((name, Definition::Item(loc)));
 			}
 		}
 		found
@@ -655,25 +733,20 @@ impl Semantics {
 	}
 
 	/// Every member an entry of a `where { .. }` block in a bound of the
-	/// trait declared at `bound` can name, in `tiers` (a type's entry, a
-	/// `const` one's, or one not marked yet): the trait's own, or else the
-	/// one its supertraits declare, where only one does, as the checker
-	/// selects a binding's target (`binding_target`). Nearest first:
-	/// the trait's own, then its supertraits' (`written_supertraits`), each
-	/// in declaration order.
-	pub fn binding_names(
-		&self,
-		bound: ItemLoc,
-		tiers: &[Tier],
-	) -> Vec<BindingName> {
+	/// trait declared at `bound` can name (associated types and constants):
+	/// the trait's own, or else the one its supertraits declare, where only
+	/// one does, as the checker selects a binding's target (`binding_target`).
+	/// Nearest first: the trait's own, then its supertraits'
+	/// (`written_supertraits`), each in declaration order.
+	pub fn binding_names(&self, bound: ItemLoc) -> Vec<BindingName> {
 		let DeclKind::Trait(trait_index) = self.declaration_kind(bound) else {
 			return Vec::new();
 		};
 		let decls = &self.decls;
 		// A function is no binding's target.
-		let declared = |trait_index, key| {
+		let declared = |trait_index, name| {
 			decls
-				.declared_trait_member(trait_index, key)
+				.declared_trait_member(trait_index, name)
 				.filter(|kind| {
 					matches!(
 						kind,
@@ -686,22 +759,18 @@ impl Semantics {
 		let mut found: Vec<BindingName> = Vec::new();
 		for &owner in &traits {
 			for member in &decls.traits[usize::from(owner)].members {
-				let key = decls.member_key(member.kind);
-				if !tiers.contains(&key.tier)
-					|| found.iter().any(|found| {
-						found.name == key.symbol
-							&& found.member.tier() == key.tier
-					}) {
+				let name = decls.member_name(member.kind);
+				if found.iter().any(|found| found.name == name) {
 					continue;
 				}
-				let selected = match declared(trait_index, key) {
+				let selected = match declared(trait_index, name) {
 					Some(member) => Some((member, None)),
 					None => {
 						let declaring = (supertraits.iter().copied()).filter(
-							|&supertrait| declared(supertrait, key).is_some(),
+							|&supertrait| declared(supertrait, name).is_some(),
 						);
 						match Semantics::select_declared_member(
-							decls, declaring, key,
+							decls, declaring, name,
 						) {
 							MemberLookup::Found(member) => {
 								Some((member.selected_kind(decls), Some(owner)))
@@ -714,7 +783,7 @@ impl Semantics {
 					continue;
 				};
 				found.push(BindingName {
-					name: key.symbol,
+					name,
 					member,
 					inherited_from,
 				});
@@ -741,14 +810,14 @@ impl Semantics {
 		let trait_decl = &decls.traits[usize::from(trait_index)];
 		let mut found = Vec::new();
 		for (index, member) in trait_decl.members.iter().enumerate() {
-			let key = decls.member_key(member.kind);
+			let name = decls.member_name(member.kind);
 			if used_as.takes_member(member.kind)
 				&& trait_decl
 					.bindings
-					.get(&key)
+					.get(&name)
 					.is_some_and(|&at| usize::from(at) == index)
 			{
-				found.push((key.symbol, Definition::Member(member.kind)));
+				found.push((name, Definition::Member(member.kind)));
 			}
 		}
 		found
@@ -842,9 +911,9 @@ impl Semantics {
 	}
 }
 
-/// `self`, `super` or `package`, which every scope binds itself.
+/// `mod`, `super` or `package`, which every scope binds itself.
 fn is_path_keyword(name: SymbolU32) -> bool {
-	[Keyword::SelfLower, Keyword::Super, Keyword::Package]
+	[Keyword::Mod, Keyword::Super, Keyword::Package]
 		.iter()
 		.any(|keyword| keyword.symbol() == name)
 }
@@ -864,7 +933,7 @@ mod tests {
 	use crate::diagnostics::DiagnosticCode;
 	use crate::diagnostics::{Diagnostics, TextSpan};
 	use crate::tir::body::Local;
-	use crate::tir::decls::{BindingKey, DeclKind, StructIdx};
+	use crate::tir::decls::{DeclKind, StructIdx};
 	use crate::tir::impls::ImplTarget;
 	use crate::tir::paths::PathResolver;
 	use crate::tir::signatures::Semantics;
@@ -932,16 +1001,11 @@ mod tests {
 			&self.sema.body(body).locals()[index]
 		}
 
-		fn at(
-			&self,
-			context: &str,
-			name: &str,
-			tier: Tier,
-		) -> Option<Reference> {
+		fn at(&self, context: &str, name: &str) -> Option<Reference> {
 			let span = self.span(context, name);
 			self.sema
 				.resolutions
-				.get(Site::new(tier, SourceSpan::new(self.file, span)))
+				.get(Site::Name(SourceSpan::new(self.file, span)))
 		}
 
 		/// The label recorded at `name`: an argument's or a jump's.
@@ -959,7 +1023,7 @@ mod tests {
 		fn shorthand(&self, context: &str, name: &str) -> Option<Shorthand> {
 			Some(Shorthand {
 				label: self.label(context, name),
-				value: self.at(context, name, Tier::Value)?,
+				value: self.at(context, name)?,
 			})
 		}
 
@@ -994,22 +1058,22 @@ mod tests {
 		}
 
 		fn value(&self, context: &str, name: &str) -> Reference {
-			self.at(context, name, Tier::Value).unwrap_or_else(|| {
+			self.at(context, name).unwrap_or_else(|| {
 				panic!("`{name}` in `{context}` was not recorded")
 			})
 		}
 
 		fn reference(&self, context: &str, name: &str) -> Reference {
-			self.at(context, name, Tier::Value).unwrap_or_else(|| {
+			self.at(context, name).unwrap_or_else(|| {
 				panic!("expected a reference for `{name}` in `{context}`")
 			})
 		}
 
-		fn resolve(&self, path: &str, tier: Tier) -> DeclKind {
-			self.declaration(path, tier).symbol_kind(&self.sema.decls)
+		fn resolve(&self, path: &str) -> DeclKind {
+			self.declaration(path).symbol_kind(&self.sema.decls)
 		}
 
-		fn declaration(&self, path: &str, tier: Tier) -> ItemLoc {
+		fn declaration(&self, path: &str) -> ItemLoc {
 			let segments: Box<[ast::PathSegment]> = path
 				.split("::")
 				.map(|name| {
@@ -1036,7 +1100,6 @@ mod tests {
 					.namespaces
 					.package_scope(self.sema.decls.root_package),
 				&segments,
-				tier,
 			);
 			assert!(diagnostics.is_empty(), "{diagnostics:?}");
 			target
@@ -1045,35 +1108,26 @@ mod tests {
 		}
 
 		fn struct_index(&self, path: &str) -> StructIdx {
-			let DeclKind::Struct(index) = self.resolve(path, Tier::Type) else {
+			let DeclKind::Struct(index) = self.resolve(path) else {
 				panic!("expected `{path}` to name a struct");
 			};
 			index
 		}
 
 		fn function_index(&self, path: &str) -> FunctionIdx {
-			let DeclKind::Function(index) = self.resolve(path, Tier::Value)
-			else {
+			let DeclKind::Function(index) = self.resolve(path) else {
 				panic!("expected `{path}` to name a function");
 			};
 			index
 		}
 
-		fn trait_member(
-			&self,
-			path: &str,
-			name: &str,
-			tier: Tier,
-		) -> MemberKind {
-			let DeclKind::Trait(index) = self.resolve(path, Tier::Type) else {
+		fn trait_member(&self, path: &str, name: &str) -> MemberKind {
+			let DeclKind::Trait(index) = self.resolve(path) else {
 				panic!("expected `{path}` to name a trait");
 			};
 			self.sema
 				.decls
-				.declared_trait_member(
-					index,
-					BindingKey::new(tier, self.strings.get(name).unwrap()),
-				)
+				.declared_trait_member(index, self.strings.get(name).unwrap())
 				.unwrap()
 		}
 	}
@@ -1105,7 +1159,7 @@ mod tests {
 		assert_eq!(a.value("\n\ty\n", "y"), Reference::Local { owner, local });
 		assert_ne!(y, a.value("\n\t\ty\n", "y"));
 		// Bindings are declarations, not references.
-		assert_eq!(a.at("mut y =", "y", Tier::Value), None);
+		assert_eq!(a.at("mut y =", "y"), None);
 	}
 
 	#[test]
@@ -1154,7 +1208,7 @@ mod tests {
 			}
 		"});
 		assert!(matches!(
-			a.at("m::run();", "m", Tier::Type),
+			a.at("m::run();", "m"),
 			Some(Reference::Item {
 				item: _,
 				route: Route::Direct
@@ -1190,13 +1244,10 @@ mod tests {
 			}
 		"});
 		assert!(matches!(
-			a.at("x: T", "T", Tier::Type),
+			a.at("x: T", "T"),
 			Some(Reference::GenericParam { .. })
 		));
-		assert_eq!(
-			a.at("x: T", "T", Tier::Type),
-			a.at("-> T", "T", Tier::Type)
-		);
+		assert_eq!(a.at("x: T", "T"), a.at("-> T", "T"));
 		assert!(matches!(
 			a.value("s.get()", "get"),
 			Reference::Member(MemberKind::Method(_))
@@ -1263,7 +1314,7 @@ mod tests {
 			}
 		"});
 		assert!(a.has_errors());
-		assert_eq!(a.at("missing;", "missing", Tier::Value), None);
+		assert_eq!(a.at("missing;", "missing"), None);
 		assert_eq!(a.value("\n\tx;\n", "x"), a.value("missing;\n\tx;", "x"));
 	}
 
@@ -1398,13 +1449,11 @@ mod tests {
 			}
 		"});
 		let make = a.strings.get("make").unwrap();
-		let DeclKind::Trait(trait_index) = a.resolve("Make", Tier::Type) else {
+		let DeclKind::Trait(trait_index) = a.resolve("Make") else {
 			panic!("expected a trait");
 		};
-		let Some(MemberKind::Function(declaration)) = a
-			.sema
-			.decls
-			.declared_trait_member(trait_index, BindingKey::value(make))
+		let Some(MemberKind::Function(declaration)) =
+			a.sema.decls.declared_trait_member(trait_index, make)
 		else {
 			panic!("expected the trait's function declaration");
 		};
@@ -1505,7 +1554,7 @@ mod tests {
 		let label = a.label("break :outer", "outer");
 		assert!(matches!(label, Reference::Label { .. }));
 		assert_eq!(label, a.label("continue :outer", "outer"));
-		assert_eq!(a.at("loop :outer", "outer", Tier::Value), None);
+		assert_eq!(a.at("loop :outer", "outer"), None);
 	}
 
 	#[test]
@@ -1518,13 +1567,13 @@ mod tests {
 		"});
 		assert!(a.has_errors());
 		assert!(matches!(
-			a.at("m::missing", "m", Tier::Type),
+			a.at("m::missing", "m"),
 			Some(Reference::Item {
 				item: _,
 				route: Route::Direct
 			})
 		));
-		assert_eq!(a.at("m::missing", "missing", Tier::Value), None);
+		assert_eq!(a.at("m::missing", "missing"), None);
 	}
 
 	#[test]
@@ -1603,32 +1652,28 @@ mod tests {
 			"<T as Tr>::COUNT",
 			"<T as Tr>::make",
 		] {
-			assert_eq!(a.at(context, "T", Tier::Type), Some(parameter));
+			assert_eq!(a.at(context, "T"), Some(parameter));
 		}
 		for context in ["value: T::Value", "-> <T as Tr>::Value"] {
 			assert_eq!(
-				a.at(context, "Value", Tier::Type),
-				Some(Reference::Member(a.trait_member(
-					"Tr",
-					"Value",
-					Tier::Type
-				)))
+				a.at(context, "Value"),
+				Some(Reference::Member(a.trait_member("Tr", "Value")))
 			);
 		}
 		for context in ["T::COUNT", "<T as Tr>::COUNT"] {
 			assert_eq!(
 				a.value(context, "COUNT"),
-				Reference::Member(a.trait_member("Tr", "COUNT", Tier::Value))
+				Reference::Member(a.trait_member("Tr", "COUNT"))
 			);
 		}
 		assert_eq!(
 			a.value("<T as Tr>::make", "make"),
-			Reference::Member(a.trait_member("Tr", "make", Tier::Value))
+			Reference::Member(a.trait_member("Tr", "make"))
 		);
 		assert_eq!(
-			a.at("<T as Tr>::make", "Tr", Tier::Type),
+			a.at("<T as Tr>::make", "Tr"),
 			Some(Reference::Item {
-				item: a.declaration("Tr", Tier::Type),
+				item: a.declaration("Tr"),
 				route: Route::Direct
 			})
 		);
@@ -1648,11 +1693,11 @@ mod tests {
 				func id(self: Self) -> Self { self }
 			}
 		"});
-		let DeclKind::Trait(trait_index) = a.resolve("Tr", Tier::Type) else {
+		let DeclKind::Trait(trait_index) = a.resolve("Tr") else {
 			panic!()
 		};
 		assert_eq!(
-			a.at("self: Self", "Self", Tier::Type),
+			a.at("self: Self", "Self"),
 			Some(Reference::GenericParam {
 				frame: a.sema.traits[usize::from(trait_index)].generic_params,
 				index: 0,
@@ -1664,11 +1709,11 @@ mod tests {
 			panic!("expected one inherent impl")
 		};
 		assert_eq!(
-			a.at("make() -> Self", "Self", Tier::Type),
+			a.at("make() -> Self", "Self"),
 			Some(Reference::InherentImplSelf(inherent))
 		);
 		assert_eq!(
-			a.at("{ Self()", "Self", Tier::Value),
+			a.at("{ Self()", "Self"),
 			Some(Reference::InherentImplSelf(inherent))
 		);
 		let &[(actual_trait, implementation)] =
@@ -1678,12 +1723,10 @@ mod tests {
 		};
 		assert_eq!(actual_trait, trait_index);
 		assert_eq!(
-			a.at("impl Tr for S {\n\tfunc id(self: Self)", "Self", Tier::Type),
+			a.at("impl Tr for S {\n\tfunc id(self: Self)", "Self"),
 			Some(Reference::TraitImplSelf(implementation))
 		);
-		let MemberKind::Method(function) =
-			a.trait_member("Tr", "id", Tier::Value)
-		else {
+		let MemberKind::Method(function) = a.trait_member("Tr", "id") else {
 			panic!()
 		};
 		assert_eq!(
@@ -1705,7 +1748,7 @@ mod tests {
 			func f() { alias(); }
 			export alias as \"external\"
 		"});
-		let declaration = a.declaration("m::run", Tier::Value);
+		let declaration = a.declaration("m::run");
 		assert_eq!(
 			a.value("use m::run", "run"),
 			Reference::Item {
@@ -1723,11 +1766,11 @@ mod tests {
 		};
 		assert_eq!(actual, declaration);
 		assert_eq!(a.value("export alias", "alias"), imported);
-		assert_eq!(a.at("as \"external\"", "external", Tier::Value), None);
+		assert_eq!(a.at("as \"external\"", "external"), None);
 	}
 
 	#[test]
-	fn glob_imports_and_both_tiers_of_a_constructor_use_are_recorded() {
+	fn glob_imports_and_a_constructor_use_are_recorded() {
 		let a = Analysis::clean(indoc! {"
 			mod m {
 				pub struct S();
@@ -1740,15 +1783,14 @@ mod tests {
 				S()
 			}
 		"});
-		for tier in [Tier::Type, Tier::Value] {
-			assert_eq!(
-				a.at("use m::S", "S", tier),
-				Some(Reference::Item {
-					item: a.declaration("m::S", tier),
-					route: Route::Direct
-				})
-			);
-		}
+		// A `use` leaf is recorded once.
+		assert_eq!(
+			a.at("use m::S", "S"),
+			Some(Reference::Item {
+				item: a.declaration("m::S"),
+				route: Route::Direct
+			})
+		);
 		let imported = a.value("\n\tS()", "S");
 		let Reference::Item {
 			item: declaration,
@@ -1757,7 +1799,7 @@ mod tests {
 		else {
 			panic!("expected a named import")
 		};
-		assert_eq!(declaration, a.declaration("m::S", Tier::Value));
+		assert_eq!(declaration, a.declaration("m::S"));
 		let Reference::Item {
 			item: declaration,
 			route: Route::Import(_),
@@ -1765,7 +1807,7 @@ mod tests {
 		else {
 			panic!("expected a glob import")
 		};
-		assert_eq!(declaration, a.declaration("m::run", Tier::Value));
+		assert_eq!(declaration, a.declaration("m::run"));
 	}
 
 	#[test]
@@ -1793,10 +1835,10 @@ mod tests {
 		assert_eq!(a.value("s.absent", "s"), receiver);
 		assert_eq!(a.value("missing(x)", "x"), argument);
 		assert_eq!(a.value("value: x", "x"), argument);
-		assert_eq!(a.at("value: x", "value", Tier::Value), None);
+		assert_eq!(a.at("value: x", "value"), None);
 		assert_eq!(a.value("\n\tx\n", "x"), argument);
-		assert_eq!(a.at("s.missing", "missing", Tier::Value), None);
-		assert_eq!(a.at("s.absent", "absent", Tier::Value), None);
+		assert_eq!(a.at("s.missing", "missing"), None);
+		assert_eq!(a.at("s.absent", "absent"), None);
 	}
 
 	#[test]
@@ -1829,7 +1871,7 @@ mod tests {
 				parameter: ParamIdx::new(1)
 			}
 		);
-		assert_eq!(a.at("y: missing", "missing", Tier::Value), None);
+		assert_eq!(a.at("y: missing", "missing"), None);
 		assert_eq!(
 			a.value("\n\tx\n", "x"),
 			Reference::Local {
@@ -1858,7 +1900,7 @@ mod tests {
 		for context in ["missing(x)", "{ x }", "value: x", "\n\tx\n"] {
 			assert_eq!(a.value(context, "x"), expected);
 		}
-		assert_eq!(a.at("value: x", "value", Tier::Value), None);
+		assert_eq!(a.at("value: x", "value"), None);
 	}
 
 	#[test]
@@ -1876,30 +1918,30 @@ mod tests {
 			}
 		"#});
 		assert_eq!(
-			a.at("super::types::S", "types", Tier::Type),
+			a.at("super::types::S", "types"),
 			Some(Reference::Item {
-				item: a.declaration("types", Tier::Type),
+				item: a.declaration("types"),
 				route: Route::Direct
 			})
 		);
 		assert_eq!(
-			a.at("super::types::S", "S", Tier::Type),
+			a.at("super::types::S", "S"),
 			Some(Reference::Item {
-				item: a.declaration("types::S", Tier::Type),
+				item: a.declaration("types::S"),
 				route: Route::Direct
 			})
 		);
 		assert_eq!(
-			a.at("host::run", "host", Tier::Type),
+			a.at("host::run", "host"),
 			Some(Reference::Item {
-				item: a.declaration("host", Tier::Type),
+				item: a.declaration("host"),
 				route: Route::Direct
 			})
 		);
 		assert_eq!(
 			a.value("host::run", "run"),
 			Reference::Item {
-				item: a.declaration("host::run", Tier::Value),
+				item: a.declaration("host::run"),
 				route: Route::Direct
 			}
 		);
@@ -1927,21 +1969,21 @@ mod tests {
 		assert_eq!(
 			a.value("const LIMIT =>", "LIMIT"),
 			Reference::Item {
-				item: a.declaration("LIMIT", Tier::Value),
+				item: a.declaration("LIMIT"),
 				route: Route::Direct
 			}
 		);
 		assert_eq!(
-			a.at("E::A =>", "E", Tier::Type),
+			a.at("E::A =>", "E"),
 			Some(Reference::Item {
-				item: a.declaration("E", Tier::Type),
+				item: a.declaration("E"),
 				route: Route::Direct
 			})
 		);
 		assert_eq!(
 			a.value("E::A =>", "A"),
 			Reference::Item {
-				item: a.declaration("E::A", Tier::Value),
+				item: a.declaration("E::A"),
 				route: Route::Direct
 			}
 		);
@@ -1973,11 +2015,10 @@ mod tests {
 			parameter: ParamIdx::new(0),
 		};
 		let mut resolutions = NameResolutions::default();
-		resolutions.record(Site::Value(span), value);
+		resolutions.record(Site::Name(span), value);
 		resolutions.record(Site::Label(span), label);
-		assert_eq!(resolutions.get(Site::Value(span)), Some(value));
+		assert_eq!(resolutions.get(Site::Name(span)), Some(value));
 		assert_eq!(resolutions.get(Site::Label(span)), Some(label));
-		assert_eq!(resolutions.get(Site::Type(span)), None);
 	}
 
 	// ── Names in scope (`Semantics::names_at`) ──────────────────────────
@@ -2005,7 +2046,7 @@ mod tests {
 			assert_eq!(listed(&names, item), 1, "`{item}` in {names:?}");
 		}
 		// A module is a type-tier name, which a value path can start with.
-		for namespace in ["helpers", "core", "package", "self"] {
+		for namespace in ["helpers", "core", "package", "mod"] {
 			assert_eq!(
 				listed(&names, namespace),
 				1,
@@ -2164,9 +2205,8 @@ mod tests {
 			] {
 				let source = format!("{DECLARATIONS}\n{written}\n");
 				let analysis = Analysis::new(&source);
-				let kind = analysis
-					.sema
-					.declaration_kind(analysis.declaration(name, Tier::Type));
+				let kind =
+					analysis.sema.declaration_kind(analysis.declaration(name));
 				let reported =
 					(analysis.sema.diagnostics().iter()).any(|diagnostic| {
 						diagnostic.code.as_deref() == Some(code.code())
@@ -2189,16 +2229,12 @@ mod tests {
 		name: &str,
 		used_as: NameUse,
 	) -> Vec<String> {
-		let reference = analysis
-			.at(context, name, Tier::Value)
-			.or_else(|| analysis.at(context, name, Tier::Type))
-			.unwrap();
+		let reference = analysis.at(context, name).unwrap();
 		let Definition::Item(prefix) = reference.definition() else {
 			panic!("`{name}` is not an item");
 		};
 		// The function the path is written in.
-		let declaration =
-			Definition::Item(analysis.declaration("f", Tier::Value));
+		let declaration = Definition::Item(analysis.declaration("f"));
 		let accessor = analysis.sema.declaration_scope(declaration).unwrap();
 		sorted_names(
 			analysis,
@@ -2236,13 +2272,13 @@ mod tests {
 		"});
 		let root =
 			analysis.sema.decls.file_namespaces[analysis.file.as_usize()];
-		let shapes = analysis.declaration("shapes", Tier::Type);
+		let shapes = analysis.declaration("shapes");
 		assert_eq!(
 			sorted_names(
 				&analysis,
 				analysis.sema.names_in(root, shapes, NameUse::Namespace)
 			),
-			["Kind", "inner", "package", "self"]
+			["Kind", "inner", "mod", "package"]
 		);
 		// Each name once, though `Square` and `area` are in both tiers, and
 		// no path keyword, which would bind the scope's own name again.
@@ -2274,15 +2310,15 @@ mod tests {
 		let root = first(
 			analysis.sema.decls.file_namespaces[analysis.file.as_usize()],
 		);
-		for name in ["shapes", "core", "package", "self", "Bool", "Ordering"] {
+		for name in ["shapes", "core", "package", "mod", "Bool", "Ordering"] {
 			assert!(root.contains(&name.to_string()), "{name}: {root:?}");
 		}
 		for name in ["f", "area", "i32", "super"] {
 			assert!(!root.contains(&name.to_string()), "{name}: {root:?}");
 		}
-		let shapes = analysis.declaration("shapes", Tier::Type);
+		let shapes = analysis.declaration("shapes");
 		let inside = first(analysis.sema.scope_entered_by(shapes).unwrap());
-		for name in ["inner", "super", "self", "package", "core", "Bool"] {
+		for name in ["inner", "super", "mod", "package", "core", "Bool"] {
 			assert!(inside.contains(&name.to_string()), "{name}: {inside:?}");
 		}
 		for name in ["shapes", "area"] {
@@ -2309,7 +2345,7 @@ mod tests {
 			names_after(&analysis, prefix, "shapes", NameUse::Value),
 			// An enum's name is a value path too (`Kind::A`, `Kind(n)`), and
 			// the module's public path keywords continue it.
-			["Kind", "Square", "area", "package", "self"],
+			["Kind", "Square", "area", "mod", "package"],
 			"`hidden` is private to `shapes`"
 		);
 		// A constructor is a value only where every field is accessible.
@@ -2324,11 +2360,11 @@ mod tests {
 				"shapes",
 				NameUse::Value
 			),
-			["area", "package", "self"]
+			["area", "mod", "package"]
 		);
 		assert_eq!(
 			names_after(&analysis, prefix, "shapes", NameUse::Type),
-			["Kind", "Square", "area", "package", "self"],
+			["Kind", "Square", "area", "mod", "package"],
 			"a module's public path keywords are bindings of its own"
 		);
 		assert_eq!(
@@ -2342,7 +2378,7 @@ mod tests {
 		"});
 		assert_eq!(
 			names_after(&traits, "shapes::Square", "shapes", NameUse::Bound),
-			["Show", "package", "self"]
+			["Show", "mod", "package"]
 		);
 	}
 
@@ -2391,7 +2427,7 @@ mod tests {
 			}
 			func free<A>(a: A) {}
 		"});
-		let free = Definition::Item(analysis.declaration("free", Tier::Value));
+		let free = Definition::Item(analysis.declaration("free"));
 		let names = signature_names(&analysis, free, NameUse::Type);
 		assert_eq!(names[0], "A (param)");
 		assert!(names.iter().any(|name| name == "Wrap"), "{names:?}");
