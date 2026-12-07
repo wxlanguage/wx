@@ -6,6 +6,8 @@ pub use package as core;
 /// compiler query. Most are reached through operators and trait methods;
 /// those with no other surface are re-exported here.
 pub mod intrinsics;
+pub mod ascii;
+pub use ascii::Ascii;
 use intrinsics::*;
 pub use intrinsics::{
     i32_wrap_i64, i64_extend_i32, memory_copy, memory_fill, transmute, trap,
@@ -473,10 +475,7 @@ pub trait Slice {
         local count = self.len() / len;
         local chunked = count * len;
         (
-            from_flat_parts::<M::&[[Self::Value]]>(
-                address(self),
-                (count, len),
-            ),
+            from_flat_parts::<M::&[[Self::Value]]>(address(self), (count, len)),
             self.subslice(chunked, self.len() - chunked),
         )
     }
@@ -494,10 +493,7 @@ pub trait Slice {
         local count = self.len() / len;
         local chunked = count * len;
         (
-            from_flat_parts::<M::*[[Self::Value]]>(
-                address(self),
-                (count, len),
-            ),
+            from_flat_parts::<M::*[[Self::Value]]>(address(self), (count, len)),
             self.subslice_mut(chunked, self.len() - chunked),
         )
     }
@@ -2220,35 +2216,10 @@ pub trait Allocator {
     }
 }
 
-const ASCII_CASE_MASK: u32 = 0b0010_0000;
-
 impl Char {
-    #[inline]
-    pub func to_ascii_uppercase(self: Self) -> Char {
-        if (self.is_ascii_lowercase()) {
-            Char(self.value ^ ASCII_CASE_MASK)
-        } else {
-            self
-        }
-    }
-
-    #[inline]
-    pub func to_ascii_lowercase(self: Self) -> Char {
-        if (self.is_ascii_uppercase()) {
-            Char(self.value ^ ASCII_CASE_MASK)
-        } else {
-            self
-        }
-    }
-
     #[inline]
     pub func from_u32_unchecked(value: u32) -> Char {
         Char(value)
-    }
-
-    #[inline]
-    pub func is_ascii(self: Self) -> Bool {
-        self.value <= 0x7F
     }
 
     /// The number of bytes `self` takes in UTF-8.
@@ -2258,66 +2229,5 @@ impl Char {
         if (self.value < 0x800) { return 2 };
         if (self.value < 0x10000) { return 3 };
         4
-    }
-
-    #[inline]
-    pub func is_ascii_uppercase(self: Self) -> Bool {
-        self >= 'A' && self <= 'Z'
-    }
-
-    #[inline]
-    pub func is_ascii_lowercase(self: Self) -> Bool {
-        self >= 'a' && self <= 'z'
-    }
-
-    #[inline]
-    pub func is_ascii_alphabetic(self: Self) -> Bool {
-        (self >= 'A' && self <= 'Z') | (self >= 'a' && self <= 'z')
-    }
-
-    #[inline]
-    pub func is_ascii_digit(self: Self) -> Bool {
-        self >= '0' && self <= '9'
-    }
-
-    #[inline]
-    pub func is_ascii_alphanumeric(self: Self) -> Bool {
-        (self >= 'A' && self <= 'Z')
-            | (self >= 'a' && self <= 'z')
-            | (self >= '0' && self <= '9')
-    }
-
-    #[inline]
-    pub func is_ascii_whitespace(self: Self) -> Bool {
-        self == '\t'
-            || self == '\n'
-            || self == '\x0C'
-            || self == '\r'
-            || self == ' '
-    }
-
-    #[inline]
-    pub func is_ascii_control(self: Self) -> Bool {
-        self.value <= 0x1F || self == '\x7F'
-    }
-
-    #[inline]
-    pub func is_ascii_hexdigit(self: Self) -> Bool {
-        (self >= '0' && self <= '9')
-            | (self >= 'A' && self <= 'F')
-            | (self >= 'a' && self <= 'f')
-    }
-
-    #[inline]
-    pub func is_ascii_punctuation(self: Self) -> Bool {
-        (self >= '!' && self <= '/')
-            | (self >= ':' && self <= '@')
-            | (self >= '[' && self <= '`')
-            | (self >= '{' && self <= '~')
-    }
-
-    #[inline]
-    pub func is_ascii_graphic(self: Self) -> Bool {
-        self >= '!' && self <= '~'
     }
 }

@@ -266,7 +266,7 @@ pub func parse_u32(text: Input) -> Option<u32> {
     loop (i: u32 = 0, value: u32 = 0) {
         if (i == text.len()) { break Some(value) };
         local byte = text[i];
-        if (byte < '0' || byte > '9') { break None() };
+        if (!byte.is_ascii_digit()) { break None() };
         local digit = transmute::<u8, u32>(byte - '0');
         if (value > (0xFFFFFFFF - digit) / 10) { break None() };
         continue (i + 1, value * 10 + digit);

@@ -2562,6 +2562,7 @@ fn completion_of_a_use_path_starts_in_its_scope_and_the_prelude() {
 	let root = [
 		"Bool",
 		"Ordering",
+		"ascii",
 		"core",
 		"fmt",
 		"intrinsics",
@@ -2586,6 +2587,7 @@ fn completion_of_a_use_path_starts_in_its_scope_and_the_prelude() {
 		[
 			"Bool",
 			"Ordering",
+			"ascii",
 			"core",
 			"fmt",
 			"intrinsics",
@@ -2602,6 +2604,7 @@ fn completion_of_a_use_path_starts_in_its_scope_and_the_prelude() {
 		[
 			"Bool",
 			"Ordering",
+			"ascii",
 			"core",
 			"fmt",
 			"intrinsics",

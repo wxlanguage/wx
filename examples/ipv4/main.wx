@@ -17,7 +17,7 @@ func parse<M: Memory>(text: M::&[u8]) -> Parsed<M> {
             if (at == text.len()) { break (at, octet) };
             local byte = text[at];
             if (byte == '.') { break (at, octet) };
-            if (byte < '0' || byte > '9') { return failure(at) };
+            if (!byte.is_ascii_digit()) { return failure(at) };
             if (at - start == 3) { return failure(at) };
             if (at > start && text[start] == '0') { return failure(at) };
             local digit: u32 = transmute(byte - '0');

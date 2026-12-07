@@ -949,8 +949,8 @@ mod tests {
 			},
 		);
 
-		// A private declaration of core's root has no public path to suggest.
-		let result = case.resolve(root, "ASCII_CASE_MASK");
+		// A private declaration in core has no public path to suggest.
+		let result = case.resolve(root, "AsciiScalar");
 		let diagnostics = result.diagnostics();
 		diagnostics.assert_codes(&[DiagnosticCode::UndeclaredIdentifier]);
 		diagnostics.assert_error_with(
@@ -973,7 +973,6 @@ mod tests {
 			.namespaces
 			.as_scope(case.decls.entered_by(string).unwrap())
 			.unwrap();
-		case.resolve(string, "ASCII_CASE_MASK").expect_success();
 		case.resolve(string, "RawPtr").expect_success();
 	}
 

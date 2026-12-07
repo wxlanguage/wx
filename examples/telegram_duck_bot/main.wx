@@ -48,13 +48,7 @@ func start_message(res: Response) -> Response {
 func ascii_upper(res: Response, text: Input) -> Response {
     loop (out = res, i: u32 = 0) {
         if (i == text.len()) { break out };
-        local byte = text[i];
-        local next = if (byte >= 'a' && byte <= 'z') {
-            out.push(byte - 32)
-        } else {
-            out.push(byte)
-        };
-        (next, i + 1)
+        (out.push(text[i].to_ascii_uppercase()), i + 1)
     }
 }
 
@@ -136,8 +130,7 @@ impl telegram::Bot for Duck {
         ctx: telegram::Context,
         name: Input,
     ) -> Response {
-        _ = ctx;
-        _ = name;
+        _ = (ctx, name);
         res.text("No such command. Try /help.")
     }
 }

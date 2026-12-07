@@ -153,26 +153,14 @@ func start_message(res: Response) -> Response {
 func ascii_upper(res: Response, text: Input) -> Response {
     loop (o = res, i: u32 = 0) {
         if (i == text.len()) { break o };
-        local b = text[i];
-        local next = if (b >= 'a' && b <= 'z') {
-            o.push(b - 32)
-        } else {
-            o.push(b)
-        };
-        (next, i + 1)
+        (o.push(text[i].to_ascii_uppercase()), i + 1)
     }
 }
 
 func ascii_lower(res: Response, text: Input) -> Response {
     loop (o = res, i: u32 = 0) {
         if (i == text.len()) { break o };
-        local b = text[i];
-        local next = if (b >= 'A' && b <= 'Z') {
-            o.push(b + 32)
-        } else {
-            o.push(b)
-        };
-        (next, i + 1)
+        (o.push(text[i].to_ascii_lowercase()), i + 1)
     }
 }
 
