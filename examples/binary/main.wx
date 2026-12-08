@@ -45,7 +45,7 @@ impl<M: Memory> Reader<M> {
                 status: Status::Insufficient,
                 next: self,
                 value: ptr::slice_from_parts(self.bytes.as_ref(), 0),
-            }
+            };
         }
         local ptr = RawPtr::from_ref(self.bytes.as_ref()).add(self.at);
         Read{
@@ -61,7 +61,7 @@ impl<M: Memory> Reader<M> {
     #[inline]
     pub func read_u8(self: Self) -> Read<M, u8> {
         if (self.remaining() < 1) {
-            return Read{ status: Status::Insufficient, next: self, value: 0 }
+            return Read{ status: Status::Insufficient, next: self, value: 0 };
         }
         Read{
             status: Status::Ok,
@@ -73,7 +73,7 @@ impl<M: Memory> Reader<M> {
     #[inline]
     pub func read_u16_le(self: Self) -> Read<M, u16> {
         if (self.remaining() < 2) {
-            return Read{ status: Status::Insufficient, next: self, value: 0 }
+            return Read{ status: Status::Insufficient, next: self, value: 0 };
         }
         Read{
             status: Status::Ok,
@@ -88,7 +88,7 @@ impl<M: Memory> Reader<M> {
     #[inline]
     pub func read_u16_be(self: Self) -> Read<M, u16> {
         if (self.remaining() < 2) {
-            return Read{ status: Status::Insufficient, next: self, value: 0 }
+            return Read{ status: Status::Insufficient, next: self, value: 0 };
         }
         Read{
             status: Status::Ok,
@@ -103,7 +103,7 @@ impl<M: Memory> Reader<M> {
     #[inline]
     pub func read_u32_le(self: Self) -> Read<M, u32> {
         if (self.remaining() < 4) {
-            return Read{ status: Status::Insufficient, next: self, value: 0 }
+            return Read{ status: Status::Insufficient, next: self, value: 0 };
         }
         Read{
             status: Status::Ok,
@@ -115,7 +115,7 @@ impl<M: Memory> Reader<M> {
     #[inline]
     pub func read_u32_be(self: Self) -> Read<M, u32> {
         if (self.remaining() < 4) {
-            return Read{ status: Status::Insufficient, next: self, value: 0 }
+            return Read{ status: Status::Insufficient, next: self, value: 0 };
         }
         Read{
             status: Status::Ok,
@@ -127,7 +127,7 @@ impl<M: Memory> Reader<M> {
     #[inline]
     pub func read_u64_le(self: Self) -> Read<M, u64> {
         if (self.remaining() < 8) {
-            return Read{ status: Status::Insufficient, next: self, value: 0 }
+            return Read{ status: Status::Insufficient, next: self, value: 0 };
         }
         Read{
             status: Status::Ok,
@@ -140,7 +140,7 @@ impl<M: Memory> Reader<M> {
     #[inline]
     pub func read_u64_be(self: Self) -> Read<M, u64> {
         if (self.remaining() < 8) {
-            return Read{ status: Status::Insufficient, next: self, value: 0 }
+            return Read{ status: Status::Insufficient, next: self, value: 0 };
         }
         Read{
             status: Status::Ok,
@@ -207,7 +207,7 @@ impl<M: Memory> Writer<M> {
         bytes: S::&[u8],
     ) -> Write<M> {
         if (bytes.len() > self.remaining()) {
-            return Write{ status: Status::Insufficient, next: self }
+            return Write{ status: Status::Insufficient, next: self };
         }
         local ptr = RawPtr::from_ref(self.bytes.as_ref()).add(self.at);
         memory_copy{ dst: ptr.as_ptr(), src: bytes.as_ref(), len: bytes.len() };
@@ -225,7 +225,7 @@ impl<M: Memory> Writer<M> {
         endian: Endian,
     ) -> Write<M> {
         if (length > self.remaining()) {
-            return Write{ status: Status::Insufficient, next: self }
+            return Write{ status: Status::Insufficient, next: self };
         }
         loop (i: M::Size = 0, rest = value) {
             if (i == length) { break };

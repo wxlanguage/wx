@@ -119,7 +119,7 @@ impl Encoder {
     pub func write_raw_bytes(self: Self, bytes: M::&[u8]) -> Self {
         if (self.status.is_err()) { return self };
         if (bytes.len() > self.remaining()) {
-            return self.fail(Status::ENOMEM)
+            return self.fail(Status::ENOMEM);
         }
         if (bytes.len() > 0) {
             local dst = self.buffer.subslice_mut(self.pos, bytes.len());
@@ -260,7 +260,7 @@ impl Decoder {
                 status: Status::ERR_SERIALISATION,
                 next: self,
                 value: 0,
-            }
+            };
         }
         Decoded{
             status: Status::SUCCESS,
@@ -281,17 +281,21 @@ impl Decoder {
     pub func read_bool(self: Self) -> Decoded<Bool> {
         local r = self.read_u8();
         if (r.is_err()) {
-            return Decoded{ status: r.status, next: self, value: False }
+            return Decoded{ status: r.status, next: self, value: False };
         }
         if (r.value == 0) {
             return Decoded{
                 status: Status::SUCCESS,
                 next: r.next,
                 value: False,
-            }
+            };
         }
         if (r.value == 1) {
-            return Decoded{ status: Status::SUCCESS, next: r.next, value: True }
+            return Decoded{
+                status: Status::SUCCESS,
+                next: r.next,
+                value: True,
+            };
         }
         Decoded{ status: Status::ERR_SERIALISATION, next: self, value: False }
     }
@@ -312,7 +316,7 @@ impl Decoder {
                 status: Status::ERR_SERIALISATION,
                 next: self,
                 value: 0,
-            }
+            };
         }
         Decoded{
             status: Status::SUCCESS,
@@ -330,7 +334,7 @@ impl Decoder {
                 status: Status::ERR_SERIALISATION,
                 next: self,
                 value: 0,
-            }
+            };
         }
         Decoded{
             status: Status::SUCCESS,
@@ -348,7 +352,7 @@ impl Decoder {
     pub func read_i32(self: Self) -> Decoded<i32> {
         local r = self.read_u32();
         if (r.is_err()) {
-            return Decoded{ status: r.status, next: self, value: 0 }
+            return Decoded{ status: r.status, next: self, value: 0 };
         }
         local u = r.value;
         local signed = transmute::<u32, i32>((u >> 1) ^ (0 - (u & 1)));
@@ -358,7 +362,7 @@ impl Decoder {
     pub func read_i64(self: Self) -> Decoded<i64> {
         local r = self.read_u64();
         if (r.is_err()) {
-            return Decoded{ status: r.status, next: self, value: 0 }
+            return Decoded{ status: r.status, next: self, value: 0 };
         }
         local u = r.value;
         local signed = transmute::<u64, i64>((u >> 1) ^ (0 - (u & 1)));
@@ -368,7 +372,7 @@ impl Decoder {
     pub func read_f32(self: Self) -> Decoded<f32> {
         local r = self.read_u32_le_fixed();
         if (r.is_err()) {
-            return Decoded{ status: r.status, next: self, value: 0.0 }
+            return Decoded{ status: r.status, next: self, value: 0.0 };
         }
         Decoded{
             status: Status::SUCCESS,
@@ -382,7 +386,7 @@ impl Decoder {
     pub func read_f64(self: Self) -> Decoded<f64> {
         local r = self.read_u64_le_fixed();
         if (r.is_err()) {
-            return Decoded{ status: r.status, next: self, value: 0.0 }
+            return Decoded{ status: r.status, next: self, value: 0.0 };
         }
         Decoded{
             status: Status::SUCCESS,
@@ -400,7 +404,7 @@ impl Decoder {
                 status: Status::ERR_SERIALISATION,
                 next: self,
                 value: "",
-            }
+            };
         }
         Decoded{
             status: Status::SUCCESS,
@@ -413,11 +417,11 @@ impl Decoder {
     pub func read_bytes(self: Self) -> Decoded<M::&[u8]> {
         local len_res = self.read_u32();
         if (len_res.is_err()) {
-            return Decoded{ status: len_res.status, next: self, value: "" }
+            return Decoded{ status: len_res.status, next: self, value: "" };
         }
         local data_res = len_res.next.read_raw_bytes(len_res.value);
         if (data_res.is_err()) {
-            return Decoded{ status: data_res.status, next: self, value: "" }
+            return Decoded{ status: data_res.status, next: self, value: "" };
         }
         data_res
     }
@@ -435,14 +439,14 @@ impl Decoder {
                 status: tag.status,
                 next: self,
                 value: Option::none(""),
-            }
+            };
         }
         if (!tag.value) {
             return Decoded{
                 status: Status::SUCCESS,
                 next: tag.next,
                 value: Option::none(""),
-            }
+            };
         }
         local bytes = tag.next.read_bytes();
         if (bytes.is_err()) {
@@ -450,7 +454,7 @@ impl Decoder {
                 status: bytes.status,
                 next: self,
                 value: Option::none(""),
-            }
+            };
         }
         Decoded{
             status: Status::SUCCESS,
@@ -466,7 +470,7 @@ impl Decoder {
                     status: Status::ERR_SERIALISATION,
                     next: self,
                     value: 0,
-                }
+                };
             }
             local b = dec.read_u8();
             if (b.is_err()) {
@@ -474,7 +478,7 @@ impl Decoder {
                     status: Status::ERR_SERIALISATION,
                     next: self,
                     value: 0,
-                }
+                };
             }
             local byte = b.value;
             // On the 10th byte of a u64 varint (shift == 63), only bit 0 is valid.
@@ -483,7 +487,7 @@ impl Decoder {
                     status: Status::ERR_SERIALISATION,
                     next: self,
                     value: 0,
-                }
+                };
             }
             local part = u64_extend_u32(transmute::<u8, u32>(byte & 0x7F));
             local next_acc = acc | (part << shift);
@@ -492,7 +496,7 @@ impl Decoder {
                     status: Status::SUCCESS,
                     next: b.next,
                     value: next_acc,
-                }
+                };
             }
             continue (b.next, next_acc, shift + 7, count + 1);
         }
@@ -504,7 +508,7 @@ impl Decoder {
                 status: Status::ERR_SERIALISATION,
                 next: self,
                 value: 0,
-            }
+            };
         }
         local b0 = transmute::<u8, u32>(self.bytes[self.pos]);
         local b1 = transmute::<u8, u32>(self.bytes[self.pos + 1]);
@@ -520,11 +524,11 @@ impl Decoder {
     func read_u64_le_fixed(self: Self) -> Decoded<u64> {
         local lo = self.read_u32_le_fixed();
         if (lo.is_err()) {
-            return Decoded{ status: lo.status, next: self, value: 0 }
+            return Decoded{ status: lo.status, next: self, value: 0 };
         }
         local hi = lo.next.read_u32_le_fixed();
         if (hi.is_err()) {
-            return Decoded{ status: hi.status, next: self, value: 0 }
+            return Decoded{ status: hi.status, next: self, value: 0 };
         }
         Decoded{
             status: Status::SUCCESS,

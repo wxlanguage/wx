@@ -64,7 +64,7 @@ func show_repeat(res: Response, args: Input) -> Response {
     local (count_word, text) = telegram::split_word(telegram::trim(args));
     local count = telegram::parse_u32(count_word).unwrap_or(0);
     if (count < 1 || count > 20 || text.len() == 0) {
-        return res.text("Usage: /repeat <n> <text>, with 1<=n<=20.")
+        return res.text("Usage: /repeat <n> <text>, with 1<=n<=20.");
     }
     loop (out = res, i: u32 = 0) {
         if (i == count) { break out };

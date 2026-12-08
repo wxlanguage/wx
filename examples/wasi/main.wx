@@ -119,7 +119,7 @@ impl Fd {
     ) -> Result<u32> {
         scratch.reset();
         if (bytes.len() == 0) {
-            return Result{ error: Errno::SUCCESS, value: 0 }
+            return Result{ error: Errno::SUCCESS, value: 0 };
         }
         scratch.iovec.* = raw::Iovec{
             address: RawPtr::from_ref(bytes.as_ref()).addr(),
@@ -134,7 +134,7 @@ impl Fd {
         };
         scratch.reset();
         if (count > bytes.len()) {
-            return Result{ error: Errno::IO, value: 0 }
+            return Result{ error: Errno::IO, value: 0 };
         }
         Result{ error, value: count }
     }
@@ -170,7 +170,7 @@ impl Fd {
     ) -> Result<M::&[u8]> {
         scratch.reset();
         if (buffer.len() == 0) {
-            return Result{ error: Errno::SUCCESS, value: "" }
+            return Result{ error: Errno::SUCCESS, value: "" };
         }
         scratch.iovec.* = raw::Iovec{
             address: RawPtr::from_ref(buffer.as_ref()).addr(),
@@ -185,7 +185,7 @@ impl Fd {
         scratch.reset();
         if (error != Errno::SUCCESS) { return Result{ error, value: "" } };
         if (count > buffer.len()) {
-            return Result{ error: Errno::IO, value: "" }
+            return Result{ error: Errno::IO, value: "" };
         }
         Result{ error, value: slices::slice_at(buffer, 0, count) }
     }
@@ -217,7 +217,7 @@ impl ArgsScratch {
         self.text_bytes.* = 0;
         local error = raw::args_sizes_get(self.count, self.text_bytes);
         if (error != Errno::SUCCESS) {
-            return Result{ error, value: ArgSizes{ count: 0, text_bytes: 0 } }
+            return Result{ error, value: ArgSizes{ count: 0, text_bytes: 0 } };
         }
         Result{
             error,
@@ -244,19 +244,19 @@ impl ArgsScratch {
     ) -> Result<M::&[M::&[u8]]> {
         local sizes = self.sizes();
         if (sizes.error() != Errno::SUCCESS) {
-            return Result{ error: sizes.error(), value: [] }
+            return Result{ error: sizes.error(), value: [] };
         }
         local required = sizes.unwrap();
         if (pointers.len() < required.count
             || views.len() < required.count
             || text.len() < required.text_bytes) {
-            return Result{ error: Errno::INVAL, value: [] }
+            return Result{ error: Errno::INVAL, value: [] };
         }
         if (required.count == 0) {
-            return Result{ error: Errno::SUCCESS, value: [] }
+            return Result{ error: Errno::SUCCESS, value: [] };
         }
         if (required.text_bytes == 0) {
-            return Result{ error: Errno::IO, value: [] }
+            return Result{ error: Errno::IO, value: [] };
         }
         local error =
             raw::args_get(slice_start_mut(pointers), slice_start_mut(text));
@@ -266,12 +266,12 @@ impl ArgsScratch {
             if (i == required.count) { break };
             local address = pointers[i];
             if (address < base || address - base >= required.text_bytes) {
-                return Result{ error: Errno::IO, value: [] }
+                return Result{ error: Errno::IO, value: [] };
             }
             local start = address - base;
             local end = loop (at = start) {
                 if (at == required.text_bytes) {
-                    return Result{ error: Errno::IO, value: [] }
+                    return Result{ error: Errno::IO, value: [] };
                 }
                 if (text[at] == '\0') { break at };
                 continue at + 1;

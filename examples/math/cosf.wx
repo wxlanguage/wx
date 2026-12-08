@@ -23,7 +23,7 @@ pub func cosf(x: f32) -> f32 {
             1
         } else {
             k_cosf(x64)
-        }
+        };
     }
     if (ix <= 0x407b53d1) {
         // |x| ~<= 5*pi/4
@@ -34,7 +34,7 @@ pub func cosf(x: f32) -> f32 {
             k_sinf(x64 + C1_PIO2)
         } else {
             k_sinf(C1_PIO2 - x64)
-        }
+        };
     }
 
     if (ix <= 0x40e231d5) {
@@ -46,7 +46,7 @@ pub func cosf(x: f32) -> f32 {
             k_sinf(-x64 - C3_PIO2)
         } else {
             k_sinf(x64 - C3_PIO2)
-        }
+        };
     }
 
     // cos(Inf or NaN) is NaN

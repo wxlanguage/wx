@@ -2342,7 +2342,7 @@ impl<'a> Builder<'a> {
 	/// Statement separators and inter-entry comments are shared by function
 	/// bodies and expression blocks; brace layout belongs to their callers.
 	/// Every statement ends in `;`, a block-like one's only while it stays
-	/// on one line, and the tail in none.
+	/// on one line, and the tail in none, a jump's only while it breaks.
 	fn build_block_statements(
 		&mut self,
 		entries: &[Entry],
@@ -2369,7 +2369,16 @@ impl<'a> Builder<'a> {
 			previous_end = Some(entry_span.end);
 			let last = index + 1 == entries.len();
 			match entry {
-				Entry::Tail(tail) => inner.push(self.build_expression(tail)),
+				Entry::Tail(tail) => {
+					inner.push(self.build_expression(tail));
+					// A jump yields no value, so it reads as a statement once
+					// the block breaks. Outside the jump's own group, so the
+					// block's layout decides it.
+					if self.ast.expr(tail).is_jump() {
+						let semi = self.text(Text::Semi);
+						inner.push(self.arena.alloc(Node::IfBroken(semi)));
+					}
+				}
 				Entry::Statement(statement) => {
 					match self.ast.statement(statement) {
 						ast::Statement::Expression(expression)

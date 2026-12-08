@@ -545,6 +545,17 @@ impl Expression {
 				| Expression::Match { .. }
 		)
 	}
+
+	/// `break`, `continue` or `return`: control leaves, so no value reaches
+	/// the enclosing block.
+	pub fn is_jump(&self) -> bool {
+		matches!(
+			self,
+			Expression::Break { .. }
+				| Expression::Continue { .. }
+				| Expression::Return { .. }
+		)
+	}
 }
 
 /// A generic parameter declaration: a type, `T` or `T: Bound1 + Bound2`, or

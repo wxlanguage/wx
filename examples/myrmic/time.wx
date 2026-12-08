@@ -78,13 +78,13 @@ pub func wait(duration: Duration, scratch: M::*[u8]) -> Status {
 /// Returns `Status::EAGAIN` on embedded hosts before clock sync completes.
 pub func now(scratch: M::*[u8]) -> Result<Duration> {
     if (scratch.len() < Duration::POSTCARD_MAX_SIZE) {
-        return Result::err(Status::ENOMEM, Duration::ZERO)
+        return Result::err(Status::ENOMEM, Duration::ZERO);
     }
     local res = host::time::now_host(scratch).into_result();
     if (res.is_err()) { return Result::err(res.status(), Duration::ZERO) };
     local len = res.unwrap();
     if (len > scratch.len()) {
-        return Result::err(Status::GENERIC_ERROR, Duration::ZERO)
+        return Result::err(Status::GENERIC_ERROR, Duration::ZERO);
     }
     Duration::decode(scratch.subslice(0, len))
 }
@@ -93,13 +93,13 @@ pub func now(scratch: M::*[u8]) -> Result<Duration> {
 /// `scratch` must be at least `Duration::POSTCARD_MAX_SIZE` (15) bytes.
 pub func uptime(scratch: M::*[u8]) -> Result<Duration> {
     if (scratch.len() < Duration::POSTCARD_MAX_SIZE) {
-        return Result::err(Status::ENOMEM, Duration::ZERO)
+        return Result::err(Status::ENOMEM, Duration::ZERO);
     }
     local res = host::time::uptime_host(scratch).into_result();
     if (res.is_err()) { return Result::err(res.status(), Duration::ZERO) };
     local len = res.unwrap();
     if (len > scratch.len()) {
-        return Result::err(Status::GENERIC_ERROR, Duration::ZERO)
+        return Result::err(Status::GENERIC_ERROR, Duration::ZERO);
     }
     Duration::decode(scratch.subslice(0, len))
 }

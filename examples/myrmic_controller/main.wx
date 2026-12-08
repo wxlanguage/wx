@@ -63,17 +63,17 @@ func command_sample(meta: Metadata, arg_size: u32) -> HandlerResult {
     local resolved = Tap::resolve(TEMPERATURE_TAP, sc.id_slot);
     if (resolved.is_err()) {
         _ = myrmic::logging::error("tap 'temperature': resolve failed");
-        return myrmic::fail("tap resolve failed")
+        return myrmic::fail("tap resolve failed");
     }
     local tap_opt = resolved.unwrap();
     if (tap_opt.is_none()) {
         _ = myrmic::warn("tap 'temperature' is not registered on this node");
-        return HandlerResult::Ok
+        return HandlerResult::Ok;
     }
     local reading = tap_opt.unwrap().read_f32(sc.val_buf, sc.ts_slot);
     if (reading.is_err()) {
         _ = myrmic::logging::error("tap 'temperature': read failed");
-        return myrmic::fail("tap read failed")
+        return myrmic::fail("tap read failed");
     }
     local reading_opt = reading.unwrap();
     if (reading_opt.is_none()) { return HandlerResult::Ok };
@@ -86,7 +86,7 @@ func command_sample(meta: Metadata, arg_size: u32) -> HandlerResult {
         sc.req_buf,
     )
         .is_err()) {
-        return myrmic::fail("publish failed")
+        return myrmic::fail("publish failed");
     }
     HandlerResult::Ok
 }
@@ -99,7 +99,7 @@ func command_set_heating(meta: Metadata, arg_size: u32) -> HandlerResult {
     if (raw.is_err()) { return myrmic::fail("read args failed") };
     local dec = Decoder::new(raw.unwrap()).read_bool();
     if (dec.is_err() || !dec.next.is_eof()) {
-        return myrmic::fail("invalid bool")
+        return myrmic::fail("invalid bool");
     }
     local on = dec.value;
 
@@ -141,7 +141,7 @@ func command_set_heating(meta: Metadata, arg_size: u32) -> HandlerResult {
         sc.req_buf,
     )
         .is_err()) {
-        return myrmic::fail("publish failed")
+        return myrmic::fail("publish failed");
     }
     HandlerResult::Ok
 }

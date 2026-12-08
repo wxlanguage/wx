@@ -44,7 +44,7 @@ impl Site {
         if (d2.is_err()) { return Result::err(d2.status, Self::DEFAULT) };
         local d3 = d2.next.read_f32();
         if (d3.is_err() || !d3.next.is_eof()) {
-            return Result::err(Status::ERR_SERIALISATION, Self::DEFAULT)
+            return Result::err(Status::ERR_SERIALISATION, Self::DEFAULT);
         }
         Result::ok(Self{
             temperature: d0.value,
@@ -91,7 +91,7 @@ func save_and_publish(
     if (encoded.is_err()) { return myrmic::fail("encode failed") };
     local payload = encoded.unwrap();
     if (Kv::private().put(KEY_SITE, payload, sc.req_buf).is_err()) {
-        return myrmic::fail("kv put failed")
+        return myrmic::fail("kv put failed");
     }
     if (do_publish) {
         if (myrmic::publish_event(
@@ -100,7 +100,7 @@ func save_and_publish(
             sc.req_buf,
         )
             .is_err()) {
-            return myrmic::fail("publish failed")
+            return myrmic::fail("publish failed");
         }
     }
     HandlerResult::Ok
@@ -123,7 +123,7 @@ func event_temperature(meta: Metadata, arg_size: u32) -> HandlerResult {
     if (raw.is_err()) { return myrmic::fail("read args failed") };
     local dec = Decoder::new(raw.unwrap()).read_f32();
     if (dec.is_err() || !dec.next.is_eof()) {
-        return myrmic::fail("invalid temperature")
+        return myrmic::fail("invalid temperature");
     }
     local loaded = load_site(sc);
     if (loaded.is_err()) { return myrmic::fail("kv load failed") };
@@ -148,7 +148,7 @@ func event_heating_state(meta: Metadata, arg_size: u32) -> HandlerResult {
     if (raw.is_err()) { return myrmic::fail("read args failed") };
     local dec = Decoder::new(raw.unwrap()).read_bool();
     if (dec.is_err() || !dec.next.is_eof()) {
-        return myrmic::fail("invalid heating_state")
+        return myrmic::fail("invalid heating_state");
     }
     local loaded = load_site(sc);
     if (loaded.is_err()) { return myrmic::fail("kv load failed") };
@@ -175,7 +175,7 @@ func command_set_target(meta: Metadata, arg_size: u32) -> HandlerResult {
     if (d0.is_err()) { return myrmic::fail("invalid target low") };
     local d1 = d0.next.read_f32();
     if (d1.is_err() || !d1.next.is_eof()) {
-        return myrmic::fail("invalid target high")
+        return myrmic::fail("invalid target high");
     }
     local loaded = load_site(sc);
     if (loaded.is_err()) { return myrmic::fail("kv load failed") };

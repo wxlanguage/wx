@@ -94,13 +94,13 @@ func decode(src: host::encoded::&[u8], dst: host::pixels::*[u32]) -> Decoded {
             width,
             height,
             written: 0,
-        }
+        };
     }
     local count = width * height;
     local end = src.len() - 8;
     local marker = Reader::new(src).take(end).next.read_u64_be();
     if (marker.value != 1) {
-        return Decoded{ status: Status::Invalid, width, height, written: 0 }
+        return Decoded{ status: Status::Invalid, width, height, written: 0 };
     }
 
     local index = RawPtr::<scratch, u32>::from_addr(0);

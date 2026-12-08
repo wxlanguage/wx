@@ -15,7 +15,7 @@ impl Outlet {
         local zero = Self{ handle: OutletHandle(0), type_id: 0 };
         local resolved = host::outlet::outlet_resolve(name).into_result();
         if (resolved.is_err()) {
-            return Result::err(resolved.status(), Option::none(zero))
+            return Result::err(resolved.status(), Option::none(zero));
         }
         local opt = resolved.unwrap();
         if (opt.is_none()) { return Result::ok(Option::none(zero)) };

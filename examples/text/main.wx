@@ -41,7 +41,7 @@ func stats(input: heap::&[u8]) -> (u32, u32, u32) {
         local (it, step) = it.next();
         if (step.is_none()) { break words };
         if (step.unwrap().is_ascii_whitespace()) {
-            continue (it, words, False)
+            continue (it, words, False);
         }
         continue (it, if (in_word) { words } else { words + 1 }, True);
     };

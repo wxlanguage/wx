@@ -73,7 +73,7 @@ impl String {
         loop (at: M::Size = 0, count: M::Size = 0) {
             if (at == len) { break count };
             if (utf8::is_continuation(self.bytes[at])) {
-                continue (at + 1, count)
+                continue (at + 1, count);
             }
             continue (at + 1, count + 1);
         }
@@ -159,7 +159,7 @@ impl String {
         local last = self.len() - target.len();
         loop (at: M::Size = 0) {
             if (bytes_match(self.as_bytes(), at, target.as_bytes())) {
-                break True
+                break True;
             }
             if (at == last) { break False };
             continue at + 1;
@@ -177,7 +177,7 @@ impl String {
         loop (at: M::Size = 0) {
             if (at == len) { break True };
             if (!self.bytes[at].eq_ignore_ascii_case(other.bytes[at])) {
-                break False
+                break False;
             }
             continue at + 1;
         }
@@ -188,7 +188,7 @@ impl String {
         local len = self.len();
         local start = loop (at: M::Size = 0) {
             if (at == len || !self.bytes[at].is_ascii_whitespace()) {
-                break at
+                break at;
             }
             continue at + 1;
         };
@@ -199,7 +199,7 @@ impl String {
     pub func trim_ascii_end<M: Memory>(self: M::&Self) -> M::&Self {
         local end = loop (at: M::Size = self.len()) {
             if (at == 0 || !self.bytes[at - 1].is_ascii_whitespace()) {
-                break at
+                break at;
             }
             continue at - 1;
         };

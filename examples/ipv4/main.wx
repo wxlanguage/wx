@@ -29,7 +29,7 @@ func parse<M: Memory>(text: M::&[u8]) -> Parsed<M> {
         local address = (address << 8) | octet;
         if (part == 3) {
             if (end != text.len()) { return failure(end) };
-            break Parsed(True, address, end)
+            break Parsed(True, address, end);
         }
         if (end == text.len()) { return failure(end) };
         (end + 1, part + 1, address)

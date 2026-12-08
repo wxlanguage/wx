@@ -29,7 +29,7 @@ impl Tap {
         local zero = Self{ handle: TapHandle(0), type_id: 0 };
         local resolved = host::tap::tap_resolve(name).into_result();
         if (resolved.is_err()) {
-            return Result::err(resolved.status(), Option::none(zero))
+            return Result::err(resolved.status(), Option::none(zero));
         }
         local opt = resolved.unwrap();
         if (opt.is_none()) { return Result::ok(Option::none(zero)) };
@@ -69,13 +69,13 @@ impl Tap {
             } else {
                 res.status()
             };
-            return Result::err(status, Option::none(empty))
+            return Result::err(status, Option::none(empty));
         }
         local opt = res.unwrap();
         if (opt.is_none()) { return Result::ok(Option::none(empty)) };
         local len = opt.unwrap();
         if (len > buf.len()) {
-            return Result::err(Status::GENERIC_ERROR, Option::none(empty))
+            return Result::err(Status::GENERIC_ERROR, Option::none(empty));
         }
         Result::ok(Option::some(RetainedSample{
             payload: buf.subslice(0, len),
@@ -91,17 +91,17 @@ impl Tap {
         ts_slot: M::*u64,
     ) -> Result<Option<f32>> {
         if (self.type_id != fnv1a_32("f32")) {
-            return Result::err(Status::TYPE_MISMATCH, Option::none(0.0))
+            return Result::err(Status::TYPE_MISMATCH, Option::none(0.0));
         }
         local sample = self.read_retained(buf, ts_slot);
         if (sample.is_err()) {
-            return Result::err(sample.status(), Option::none(0.0))
+            return Result::err(sample.status(), Option::none(0.0));
         }
         local opt = sample.unwrap();
         if (opt.is_none()) { return Result::ok(Option::none(0.0)) };
         local dec = Decoder::new(opt.unwrap().payload).read_f32();
         if (dec.is_err() || !dec.next.is_eof()) {
-            return Result::err(Status::ERR_SERIALISATION, Option::none(0.0))
+            return Result::err(Status::ERR_SERIALISATION, Option::none(0.0));
         }
         Result::ok(Option::some(dec.value))
     }
@@ -116,13 +116,13 @@ impl Tap {
             } else {
                 res.status()
             };
-            return Result::err(status, Option::none(""))
+            return Result::err(status, Option::none(""));
         }
         local opt = res.unwrap();
         if (opt.is_none()) { return Result::ok(Option::none("")) };
         local len = opt.unwrap();
         if (len > buf.len()) {
-            return Result::err(Status::GENERIC_ERROR, Option::none(""))
+            return Result::err(Status::GENERIC_ERROR, Option::none(""));
         }
         Result::ok(Option::some(buf.subslice(0, len)))
     }

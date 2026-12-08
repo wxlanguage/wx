@@ -77,7 +77,7 @@ impl Config {
         if (h.is_err()) { return Result::err(h.status, Self::DEFAULT) };
         local p = h.next.read_u64();
         if (p.is_err() || !p.next.is_eof()) {
-            return Result::err(Status::ERR_SERIALISATION, Self::DEFAULT)
+            return Result::err(Status::ERR_SERIALISATION, Self::DEFAULT);
         }
         Result::ok(Self{
             target_c: t.value,
@@ -117,7 +117,7 @@ impl State {
         if (m.is_err()) { return Result::err(m.status, Self::INITIAL) };
         local mode_opt = Mode::from_u32(m.value);
         if (mode_opt.is_none()) {
-            return Result::err(Status::ERR_SERIALISATION, Self::INITIAL)
+            return Result::err(Status::ERR_SERIALISATION, Self::INITIAL);
         }
         local temp = m.next.read_f32();
         if (temp.is_err()) { return Result::err(temp.status, Self::INITIAL) };
@@ -125,7 +125,7 @@ impl State {
         if (duty.is_err()) { return Result::err(duty.status, Self::INITIAL) };
         local samples = duty.next.read_u32();
         if (samples.is_err() || !samples.next.is_eof()) {
-            return Result::err(Status::ERR_SERIALISATION, Self::INITIAL)
+            return Result::err(Status::ERR_SERIALISATION, Self::INITIAL);
         }
         Result::ok(Self{
             mode: mode_opt.unwrap(),
@@ -152,19 +152,19 @@ pub func decide(cfg: Config, prev: Mode, temp_c: f32) -> Decision {
 
     if (prev == Mode::Heating) {
         if (temp_c <= high) {
-            return Decision{ mode: Mode::Heating, fan_duty: 0.0 }
+            return Decision{ mode: Mode::Heating, fan_duty: 0.0 };
         }
-        return Decision{ mode: Mode::Idle, fan_duty: 0.0 }
+        return Decision{ mode: Mode::Idle, fan_duty: 0.0 };
     }
 
     if (prev == Mode::Cooling) {
         if (temp_c <= cfg.target_c) {
-            return Decision{ mode: Mode::Idle, fan_duty: 0.0 }
+            return Decision{ mode: Mode::Idle, fan_duty: 0.0 };
         }
         return Decision{
             mode: Mode::Cooling,
             fan_duty: cooling_duty(temp_c, high),
-        }
+        };
     }
 
     if (temp_c < low) { return Decision{ mode: Mode::Heating, fan_duty: 0.0 } };
@@ -172,7 +172,7 @@ pub func decide(cfg: Config, prev: Mode, temp_c: f32) -> Decision {
         return Decision{
             mode: Mode::Cooling,
             fan_duty: cooling_duty(temp_c, high),
-        }
+        };
     }
     Decision{ mode: Mode::Idle, fan_duty: 0.0 }
 }

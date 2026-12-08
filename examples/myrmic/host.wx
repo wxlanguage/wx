@@ -285,7 +285,7 @@ impl RawNonEmptyLen {
     pub func into_result(self: Self) -> Result<Option<u32>> {
         if (self.raw == 0) { return Result::ok(Option::none(0)) };
         if (self.raw < 0) {
-            return Result::err(Status(self.raw), Option::none(0))
+            return Result::err(Status(self.raw), Option::none(0));
         }
         Result::ok(Option::some(transmute::<i32, u32>(self.raw)))
     }
@@ -303,7 +303,7 @@ impl RawOptLen {
     pub func into_result(self: Self) -> Result<Option<u32>> {
         if (self.raw == -1) { return Result::ok(Option::none(0)) };
         if (self.raw < 0) {
-            return Result::err(Status(self.raw), Option::none(0))
+            return Result::err(Status(self.raw), Option::none(0));
         }
         Result::ok(Option::some(transmute::<i32, u32>(self.raw)))
     }
@@ -351,7 +351,7 @@ pub struct RawHandle<H: StackValue where { Repr = i32 }>(raw: i32);
 impl<H: StackValue where { Repr = i32 }> RawHandle<H> {
     pub func into_result(self: Self) -> Result<H> {
         if (self.raw < 0) {
-            return Result::err(Status(self.raw), transmute::<i32, H>(0))
+            return Result::err(Status(self.raw), transmute::<i32, H>(0));
         }
         Result::ok(transmute::<i32, H>(self.raw))
     }
@@ -370,7 +370,7 @@ impl<H: StackValue where { Repr = i32 }> RawOptHandle<H> {
         local zero = transmute::<i32, H>(0);
         if (self.raw == -1) { return Result::ok(Option::none(zero)) };
         if (self.raw < 0) {
-            return Result::err(Status(self.raw), Option::none(zero))
+            return Result::err(Status(self.raw), Option::none(zero));
         }
         Result::ok(Option::some(transmute::<i32, H>(self.raw)))
     }

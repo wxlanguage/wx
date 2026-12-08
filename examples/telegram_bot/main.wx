@@ -226,7 +226,7 @@ func parse_roll(args: Input) -> Option<Roll> {
         )
     };
     if (count < 1 || count > 100 || sides < 2 || sides > 1000000) {
-        return None()
+        return None();
     }
     Some(Roll{ count, sides })
 }
@@ -234,7 +234,9 @@ func parse_roll(args: Input) -> Option<Roll> {
 func show_roll(res: Response, args: Input) -> Response {
     local parsed = parse_roll(args);
     if (parsed.is_none()) {
-        return res.text("Usage: /roll [NdM], with 1<=N<=100 and 2<=M<=1000000.")
+        return res.text(
+            "Usage: /roll [NdM], with 1<=N<=100 and 2<=M<=1000000.",
+        );
     }
     local roll = parsed.unwrap();
     local o = res.decimal(roll.count).text("d").decimal(roll.sides).text(": ");
@@ -300,7 +302,7 @@ func oracle(index: u32) -> Text {
 
 func show_oracle(res: Response, args: Input) -> Response {
     if (telegram::trim(args).len() == 0) {
-        return res.text("Ask a question: /8ball will it compile?")
+        return res.text("Ask a question: /8ball will it compile?");
     }
     res.text("🎱 ").text(oracle(telegram::random() % 8))
 }
@@ -396,7 +398,7 @@ func start_quiz(res: Response, chat_id: i64) -> Response {
         if (index == NO_SLOT) {
             return res.text(
                 "State table is full; I am tracking too many chats.",
-            )
+            );
         }
         slots[index].chat_id = chat_id;
         slots[index].active = 0;
@@ -405,7 +407,7 @@ func start_quiz(res: Response, chat_id: i64) -> Response {
         slots[index].answered = 0;
     }
     if (slots[index].active != 0) {
-        return ask(res.text("A quiz is running.\n\n"), index)
+        return ask(res.text("A quiz is running.\n\n"), index);
     }
     slots[index].active = 1;
     slots[index].question = telegram::random() % QUESTION_COUNT;
@@ -415,11 +417,11 @@ func start_quiz(res: Response, chat_id: i64) -> Response {
 func answer_quiz(res: Response, chat_id: i64, answer: Input) -> Response {
     local index = find_slot(chat_id);
     if (index == NO_SLOT) {
-        return res.text("No quiz is running. Send /quiz to start one.")
+        return res.text("No quiz is running. Send /quiz to start one.");
     }
     local slots = chats();
     if (slots[index].active == 0) {
-        return res.text("No quiz is running. Send /quiz to start one.")
+        return res.text("No quiz is running. Send /quiz to start one.");
     }
     local choice = telegram::parse_u32(telegram::trim(answer)).unwrap_or(0);
     if (choice < 1 || choice > 3) { return res.text("Reply with 1, 2 or 3.") };
@@ -446,11 +448,11 @@ func answer_quiz(res: Response, chat_id: i64, answer: Input) -> Response {
 func skip_question(res: Response, chat_id: i64) -> Response {
     local index = find_slot(chat_id);
     if (index == NO_SLOT) {
-        return res.text("No quiz is running. Send /quiz to start one.")
+        return res.text("No quiz is running. Send /quiz to start one.");
     }
     local slots = chats();
     if (slots[index].active == 0) {
-        return res.text("No quiz is running. Send /quiz to start one.")
+        return res.text("No quiz is running. Send /quiz to start one.");
     }
     local q = question_at(slots[index].question);
     local o = res.text("Skipped. The answer was ")
@@ -485,7 +487,7 @@ func reset_quiz(res: Response, chat_id: i64) -> Response {
 func show_score(res: Response, chat_id: i64) -> Response {
     local index = find_slot(chat_id);
     if (index == NO_SLOT) {
-        return res.text("No quiz yet. Send /quiz to start one.")
+        return res.text("No quiz yet. Send /quiz to start one.");
     }
     local slot = chats()[index];
     local o = res.text("Score: ")
@@ -592,11 +594,11 @@ impl telegram::Bot for App {
     ) -> Response {
         local chat_id = ctx.chat_id();
         if (text.len() == 0) {
-            return res.text("Send /help to see what I can do.")
+            return res.text("Send /help to see what I can do.");
         }
         local index = find_slot(chat_id);
         if (index != NO_SLOT && chats()[index].active != 0) {
-            return answer_quiz(res, chat_id, text)
+            return answer_quiz(res, chat_id, text);
         }
         res.text("Hi! Send /help to see what I can do.")
     }

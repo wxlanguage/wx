@@ -210,7 +210,7 @@ pub func trim_end(text: Input) -> Input {
     loop (end: u32 = text.len()) {
         if (end == 0) { break "" };
         if (!is_space(text[end - 1])) {
-            break ptr::slice_from_parts(text.as_ref(), end)
+            break ptr::slice_from_parts(text.as_ref(), end);
         }
         continue end - 1;
     }
@@ -224,7 +224,7 @@ pub func split_word(text: Input) -> (Input, Input) {
     loop (at: u32 = 0) {
         if (at == text.len()) { break (text, "") };
         if (is_space(text[at])) {
-            break (prefix(text, at), trim_start(tail(text, at + 1)))
+            break (prefix(text, at), trim_start(tail(text, at + 1)));
         }
         continue at + 1;
     }
@@ -243,10 +243,10 @@ pub func command_name(word: Input) -> Input {
     if (word.len() <= 1) { return "" };
     loop (end: u32 = 1) {
         if (end == word.len()) {
-            break ptr::slice_from_parts(word[1].&, word.len() - 1)
+            break ptr::slice_from_parts(word[1].&, word.len() - 1);
         }
         if (word[end] == '@') {
-            break ptr::slice_from_parts(word[1].&, end - 1)
+            break ptr::slice_from_parts(word[1].&, end - 1);
         }
         continue end + 1;
     }
@@ -391,9 +391,9 @@ pub func serve<B: Bot>(
         local found = find_command(commands, name);
         if (found.is_some()) {
             local action = commands[found.unwrap()].action;
-            return bot.command(res, ctx, action, args).written()
+            return bot.command(res, ctx, action, args).written();
         }
-        return bot.unknown(res, ctx, name).written()
+        return bot.unknown(res, ctx, name).written();
     }
 
     bot.message(res, ctx, text).written()

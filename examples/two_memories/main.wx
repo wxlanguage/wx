@@ -55,7 +55,7 @@ func decide(packet: host::io::&[u8]) -> Verdict {
     if (packet.len() < HEADER_LEN) { return Verdict::Malformed };
     if (packet[0] != 1) { return Verdict::Malformed };
     if (HEADER_LEN + transmute::<u8, u32>(packet[4]) != packet.len()) {
-        return Verdict::Malformed
+        return Verdict::Malformed;
     }
 
     local protocol = packet[1];

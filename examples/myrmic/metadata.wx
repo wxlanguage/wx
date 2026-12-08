@@ -87,7 +87,7 @@ impl Sri {
                 status: Status::ERR_SERIALISATION,
                 next: dec,
                 value: Self::NIL,
-            }
+            };
         }
         local parsed = Self::from_bytes(raw_bytes.value);
         if (parsed.is_err()) {
@@ -95,7 +95,7 @@ impl Sri {
                 status: Status::ERR_SERIALISATION,
                 next: dec,
                 value: Self::NIL,
-            }
+            };
         }
         Decoded{
             status: Status::SUCCESS,
@@ -107,7 +107,7 @@ impl Sri {
     /// Formats `self` as lowercase hyphenated UUID text (36 ASCII bytes) into `dst`.
     pub func format_uuid(self: Self, dst: M::*[u8]) -> Result<M::&[u8]> {
         if (dst.len() < Self::UUID_STR_LEN) {
-            return Result::err(Status::ENOMEM, "")
+            return Result::err(Status::ENOMEM, "");
         }
         // Bytes 0..4 (8 hex chars)
         write_hex_u64(dst, 0, self.hi >> 32, 8);

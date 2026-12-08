@@ -94,11 +94,11 @@ impl FreqTable {
         loop (at = hash_u64(id) & mask) {
             if (slots[at].count == 0) {
                 slots[at] = Entry{ id, count: delta };
-                break True
+                break True;
             }
             if (slots[at].id == id) {
                 slots[at].count += delta;
-                break False
+                break False;
             }
             continue (at + 1) & mask;
         }

@@ -13,7 +13,7 @@ impl Pin {
     pub func try_get(pin: u32) -> Result<Option<Self>> {
         local sup = Self::is_supported(pin);
         if (sup.is_err()) {
-            return Result::err(sup.status(), Option::none(Self::from_raw(0)))
+            return Result::err(sup.status(), Option::none(Self::from_raw(0)));
         }
         if (sup.unwrap()) {
             Result::ok(Option::some(Self::from_raw(pin)))

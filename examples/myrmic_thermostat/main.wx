@@ -109,7 +109,7 @@ func save_state(state: State, ws: Workspace) -> Status {
 func load_timer(ws: Workspace) -> Result<Option<TimerHandle>> {
     local raw = Kv::private().get(KEY_TIMER, ws.req_buf, ws.rsp_buf);
     if (raw.is_err()) {
-        return Result::err(raw.status(), Option::none(TimerHandle(0)))
+        return Result::err(raw.status(), Option::none(TimerHandle(0)));
     }
     local opt = raw.unwrap();
     if (opt.is_none()) { return Result::ok(Option::none(TimerHandle(0))) };
@@ -118,7 +118,7 @@ func load_timer(ws: Workspace) -> Result<Option<TimerHandle>> {
         return Result::err(
             Status::ERR_SERIALISATION,
             Option::none(TimerHandle(0)),
-        )
+        );
     }
     Result::ok(Option::some(TimerHandle(dec.value)))
 }
@@ -136,7 +136,7 @@ func is_paused(ws: Workspace) -> Result<Bool> {
     if (opt.is_none()) { return Result::ok(False) };
     local dec = Decoder::new(opt.unwrap()).read_bool();
     if (dec.is_err() || !dec.next.is_eof()) {
-        return Result::err(Status::ERR_SERIALISATION, False)
+        return Result::err(Status::ERR_SERIALISATION, False);
     }
     Result::ok(dec.value)
 }
@@ -213,13 +213,13 @@ func run_control_step(ws: Workspace) -> HandlerResult {
 
     local paused_res = is_paused(ws);
     if (paused_res.is_err()) {
-        return myrmic::fail("failed to load paused flag")
+        return myrmic::fail("failed to load paused flag");
     }
     if (paused_res.unwrap()) {
         if (apply_actuators(Mode::Paused, 0.0, ws).is_err()) {
-            return myrmic::fail("failed to hold actuators off while paused")
+            return myrmic::fail("failed to hold actuators off while paused");
         }
-        return HandlerResult::Ok
+        return HandlerResult::Ok;
     }
 
     // Resolve and read room temperature tap (`f32`).
@@ -230,7 +230,7 @@ func run_control_step(ws: Workspace) -> HandlerResult {
 
     local sample_res = tap_opt.unwrap().read_f32(ws.val_buf, ws.ts_slot);
     if (sample_res.is_err()) {
-        return myrmic::fail("failed to read room temperature")
+        return myrmic::fail("failed to read room temperature");
     }
     local sample_opt = sample_res.unwrap();
     if (sample_opt.is_none()) { return handle_missing_sensor(cfg, prev, ws) };
@@ -246,12 +246,12 @@ func run_control_step(ws: Workspace) -> HandlerResult {
         ws.req_buf,
     )
         .is_err()) {
-        return myrmic::fail("failed to record temperature telemetry")
+        return myrmic::fail("failed to record temperature telemetry");
     }
 
     local decision = decide(cfg, prev.mode, temp_c);
     if (apply_actuators(decision.mode, decision.fan_duty, ws).is_err()) {
-        return myrmic::fail("failed to update HVAC actuators")
+        return myrmic::fail("failed to update HVAC actuators");
     }
 
     local next_state = State{
@@ -261,7 +261,7 @@ func run_control_step(ws: Workspace) -> HandlerResult {
         samples: prev.samples + 1,
     };
     if (save_state(next_state, ws).is_err()) {
-        return myrmic::fail("failed to persist thermostat state")
+        return myrmic::fail("failed to persist thermostat state");
     }
 
     if (decision.mode != prev.mode) {
@@ -273,7 +273,7 @@ func run_control_step(ws: Workspace) -> HandlerResult {
             ws,
         )
             .is_err()) {
-            return myrmic::fail("failed to publish mode change event")
+            return myrmic::fail("failed to publish mode change event");
         }
     }
 
@@ -281,7 +281,7 @@ func run_control_step(ws: Workspace) -> HandlerResult {
         _ = myrmic::warn("room temperature exceeded overheat threshold");
         local alert = encode_overheat_alert(temp_c, cfg.target_c, ws.val_buf);
         if (alert.is_err()) {
-            return myrmic::fail("failed to encode overheat alert")
+            return myrmic::fail("failed to encode overheat alert");
         }
         if (myrmic::publish_event(
             EVENT_OVERHEAT,
@@ -289,7 +289,7 @@ func run_control_step(ws: Workspace) -> HandlerResult {
             ws.req_buf,
         )
             .is_err()) {
-            return myrmic::fail("failed to publish overheat alert")
+            return myrmic::fail("failed to publish overheat alert");
         }
     }
 
@@ -303,7 +303,7 @@ func handle_missing_sensor(
 ) -> HandlerResult {
     _ = myrmic::warn("room_temp_c tap unavailable; entering safe shutoff");
     if (apply_actuators(Mode::SensorMissing, 0.0, ws).is_err()) {
-        return myrmic::fail("failed to shut off actuators")
+        return myrmic::fail("failed to shut off actuators");
     }
     local next_state = State{
         mode: Mode::SensorMissing,
@@ -312,7 +312,7 @@ func handle_missing_sensor(
         samples: prev.samples,
     };
     if (save_state(next_state, ws).is_err()) {
-        return myrmic::fail("failed to persist safe-shutoff state")
+        return myrmic::fail("failed to persist safe-shutoff state");
     }
     if (prev.mode != Mode::SensorMissing) {
         if (publish_mode_change(
@@ -323,7 +323,7 @@ func handle_missing_sensor(
             ws,
         )
             .is_err()) {
-            return myrmic::fail("failed to publish sensor-missing event")
+            return myrmic::fail("failed to publish sensor-missing event");
         }
     }
     HandlerResult::Ok
@@ -352,37 +352,37 @@ func init(meta: Metadata, arg_size: u32) -> HandlerResult {
         Config::DEFAULT
     } else {
         if (arg_size > ws.arg_buf.len()) {
-            return myrmic::fail("init config argument too large")
+            return myrmic::fail("init config argument too large");
         }
         local raw = myrmic::get_arguments(ws.arg_buf);
         if (raw.is_err()) { return myrmic::fail("failed to read init args") };
         local decoded = Config::decode(raw.unwrap());
         if (decoded.is_err()) {
-            return myrmic::fail("invalid postcard Config in init args")
+            return myrmic::fail("invalid postcard Config in init args");
         }
         local c = decoded.unwrap();
         if (!c.is_valid()) {
-            return myrmic::fail("init Config fields out of valid range")
+            return myrmic::fail("init Config fields out of valid range");
         }
         c
     };
 
     if (save_config(cfg, ws).is_err()) {
-        return myrmic::fail("failed to save initial config")
+        return myrmic::fail("failed to save initial config");
     }
     if (save_state(State::INITIAL, ws).is_err()) {
-        return myrmic::fail("failed to save initial state")
+        return myrmic::fail("failed to save initial state");
     }
     if (set_paused(False, ws).is_err()) {
-        return myrmic::fail("failed to initialize paused flag")
+        return myrmic::fail("failed to initialize paused flag");
     }
 
     local timer = schedule_poll_timer(cfg.poll_ms, ws);
     if (timer.is_err()) {
-        return myrmic::fail("failed to schedule control loop timer")
+        return myrmic::fail("failed to schedule control loop timer");
     }
     if (save_timer(timer.unwrap(), ws).is_err()) {
-        return myrmic::fail("failed to persist timer handle")
+        return myrmic::fail("failed to persist timer handle");
     }
 
     _ = myrmic::info("thermostat cell initialized");
@@ -393,7 +393,7 @@ func init(meta: Metadata, arg_size: u32) -> HandlerResult {
 func tick(meta: Metadata, arg_size: u32) -> HandlerResult {
     _ = meta;
     if (myrmic::expect_void_args(arg_size).is_err()) {
-        return myrmic::fail("tick takes no arguments")
+        return myrmic::fail("tick takes no arguments");
     }
     run_control_step(workspace())
 }
@@ -403,16 +403,16 @@ func set_target(meta: Metadata, arg_size: u32) -> HandlerResult {
     _ = meta;
     local ws = workspace();
     if (arg_size == 0 || arg_size > ws.arg_buf.len()) {
-        return myrmic::fail("invalid set_target argument size")
+        return myrmic::fail("invalid set_target argument size");
     }
     local raw = myrmic::get_arguments(ws.arg_buf);
     if (raw.is_err()) { return myrmic::fail("failed to read set_target args") };
     local dec = Decoder::new(raw.unwrap()).read_f32();
     if (dec.is_err() || !dec.next.is_eof()) {
-        return myrmic::fail("set_target expects a postcard f32")
+        return myrmic::fail("set_target expects a postcard f32");
     }
     if (!Config::is_valid_target(dec.value)) {
-        return myrmic::fail("target temperature must be within 5.0..=35.0 C")
+        return myrmic::fail("target temperature must be within 5.0..=35.0 C");
     }
 
     local cfg_res = load_config(ws);
@@ -424,7 +424,7 @@ func set_target(meta: Metadata, arg_size: u32) -> HandlerResult {
         poll_ms: old_cfg.poll_ms,
     };
     if (save_config(new_cfg, ws).is_err()) {
-        return myrmic::fail("failed to save updated target")
+        return myrmic::fail("failed to save updated target");
     }
     _ = myrmic::info("updated thermostat target temperature");
     run_control_step(ws)
@@ -435,17 +435,17 @@ func set_config(meta: Metadata, arg_size: u32) -> HandlerResult {
     _ = meta;
     local ws = workspace();
     if (arg_size == 0 || arg_size > ws.arg_buf.len()) {
-        return myrmic::fail("invalid set_config argument size")
+        return myrmic::fail("invalid set_config argument size");
     }
     local raw = myrmic::get_arguments(ws.arg_buf);
     if (raw.is_err()) { return myrmic::fail("failed to read set_config args") };
     local decoded = Config::decode(raw.unwrap());
     if (decoded.is_err()) {
-        return myrmic::fail("set_config expects a postcard Config")
+        return myrmic::fail("set_config expects a postcard Config");
     }
     local new_cfg = decoded.unwrap();
     if (!new_cfg.is_valid()) {
-        return myrmic::fail("Config values out of valid range")
+        return myrmic::fail("Config values out of valid range");
     }
 
     local old_cfg_res = load_config(ws);
@@ -453,7 +453,7 @@ func set_config(meta: Metadata, arg_size: u32) -> HandlerResult {
     local old_cfg = old_cfg_res.unwrap();
 
     if (save_config(new_cfg, ws).is_err()) {
-        return myrmic::fail("failed to save config")
+        return myrmic::fail("failed to save config");
     }
 
     if (new_cfg.poll_ms != old_cfg.poll_ms) {
@@ -464,10 +464,10 @@ func set_config(meta: Metadata, arg_size: u32) -> HandlerResult {
         }
         local next_timer = schedule_poll_timer(new_cfg.poll_ms, ws);
         if (next_timer.is_err()) {
-            return myrmic::fail("failed to reschedule control timer")
+            return myrmic::fail("failed to reschedule control timer");
         }
         if (save_timer(next_timer.unwrap(), ws).is_err()) {
-            return myrmic::fail("failed to save rescheduled timer handle")
+            return myrmic::fail("failed to save rescheduled timer handle");
         }
     }
 
@@ -490,10 +490,10 @@ func on_window_opened(meta: Metadata, arg_size: u32) -> HandlerResult {
     local prev = st_res.unwrap();
 
     if (set_paused(True, ws).is_err()) {
-        return myrmic::fail("failed to persist paused state")
+        return myrmic::fail("failed to persist paused state");
     }
     if (apply_actuators(Mode::Paused, 0.0, ws).is_err()) {
-        return myrmic::fail("failed to shut off actuators on window open")
+        return myrmic::fail("failed to shut off actuators on window open");
     }
 
     local next_state = State{
@@ -503,7 +503,7 @@ func on_window_opened(meta: Metadata, arg_size: u32) -> HandlerResult {
         samples: prev.samples,
     };
     if (save_state(next_state, ws).is_err()) {
-        return myrmic::fail("failed to save paused state")
+        return myrmic::fail("failed to save paused state");
     }
     if (prev.mode != Mode::Paused) {
         if (publish_mode_change(
@@ -514,7 +514,7 @@ func on_window_opened(meta: Metadata, arg_size: u32) -> HandlerResult {
             ws,
         )
             .is_err()) {
-            return myrmic::fail("failed to publish paused mode change")
+            return myrmic::fail("failed to publish paused mode change");
         }
     }
     _ = myrmic::info("window opened; HVAC paused");
@@ -527,7 +527,7 @@ func on_window_closed(meta: Metadata, arg_size: u32) -> HandlerResult {
     _ = arg_size;
     local ws = workspace();
     if (set_paused(False, ws).is_err()) {
-        return myrmic::fail("failed to clear paused state")
+        return myrmic::fail("failed to clear paused state");
     }
     _ = myrmic::info("window closed; resuming HVAC control");
     run_control_step(ws)

@@ -74,7 +74,7 @@ func skip_scope(dec: Decoder) -> Result<Decoder> {
         if (s.is_err()) { return Result::err(s.status, dec) };
         s.next
     } else {
-        return Result::err(Status::ERR_SERIALISATION, dec)
+        return Result::err(Status::ERR_SERIALISATION, dec);
     };
     local db_opt = after_ns.read_opt_bytes();
     if (db_opt.is_err()) { return Result::err(db_opt.status, dec) };
@@ -207,7 +207,7 @@ impl Kv {
     ) -> Result<Option<i32>> {
         local raw_val = self.get(key, req_scratch, rsp_scratch);
         if (raw_val.is_err()) {
-            return Result::err(raw_val.status(), Option::none(0))
+            return Result::err(raw_val.status(), Option::none(0));
         }
         local opt = raw_val.unwrap();
         if (opt.is_none()) { return Result::ok(Option::none(0)) };
@@ -371,7 +371,7 @@ pub func blob_store_raw(
     if (after_scope.is_err()) { return Result::err(after_scope.status(), "") };
     local hash_tag = after_scope.unwrap().read_variant();
     if (hash_tag.is_err() || hash_tag.value != 0) {
-        return Result::err(Status::ERR_SERIALISATION, "")
+        return Result::err(Status::ERR_SERIALISATION, "");
     }
     local hash_bytes = hash_tag.next.read_raw_bytes(32);
     if (hash_bytes.is_err()) { return Result::err(hash_bytes.status, "") };

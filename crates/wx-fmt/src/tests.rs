@@ -1337,6 +1337,42 @@ fn test_format_impl_trait_items() {
 }
 
 #[test]
+fn jumps_end_in_a_semicolon_once_their_block_breaks() {
+	let source = indoc! {"
+        func f(n: u32) -> Bool {
+            loop (at = n) {
+                if (at == 0) { break True }
+                if (at == 1) {
+                    g();
+                    break False
+                }
+                continue at - 1
+            }
+        }
+    "};
+	assert_eq!(
+		checked_format(source, 80, 4),
+		indoc! {"
+            func f(n: u32) -> Bool {
+                loop (at = n) {
+                    if (at == 0) { break True };
+                    if (at == 1) {
+                        g();
+                        break False;
+                    }
+                    continue at - 1;
+                }
+            }
+        "}
+	);
+	// A value block that fits keeps its jump unterminated.
+	assert_formatted_body(
+		"local x = if (c) { return 1 } else { 2 };",
+		"local x = if (c) { return 1 } else { 2 };",
+	);
+}
+
+#[test]
 fn test_format_block_like_statement_semicolon() {
 	// Flat non-final block-like expressions acquire a separator.
 	let case = TestCase::new(indoc! {"
@@ -1927,7 +1963,7 @@ fn test_format_inline_blocks() {
 		indoc! {"
             func f() -> i32 {
                 if (some_very_long_condition_variable) {
-                    return some_very_long_return_value_here
+                    return some_very_long_return_value_here;
                 }
                 0
             }
@@ -3214,11 +3250,23 @@ struct Roles<'t> {
 }
 
 impl Roles<'_> {
+	/// A jump in tail position gains `;` when its block breaks, so it may
+	/// come back as the block's last statement.
 	fn block(&self, a: ast::BlockId, b: ast::BlockId) {
 		let (a, b) = (self.a.block(a), self.b.block(b));
-		let (sa, sb) = (self.a.list(a.statements), self.b.list(b.statements));
+		let sa = self.a.list(a.statements);
+		let mut sb = self.b.list(b.statements);
+		let mut ta = a.tail;
+		if let (Some(x), None) = (ta, b.tail)
+			&& self.a.expr(x).is_jump()
+			&& let Some((&last, rest)) = sb.split_last()
+			&& let ast::Statement::Expression(y) = self.b.statement(last)
+		{
+			self.expr(x, y);
+			(ta, sb) = (None, rest);
+		}
 		assert_eq!(sa.len(), sb.len(), "statement count changed");
-		assert_eq!(a.tail.is_some(), b.tail.is_some(), "tail changed");
+		assert_eq!(ta.is_some(), b.tail.is_some(), "tail changed");
 		for (&x, &y) in sa.iter().zip(sb) {
 			match (self.a.statement(x), self.b.statement(y)) {
 				(
@@ -3232,7 +3280,7 @@ impl Roles<'_> {
 				_ => panic!("statement kind changed"),
 			}
 		}
-		if let (Some(x), Some(y)) = (a.tail, b.tail) {
+		if let (Some(x), Some(y)) = (ta, b.tail) {
 			self.expr(x, y);
 		}
 	}
@@ -3517,7 +3565,7 @@ fn function_bodies_always_break() {
 			assert!(output.ends_with("{\n    x\n}\n"), "{output}");
 			assert!(output.starts_with("func f(x: i32) -> i32 {"));
 		}
-		for body in ["foo()", "foo();", "a + b", "return 1", "_ = foo()"] {
+		for body in ["foo()", "foo();", "a + b", "return 1;", "_ = foo()"] {
 			assert_eq!(
 				checked_format(&format!("func f() {{ {body} }}"), 120, 4),
 				format!("func f() {{\n    {body}\n}}\n"),
@@ -3819,7 +3867,7 @@ fn chained_if_keeps_nested_expressions_independent() {
                     b()
                 } else {
                     c()
-                }
+                };
             }
         "},
 	);
@@ -3843,7 +3891,7 @@ fn redundant_else_if_wrappers_become_chains() {
                         b()
                     } else {
                         c()
-                    }
+                    };
                 }
             "},
 		),
@@ -3882,15 +3930,14 @@ fn mandatory_lines_prevent_flat_layout() {
 		);
 		assert!(output.starts_with("func f() {\n"), "{output}");
 		assert!(output.contains("} else {\n"), "{output}");
-		// The top-level rule deliberately allows an unterminated return whose
-		// operand is block-like when the whole thing is physically one line.
+		// A function body breaks, so its tail `return` ends in `;`.
 		assert_eq!(
 			checked_format(
 				"func f() { return if (true) { a() } else { b() } }",
 				120,
 				4
 			),
-			"func f() {\n    return if (true) { a() } else { b() }\n}\n"
+			"func f() {\n    return if (true) { a() } else { b() };\n}\n"
 		);
 		let output = checked_format(
 			"func f() { wrap(Point{ x: block { a(); } }) }",
@@ -4458,9 +4505,9 @@ fn singleton_value_wrappers_are_removed() {
 	for (source, expected) in [
 		("((x))", "x"),
 		("(x,)", "x"),
-		("continue (x + 1)", "continue x + 1"),
-		("return (f(x))", "return f(x)"),
-		("break (x)", "break x"),
+		("continue (x + 1)", "continue x + 1;"),
+		("return (f(x))", "return f(x);"),
+		("break (x)", "break x;"),
 		("local y = (a + b);", "local y = a + b;"),
 		("(())", "()"),
 	] {
@@ -4541,12 +4588,14 @@ fn callee_and_receiver_parentheses_preserve_syntax_and_dispatch() {
 
 #[test]
 fn tuple_values_and_named_arguments_keep_their_delimiters() {
-	for source in ["((a, b), c)", "continue (a, b)"] {
-		assert_formatted_body(source, source);
-	}
+	assert_formatted_body("((a, b), c)", "((a, b), c)");
+	assert_formatted_body("continue (a, b)", "continue (a, b);");
 	// Keep named arguments distinct from positional values, even when the
 	// positional form will later be rejected by checking.
-	for source in ["continue ({ i })", "continue { i }", "f({})", "f{}"] {
+	for source in ["continue ({ i })", "continue { i }"] {
+		assert_formatted_body(source, &format!("{source};"));
+	}
+	for source in ["f({})", "f{}"] {
 		assert_formatted_body(source, source);
 	}
 }
@@ -4730,7 +4779,7 @@ fn loop_parameters_too_long_for_a_line_are_printed_one_per_line() {
 fn a_named_list_is_printed_as_a_call_by_names_arguments() {
 	for (source, expected) in [
 		("({i:i+1,total})", "({ i: i + 1, total })"),
-		("continue :l { i }", "continue :l { i }"),
+		("continue :l { i }", "continue :l { i };"),
 	] {
 		assert_eq!(
 			checked_format(&format!("func f() {{ {source} }}"), 80, 4),
@@ -4744,7 +4793,7 @@ fn a_named_list_is_printed_as_a_call_by_names_arguments() {
                 next: next_index + 1,
                 start: at_position + 1,
                 at: at_position + 1,
-            }
+            };
         }
     "};
 	assert_eq!(checked_format(source, 40, 4), source);

@@ -82,7 +82,7 @@ pub func create_interval(
     scratch: M::*[u8],
 ) -> Result<TimerHandle> {
     if (count.is_some() && count.unwrap() == 0) {
-        return Result::err(Status::EINVAL, TimerHandle(0))
+        return Result::err(Status::EINVAL, TimerHandle(0));
     }
     create_timer_full(
         export_name,
@@ -203,19 +203,19 @@ pub func name_of(
 ) -> Result<Option<M::&[u8]>> {
     local encoded = target.encode(Encoder::new(sri_scratch)).finish();
     if (encoded.is_err()) {
-        return Result::err(encoded.status(), Option::none(""))
+        return Result::err(encoded.status(), Option::none(""));
     }
     local res =
         host::cell::cell_name_host(encoded.unwrap(), out_buf).into_result();
     if (res.is_err()) {
         if (res.status() == Status::ENOENT) {
-            return Result::ok(Option::none(""))
+            return Result::ok(Option::none(""));
         }
-        return Result::err(res.status(), Option::none(""))
+        return Result::err(res.status(), Option::none(""));
     }
     local len = res.unwrap();
     if (len > out_buf.len()) {
-        return Result::err(Status::ENOMEM, Option::none(""))
+        return Result::err(Status::ENOMEM, Option::none(""));
     }
     Result::ok(Option::some(out_buf.subslice(0, len)))
 }
@@ -261,7 +261,7 @@ impl CellLost {
                 local_name: name.value,
                 reason: LostReasonKind::NodeLost,
                 stopped_code: Option::none(0),
-            })
+            });
         }
         if (variant == 1) {
             return Result::ok(Self{
@@ -269,12 +269,12 @@ impl CellLost {
                 local_name: name.value,
                 reason: LostReasonKind::Crashed,
                 stopped_code: Option::none(0),
-            })
+            });
         }
         if (variant == 2) {
             local has_code = tag.next.read_option_tag();
             if (has_code.is_err()) {
-                return Result::err(has_code.status, empty)
+                return Result::err(has_code.status, empty);
             }
             local code = if (has_code.value) {
                 local c = has_code.next.read_u32();
@@ -288,7 +288,7 @@ impl CellLost {
                 local_name: name.value,
                 reason: LostReasonKind::Stopped,
                 stopped_code: code,
-            })
+            });
         }
         if (variant == 3) {
             return Result::ok(Self{
@@ -296,7 +296,7 @@ impl CellLost {
                 local_name: name.value,
                 reason: LostReasonKind::Terminated,
                 stopped_code: Option::none(0),
-            })
+            });
         }
         if (variant == 4) {
             return Result::ok(Self{
@@ -304,7 +304,7 @@ impl CellLost {
                 local_name: name.value,
                 reason: LostReasonKind::SpawnFailed,
                 stopped_code: Option::none(0),
-            })
+            });
         }
         Result::err(Status::ERR_SERIALISATION, empty)
     }
