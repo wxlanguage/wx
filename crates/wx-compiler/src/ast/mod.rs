@@ -473,9 +473,16 @@ impl PathSegment {
 	/// name after it): the error symbol, at the empty span right after the
 	/// `.` or `::`. The parser has reported it, so a lookup of it is silent.
 	fn missing(at: TextOffset) -> Self {
+		Self::missing_in(TextSpan::new(at, at))
+	}
+
+	/// The name a path is missing where only whitespace stands for it
+	/// (`impl Point: ` before its `{`): the error symbol over that gap, so
+	/// a cursor anywhere in it is at the name.
+	fn missing_in(gap: TextSpan) -> Self {
 		Self::new(Spanned {
 			inner: Keyword::Error.symbol(),
-			span: TextSpan::new(at, at),
+			span: gap,
 		})
 	}
 

@@ -3892,6 +3892,10 @@ fn completion_in_a_signature_offers_its_parameters_and_types() {
 			&["U", "T"],
 			&[],
 		),
+		// An impl's target not written yet, with or without a trait.
+		("impl $0 {}\n", &["Point", "u32"], &["Add"]),
+		("impl<T> $0 {}\n", &["T", "Point"], &["Add"]),
+		("trait Tr {}\nimpl $0: Tr {}\n", &["Point", "u32"], &["Tr"]),
 	] {
 		let labels = completions(&format!("{COMPLETION_ITEMS}{source}"))
 			.unwrap_or_else(|| panic!("nothing offered in {source:?}"));
@@ -4145,7 +4149,17 @@ fn completion_distinguishes_bounds_from_impl_traits() {
 			&["Self", "T", "Point", "u32", "helper"],
 		);
 	}
-	for source in ["impl Point: Sh$0 {}"] {
+	// Also a trait not written yet, before the block, its `;`, the end of
+	// the file, or the next item.
+	for source in [
+		"impl Point: Sh$0 {}",
+		"impl Point: $0 {}",
+		"impl Point:$0 {}",
+		"impl<T> Point: $0;",
+		"impl Point: $0",
+		"impl Point: $0\nfunc after() {}",
+		"impl Point: $0 {\n    func m() {}\n}",
+	] {
 		let labels = completions(&format!("{ITEMS}{source}\n"))
 			.unwrap_or_else(|| panic!("nothing offered in {source:?}"));
 		assert_offers(
@@ -4160,6 +4174,8 @@ fn completion_distinguishes_bounds_from_impl_traits() {
 		("func f<T: names::Sh$0>() {}", true),
 		("trait X: names::Sh$0 {}", true),
 		("impl Point: names::Sh$0 {}", false),
+		("impl Point: names::$0 {}", false),
+		("func f<T: names::$0>() {}", true),
 	] {
 		let labels = completions(&format!("{MODULE}{source}\n"))
 			.unwrap_or_else(|| panic!("nothing offered in {source:?}"));

@@ -687,6 +687,30 @@ fn an_impl_header_takes_its_type_then_one_trait() {
 }
 
 #[test]
+fn an_impl_keeps_a_trait_not_written_yet() {
+	// `impl Point: ` while typing: reported once, and kept as a missing name
+	// over the gap where the trait goes, with the block still read.
+	let source = "impl Point:  { func f() {} }";
+	let case = TestCase::new(source);
+	case.diagnostics()
+		.assert_codes(&[DiagnosticCode::UnexpectedToken]);
+	let Item::TraitImpl {
+		trait_name, items, ..
+	} = case.item(0)
+	else {
+		panic!("item 0 is {}, not a trait impl", item_kind(case.item(0)))
+	};
+	let segments = case.ast.list(trait_name.segments);
+	assert!(segments.len() == 1 && segments[0].is_missing());
+	let gap = source.find(':').unwrap() + 1..source.find('{').unwrap();
+	assert_eq!(
+		segments[0].ident.span,
+		TextSpan::from(gap.start as u32..gap.end as u32)
+	);
+	assert_eq!(items.len(), 1);
+}
+
+#[test]
 fn an_impl_without_a_block_wants_a_semicolon() {
 	// Like any item that does not end in `}`: the next item still starts
 	// without its `;`, which a module's block warns about.
@@ -5496,8 +5520,40 @@ fn a_path_with_no_last_segment_keeps_its_prefix() {
 }
 
 #[test]
-fn super_still_follows_a_path_separator() {
+fn mod_package_and_super_name_any_path_segment() {
+	// They are names like any other in a path, first segment or later, in
+	// every kind of path; what they resolve to is checking's question.
 	assert_eq!(shape_of("super::super::x"), "super::super::x");
+	assert_eq!(shape_of("a::mod::package::x"), "a::mod::package::x");
+	for source in [
+		"func f(x: a::super::package::T) {}",
+		"func f(p: P) { local a::mod::P(x) = p; }",
+		"func f<T: a::super::Tr>() {}",
+		"impl a::mod::S: package::super::Tr {}",
+		"use a::package::mod::b;",
+		"use a::{super::b, mod::c};",
+		"func f() -> <T as a::mod::Tr>::super {}",
+	] {
+		let case = TestCase::new(source);
+		case.diagnostics().assert_none();
+	}
+}
+
+#[test]
+fn self_type_roots_any_path() {
+	// `Self` is a path's first segment in every kind of path; where it names
+	// nothing, checking says so.
+	for source in [
+		"func f(x: Self::T) {}",
+		"func f<T: Self::Tr>() {}",
+		"impl Self: Self::Tr {}",
+		"use Self::a;",
+		"func f(p: P) { local Self::P(x) = p; }",
+		"func f() { Self::new(); }",
+	] {
+		let case = TestCase::new(source);
+		case.diagnostics().assert_none();
+	}
 }
 
 #[test]

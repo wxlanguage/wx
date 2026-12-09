@@ -62,7 +62,7 @@ statement still parses. It follows the precedent of a package instance
 without `as` (`ast/mod.rs`, `decls.rs`'s early return on the error alias).
 
 - A keyword is never a member, and after a `::` only `super` is
-  (`Parser::is_later_segment`): keywords lex as identifiers, so `p.` on a
+  (`Parser::is_segment_identifier`): keywords lex as identifiers, so `p.` on a
   line of its own would otherwise read the next statement's `local` as its
   member and lose that statement.
 - Covered: member access (field, method), expression paths, pattern paths,

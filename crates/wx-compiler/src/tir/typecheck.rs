@@ -11018,6 +11018,57 @@ mod tests {
 	}
 
 	#[test]
+	fn a_missing_impl_target_or_trait_is_reported_once() {
+		for (source, parsed) in [
+			(
+				"trait Show {} struct P(); impl P: {}",
+				DiagnosticCode::UnexpectedToken,
+			),
+			(
+				"trait Show {} struct P(); impl P: ;",
+				DiagnosticCode::UnexpectedToken,
+			),
+			(
+				"trait Show {} struct P(); impl P:\nfunc f() {}",
+				DiagnosticCode::UnexpectedToken,
+			),
+			(
+				"trait Show { type A; } struct P();\nimpl P: { type A = u8; func f(x: u8) -> u8 { x } }",
+				DiagnosticCode::UnexpectedToken,
+			),
+			("struct P(); impl<T> P: {}", DiagnosticCode::UnexpectedToken),
+			("struct P(); impl {}", DiagnosticCode::UnexpectedToken),
+			(
+				"trait Show {} impl : Show {}",
+				DiagnosticCode::UnexpectedToken,
+			),
+			(
+				"mod names { pub trait Show {} } struct P(); impl P: names:: {}",
+				DiagnosticCode::InvalidNamespace,
+			),
+			(
+				"mod names { pub trait Show {} } func f<T: names::>() {}",
+				DiagnosticCode::InvalidNamespace,
+			),
+		] {
+			assert_recovered(source, &[parsed]);
+		}
+	}
+
+	#[test]
+	fn checking_continues_after_a_missing_impl_trait() {
+		let (case, parser) = TestCase::recovered(
+			"struct P();\nimpl P: { func f() { missing() } }\nfunc g() { also_missing() }",
+		);
+		DiagnosticView::new("parse", &parser, &case.files)
+			.assert_codes(&[DiagnosticCode::UnexpectedToken]);
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::UndeclaredIdentifier,
+			DiagnosticCode::UndeclaredIdentifier,
+		]);
+	}
+
+	#[test]
 	fn a_missing_bound_is_reported_once() {
 		for source in [
 			"trait X: {}",

@@ -1115,34 +1115,44 @@ impl<'ctx> Parser<'ctx> {
 		}
 	}
 
-	/// Whether `token` may follow a `::`: any name, and `super`
+	/// Whether `token` is a path segment's identifier: an identifier, or
+	/// `mod`, `package` or `super`, which are identifiers in any segment
 	/// (`super::super::x`). Another keyword is the next statement's, after a
 	/// path the user has not finished (`a::` on a line of its own, then
 	/// `local ..`).
-	fn is_later_segment(token: Token) -> bool {
-		matches!(token, Token::Identifier | Token::Keyword(Keyword::Super))
+	fn is_segment_identifier(token: Token) -> bool {
+		matches!(
+			token,
+			Token::Identifier
+				| Token::Keyword(
+					Keyword::Mod | Keyword::Package | Keyword::Super
+				)
+		)
 	}
 
-	/// A name: an identifier, or one of the keywords in `allowed`, which name
-	/// something where this one is read (`self`, `Self`, `super`, `package`,
-	/// `_`). Any other keyword is reported as reserved and read as the name it
-	/// spells, so what follows it is still parsed.
-	fn expect_name(
-		&mut self,
-		allowed: &[Keyword],
-	) -> Result<Spanned<SymbolU32>, ()> {
+	/// Whether `token` starts a path: a segment identifier, or `Self` or `self`,
+	/// which only a path's first segment may be.
+	fn starts_path(token: Token) -> bool {
+		Self::is_segment_identifier(token)
+			|| matches!(
+				token,
+				Token::Keyword(Keyword::SelfLower | Keyword::SelfPascal)
+			)
+	}
+
+	/// An identifier. A keyword is reported as reserved and read as the
+	/// identifier it spells, so what follows it is still parsed. Where a
+	/// keyword is an identifier (`Self`, `self`, a path's `mod`), the caller
+	/// matches it and reads it as the symbol it spells.
+	fn expect_identifier(&mut self) -> Result<Spanned<SymbolU32>, ()> {
 		let token = self.lexer.next();
 		let inner = match token.inner {
 			Token::Identifier => self
 				.strings
 				.get_or_intern(token.span.extract_str(self.source)),
 			Token::Keyword(keyword) => {
-				if !allowed.contains(&keyword) {
-					self.diagnostics.push(report_reserved_identifier(
-						self.file_id,
-						token.span,
-					));
-				}
+				self.diagnostics
+					.push(report_reserved_identifier(self.file_id, token.span));
 				keyword.symbol()
 			}
 			_ => {
@@ -1160,14 +1170,18 @@ impl<'ctx> Parser<'ctx> {
 		})
 	}
 
-	/// First segment of a path that cannot name the receiver `self` (`use`,
-	/// type, bound, pattern, const argument). `self::...` is reported as an
-	/// invalid path root and recovered as `mod::...`, so downstream resolution
-	/// does not cascade; bare `self` stays a reserved keyword.
-	fn expect_path_root(
-		&mut self,
-		allowed: &[Keyword],
-	) -> Result<Spanned<SymbolU32>, ()> {
+	/// A path's first segment: a segment identifier or `Self`. Where a path cannot
+	/// name the receiver `self` (everywhere but an expression), `self::...`
+	/// is reported as an invalid path root and recovered as `mod::...`, so
+	/// downstream resolution does not cascade; bare `self` stays a reserved
+	/// keyword.
+	fn expect_path_root(&mut self) -> Result<Spanned<SymbolU32>, ()> {
+		if self.lexer.peek().inner == Token::Keyword(Keyword::SelfPascal) {
+			return Ok(Spanned {
+				inner: Keyword::SelfPascal.symbol(),
+				span: self.lexer.next().span,
+			});
+		}
 		if self.lexer.peek().inner == Token::Keyword(Keyword::SelfLower) {
 			let span = self.lexer.next().span;
 			if self.lexer.peek().inner == Token::ColonColon {
@@ -1185,7 +1199,7 @@ impl<'ctx> Parser<'ctx> {
 				span,
 			});
 		}
-		self.expect_name(allowed)
+		self.parse_segment_identifier()
 	}
 
 	fn parse_attributes(parser: &mut Parser) -> Result<List<Attribute>, ()> {
@@ -1368,7 +1382,7 @@ impl<'ctx> Parser<'ctx> {
 		&mut self,
 	) -> Result<Spanned<FunctionSignature>, ()> {
 		let fn_span = self.lexer.next();
-		let name = self.expect_name(&[])?;
+		let name = self.expect_identifier()?;
 
 		let generic_params = self.parse_optional_generic_params()?;
 
@@ -1503,7 +1517,13 @@ impl<'ctx> Parser<'ctx> {
 			};
 			// `Self` is a name here, as `self` is among a function's
 			// parameters; where it may stand is the signature's to check.
-			let name = self.expect_name(&[Keyword::SelfPascal])?;
+			let name = match self.peek_keyword() {
+				Some(Keyword::SelfPascal) => Spanned {
+					inner: Keyword::SelfPascal.symbol(),
+					span: self.lexer.next().span,
+				},
+				_ => self.expect_identifier()?,
+			};
 
 			let (param, end) = match const_span {
 				// A constant's type is always written: nothing else says
@@ -1636,7 +1656,7 @@ impl<'ctx> Parser<'ctx> {
 			let (root, after) = self.parse_bracketed_root(open_span)?;
 			// A name not written yet (`<T as Tr>::`) is reported and kept, so
 			// the root is still resolved.
-			let path = if Self::is_later_segment(self.lexer.peek().inner) {
+			let path = if Self::is_segment_identifier(self.lexer.peek().inner) {
 				self.parse_value_path()?
 			} else {
 				let bad = self.lexer.peek();
@@ -1767,7 +1787,7 @@ impl<'ctx> Parser<'ctx> {
 					span: TextSpan::new(const_span.end, token.span.start),
 				}
 			}
-			_ => parser.expect_name(&[])?,
+			_ => parser.expect_identifier()?,
 		};
 
 		let colon = parser.lexer.next_if(Token::Colon);
@@ -1914,7 +1934,7 @@ impl<'ctx> Parser<'ctx> {
 	/// which is the reverse: bare `<...>` only, no turbofish, since type
 	/// position has no such ambiguity to avoid.
 	fn parse_value_path(&mut self) -> Result<Path, ()> {
-		let first_ident = self.parse_path_ident()?;
+		let first_ident = self.parse_segment_identifier()?;
 		let mut segments: PathSegments =
 			smallvec![PathSegment::new(first_ident)];
 
@@ -1926,8 +1946,8 @@ impl<'ctx> Parser<'ctx> {
 					let last = segments.last_mut().unwrap();
 					last.type_args = type_args;
 				}
-				Token::Identifier | Token::Keyword(_) => {
-					let ident = self.parse_path_ident()?;
+				token if Self::is_segment_identifier(token) => {
+					let ident = self.parse_segment_identifier()?;
 					segments.push(PathSegment::new(ident));
 				}
 				_ => {
@@ -1955,11 +1975,7 @@ impl<'ctx> Parser<'ctx> {
 	/// A type path and where it ends: after its last segment's type
 	/// arguments, which its span leaves out.
 	fn parse_type_path_ending(&mut self) -> Result<(Path, TextOffset), ()> {
-		let mut ident = self.expect_path_root(&[
-			Keyword::Mod,
-			Keyword::Package,
-			Keyword::Super,
-		])?;
+		let mut ident = self.expect_path_root()?;
 		let mut segments = PathSegments::new();
 		let end = loop {
 			let mut segment = PathSegment::new(ident);
@@ -1973,8 +1989,18 @@ impl<'ctx> Parser<'ctx> {
 			if self.lexer.peek().inner != Token::ColonColon {
 				break end;
 			}
-			self.lexer.next(); // consume `::`
-			ident = self.parse_path_ident()?;
+			let colons = self.lexer.next();
+			// A missing segment: reported, and kept, as in a type
+			// expression's path. The token after `::` is left for whatever
+			// it closes or starts.
+			if !Self::is_segment_identifier(self.lexer.peek().inner) {
+				let bad = self.lexer.peek();
+				self.diagnostics
+					.push(report_invalid_namespace(self.file_id, bad.span));
+				segments.push(PathSegment::missing(colons.span.end));
+				break colons.span.end;
+			}
+			ident = self.parse_segment_identifier()?;
 		};
 
 		Ok((self.push_path(segments), end))
@@ -2088,16 +2114,9 @@ impl<'ctx> Parser<'ctx> {
 			Token::Keyword(Keyword::Func) => {
 				Parser::parse_function_type_expression(self)
 			}
-			// `Self` is valid in type paths for `Self::AssocType`, etc.;
-			// `mod`/`package`/`super` are path roots every namespace binds. Any
-			// other keyword is reported as reserved and read as a name.
+			// Any other keyword is reported as reserved and read as a name.
 			Token::Identifier | Token::Keyword(_) => {
-				let first = self.expect_path_root(&[
-					Keyword::SelfPascal,
-					Keyword::Mod,
-					Keyword::Package,
-					Keyword::Super,
-				])?;
+				let first = self.expect_path_root()?;
 				self.parse_type_path_from(first)
 			}
 			Token::OpenParen => self.parse_tuple_or_paren_type_expression(),
@@ -2147,8 +2166,8 @@ impl<'ctx> Parser<'ctx> {
 			let colons = self.lexer.next(); // consume `::`
 			let next = self.lexer.peek();
 			match next.inner {
-				token if Self::is_later_segment(token) => {
-					ident = self.parse_path_ident()?;
+				token if Self::is_segment_identifier(token) => {
+					ident = self.parse_segment_identifier()?;
 				}
 				Token::Star | Token::Amper => {
 					// `::` consumed, followed by a pointer/slice/array sigil —
@@ -2190,7 +2209,7 @@ impl<'ctx> Parser<'ctx> {
 		let (root, after) = self.parse_bracketed_root(open_span)?;
 		// A name not written yet (`<T as Tr>::`) is reported and kept, so
 		// the root is still resolved.
-		let path = if Self::is_later_segment(self.lexer.peek().inner) {
+		let path = if Self::is_segment_identifier(self.lexer.peek().inner) {
 			self.parse_type_path()?
 		} else {
 			let bad = self.lexer.peek();
@@ -2383,10 +2402,10 @@ impl<'ctx> Parser<'ctx> {
 	/// reads. Declaration keywords are not expressions: leaving them for
 	/// the enclosing parser lets unfinished groups preserve the next item.
 	fn starts_expression(token: Token) -> bool {
-		matches!(
-			token,
-			Token::Identifier
-				| Token::Keyword(
+		Self::starts_path(token)
+			|| matches!(
+				token,
+				Token::Keyword(
 					Keyword::Return
 						| Keyword::If
 						| Keyword::Loop
@@ -2395,25 +2414,19 @@ impl<'ctx> Parser<'ctx> {
 						| Keyword::Continue
 						| Keyword::Underscore
 						| Keyword::Block
-						| Keyword::SelfLower
-						| Keyword::SelfPascal
-						| Keyword::Mod
-						| Keyword::Package
-						| Keyword::Super
-				)
-				| Token::Int
-				| Token::Float
-				| Token::String
-				| Token::Char
-				| Token::OpenBrace
-				| Token::OpenParen
-				| Token::OpenBracket
-				| Token::LeftArrow
-				| Token::DoubleLeftArrow
-				| Token::Minus
-				| Token::Bang
-				| Token::Caret
-		)
+				) | Token::Int
+					| Token::Float
+					| Token::String
+					| Token::Char
+					| Token::OpenBrace
+					| Token::OpenParen
+					| Token::OpenBracket
+					| Token::LeftArrow
+					| Token::DoubleLeftArrow
+					| Token::Minus
+					| Token::Bang
+					| Token::Caret
+			)
 	}
 
 	/// The expression an operand starts with, before any operator: a
@@ -2590,7 +2603,7 @@ impl<'ctx> Parser<'ctx> {
 		let (root, after) = self.parse_bracketed_root(open_span)?;
 		// A name not written yet (`<T as Tr>::`) is reported and kept, so
 		// the root is still resolved.
-		let path = if Self::is_later_segment(self.lexer.peek().inner) {
+		let path = if Self::is_segment_identifier(self.lexer.peek().inner) {
 			self.parse_value_path()?
 		} else {
 			let bad = self.lexer.peek();
@@ -2613,13 +2626,15 @@ impl<'ctx> Parser<'ctx> {
 	}
 
 	fn parse_path_expression(&mut self) -> Result<ExprId, ()> {
-		let first = self.expect_name(&[
-			Keyword::SelfLower,
-			Keyword::SelfPascal,
-			Keyword::Mod,
-			Keyword::Package,
-			Keyword::Super,
-		])?;
+		// The receiver `self` is a path of its own here; `self::` is
+		// reported below.
+		let first = match self.peek_keyword() {
+			Some(Keyword::SelfLower) => Spanned {
+				inner: Keyword::SelfLower.symbol(),
+				span: self.lexer.next().span,
+			},
+			_ => self.expect_path_root()?,
+		};
 
 		// Start the path with the first segment (no type args yet).
 		let mut segments: PathSegments = smallvec![PathSegment::new(first)];
@@ -2636,9 +2651,9 @@ impl<'ctx> Parser<'ctx> {
 					// Loop continues: next `::` starts a new segment.
 				}
 				// `::ident` — next path segment
-				token if Self::is_later_segment(token) => {
+				token if Self::is_segment_identifier(token) => {
 					segments.push(PathSegment::new(
-						self.expect_name(&[Keyword::Super])?,
+						self.parse_segment_identifier()?,
 					));
 				}
 				// Anything else after `::` is a missing segment: reported,
@@ -2693,7 +2708,13 @@ impl<'ctx> Parser<'ctx> {
 			));
 			return Err(());
 		}
-		let name = parser.expect_name(&[Keyword::SelfLower])?;
+		let name = match parser.peek_keyword() {
+			Some(Keyword::SelfLower) => Spanned {
+				inner: Keyword::SelfLower.symbol(),
+				span: parser.lexer.next().span,
+			},
+			_ => parser.expect_identifier()?,
+		};
 		let Some(colon) = parser.lexer.next_if(Token::Colon) else {
 			return Ok(Spanned {
 				inner: NamedArgument { name, value: None },
@@ -3475,7 +3496,7 @@ impl<'ctx> Parser<'ctx> {
 				span: dot_dot.span,
 			});
 		}
-		let name = parser.expect_name(&[])?;
+		let name = parser.expect_identifier()?;
 		let pattern = if parser.lexer.next_if(Token::Colon).is_some() {
 			Some(Parser::parse_pattern(parser)?)
 		} else {
@@ -3558,12 +3579,7 @@ impl<'ctx> Parser<'ctx> {
 	/// A path: one or more segments, `A::B`. As in an expression, it may
 	/// start at `Self`, `mod`, `package`, or `super`.
 	fn parse_path(parser: &mut Parser) -> Result<Box<[PathSegment]>, ()> {
-		let first = parser.expect_path_root(&[
-			Keyword::SelfPascal,
-			Keyword::Mod,
-			Keyword::Package,
-			Keyword::Super,
-		])?;
+		let first = parser.expect_path_root()?;
 		let mut segments = vec![PathSegment::new(first)];
 
 		while parser.lexer.peek().inner == Token::ColonColon {
@@ -3577,11 +3593,9 @@ impl<'ctx> Parser<'ctx> {
 					last.type_args = type_args;
 				}
 				// `::ident` — another path segment
-				token if Self::is_later_segment(token) => {
-					// A later segment is a name, `super` included, as in an
-					// expression.
+				token if Self::is_segment_identifier(token) => {
 					segments.push(PathSegment::new(
-						parser.expect_name(&[Keyword::Super])?,
+						parser.parse_segment_identifier()?,
 					));
 				}
 				// A missing segment: reported, and kept, as in an
@@ -3690,7 +3704,7 @@ impl<'ctx> Parser<'ctx> {
 			}
 			Token::Keyword(Keyword::Mut) => {
 				let mut_span = parser.lexer.next().span;
-				let name = parser.expect_name(&[])?;
+				let name = parser.expect_identifier()?;
 				Ok(parser.ast.push_pattern(
 					Pattern::Binding {
 						mutable: true,
@@ -3795,7 +3809,7 @@ impl<'ctx> Parser<'ctx> {
 			_ => None,
 		};
 
-		let name = parser.expect_name(&[])?;
+		let name = parser.expect_identifier()?;
 
 		let ty = match parser.lexer.next_if(Token::Colon) {
 			Some(_) => Some(parser.parse_type_expression()?),
@@ -3833,7 +3847,7 @@ impl<'ctx> Parser<'ctx> {
 		let Spanned {
 			inner: name_symbol,
 			span: name_span,
-		} = parser.expect_name(&[])?;
+		} = parser.expect_identifier()?;
 
 		let ty = if parser.lexer.next_if(Token::Colon).is_some() {
 			Some(parser.parse_type_expression()?)
@@ -3895,7 +3909,7 @@ impl<'ctx> Parser<'ctx> {
 	fn parse_export_entry(
 		parser: &mut Parser,
 	) -> Result<Spanned<ExportEntry>, ()> {
-		let name = parser.expect_name(&[])?;
+		let name = parser.expect_identifier()?;
 
 		let alias = if matches!(parser.peek_keyword(), Some(Keyword::As)) {
 			parser.lexer.next();
@@ -3921,7 +3935,7 @@ impl<'ctx> Parser<'ctx> {
 		let Spanned {
 			inner: name_symbol,
 			span: name_span,
-		} = parser.expect_name(&[])?;
+		} = parser.expect_identifier()?;
 
 		// The repr is written as a struct's fields, `enum Ordering(pub i8)`.
 		// What each part may be on an enum is the checker's to say.
@@ -3962,7 +3976,7 @@ impl<'ctx> Parser<'ctx> {
 				let Spanned {
 					inner: name_symbol,
 					span: name_token_span,
-				} = parser.expect_name(&[])?;
+				} = parser.expect_identifier()?;
 
 				let (value, span) = if parser.lexer.next_if(Token::Eq).is_some()
 				{
@@ -4019,7 +4033,7 @@ impl<'ctx> Parser<'ctx> {
 				let Spanned {
 					inner: name_symbol,
 					span: name_span,
-				} = parser.expect_name(&[])?;
+				} = parser.expect_identifier()?;
 				let bounds = parser.parse_optional_bounds()?;
 				parser.next_expect(Token::Eq)?;
 				let ty = parser.parse_type_expression()?;
@@ -4046,7 +4060,7 @@ impl<'ctx> Parser<'ctx> {
 				let Spanned {
 					inner: name_symbol,
 					span: name_span,
-				} = parser.expect_name(&[])?;
+				} = parser.expect_identifier()?;
 
 				let ty = if parser.lexer.next_if(Token::Colon).is_some() {
 					Some(parser.parse_type_expression()?)
@@ -4079,7 +4093,7 @@ impl<'ctx> Parser<'ctx> {
 				let Spanned {
 					inner: name_symbol,
 					span: name_span,
-				} = parser.expect_name(&[])?;
+				} = parser.expect_identifier()?;
 				let generic_params = parser.parse_optional_generic_params()?;
 				let params = parser
 					.separated(PARENS, Parser::parse_function_param_item)?;
@@ -4135,12 +4149,15 @@ impl<'ctx> Parser<'ctx> {
 
 		let generic_params = parser.parse_optional_generic_params()?;
 
-		let (target, target_end) = parser.parse_type_path_ending()?;
+		let (target, target_end) = parser.parse_impl_header_path(
+			generic_params.span.unwrap_or(impl_span).end,
+		)?;
 		parser.reject_in_impl_header(&[Token::Keyword(Keyword::For)])?;
 		let (trait_name, header_end) = match parser.lexer.next_if(Token::Colon)
 		{
-			Some(_) => {
-				let (trait_name, end) = parser.parse_type_path_ending()?;
+			Some(colon) => {
+				let (trait_name, end) =
+					parser.parse_impl_header_path(colon.span.end)?;
 				parser.reject_in_impl_header(&[
 					Token::Plus,
 					Token::Keyword(Keyword::Where),
@@ -4181,6 +4198,36 @@ impl<'ctx> Parser<'ctx> {
 		Ok(Spanned { inner, span })
 	}
 
+	/// The target or the trait of an impl header, whose text starts at
+	/// `after`. One not written yet (`impl Point: ` and then the block, its
+	/// `;`, or the next item) is reported and kept as a missing name over the
+	/// gap, which ends the header, so the impl is still read, and completed
+	/// there.
+	fn parse_impl_header_path(
+		&mut self,
+		after: TextOffset,
+	) -> Result<(Path, TextOffset), ()> {
+		// Another keyword is reported as reserved and read as a name, as in
+		// any path, unless it starts the next item.
+		let token = self.lexer.peek();
+		if Self::starts_path(token.inner)
+			|| matches!(token.inner, Token::Keyword(_))
+				&& !self.starts_item(token)
+		{
+			return self.parse_type_path_ending();
+		}
+		self.diagnostics.push(report_unexpected_token(
+			self.file_id,
+			token,
+			Token::Identifier,
+		));
+		let gap = TextSpan::new(after, token.span.start);
+		Ok((
+			self.push_path(smallvec![PathSegment::missing_in(gap)]),
+			gap.end,
+		))
+	}
+
 	/// Reports the next token if it is one of `rejected`, the tokens a bound
 	/// takes there and an impl header does not ([`report_impl_header_token`]).
 	fn reject_in_impl_header(&mut self, rejected: &[Token]) -> Result<(), ()> {
@@ -4196,7 +4243,7 @@ impl<'ctx> Parser<'ctx> {
 	fn parse_trait_item(parser: &mut Parser) -> Result<Spanned<Item>, ()> {
 		let trait_span = parser.lexer.next().span;
 
-		let name = parser.expect_name(&[])?;
+		let name = parser.expect_identifier()?;
 
 		let supertraits: Option<BoundId> =
 			match parser.lexer.next_if(Token::Colon) {
@@ -4221,7 +4268,7 @@ impl<'ctx> Parser<'ctx> {
 						let Spanned {
 							inner: name_symbol,
 							span: name_span,
-						} = parser.expect_name(&[])?;
+						} = parser.expect_identifier()?;
 
 						let bounds = parser.parse_optional_bounds()?;
 						let value = if parser.lexer.next_if(Token::Eq).is_some()
@@ -4264,7 +4311,7 @@ impl<'ctx> Parser<'ctx> {
 						let Spanned {
 							inner: name_symbol,
 							span: name_span,
-						} = parser.expect_name(&[])?;
+						} = parser.expect_identifier()?;
 						parser.next_expect(Token::Colon)?;
 						let ty = parser.parse_type_expression()?;
 						let value = if parser.lexer.next_if(Token::Eq).is_some()
@@ -4361,7 +4408,7 @@ impl<'ctx> Parser<'ctx> {
 	fn parse_typeset_item(parser: &mut Parser) -> Result<Spanned<Item>, ()> {
 		let typeset_span = parser.lexer.next().span; // consume `typeset`
 
-		let name = parser.expect_name(&[])?;
+		let name = parser.expect_identifier()?;
 
 		// Optional bound clause: `typeset Name: A + B { .. }` — mirrors a
 		// trait's supertrait list. The `where { .. }` bindings a single bound
@@ -4399,7 +4446,7 @@ impl<'ctx> Parser<'ctx> {
 		let Spanned {
 			inner: name_symbol,
 			span: name_span,
-		} = parser.expect_name(&[])?;
+		} = parser.expect_identifier()?;
 
 		let generic_params = parser.parse_optional_generic_params()?;
 
@@ -4480,7 +4527,7 @@ impl<'ctx> Parser<'ctx> {
 		let Spanned {
 			inner: name_symbol,
 			span: name_span,
-		} = parser.expect_name(&[])?;
+		} = parser.expect_identifier()?;
 
 		let generic_params = parser.parse_optional_generic_params()?;
 		let bounds = parser.parse_optional_bounds()?;
@@ -4525,7 +4572,7 @@ impl<'ctx> Parser<'ctx> {
 	fn parse_memory_item(parser: &mut Parser) -> Result<Spanned<Item>, ()> {
 		let memory_span = parser.lexer.next().span;
 
-		let name = parser.expect_name(&[])?;
+		let name = parser.expect_identifier()?;
 
 		parser.next_expect(Token::Colon)?;
 		let size = parser.parse_type_expression()?;
@@ -4552,7 +4599,7 @@ impl<'ctx> Parser<'ctx> {
 		let Spanned {
 			inner: name_symbol,
 			span: name_span,
-		} = self.expect_name(&[])?;
+		} = self.expect_identifier()?;
 		let name = Spanned {
 			inner: name_symbol,
 			span: name_span,
@@ -4579,7 +4626,7 @@ impl<'ctx> Parser<'ctx> {
 		&mut self,
 	) -> Result<Spanned<ImportDeclaration>, ()> {
 		let keyword_span = self.lexer.next().span;
-		let name = self.expect_name(&[])?;
+		let name = self.expect_identifier()?;
 		let _ = self.next_expect(Token::Colon)?;
 		let size = self.parse_type_expression()?;
 		let span = TextSpan::new(
@@ -4689,7 +4736,7 @@ impl<'ctx> Parser<'ctx> {
 		let Spanned {
 			inner: name_symbol,
 			span: name_span,
-		} = parser.expect_name(&[])?;
+		} = parser.expect_identifier()?;
 
 		if parser.lexer.peek().inner == Token::OpenBrace {
 			let items =
@@ -4749,18 +4796,9 @@ impl<'ctx> Parser<'ctx> {
 		use_span: TextSpan,
 	) -> Result<Spanned<UseTree>, ()> {
 		let token = parser.lexer.peek();
-		if matches!(
-			token.inner,
-			Token::Identifier
-				| Token::Keyword(
-					Keyword::Mod
-						| Keyword::Package
-						| Keyword::Super
-						| Keyword::SelfLower
-				)
-				| Token::Star
-				| Token::OpenBrace
-		) {
+		if Self::starts_path(token.inner)
+			|| matches!(token.inner, Token::Star | Token::OpenBrace)
+		{
 			return Self::parse_use_tree(parser);
 		}
 		parser
@@ -4779,8 +4817,21 @@ impl<'ctx> Parser<'ctx> {
 		})
 	}
 
-	fn parse_path_ident(&mut self) -> Result<Spanned<SymbolU32>, ()> {
-		self.expect_name(&[Keyword::Mod, Keyword::Package, Keyword::Super])
+	/// A path segment's identifier ([`Self::is_segment_identifier`]). Any
+	/// other keyword is reported as reserved and read as the identifier it
+	/// spells.
+	fn parse_segment_identifier(&mut self) -> Result<Spanned<SymbolU32>, ()> {
+		match self.lexer.peek().inner {
+			token @ Token::Keyword(keyword)
+				if Self::is_segment_identifier(token) =>
+			{
+				Ok(Spanned {
+					inner: keyword.symbol(),
+					span: self.lexer.next().span,
+				})
+			}
+			_ => self.expect_identifier(),
+		}
 	}
 
 	/// One node of a `use` tree, recursing on `::` and `{ .. }`.
@@ -4789,11 +4840,7 @@ impl<'ctx> Parser<'ctx> {
 	/// into a flat prefix + leaf, because a `Group` can appear at any depth
 	/// (`a::{b::{c, d}, e}`) — there is no single prefix to collect.
 	fn parse_use_tree(parser: &mut Parser) -> Result<Spanned<UseTree>, ()> {
-		let segment = parser.expect_path_root(&[
-			Keyword::Mod,
-			Keyword::Package,
-			Keyword::Super,
-		])?;
+		let segment = parser.expect_path_root()?;
 		let token = parser.lexer.peek();
 		if token.inner == Token::ColonColon {
 			let colons = parser.lexer.next();
@@ -4824,7 +4871,7 @@ impl<'ctx> Parser<'ctx> {
 						span,
 					});
 				}
-				token if Self::is_later_segment(token) => {
+				token if Self::is_segment_identifier(token) => {
 					let rest = Parser::parse_use_tree(parser)?;
 					let span = TextSpan::new(segment.span.start, rest.span.end);
 					let rest = parser.ast.push_node(rest.inner, rest.span);
@@ -4862,7 +4909,7 @@ impl<'ctx> Parser<'ctx> {
 
 		let alias = if token.inner == Token::Keyword(Keyword::As) {
 			_ = parser.lexer.next(); // consume "as"
-			Some(parser.expect_name(&[])?)
+			Some(parser.expect_identifier()?)
 		} else {
 			None
 		};
@@ -4888,7 +4935,7 @@ impl<'ctx> Parser<'ctx> {
 		let (item, end) = match parser.peek_keyword() {
 			Some(Keyword::Const) => {
 				parser.lexer.next();
-				let name = parser.expect_name(&[])?;
+				let name = parser.expect_identifier()?;
 				parser.next_expect(Token::Colon)?;
 				let ty = parser.parse_type_expression()?;
 				let end = if parser.lexer.next_if(Token::Eq).is_some() {
@@ -4911,7 +4958,7 @@ impl<'ctx> Parser<'ctx> {
 			}
 			Some(Keyword::Type) => {
 				parser.lexer.next();
-				let name = parser.expect_name(&[])?;
+				let name = parser.expect_identifier()?;
 				let name_span = name.span;
 				let generic_params = parser.parse_optional_generic_params()?;
 				let bounds = parser.parse_optional_bounds()?;
@@ -4978,7 +5025,7 @@ impl<'ctx> Parser<'ctx> {
 		let token = parser.lexer.peek();
 		let alias = if matches!(parser.peek_keyword(), Some(Keyword::As)) {
 			_ = parser.lexer.next(); // consume "as"
-			parser.expect_name(&[])?
+			parser.expect_identifier()?
 		} else {
 			parser.diagnostics.push(
 				Diagnostic::error()
@@ -5024,7 +5071,7 @@ impl<'ctx> Parser<'ctx> {
 		let internal_name = match token.inner {
 			Token::Keyword(Keyword::As) => {
 				_ = parser.lexer.next(); // consume "as"
-				parser.expect_name(&[])?
+				parser.expect_identifier()?
 			}
 			_ => {
 				parser.diagnostics.push(
