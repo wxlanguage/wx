@@ -1378,18 +1378,16 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 				},
 			);
 			if !segment.type_args.is_empty() {
-				for &arg in self.ast().list(segment.type_args) {
-					self.builder.resolve_type_argument_expression(
-						self.sema,
-						&mut self.obligations.types,
-						self.scope,
-						arg,
-						&mut InferPolicy::Allow(&mut self.infer),
-					);
-				}
 				let declared = SourceSpan::new(
 					self.scope.file_id,
 					self.body.local(local).name.span,
+				);
+				self.builder.resolve_rejected_type_args(
+					self.sema,
+					&mut self.obligations.types,
+					self.scope,
+					segment,
+					&mut InferPolicy::Allow(&mut self.infer),
 				);
 				self.sema.diagnostics.push(report_type_args_not_allowed(
 					self.builder.strings,
@@ -1424,15 +1422,13 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			return match kind {
 				ParamKind::Const { ty } => {
 					if !segment.type_args.is_empty() {
-						for &arg in self.ast().list(segment.type_args) {
-							self.builder.resolve_type_argument_expression(
-								self.sema,
-								&mut self.obligations.types,
-								self.scope,
-								arg,
-								&mut InferPolicy::Allow(&mut self.infer),
-							);
-						}
+						self.builder.resolve_rejected_type_args(
+							self.sema,
+							&mut self.obligations.types,
+							self.scope,
+							segment,
+							&mut InferPolicy::Allow(&mut self.infer),
+						);
 						self.sema.diagnostics.push(
 							report_type_args_not_allowed(
 								self.builder.strings,
@@ -2461,14 +2457,22 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			},
 		);
 		if !segment.type_args.is_empty() {
-			let diagnostic = self.sema.report_type_args_on_impl_self(
-				self.builder.strings,
-				self.ast(),
-				self.scope.file_id,
+			self.builder.resolve_rejected_type_args(
+				self.sema,
+				&mut self.obligations.types,
+				self.scope,
 				segment,
-				impl_kind,
+				&mut InferPolicy::Allow(&mut self.infer),
 			);
-			self.sema.diagnostics.push(diagnostic);
+			self.sema.diagnostics.push(
+				self.sema.report_type_args_on_impl_self(
+					self.builder.strings,
+					self.ast(),
+					self.scope.file_id,
+					segment,
+					impl_kind,
+				),
+			);
 		}
 		Some(target)
 	}
@@ -8898,6 +8902,22 @@ mod tests {
 			.assert_error_saying("expected a value, found type `u32`");
 		case.diagnostics()
 			.assert_error_saying("`Self` names no struct here");
+	}
+
+	/// Type arguments on a name that takes none are still resolved, wherever
+	/// the name is read, so what is wrong inside them is reported before
+	/// they are.
+	#[test]
+	fn rejected_type_arguments_are_still_resolved() {
+		let case = TestCase::new(indoc! {"
+				struct P();
+				impl P { const N: u32 = 1; }
+				func f() -> u32 { P::N::<Missing> }
+			"});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::UndeclaredIdentifier,
+			DiagnosticCode::TypeArgumentsNotAllowed,
+		]);
 	}
 
 	#[test]

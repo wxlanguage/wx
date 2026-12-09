@@ -384,6 +384,13 @@ impl BodyBuilder<'_, '_> {
 		member: &ast::PathSegment,
 	) -> (ExprKind, TypeIndex) {
 		if !member.type_args.is_empty() {
+			self.builder.resolve_rejected_type_args(
+				self.sema,
+				&mut self.obligations.types,
+				self.scope,
+				member,
+				&mut InferPolicy::Allow(&mut self.infer),
+			);
 			self.sema.diagnostics.push(report_type_args_not_allowed(
 				self.builder.strings,
 				&self.sema.decls,
@@ -925,14 +932,23 @@ impl BodyBuilder<'_, '_> {
 					return None;
 				}
 				if !member.type_args.is_empty() {
-					self.builder.report_assoc_type_args(
+					self.builder.resolve_rejected_type_args(
 						self.sema,
 						&mut self.obligations.types,
 						self.scope,
 						member,
-						alias,
 						&mut InferPolicy::Allow(&mut self.infer),
 					);
+					self.sema.diagnostics.push(report_type_args_not_allowed(
+						self.builder.strings,
+						&self.sema.decls,
+						self.ast(),
+						self.scope.file_id,
+						member,
+						TypeArgsNotAllowedOn::Declaration(DeclKind::AssocType(
+							alias,
+						)),
+					));
 					self.infer.bind_to_error(&self.sema.types, receiver);
 					return None;
 				}

@@ -2097,14 +2097,23 @@ impl<'ast> SemanticsBuilder<'ast> {
 					return TypeIndex::ERROR;
 				}
 				if !segment.type_args.is_empty() {
-					self.report_constant_type_args(
+					self.resolve_rejected_type_args(
 						sema,
 						obligations,
 						scope,
 						segment,
-						DeclKind::EnumVariant(variant),
 						infer_policy,
 					);
+					sema.diagnostics.push(report_type_args_not_allowed(
+						self.strings,
+						&sema.decls,
+						self.ast(scope.file_id),
+						scope.file_id,
+						segment,
+						TypeArgsNotAllowedOn::Declaration(
+							DeclKind::EnumVariant(variant),
+						),
+					));
 					return TypeIndex::ERROR;
 				}
 				let pkg_args = sema.types.list(type_args).to_vec();
@@ -2225,14 +2234,23 @@ impl<'ast> SemanticsBuilder<'ast> {
 				MemberMode::TypeOrConst | MemberMode::ConstOnly,
 			) => {
 				if !segment.type_args.is_empty() {
-					self.report_constant_type_args(
+					self.resolve_rejected_type_args(
 						sema,
 						obligations,
 						scope,
 						segment,
-						DeclKind::Const(constant),
 						infer_policy,
 					);
+					sema.diagnostics.push(report_type_args_not_allowed(
+						self.strings,
+						&sema.decls,
+						self.ast(scope.file_id),
+						scope.file_id,
+						segment,
+						TypeArgsNotAllowedOn::Declaration(DeclKind::Const(
+							constant,
+						)),
+					));
 					return TypeIndex::ERROR;
 				}
 				sema.types.intern_const_ref(constant, &[receiver])
@@ -2270,14 +2288,23 @@ impl<'ast> SemanticsBuilder<'ast> {
 			}
 			(MemberKind::AssociatedType(assoc_type_index), _) => {
 				if !segment.type_args.is_empty() {
-					self.report_assoc_type_args(
+					self.resolve_rejected_type_args(
 						sema,
 						obligations,
 						scope,
 						segment,
-						assoc_type_index,
 						infer_policy,
 					);
+					sema.diagnostics.push(report_type_args_not_allowed(
+						self.strings,
+						&sema.decls,
+						self.ast(scope.file_id),
+						scope.file_id,
+						segment,
+						TypeArgsNotAllowedOn::Declaration(DeclKind::AssocType(
+							assoc_type_index,
+						)),
+					));
 					return TypeIndex::ERROR;
 				}
 				sema.project_assoc_type(
@@ -2307,35 +2334,6 @@ impl<'ast> SemanticsBuilder<'ast> {
 				sema.types.intern_function(function, &type_args)
 			}
 		}
-	}
-
-	/// Reports generic arguments written on a constant or enum variant.
-	pub(super) fn report_constant_type_args(
-		&mut self,
-		sema: &mut Semantics,
-		obligations: &mut Vec<TypeObligation>,
-		scope: LexicalScope,
-		segment: &ast::PathSegment,
-		kind: DeclKind,
-		infer_policy: &mut InferPolicy<'_>,
-	) {
-		for &arg in self.ast(scope.file_id).list(segment.type_args) {
-			self.resolve_type_argument_expression(
-				sema,
-				obligations,
-				scope,
-				arg,
-				infer_policy,
-			);
-		}
-		sema.diagnostics.push(report_type_args_not_allowed(
-			self.strings,
-			&sema.decls,
-			self.ast(scope.file_id),
-			scope.file_id,
-			segment,
-			TypeArgsNotAllowedOn::Declaration(kind),
-		));
 	}
 
 	/// The inherent member `segment` names off a concrete `receiver`: a
@@ -2372,14 +2370,23 @@ impl<'ast> SemanticsBuilder<'ast> {
 				MemberMode::TypeOrConst | MemberMode::ConstOnly,
 			) => {
 				if !segment.type_args.is_empty() {
-					self.report_constant_type_args(
+					self.resolve_rejected_type_args(
 						sema,
 						obligations,
 						scope,
 						segment,
-						DeclKind::Const(constant),
 						infer_policy,
 					);
+					sema.diagnostics.push(report_type_args_not_allowed(
+						self.strings,
+						&sema.decls,
+						self.ast(scope.file_id),
+						scope.file_id,
+						segment,
+						TypeArgsNotAllowedOn::Declaration(DeclKind::Const(
+							constant,
+						)),
+					));
 					return Some(TypeIndex::ERROR);
 				}
 				sema.types.intern_const_ref(constant, &type_args)
@@ -2458,14 +2465,21 @@ impl<'ast> SemanticsBuilder<'ast> {
 		infer_policy: &mut InferPolicy<'_>,
 	) -> TypeIndex {
 		if !segment.type_args.is_empty() {
-			self.report_assoc_type_args(
+			self.resolve_rejected_type_args(
 				sema,
 				obligations,
 				scope,
 				segment,
-				alias,
 				infer_policy,
 			);
+			sema.diagnostics.push(report_type_args_not_allowed(
+				self.strings,
+				&sema.decls,
+				self.ast(scope.file_id),
+				scope.file_id,
+				segment,
+				TypeArgsNotAllowedOn::Declaration(DeclKind::AssocType(alias)),
+			));
 			return TypeIndex::ERROR;
 		}
 		let query = SignatureQuery::Alias(alias);

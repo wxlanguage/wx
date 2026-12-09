@@ -5663,17 +5663,13 @@ impl<'ast> SemanticsBuilder<'ast> {
 				_ => {}
 			}
 			if !first.type_args.is_empty() {
-				// Resolved only to report what is wrong inside them.
-				for &arg in self.ast(scope.file_id).list(first.type_args) {
-					self.resolve_type_argument_expression(
-						sema,
-						obligations,
-						scope,
-						arg,
-						infer_policy,
-					);
-				}
-				let param_kind = sema.generic_frames.param_kind(frame, index);
+				self.resolve_rejected_type_args(
+					sema,
+					obligations,
+					scope,
+					first,
+					infer_policy,
+				);
 				sema.diagnostics.push(report_type_args_not_allowed(
 					self.strings,
 					&sema.decls,
@@ -5685,7 +5681,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 						name: &sema.generic_frames.params(frame)
 							[index as usize]
 							.name,
-						kind: param_kind,
+						kind: sema.generic_frames.param_kind(frame, index),
 					},
 				));
 			}
@@ -5704,24 +5700,20 @@ impl<'ast> SemanticsBuilder<'ast> {
 				},
 			);
 			if !first.type_args.is_empty() {
-				// Resolved only to report what is wrong inside them.
-				for &arg in self.ast(scope.file_id).list(first.type_args) {
-					self.resolve_type_argument_expression(
-						sema,
-						obligations,
-						scope,
-						arg,
-						infer_policy,
-					);
-				}
-				let diagnostic = sema.report_type_args_on_impl_self(
+				self.resolve_rejected_type_args(
+					sema,
+					obligations,
+					scope,
+					first,
+					infer_policy,
+				);
+				sema.diagnostics.push(sema.report_type_args_on_impl_self(
 					self.strings,
 					self.ast(scope.file_id),
 					scope.file_id,
 					first,
 					impl_kind,
-				);
-				sema.diagnostics.push(diagnostic);
+				));
 			}
 			if mode.requires_const() && segments.len() == 1 {
 				sema.report_length_not_constant(
@@ -5772,13 +5764,22 @@ impl<'ast> SemanticsBuilder<'ast> {
 				match loc.symbol_kind(&sema.decls) {
 					kind @ DeclKind::PackageConst(param_index) => {
 						if !stopped.type_args.is_empty() {
-							self.report_constant_type_args(
+							self.resolve_rejected_type_args(
 								sema,
 								obligations,
 								scope,
 								stopped,
-								kind,
 								infer_policy,
+							);
+							sema.diagnostics.push(
+								report_type_args_not_allowed(
+									self.strings,
+									&sema.decls,
+									self.ast(scope.file_id),
+									scope.file_id,
+									stopped,
+									TypeArgsNotAllowedOn::Declaration(kind),
+								),
 							);
 							return TypeIndex::ERROR;
 						}
@@ -5792,13 +5793,22 @@ impl<'ast> SemanticsBuilder<'ast> {
 					kind @ (DeclKind::Const(constant)
 					| DeclKind::EnumVariant(constant)) => {
 						if !stopped.type_args.is_empty() {
-							self.report_constant_type_args(
+							self.resolve_rejected_type_args(
 								sema,
 								obligations,
 								scope,
 								stopped,
-								kind,
 								infer_policy,
+							);
+							sema.diagnostics.push(
+								report_type_args_not_allowed(
+									self.strings,
+									&sema.decls,
+									self.ast(scope.file_id),
+									scope.file_id,
+									stopped,
+									TypeArgsNotAllowedOn::Declaration(kind),
+								),
 							);
 							return TypeIndex::ERROR;
 						}
@@ -6011,16 +6021,13 @@ impl<'ast> SemanticsBuilder<'ast> {
 				let pkg_args = sema.compose_package_args(instances, package);
 				let ty = pkg_args[index as usize];
 				if !stopped.type_args.is_empty() {
-					for &arg in self.ast(scope.file_id).list(stopped.type_args)
-					{
-						self.resolve_type_argument_expression(
-							sema,
-							obligations,
-							scope,
-							arg,
-							infer_policy,
-						);
-					}
+					self.resolve_rejected_type_args(
+						sema,
+						obligations,
+						scope,
+						stopped,
+						infer_policy,
+					);
 					sema.diagnostics.push(report_type_args_not_allowed(
 						self.strings,
 						&sema.decls,
@@ -6043,16 +6050,13 @@ impl<'ast> SemanticsBuilder<'ast> {
 						.identity_of(type_alias_index)
 						.is_some() =>
 			{
-				// Resolved only to report what is wrong inside them.
-				for &arg in self.ast(scope.file_id).list(stopped.type_args) {
-					self.resolve_type_argument_expression(
-						sema,
-						obligations,
-						scope,
-						arg,
-						infer_policy,
-					);
-				}
+				self.resolve_rejected_type_args(
+					sema,
+					obligations,
+					scope,
+					stopped,
+					infer_policy,
+				);
 				sema.diagnostics.push(report_type_args_not_allowed(
 					self.strings,
 					&sema.decls,
@@ -6162,17 +6166,13 @@ impl<'ast> SemanticsBuilder<'ast> {
 			}
 			DeclKind::Enum(enum_index) => {
 				if !stopped.type_args.is_empty() {
-					// Resolved only to report what is wrong inside them.
-					for &arg in self.ast(scope.file_id).list(stopped.type_args)
-					{
-						self.resolve_type_argument_expression(
-							sema,
-							obligations,
-							scope,
-							arg,
-							infer_policy,
-						);
-					}
+					self.resolve_rejected_type_args(
+						sema,
+						obligations,
+						scope,
+						stopped,
+						infer_policy,
+					);
 					sema.diagnostics.push(report_type_args_not_allowed(
 						self.strings,
 						&sema.decls,
@@ -6204,17 +6204,13 @@ impl<'ast> SemanticsBuilder<'ast> {
 					);
 					sema.types.intern_memory(memory_index, &pkg_args)
 				} else {
-					// Resolved only to report what is wrong inside them.
-					for &arg in self.ast(scope.file_id).list(stopped.type_args)
-					{
-						self.resolve_type_argument_expression(
-							sema,
-							obligations,
-							scope,
-							arg,
-							infer_policy,
-						);
-					}
+					self.resolve_rejected_type_args(
+						sema,
+						obligations,
+						scope,
+						stopped,
+						infer_policy,
+					);
 					sema.diagnostics.push(report_type_args_not_allowed(
 						self.strings,
 						&sema.decls,
@@ -6292,17 +6288,13 @@ impl<'ast> SemanticsBuilder<'ast> {
 					);
 					sema.types.intern_global(global_index, &pkg_args)
 				} else {
-					// Resolved only to report what is wrong inside them.
-					for &arg in self.ast(scope.file_id).list(stopped.type_args)
-					{
-						self.resolve_type_argument_expression(
-							sema,
-							obligations,
-							scope,
-							arg,
-							infer_policy,
-						);
-					}
+					self.resolve_rejected_type_args(
+						sema,
+						obligations,
+						scope,
+						stopped,
+						infer_policy,
+					);
 					sema.diagnostics.push(report_type_args_not_allowed(
 						self.strings,
 						&sema.decls,
@@ -6388,16 +6380,15 @@ impl<'ast> SemanticsBuilder<'ast> {
 		args
 	}
 
-	/// An associated type declares no generic parameters, so arguments
-	/// written on one are reported; they are still lowered, to report what is
-	/// wrong inside them too.
-	pub(super) fn report_assoc_type_args(
+	/// Resolves type arguments written where none are taken, only to report
+	/// what is wrong inside them; the caller then reports that they are not
+	/// allowed.
+	pub(super) fn resolve_rejected_type_args(
 		&mut self,
 		sema: &mut Semantics,
 		obligations: &mut Vec<TypeObligation>,
 		scope: LexicalScope,
 		segment: &ast::PathSegment,
-		assoc_type_index: AliasIdx,
 		infer_policy: &mut InferPolicy<'_>,
 	) {
 		for &arg in self.ast(scope.file_id).list(segment.type_args) {
@@ -6409,16 +6400,6 @@ impl<'ast> SemanticsBuilder<'ast> {
 				infer_policy,
 			);
 		}
-		sema.diagnostics.push(report_type_args_not_allowed(
-			self.strings,
-			&sema.decls,
-			self.ast(scope.file_id),
-			scope.file_id,
-			segment,
-			TypeArgsNotAllowedOn::Declaration(DeclKind::AssocType(
-				assoc_type_index,
-			)),
-		));
 	}
 
 	/// Resolve identities and structure without reducing the resulting type.
