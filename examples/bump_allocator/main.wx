@@ -25,7 +25,7 @@ global mut bump: u32 = 4;
 // ── core allocator ────────────────────────────────────────────────────────────
 // Allocates space for one T, respecting its alignment.
 pub func alloc<
-    T: Sized where { const SIZE: heap::Size, const ALIGN: heap::Size },
+    T: Sized::{ const SIZE: heap::Size, const ALIGN: heap::Size },
 >() -> heap::*T {
     local ptr = RawPtr::<heap, T>::from_addr(bump.get()).align_up(T::ALIGN);
     local new_end = ptr.addr() + T::SIZE;

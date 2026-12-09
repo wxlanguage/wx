@@ -1340,7 +1340,7 @@ impl Semantics {
 		// A bound narrows the members a caller may pass, too.
 		if !matches!(value, RejectedValue::Known(_)) {
 			diagnostic = diagnostic.with_note(format!(
-				"state it in a bound: `where {{ const {name}: {ty} }}`"
+				"state it in a bound: `Trait::{{ const {name}: {ty} }}`"
 			));
 		}
 		diagnostic

@@ -272,7 +272,7 @@ impl Reference {
 	}
 }
 
-/// A member an entry of a bound's `where { .. }` block can name
+/// A member an entry of a bound's `::{ .. }` block can name
 /// (`Semantics::binding_names`).
 #[derive(Clone, Copy)]
 pub struct BindingName {
@@ -735,7 +735,7 @@ impl Semantics {
 		found
 	}
 
-	/// Every member an entry of a `where { .. }` block in a bound of the
+	/// Every member an entry of a `::{ .. }` block in a bound of the
 	/// trait declared at `bound` can name (associated types and constants):
 	/// the trait's own, or else the one its supertraits declare, where only
 	/// one does, as the checker selects a binding's target (`binding_target`).

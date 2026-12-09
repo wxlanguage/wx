@@ -52,7 +52,7 @@ impl Range: Container {
     }
 }
 
-impl<C: Container, M: Mapper where { In = C::Item }> Mapped<C, M>: Container {
+impl<C: Container, M: Mapper::{ In = C::Item }> Mapped<C, M>: Container {
     type Item = M::Out;
 
     func get(self: Self, index: u32) -> M::Out {
@@ -118,7 +118,7 @@ impl Sum2: Mapper {
     }
 }
 
-impl<F: Mapper, G: Mapper where { In = F::Out }> Compose<F, G>: Mapper {
+impl<F: Mapper, G: Mapper::{ In = F::Out }> Compose<F, G>: Mapper {
     type In = F::In;
     type Out = G::Out;
 
@@ -157,14 +157,14 @@ impl<T: StackValue> Count<T>: Reducer {
     }
 }
 
-func map<C: Container, M: Mapper where { In = C::Item }>(
+func map<C: Container, M: Mapper::{ In = C::Item }>(
     source: C,
     mapper: M,
 ) -> Mapped<C, M> {
     Mapped{ source, mapper }
 }
 
-func reduce<C: Container, R: Reducer where { Value = C::Item }>(
+func reduce<C: Container, R: Reducer::{ Value = C::Item }>(
     source: C,
     reducer: R,
 ) -> R::Acc {
@@ -174,26 +174,23 @@ func reduce<C: Container, R: Reducer where { Value = C::Item }>(
     }
 }
 
-func then<F: Mapper, G: Mapper where { In = F::Out }>(
-    f: F,
-    g: G,
-) -> Compose<F, G> {
+func then<F: Mapper, G: Mapper::{ In = F::Out }>(f: F, g: G) -> Compose<F, G> {
     Compose{ f, g }
 }
 
 func map_twice<
     C: Container,
-    F: Mapper where { In = C::Item },
-    G: Mapper where { In = F::Out },
+    F: Mapper::{ In = C::Item },
+    G: Mapper::{ In = F::Out },
 >(source: C, f: F, g: G) -> Mapped<Mapped<C, F>, G> {
     map(map(source, f), g)
 }
 
-func sum_of<C: Container where { Item = u64 }>(source: C) -> u64 {
+func sum_of<C: Container::{ Item = u64 }>(source: C) -> u64 {
     reduce(source, Add64{})
 }
 
-func first_of<C: Container, D: Container where { Item = C::Item }>(
+func first_of<C: Container, D: Container::{ Item = C::Item }>(
     c: C,
     d: D,
 ) -> Both<C::Item, D::Item> {
@@ -202,8 +199,8 @@ func first_of<C: Container, D: Container where { Item = C::Item }>(
 
 func same_items<
     A: Container,
-    B: Container where { Item = A::Item },
-    C: Container where { Item = B::Item },
+    B: Container::{ Item = A::Item },
+    C: Container::{ Item = B::Item },
 >(a: A, b: B, c: C) -> u32 {
     local x: A::Item = b.get(0);
     local y: B::Item = c.get(0);

@@ -15,7 +15,7 @@ import "host" as host {
 global mut bump: u32 = 4;
 
 func alloc<
-    T: Sized where { const SIZE: heap::Size, const ALIGN: heap::Size },
+    T: Sized::{ const SIZE: heap::Size, const ALIGN: heap::Size },
 >() -> heap::*T {
     local ptr = RawPtr::<heap, T>::from_addr(bump.get()).align_up(T::ALIGN);
 

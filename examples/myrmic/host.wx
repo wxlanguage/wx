@@ -254,9 +254,9 @@ impl Passkey: Eq;
 ///
 /// Flattens to `(ptr: i32, len: i32)` with `len == T::SIZE`, statically
 /// guaranteeing the buffer size matches what the host writes.
-pub struct OutBuf<T: Sized where { const SIZE: u32 }>(ptr: M::*T, len: u32);
+pub struct OutBuf<T: Sized::{ const SIZE: u32 }>(ptr: M::*T, len: u32);
 
-impl<T: Sized where { const SIZE: u32 }> OutBuf<T> {
+impl<T: Sized::{ const SIZE: u32 }> OutBuf<T> {
     pub func new(ptr: M::*T) -> Self {
         Self{ ptr, len: T::SIZE }
     }
@@ -346,9 +346,9 @@ impl RawLevel {
 }
 
 /// Non-negative host handle (`>= 0`) or negative `Status` packed in one `i32`.
-pub struct RawHandle<H: StackValue where { Repr = i32 }>(raw: i32);
+pub struct RawHandle<H: StackValue::{ Repr = i32 }>(raw: i32);
 
-impl<H: StackValue where { Repr = i32 }> RawHandle<H> {
+impl<H: StackValue::{ Repr = i32 }> RawHandle<H> {
     pub func into_result(self: Self) -> Result<H> {
         if (self.raw < 0) {
             return Result::err(Status(self.raw), transmute::<i32, H>(0));
@@ -363,9 +363,9 @@ impl<H: StackValue where { Repr = i32 }> RawHandle<H> {
 
 /// Non-negative host handle (`>= 0`), `-1` if unregistered, or negative
 /// `Status` packed in one `i32`.
-pub struct RawOptHandle<H: StackValue where { Repr = i32 }>(raw: i32);
+pub struct RawOptHandle<H: StackValue::{ Repr = i32 }>(raw: i32);
 
-impl<H: StackValue where { Repr = i32 }> RawOptHandle<H> {
+impl<H: StackValue::{ Repr = i32 }> RawOptHandle<H> {
     pub func into_result(self: Self) -> Result<Option<H>> {
         local zero = transmute::<i32, H>(0);
         if (self.raw == -1) { return Result::ok(Option::none(zero)) };

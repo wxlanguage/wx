@@ -1332,7 +1332,7 @@ mod tests {
 		let case = TestCase::new(indoc! {"
 			trait Tr: StackValue {
 				type This: StackValue;
-				func refined<Self: Tr where { This = Self }>(self: Self::This);
+				func refined<Self: Tr::{ This = Self }>(self: Self::This);
 			}
 		"});
 		case.diagnostics().assert_none();

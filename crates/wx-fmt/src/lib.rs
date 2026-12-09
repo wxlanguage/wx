@@ -122,7 +122,6 @@ define_text! {
 		LabelColon       => " :",
 		Space            => " ",
 		SpaceLBrace      => " {",
-		Where        => " where ",
 		// compound tokens
 		ExportLBrace => "export {",
 		FuncParen    => "func(",
@@ -3343,14 +3342,14 @@ impl<'a> Builder<'a> {
 				bindings,
 				open_brace,
 			} => {
-				// `where { A = u32, B: Tr }` when it fits; otherwise one
+				// `Trait::{ A = u32, B: Tr }` when it fits; otherwise one
 				// binding per line, as other braced lists break.
 				let base_id = self.build_type_path(ast.list(path));
-				let where_kw = self.text(Text::Where);
+				let colons = self.text(Text::ColonColon);
 				let braces =
 					TextSpan::new(open_brace, ast.bound_span(bound).end);
 				let block = self.build_generic_bindings(braces, bindings);
-				self.arena.concat(&[base_id, where_kw, block])
+				self.arena.concat(&[base_id, colons, block])
 			}
 			// `A + B + C` when it fits; otherwise one bound per line, each led
 			// by its `+`, indented under the line that names the list:

@@ -2118,7 +2118,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			}
 		}
 
-		// 3. Resolve equality RHSs (`where { Assoc = ... }`) in each parameter's
+		// 3. Resolve equality RHSs (`::{ Assoc = ... }`) in each parameter's
 		// own module scope and publish the frame's final clauses.
 		for pkg_idx in 0..pkg_count {
 			let frame = sema.package_frames[pkg_idx];
@@ -2905,7 +2905,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 	/// Resolves one item's whole `<...>` parameter list: the duplicate-name
 	/// check moved here from `decls.rs`'s prescan (see the module doc
 	/// comment), plus each parameter's own bounds — which may name a
-	/// sibling declared *later* in the same list (`Src: Memory where { Size
+	/// sibling declared *later* in the same list (`Src: Memory::{ Size
 	/// = S }, S: PointerSize`), hence resolved against the frame pushed for
 	/// these params, once every name in it is already registered, rather
 	/// than against `ast_params` directly.
@@ -3961,8 +3961,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 
 				// `Self` is owned by the trait itself (`owner: query`,
 				// `param_index: 0`) — pushed *before* the supertrait clause
-				// is resolved (a bound may reference it, e.g. `trait X: Add
-				// where { Rhs = Self } {}`) and once here, at `pkg_frame`, so
+				// is resolved (a bound may reference it, e.g.
+				// `trait X: Add::{ Rhs = Self } {}`) and once here, at `pkg_frame`, so
 				// every member's own resolution (`TraitFunction`/
 				// `TraitConst`) parents its own frame at this same one
 				// rather than each minting its own `Self` binding.
@@ -4121,7 +4121,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 
 				// See `TraitFunction`'s identical force — same reasoning:
 				// this member's own declared bound can reference the
-				// trait's `Self` (`type Size: Memory where { X = Self::Y }`),
+				// trait's `Self` (`type Size: Memory::{ X = Self::Y }`),
 				// which needs `self_scope` in scope to resolve at all.
 				let trait_query = SignatureQuery::Trait(trait_index);
 				let _ = self.ensure_signature(
@@ -5018,7 +5018,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				// The typeset's own `: A + B` clause becomes its backing
 				// trait's supertraits — same shape and cycle-forcing as a
 				// hand-written `trait X: A + B {}`, `Self` included (e.g.
-				// `typeset Int: Add where { Rhs = Self } { ... }`). Members
+				// `typeset Int: Add::{ Rhs = Self } { ... }`). Members
 				// don't get this frame — see below, where they're resolved.
 				let self_frame = sema.generic_frames.push_param_frame(
 					&mut sema.types,
@@ -8910,9 +8910,9 @@ pub(super) mod tests {
 				trait Leaf {}
 				trait Inner: Leaf { type Value; }
 				trait Outer { type Item; type Other; }
-				trait Base: Outer where { Item: Inner where { Value = i32 } } {}
+				trait Base: Outer::{ Item: Inner::{ Value = i32 } } {}
 				trait Final: Base {}
-				func f<T: Final + Outer where { Other: Leaf }>() {}
+				func f<T: Final + Outer::{ Other: Leaf }>() {}
 			"});
 			assert!(
 				case.sema.diagnostics.is_empty(),
@@ -8972,7 +8972,7 @@ pub(super) mod tests {
 			let mut case = TestCase::new(indoc! {"
 				trait Deep { type Output; }
 				trait Inner { type Value; }
-				trait Outer { type Item: Inner where { Value: Deep where { Output = Self } }; }
+				trait Outer { type Item: Inner::{ Value: Deep::{ Output = Self } }; }
 				func f<T: Outer>() {}
 			"});
 			assert!(
@@ -9076,8 +9076,8 @@ pub(super) mod tests {
 		fn equality_alternatives_and_conflicts_both_keep_their_values() {
 			let mut case = TestCase::new(indoc! {"
 				trait Value { type Item; }
-				func ambiguous<T: Value where { Item = U } + Value where { Item = V }, U, V>() {}
-				func conflicting<T: Value where { Item = i32 } + Value where { Item = u32 }>() {}
+				func ambiguous<T: Value::{ Item = U } + Value::{ Item = V }, U, V>() {}
+				func conflicting<T: Value::{ Item = i32 } + Value::{ Item = u32 }>() {}
 			"});
 			assert_eq!(case.sema.diagnostics.len(), 1);
 			assert_eq!(
@@ -10930,7 +10930,7 @@ pub(super) mod tests {
 	fn a_nested_self_bound_reports_an_implied_bounds_cycle_once() {
 		let source = indoc! {"
 			trait Outer { type Item; }
-			trait D: Outer where { Item: D + D } {}
+			trait D: Outer::{ Item: D + D } {}
 		"};
 		let case = TestCase::new(source);
 
@@ -11709,7 +11709,7 @@ pub(super) mod tests {
 	fn package_params_work_across_modules_bounds_items_and_bodies() {
 		let case = TestCase::new(indoc! {"
 			mod params {
-				pub package type M: Memory where { Size = u32 };
+				pub package type M: Memory::{ Size = u32 };
 				pub package const CAP: u32;
 			}
 			use params::{CAP, M};
@@ -11805,7 +11805,7 @@ pub(super) mod tests {
 			trait Pair {
 				type Other;
 			}
-			package type A: Pair where { Other = B };
+			package type A: Pair::{ Other = B };
 			package type B;
 			package type Bad: u32;
 		"});
@@ -11847,7 +11847,7 @@ pub(super) mod tests {
 				"/dep/main.wx",
 				indoc! {"
 					mod params {
-						pub package type M: Memory where { Size = u32 };
+						pub package type M: Memory::{ Size = u32 };
 						pub package const CAP: u32;
 					}
 					package const OFF: i32;
@@ -11922,14 +11922,14 @@ pub(super) mod tests {
 			(
 				"/leaf/main.wx",
 				indoc! {"
-					package type M: Memory where { Size = u32 };
+					package type M: Memory::{ Size = u32 };
 					package const CAP: u32;
 				"},
 			),
 			(
 				"/mid/main.wx",
 				indoc! {"
-					package type OuterM: Memory where { Size = u32 };
+					package type OuterM: Memory::{ Size = u32 };
 					package const OUTER_CAP: u32;
 					package \"leaf\" as leaf {
 						M = OuterM,
@@ -12139,7 +12139,7 @@ pub(super) mod tests {
 			(
 				"/dep/main.wx",
 				indoc! {"
-					package type M: Memory where { Size = u32 };
+					package type M: Memory::{ Size = u32 };
 					package const CAP: u8;
 				"},
 			),
@@ -12287,7 +12287,7 @@ pub(super) mod tests {
 	#[test]
 	fn package_instance_cross_package_substitution_and_applicative_identity() {
 		let dep_src = indoc! {"
-			pub package type M: Memory where { Size = u32 };
+			pub package type M: Memory::{ Size = u32 };
 			pub package const CAP: u32;
 			pub use package as me;
 
@@ -12580,7 +12580,7 @@ pub(super) mod tests {
 	#[test]
 	fn package_instance_applied_trait_bounds_distinguish_instances() {
 		let dep_src = indoc! {"
-			pub package type M: Memory where { Size = u32 };
+			pub package type M: Memory::{ Size = u32 };
 			pub trait Reader: StackValue {
 				func read(self: Self) -> M::&u8;
 			}
@@ -13421,7 +13421,7 @@ pub(super) mod tests {
 		// so it restates itself and the projection stays abstract: no error,
 		// although judging `V::B` reaches `V::B` again.
 		const DECLS: &str = "
-			trait Tr { type A: Tr2 where { B = <V as Tr2>::B }; }
+			trait Tr { type A: Tr2::{ B = <V as Tr2>::B }; }
 			trait Tr2 { type B: StackValue; }
 			struct W();
 			struct V();
@@ -13462,7 +13462,7 @@ pub(super) mod tests {
                 struct P();
                 impl P: Container { type Item = Q; }
                 func f<T: Container>(x: P::Item) {}
-                func g<U: Container where { Item = Q }>(x: P::Item) {}
+                func g<U: Container::{ Item = Q }>(x: P::Item) {}
             "});
 		case.diagnostics().assert_none();
 		let q = case.normalized_param("f", 0);
@@ -13497,7 +13497,7 @@ pub(super) mod tests {
 				trait Tr2 { type B; }
 				struct W();
 				impl W: Tr2 { type B = u32; }
-				func f<T: Tr where { A = (<T as Tr>::A, <W as Tr2>::B) }>(
+				func f<T: Tr::{ A = (<T as Tr>::A, <W as Tr2>::B) }>(
 					x: <T as Tr>::A,
 					y: <W as Tr2>::B,
 				) {}
@@ -13513,10 +13513,12 @@ pub(super) mod tests {
 	fn a_nested_answer_that_read_no_open_frame_is_cached() {
 		// The base `T::A` is normalized inside the outer projection's frame and
 		// reads none of it, so its answer is cached for later requests.
-		let case = TestCase::new("
+		let case = TestCase::new(
+			"
 				trait Tr { type A: Tr + StackValue; }
-				func f<T: Tr where { A = V }, V: Tr + StackValue>(x: <<T as Tr>::A as Tr>::A) {}
-			");
+				func f<T: Tr::{ A = V }, V: Tr + StackValue>(x: <<T as Tr>::A as Tr>::A) {}
+			",
+		);
 		case.diagnostics().assert_none();
 		let written = case.param_types("f")[0];
 		let Some(Projection { base, .. }) = case.sema.types.projection(written)
@@ -14959,8 +14961,8 @@ pub(super) mod tests {
             }
 
             func test<
-                T: Container where { Item = U::Item::*u8 },
-                U: Container where { Item = heap },
+                T: Container::{ Item = U::Item::*u8 },
+                U: Container::{ Item = heap },
             >(ptr: T::Item) {}
         "});
 		case.diagnostics().assert_none();
@@ -14992,8 +14994,8 @@ pub(super) mod tests {
             }
 
             func test<
-                T: Container where { Item = U::Item::*u8 },
-                U: Container where { Item = u32 },
+                T: Container::{ Item = U::Item::*u8 },
+                U: Container::{ Item = u32 },
             >(value: U::Item, ptr: T::Item) {}
         "});
 		case.diagnostics()
@@ -15024,7 +15026,7 @@ pub(super) mod tests {
             }
 
             func test<
-                T: Container where { Item = <U as Project>::Output },
+                T: Container::{ Item = <U as Project>::Output },
                 U: StackValue,
             >(value: U, ptr: T::Item::*u8) {}
         "});
@@ -15064,8 +15066,8 @@ pub(super) mod tests {
             }
 
             func test<
-                T: Container where { Item = V::Item::*u8 },
-                V: Container where { Item = <U as Project>::Output },
+                T: Container::{ Item = V::Item::*u8 },
+                V: Container::{ Item = <U as Project>::Output },
                 U: StackValue,
             >(value: U, ptr: T::Item) {}
         "});
@@ -15296,12 +15298,12 @@ pub(super) mod tests {
 			struct Need<T: Marker>();
 			trait Service: StackValue {
 				type Item: Marker;
-				func get<U: Container where { Item = i32 }>(self: Self, x: Need<Self::Item>, y: Need<U::Item>);
+				func get<U: Container::{ Item = i32 }>(self: Self, x: Need<Self::Item>, y: Need<U::Item>);
 			}
 			struct Wrap<T>();
 			impl<T: Marker> Wrap<T>: Service {
 				type Item = T;
-				func get<U: Container where { Item = i32 }>(self: Self, x: Need<T>, y: Need<U::Item>) {}
+				func get<U: Container::{ Item = i32 }>(self: Self, x: Need<T>, y: Need<U::Item>) {}
 			}
 		"});
 		assert!(
@@ -15334,11 +15336,11 @@ pub(super) mod tests {
 			struct Need<T: Marker>();
 			trait Container { type A; type B; }
 			trait Service: StackValue {
-				func get<U: Container where { A = Need<U::B>, B = i32 }>(self: Self, x: U::A);
+				func get<U: Container::{ A = Need<U::B>, B = i32 }>(self: Self, x: U::A);
 			}
 			struct S();
 			impl S: Service {
-				func get<U: Container where { A = Need<U::B>, B = i32 }>(self: Self, x: U::A) {}
+				func get<U: Container::{ A = Need<U::B>, B = i32 }>(self: Self, x: U::A) {}
 			}
 		"});
 		assert!(
@@ -15624,7 +15626,7 @@ pub(super) mod tests {
 			trait Result { type Value; const FLAG: Bool; }
 			trait Source { type Value; }
 			trait Container {
-				type First: Result where { Value = Self::Second::Value };
+				type First: Result::{ Value = Self::Second::Value };
 				type Second: Source;
 				const COUNT: i32;
 			}
@@ -15745,7 +15747,7 @@ pub(super) mod tests {
 	fn a_where_binding_resolves_an_equals_assoc_type_to_a_concrete_type() {
 		let case = TestCase::new(indoc! {"
 			trait Memory { type Size; }
-			func f<Mem: Memory where { Size = i32 }>() {}
+			func f<Mem: Memory::{ Size = i32 }>() {}
 		"});
 
 		assert!(
@@ -15776,7 +15778,7 @@ pub(super) mod tests {
 			trait Small {}
 			impl u8: Small {}
 			trait Memory { type Size: Small; }
-			func f<Mem: Memory where { Size = u8 }>() {}
+			func f<Mem: Memory::{ Size = u8 }>() {}
 		"});
 
 		case.diagnostics().assert_none();
@@ -15789,7 +15791,7 @@ pub(super) mod tests {
 		let mut case = TestCase::new(indoc! {"
 			trait Small {}
 			trait Memory { type Size: Small; }
-			func f<Mem: Memory where { Size = i32 }>(x: Mem::Size) {}
+			func f<Mem: Memory::{ Size = i32 }>(x: Mem::Size) {}
 		"});
 
 		case.diagnostics()
@@ -15819,8 +15821,8 @@ pub(super) mod tests {
 		let case = TestCase::new(indoc! {"
 			trait Small {}
 			trait Memory { type Size: Small; }
-			func bounded<U: Small, Mem: Memory where { Size = U }>() {}
-			func unbounded<U, Mem: Memory where { Size = U }>() {}
+			func bounded<U: Small, Mem: Memory::{ Size = U }>() {}
+			func unbounded<U, Mem: Memory::{ Size = U }>() {}
 		"});
 
 		case.diagnostics().assert_none();
@@ -15832,7 +15834,7 @@ pub(super) mod tests {
 			trait Small {}
 			trait Memory { type Size: Small; }
 			trait Owner { type Mem; }
-			func f<O: Owner where { Mem: Memory where { Size = i32 } }>() {}
+			func f<O: Owner::{ Mem: Memory::{ Size = i32 } }>() {}
 		"});
 
 		case.diagnostics()
@@ -15851,8 +15853,8 @@ pub(super) mod tests {
 			trait Base { type Item; }
 			trait Derived: Base {}
 			trait Further: Derived {}
-			func direct<T: Derived where { Item = u32 }>(x: T::Item) {}
-			func transitive<T: Further where { Item = u32 }>(x: <T as Base>::Item) {}
+			func direct<T: Derived::{ Item = u32 }>(x: T::Item) {}
+			func transitive<T: Further::{ Item = u32 }>(x: <T as Base>::Item) {}
 		"});
 		case.diagnostics().assert_none();
 		assert_eq!(case.normalized_param("direct", 0), TypeIndex::U32);
@@ -15865,8 +15867,8 @@ pub(super) mod tests {
 			trait Small {}
 			trait Base { type Item; }
 			trait Derived: Base {}
-			func f<T: Derived where { Item: Small }, U: Small>() {}
-			func g<T: Derived where { Item: Small }>() { f::<T, T::Item>(); }
+			func f<T: Derived::{ Item: Small }, U: Small>() {}
+			func g<T: Derived::{ Item: Small }>() { f::<T, T::Item>(); }
 		"});
 		case.diagnostics().assert_none();
 	}
@@ -15876,7 +15878,7 @@ pub(super) mod tests {
 		let mut case = TestCase::new(indoc! {"
 			trait Base { type Item: StackValue; }
 			trait Derived: Base { type Item; }
-			func f<T: Derived where { Item = u32 }>(
+			func f<T: Derived::{ Item = u32 }>(
 				own: <T as Derived>::Item,
 				inherited: <T as Base>::Item,
 			) {}
@@ -15893,7 +15895,7 @@ pub(super) mod tests {
 		let mut case = TestCase::new(indoc! {"
 			trait Base { type Item; }
 			trait Derived: Base { func Item(); }
-			func f<T: Derived where { Item = u32 }>(x: <T as Base>::Item) {}
+			func f<T: Derived::{ Item = u32 }>(x: <T as Base>::Item) {}
 		"});
 		case.diagnostics().assert_none();
 		assert_eq!(case.normalized_param("f", 0), TypeIndex::U32);
@@ -15906,7 +15908,7 @@ pub(super) mod tests {
 			trait Left: Base {}
 			trait Right: Base {}
 			trait Both: Left + Right {}
-			func f<T: Both where { Item = u32 }>(x: T::Item) {}
+			func f<T: Both::{ Item = u32 }>(x: T::Item) {}
 		"});
 		case.diagnostics().assert_none();
 		assert_eq!(case.normalized_param("f", 0), TypeIndex::U32);
@@ -15918,8 +15920,8 @@ pub(super) mod tests {
 			trait Left { type Item; }
 			trait Right { type Item; }
 			trait Both: Left + Right {}
-			func f<T: Both where { Item = u32 }>() {}
-			func spelled<T: Both + Left where { Item = u32 }>() {}
+			func f<T: Both::{ Item = u32 }>() {}
+			func spelled<T: Both + Left::{ Item = u32 }>() {}
 		"});
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::AmbiguousTraitMember]);
@@ -15933,7 +15935,7 @@ pub(super) mod tests {
 		let case = TestCase::new(indoc! {"
 			trait Base { type Item; }
 			trait Derived: Base {}
-			func f<T: Derived where { Item = u32 } + Base where { Item = u64 }>() {}
+			func f<T: Derived::{ Item = u32 } + Base::{ Item = u64 }>() {}
 		"});
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::DuplicateAssocTypeBinding]);
@@ -15947,7 +15949,7 @@ pub(super) mod tests {
 		let case = TestCase::new(indoc! {"
 			trait Base { type Item; }
 			trait Derived: Base {}
-			func f<T: Derived where { Missing = u32 }>() {}
+			func f<T: Derived::{ Missing = u32 }>() {}
 		"});
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::NotATraitMember]);
@@ -15958,7 +15960,7 @@ pub(super) mod tests {
 	#[test]
 	fn a_binding_in_a_supertrait_cycle_reports_the_cycle_once() {
 		let case = TestCase::new(indoc! {"
-			trait A: A where { Item = u32 } {}
+			trait A: A::{ Item = u32 } {}
 		"});
 		assert_eq!(
 			case.sema.diagnostics.len(),
@@ -15974,7 +15976,7 @@ pub(super) mod tests {
 		let case = TestCase::new(indoc! {"
 			trait Small {}
 			trait Memory { type Size: Small; }
-			trait Owner { type Mem: Memory where { Size = i32 }; }
+			trait Owner { type Mem: Memory::{ Size = i32 }; }
 		"});
 
 		case.diagnostics()
@@ -15989,7 +15991,7 @@ pub(super) mod tests {
 		let case = TestCase::new(indoc! {"
 			trait Small {}
 			trait Memory { type Size: Small; }
-			func f<Mem: Memory where { Size = Missing }>() {}
+			func f<Mem: Memory::{ Size = Missing }>() {}
 		"});
 
 		case.diagnostics()
@@ -16002,8 +16004,8 @@ pub(super) mod tests {
 		let case = TestCase::new(indoc! {"
 			trait HasItem { type Item; }
 			impl u64: HasItem { type Item = u8; }
-			struct W<T: HasItem where { Item = Bool }>();
-			struct V<T: HasItem where { Item = u8 }>();
+			struct W<T: HasItem::{ Item = Bool }>();
+			struct V<T: HasItem::{ Item = u8 }>();
 			func f(w: W<u64>, v: V<u64>) {}
 		"});
 
@@ -16019,7 +16021,7 @@ pub(super) mod tests {
 		let case = TestCase::new(indoc! {"
 			trait HasItem { type Item; }
 			impl u64: HasItem { type Item = u8; }
-			struct W<T: HasItem where { Item = U }, U>();
+			struct W<T: HasItem::{ Item = U }, U>();
 			func ok(w: W<u64, u8>) {}
 			func bad(w: W<u64, Bool>) {}
 		"});
@@ -16035,8 +16037,8 @@ pub(super) mod tests {
 	fn a_generic_use_proves_an_equality_from_its_own_assumptions() {
 		let case = TestCase::new(indoc! {"
 			trait HasItem { type Item; }
-			struct W<T: HasItem where { Item = Bool }>();
-			func ok<T: HasItem where { Item = Bool }>(w: W<T>) {}
+			struct W<T: HasItem::{ Item = Bool }>();
+			func ok<T: HasItem::{ Item = Bool }>(w: W<T>) {}
 			func bad<T: HasItem>(w: W<T>) {}
 		"});
 
@@ -16052,7 +16054,7 @@ pub(super) mod tests {
 	fn an_equality_reading_a_missing_trait_is_not_reported_again() {
 		let case = TestCase::new(indoc! {"
 			trait Base { type Item; }
-			trait Tr: Base where { Item = Self::Own } { type Own; }
+			trait Tr: Base::{ Item = Self::Own } { type Own; }
 			impl u8: Base { type Item = u8; }
 			impl u8: Tr { type Own = u8; }
 			impl u16: Base { type Item = u16; }
@@ -16079,7 +16081,7 @@ pub(super) mod tests {
 			impl u64: HasItem { type Item = u8; }
 			impl u8: Outer { type Inner = u64; }
 			impl Bool: Outer { type Inner = Bool; }
-			struct W<T: Outer where { Inner: HasItem where { Item = u8 } }>();
+			struct W<T: Outer::{ Inner: HasItem::{ Item = u8 } }>();
 			func ok(w: W<u8>) {}
 			func bad(w: W<Bool>) {}
 		"});
@@ -16103,7 +16105,7 @@ pub(super) mod tests {
 			trait HasItem { type Item; }
 			impl u64: HasItem { type Item = u8; }
 			struct Host<T>();
-			impl<T> Host<T> { func f<U: HasItem where { Item = T }>() {} }
+			impl<T> Host<T> { func f<U: HasItem::{ Item = T }>() {} }
 			func ok(x: Host<u8>::f<u64>) {}
 			func bad(x: Host<Bool>::f<u64>) {}
 		"});
@@ -16117,14 +16119,14 @@ pub(super) mod tests {
 
 	#[test]
 	fn a_declared_bound_equality_takes_the_bound_subject_as_self() {
-		// `type A: HasItem where { Item = Self::B }`: checking `A = u64` reads
+		// `type A: HasItem::{ Item = Self::B }`: checking `A = u64` reads
 		// `Self` as `T`, so `Item` must be `T::B`.
 		let case = TestCase::new(indoc! {"
 			trait HasItem { type Item; }
 			impl u64: HasItem { type Item = u8; }
-			trait Tr { type B; type A: HasItem where { Item = Self::B }; }
-			func ok<T: Tr where { A = u64, B = u8 }>() {}
-			func bad<T: Tr where { A = u64, B = Bool }>() {}
+			trait Tr { type B; type A: HasItem::{ Item = Self::B }; }
+			func ok<T: Tr::{ A = u64, B = u8 }>() {}
+			func bad<T: Tr::{ A = u64, B = Bool }>() {}
 		"});
 
 		case.diagnostics()
@@ -16139,7 +16141,7 @@ pub(super) mod tests {
 		let case = TestCase::new(indoc! {"
 			trait Unsigned {}
 			trait Memory { type Size; }
-			func f<Mem: Memory where { Size: Unsigned }>() {}
+			func f<Mem: Memory::{ Size: Unsigned }>() {}
 		"});
 
 		assert!(
@@ -16167,7 +16169,7 @@ pub(super) mod tests {
 	fn a_duplicate_where_binding_is_diagnosed_and_only_the_first_is_kept() {
 		let case = TestCase::new(indoc! {"
 			trait Memory { type Size; }
-			func f<Mem: Memory where { Size = i32, Size = i32 }>() {}
+			func f<Mem: Memory::{ Size = i32, Size = i32 }>() {}
 		"});
 
 		assert_eq!(
@@ -16189,7 +16191,7 @@ pub(super) mod tests {
 	fn a_where_binding_naming_an_unknown_associated_type_is_diagnosed() {
 		let case = TestCase::new(indoc! {"
 			trait Memory { type Size; }
-			func f<Mem: Memory where { Nope = i32 }>() {}
+			func f<Mem: Memory::{ Nope = i32 }>() {}
 		"});
 
 		assert_eq!(
@@ -16212,7 +16214,7 @@ pub(super) mod tests {
 		let case = TestCase::new(indoc! {"
 			trait PointerSize {}
 			trait Memory { type Size; }
-			func copy<Src: Memory where { Size = S }, S: PointerSize>() {}
+			func copy<Src: Memory::{ Size = S }, S: PointerSize>() {}
 		"});
 
 		assert!(
@@ -17550,7 +17552,7 @@ pub(super) mod tests {
 			struct Mapped<C, M>();
 			impl Leaf: Container {{ type Item = u32; }}
 			impl Id: Mapper {{ type In = u32; type Out = u32; }}
-			impl<C: Container, M: Mapper where {{ In = C::Item }}>
+			impl<C: Container, M: Mapper::{{ In = C::Item }}>
 				Mapped<C, M>: Container
 			{{
 				type Item = M::Out;
@@ -17625,7 +17627,7 @@ pub(super) mod tests {
 			impl u16: HasItem { type Item = Bool; }
 			trait Show {}
 			struct W<T>();
-			impl<T: HasItem where { Item = u8 }> W<T>: Show {}
+			impl<T: HasItem::{ Item = u8 }> W<T>: Show {}
 			struct Need<X: Show>();
 			func ok(x: Need<W<u64>>) {}
 			func bad(x: Need<W<u16>>) {}
@@ -17645,7 +17647,7 @@ pub(super) mod tests {
 			impl u64: HasItem { type Item = u8; }
 			impl u16: HasItem { type Item = Bool; }
 			struct W<T>();
-			impl<T: HasItem where { Item = u8 }> W<T> { func m() {} }
+			impl<T: HasItem::{ Item = u8 }> W<T> { func m() {} }
 			func ok(x: W<u64>::m) {}
 			func bad(x: W<u16>::m) {}
 		"});
@@ -17669,7 +17671,7 @@ pub(super) mod tests {
 			impl Bool: Outer { type Inner = Bool; }
 			trait Show {}
 			struct W<T>();
-			impl<T: Outer where { Inner: HasItem where { Item = u8 } }> W<T>: Show {}
+			impl<T: Outer::{ Inner: HasItem::{ Item = u8 } }> W<T>: Show {}
 			struct Need<X: Show>();
 			func ok(x: Need<W<u8>>) {}
 			func bad(x: Need<W<Bool>>) {}
@@ -17690,7 +17692,7 @@ pub(super) mod tests {
 			trait Loop { type Out; }
 			impl u8: Loop { type Out = u8; }
 			struct S<T>();
-			impl<T: Loop where { Out = <S<T> as Loop>::Out }> S<T>: Loop {
+			impl<T: Loop::{ Out = <S<T> as Loop>::Out }> S<T>: Loop {
 				type Out = T;
 			}
 			func f(x: <S<u8> as Loop>::Out) {}
@@ -17713,7 +17715,7 @@ pub(super) mod tests {
 			trait Loop { type Out; }
 			impl u8: Loop { type Out = u8; }
 			struct S<T>();
-			impl<T: Loop where { Out = <S<T> as Loop>::Out }> S<T>: Loop {
+			impl<T: Loop::{ Out = <S<T> as Loop>::Out }> S<T>: Loop {
 				type Out = T;
 			}
 		"});
@@ -17778,7 +17780,7 @@ pub(super) mod tests {
 			trait Loop { type Out; }
 			impl u8: Loop { type Out = u8; }
 			struct S<T>();
-			impl<T: Loop where { Out = <S<u8> as Loop>::Out }> S<T>: Loop {
+			impl<T: Loop::{ Out = <S<u8> as Loop>::Out }> S<T>: Loop {
 				type Out = T;
 			}
 			func f(x: <S<u8> as Loop>::Out) {}
@@ -17794,7 +17796,7 @@ pub(super) mod tests {
 			trait Tr { type X; }
 			impl u64: Tr { type X = u8; }
 			struct W<T>();
-			impl<T: Tr where { X = u8 }> W<T>: Tr { type X = u8; }
+			impl<T: Tr::{ X = u8 }> W<T>: Tr { type X = u8; }
 			func f(x: <W<W<u64>> as Tr>::X) {}
 		"});
 
@@ -17814,7 +17816,7 @@ pub(super) mod tests {
 			struct Wrapper<T>();
 			impl Value: Source { type Item = i32; }
 			impl Other: Source { type Item = Bool; }
-			impl<T: Source where { Item = i32 }> Wrapper<T>: Container {
+			impl<T: Source::{ Item = i32 }> Wrapper<T>: Container {
 				type Item = i32;
 			}
 			func f(x: <Wrapper<Value> as Container>::Item) {}
@@ -17902,14 +17904,14 @@ pub(super) mod tests {
 	/// `GenericFrameIdx::ROOT` instead of forcing the trait header and using its
 	/// `self_scope`, the way `TraitFunction`/`TraitConst` already did — so
 	/// `Self` silently failed to resolve inside a declared bound's own
-	/// `where { .. }` clause (`type Item: Elem where { Assoc = Self::Item }`
+	/// `::{ .. }` clause (`type Item: Elem::{ Assoc = Self::Item }`
 	/// below). Fixed to mirror its sibling arms exactly.
 	#[test]
 	fn assoc_type_declared_bound_can_reference_the_traits_own_self() {
 		let case = TestCase::new(indoc! {"
 			trait Elem { type Assoc; }
 			trait Container {
-				type Item: Elem where { Assoc = Self::Item };
+				type Item: Elem::{ Assoc = Self::Item };
 			}
 		"});
 
@@ -18022,8 +18024,8 @@ pub(super) mod tests {
 	 {
 		let case = TestCase::new(indoc! {"
 			trait A { type X: StackValue; }
-			trait B: A where { X = u32 } {}
-			trait C: A where { X = u64 } {}
+			trait B: A::{ X = u32 } {}
+			trait C: A::{ X = u64 } {}
 			func f<T: B + C>(x: T::X) { }
 		"});
 
@@ -18066,8 +18068,8 @@ pub(super) mod tests {
 	 {
 		let case = TestCase::new(indoc! {"
 			trait A { type X; }
-			trait B: A where { X = u32 } {}
-			trait C: A where { X = u64 } {}
+			trait B: A::{ X = u32 } {}
+			trait C: A::{ X = u64 } {}
 			func f<T: B + C>() { }
 		"});
 
@@ -18097,8 +18099,8 @@ pub(super) mod tests {
 	 {
 		let source = indoc! {"
 			trait A { type X; }
-			trait B: A where { X = u32 } {}
-			trait C: A where { X = u64 } {}
+			trait B: A::{ X = u32 } {}
+			trait C: A::{ X = u64 } {}
 			trait D: B + C {}
 		"};
 		let case = TestCase::new(source);
@@ -18124,7 +18126,7 @@ pub(super) mod tests {
 	fn direct_supertrait_conflict_points_to_second_bound() {
 		let source = indoc! {"
 			trait A { type X; }
-			trait D: A where { X = u32 } + A where { X = u64 } {}
+			trait D: A::{ X = u32 } + A::{ X = u64 } {}
 		"};
 		let case = TestCase::new(source);
 
@@ -18138,15 +18140,15 @@ pub(super) mod tests {
 		assert_eq!(labels.len(), 3);
 		assert_eq!(&source[labels[0].range.clone()], "u64");
 		assert_eq!(&source[labels[1].range.clone()], "u32");
-		assert_eq!(&source[labels[2].range.clone()], "A where { X = u64 }");
+		assert_eq!(&source[labels[2].range.clone()], "A::{ X = u64 }");
 	}
 
 	#[test]
 	fn conflicting_binding_does_not_poison_another_associated_type() {
 		let case = TestCase::new(indoc! {"
 			trait A { type X; type Y: StackValue; }
-			trait B: A where { X = u32 } {}
-			trait C: A where { X = u64 } {}
+			trait B: A::{ X = u32 } {}
+			trait C: A::{ X = u64 } {}
 			func f<T: B + C>(x: T::Y) {}
 		"});
 
@@ -18164,7 +18166,7 @@ pub(super) mod tests {
 		let source = indoc! {"
 			trait Inner { type X; }
 			trait Outer { type Item; }
-			trait D: Outer where { Item: Inner where { X = u32 } } + Outer where { Item: Inner where { X = u64 } } + Outer where { Item: Inner where { X = u64 } } {}
+			trait D: Outer::{ Item: Inner::{ X = u32 } } + Outer::{ Item: Inner::{ X = u64 } } + Outer::{ Item: Inner::{ X = u64 } } {}
 		"};
 		let case = TestCase::new(source);
 
@@ -18184,7 +18186,7 @@ pub(super) mod tests {
 		let source = indoc! {"
 			trait Inner { type X; }
 			trait Outer { type Item; }
-			trait D: Outer where { Item: Inner where { X = u32 } + Inner where { X = u64 } } {}
+			trait D: Outer::{ Item: Inner::{ X = u32 } + Inner::{ X = u64 } } {}
 		"};
 		let case = TestCase::new(source);
 
@@ -18204,9 +18206,9 @@ pub(super) mod tests {
 		let source = indoc! {"
 			trait Inner { type X; }
 			trait Outer { type Item; }
-			trait D: Outer where { Item: B + C } {}
-			trait B: Inner where { X = u32 } {}
-			trait C: Inner where { X = u64 } {}
+			trait D: Outer::{ Item: B + C } {}
+			trait B: Inner::{ X = u32 } {}
+			trait C: Inner::{ X = u64 } {}
 		"};
 		let case = TestCase::new(source);
 
@@ -18262,8 +18264,8 @@ pub(super) mod tests {
 		let source = indoc! {"
 			trait Inner { type X; }
 			trait Outer { type Item; }
-			trait D: Outer where { Item: Inner where { X = u32 } } + Outer where { Item: Inner where { X = u64 } } + Outer where { Item = u32 } {}
-			trait E: Outer where { Item = u32 } + Outer where { Item: Inner where { X = u32 } } + Outer where { Item: Inner where { X = u64 } } {}
+			trait D: Outer::{ Item: Inner::{ X = u32 } } + Outer::{ Item: Inner::{ X = u64 } } + Outer::{ Item = u32 } {}
+			trait E: Outer::{ Item = u32 } + Outer::{ Item: Inner::{ X = u32 } } + Outer::{ Item: Inner::{ X = u64 } } {}
 		"};
 		let case = TestCase::new(source);
 
@@ -18295,7 +18297,7 @@ pub(super) mod tests {
 		let case = TestCase::new(indoc! {"
 			trait Inner { type X; }
 			trait Outer { type Item; }
-			trait D: Outer where { Item: Inner where { X = u32 } + Inner where { X = u64 } } {}
+			trait D: Outer::{ Item: Inner::{ X = u32 } + Inner::{ X = u64 } } {}
 			trait E: D {}
 		"});
 
@@ -18314,8 +18316,8 @@ pub(super) mod tests {
 		let case = TestCase::new(indoc! {"
 			trait Mark {}
 			trait A { type X; }
-			trait D: A where { X: Mark } + A where { X = u32 } {}
-			trait E: A where { X = u32 } + A where { X: Mark } {}
+			trait D: A::{ X: Mark } + A::{ X = u32 } {}
+			trait E: A::{ X = u32 } + A::{ X: Mark } {}
 		"});
 
 		case.diagnostics().assert_codes(&[
@@ -18351,8 +18353,8 @@ pub(super) mod tests {
 			trait Container { type Item; }
 			struct Wrapper();
 			impl Wrapper: Container { type Item = i32; }
-			func direct<T: Container where { Item = i32 }>(x: T::Item) {}
-			func chained<T: Container where { Item = <Wrapper as Container>::Item }>(x: T::Item) {}
+			func direct<T: Container::{ Item = i32 }>(x: T::Item) {}
+			func chained<T: Container::{ Item = <Wrapper as Container>::Item }>(x: T::Item) {}
 		"});
 		assert!(
 			case.sema.diagnostics.is_empty(),
@@ -18368,7 +18370,7 @@ pub(super) mod tests {
 	fn normalization_rebinds_self_through_multiple_supertraits() {
 		let mut case = TestCase::new(indoc! {"
 			trait Base { type Item; }
-			trait Middle: Base where { Item = Self } {}
+			trait Middle: Base::{ Item = Self } {}
 			trait Final: Middle {}
 			func f<T: StackValue + Final>(x: T::Item) {}
 			func g<U: StackValue + Final>(x: U::Item) {}
@@ -18390,8 +18392,8 @@ pub(super) mod tests {
 		let mut case = TestCase::new(indoc! {"
 			trait Inner { type Value; }
 			trait Outer { type Item: Inner; }
-			func f<T: Outer where { Item: Inner where { Value = i32 } }>(x: T::Item::Value) {}
-			func g<T: Outer where { Item: Inner where { Value = i32 } }>(x: <T::Item as Inner>::Value) {}
+			func f<T: Outer::{ Item: Inner::{ Value = i32 } }>(x: T::Item::Value) {}
+			func g<T: Outer::{ Item: Inner::{ Value = i32 } }>(x: <T::Item as Inner>::Value) {}
 		"});
 		assert!(
 			case.sema.diagnostics.is_empty(),
@@ -18408,7 +18410,7 @@ pub(super) mod tests {
 		let mut case = TestCase::new(indoc! {"
 			trait Inner { type Value; }
 			trait Outer { type Item; }
-			func f<T: Outer where { Item: Inner where { Value = i32 } }>(x: T::Item::Value) {}
+			func f<T: Outer::{ Item: Inner::{ Value = i32 } }>(x: T::Item::Value) {}
 		"});
 		assert!(
 			case.sema.diagnostics.is_empty(),
@@ -18423,7 +18425,7 @@ pub(super) mod tests {
 		let mut case = TestCase::new(indoc! {"
 			trait Inner { type Value; }
 			trait Outer { type Item; }
-			trait Middle: Outer where { Item: Inner where { Value = Self } } {}
+			trait Middle: Outer::{ Item: Inner::{ Value = Self } } {}
 			trait Final: Middle {}
 			func f<T: StackValue + Final>(x: T::Item::Value) {}
 		"});
@@ -18441,7 +18443,7 @@ pub(super) mod tests {
 	fn normalization_rebinds_self_in_associated_declaration_facts() {
 		let mut case = TestCase::new(indoc! {"
 			trait Inner { type Value; }
-			trait Outer { type Item: Inner where { Value = Self }; }
+			trait Outer { type Item: Inner::{ Value = Self }; }
 			func f<T: StackValue + Outer>(x: T::Item::Value) {}
 		"});
 		assert!(
@@ -18460,9 +18462,9 @@ pub(super) mod tests {
 		let mut case = TestCase::new(indoc! {"
 			trait Inner { type Value; }
 			trait Outer { type Item; }
-			func f<T: Outer where { Item = U } + Outer where { Item: Inner where { Value = i32 } }, U>(x: T::Item::Value) {}
-			func g<T: Outer where { Item: Inner where { Value = i32 } } + Outer where { Item = U }, U>(x: <T::Item as Inner>::Value) {}
-			func h<T: Outer where { Item = U } + Outer where { Item: Inner where { Value = i32 } }, U>(x: <T::Item>::Value) {}
+			func f<T: Outer::{ Item = U } + Outer::{ Item: Inner::{ Value = i32 } }, U>(x: T::Item::Value) {}
+			func g<T: Outer::{ Item: Inner::{ Value = i32 } } + Outer::{ Item = U }, U>(x: <T::Item as Inner>::Value) {}
+			func h<T: Outer::{ Item = U } + Outer::{ Item: Inner::{ Value = i32 } }, U>(x: <T::Item>::Value) {}
 		"});
 		assert!(
 			case.sema.diagnostics.is_empty(),
@@ -18478,8 +18480,8 @@ pub(super) mod tests {
 	fn normalization_resolves_sibling_projection_equalities_in_either_order() {
 		let mut case = TestCase::new(indoc! {"
 			trait Container { type Item; }
-			func f<T: Container where { Item = U::Item }, U: Container where { Item = i32 }>(x: T::Item) {}
-			func g<U: Container where { Item = i32 }, T: Container where { Item = U::Item }>(x: T::Item) {}
+			func f<T: Container::{ Item = U::Item }, U: Container::{ Item = i32 }>(x: T::Item) {}
+			func g<U: Container::{ Item = i32 }, T: Container::{ Item = U::Item }>(x: T::Item) {}
 		"});
 		assert!(
 			case.sema.diagnostics.is_empty(),
@@ -18495,8 +18497,8 @@ pub(super) mod tests {
 	fn normalization_handles_reciprocal_integer_facts_without_conformance_checks()
 	 {
 		let mut case = TestCase::new(indoc! {"
-			trait UnsignedInt { type Signed: SignedInt where { Unsigned = Self }; }
-			trait SignedInt { type Unsigned: UnsignedInt where { Signed = Self }; }
+			trait UnsignedInt { type Signed: SignedInt::{ Unsigned = Self }; }
+			trait SignedInt { type Unsigned: UnsignedInt::{ Signed = Self }; }
 			impl u8: UnsignedInt { type Signed = i8; }
 			impl i8: SignedInt { type Unsigned = u8; }
 			func f<T: StackValue + UnsignedInt>(x: <T::Signed as SignedInt>::Unsigned) {}
@@ -18521,9 +18523,9 @@ pub(super) mod tests {
 	 {
 		let case = TestCase::new(indoc! {"
 			trait Pair { type First: StackValue; type Second: StackValue; }
-			func tautology<T: Pair where { First = T::First }>(x: T::First) {}
-			func mutual<T: Pair where { First = T::Second, Second = T::First }>(x: T::First, y: T::Second) {}
-			func structural<T: Pair where { First = (T::First, T::First) }>(x: T::First) {}
+			func tautology<T: Pair::{ First = T::First }>(x: T::First) {}
+			func mutual<T: Pair::{ First = T::Second, Second = T::First }>(x: T::First, y: T::Second) {}
+			func structural<T: Pair::{ First = (T::First, T::First) }>(x: T::First) {}
 		"});
 		assert!(
 			case.sema.diagnostics.is_empty(),
@@ -18548,8 +18550,8 @@ pub(super) mod tests {
 	fn normalization_leaves_competing_symbolic_equalities_unresolved() {
 		let case = TestCase::new(indoc! {"
 			trait Container { type Item: StackValue; }
-			func f<T: Container where { Item = U } + Container where { Item = V }, U: StackValue, V: StackValue>(x: T::Item) {}
-			func equivalent<T: Container where { Item = U::Item } + Container where { Item = i32 }, U: Container where { Item = i32 }>(x: T::Item) {}
+			func f<T: Container::{ Item = U } + Container::{ Item = V }, U: StackValue, V: StackValue>(x: T::Item) {}
+			func equivalent<T: Container::{ Item = U::Item } + Container::{ Item = i32 }, U: Container::{ Item = i32 }>(x: T::Item) {}
 		"});
 		assert!(
 			case.sema.diagnostics.is_empty(),
@@ -18571,7 +18573,7 @@ pub(super) mod tests {
 	#[test]
 	fn normalization_does_not_cache_an_unfinished_assumption_set() {
 		with_pending_core_signatures(
-			"type i32; trait Container { type Item; } func f<T: Container where { Item = i32 }>() {} pub trait Call { type Args; type Result; } pub trait Function: Call {} type u8; type u32; enum Bool(value: u8) { False = 0, True = 1 } struct Char(value: u32);",
+			"type i32; trait Container { type Item; } func f<T: Container::{ Item = i32 }>() {} pub trait Call { type Args; type Result; } pub trait Function: Call {} type u8; type u32; enum Bool(value: u8) { False = 0, True = 1 } struct Char(value: u32);",
 			|sema, builder| {
 				let query = SignatureQuery::Function(FunctionIdx::new(0));
 				let _ = builder.ensure_signature(
@@ -18623,8 +18625,8 @@ pub(super) mod tests {
 	fn contextual_equalities_agree_after_self_substitution() {
 		let mut case = TestCase::new(indoc! {"
 			trait Inner { type Value; }
-			trait Outer { type Item: Inner where { Value = Self }; }
-			func f<T: StackValue + Outer where { Item: Inner where { Value = T } }>(
+			trait Outer { type Item: Inner::{ Value = Self }; }
+			func f<T: StackValue + Outer::{ Item: Inner::{ Value = T } }>(
 				x: T::Item::Value,
 			) {}
 		"});
@@ -18643,7 +18645,7 @@ pub(super) mod tests {
 		let mut case = TestCase::new(indoc! {"
 			trait Inner { type Value; }
 			trait Outer { type Item; }
-			func f<T: Outer where { Item = U::Item::Value }, U: Outer where { Item: Inner where { Value = i32 } }>(x: T::Item) {}
+			func f<T: Outer::{ Item = U::Item::Value }, U: Outer::{ Item: Inner::{ Value = i32 } }>(x: T::Item) {}
 		"});
 		assert!(
 			case.sema.diagnostics.is_empty(),
@@ -18659,8 +18661,8 @@ pub(super) mod tests {
 		let case = TestCase::new(indoc! {"
 			trait Value { type Item: StackValue; }
 			trait Pair {
-				type First: Value where { Item = Self::Second::Item };
-				type Second: Value where { Item = Self::First::Item };
+				type First: Value::{ Item = Self::Second::Item };
+				type Second: Value::{ Item = Self::First::Item };
 			}
 			func f<T: Pair>(x: T::First::Item) {}
 		"});
@@ -18680,8 +18682,8 @@ pub(super) mod tests {
 			trait Leaf { type Value; }
 			trait Branch { type Item; }
 			trait Outer { type Branch; }
-			func f<T: Outer where { Branch: Branch where { Item: Leaf where { Value = i32 } } }>(x: T::Branch::Item::Value) {}
-			func g<T: Outer where { Branch: Branch where { Item: Leaf where { Value = i32 } } }>(x: <T::Branch::Item as Leaf>::Value) {}
+			func f<T: Outer::{ Branch: Branch::{ Item: Leaf::{ Value = i32 } } }>(x: T::Branch::Item::Value) {}
+			func g<T: Outer::{ Branch: Branch::{ Item: Leaf::{ Value = i32 } } }>(x: <T::Branch::Item as Leaf>::Value) {}
 		"});
 		assert!(
 			case.sema.diagnostics.is_empty(),
@@ -18698,7 +18700,7 @@ pub(super) mod tests {
 		let mut case = TestCase::new(indoc! {"
 			trait Leaf { type Value; }
 			trait Branch { type Item; }
-			trait Marked: StackValue + Branch where { Item: Leaf where { Value = Self } } {}
+			trait Marked: StackValue + Branch::{ Item: Leaf::{ Value = Self } } {}
 			trait Outer { type Branch: Marked; }
 			func f<T: Outer>(x: T::Branch::Item::Value, y: T::Branch) {}
 		"});
@@ -18718,8 +18720,8 @@ pub(super) mod tests {
 		let mut case = TestCase::new(indoc! {"
 			trait Container { type Item; }
 			struct Wrap<X>();
-			func f<U: Container where { Item = i32 }, T: Container where { Item = Wrap<(U::Item, i32)> }>(x: T::Item) {}
-			func g<T: Container where { Item = Wrap<(U::Item, i32)> }, U: Container where { Item = i32 }>(x: T::Item) {}
+			func f<U: Container::{ Item = i32 }, T: Container::{ Item = Wrap<(U::Item, i32)> }>(x: T::Item) {}
+			func g<T: Container::{ Item = Wrap<(U::Item, i32)> }, U: Container::{ Item = i32 }>(x: T::Item) {}
 		"});
 		assert!(
 			case.sema.diagnostics.is_empty(),
@@ -18784,7 +18786,7 @@ pub(super) mod tests {
 		let mut case = TestCase::new(indoc! {"
 			trait Leaf { type Value; }
 			trait Outer { type Item; }
-			func f<T: i32 + Outer where { Missing: Leaf, Item: i32 + Leaf where { Value = Later<U> }, Item: Leaf }, U: Outer>(x: T::Item::Value) {}
+			func f<T: i32 + Outer::{ Missing: Leaf, Item: i32 + Leaf::{ Value = Later<U> }, Item: Leaf }, U: Outer>(x: T::Item::Value) {}
 			struct Later<X: Outer>();
 		"});
 		assert_eq!(
@@ -18840,7 +18842,7 @@ pub(super) mod tests {
 			trait Value { type Item; }
 			struct Need<X: Marker>();
 
-			func f<U: Value where { Item = i32 }>(x: Need<U::Item>) {}
+			func f<U: Value::{ Item = i32 }>(x: Need<U::Item>) {}
 		"});
 		assert_eq!(
 			*case.sema.diagnostics,
@@ -18866,7 +18868,7 @@ pub(super) mod tests {
 			struct Wrap<T>();
 			impl Wrap<i32>: Result { type Out = i32; }
 
-			func f<S: Value where { Item = i32 }>(x: <Wrap<S::Item> as Result>::Out) {}
+			func f<S: Value::{ Item = i32 }>(x: <Wrap<S::Item> as Result>::Out) {}
 		"});
 		assert_eq!(
 			*case.sema.diagnostics,
@@ -18891,7 +18893,7 @@ pub(super) mod tests {
 			trait A { type Item; }
 			trait Value { type Item; }
 
-			func f<V: Value, T: A where { Item = u32 } + A where { Item = V::Item } + A where { Item = u64 }>() {}
+			func f<V: Value, T: A::{ Item = u32 } + A::{ Item = V::Item } + A::{ Item = u64 }>() {}
 		"});
 		assert!(
 			case.sema.diagnostics.iter().any(|d| d.code.as_deref()
@@ -18907,7 +18909,7 @@ pub(super) mod tests {
 			trait A { type Item; }
 			trait Value { type Item; }
 
-			func f<V: Value, T: A where { Item = u32 } + A where { Item = u64 } + A where { Item = V::Item }>() {}
+			func f<V: Value, T: A::{ Item = u32 } + A::{ Item = u64 } + A::{ Item = V::Item }>() {}
 		"});
 		assert!(
 			case.sema.diagnostics.iter().any(|d| d.code.as_deref()
@@ -18926,7 +18928,7 @@ pub(super) mod tests {
 			let mut case = TestCase::checked(indoc! {"
                 trait Marker {}
                 trait Container { type Item; }
-                func f<T: Container where { Item = U } + Container where { Item: Marker }, U: StackValue>(x: T::Item) {}
+                func f<T: Container::{ Item = U } + Container::{ Item: Marker }, U: StackValue>(x: T::Item) {}
             "});
 			assert!(
 				case.sema.diagnostics.is_empty(),
@@ -18995,7 +18997,7 @@ pub(super) mod tests {
                 trait Container { type Item; }
                 struct Need<X: Marker>();
                 impl i32: Marker {}
-                func f<T: Container where { Item = Need<U::Item> }, U: Container where { Item = i32 }>(x: T::Item) {}
+                func f<T: Container::{ Item = Need<U::Item> }, U: Container::{ Item = i32 }>(x: T::Item) {}
             "});
 			assert!(
 				case.sema.diagnostics.is_empty(),
@@ -19057,7 +19059,7 @@ pub(super) mod tests {
                 trait Container { type Item; }
                 struct Host<T>();
                 impl<T: Outer> Host<T> {
-                    func scoped<U: Container where { Item = T } + Container where { Item: Marker }>(self: Self, x: U::Item) {}
+                    func scoped<U: Container::{ Item = T } + Container::{ Item: Marker }>(self: Self, x: U::Item) {}
                     func plain(self: Self, x: T) {}
                 }
                 func free() {}
@@ -19147,7 +19149,7 @@ pub(super) mod tests {
                 trait Project { type Output; }
                 trait Parent: StackValue {}
                 trait Child: Parent {
-					type Item: StackValue + Project where { Output = Self };
+					type Item: StackValue + Project::{ Output = Self };
                     func provided(self: Self, x: Self::Item) {}
                 }
                 func user<T: Child>(x: T::Item) {}
@@ -19231,11 +19233,11 @@ pub(super) mod tests {
 		fn satisfaction_overflow_is_diagnosed_when_no_trait_subject_matches() {
 			let nested = format!(
 				"{}Next = U{}",
-				"Next: Node where { ".repeat(16),
+				"Next: Node::{ ".repeat(16),
 				" }".repeat(16)
 			);
 			let source = format!(
-				"trait Node {{ type Next: Node + StackValue; }} trait Marker {{}} func f<T: Node where {{ {nested} }}, U: Node + StackValue>(x: T{path}) {{}}",
+				"trait Node {{ type Next: Node + StackValue; }} trait Marker {{}} func f<T: Node::{{ {nested} }}, U: Node + StackValue>(x: T{path}) {{}}",
 				path = "::Next".repeat(16)
 			);
 			with_pending_signatures(&source, |sema, builder| {
@@ -19315,7 +19317,7 @@ pub(super) mod tests {
 
 		#[test]
 		fn an_associated_type_is_not_selected_through_an_equality() {
-			let case = case("func f<T: Tr where { A = W }>(x: T::A::Inner) {}");
+			let case = case("func f<T: Tr::{ A = W }>(x: T::A::Inner) {}");
 			case.diagnostics()
 				.assert_codes(&[DiagnosticCode::TypeMemberNeedsQualification]);
 			case.diagnostics()
@@ -19324,9 +19326,8 @@ pub(super) mod tests {
 
 		#[test]
 		fn an_equality_to_a_parameter_names_the_parameter() {
-			let case = case(
-				"func f<T: Tr where { A = U }, U: Tr2>(x: T::A::Inner) {}",
-			);
+			let case =
+				case("func f<T: Tr::{ A = U }, U: Tr2>(x: T::A::Inner) {}");
 			case.diagnostics()
 				.assert_codes(&[DiagnosticCode::TypeMemberNeedsQualification]);
 			case.diagnostics()
@@ -19335,9 +19336,8 @@ pub(super) mod tests {
 
 		#[test]
 		fn an_associated_constant_is_not_selected_through_an_equality() {
-			let case = case(
-				"func f<T: Tr where { A = W }>(x: heap::&[u8; T::A::LEN]) {}",
-			);
+			let case =
+				case("func f<T: Tr::{ A = W }>(x: heap::&[u8; T::A::LEN]) {}");
 			case.diagnostics()
 				.assert_codes(&[DiagnosticCode::TypeMemberNeedsQualification]);
 			case.diagnostics()
@@ -19347,7 +19347,7 @@ pub(super) mod tests {
 		#[test]
 		fn a_bound_selects_the_member_whatever_the_equality() {
 			let mut case = case(
-				"func f<T: Tr where { A = W } + Tr where { A: Tr2 }>(x: T::A::Inner) {}",
+				"func f<T: Tr::{ A = W } + Tr::{ A: Tr2 }>(x: T::A::Inner) {}",
 			);
 			case.diagnostics().assert_none();
 			assert_eq!(case.normalized_param("f", 0), TypeIndex::U8);
@@ -19355,9 +19355,8 @@ pub(super) mod tests {
 
 		#[test]
 		fn a_qualified_path_names_the_trait() {
-			let mut case = case(
-				"func f<T: Tr where { A = W }>(x: <T::A as Tr2>::Inner) {}",
-			);
+			let mut case =
+				case("func f<T: Tr::{ A = W }>(x: <T::A as Tr2>::Inner) {}");
 			case.diagnostics().assert_none();
 			assert_eq!(case.normalized_param("f", 0), TypeIndex::U8);
 		}
@@ -19380,7 +19379,7 @@ pub(super) mod tests {
 		#[test]
 		fn a_path_in_a_body_follows_the_same_rule() {
 			let case = case(
-				"func f<T: Tr where { A = W }>() { local y: T::A::Inner = 0; }",
+				"func f<T: Tr::{ A = W }>() { local y: T::A::Inner = 0; }",
 			);
 			case.diagnostics()
 				.assert_codes(&[DiagnosticCode::TypeMemberNeedsQualification]);
@@ -19391,7 +19390,7 @@ pub(super) mod tests {
 		#[test]
 		fn an_inherent_function_is_not_selected_through_an_equality() {
 			let case = case(
-				"func f<T: Tr where { A = W }>() { local w: W = T::A::new(); }",
+				"func f<T: Tr::{ A = W }>() { local w: W = T::A::new(); }",
 			);
 			case.diagnostics()
 				.assert_error_saying("`T::A` is `W` here: write `W::new`");
@@ -19400,7 +19399,7 @@ pub(super) mod tests {
 		#[test]
 		fn a_value_of_the_projection_uses_its_normal_form() {
 			let case = case(
-				"func f<T: Tr where { A = W }>(x: T::A) -> W { local y: T::A = W(); y }",
+				"func f<T: Tr::{ A = W }>(x: T::A) -> W { local y: T::A = W(); y }",
 			);
 			case.diagnostics().assert_none();
 		}
@@ -19426,7 +19425,7 @@ pub(super) mod tests {
 			// is at a use is `Marker`: the equality gives it, not requires it.
 			case(
 				"trait Lent { type Item: Marker; }\n\
-				func f<T: Lent where { Item = U }, U>(x: Need<U>) {}",
+				func f<T: Lent::{ Item = U }, U>(x: Need<U>) {}",
 			)
 			.diagnostics()
 			.assert_none();
@@ -19436,7 +19435,7 @@ pub(super) mod tests {
 		fn a_declared_bound_is_still_required_of_a_concrete_value() {
 			case(
 				"trait Lent { type Item: Marker; }\n\
-				func f<T: Lent where { Item = i32 }>() {}",
+				func f<T: Lent::{ Item = i32 }>() {}",
 			)
 			.diagnostics()
 			.assert_codes(&[DiagnosticCode::TraitBoundViolation]);
@@ -19445,7 +19444,7 @@ pub(super) mod tests {
 		#[test]
 		fn a_clause_rewritten_to_a_concrete_type_is_proved_at_its_bound() {
 			let source = format!(
-				"{PRELUDE}func f<T: Container where {{ Item = i32 }} + Container where {{ Item: Marker }}>() {{}}"
+				"{PRELUDE}func f<T: Container::{{ Item = i32 }} + Container::{{ Item: Marker }}>() {{}}"
 			);
 			let case = TestCase::new(&source);
 			case.diagnostics()
@@ -19465,7 +19464,7 @@ pub(super) mod tests {
 
 		#[test]
 		fn a_rewritten_clause_holds_for_the_value() {
-			case("func f<T: Container where { Item = U } + Container where { Item: Marker }, U>(x: Need<U>) {}")
+			case("func f<T: Container::{ Item = U } + Container::{ Item: Marker }, U>(x: Need<U>) {}")
 				.diagnostics()
 				.assert_none();
 		}
@@ -19473,7 +19472,7 @@ pub(super) mod tests {
 		#[test]
 		fn a_member_sees_its_parents_rewritten_facts() {
 			case("struct S<T, V>();\n\
-				impl<T: Container where { Item = V } + Container where { Item: Marker }, V> S<T, V> {\n\
+				impl<T: Container::{ Item = V } + Container::{ Item: Marker }, V> S<T, V> {\n\
 					func n<X: Marker>(x: Need<V>, y: Need<X>) {}\n\
 				}")
 			.diagnostics()
@@ -19482,7 +19481,7 @@ pub(super) mod tests {
 
 		#[test]
 		fn a_rewritten_clause_equal_to_a_written_one_is_silent() {
-			case("func f<T: Container where { Item = U } + Container where { Item: Marker }, U: Marker>(x: Need<U>) {}")
+			case("func f<T: Container::{ Item = U } + Container::{ Item: Marker }, U: Marker>(x: Need<U>) {}")
 				.diagnostics()
 				.assert_none();
 		}
@@ -19492,7 +19491,7 @@ pub(super) mod tests {
 			// Selection reads the clauses as written in a body too, though the
 			// body's normalized env states `U: Project`.
 			case("trait Project { type Output: StackValue; }\n\
-				func f<T: Container where { Item = U } + Container where { Item: Project }, U>(x: T::Item::Output) -> T::Item::Output {\n\
+				func f<T: Container::{ Item = U } + Container::{ Item: Project }, U>(x: T::Item::Output) -> T::Item::Output {\n\
 					local y: T::Item::Output = x;\n\
 					y\n\
 				}")
@@ -19516,7 +19515,7 @@ pub(super) mod tests {
 			let case = TestCase::checked(indoc! {"
                 trait Project { type Output: StackValue; }
                 trait Container { type Item; }
-                func f<T: Container where { Item = U } + Container where { Item: Project }, U>(x: U::Output, y: <U as Project>::Output) {}
+                func f<T: Container::{ Item = U } + Container::{ Item: Project }, U>(x: U::Output, y: <U as Project>::Output) {}
             "});
 			assert_eq!(
 				case.sema.diagnostics.len(),
@@ -19564,8 +19563,8 @@ pub(super) mod tests {
 			let case = TestCase::checked(indoc! {"
                 trait Project { type Output: StackValue; }
                 trait Container { type Item: Project; }
-                func f<T: Container where { Item = U }, U>(x: U::Output) {}
-                func g<T: Container where { Item = U }, U: Project>(x: U::Output) {}
+                func f<T: Container::{ Item = U }, U>(x: U::Output) {}
+                func g<T: Container::{ Item = U }, U: Project>(x: U::Output) {}
             "});
 
 			case.diagnostics()
@@ -19581,7 +19580,7 @@ pub(super) mod tests {
 			let valid = TestCase::checked(indoc! {"
                 trait Project { type Output: StackValue; }
                 trait Container { type Item: Project; }
-                func f<T: Container where { Item: Project }>(x: T::Item::Output) {}
+                func f<T: Container::{ Item: Project }>(x: T::Item::Output) {}
             "});
 			assert!(
 				valid.sema.diagnostics.is_empty(),
@@ -19592,7 +19591,7 @@ pub(super) mod tests {
                 trait Left { type Output; }
                 trait Right { type Output; }
                 trait Container { type Item; }
-                func f<T: Container where { Item: Left + Right }>(x: T::Item::Output) {}
+                func f<T: Container::{ Item: Left + Right }>(x: T::Item::Output) {}
             "});
 			assert_eq!(
 				ambiguous.sema.diagnostics.len(),
@@ -19614,7 +19613,7 @@ pub(super) mod tests {
                 trait Container { type Item; }
                 struct Host<T>();
                 impl<T> Host<T> {
-                    func scoped<U: Container where { Item = T } + Container where { Item: Project }>(x: <T as Project>::Output) {}
+                    func scoped<U: Container::{ Item = T } + Container::{ Item: Project }>(x: <T as Project>::Output) {}
                     func sibling(x: T::Output) {}
                 }
             "});
@@ -19661,8 +19660,8 @@ pub(super) mod tests {
                 struct Need<X: Marker>();
                 impl i32: Marker {}
                 impl Need<i32>: Project { type Output = i32; }
-                func first<T: Container where { A = <Need< <T as Container>::B> as Project>::Output, B = i32 }>(x: T::A) {}
-                func reversed<T: Container where { B = i32, A = <Need< <T as Container>::B> as Project>::Output }>(x: T::A) {}
+                func first<T: Container::{ A = <Need< <T as Container>::B> as Project>::Output, B = i32 }>(x: T::A) {}
+                func reversed<T: Container::{ B = i32, A = <Need< <T as Container>::B> as Project>::Output }>(x: T::A) {}
             "});
 			assert!(
 				case.sema.diagnostics.is_empty(),
@@ -19683,7 +19682,7 @@ pub(super) mod tests {
                 struct Need<X: Marker>();
                 impl i32: Marker {}
                 impl Need<i32>: Project { type Output = i32; }
-                func f<T: Container where { A = <Need<T::B> as Project>::Output, B = i32 }>(x: T::A) {}
+                func f<T: Container::{ A = <Need<T::B> as Project>::Output, B = i32 }>(x: T::A) {}
             "});
 			assert!(
 				case.sema.diagnostics.is_empty(),
@@ -19704,8 +19703,8 @@ pub(super) mod tests {
                 struct Need<X: Marker>();
                 impl i32: Marker {}
                 impl Need<i32>: Project { type Output = i32; }
-                func first<T: Container where { A = Need<T::B>::Output, B = i32 }>(x: T::A) {}
-                func reversed<T: Container where { B = i32, A = Need<T::B>::Output }>(x: T::A) {}
+                func first<T: Container::{ A = Need<T::B>::Output, B = i32 }>(x: T::A) {}
+                func reversed<T: Container::{ B = i32, A = Need<T::B>::Output }>(x: T::A) {}
             "});
 			assert!(
 				case.sema.diagnostics.is_empty(),
@@ -19725,7 +19724,7 @@ pub(super) mod tests {
 			let case = TestCase::checked(indoc! {"
                 trait Container { type A; type B; }
                 trait Project { type Output; }
-                func f<T: Container where { A = T::B::Output }>(x: T::A) {}
+                func f<T: Container::{ A = T::B::Output }>(x: T::A) {}
             "});
 			assert_eq!(
 				case.sema.diagnostics.len(),
@@ -19746,7 +19745,7 @@ pub(super) mod tests {
 			let case = TestCase::checked(indoc! {"
                 trait Container { type A; type Item; }
                 trait Project { type Output; }
-                func f<T: Container where { A = U::Output, Item = U } + Container where { Item: Project }, U>(x: T::A) {}
+                func f<T: Container::{ A = U::Output, Item = U } + Container::{ Item: Project }, U>(x: T::A) {}
             "});
 			assert_eq!(
 				case.sema.diagnostics.len(),
@@ -19769,7 +19768,7 @@ pub(super) mod tests {
                 struct Need<X: Marker>();
                 impl i32: Marker {}
                 impl Need<i32>: Project { type Output = i32; }
-                func f<T: Container where { Item = i32 }>(x: Need<T::Item>::Output) {}
+                func f<T: Container::{ Item = i32 }>(x: Need<T::Item>::Output) {}
             "});
 			assert!(
 				case.sema.diagnostics.is_empty(),
@@ -19788,7 +19787,7 @@ pub(super) mod tests {
                 struct Need<X: Marker>();
                 impl i32: Marker {}
                 impl Need<i32>: Project { type Output = i32; }
-                func f<T: Container where { Item = Need<U::Item>::Output }, U: Container where { Item = i32 }>(x: T::Item) {}
+                func f<T: Container::{ Item = Need<U::Item>::Output }, U: Container::{ Item = i32 }>(x: T::Item) {}
             "});
 			assert!(
 				case.sema.diagnostics.is_empty(),
@@ -19805,7 +19804,7 @@ pub(super) mod tests {
                 trait Project { type Output; }
                 struct Need<X>();
                 impl Need<i32>: Project { type Output = i32; }
-                func f<T: Container where { A = <Need<T::B> as Project>::Output, B = () }>(x: T::A, y: i32) {}
+                func f<T: Container::{ A = <Need<T::B> as Project>::Output, B = () }>(x: T::A, y: i32) {}
             "});
 			assert_eq!(
 				case.sema.diagnostics.len(),
@@ -19837,7 +19836,7 @@ pub(super) mod tests {
                 trait Project { type Output; }
                 trait Container { type Item; }
                 impl i32: Project { type Output = (); }
-                func f<T: Container where { Item = i32 } + Container where { Item: Project }>() {}
+                func f<T: Container::{ Item = i32 } + Container::{ Item: Project }>() {}
                 pub trait Call { type Args; type Result; } pub trait Function: Call {}
                 type u8;
                 type u32;
@@ -19909,7 +19908,7 @@ pub(super) mod tests {
 			let case = TestCase::checked(indoc! {"
                 trait Project { type Output; }
                 trait Container { type Item; }
-                func f<T: Container where { Item = i32 } + Container where { Item: Project }>(x: i32::Output, y: <i32 as Project>::Output) {}
+                func f<T: Container::{ Item = i32 } + Container::{ Item: Project }>(x: i32::Output, y: <i32 as Project>::Output) {}
             "});
 			case.diagnostics().assert_codes(&[
 				DiagnosticCode::NotATraitMember,
@@ -19925,11 +19924,11 @@ pub(super) mod tests {
 		fn member_discovery_respects_the_shared_projection_budget() {
 			let nested = format!(
 				"{}Next = U{}",
-				"Next: Node where { ".repeat(16),
+				"Next: Node::{ ".repeat(16),
 				" }".repeat(16)
 			);
 			let source = format!(
-				"pub trait Call {{ type Args; type Result; }} pub trait Function: Call {{}} trait Node {{ type Next: Node; }} trait Project {{ type Output; }} func f<T: Node where {{ {nested} }}, U: Node>(x: T{path}) {{}} type u8; type u32; enum Bool(value: u8) {{ False = 0, True = 1 }} struct Char(value: u32);",
+				"pub trait Call {{ type Args; type Result; }} pub trait Function: Call {{}} trait Node {{ type Next: Node; }} trait Project {{ type Output; }} func f<T: Node::{{ {nested} }}, U: Node>(x: T{path}) {{}} type u8; type u32; enum Bool(value: u8) {{ False = 0, True = 1 }} struct Char(value: u32);",
 				path = "::Next".repeat(16)
 			);
 			with_pending_core_signatures(&source, |sema, builder| {
@@ -20099,7 +20098,7 @@ pub(super) mod tests {
 			let source = with_stack_value(indoc! {"
 				func unknown<T>() {}
 				func bounded<T: StackValue>() {}
-				func fixed<T: StackValue where { Repr = i32 }>() {}
+				func fixed<T: StackValue::{ Repr = i32 }>() {}
 			"});
 			let mut case = TestCase::checked_core(&source);
 			case.diagnostics().assert_none();
@@ -20169,25 +20168,25 @@ pub(super) mod tests {
 				enum Bool(value: u8) { False = 0, True = 1 }
 				struct Char(value: u32);
 				trait StackValue {
-					type Flat: StackValue where { Repr = Self::Repr };
+					type Flat: StackValue::{ Repr = Self::Repr };
 					type Repr;
 				}
 				typeset StackScalar { i32, i64, f32, f64, funcref }
-				typeset PointerSize: StackValue where { Flat = Self } { u32 }
+				typeset PointerSize: StackValue::{ Flat = Self } { u32 }
 				trait Memory { type Size: PointerSize; }
 				trait Pointer: StackValue {
 					type Memory: Memory;
 					type Pointee;
 					type Metadata: StackValue;
 				}
-				trait Global { type Value: StackValue where { Repr: StackScalar }; }
+				trait Global { type Value: StackValue::{ Repr: StackScalar }; }
 				memory heap: u32;
 				func transmute<
 					T: StackValue,
-					U: StackValue where { Repr = T::Repr },
+					U: StackValue::{ Repr = T::Repr },
 				>(value: T) -> U;
-				struct Is<X: StackValue where { Repr = R }, R>();
-				struct IsFlat<X: StackValue where { Flat = F }, F>();
+				struct Is<X: StackValue::{ Repr = R }, R>();
+				struct IsFlat<X: StackValue::{ Flat = F }, F>();
 				struct Needs<X: StackValue>();
 			"}
 			)
@@ -20239,7 +20238,7 @@ pub(super) mod tests {
 					a: IsFlat<(T, (u32, u32)), <(T, u32, u32) as StackValue>::Flat>,
 				) {}
 				func fixed<
-					T: StackValue where { Flat = (u32, u64), Repr = (i32, i64) },
+					T: StackValue::{ Flat = (u32, u64), Repr = (i32, i64) },
 				>(a: IsFlat<((), T, u32), (u32, u64, u32)>) {}
 			"});
 			let case = TestCase::checked_core(&source);
@@ -20251,7 +20250,7 @@ pub(super) mod tests {
 		#[test]
 		fn a_flat_type_must_be_held_as_the_value() {
 			let source = with_stack_value(indoc! {"
-				func f<T: StackValue where { Flat = (u32, u64) }>() {}
+				func f<T: StackValue::{ Flat = (u32, u64) }>() {}
 			"});
 			let case = TestCase::checked_core(&source);
 			case.diagnostics()
@@ -20261,7 +20260,7 @@ pub(super) mod tests {
 		#[test]
 		fn only_a_stack_value_has_a_flat_type() {
 			let source = with_stack_value(indoc! {"
-				struct HasFlat<X: StackValue where { Flat: StackValue }>();
+				struct HasFlat<X: StackValue::{ Flat: StackValue }>();
 				func f<T>(a: HasFlat<(u32, [u8])>, b: HasFlat<(T, u32)>) {}
 			"});
 			let case = TestCase::checked_core(&source);
@@ -20349,7 +20348,7 @@ pub(super) mod tests {
 		#[test]
 		fn a_global_value_is_never_uninhabited() {
 			let source = with_stack_value(indoc! {"
-				struct Scalar<V: StackValue where { Repr: StackScalar }>();
+				struct Scalar<V: StackValue::{ Repr: StackScalar }>();
 				func f(a: Scalar<u32>, b: Scalar<!>) {}
 			"});
 			let case = TestCase::checked_core(&source);
@@ -20418,7 +20417,7 @@ pub(super) mod tests {
 		#[test]
 		fn an_equality_on_a_global_value_must_be_one_wasm_value() {
 			let source = with_stack_value(indoc! {"
-				func f<G: Global where { Value = (u32, u32) }>() {}
+				func f<G: Global::{ Value = (u32, u32) }>() {}
 			"});
 			let case = TestCase::checked_core(&source);
 			case.diagnostics()
@@ -20446,7 +20445,7 @@ pub(super) mod tests {
 				func address<M: Memory>(p: M::*u8) -> M::*u64 {
 					transmute(p)
 				}
-				func assumed<T: StackValue where { Repr = i32 }>(p: (T, u8)) -> (u32, u32) {
+				func assumed<T: StackValue::{ Repr = i32 }>(p: (T, u8)) -> (u32, u32) {
 					transmute(p)
 				}
 			"});
@@ -20496,8 +20495,8 @@ pub(super) mod tests {
 		#[test]
 		fn a_type_no_impl_can_target_takes_no_trait_from_assumptions() {
 			for source in [
-				"func f<T: Container where { Item = (i32, i32) } + Container where { Item: Marker }>(x: Need<(i32, i32)>) {}",
-				"struct P(); func f<T: Container where { Item = P } + Container where { Item: Marker }>(x: Need<P>) {}",
+				"func f<T: Container::{ Item = (i32, i32) } + Container::{ Item: Marker }>(x: Need<(i32, i32)>) {}",
+				"struct P(); func f<T: Container::{ Item = P } + Container::{ Item: Marker }>(x: Need<P>) {}",
 			] {
 				let source = format!(
 					"trait Marker {{}} trait Container {{ type Item; }} struct Need<X: Marker>(); {source}"
@@ -20521,8 +20520,8 @@ pub(super) mod tests {
                 trait Container { type Item; }
                 struct Need<X: Marker>();
                 func f<
-                    T: Container where { Item = i32 } + Container where { Item: Marker },
-                    V: Container where { Item = i32 },
+                    T: Container::{ Item = i32 } + Container::{ Item: Marker },
+                    V: Container::{ Item = i32 },
                 >(x: Need<V::Item>) {}
             "});
 
@@ -20547,7 +20546,7 @@ pub(super) mod tests {
                 impl P: Container { type Item = Q; }
                 struct Need<X: Marker>();
                 func f<
-                    T: Container where { Item = P::Item } + Container where { Item: Marker },
+                    T: Container::{ Item = P::Item } + Container::{ Item: Marker },
                 >(x: Need<P::Item>) {}
             "});
 
@@ -20566,7 +20565,7 @@ pub(super) mod tests {
                 trait Marker {}
                 trait Container { type Item; }
                 struct Need<T: Marker>();
-                func f<T: Container where { Item = U }, U: Marker>(x: Need<T::Item>) {}
+                func f<T: Container::{ Item = U }, U: Marker>(x: Need<T::Item>) {}
             "});
 			assert!(
 				case.sema.diagnostics.is_empty(),
@@ -20593,7 +20592,7 @@ pub(super) mod tests {
                 trait Marker {}
                 trait Container { type Item; }
                 struct Need<T: Marker>();
-                func f<T: Container where { Item = U } + Container where { Item: Marker }, U>(x: Need<U>) {}
+                func f<T: Container::{ Item = U } + Container::{ Item: Marker }, U>(x: Need<U>) {}
             "});
 			assert!(
 				case.sema.diagnostics.is_empty(),
@@ -20611,7 +20610,7 @@ pub(super) mod tests {
                 trait Result { type Output; }
                 struct Wrap<T>();
                 impl<X: Marker> Wrap<X>: Result { type Output = i32; }
-                func f<T: Container where { Item = U } + Container where { Item: Marker }, U>(x: <Wrap<T::Item> as Result>::Output) {}
+                func f<T: Container::{ Item = U } + Container::{ Item: Marker }, U>(x: <Wrap<T::Item> as Result>::Output) {}
             "});
 			assert!(
 				case.sema.diagnostics.is_empty(),
@@ -20624,7 +20623,7 @@ pub(super) mod tests {
 		#[test]
 		fn a_stored_projection_is_checked_in_its_own_context() {
 			with_pending_signatures(
-				"trait Marker {} trait Container { type Item; } func f<T: Container where { Item = U } + Container where { Item: Marker }, U: StackValue>(x: T::Item) {}     ",
+				"trait Marker {} trait Container { type Item; } func f<T: Container::{ Item = U } + Container::{ Item: Marker }, U: StackValue>(x: T::Item) {}     ",
 				|sema, builder| {
 					builder.build(sema);
 					let function =
@@ -20697,8 +20696,8 @@ pub(super) mod tests {
                 trait Marker {}
                 trait Container { type Item: Marker; }
                 struct Need<X: Marker>();
-                func f<T: Container where { Item = U }, U>(x: Need<U>) {}
-                func g<T: Container where { Item = U }, U: Marker>(x: Need<U>) {}
+                func f<T: Container::{ Item = U }, U>(x: Need<U>) {}
+                func g<T: Container::{ Item = U }, U: Marker>(x: Need<U>) {}
             "});
 
 			case.diagnostics().assert_none();
@@ -20714,7 +20713,7 @@ pub(super) mod tests {
                 struct Need<X: Marker>();
                 struct Host<T>();
                 impl<T> Host<T> {
-                    func scoped<U: Container where { Item = T } + Container where { Item: Marker }>(x: Need<T>) {}
+                    func scoped<U: Container::{ Item = T } + Container::{ Item: Marker }>(x: Need<T>) {}
                 }
             "});
 			case.diagnostics().assert_none();
@@ -20726,7 +20725,7 @@ pub(super) mod tests {
                 struct Need<X: Marker>();
                 struct Host<T>();
                 impl<T> Host<T> {
-                    func scoped<U: Container where { Item = T } + Container where { Item: Marker }>(x: Need<T>) {}
+                    func scoped<U: Container::{ Item = T } + Container::{ Item: Marker }>(x: Need<T>) {}
                     func sibling(x: Need<T>) {}
                 }
             "});
@@ -20782,7 +20781,7 @@ pub(super) mod tests {
                 trait Marker {}
                 trait Container { type Item; }
                 struct Need<X: Marker>();
-                func f<T: Container where { Item = U } + Container where { Item = V } + Container where { Item: Marker }, U, V>(x: Need<U>, y: Need<V>) {}
+                func f<T: Container::{ Item = U } + Container::{ Item = V } + Container::{ Item: Marker }, U, V>(x: Need<U>, y: Need<V>) {}
             "});
 			assert_eq!(
 				case.sema
@@ -20804,7 +20803,7 @@ pub(super) mod tests {
                 trait Marker {}
                 trait Container { type Item; }
                 struct Need<X: Marker>();
-                func f<T: Container where { Item = U::Item }, U: Container where { Item = T::Item }, V: Marker>(x: Need<T::Item>) {}
+                func f<T: Container::{ Item = U::Item }, U: Container::{ Item = T::Item }, V: Marker>(x: Need<T::Item>) {}
             "});
 			assert_eq!(
 				case.sema.diagnostics.len(),
@@ -20821,7 +20820,7 @@ pub(super) mod tests {
 		#[test]
 		fn a_proof_waits_for_final_facts_and_does_not_cache_a_pending_answer() {
 			with_pending_core_signatures(
-				"trait Marker {} trait Container { type Item; } func f<T: Container where { Item = U } + Container where { Item: Marker }, U>(x: T::Item) {} pub trait Call { type Args; type Result; } pub trait Function: Call {} type u8; type u32; enum Bool(value: u8) { False = 0, True = 1 } struct Char(value: u32);",
+				"trait Marker {} trait Container { type Item; } func f<T: Container::{ Item = U } + Container::{ Item: Marker }, U>(x: T::Item) {} pub trait Call { type Args; type Result; } pub trait Function: Call {} type u8; type u32; enum Bool(value: u8) { False = 0, True = 1 } struct Char(value: u32);",
 				|sema, builder| {
 					let id = SignatureQuery::Function(FunctionIdx::new(0));
 					let _ = builder.ensure_signature(
@@ -20879,7 +20878,7 @@ pub(super) mod tests {
 			let nested =
 				format!("{}U::Item{}", "Wrap<".repeat(16), ">".repeat(16));
 			let source = format!(
-				"trait Marker {{}} trait Container {{ type Item; }} struct Wrap<X>(); func f<T: Container where {{ Item = {nested} }} + Container where {{ Item: Marker }}, U: Container>() {{}} pub trait Call {{ type Args; type Result; }} pub trait Function: Call {{}} type u8; type u32; enum Bool(value: u8) {{ False = 0, True = 1 }} struct Char(value: u32);"
+				"trait Marker {{}} trait Container {{ type Item; }} struct Wrap<X>(); func f<T: Container::{{ Item = {nested} }} + Container::{{ Item: Marker }}, U: Container>() {{}} pub trait Call {{ type Args; type Result; }} pub trait Function: Call {{}} type u8; type u32; enum Bool(value: u8) {{ False = 0, True = 1 }} struct Char(value: u32);"
 			);
 			with_pending_core_signatures(&source, |sema, builder| {
 				sema.solver.set_limit_for_test(8);
@@ -20909,8 +20908,8 @@ pub(super) mod tests {
                 trait Container { type Item; }
                 struct Need<T: Marker>();
                 impl i32: Marker {}
-                func first<T: Container where { Item = Need<U::Item> }, U: Container where { Item = i32 }>(x: T::Item) {}
-                func reversed<U: Container where { Item = i32 }, T: Container where { Item = Need<U::Item> }>(x: T::Item) {}
+                func first<T: Container::{ Item = Need<U::Item> }, U: Container::{ Item = i32 }>(x: T::Item) {}
+                func reversed<U: Container::{ Item = i32 }, T: Container::{ Item = Need<U::Item> }>(x: T::Item) {}
             "});
 			assert!(
 				case.sema.diagnostics.is_empty(),
@@ -20934,7 +20933,7 @@ pub(super) mod tests {
                 trait Marker {}
                 trait Container { type Item; }
                 struct Need<T: Marker>();
-                func bad<T: Container where { Item = Need<U::Item> }, U: Container where { Item = i32 }>(x: T::Item, y: i32) -> i32 { loop {} }
+                func bad<T: Container::{ Item = Need<U::Item> }, U: Container::{ Item = i32 }>(x: T::Item, y: i32) -> i32 { loop {} }
             "});
 			case.diagnostics()
 				.assert_codes(&[DiagnosticCode::TraitBoundViolation]);
@@ -20980,7 +20979,7 @@ pub(super) mod tests {
                 trait Marker {}
                 trait Container { type Item; }
                 struct Need<T: Marker>();
-                func bad<T: Container where { Item = Need<U::Item> }, U: Container where { Item = i32 }>(x: (T::Item, i32), y: func(i32) -> T::Item) -> func(T::Item) -> i32 { loop {} }
+                func bad<T: Container::{ Item = Need<U::Item> }, U: Container::{ Item = i32 }>(x: (T::Item, i32), y: func(i32) -> T::Item) -> func(T::Item) -> i32 { loop {} }
             "});
 			// `Need<i32>` needs `i32: Marker`: reported once, where it is written.
 			// Nothing is rewritten, so every shape that mentions `T::Item` still
@@ -21020,7 +21019,7 @@ pub(super) mod tests {
                 trait Container { type Item; }
                 impl i32: Marker {}
                 impl i32: Container { type Item = Node<i32>; }
-                struct Node<T: Marker + Container where { Item = Node<i32> }>();
+                struct Node<T: Marker + Container::{ Item = Node<i32> }>();
             "});
 			assert!(
 				case.sema.diagnostics.is_empty(),
@@ -21035,7 +21034,7 @@ pub(super) mod tests {
                 trait Marker {}
                 trait Container { type Item; }
                 impl i32: Container { type Item = Node<i32>; }
-                struct Node<T: Marker + Container where { Item = Node<i32> }>();
+                struct Node<T: Marker + Container::{ Item = Node<i32> }>();
             "});
 			// Once per use of `Node<i32>`: the impl's value and the bound's own.
 			case.diagnostics().assert_codes(&[
@@ -21056,7 +21055,7 @@ pub(super) mod tests {
                 struct Need<T: Marker>();
                 impl i32: Marker {}
                 impl Need<i32>: Project { type Output = i32; }
-                func f<T: Container where { Item = <Need<U::Item> as Project>::Output }, U: Container where { Item = i32 }>(x: T::Item) {}
+                func f<T: Container::{ Item = <Need<U::Item> as Project>::Output }, U: Container::{ Item = i32 }>(x: T::Item) {}
             "});
 			assert!(
 				case.sema.diagnostics.is_empty(),
@@ -21073,8 +21072,8 @@ pub(super) mod tests {
                 trait Container { type Item; }
                 struct Need<T: Marker>();
                 impl i32: Marker {}
-                func outer<A: Container where { Item = Inner<B, C> }, B: Container where { Item = Need<i32> }, C: Container where { Item = i32 }>(x: A::Item) {}
-                struct Inner<T: Container where { Item = Need<U::Item> }, U: Container where { Item = i32 }>();
+                func outer<A: Container::{ Item = Inner<B, C> }, B: Container::{ Item = Need<i32> }, C: Container::{ Item = i32 }>(x: A::Item) {}
+                struct Inner<T: Container::{ Item = Need<U::Item> }, U: Container::{ Item = i32 }>();
             "});
 			assert!(
 				case.sema.diagnostics.is_empty(),
@@ -21091,7 +21090,7 @@ pub(super) mod tests {
                 trait Project { type Output; }
                 struct Plain<T>();
                 impl Plain<Bool>: Project { type Output = Bool; }
-                func f<T: Container where { Item = <Plain<U::Item> as Project>::Output }, U: Container where { Item = i32 }>(x: T::Item) {}
+                func f<T: Container::{ Item = <Plain<U::Item> as Project>::Output }, U: Container::{ Item = i32 }>(x: T::Item) {}
             "});
 			assert_eq!(
 				case.sema.diagnostics.len(),

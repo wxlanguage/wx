@@ -19,12 +19,12 @@
 //    be held by value").
 //
 // 2. A method cannot add a bound to its impl's parameter. Writing
-//    `func zeros<T: Sized where { const SIZE: A::Mem::Size, .. }, A: Allocator>`
+//    `func zeros<T: Sized::{ const SIZE: A::Mem::Size, .. }, A: Allocator>`
 //    declares a new `T` that shadows the impl's (E2003 "cannot infer type for
 //    type parameter `T`" at `Self::zeros(..)`, E2098 "`T` is not known to be a
 //    `StackValue`", and E2002 "expected `T`, found `const_int`" for `0`,
 //    since the new `T` is not an `Integer`), unlike core's
-//    `Self: Slice where {..}` in `subslice`. `zeros` and `from_flat` need
+//    `Self: Slice::{..}` in `subslice`. `zeros` and `from_flat` need
 //    `T::SIZE` and `T::ALIGN` representable in the memory's `Size` (E2101
 //    otherwise), which no bound could state; the checker derives it from
 //    `T: Integer`, since every member's size fits every `PointerSize`.

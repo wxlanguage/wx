@@ -44,9 +44,7 @@ pub struct Vec<T>(
 );
 
 impl<
-    T:
-        + StackValue
-        + Sized where { const SIZE: heap::Size, const ALIGN: heap::Size },
+    T: StackValue + Sized::{ const SIZE: heap::Size, const ALIGN: heap::Size },
 > Vec<T> {
     #[inline]
     pub func new(alloc: heap::*BumpAllocator) -> Self {

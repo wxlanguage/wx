@@ -588,8 +588,8 @@ pub func memory_fill<Mem: Memory>(dst: Mem::*u8, val: u8, len: Mem::Size);
 #[intrinsic]
 pub func memory_copy<
     Size: PointerSize,
-    SrcMem: Memory where { Size = Size },
-    DstMem: Memory where { Size = Size },
+    SrcMem: Memory::{ Size = Size },
+    DstMem: Memory::{ Size = Size },
 >(dst: DstMem::*u8, src: SrcMem::&u8, len: Size);
 
 /// Reads the current value of the WebAssembly global `g`. \
@@ -606,6 +606,6 @@ pub func global_set<G: GlobalMut>(g: G, value: G::Value);
 /// a value's representation (`i32` to `i64`, an integer to a float) is an
 /// instruction's job.
 #[intrinsic]
-pub func transmute<T: StackValue, U: StackValue where { Repr = T::Repr }>(
+pub func transmute<T: StackValue, U: StackValue::{ Repr = T::Repr }>(
     value: T,
 ) -> U;

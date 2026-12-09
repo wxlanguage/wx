@@ -12,7 +12,7 @@ pub mod raw;
 package "slices" as slices;
 
 /// Preview 1 uses 32-bit addresses.
-pub package type M: Memory where { Size = u32 };
+pub package type M: Memory::{ Size = u32 };
 
 /// WASI can return any u16, including errors not named here.
 pub struct Errno(pub code: u16);
@@ -82,7 +82,7 @@ impl IoScratch {
     }
 
     /// Explicit allocation convenience, with no global allocator or policy.
-    pub func new_in<A: Allocator where { Mem = M }>(allocator: M::*A) -> Self {
+    pub func new_in<A: Allocator::{ Mem = M }>(allocator: M::*A) -> Self {
         Self::new(
             allocator.allocate_value(raw::Iovec{ address: 0, length: 0 }),
             allocator.allocate_value::<u32>(0),
@@ -205,7 +205,7 @@ impl ArgsScratch {
         Self{ count, text_bytes }
     }
 
-    pub func new_in<A: Allocator where { Mem = M }>(allocator: M::*A) -> Self {
+    pub func new_in<A: Allocator::{ Mem = M }>(allocator: M::*A) -> Self {
         Self::new(
             allocator.allocate_value::<u32>(0),
             allocator.allocate_value::<u32>(0),

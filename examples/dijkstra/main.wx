@@ -50,7 +50,7 @@ impl<
     T:
         + Ord
         + Default
-        + Sized where { const SIZE: heap::Size, const ALIGN: heap::Size },
+        + Sized::{ const SIZE: heap::Size, const ALIGN: heap::Size },
 > MinHeap<T> {
     // Nothing here says what `T` is: the caller's first `push` does.
     pub func new_in(alloc: heap::*Bump) -> heap::*Self {

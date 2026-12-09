@@ -12,7 +12,7 @@
 /// the `()` parts: `(Size, Size)` for that `Message`.
 pub trait Pointer:
     + Sized
-    + StackValue where {
+    + StackValue::{
         Repr = <(Self::Memory::Size, Self::Metadata) as StackValue>::Repr,
     } {
     type Memory: Memory;
@@ -165,7 +165,7 @@ impl<Mem: Memory, T: Sized> RawPtr<Mem, T> {
     }
 }
 
-impl<Mem: Memory, T: Sized where { const SIZE: Mem::Size }> RawPtr<Mem, T> {
+impl<Mem: Memory, T: Sized::{ const SIZE: Mem::Size }> RawPtr<Mem, T> {
     #[inline]
     pub func sub(self: Self, count: Mem::Size) -> Self {
         Self{ addr: self.addr - count * T::SIZE }

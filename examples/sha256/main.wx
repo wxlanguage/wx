@@ -137,10 +137,7 @@ func scratch_buffer() -> scratch::*[u8; 64] {
 
 // ── byte order ────────────────────────────────────────────────────────────────
 #[inline]
-func be32<M: Memory where { Size: SizeExt }>(
-    bytes: M::&[u8],
-    at: M::Size,
-) -> u32 {
+func be32<M: Memory::{ Size: SizeExt }>(bytes: M::&[u8], at: M::Size) -> u32 {
     (transmute::<u8, u32>(bytes[at]) << 24)
         | (transmute::<u8, u32>(bytes[at + 1]) << 16)
         | (transmute::<u8, u32>(bytes[at + 2]) << 8)
@@ -148,7 +145,7 @@ func be32<M: Memory where { Size: SizeExt }>(
 }
 
 #[inline]
-func store32<M: Memory where { Size: SizeExt }>(
+func store32<M: Memory::{ Size: SizeExt }>(
     bytes: M::*[u8],
     at: u32,
     value: u32,
@@ -160,7 +157,7 @@ func store32<M: Memory where { Size: SizeExt }>(
 }
 
 #[inline]
-func store32_in_chunk<Buf: Memory where { Size: SizeExt }>(
+func store32_in_chunk<Buf: Memory::{ Size: SizeExt }>(
     chunk: Buf::*[u8; 64],
     at: u32,
     value: u32,
@@ -172,7 +169,7 @@ func store32_in_chunk<Buf: Memory where { Size: SizeExt }>(
 }
 
 #[inline]
-func store64_in_chunk<Buf: Memory where { Size: SizeExt }>(
+func store64_in_chunk<Buf: Memory::{ Size: SizeExt }>(
     chunk: Buf::*[u8; 64],
     at: u32,
     value: u64,
@@ -198,7 +195,7 @@ func rotr(value: u32, count: u32) -> u32 {
 /// A SHA-256 stream. `Buf` is where the caller keeps the 64-byte partial chunk,
 /// so two hashers never share state; nothing here depends on the memory the
 /// input arrives through.
-pub struct Sha256<Buf: Memory where { Size: SizeExt }>(
+pub struct Sha256<Buf: Memory::{ Size: SizeExt }>(
     h0: u32,
     h1: u32,
     h2: u32,
@@ -226,10 +223,7 @@ pub struct Digest(
 impl Digest {
     /// Writes the digest as 32 big-endian bytes. `out` must hold 32 bytes.
     #[inline]
-    pub func write<M: Memory where { Size: SizeExt }>(
-        self: Self,
-        out: M::*[u8],
-    ) {
+    pub func write<M: Memory::{ Size: SizeExt }>(self: Self, out: M::*[u8]) {
         store32(out, 0, self.a);
         store32(out, 4, self.b);
         store32(out, 8, self.c);
@@ -241,7 +235,7 @@ impl Digest {
     }
 }
 
-impl<Buf: Memory where { Size: SizeExt }> Sha256<Buf> {
+impl<Buf: Memory::{ Size: SizeExt }> Sha256<Buf> {
     /// A fresh stream that keeps its partial chunk in `buffer`. The buffer
     /// need not be initialized; the first `update` or `digest` fills it.
     pub func new(buffer: Buf::*[u8; 64]) -> Self {
@@ -260,7 +254,7 @@ impl<Buf: Memory where { Size: SizeExt }> Sha256<Buf> {
         }
     }
 
-    pub func update<M: Memory where { Size: SizeExt }>(
+    pub func update<M: Memory::{ Size: SizeExt }>(
         self: Self,
         data: M::&[u8],
     ) -> Self {
@@ -367,7 +361,7 @@ impl<Buf: Memory where { Size: SizeExt }> Sha256<Buf> {
     }
 
     #[inline]
-    pub func finish<Out: Memory where { Size: SizeExt }>(
+    pub func finish<Out: Memory::{ Size: SizeExt }>(
         self: Self,
         out: Out::*[u8],
     ) {
@@ -376,10 +370,10 @@ impl<Buf: Memory where { Size: SizeExt }> Sha256<Buf> {
 }
 
 #[inline]
-func compress<
-    Buf: Memory where { Size: SizeExt },
-    M: Memory where { Size: SizeExt },
->(state: Sha256<Buf>, chunk: M::&[u8]) -> Sha256<Buf> {
+func compress<Buf: Memory::{ Size: SizeExt }, M: Memory::{ Size: SizeExt }>(
+    state: Sha256<Buf>,
+    chunk: M::&[u8],
+) -> Sha256<Buf> {
     local w = at_u32(W_OFFSET, 64);
     loop (i: u32 = 0) {
         if (i == 16) { break };
@@ -436,17 +430,15 @@ func compress<
 // ── public primitives ─────────────────────────────────────────────────────────
 /// SHA-256 of `data`, written as 32 bytes to `out`. `out` must hold 32
 /// bytes.
-pub func sha256<
-    M: Memory where { Size: SizeExt },
-    Out: Memory where { Size: SizeExt },
->(data: M::&[u8], out: Out::*[u8]) {
+pub func sha256<M: Memory::{ Size: SizeExt }, Out: Memory::{ Size: SizeExt }>(
+    data: M::&[u8],
+    out: Out::*[u8],
+) {
     Sha256::<scratch>::new(scratch_buffer()).update(data).finish(out)
 }
 
 /// SHA-256 of `data` as a value, without a destination buffer.
-pub func sha256_digest<M: Memory where { Size: SizeExt }>(
-    data: M::&[u8],
-) -> Digest {
+pub func sha256_digest<M: Memory::{ Size: SizeExt }>(data: M::&[u8]) -> Digest {
     Sha256::<scratch>::new(scratch_buffer()).update(data).digest()
 }
 
@@ -460,10 +452,10 @@ func fill(bytes: scratch::*[u8], value: u8) {
 }
 
 #[inline]
-func copy<
-    M: Memory where { Size: SizeExt },
-    Out: Memory where { Size: SizeExt },
->(src: M::&[u8], dst: Out::*[u8]) {
+func copy<M: Memory::{ Size: SizeExt }, Out: Memory::{ Size: SizeExt }>(
+    src: M::&[u8],
+    dst: Out::*[u8],
+) {
     loop (i: u64 = 0) {
         if (i == src.len().as_u64()) { break };
         dst[Out::Size::from_u64(i)] = src[M::Size::from_u64(i)];
@@ -474,9 +466,9 @@ func copy<
 /// HMAC-SHA-256 over `message` with `key`, with the key and message in any
 /// two memories. `out` must hold 32 bytes.
 pub func hmac_sha256<
-    Key: Memory where { Size: SizeExt },
-    Msg: Memory where { Size: SizeExt },
-    Out: Memory where { Size: SizeExt },
+    Key: Memory::{ Size: SizeExt },
+    Msg: Memory::{ Size: SizeExt },
+    Out: Memory::{ Size: SizeExt },
 >(key: Key::&[u8], message: Msg::&[u8], out: Out::*[u8]) {
     hmac_parts(key, message, []: scratch::&[u8], out)
 }
@@ -490,10 +482,10 @@ pub func hmac_sha256<
 /// This is the form PBKDF2 uses for `salt || INT(i)`, and a caller can use it
 /// to authenticate a header and a body that live in different buffers.
 pub func hmac_parts<
-    Key: Memory where { Size: SizeExt },
-    First: Memory where { Size: SizeExt },
-    Second: Memory where { Size: SizeExt },
-    Out: Memory where { Size: SizeExt },
+    Key: Memory::{ Size: SizeExt },
+    First: Memory::{ Size: SizeExt },
+    Second: Memory::{ Size: SizeExt },
+    Out: Memory::{ Size: SizeExt },
 >(
     key: Key::&[u8],
     first: First::&[u8],
@@ -540,9 +532,9 @@ pub func hmac_parts<
 
 /// PBKDF2-HMAC-SHA-256; writes `out.len()` bytes (typically 32 for one chunk).
 pub func pbkdf2_sha256<
-    Pass: Memory where { Size: SizeExt },
-    Salt: Memory where { Size: SizeExt },
-    Out: Memory where { Size: SizeExt },
+    Pass: Memory::{ Size: SizeExt },
+    Salt: Memory::{ Size: SizeExt },
+    Out: Memory::{ Size: SizeExt },
 >(password: Pass::&[u8], salt: Salt::&[u8], iterations: u32, out: Out::*[u8]) {
     if (iterations == 0) { trap() };
     local index = at_u8(INDEX_OFFSET, 4);
@@ -586,8 +578,8 @@ pub func pbkdf2_sha256<
 /// Different lengths are a mismatch and return `False` immediately; lengths
 /// are public, only the bytes are secret.
 pub func constant_time_eq<
-    A: Memory where { Size: SizeExt },
-    B: Memory where { Size: SizeExt },
+    A: Memory::{ Size: SizeExt },
+    B: Memory::{ Size: SizeExt },
 >(a: A::&[u8], b: B::&[u8]) -> Bool {
     if (a.len().as_u64() != b.len().as_u64()) {
         // Lengths are public; only contents need the constant-time loop.

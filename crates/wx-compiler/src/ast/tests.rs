@@ -380,7 +380,7 @@ fn test_top_level_items() {
         mod inner { pub struct Unit(); }
         mod outer;
         pub package "math" as math;
-        trait Shape: Display + Memory where { Size = u32 } {
+        trait Shape: Display + Memory::{ Size = u32 } {
             type Size: PointerSize;
             type Default = u32;
             const SIDES: u32;
@@ -661,17 +661,11 @@ fn an_impl_may_leave_out_its_block() {
 
 #[test]
 fn an_impl_header_takes_its_type_then_one_trait() {
-	// `Target: Trait` is spelled like a bound, but an impl proves one trait
-	// and defines its members in its block: what a bound takes beyond that is
-	// reported at the token, as is Rust's trait-first order.
+	// `Target: Trait` is spelled like a bound, but an impl proves one trait:
+	// a second one is reported at the token, as is Rust's trait-first order.
 	for (source, token, saying) in [
 		("impl Tr for X {}", "for", "an impl names its type first"),
 		("impl X: A + B {}", "+", "an impl implements one trait"),
-		(
-			"impl X: Tr where { Item = u8 } {}",
-			"where",
-			"an impl defines its associated items in its block",
-		),
 	] {
 		let case = TestCase::new(source);
 		case.diagnostics().assert_error_with(
@@ -3243,7 +3237,7 @@ fn test_package_instance_named_args_error_recovery() {
 #[test]
 fn generic_binding_supports_combined_constraint_and_value() {
 	let case = TestCase::new(
-		"func f<M: Memory where { Size: UnsignedInt = u32, const ALIGN: u32 = 8 }>() {}",
+		"func f<M: Memory::{ Size: UnsignedInt = u32, const ALIGN: u32 = 8 }>() {}",
 	);
 	case.diagnostics().assert_none();
 	assert!(matches!(case.item(0), Item::Function { .. }));
@@ -3268,6 +3262,52 @@ fn generic_binding_supports_combined_constraint_and_value() {
 		entries[1].kind,
 		GenericBindingKind::ConstTypeEquals(_, _)
 	));
+}
+
+/// A bound reads its members' constraints after `::`, in braces; a `::`
+/// followed by anything else, in a bound or a type, is a missing segment,
+/// reported and kept.
+#[test]
+fn a_bound_constrains_its_members_after_colons() {
+	let case = TestCase::new("func f<M: core::Memory::{ Size = u32 }>() {}");
+	case.diagnostics().assert_none();
+	let GenericParam::Type {
+		bounds: Some(bound),
+		..
+	} = case.ast.list(case.generic_params(0))[0]
+	else {
+		panic!("expected a bounded type parameter");
+	};
+	let BoundExpression::WithBindings { path, bindings, .. } =
+		case.ast.bound(bound)
+	else {
+		panic!("expected the bound's member group");
+	};
+	assert_eq!(case.ast.list(path).len(), 2);
+	assert_eq!(case.ast.list(bindings).len(), 1);
+
+	// Missing after `::`, before the parameters close.
+	let case = TestCase::new("func f<M: core::>() {}");
+	case.diagnostics()
+		.assert_codes(&[DiagnosticCode::InvalidNamespace]);
+	let GenericParam::Type {
+		bounds: Some(bound),
+		..
+	} = case.ast.list(case.generic_params(0))[0]
+	else {
+		panic!("expected a bounded type parameter");
+	};
+	let BoundExpression::Path(path) = case.ast.bound(bound) else {
+		panic!("expected a path bound");
+	};
+	assert_eq!(case.ast.list(path).len(), 2);
+
+	// A type's `::` before a body is a missing segment, not a member group:
+	// the body is still the function's.
+	let case = TestCase::new("func f() -> core:: {}");
+	case.diagnostics()
+		.assert_codes(&[DiagnosticCode::UnexpectedToken]);
+	assert!(matches!(case.item(0), Item::Function { body: Some(_), .. }));
 }
 
 /// A package instance is an item like any other, so it is not limited to the
@@ -3387,14 +3427,14 @@ fn test_generic_signatures() {
 
 #[test]
 fn a_type_parameter_and_a_binding_span_what_is_written() {
-	let source = "func f<T: Memory where { Size = u32 }, const N: u8>() {}";
+	let source = "func f<T: Memory::{ Size = u32 }, const N: u8>() {}";
 	let case = TestCase::new(source);
 	case.diagnostics().assert_none();
 	let text = |span: TextSpan| span.extract_str(source);
 	let generic_params = case.generic_params(0);
 	let params = case.ast.list(generic_params);
 	let spans = case.ast.spans(generic_params);
-	assert_eq!(text(spans[0]), "T: Memory where { Size = u32 }");
+	assert_eq!(text(spans[0]), "T: Memory::{ Size = u32 }");
 	assert_eq!(text(spans[1]), "const N: u8");
 	let Some(BoundExpression::WithBindings { bindings, .. }) =
 		bounds(&params[0]).map(|bound| case.ast.bound(bound))
@@ -3952,7 +3992,7 @@ fn test_double_right_arrow_split() {
 #[test]
 fn test_where_binding_parses_as_bound_with_bindings() {
 	let case = TestCase::new(indoc! {"
-        func f<T: Memory where { Size = u32 }>(t: T) {}
+        func f<T: Memory::{ Size = u32 }>(t: T) {}
     "});
 	case.diagnostics().assert_none();
 	assert!(matches!(case.item(0), Item::Function { .. }));
@@ -3970,7 +4010,7 @@ fn test_where_binding_parses_as_bound_with_bindings() {
 #[test]
 fn a_constant_binding_is_marked_const() {
 	let case = TestCase::new(indoc! {"
-        func f<A: Array where { const LEN: u8 }, B: Array where { const LEN = 4 }>() {}
+        func f<A: Array::{ const LEN: u8 }, B: Array::{ const LEN = 4 }>() {}
     "});
 	case.diagnostics().assert_none();
 	assert!(matches!(case.item(0), Item::Function { .. }));
@@ -4098,7 +4138,7 @@ fn a_bound_list_may_lead_with_a_plus() {
             + Sub
             + PartialEq { u32, u64 }
         trait T: + StackValue { type Size: + Add + Sub; }
-        func f<M: + Memory where { Size: + Add + Sub }>() {}
+        func f<M: + Memory::{ Size: + Add + Sub }>() {}
     "});
 	case.diagnostics().assert_none();
 	let Item::TypeSet {
@@ -4139,7 +4179,7 @@ fn a_missing_bound_keeps_its_owner_and_spans_the_gap() {
 		"typeset X:  { u8 }\nfunc after() {}",
 		"trait X { type Item:  ; }\nfunc after() {}",
 		"trait X { type Item:  = u8; }\nfunc after() {}",
-		"func f<T: Tr where { Item:  }>() {}\nfunc after() {}",
+		"func f<T: Tr::{ Item:  }>() {}\nfunc after() {}",
 	] {
 		let case = TestCase::new(source);
 		case.diagnostics()
@@ -4195,24 +4235,20 @@ fn a_missing_bound_keeps_its_owner_and_spans_the_gap() {
 #[test]
 fn a_binding_with_nothing_after_its_name_or_its_eq_keeps_the_bound() {
 	for (source, gap, printed) in [
-		("func f<M: Memory where { Si }>() {}", " ", "Si = <error>"),
+		("func f<M: Memory::{ Si }>() {}", " ", "Si = <error>"),
+		("func f<M: Memory::{ Size = }>() {}", " ", "Size = <error>"),
 		(
-			"func f<M: Memory where { Size = }>() {}",
-			" ",
-			"Size = <error>",
-		),
-		(
-			"func f<M: Memory where { Size, Item = u8 }>() {}",
+			"func f<M: Memory::{ Size, Item = u8 }>() {}",
 			"",
 			"Size = <error>, Item = u8",
 		),
 		(
-			"func f<T: Array where { const LEN }>() {}",
+			"func f<T: Array::{ const LEN }>() {}",
 			" ",
 			"const LEN: <error>",
 		),
 		(
-			"func f<T: Array where { const }>() {}",
+			"func f<T: Array::{ const }>() {}",
 			"",
 			"const <error>: <error>",
 		),
@@ -4250,9 +4286,8 @@ fn a_lone_plus_is_not_a_bound() {
 
 #[test]
 fn test_typeset_bound_clause_with_where_bindings_parses() {
-	let case = TestCase::new(
-		"typeset Integer: Add where { Output = Self } { i32, i64 }",
-	);
+	let case =
+		TestCase::new("typeset Integer: Add::{ Output = Self } { i32, i64 }");
 	case.diagnostics().assert_none();
 	let Item::TypeSet {
 		bounds, members, ..
@@ -4752,7 +4787,7 @@ fn test_declared_types_parse_their_bounds() {
 	let case = TestCase::new(indoc! {"
         type A: Ord = u32;
         type B<T: Ord>: Ord + Eq = T;
-        package type P: Memory where { Size = u32 };
+        package type P: Memory::{ Size = u32 };
         type Plain = u32;
         impl S: Tr { type Item: Ord = u32; }
     "});

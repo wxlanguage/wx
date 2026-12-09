@@ -363,8 +363,8 @@ fn report_unknown_token(file_id: FileId, span: TextSpan) -> Diagnostic<FileId> {
 }
 
 /// A token in an impl header that the bound syntax `Target: Trait` invites
-/// but an impl does not take: Rust's `impl Trait for Target`, a second trait
-/// (`+`), or associated items set in a `where` clause.
+/// but an impl does not take: Rust's `impl Trait for Target`, or a second
+/// trait (`+`).
 fn report_impl_header_token(
 	file_id: FileId,
 	token: Spanned<Token>,
@@ -373,10 +373,6 @@ fn report_impl_header_token(
 		Token::Keyword(Keyword::For) => {
 			("an impl names its type first", "write `impl Target: Trait`")
 		}
-		Token::Keyword(Keyword::Where) => (
-			"an impl defines its associated items in its block",
-			"write `type Name = Type;` inside the impl's block",
-		),
 		_ => (
 			"an impl implements one trait",
 			"write a separate impl for each trait",
@@ -653,6 +649,21 @@ impl From<Item> for ParsedItem {
 
 /// Most paths are a name or `module::name`; longer paths spill normally.
 type PathSegments = SmallVec<[PathSegment; 2]>;
+
+/// How a type path's segments end: after a segment, or at a `::` with no
+/// segment after it, which its caller reads.
+enum TypePathEnd {
+	/// Ending after its last segment's type arguments.
+	Complete {
+		segments: PathSegments,
+		end: TextOffset,
+	},
+	/// Ending at a `::`, already read, that no segment follows.
+	Open {
+		segments: PathSegments,
+		colons: TextSpan,
+	},
+}
 
 /// A loop's parameter as it is read, before the header splits its list
 /// into parameters and initial values.
@@ -1615,7 +1626,7 @@ impl<'ctx> Parser<'ctx> {
 				break self.lexer.next().span;
 			}
 			// `>>` appears when a nested generic arg list closes at the same
-			// position as an outer one (e.g. `Memory where { Size = Size }>`).
+			// position as an outer one (e.g. `Memory::{ Size = Size }>`).
 			if peeked.inner == Token::DoubleRightArrow {
 				break self.lexer.split_double_right_arrow();
 			}
@@ -1722,7 +1733,7 @@ impl<'ctx> Parser<'ctx> {
 	}
 
 	/// Parse `{ Name (: Bound)? (= Type)?, const N (: Type)? (= Const)? }`,
-	/// the type-level binding block used by `where { ... }` bounds and package
+	/// the type-level binding block used by `::{ ... }` bounds and package
 	/// instantiation (`package "dep" as dep { ... }`). Returns a `Spanned` whose
 	/// span covers from `{` through `}`.
 	fn parse_generic_bindings(
@@ -1978,9 +1989,22 @@ impl<'ctx> Parser<'ctx> {
 	/// A type path and where it ends: after its last segment's type
 	/// arguments, which its span leaves out.
 	fn parse_type_path_ending(&mut self) -> Result<(Path, TextOffset), ()> {
+		let (segments, end) = match self.parse_type_path_segments()? {
+			TypePathEnd::Complete { segments, end } => (segments, end),
+			TypePathEnd::Open { segments, colons } => {
+				(self.missing_segment(segments, colons), colons.end)
+			}
+		};
+		Ok((self.push_path(segments), end))
+	}
+
+	/// A type path's segments, up to a `::` that no segment follows, which
+	/// is left to the caller: a bound reads its member group there, and
+	/// anything else reports the missing segment.
+	fn parse_type_path_segments(&mut self) -> Result<TypePathEnd, ()> {
 		let mut ident = self.expect_path_root()?;
 		let mut segments = PathSegments::new();
-		let end = loop {
+		loop {
 			let mut segment = PathSegment::new(ident);
 			let mut end = ident.span.end;
 			if self.at_open_angle() {
@@ -1990,48 +2014,61 @@ impl<'ctx> Parser<'ctx> {
 			}
 			segments.push(segment);
 			if self.lexer.peek().inner != Token::ColonColon {
-				break end;
+				return Ok(TypePathEnd::Complete { segments, end });
 			}
-			let colons = self.lexer.next();
-			// A missing segment: reported, and kept, as in a type
-			// expression's path. The token after `::` is left for whatever
-			// it closes or starts.
+			let colons = self.lexer.next().span;
 			if !Self::is_segment_identifier(self.lexer.peek().inner) {
-				let bad = self.lexer.peek();
-				self.diagnostics
-					.push(report_invalid_namespace(self.file_id, bad.span));
-				segments.push(PathSegment::missing(colons.span.end));
-				break colons.span.end;
+				return Ok(TypePathEnd::Open { segments, colons });
 			}
 			ident = self.parse_segment_identifier()?;
-		};
-
-		Ok((self.push_path(segments), end))
+		}
 	}
 
-	/// Parse a single bound: a path optionally followed by `where { ... }` bindings.
+	/// A `::` with no segment after it: reported, and kept as a missing
+	/// segment, as in a type expression's path. The token after `::` is left
+	/// for whatever it closes or starts.
+	fn missing_segment(
+		&mut self,
+		mut segments: PathSegments,
+		colons: TextSpan,
+	) -> PathSegments {
+		let bad = self.lexer.peek();
+		self.diagnostics
+			.push(report_invalid_namespace(self.file_id, bad.span));
+		segments.push(PathSegment::missing(colons.end));
+		segments
+	}
+
+	/// A single bound: a trait's path, then, after `::`, its members'
+	/// constraints in braces: `Memory::{ Size = u32 }`.
 	fn parse_bound(&mut self) -> Result<BoundId, ()> {
-		let path = self.parse_type_path()?;
+		let segments = match self.parse_type_path_segments()? {
+			TypePathEnd::Open { segments, .. }
+				if self.lexer.peek().inner == Token::OpenBrace =>
+			{
+				let path = self.push_path(segments);
+				let path_span = self.ast.path_span(path);
+				let bindings = self.parse_generic_bindings()?;
+				let span = TextSpan::new(path_span.start, bindings.span.end);
+				return Ok(self.ast.push_bound(
+					BoundExpression::WithBindings {
+						path: path.segments,
+						bindings: bindings.inner,
+						open_brace: bindings.span.start,
+					},
+					span,
+				));
+			}
+			TypePathEnd::Open { segments, colons } => {
+				self.missing_segment(segments, colons)
+			}
+			TypePathEnd::Complete { segments, .. } => segments,
+		};
+		let path = self.push_path(segments);
 		let path_span = self.ast.path_span(path);
-		let segments = path.segments;
-
-		if self.peek_keyword() == Some(Keyword::Where) {
-			self.lexer.next(); // consume `where`
-			let bindings = self.parse_generic_bindings()?;
-			let span = TextSpan::new(path_span.start, bindings.span.end);
-			return Ok(self.ast.push_bound(
-				BoundExpression::WithBindings {
-					path: segments,
-					bindings: bindings.inner,
-					open_brace: bindings.span.start,
-				},
-				span,
-			));
-		}
-
 		Ok(self
 			.ast
-			.push_bound(BoundExpression::Path(segments), path_span))
+			.push_bound(BoundExpression::Path(path.segments), path_span))
 	}
 
 	/// `: Bound1 + Bound2`, when a `:` follows: what a type declared here
@@ -4055,10 +4092,7 @@ impl<'ctx> Parser<'ctx> {
 			Some(colon) => {
 				let (trait_name, end) =
 					parser.parse_impl_header_path(colon.span.end)?;
-				parser.reject_in_impl_header(&[
-					Token::Plus,
-					Token::Keyword(Keyword::Where),
-				])?;
+				parser.reject_in_impl_header(&[Token::Plus])?;
 				(Some(trait_name), end)
 			}
 			None => (None, target_end),
@@ -4171,7 +4205,7 @@ impl<'ctx> Parser<'ctx> {
 		let name = parser.expect_identifier()?;
 
 		// Optional bound clause: `typeset Name: A + B { .. }` — mirrors a
-		// trait's supertrait list. The `where { .. }` bindings a single bound
+		// trait's supertrait list. The `::{ .. }` bindings a single bound
 		// may carry are handled by `parse_bounds_expression`; the members
 		// brace that follows is unambiguous because that never continues past
 		// a `+`.

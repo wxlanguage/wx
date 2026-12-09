@@ -384,7 +384,7 @@ pub(crate) enum Enclosing {
 	Name(TextSpan),
 }
 
-/// What the entry of a bound's `where { .. }` block at the cursor can still
+/// What the entry of a bound's `::{ .. }` block at the cursor can still
 /// name.
 #[derive(Clone, Copy)]
 pub(crate) enum Entry {
@@ -456,7 +456,7 @@ pub(crate) enum ReferenceSite {
 /// A name a declaration lists, to be filled in at the cursor
 /// (`slots::complete`).
 pub(crate) enum SlotSite {
-	/// The name of an entry of a bound's `where { .. }` block, the `entry`
+	/// The name of an entry of a bound's `::{ .. }` block, the `entry`
 	/// at the cursor: a member of the trait whose name is written at `bound`,
 	/// not among the `written` ones.
 	Binding {
@@ -974,7 +974,7 @@ impl Cursor<'_> {
 	}
 
 	/// A bound names a trait or a typeset; a binding's own name (`Size` in
-	/// `where { Size = u32 }`) is a member of the trait.
+	/// `::{ Size = u32 }`) is a member of the trait.
 	fn bound(&self, bound: BoundId) -> Option<Site> {
 		let ast = self.ast;
 		let span = ast.bound_span(bound);
@@ -1051,7 +1051,7 @@ impl Cursor<'_> {
 		}))
 	}
 
-	/// A bound's `where { .. }` entries, in their braces: the name of the
+	/// A bound's `::{ .. }` entries, in their braces: the name of the
 	/// one at the cursor, or one not written yet in the room between two, is
 	/// a member of the trait named at `bound` that the entry can still name
 	/// (`Entry`), minus the names written already; after its `=` or `:` is

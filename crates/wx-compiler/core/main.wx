@@ -384,14 +384,14 @@ pub trait Slice {
     /// The first value's address: a slice's pointer and an array's both
     /// start with it.
     #[inline]
-    func as_ref<Self: Slice where { Value: Sized }, M: Memory>(
+    func as_ref<Self: Slice::{ Value: Sized }, M: Memory>(
         self: M::&Self,
     ) -> M::&Self::Value {
         transmute(address(self))
     }
 
     #[inline]
-    func as_mut<Self: Slice where { Value: Sized }, M: Memory>(
+    func as_mut<Self: Slice::{ Value: Sized }, M: Memory>(
         self: M::*Self,
     ) -> M::*Self::Value {
         transmute(address(self))
@@ -412,7 +412,7 @@ pub trait Slice {
     /// The `length` values of `self` starting at `start`. Traps if out of bounds.
     #[inline]
     func subslice<
-        Self: Slice where { Value: Sized where { const SIZE: M::Size } },
+        Self: Slice::{ Value: Sized::{ const SIZE: M::Size } },
         M: Memory,
     >(self: M::&Self, start: M::Size, length: M::Size) -> M::&[Self::Value] {
         if (start > self.len() || length > self.len() - start) { trap() };
@@ -423,7 +423,7 @@ pub trait Slice {
     /// The exclusive `length` values of `self` starting at `start`. Traps if out of bounds.
     #[inline]
     func subslice_mut<
-        Self: Slice where { Value: Sized where { const SIZE: M::Size } },
+        Self: Slice::{ Value: Sized::{ const SIZE: M::Size } },
         M: Memory,
     >(self: M::*Self, start: M::Size, length: M::Size) -> M::*[Self::Value] {
         if (start > self.len() || length > self.len() - start) { trap() };
@@ -433,7 +433,7 @@ pub trait Slice {
 
     /// Sets every value of `self` to `value`.
     #[inline]
-    func fill<Self: Slice where { Value: StackValue + Sized }, M: Memory>(
+    func fill<Self: Slice::{ Value: StackValue + Sized }, M: Memory>(
         self: M::*Self,
         value: Self::Value,
     ) {
@@ -449,9 +449,9 @@ pub trait Slice {
     /// the same `Size`.
     #[inline]
     func copy_from<
-        Self: Slice where { Value: Sized where { const SIZE: M::Size } },
+        Self: Slice::{ Value: Sized::{ const SIZE: M::Size } },
         M: Memory,
-        Src: Memory where { Size = M::Size },
+        Src: Memory::{ Size = M::Size },
     >(self: M::*Self, src: Src::&[Self::Value]) {
         if (self.len() != src.len()) { trap() };
         memory_copy(
@@ -465,7 +465,7 @@ pub trait Slice {
     /// over at its end, fewer than `len`. Traps if `len` is zero.
     #[inline]
     func as_chunks<
-        Self: Slice where { Value: Sized where { const SIZE: M::Size } },
+        Self: Slice::{ Value: Sized::{ const SIZE: M::Size } },
         M: Memory,
     >(self: M::&Self, len: M::Size) -> (
         M::&[[Self::Value]],
@@ -483,7 +483,7 @@ pub trait Slice {
     /// The exclusive `as_chunks`.
     #[inline]
     func as_chunks_mut<
-        Self: Slice where { Value: Sized where { const SIZE: M::Size } },
+        Self: Slice::{ Value: Sized::{ const SIZE: M::Size } },
         M: Memory,
     >(self: M::*Self, len: M::Size) -> (
         M::*[[Self::Value]],
@@ -502,7 +502,7 @@ pub trait Slice {
     /// row after row.
     #[inline]
     func as_flattened<
-        Self: Slice where { Value: Slice where { Value: Sized } },
+        Self: Slice::{ Value: Slice::{ Value: Sized } },
         M: Memory,
     >(self: M::&Self) -> M::&[<Self::Value as Slice>::Value] {
         local cols = if (self.len() == 0) { 0 } else { self[0].&.len() };
@@ -515,7 +515,7 @@ pub trait Slice {
     /// The exclusive `as_flattened`.
     #[inline]
     func as_flattened_mut<
-        Self: Slice where { Value: Slice where { Value: Sized } },
+        Self: Slice::{ Value: Slice::{ Value: Sized } },
         M: Memory,
     >(self: M::*Self) -> M::*[<Self::Value as Slice>::Value] {
         local cols = if (self.len() == 0) { 0 } else { self[0].&.len() };
@@ -532,14 +532,14 @@ pub trait Array: Slice {
     const LEN: const_int;
 
     func as_slice<
-        Self: Sized + Array where { const LEN: Mem::Size, Value: Sized },
+        Self: Sized + Array::{ const LEN: Mem::Size, Value: Sized },
         Mem: Memory,
     >(self: Mem::&Self) -> Mem::&[Self::Value] {
         slice_from_parts(transmute(self), Self::LEN)
     }
 
     func as_slice_mut<
-        Self: Sized + Array where { const LEN: Mem::Size, Value: Sized },
+        Self: Sized + Array::{ const LEN: Mem::Size, Value: Sized },
         Mem: Memory,
     >(self: Mem::*Self) -> Mem::*[Self::Value] {
         slice_from_parts_mut(transmute(self), Self::LEN)
@@ -2005,11 +2005,11 @@ pub typeset Integer:
     + Sized { u8, i8, u16, i16, u32, i32, u64, i64 }
 
 pub trait UnsignedInt: StackValue {
-    type Signed: SignedInt where { Unsigned = Self };
+    type Signed: SignedInt::{ Unsigned = Self };
 }
 
 pub trait SignedInt: StackValue {
-    type Unsigned: UnsignedInt where { Signed = Self };
+    type Unsigned: UnsignedInt::{ Signed = Self };
 }
 
 impl u8: UnsignedInt {
@@ -2056,8 +2056,8 @@ pub typeset PointerSize:
     + PartialOrd
     + UnsignedInt
     + Default
-    + StackValue where { Flat = Self }
-    + Sized where { const SIZE: Self, const ALIGN: Self } { u32, u64 }
+    + StackValue::{ Flat = Self }
+    + Sized::{ const SIZE: Self, const ALIGN: Self } { u32, u64 }
 
 /// How a value sits on the Wasm stack; the compiler answers it from the type's
 /// structure. `Repr` is the value's Wasm values as wx's own primitives: its
@@ -2070,7 +2070,7 @@ pub typeset PointerSize:
 /// any other type stays whole: `((), u32, (u32, Char))` is
 /// `(u32, u32, Char)`. It is held as the value is.
 pub trait StackValue {
-    type Flat: StackValue where { Repr = Self::Repr };
+    type Flat: StackValue::{ Repr = Self::Repr };
     type Repr;
 }
 
@@ -2086,7 +2086,7 @@ pub trait Sized {
 pub typeset StackScalar { i32, i64, f32, f64, funcref }
 
 pub trait Global: StackValue + Sized {
-    type Value: StackValue where { Repr: StackScalar };
+    type Value: StackValue::{ Repr: StackScalar };
 
     /// This global, as a value: a body generic over `G: Global` reaches it
     /// with `G::SELF`.
@@ -2155,15 +2155,15 @@ pub struct Layout<Mem: Memory>(size: Mem::Size, align: Mem::Size);
 impl<Mem: Memory> Layout<Mem> {
     #[inline]
     pub func of<
-        T: Sized where { const SIZE: Mem::Size, const ALIGN: Mem::Size },
+        T: Sized::{ const SIZE: Mem::Size, const ALIGN: Mem::Size },
     >() -> Self {
         Self{ size: T::SIZE, align: T::ALIGN }
     }
 
     #[inline]
-    pub func array<
-        T: Sized where { const SIZE: Mem::Size, const ALIGN: Mem::Size },
-    >(count: Mem::Size) -> Self {
+    pub func array<T: Sized::{ const SIZE: Mem::Size, const ALIGN: Mem::Size }>(
+        count: Mem::Size,
+    ) -> Self {
         Self{ align: T::ALIGN, size: T::SIZE * count }
     }
 
@@ -2190,7 +2190,7 @@ pub trait Allocator {
     func allocate_value<
         T:
             + StackValue
-            + Sized where {
+            + Sized::{
                 const SIZE: Self::Mem::Size,
                 const ALIGN: Self::Mem::Size,
             },
@@ -2202,10 +2202,7 @@ pub trait Allocator {
 
     #[inline]
     func allocate_slice_uninit<
-        T: Sized where {
-            const SIZE: Self::Mem::Size,
-            const ALIGN: Self::Mem::Size,
-        },
+        T: Sized::{ const SIZE: Self::Mem::Size, const ALIGN: Self::Mem::Size },
     >(self: Self::Mem::*Self, len: Self::Mem::Size) -> Self::Mem::*[T] {
         slice_from_parts_mut(
             transmute::<_, Self::Mem::*T>(

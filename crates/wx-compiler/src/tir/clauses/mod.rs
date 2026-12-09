@@ -2,7 +2,7 @@
 //! assumes.
 //!
 //! A source clause is one clause as written, names resolved, spans kept:
-//! `T: Container where { Item = U }` on a parameter, its trait with its
+//! `T: Container::{ Item = U }` on a parameter, its trait with its
 //! bindings (`Item = U`, `Item: Marker`, `const LEN: u8`, each a source
 //! binding). It is what diagnostics point at, stored once in the
 //! `SourceClauseArena`.
@@ -222,8 +222,8 @@ impl ClauseRange {
 	}
 }
 
-/// The clauses one subject's source clauses state: a parameter's (`T: Tr
-/// where { A = X, A: B }`), or an associated type declaration's (`type A: B`,
+/// The clauses one subject's source clauses state: a parameter's
+/// (`T: Tr::{ A = X, A: B }`), or an associated type declaration's (`type A: B`,
 /// about `<Self as Tr>::A`).
 /// Each source clause becomes a flat run of clauses, its nested bindings as
 /// clauses on projections and each trait's own clauses (its supertraits, and

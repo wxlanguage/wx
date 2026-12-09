@@ -1028,7 +1028,7 @@ impl<'a> Printer<'a> {
 					.map(|&binding| self.generic_binding(binding))
 					.collect::<Vec<_>>()
 					.join(", ");
-				format!("{} where {{ {bindings} }}", self.type_path(path))
+				format!("{}::{{ {bindings} }}", self.type_path(path))
 			}
 			BoundExpression::BoundList(bounds) => self
 				.ast

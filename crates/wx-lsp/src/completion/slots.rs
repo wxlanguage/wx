@@ -1,6 +1,6 @@
 //! Names a declaration lists, to be filled in: the arguments of a call or a
 //! loop's next state by name, a struct pattern's fields, and the entries of
-//! a bound's `where { .. }` block. Each is offered in the order its
+//! a bound's `::{ .. }` block. Each is offered in the order its
 //! declaration lists it, and is never a call. A name written already is
 //! not offered again: written twice, it is reported.
 

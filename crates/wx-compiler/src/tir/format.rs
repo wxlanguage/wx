@@ -234,7 +234,7 @@ impl BoundFormatter<'_> {
 		if bound.bindings.is_empty() {
 			return;
 		}
-		f.push_str(" where { ");
+		f.push_str("::{ ");
 		for (i, binding) in bound.bindings.iter().enumerate() {
 			if i > 0 {
 				f.push_str(", ");
@@ -1052,12 +1052,12 @@ mod tests {
 		let case = TestCase::new(indoc! {"
 			trait Unsigned {}
 			trait Store { type Size; }
-			func grow<S: Store where { Size: Unsigned }>() {}
+			func grow<S: Store::{ Size: Unsigned }>() {}
 		"});
 		assert_eq!(
 			case.bound_formatter()
 				.display_bounds(&case.declared_clauses("grow", "S")[..1]),
-			"Store where { Size: Unsigned }"
+			"Store::{ Size: Unsigned }"
 		);
 	}
 
@@ -1069,15 +1069,15 @@ mod tests {
 			trait Inner { type Value; }
 			trait Outer { type Item; type Count; }
 			struct Wrapper<T>( value: T );
-			func subject<T, S: Outer where {
-				Item: Inner where { Value = Wrapper<T> } + Leaf,
+			func subject<T, S: Outer::{
+				Item: Inner::{ Value = Wrapper<T> } + Leaf,
 				Count = u32
 			} + Plain>() {}
 		"});
 		assert_eq!(
 			case.bound_formatter()
 				.display_bounds(&case.declared_clauses("subject", "S")),
-			"Outer where { Item: Inner where { Value = Wrapper<T> } + Leaf, Count = u32 } + Plain"
+			"Outer::{ Item: Inner::{ Value = Wrapper<T> } + Leaf, Count = u32 } + Plain"
 		);
 	}
 	/// `(u32, u32, ..., ...)`, the first `fit` elements of a long tuple of

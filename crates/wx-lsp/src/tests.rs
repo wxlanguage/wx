@@ -540,9 +540,9 @@ fn where_binding_names_support_definition_and_references() {
 	let source = "trait Representation { type Repr; }\n\
 		trait Scalar {}\n\
 		trait Derived: Representation {}\n\
-		trait Example { type Value: Representation where { Repr: Scalar }; }\n\
-		func equality<T: Representation where { Repr = i32 }>() {}\n\
-		func inherited<T: Derived where { Repr: Scalar }>() {}\n";
+		trait Example { type Value: Representation::{ Repr: Scalar }; }\n\
+		func equality<T: Representation::{ Repr = i32 }>() {}\n\
+		func inherited<T: Derived::{ Repr: Scalar }>() {}\n";
 	let (state, _) = analyzed(&root, source);
 	let uri = Uri::from_file_path(&root).unwrap();
 	let declaration = position_of(source, "Repr;", 0);
@@ -3963,11 +3963,11 @@ fn binding_completions(source: &str) -> Option<Vec<String>> {
 #[test]
 fn completion_of_a_where_entry_offers_associated_types_and_constants() {
 	for source in [
-		"func f<T: Container where { $0 }>() {}",
-		"func f<T: Container where {$0}>() {}",
-		"func f<T: Container where { Va$0 }>() {}",
-		"trait X { type T: Container where { $0 }; }",
-		"func f<T: Show + Container where { $0 }>() {}",
+		"func f<T: Container::{ $0 }>() {}",
+		"func f<T: Container::{$0}>() {}",
+		"func f<T: Container::{ Va$0 }>() {}",
+		"trait X { type T: Container::{ $0 }; }",
+		"func f<T: Show + Container::{ $0 }>() {}",
 	] {
 		assert_eq!(
 			binding_completions(source).unwrap(),
@@ -3978,26 +3978,26 @@ fn completion_of_a_where_entry_offers_associated_types_and_constants() {
 	// An entry with its `=` written is a type's, one marked `const` a
 	// constant's.
 	assert_eq!(
-		binding_completions("func f<T: Container where { Va$0 = u8 }>() {}")
+		binding_completions("func f<T: Container::{ Va$0 = u8 }>() {}")
 			.unwrap(),
 		["Item", "Key", "Value"]
 	);
 	assert_eq!(
-		binding_completions("func f<T: Container where { const L$0 }>() {}")
+		binding_completions("func f<T: Container::{ const L$0 }>() {}")
 			.unwrap(),
 		["COUNT", "LEN", "SIZE"]
 	);
 	// The names written already are not offered again.
 	assert_eq!(
 		binding_completions(
-			"func f<T: Container where { Key = u32, const LEN: u8, $0 }>() {}"
+			"func f<T: Container::{ Key = u32, const LEN: u8, $0 }>() {}"
 		)
 		.unwrap(),
 		["COUNT", "Item", "SIZE", "Value"]
 	);
 	assert_eq!(
 		binding_completions(
-			"func f<T: Container where { Key = u32, It$0, Value = u8 }>() {}"
+			"func f<T: Container::{ Key = u32, It$0, Value = u8 }>() {}"
 		)
 		.unwrap(),
 		["COUNT", "Item", "LEN", "SIZE"]
@@ -4005,11 +4005,11 @@ fn completion_of_a_where_entry_offers_associated_types_and_constants() {
 	// Two supertraits declaring `Item` make it ambiguous, as the checker
 	// finds it.
 	assert_eq!(
-		binding_completions("func f<T: Both where { $0 }>() {}").unwrap(),
+		binding_completions("func f<T: Both::{ $0 }>() {}").unwrap(),
 		["LEN", "Own", "SIZE"]
 	);
 	assert_eq!(
-		binding_completions("func f<M: Memory where { $0 }>() {}").unwrap(),
+		binding_completions("func f<M: Memory::{ $0 }>() {}").unwrap(),
 		[
 			"ALIGN",
 			"DATA_END",
@@ -4022,7 +4022,7 @@ fn completion_of_a_where_entry_offers_associated_types_and_constants() {
 		]
 	);
 	assert_eq!(
-		binding_completions("func f<T: Array where { $0 }>() {}").unwrap(),
+		binding_completions("func f<T: Array::{ $0 }>() {}").unwrap(),
 		["LEN", "Value"]
 	);
 }
@@ -4045,7 +4045,7 @@ fn completion_of_a_where_entry_lists_the_nearest_trait_first() {
 		(name.to_string(), Some(format!("(as {from})")))
 	};
 	assert_eq!(
-		entries("func f<T: Deep where { $0 }>() {}"),
+		entries("func f<T: Deep::{ $0 }>() {}"),
 		[
 			own("Extra"),
 			from("Key", "Container"),
@@ -4057,7 +4057,7 @@ fn completion_of_a_where_entry_lists_the_nearest_trait_first() {
 		]
 	);
 	assert_eq!(
-		entries("func f<M: Memory where { $0 }>() {}"),
+		entries("func f<M: Memory::{ $0 }>() {}"),
 		[
 			own("Size"),
 			own("SELF"),
@@ -4089,8 +4089,8 @@ fn completion_of_a_where_entry_inserts_a_constants_keyword() {
 	let constant =
 		|name: &str| (name.to_string(), Some(format!("const {name}")));
 	for source in [
-		"func f<T: Base where { $0 }>() {}",
-		"func f<T: Base where { L$0 }>() {}",
+		"func f<T: Base::{ $0 }>() {}",
+		"func f<T: Base::{ L$0 }>() {}",
 	] {
 		assert_eq!(
 			inserted(source),
@@ -4098,11 +4098,11 @@ fn completion_of_a_where_entry_inserts_a_constants_keyword() {
 		);
 	}
 	for source in [
-		"func f<T: Base where { const L$0 }>() {}",
-		"func f<T: Base where { const $0 }>() {}",
-		"func f<T: Base where { const $0}>() {}",
-		"func f<T: Base where { Item = u8, const $0 }>() {}",
-		"func f<T: Base where { const $0, Item = u8 }>() {}",
+		"func f<T: Base::{ const L$0 }>() {}",
+		"func f<T: Base::{ const $0 }>() {}",
+		"func f<T: Base::{ const $0}>() {}",
+		"func f<T: Base::{ Item = u8, const $0 }>() {}",
+		"func f<T: Base::{ const $0, Item = u8 }>() {}",
 	] {
 		assert_eq!(inserted(source), [name("LEN"), name("SIZE")], "{source:?}");
 	}
@@ -4111,12 +4111,10 @@ fn completion_of_a_where_entry_inserts_a_constants_keyword() {
 #[test]
 fn completion_after_a_where_entry_offers_types_or_bounds() {
 	let labels =
-		binding_completions("func f<T: Container where { Key = $0 }>() {}")
-			.unwrap();
+		binding_completions("func f<T: Container::{ Key = $0 }>() {}").unwrap();
 	assert_offers(&labels, &["u32", "Bool"], &["Base", "Item", "Key"]);
 	let labels =
-		binding_completions("func f<T: Container where { Key: $0 }>() {}")
-			.unwrap();
+		binding_completions("func f<T: Container::{ Key: $0 }>() {}").unwrap();
 	assert_offers(&labels, &["Base", "Add"], &["u32", "Key"]);
 	// Outside the braces, nothing of the trait's.
 	assert_eq!(
@@ -4138,7 +4136,7 @@ fn completion_distinguishes_bounds_from_impl_traits() {
 		"trait X { type Item: $0; }",
 		"trait X { type Item: $0 = u8; }",
 		"typeset X: $0 { u8 }",
-		"func f<T: Show where { Item: $0 }>() {}",
+		"func f<T: Show::{ Item: $0 }>() {}",
 		"func f<T>() { <T as Sh$0>::x; }",
 	] {
 		let labels = completions(&format!("{ITEMS}{source}\n"))
@@ -5587,7 +5585,7 @@ fn hover_shows_the_bounds_written_on_a_type() {
 		trait Container: StackValue {
 		    type Item: Show + StackValue;
 		    type Key = u32;
-		    type Value: StackValue where { Repr: StackScalar };
+		    type Value: StackValue::{ Repr: StackScalar };
 		    func get(self: Self) -> Self;
 		}
 		struct Box(value: u32);
@@ -5597,7 +5595,7 @@ fn hover_shows_the_bounds_written_on_a_type() {
 		    func get(self: Self) -> Self { self }
 		}
 		typeset Small: Add { u8, u16 }
-		func f<M: Memory where { Size = u32 }, T: Container where { Value: Show }>(m: M) {}
+		func f<M: Memory::{ Size = u32 }, T: Container::{ Value: Show }>(m: M) {}
 	"};
 	let (state, _) = analyzed(&root, source);
 	let uri = Uri::from_file_path(&root).unwrap();
@@ -5613,7 +5611,7 @@ fn hover_shows_the_bounds_written_on_a_type() {
 		(
 			"Value:",
 			0,
-			"trait Container\ntype Value: StackValue where { Repr: StackScalar }",
+			"trait Container\ntype Value: StackValue::{ Repr: StackScalar }",
 		),
 		("Item", 1, "impl Box: Container\ntype Item = Box"),
 		// What a trait or typeset writes, not what it implies; a trait's
@@ -5622,12 +5620,12 @@ fn hover_shows_the_bounds_written_on_a_type() {
 		("Self", 0, "type Self: Container"),
 		("Small", 0, "typeset Small: Add { u8, u16 }"),
 		// Type parameters, alone and in their declaration's signature.
-		("M:", 0, "type M: Memory where { Size = u32 }"),
-		("T:", 0, "type T: Container where { Value: Show }"),
+		("M:", 0, "type M: Memory::{ Size = u32 }"),
+		("T:", 0, "type T: Container::{ Value: Show }"),
 		(
 			"f<",
 			0,
-			"func f<M: Memory where { Size = u32 }, T: Container where { Value: Show }>(m: M) -> ()",
+			"func f<M: Memory::{ Size = u32 }, T: Container::{ Value: Show }>(m: M) -> ()",
 		),
 	] {
 		assert_eq!(
@@ -5867,7 +5865,7 @@ fn package_instance_argument_completion_offers_remaining_params_and_rhs_names()
 	let app = PathBuf::from("/virtual/param_app/main.wx");
 	let dep = PathBuf::from("/virtual/param_dep/main.wx");
 	let dep_source = "\
-package type M: Memory where { Size = u32 };
+package type M: Memory::{ Size = u32 };
 package const CAP: u32;
 pub func cap() -> u32 { CAP }
 ";
@@ -5963,7 +5961,7 @@ fn package_instance_arguments_support_hover_definition_and_references() {
 	let app = PathBuf::from("/virtual/nav_app/main.wx");
 	let dep = PathBuf::from("/virtual/nav_dep/main.wx");
 	let dep_source = "\
-package type M: Memory where { Size = u32 };
+package type M: Memory::{ Size = u32 };
 package const CAP: u32;
 pub func cap() -> u32 { CAP }
 ";

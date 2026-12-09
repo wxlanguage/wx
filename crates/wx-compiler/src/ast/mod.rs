@@ -530,8 +530,8 @@ pub enum BoundExpression {
 	Error,
 	/// `Trait` or `module::Trait`
 	Path(List<PathSegment>),
-	/// `Memory where { Size = u32, Size: UnsignedInt }` — trait bound with
-	/// associated-type bindings.
+	/// `Memory::{ Size = u32, Size: UnsignedInt }`: a trait bound with
+	/// constraints on its associated items.
 	WithBindings {
 		path: List<PathSegment>,
 		bindings: List<GenericBinding>,
@@ -633,7 +633,7 @@ pub struct FunctionTypeParam {
 	pub span: TextSpan,
 }
 
-/// One entry of a type-level `{ .. }` binding block (`where { .. }`, package
+/// One entry of a type-level `{ .. }` binding block (`::{ .. }`, package
 /// instantiation `package "dep" as dep { .. }`, or named generic arguments):
 /// `Name (: Bound)? (= Type)?` or `const NAME (: Type)? (= Const)?`, with at
 /// least one of `:` or `=` present. Stored in a [`Column`] so each entry

@@ -20,8 +20,8 @@ func is_vowel(c: Char) -> Bool {
 /// How many items of `it` the predicate `P` holds for: any iterator of
 /// characters, any named function.
 func count_where<
-    I: Iterator where { Item = Char },
-    P: Function where { Args = Char, Result = Bool },
+    I: Iterator::{ Item = Char },
+    P: Function::{ Args = Char, Result = Bool },
 >(it: I) -> u32 {
     loop (it = it, count: u32 = 0) {
         local (it, step) = it.next();
