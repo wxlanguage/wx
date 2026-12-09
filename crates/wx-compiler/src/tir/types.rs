@@ -1550,6 +1550,55 @@ impl TypeInterner {
 		)
 	}
 
+	/// Whether `ty` mentions any `GenericParam` whose flat index satisfies `pred`.
+	pub(super) fn references_param(
+		&self,
+		ty: TypeIndex,
+		pred: impl Fn(u32) -> bool + Copy,
+	) -> bool {
+		if !self.has_param(ty) {
+			return false;
+		}
+		match *self.resolve(ty) {
+			Type::GenericParam { index, .. } => pred(index),
+			Type::Tuple { elements: list }
+			| Type::Struct {
+				type_args: list, ..
+			}
+			| Type::Function {
+				type_args: list, ..
+			}
+			| Type::Enum {
+				type_args: list, ..
+			}
+			| Type::Memory {
+				type_args: list, ..
+			}
+			| Type::Global {
+				type_args: list, ..
+			}
+			| Type::ConstRef {
+				type_args: list, ..
+			}
+			| Type::Alias { args: list, .. } => self
+				.list(list)
+				.iter()
+				.any(|&item| self.references_param(item, pred)),
+			Type::TypedFuncref {
+				param: a,
+				result: b,
+			}
+			| Type::Pointer {
+				to: a, memory: b, ..
+			}
+			| Type::Array { of: a, length: b } => {
+				self.references_param(a, pred) || self.references_param(b, pred)
+			}
+			Type::Slice { of } => self.references_param(of, pred),
+			_ => false,
+		}
+	}
+
 	pub(super) fn substitute(
 		&mut self,
 		ty: TypeIndex,

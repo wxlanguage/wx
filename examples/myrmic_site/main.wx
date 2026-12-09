@@ -4,7 +4,7 @@
 // and publishes `"site_state"` whenever temperature, heating state, or target
 // bounds change.
 
-package "myrmic" as myrmic { M = heap }
+use package("myrmic")::<M = heap> as myrmic;
 
 use ptr::RawPtr;
 use myrmic::{HandlerResult, Kv, Metadata, Option, Result, Status};

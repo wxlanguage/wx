@@ -1,11 +1,11 @@
 // args: prints each command-line argument on its own line, numbered from 0.
 // With no argument besides the program's name it prints a usage message to
 // standard error and fails.
-package "wasi" as wasi { M = heap }
+use package("wasi")::<M = heap> as wasi;
 
-package "fmt" as fmt;
+use package("fmt") as fmt;
 use wasi::Fd;
-package "alloc" as alloc;
+use package("alloc") as alloc;
 
 #[memory_limits{ min_pages: 1 }]
 memory heap: u32;

@@ -1204,7 +1204,7 @@ mod tests {
 	fn a_package_instance_reaches_a_shadowed_core() {
 		let mut case = TestCase::new(indoc! {"
 			type core = i32;
-			package \"core\" as kernel;
+			use package(\"core\") as kernel;
 			type Primitive = kernel::i32;
 		"});
 		case.diagnostics().assert_none();
@@ -1688,7 +1688,7 @@ mod tests {
 				(
 					"/app/main.wx",
 					r#"
-					package "mid" as mid;
+					use package("mid") as mid;
 					use mid::*;
 					use mid::inn::E;
 					use mid::leaf as reexported;
@@ -1701,7 +1701,7 @@ mod tests {
 				(
 					"/mid/main.wx",
 					r#"
-					pub package "leaf" as inn;
+					pub use package("leaf") as inn;
 					pub use inn::leaf;
 					"#,
 				),
@@ -1737,9 +1737,15 @@ mod tests {
 			instances
 				.iter()
 				.map(|&idx| {
-					let loc = case.decls.namespaces.package_instances()
-						[usize::from(idx)]
-					.loc;
+					let loc = case
+						.decls
+						.namespaces
+						.keys()
+						.find(|&loc| {
+							case.decls.namespaces.kind(loc)
+								== DeclKind::PackageInstance(idx)
+						})
+						.unwrap();
 					case.strings
 						.resolve(case.decls.item(loc).name.inner)
 						.unwrap()

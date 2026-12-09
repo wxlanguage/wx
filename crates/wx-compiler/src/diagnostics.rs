@@ -111,7 +111,6 @@ define_diagnostic_codes! {
 		StructFieldsNeedParentheses => "E1014",
 		MissingPackageAlias => "E1015",
 		LabelOnIf => "E1016",
-		PackageMemberHasBody => "E1017",
 		BlockLikeOperand => "E1018",
 		ChainedAssignment => "E1019",
 		RestInEnumBody => "E1020",

@@ -579,7 +579,7 @@ pub(crate) mod tests {
 			("app/wx.json", APP),
 			(
 				"app/main.wx",
-				"mod shapes {\n    pub package \"geometry\" as geo;\n}\nfunc main() {}\n",
+				"mod shapes {\n    pub use package(\"geometry\") as geo;\n}\nfunc main() {}\n",
 			),
 		];
 		files.extend_from_slice(LIB);
@@ -599,7 +599,7 @@ pub(crate) mod tests {
 			("app/wx.json", APP),
 			(
 				"app/main.wx",
-				"package \"geometry\" as a;\npackage \"geometry\" as b;\nfunc main() {}\n",
+				"use package(\"geometry\") as a;\nuse package(\"geometry\") as b;\nfunc main() {}\n",
 			),
 		];
 		files.extend_from_slice(LIB);
@@ -622,7 +622,10 @@ pub(crate) mod tests {
 					"app/wx.json",
 					r#"{ "entry": "main.wx", "dependencies": { "mid": { "type": "local", "path": "../mid" } } }"#,
 				),
-				("app/main.wx", "package \"mid\" as mid;\nfunc main() {}\n"),
+				(
+					"app/main.wx",
+					"use package(\"mid\") as mid;\nfunc main() {}\n",
+				),
 				(
 					"mid/wx.json",
 					r#"{ "entry": "main.wx", "dependencies": { "geometry": { "type": "local", "path": "../lib" } } }"#,
@@ -632,13 +635,13 @@ pub(crate) mod tests {
 			files.extend_from_slice(LIB);
 			Fixture::new(&files)
 		};
-		let public = fixture("pub package \"geometry\" as geo;\n");
+		let public = fixture("pub use package(\"geometry\") as geo;\n");
 		let analysis = public.analysis_of("app");
 		let [area] = analysis.items.named("mid::geo::area") else {
 			panic!("expected one `mid::geo::area`");
 		};
 		assert!(area.public);
-		let private = fixture("package \"geometry\" as geo;\n");
+		let private = fixture("use package(\"geometry\") as geo;\n");
 		let analysis = private.analysis_of("app");
 		let [area] = analysis.items.named("mid::geo::area") else {
 			panic!("expected one `mid::geo::area`");

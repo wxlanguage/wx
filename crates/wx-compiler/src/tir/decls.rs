@@ -94,32 +94,68 @@ impl PackageChainIdx {
 	pub(super) const EMPTY: Self = Self::new(0);
 }
 
+/// What a [`PackageInstanceDecl`] represents: a package's own implicit
+/// `package` self-instance, a resolved dependency key from `wx.json`, or an
+/// unknown key (already reported where scanned).
+#[derive(Clone, Copy)]
+#[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
+pub enum PackageInstanceKind {
+	/// Each package's implicit `package` self-instance (`core` included).
+	SelfPackage(PackageId),
+	/// A resolved `use package("key")...` dependency site.
+	Dependency {
+		key: Spanned<SymbolU32>,
+		package: PackageId,
+	},
+	/// A `use package("key")...` whose key is not declared in `wx.json`.
+	Unknown { key: Spanned<SymbolU32> },
+}
+
 /// One package instance: either the implicit self-instance of a package
-/// (`package` / `core`), or an explicit `package "key" as alias` site.
+/// (`package` / `core`), or an explicit `use package("key")...` site.
 #[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
 pub struct PackageInstanceDecl {
-	/// Its row, in the table of the scope it is written in (or the package's
-	/// root table for a self-package instance).
-	pub loc: ItemLoc,
-	/// The manifest key, decoded; `None` for each package's implicit
-	/// `package` self-instance (`core` included).
-	pub package_name: Option<Spanned<SymbolU32>>,
-	/// The package this instance enters, or `None` when the manifest declares
-	/// no such dependency key (already reported where scanned).
-	pub package: Option<PackageId>,
+	/// The scope where this instance is written (or the package's root scope
+	/// for a self-package instance).
+	pub scope: Scope,
+	pub kind: PackageInstanceKind,
 }
 
 impl PackageInstanceDecl {
 	pub fn is_self_package(&self) -> bool {
-		self.package_name.is_none()
+		matches!(self.kind, PackageInstanceKind::SelfPackage(_))
+	}
+
+	pub fn package(&self) -> Option<PackageId> {
+		match self.kind {
+			PackageInstanceKind::SelfPackage(package)
+			| PackageInstanceKind::Dependency { package, .. } => Some(package),
+			PackageInstanceKind::Unknown { .. } => None,
+		}
+	}
+
+	pub fn key(&self) -> Option<Spanned<SymbolU32>> {
+		match self.kind {
+			PackageInstanceKind::SelfPackage(_) => None,
+			PackageInstanceKind::Dependency { key, .. }
+			| PackageInstanceKind::Unknown { key } => Some(key),
+		}
 	}
 }
 
 #[derive(Clone, Copy)]
 #[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
-pub(super) struct UsePathSegment {
-	pub(super) segment: Spanned<SymbolU32>,
-	pub(super) parent: Option<UsePathIndex>,
+pub(super) enum UsePathSegment {
+	Name {
+		segment: Spanned<SymbolU32>,
+		parent: Option<UsePathIndex>,
+	},
+	/// `package("name")`: a dependency package root in a `use` tree.
+	Package {
+		instance: PackageInstanceIdx,
+		name: SymbolU32,
+		span: TextSpan,
+	},
 }
 
 #[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
@@ -163,6 +199,8 @@ pub enum NameUse {
 	Pattern,
 	/// A type, for example a parameter's annotation or `type Item = X`.
 	Type,
+	/// A generic or package argument: either a type or a constant.
+	TypeArgument,
 	/// A bound (`T: X`, `trait Y: X`) or `<T as X>`: a trait or typeset.
 	Bound,
 	/// The trait in `impl T: X`: a declared trait, never a typeset.
@@ -206,6 +244,15 @@ impl NameUse {
 					| DeclKind::Const(_)
 					| DeclKind::EnumVariant(_)
 			),
+			(NameUse::TypeArgument, role) => {
+				role == Some(TypeRole::Type)
+					|| matches!(
+						kind,
+						DeclKind::Const(_)
+							| DeclKind::PackageConst(_)
+							| DeclKind::EnumVariant(_)
+					)
+			}
 			(_, None) => false,
 			(NameUse::Type, Some(role)) => role == TypeRole::Type,
 			(NameUse::Bound, Some(role)) => {
@@ -233,6 +280,10 @@ impl NameUse {
 				matches!(kind, MemberKind::Constant(_))
 			}
 			NameUse::Type => matches!(kind, MemberKind::AssociatedType(_)),
+			NameUse::TypeArgument => matches!(
+				kind,
+				MemberKind::AssociatedType(_) | MemberKind::Constant(_)
+			),
 			NameUse::Bound
 			| NameUse::Trait
 			| NameUse::Namespace
@@ -497,7 +548,6 @@ impl AttributeTarget {
 			| ast::Item::TraitImpl { .. }
 			| ast::Item::Module { .. }
 			| ast::Item::ModuleDeclaration { .. }
-			| ast::Item::PackageInstance { .. }
 			| ast::Item::Use { .. } => return None,
 		})
 	}
@@ -1068,7 +1118,7 @@ pub(super) enum AstNodeRef {
 	},
 	PackageInstance {
 		instance: PackageInstanceIdx,
-		item: ast::ItemId,
+		tree: ast::UseTreeId,
 	},
 }
 
@@ -1575,12 +1625,13 @@ impl DeclKind {
 				return None;
 			}
 			DeclKind::PackageInstance(index) => {
-				if decls.namespaces.package_instances()[usize::from(index)]
-					.is_self_package()
-				{
-					return None;
-				}
-				index.loc(decls)
+				let decl =
+					&decls.namespaces.package_instances()[usize::from(index)];
+				let key = decl.key()?;
+				return Some(SourceSpan::new(
+					decls.namespaces.file_id(decl.scope.into()),
+					key.span,
+				));
 			}
 			DeclKind::Enum(index) => index.loc(decls),
 			DeclKind::EnumVariant(index) | DeclKind::Const(index) => {
@@ -1915,7 +1966,7 @@ impl NamespaceDeclarations<'_> {
 			DeclKind::Import(id) => self.imports[usize::from(id)].scope.into(),
 			DeclKind::PackageInstance(id) => namespaces
 				.package_scope(
-					namespaces.package_instances[usize::from(id)].package?,
+					namespaces.package_instances[usize::from(id)].package()?,
 				)
 				.into(),
 			_ => return None,
@@ -2350,7 +2401,7 @@ impl Namespaces {
 		data
 	}
 
-	pub(super) fn file_id(&self, namespace: Namespace) -> FileId {
+	pub fn file_id(&self, namespace: Namespace) -> FileId {
 		self.symbols(namespace).file_id
 	}
 
@@ -2383,18 +2434,24 @@ impl Namespaces {
 		PackageInstanceIdx::new(package.as_usize() as u32)
 	}
 
-	/// The rows of the explicit package instances that instantiate `package`,
-	/// in any package and scope, in the order they were scanned: what
+	/// The rows of the named package instances (`use package("…") as alias`)
+	/// that instantiate `package`, in any package and scope: what
 	/// `Declarations::entered_by` maps back to `package`.
 	pub fn instances_of(
 		&self,
 		package: PackageId,
 	) -> impl Iterator<Item = ItemLoc> + '_ {
-		(self.package_instances.iter())
-			.filter(move |instance| {
-				!instance.is_self_package() && instance.package == Some(package)
-			})
-			.map(|instance| instance.loc)
+		self.keys().filter(move |&loc| {
+			matches!(
+				self.kind(loc),
+				DeclKind::PackageInstance(index)
+					if matches!(
+						self.package_instances[usize::from(index)].kind,
+						PackageInstanceKind::Dependency { package: pkg, .. }
+							if pkg == package
+					)
+			)
+		})
 	}
 
 	/// Whether `scope` is `ancestor` itself, or nested inside it.
@@ -3019,12 +3076,6 @@ declared! {
 	PackageParamIdx => package_params,
 }
 
-impl Declared for PackageInstanceIdx {
-	fn loc(self, decls: &Declarations) -> ItemLoc {
-		decls.namespaces.package_instances()[usize::from(self)].loc
-	}
-}
-
 impl Declared for BodyOwner {
 	fn loc(self, decls: &Declarations) -> ItemLoc {
 		match self {
@@ -3321,11 +3372,6 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				u32::try_from(namespaces.package_instances.len()).unwrap(),
 			);
 			debug_assert_eq!(usize::from(self_instance), package.id.as_usize());
-			namespaces.package_instances.push(PackageInstanceDecl {
-				loc: root,
-				package_name: None,
-				package: Some(package.id),
-			});
 			let mut symbols = SymbolTable::new(
 				package.modules[package.root.as_usize()].file_id,
 			);
@@ -3350,6 +3396,10 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					glob_imports: Vec::new(),
 				},
 			);
+			namespaces.package_instances.push(PackageInstanceDecl {
+				scope,
+				kind: PackageInstanceKind::SelfPackage(package.id),
+			});
 			namespaces.packages.push(scope);
 		}
 
@@ -3406,14 +3456,14 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 		// A package instance's key names the package it instantiates, as
 		// `package::` names a package's own: by its row.
 		for instance in &builder.namespaces.package_instances {
-			let (Some(package), Some(package_name)) =
-				(instance.package, instance.package_name)
+			let PackageInstanceKind::Dependency { key, package } =
+				instance.kind
 			else {
 				continue;
 			};
-			let file = builder.namespaces.file_id(instance.loc.namespace);
+			let file = builder.namespaces.file_id(instance.scope.into());
 			resolutions.record(
-				Site::Label(SourceSpan::new(file, package_name.span)),
+				Site::Label(SourceSpan::new(file, key.span)),
 				Reference::Item {
 					item: ItemLoc::new(
 						builder.namespaces.package_scope(package).into(),
@@ -4203,34 +4253,27 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 		});
 	}
 
-	/// Records a package instance, `package "key" as alias;`, and binds `alias` in its scope
-	/// to the package the manifest declares under `key`. The binding is as
-	/// visible as the item: private to the scope and everything inside it,
-	/// or public with `pub`, which lets a downstream package name the
-	/// dependency through this one.
-	fn scan_package_instance(
+	/// Decodes a quoted manifest key and looks it up in the enclosing
+	/// package's declared dependencies, reporting `UnknownPackage` if absent.
+	/// Returns `None` if the string literal itself failed to decode.
+	fn resolve_package_key(
 		&mut self,
 		file_id: FileId,
 		namespace: Scope,
-		item: ast::ItemId,
-		pub_at: Option<TextOffset>,
 		package: TextSpan,
-		alias: Spanned<SymbolU32>,
-	) {
+	) -> Option<(Spanned<SymbolU32>, Option<PackageId>)> {
 		// A key that cannot be decoded was reported by `intern_string`.
-		let Ok(key) = self.intern_string(file_id, package) else {
-			return;
-		};
+		let key = self.intern_string(file_id, package).ok()?;
 		let package_name = Spanned {
 			inner: key,
 			span: package,
 		};
 		let owner = self.namespaces.scope(namespace).package_id;
-		let package = self.packages[owner.as_usize()]
+		let package_id = self.packages[owner.as_usize()]
 			.dependencies
 			.get(&package_name.inner)
 			.copied();
-		if package.is_none() {
+		if package_id.is_none() {
 			self.diagnostics.push(
 				Diagnostic::error()
 					.with_code(DiagnosticCode::UnknownPackage.code())
@@ -4245,45 +4288,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					),
 			);
 		}
-		// The alias of a malformed item was already reported by the parser.
-		if alias.inner == Keyword::Error.symbol() {
-			return;
-		}
-
-		let index = PackageInstanceIdx::new(
-			u32::try_from(self.namespaces.package_instances.len()).unwrap(),
-		);
-		let visibility = Visibility::from(pub_at);
-		let loc = self.push_decl(
-			Namespace::from(namespace),
-			ItemDecl::new(DeclKind::PackageInstance(index), alias, visibility),
-		);
-		self.namespaces.package_instances.push(PackageInstanceDecl {
-			loc,
-			package_name: Some(package_name),
-			package,
-		});
-		// An unknown key's instance has its row, but the alias binds no
-		// declaration, so a path through it ends silently.
-		let binding = if package.is_some() {
-			Binding::definition(loc, visibility)
-		} else {
-			Binding::poisoned(visibility)
-		};
-		self.insert_binding(
-			Namespace::from(namespace),
-			alias.inner,
-			binding,
-			alias.span,
-		);
-		self.ast_nodes.push(AstEntry {
-			file_id,
-			namespace,
-			node: AstNodeRef::PackageInstance {
-				instance: index,
-				item,
-			},
-		});
+		Some((package_name, package_id))
 	}
 
 	/// Pushes a module, its row in `parent`'s table and its scope, which
@@ -5594,11 +5599,6 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 			ast::Item::Use { tree } => {
 				self.scan_use_tree(file_id, namespace, *tree, None, pub_at);
 			}
-			ast::Item::PackageInstance { package, alias, .. } => {
-				self.scan_package_instance(
-					file_id, namespace, id, pub_at, *package, *alias,
-				);
-			}
 			ast::Item::Export { entry } => {
 				if let Some(pub_at) = pub_at {
 					self.diagnostics
@@ -5935,6 +5935,14 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 		pub_at: Option<TextOffset>,
 	) {
 		let ast = self.ast(file_id);
+		if let ast::UseTree::Package { package, rest, .. } = ast.use_tree(tree)
+		{
+			let span = ast.use_tree_span(tree);
+			self.scan_use_package(
+				file_id, namespace, tree, span, package, rest, pub_at,
+			);
+			return;
+		}
 		self.scan_use_node(
 			file_id,
 			namespace,
@@ -5945,6 +5953,135 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 			parent_segment,
 			pub_at,
 		);
+	}
+
+	fn scan_use_package(
+		&mut self,
+		file_id: FileId,
+		namespace: Scope,
+		tree: ast::UseTreeId,
+		span: TextSpan,
+		package: TextSpan,
+		rest: ast::UsePackageRest,
+		pub_at: Option<TextOffset>,
+	) {
+		let Some((package_name, package_id)) =
+			self.resolve_package_key(file_id, namespace, package)
+		else {
+			return;
+		};
+		let kind = match package_id {
+			Some(package) => PackageInstanceKind::Dependency {
+				key: package_name,
+				package,
+			},
+			None => PackageInstanceKind::Unknown { key: package_name },
+		};
+		match rest {
+			ast::UsePackageRest::Alias(alias) => {
+				if alias.inner == Keyword::Error.symbol() {
+					return;
+				}
+				let index = PackageInstanceIdx::new(
+					u32::try_from(self.namespaces.package_instances.len())
+						.unwrap(),
+				);
+				let visibility = Visibility::from(pub_at);
+				let loc = self.push_decl(
+					Namespace::from(namespace),
+					ItemDecl::new(
+						DeclKind::PackageInstance(index),
+						alias,
+						visibility,
+					),
+				);
+				self.namespaces.package_instances.push(PackageInstanceDecl {
+					scope: namespace,
+					kind,
+				});
+				let binding = if package_id.is_some() {
+					Binding::definition(loc, visibility)
+				} else {
+					Binding::poisoned(visibility)
+				};
+				self.insert_binding(
+					Namespace::from(namespace),
+					alias.inner,
+					binding,
+					alias.span,
+				);
+				self.ast_nodes.push(AstEntry {
+					file_id,
+					namespace,
+					node: AstNodeRef::PackageInstance {
+						instance: index,
+						tree,
+					},
+				});
+			}
+			ast::UsePackageRest::Path(_)
+			| ast::UsePackageRest::Group { .. }
+			| ast::UsePackageRest::Glob => {
+				let index = PackageInstanceIdx::new(
+					u32::try_from(self.namespaces.package_instances.len())
+						.unwrap(),
+				);
+				self.namespaces.package_instances.push(PackageInstanceDecl {
+					scope: namespace,
+					kind,
+				});
+				self.ast_nodes.push(AstEntry {
+					file_id,
+					namespace,
+					node: AstNodeRef::PackageInstance {
+						instance: index,
+						tree,
+					},
+				});
+				let pkg_path = self.push_use_path(UsePathSegment::Package {
+					instance: index,
+					name: package_name.inner,
+					span: package,
+				});
+				match rest {
+					ast::UsePackageRest::Path(child) => {
+						self.scan_use_tree(
+							file_id,
+							namespace,
+							child,
+							Some(pkg_path),
+							pub_at,
+						);
+					}
+					ast::UsePackageRest::Group { branches, .. } => {
+						for branch in self.ast(file_id).spanned(branches) {
+							self.scan_use_node(
+								file_id,
+								namespace,
+								branch,
+								Some(pkg_path),
+								pub_at,
+							);
+						}
+					}
+					ast::UsePackageRest::Glob => {
+						let item_index = self.push_use_item(UseItemDecl {
+							kind: UseItemKind::Glob {
+								path: pkg_path,
+								span,
+							},
+							namespace,
+							pub_at,
+						});
+						self.pending_glob_targets
+							.entry(namespace)
+							.or_default()
+							.push(item_index);
+					}
+					ast::UsePackageRest::Alias(_) => unreachable!(),
+				}
+			}
+		}
 	}
 
 	fn scan_use_node(
@@ -5973,7 +6110,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					.push(item_index);
 			}
 			ast::UseTree::Glob { segment } => {
-				let path = self.push_use_path(UsePathSegment {
+				let path = self.push_use_path(UsePathSegment::Name {
 					segment: *segment,
 					parent: parent_segment,
 				});
@@ -5991,7 +6128,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					.push(item_index);
 			}
 			ast::UseTree::Path { segment, rest } => {
-				let path = self.push_use_path(UsePathSegment {
+				let path = self.push_use_path(UsePathSegment::Name {
 					segment: *segment,
 					parent: parent_segment,
 				});
@@ -6006,7 +6143,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 			ast::UseTree::Group {
 				segment, branches, ..
 			} => {
-				let path = self.push_use_path(UsePathSegment {
+				let path = self.push_use_path(UsePathSegment::Name {
 					segment: *segment,
 					parent: parent_segment,
 				});
@@ -6019,6 +6156,9 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 						pub_at,
 					);
 				}
+			}
+			ast::UseTree::Package { .. } => {
+				unreachable!("package(...) only appears at the root of a use")
 			}
 		}
 	}
@@ -7238,11 +7378,10 @@ mod tests {
 			let kind = DeclKind::Import(ImportIdx::new(index as u32));
 			check(decl.loc, kind);
 		}
-		for (index, decl) in namespaces.package_instances().iter().enumerate() {
-			let kind = DeclKind::PackageInstance(PackageInstanceIdx::new(
-				index as u32,
-			));
-			check(decl.loc, kind);
+		for loc in namespaces.keys() {
+			if let DeclKind::PackageInstance(_) = namespaces.kind(loc) {
+				rows += 1;
+			}
 		}
 		assert_eq!(namespaces.keys().count(), rows);
 		for package in &namespaces.packages {
@@ -8541,7 +8680,7 @@ mod tests {
 		assert!(diagnostics.is_empty(), "{diagnostics:?}");
 	}
 
-	// ── package instances (`package "key" as alias;`) ─────────────────────────
+	// ── package instances (`use package("key") as alias;`) ─────────────────────────
 
 	/// A real project on virtual files: `/app` is the root, and every
 	/// `wx.json` is read, so a package instance looks its key up in an actual
@@ -8576,7 +8715,7 @@ mod tests {
 	fn a_package_instance_binds_its_alias_to_the_declared_package() {
 		let mut case = manifest_case(&[
 			("/app/wx.json", APP_WITH_MATH),
-			("/app/main.wx", r#"package "math" as m;"#),
+			("/app/main.wx", r#"use package("math") as m;"#),
 			("/math/wx.json", MATH_MANIFEST),
 			("/math/main.wx", MATH_SOURCE),
 		]);
@@ -8586,19 +8725,25 @@ mod tests {
 		assert_eq!(sites.len(), 1);
 		let item = sites[0];
 		assert_eq!(
-			item.package_name
+			item.key()
 				.map(|name| case.strings.resolve(name.inner).unwrap()),
 			Some("math")
 		);
+		let loc = case
+			.decls
+			.namespaces
+			.instances_of(item.package().unwrap())
+			.next()
+			.unwrap();
 		assert_eq!(
-			case.strings.resolve(case.decls.item(item.loc).name.inner),
+			case.strings.resolve(case.decls.item(loc).name.inner),
 			Some("m")
 		);
 		// The key names the package, by its row.
-		let package = item.package.unwrap();
+		let package = item.package().unwrap();
 		let key = SourceSpan::new(
-			case.decls.file_id(item.loc),
-			item.package_name.unwrap().span,
+			case.decls.namespaces.file_id(item.scope.into()),
+			item.key().unwrap().span,
 		);
 		assert!(
 			case.resolutions.get(Site::Label(key))
@@ -8630,7 +8775,7 @@ mod tests {
 		] {
 			let quoted = serde_json::to_string(key).unwrap();
 			let manifest = APP_WITH_MATH.replace("\"math\"", &quoted);
-			let source = format!("package {quoted} as math;");
+			let source = format!("use package({quoted}) as math;");
 			let mut case = manifest_case(&[
 				("/app/wx.json", &manifest),
 				("/app/main.wx", &source),
@@ -8640,8 +8785,7 @@ mod tests {
 			case.diagnostics().assert_none();
 			let item = case.decls.namespaces.package_sites().next().unwrap();
 			assert_eq!(
-				item.package_name
-					.and_then(|name| case.strings.resolve(name.inner)),
+				item.key().and_then(|name| case.strings.resolve(name.inner)),
 				Some(key)
 			);
 			assert!(matches!(
@@ -8659,7 +8803,7 @@ mod tests {
 			("/app/wx.json", APP_WITH_MATH),
 			(
 				"/app/main.wx",
-				r#"package "math" as math; pub package "math" as math2;"#,
+				r#"use package("math") as math; pub use package("math") as math2;"#,
 			),
 			("/math/wx.json", MATH_MANIFEST),
 			("/math/main.wx", MATH_SOURCE),
@@ -8668,7 +8812,7 @@ mod tests {
 
 		let items: Vec<_> = case.decls.namespaces.package_sites().collect();
 		assert_eq!(items.len(), 2);
-		assert_eq!(items[0].package, items[1].package);
+		assert_eq!(items[0].package(), items[1].package());
 		for path in ["math::add", "math2::add"] {
 			assert!(matches!(
 				case.resolve(path).expect_success(),
@@ -8703,7 +8847,7 @@ mod tests {
 			("/app/wx.json", APP_WITH_MATH),
 			(
 				"/app/main.wx",
-				r#"mod outer { pub mod inner { pub package "math" as m; } }"#,
+				r#"mod outer { pub mod inner { pub use package("math") as m; } }"#,
 			),
 			("/math/wx.json", MATH_MANIFEST),
 			("/math/main.wx", MATH_SOURCE),
@@ -8723,7 +8867,10 @@ mod tests {
 	fn a_private_package_instance_is_not_visible_outside_its_module() {
 		let mut case = manifest_case(&[
 			("/app/wx.json", APP_WITH_MATH),
-			("/app/main.wx", r#"pub mod inner { package "math" as m; }"#),
+			(
+				"/app/main.wx",
+				r#"pub mod inner { use package("math") as m; }"#,
+			),
 			("/math/wx.json", MATH_MANIFEST),
 			("/math/main.wx", MATH_SOURCE),
 		]);
@@ -8742,10 +8889,10 @@ mod tests {
 			("/app/wx.json", APP_WITH_MATH),
 			(
 				"/app/main.wx",
-				r#"package "math" as m;
+				r#"use package("math") as m;
 mod inner {
-    package "math" as n;
-    package "missing" as x;
+    use package("math") as n;
+    use package("missing") as x;
 }"#,
 			),
 			("/math/wx.json", MATH_MANIFEST),
@@ -8759,7 +8906,7 @@ mod inner {
 			.package_sites()
 			.next()
 			.unwrap()
-			.package
+			.package()
 			.unwrap();
 		let aliases: Vec<_> = (case.decls.namespaces.instances_of(math))
 			.map(|loc| case.strings.resolve(case.decls.item(loc).name.inner))
@@ -8782,7 +8929,7 @@ mod inner {
 		let files = |mid_source: &'static str| {
 			vec![
 				("/app/wx.json", app),
-				("/app/main.wx", r#"package "mid" as mid;"#),
+				("/app/main.wx", r#"use package("mid") as mid;"#),
 				("/mid/wx.json", mid),
 				("/mid/main.wx", mid_source),
 				("/math/wx.json", MATH_MANIFEST),
@@ -8791,14 +8938,15 @@ mod inner {
 		};
 
 		let mut public =
-			manifest_case(&files(r#"pub package "math" as math;"#));
+			manifest_case(&files(r#"pub use package("math") as math;"#));
 		public.diagnostics().assert_none();
 		assert!(matches!(
 			public.resolve("mid::math::add").expect_success(),
 			DeclKind::Function(_)
 		));
 
-		let mut private = manifest_case(&files(r#"package "math" as math;"#));
+		let mut private =
+			manifest_case(&files(r#"use package("math") as math;"#));
 		private.diagnostics().assert_none();
 		private
 			.resolve("mid::math::add")
@@ -8810,7 +8958,7 @@ mod inner {
 	fn a_package_instance_naming_an_undeclared_dependency_is_an_error() {
 		let mut case = manifest_case(&[
 			("/app/wx.json", APP_WITH_MATH),
-			("/app/main.wx", r#"package "nope" as nope;"#),
+			("/app/main.wx", r#"use package("nope") as nope;"#),
 			("/math/wx.json", MATH_MANIFEST),
 			("/math/main.wx", MATH_SOURCE),
 		]);
@@ -8818,11 +8966,11 @@ mod inner {
 		case.diagnostics()
 			.assert_error(DiagnosticCode::UnknownPackage);
 		let item = case.decls.namespaces.package_sites().next().unwrap();
-		assert!(item.package.is_none());
+		assert!(item.package().is_none());
 		// Nor does the key name anything.
 		let key = SourceSpan::new(
-			case.decls.file_id(item.loc),
-			item.package_name.unwrap().span,
+			case.decls.namespaces.file_id(item.scope.into()),
+			item.key().unwrap().span,
 		);
 		assert!(case.resolutions.get(Site::Label(key)).is_none());
 
@@ -8838,8 +8986,8 @@ mod inner {
 	fn a_package_alias_colliding_with_another_name_is_a_duplicate() {
 		// Whichever is written first, the diagnostic points at both sites.
 		for source in [
-			r#"package "math" as m; struct m();"#,
-			r#"struct m(); package "math" as m;"#,
+			r#"use package("math") as m; struct m();"#,
+			r#"struct m(); use package("math") as m;"#,
 		] {
 			let case = manifest_case(&[
 				("/app/wx.json", APP_WITH_MATH),
@@ -8851,7 +8999,13 @@ mod inner {
 			case.diagnostics()
 				.assert_error(DiagnosticCode::DuplicateDefinition);
 			let site = case.decls.namespaces.package_sites().next().unwrap();
-			let alias = case.decls.item(site.loc).name.span;
+			let loc = case
+				.decls
+				.namespaces
+				.instances_of(site.package().unwrap())
+				.next()
+				.unwrap();
+			let alias = case.decls.item(loc).name.span;
 			let ranges: Vec<_> = case.diagnostics[0]
 				.labels
 				.iter()
@@ -8872,7 +9026,7 @@ mod inner {
 	fn a_package_alias_is_a_definition_a_use_can_lead_through() {
 		let mut case = manifest_case(&[
 			("/app/wx.json", APP_WITH_MATH),
-			("/app/main.wx", r#"package "math" as m; use m::add;"#),
+			("/app/main.wx", r#"use package("math") as m; use m::add;"#),
 			("/math/wx.json", MATH_MANIFEST),
 			("/math/main.wx", MATH_SOURCE),
 		]);
@@ -8883,17 +9037,14 @@ mod inner {
 		else {
 			panic!("expected a package instance");
 		};
-		let item =
-			&case.decls.namespaces.package_instances()[usize::from(index)];
 		let declared = DeclKind::PackageInstance(index)
 			.declared_at(&case.decls)
 			.unwrap();
-		assert_eq!(declared, case.decls.declaration_span(item.loc));
 		assert_eq!(
 			declared
 				.span
-				.extract_str(r#"package "math" as m; use m::add;"#),
-			"m"
+				.extract_str(r#"use package("math") as m; use m::add;"#),
+			"\"math\""
 		);
 
 		assert!(matches!(
@@ -8925,8 +9076,8 @@ mod inner {
 			(
 				"/app/main.wx",
 				r#"
-				package "math" as a;
-				package "math" as b;
+				use package("math") as a;
+				use package("math") as b;
 				use a::*;
 				use b::*;
 				"#,
@@ -8945,7 +9096,7 @@ mod inner {
 			(
 				"/app/main.wx",
 				r#"
-				package "math" as a;
+				use package("math") as a;
 				mod left { pub use package::a::*; }
 				mod right { pub use package::a::*; }
 				mod user {
@@ -8974,7 +9125,7 @@ mod inner {
 			(
 				"/app/main.wx",
 				r#"
-				package "mid" as mid;
+				use package("mid") as mid;
 				use mid::*;
 				mod split {
 					use package::mid::sub1::*;
@@ -8989,8 +9140,8 @@ mod inner {
 			(
 				"/mid/main.wx",
 				r#"
-				pub package "math" as m1;
-				pub package "math" as m2;
+				pub use package("math") as m1;
+				pub use package("math") as m2;
 				pub mod sub1 { pub use package::m1::*; }
 				pub mod sub2 { pub use package::m2::*; }
 				pub use sub1::*;
@@ -9012,29 +9163,25 @@ mod inner {
 				"expected `add` to resolve through `mid::*` -> `sub1::*` -> `m1::*`"
 			);
 		};
-		let sites: Vec<_> = case
-			.decls
-			.namespaces
-			.package_sites()
-			.map(|site| {
-				(
-					case.strings
-						.resolve(case.decls.item(site.loc).name.inner)
-						.unwrap(),
-					site.loc,
-				)
-			})
-			.collect();
+		let loc_of = |target: PackageInstanceIdx| {
+			case.decls
+				.namespaces
+				.keys()
+				.find(|&loc| {
+					case.decls.namespaces.kind(loc)
+						== DeclKind::PackageInstance(target)
+				})
+				.unwrap()
+		};
 		let chain_names: Vec<_> = case
 			.decls
 			.namespaces
 			.package_chain(chain)
 			.iter()
 			.map(|&idx| {
-				let loc = case.decls.namespaces.package_instances()
-					[usize::from(idx)]
-				.loc;
-				sites.iter().find(|&&(_, s)| s == loc).unwrap().0
+				case.strings
+					.resolve(case.decls.item(loc_of(idx)).name.inner)
+					.unwrap()
 			})
 			.collect();
 		assert_eq!(chain_names, ["mid", "m1"]);

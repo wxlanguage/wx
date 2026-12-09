@@ -749,13 +749,16 @@ impl<'r> ImportResolver<'r> {
 				// keyed by `UsePathIndex`, which a segment can share across
 				// several items (`use a::{b, c};`), so there's no single
 				// `resolve_stack` frame to build a full-chain report from.
-				let segment = self.use_paths[usize::from(path)];
+				let span = match self.use_paths[usize::from(path)] {
+					UsePathSegment::Name { segment, .. } => segment.span,
+					UsePathSegment::Package { span, .. } => span,
+				};
 				let file_id = self.namespaces.file_id(origin.into());
 				let diagnostic = Diagnostic::error()
 					.with_code(DiagnosticCode::CyclicImport.code())
 					.with_message("cyclic import")
 					.with_label(
-						SourceSpan::new(file_id, segment.segment.span)
+						SourceSpan::new(file_id, span)
 							.primary_label()
 							.with_message(
 								"import resolution cycles back to itself here",
@@ -781,20 +784,35 @@ impl<'r> ImportResolver<'r> {
 		path: UsePathIndex,
 		current_item: UseItemIndex,
 	) -> Result<(Namespace, PackageChainIdx), ()> {
-		let segment = self.use_paths[usize::from(path)];
-		match segment.parent {
-			None => self.binding_to_import_scope(
-				None,
-				PackageChainIdx::EMPTY,
-				origin,
-				path,
-				current_item,
-			),
+		match self.use_paths[usize::from(path)] {
+			UsePathSegment::Package { instance, .. } => {
+				let decl =
+					&self.namespaces.package_instances()[usize::from(instance)];
+				let Some(pkg) = decl.package() else {
+					return Err(());
+				};
+				let ns = self.namespaces.package_scope(pkg).into();
+				let chain = self
+					.namespaces
+					.append_package_chain(PackageChainIdx::EMPTY, instance);
+				Ok((ns, chain))
+			}
+			UsePathSegment::Name { parent: None, .. } => self
+				.binding_to_import_scope(
+					None,
+					PackageChainIdx::EMPTY,
+					origin,
+					path,
+					current_item,
+				),
 			// Every segment after the first looks its own name up inside
 			// the namespace the previous segment resolved to; only the
 			// first is looked up unqualified (the `None` branch above),
 			// since there's no prior scope yet to look inside of.
-			Some(parent) => {
+			UsePathSegment::Name {
+				parent: Some(parent),
+				..
+			} => {
 				let (parent_scope, parent_chain) =
 					self.ensure_import_path(origin, parent, current_item)?;
 				self.binding_to_import_scope(
@@ -827,12 +845,16 @@ impl<'r> ImportResolver<'r> {
 		path: UsePathIndex,
 		current_item: UseItemIndex,
 	) -> Result<(Namespace, PackageChainIdx), ()> {
-		let segment = self.use_paths[usize::from(path)];
-		let name = segment.segment.inner;
+		let UsePathSegment::Name { segment, parent } =
+			self.use_paths[usize::from(path)]
+		else {
+			unreachable!("package root is resolved in compute_import_path")
+		};
+		let name = segment.inner;
 
 		let source_span = SourceSpan::new(
 			self.namespaces.file_id(accessor.into()),
-			segment.segment.span,
+			segment.span,
 		);
 
 		let (target, reachable, lookup_chain) =
@@ -840,7 +862,7 @@ impl<'r> ImportResolver<'r> {
 				BindingLookup::NotFound { reason } => {
 					self.unresolved_imports.push(UnresolvedImport {
 						accessor,
-						prefix: segment.parent,
+						prefix: parent,
 						name,
 						span: source_span,
 						reason,
@@ -866,7 +888,7 @@ impl<'r> ImportResolver<'r> {
 					let diagnostic = report_ambiguous_identifier(
 						self.namespaces,
 						self.strings,
-						segment.segment.inner,
+						segment.inner,
 						source_span,
 						&mut candidates,
 					);
@@ -883,7 +905,7 @@ impl<'r> ImportResolver<'r> {
 			let diagnostic = report_private_identifier(
 				self.namespaces,
 				self.strings,
-				segment.segment.inner,
+				segment.inner,
 				source_span,
 				target.loc(),
 			);
@@ -910,7 +932,7 @@ impl<'r> ImportResolver<'r> {
 				let diagnostic = report_cannot_use_as_namespace(
 					self.namespaces,
 					self.strings,
-					segment.segment.inner,
+					segment.inner,
 					source_span,
 					loc,
 				);
@@ -1114,12 +1136,21 @@ fn written_use_path(
 	use_paths: &[UsePathSegment],
 	path: UsePathIndex,
 ) -> String {
-	let mut segments = Vec::new();
+	let mut segments: Vec<String> = Vec::new();
 	let mut current = Some(path);
 	while let Some(index) = current {
-		let segment = use_paths[usize::from(index)];
-		segments.push(strings.resolve(segment.segment.inner).unwrap());
-		current = segment.parent;
+		match use_paths[usize::from(index)] {
+			UsePathSegment::Name { segment, parent } => {
+				segments
+					.push(strings.resolve(segment.inner).unwrap().to_owned());
+				current = parent;
+			}
+			UsePathSegment::Package { name, .. } => {
+				let name = strings.resolve(name).unwrap();
+				segments.push(format!("package(\"{name}\")"));
+				current = None;
+			}
+		}
 	}
 	segments.reverse();
 	segments.join("::")

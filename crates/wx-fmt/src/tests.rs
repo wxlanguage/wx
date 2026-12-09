@@ -168,7 +168,7 @@ fn test_format_crate_contract_items() {
         package const LIMIT: Word;
         #[intrinsic]
         pub func choose<T>(value: T) -> T;
-        package \"math\" as math;
+        use package(\"math\") as math;
     "};
 	let case = TestCase::new(source);
 	assert!(case.diagnostics.is_empty());
@@ -4227,8 +4227,8 @@ fn test_format_current_syntax_forms() {
 	let source = indoc! {"
         memory heap: Memory32;
 
-        package \"math\" as math;
-        pub package \"math\" as math2;
+        use package(\"math\") as math;
+        pub use package(\"math\") as math2;
 
         export main;
 
@@ -4268,8 +4268,8 @@ fn test_format_current_syntax_forms() {
 		indoc! {"
             memory heap: Memory32;
 
-            package \"math\" as math;
-            pub package \"math\" as math2;
+            use package(\"math\") as math;
+            pub use package(\"math\") as math2;
 
             export main;
 
@@ -5338,35 +5338,27 @@ fn formats_package_instance_with_named_generic_args() {
 	assert_eq!(
 		checked_format(
 			indoc! {"
-				package \"dep\" as dep;
-				package \"alloc\" as alloc { M = heap, const CAP = 64 }
-				pub package \"empty\" as empty {}
+				use package(\"dep\") as dep;
+				use package(\"alloc\")::<M = heap, CAP = 64> as alloc;
+				pub use package(\"empty\")::<> as empty;
 			"},
 			80,
 			4,
 		),
 		indoc! {"
-			package \"dep\" as dep;
-
-			package \"alloc\" as alloc { M = heap, const CAP = 64 }
-
-			pub package \"empty\" as empty {}
+			use package(\"dep\") as dep;
+			use package(\"alloc\")::<M = heap, CAP = 64> as alloc;
+			pub use package(\"empty\")::<> as empty;
 		"},
 	);
 
 	assert_eq!(
 		checked_format(
-			"package \"alloc\" as alloc { M = heap, const CAP = 64, const MAX = LIMIT }",
-			40,
+			"use package(\"alloc\")::<M = heap, CAP = 64, MAX = LIMIT> as alloc;",
+			80,
 			4,
 		),
-		indoc! {"
-			package \"alloc\" as alloc {
-			    M = heap,
-			    const CAP = 64,
-			    const MAX = LIMIT,
-			}
-		"},
+		"use package(\"alloc\")::<M = heap, CAP = 64, MAX = LIMIT> as alloc;\n",
 	);
 
 	assert_eq!(
@@ -5376,5 +5368,28 @@ fn formats_package_instance_with_named_generic_args() {
 			4,
 		),
 		"func f<M: Memory::{ Size: UnsignedInt = u32, const ALIGN: u32 = 8 }>() {}\n",
+	);
+
+	assert_eq!(
+		checked_format(
+			indoc! {"
+				use package(\"math\") as math;
+				pub use package(\"math\")::add;
+				use package(\"math\")::{add, sub as minus};
+				use package(\"math\")::*;
+				pub package type T: StackValue = u32;
+				package const CAP: u32 = 64;
+			"},
+			80,
+			4,
+		),
+		indoc! {"
+			use package(\"math\") as math;
+			pub use package(\"math\")::add;
+			use package(\"math\")::{add, sub as minus};
+			use package(\"math\")::*;
+			pub package type T: StackValue = u32;
+			package const CAP: u32 = 64;
+		"},
 	);
 }

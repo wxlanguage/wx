@@ -1,7 +1,7 @@
 # Named type application and packages as types
 
-Status as of 2026-12-09: steps 0 to 2 are implemented; steps 3 to 5 are
-open. Each step below can be done and committed on its own.
+Status as of 2026-12-09: steps 0 to 5 are implemented. Each step below
+can be done and committed on its own.
 
 ## The design
 
@@ -20,14 +20,16 @@ generic trait's parameters and its associated items stay apart:
 `Add<u32>::{ Output = u32 }`, in that order (path, application, member
 group).
 
-A package is a type: `package("name")` is the type of a dependency, by its
-name in `wx.json`.
+A package dependency is reached through `package("name")` at the root of a
+`use` tree, by its name in `wx.json`:
 
 ```wx
-type myrmic = package("myrmic")::<M = heap>;
-type sha256 = package("sha256");
+use package("myrmic")::<M = heap> as myrmic;
+use package("sha256") as sha256;
 
 use myrmic::{Tap, Outlet};
+// or directly:
+use package("myrmic")::<M = heap>::{Tap, Outlet};
 ```
 
 ### Compared with the value side
@@ -114,31 +116,35 @@ entries), and arguments the call's values would give were then dropped,
 so `transmute` calls name only `Into` unless `From` is needed.
 `transmute`'s parameters are `From` and `Into`, to read at the call.
 
-### Step 3: `package("name")` as a type
+### Step 3: `use package("name")` (done)
 
-A type expression naming a dependency's package. `type x =
-package("x");` replaces `package "x" as x;` for packages without
-parameters, and paths through the alias (`x::Item`) reach the package's
-members. The `package "x" as y` item stays until step 4 for parameterized
-packages.
+`package("name")` as the root of a `use` tree (`use package("x") as x;`,
+`use package("x")::Item;`, `use package("x")::{A, B};`,
+`use package("x")::*;`). Replaces `package "x" as x;` for packages without
+parameters; `use` stays in the declaration/import layer without resolving
+type alias bodies, and mirrors `pub use package as core;`. The
+`package "x" as y` item stays until step 4 for parameterized packages.
 
-### Step 4: package parameters by application
+### Step 4: package parameters by application (done)
 
-`package("x")::<M = heap>` replaces `package "x" as x { M = heap }`, and
-the `package "…" as …` item goes away. This depends on the package
-instance work in `notes/package-instance-identity.md` and
-`notes/package-instantiation.md`: applied identity and routes.
+`use package("x")::<M = heap> as x;` (and `::<…>::{…}`) replaces
+`package "x" as x { M = heap }`, and the `package "…" as …` item goes away.
+Application happens at the `package("…")` root so other `use` path segments
+do not take type arguments. Package arguments are explicit (never inferred,
+to avoid silently duplicating stateful Wasm instances).
 
-A package with parameters and no application (`package("m")` alone) is
+A package with parameters and no application (`use package("m") as m;`) is
 an error until parameters can have defaults (see step 5).
 
-### Step 5: package parameter defaults
+### Step 5: package parameter defaults (done)
 
 `package type T = U;` and `package const N: T = v;` parse, keep their
-body, and are reported as not supported yet (`Unsupported`, E2085),
-replacing `PackageMemberHasBody` (E1017). Once supported, a default lets
-the application leave that parameter out, and lets a package whose
-parameters all have defaults be named without an application.
+default, and replace `PackageMemberHasBody` (E1017). A default lets an
+application leave that parameter out, and lets a package whose parameters
+all have defaults be named without `::<…>` (sharing applicative identity
+with an explicit application supplying the same values). Defaults may
+reference sibling package parameters; cyclic defaults are reported as
+`CyclicPackageInstance` (E2125).
 
 ## Related plans
 

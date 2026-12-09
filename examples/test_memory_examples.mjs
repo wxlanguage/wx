@@ -275,8 +275,8 @@ try {
                 },
             }));
             await writeFile(join(bad, "main.wx"), [
-                'package "wasi" as wasi { M = heap }',
-                'package "alloc" as alloc;',
+                'use package("wasi")::<M = heap> as wasi;',
+                'use package("alloc") as alloc;',
                 "use wasi::Fd;",
                 "#[memory_limits{ min_pages: 1 }]",
                 "memory heap: u32;",
@@ -348,9 +348,9 @@ try {
             assert.equal(big.out, lots.map((a, i) => `${i}: ${a}\n`).join(""), "the allocator grows the memory for many arguments");
 
             const numbers = await buildLocal("numbers", [
-                'package "wasi" as wasi { M = heap }',
-                'package "fmt" as fmt;',
-                'package "alloc" as alloc;',
+                'use package("wasi")::<M = heap> as wasi;',
+                'use package("fmt") as fmt;',
+                'use package("alloc") as alloc;',
                 "use wasi::Fd;",
                 "#[memory_limits{ min_pages: 1 }]",
                 "memory heap: u32;",
@@ -389,7 +389,7 @@ try {
         }));
         await writeFile(join(adapter, "main.wx"), [
             "pub package type M: Memory where { Size = u32 };",
-            'package "wasi" as wasi { M = M }',
+            'use package("wasi")::<M = M> as wasi;',
             "pub func stdout() -> wasi::Fd { wasi::Fd::STDOUT }",
             "pub func scratch(iovec: M::*wasi::raw::Iovec, count: M::*u32) -> wasi::IoScratch { wasi::IoScratch::new(iovec, count) }",
             'pub func write(fd: wasi::Fd, scratch: wasi::IoScratch) { fd.write_all(scratch, "nested\\n").or_exit(); }',
@@ -407,9 +407,9 @@ try {
         const source = [
             'import "host" as host { memory heap: u32; }',
             "use host::heap;",
-            'package "wasi" as wasi { M = heap }',
-            'package "wasi" as again { M = heap }',
-            'package "adapter" as adapter { M = heap }',
+            'use package("wasi")::<M = heap> as wasi;',
+            'use package("wasi")::<M = heap> as again;',
+            'use package("adapter")::<M = heap> as adapter;',
             "func main() {",
             "    local fd: again::Fd = adapter::stdout();",
             "    local scratch: again::IoScratch = adapter::scratch(transmute::<u32, heap::*wasi::raw::Iovec>(1024), transmute::<u32, heap::*u32>(1032));",
@@ -449,9 +449,9 @@ try {
             assert.ok(diagnostics.every(d => d.severity !== "bug"), checked.stderr);
         };
         await reject(source + '\nmemory other: u32;\nfunc wrong(scratch: wasi::IoScratch, bytes: other::&[u8]) { _ = wasi::Fd::STDOUT.write(scratch, bytes); }', "E2002");
-        await reject(source + '\nmemory other: u32;\npackage "wasi" as other_wasi { M = other }\nfunc wrong(fd: other_wasi::Fd, scratch: wasi::IoScratch) { adapter::write(fd, scratch); }', "E2002");
-        await reject('package "wasi" as wasi;', "E2093");
-        await reject('memory wide: u64;\npackage "wasi" as wasi { M = wide }', "E2083");
+        await reject(source + '\nmemory other: u32;\nuse package("wasi")::<M = other> as other_wasi;\nfunc wrong(fd: other_wasi::Fd, scratch: wasi::IoScratch) { adapter::write(fd, scratch); }', "E2002");
+        await reject('use package("wasi") as wasi;', "E2093");
+        await reject('memory wide: u64;\nuse package("wasi")::<M = wide> as wasi;', "E2083");
         console.log("PASS wasi instances: imported application memory, equal aliases and forwarded diamond; wrong memory, distinct types, missing argument and memory64 rejected");
     }
 

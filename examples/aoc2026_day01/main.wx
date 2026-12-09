@@ -2,7 +2,7 @@
 //
 // Exports `solve(data)`: parses unsigned container IDs from `data`, finds the
 // three most frequent IDs, and returns their product.
-package "alloc" as alloc;
+use package("alloc") as alloc;
 
 import "host" as host {
     memory input: u32;

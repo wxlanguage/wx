@@ -154,22 +154,38 @@ impl<'a> Printer<'a> {
 				&header,
 				body,
 			),
-			Item::PackageConst { name, ty, .. } => Sexp::head(
+			Item::PackageConst {
+				name, ty, default, ..
+			} => Sexp::head(
 				"package-const",
 				self.visibility(pub_at)
 					.into_iter()
 					.chain([Sexp::atom(self.name(name.inner))])
 					.chain(self.attributes(attributes))
-					.chain([Sexp::head("type", [Sexp::atom(self.ty(ty))])]),
+					.chain([Sexp::head("type", [Sexp::atom(self.ty(ty))])])
+					.chain(default.map(|default| {
+						Sexp::head(
+							"default",
+							[Sexp::atom(self.constant(default))],
+						)
+					})),
 			),
-			Item::PackageType { name, bounds, .. } => Sexp::head(
+			Item::PackageType {
+				name,
+				bounds,
+				default,
+				..
+			} => Sexp::head(
 				"package-type",
 				self.visibility(pub_at)
 					.into_iter()
 					.chain([Sexp::atom(self.name(name.inner))])
 					.chain(self.attributes(attributes))
 					.chain(self.generic_params(generic_params))
-					.chain(self.declared_bounds(bounds)),
+					.chain(self.declared_bounds(bounds))
+					.chain(default.map(|default| {
+						Sexp::head("default", [Sexp::atom(self.ty(default))])
+					})),
 			),
 			Item::Global {
 				mut_at,
@@ -320,28 +336,6 @@ impl<'a> Printer<'a> {
 				self.visibility(pub_at)
 					.into_iter()
 					.chain([Sexp::atom(self.name(name.inner))]),
-			),
-			Item::PackageInstance {
-				package,
-				alias,
-				open_brace,
-				arguments,
-			} => Sexp::head(
-				"package",
-				self.visibility(pub_at)
-					.into_iter()
-					.chain([
-						Sexp::atom(self.text(package)),
-						Sexp::atom(self.name(alias.inner)),
-					])
-					.chain(open_brace.map(|_| {
-						Sexp::head(
-							"args",
-							self.ast.list(arguments).iter().map(|&binding| {
-								Sexp::atom(self.generic_binding(binding))
-							}),
-						)
-					})),
 			),
 			Item::Trait {
 				name,
@@ -611,6 +605,67 @@ impl<'a> Printer<'a> {
 							.map(|branch| self.use_tree(String::new(), branch)),
 					),
 				)
+			}
+			UseTree::Package {
+				package,
+				type_args,
+				rest,
+			} => {
+				prefix.push_str("package(");
+				prefix.push_str(self.text(package));
+				prefix.push(')');
+				if let Some(args) = type_args {
+					let args = self.ast.type_args(args);
+					prefix.push_str("::<");
+					if let Some(labels) = args.labels {
+						let values = self.ast.list(args.values);
+						let entries: Vec<String> = self
+							.ast
+							.list(labels)
+							.iter()
+							.zip(values)
+							.enumerate()
+							.map(|(at, (label, &argument))| {
+								let label = self.name(label.inner);
+								if self.ast.is_shorthand(args, at) {
+									label.to_string()
+								} else {
+									format!(
+										"{label} = {}",
+										self.type_argument(argument)
+									)
+								}
+							})
+							.collect();
+						prefix.push_str(&entries.join(", "));
+					}
+					prefix.push('>');
+				}
+				match rest {
+					UsePackageRest::Alias(alias) => Sexp::head(
+						"as",
+						[
+							Sexp::Atom(prefix),
+							Sexp::atom(self.name(alias.inner)),
+						],
+					),
+					UsePackageRest::Path(rest) => {
+						prefix.push_str("::");
+						self.use_tree(prefix, rest)
+					}
+					UsePackageRest::Group { branches, .. } => Sexp::head(
+						"group",
+						[Sexp::Atom(prefix)].into_iter().chain(
+							self.ast.ids(branches).map(|branch| {
+								self.use_tree(String::new(), branch)
+							}),
+						),
+					),
+					UsePackageRest::Glob => {
+						prefix.push_str("::*");
+						Sexp::Atom(prefix)
+					}
+				}
 			}
 		}
 	}

@@ -76,7 +76,7 @@ The [`wasi`](wasi/main.wx) package declares no memory. Applications instantiate
 it with their own 32-bit memory and export that memory for the Preview 1 host:
 
 ```wx
-package "wasi" as wasi { M = heap }
+use package("wasi")::<M = heap> as wasi;
 
 #[memory_limits{ min_pages: 1 }]
 memory heap: u32;

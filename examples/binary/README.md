@@ -32,7 +32,7 @@ Reads return `Read<M, T>{ status, next, value }`; writes return
 `Write<M>{ status, next }`. Match the status, then keep `next` to advance:
 
 ```wx
-package "binary" as binary;
+use package("binary") as binary;
 
 func first_word<M: Memory>(bytes: M::&[u8]) -> (binary::Status, u32) {
     local read = binary::Reader::new(bytes).read_u32_be();

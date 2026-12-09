@@ -394,7 +394,7 @@ impl Semantics {
 			let decl =
 				&self.decls.namespaces.package_instances()[usize::from(inst)];
 			current_frame = decl
-				.package
+				.package()
 				.map_or(GenericFrameIdx::ROOT, |pkg| self.package_frame(pkg));
 			current_args = next_args;
 		}
@@ -755,6 +755,10 @@ pub struct Semantics {
 	/// Each package's parameter frame (`GenericFrameOwner::Package`), indexed
 	/// by `PackageId`, or `GenericFrameIdx::ROOT` when unparameterized.
 	pub package_frames: Vec<GenericFrameIdx>,
+	/// Resolved default for each `PackageParamIdx` (`None` when the parameter
+	/// has no default, or `Some(TypeIndex)` resolved in the parameter's own
+	/// package frame).
+	pub package_param_defaults: Vec<Option<TypeIndex>>,
 	/// Resolved arguments for each `PackageInstanceIdx`, in the target
 	/// package's `GenericFrame` slot order. Empty for unparameterized packages,
 	/// unknown dependencies, and self-instances.
@@ -995,6 +999,11 @@ impl Semantics {
 				.package_param_lists
 				.iter()
 				.map(|_| GenericFrameIdx::ROOT)
+				.collect(),
+			package_param_defaults: decls
+				.package_params
+				.iter()
+				.map(|_| None)
 				.collect(),
 			package_instance_args: decls
 				.namespaces
@@ -2203,27 +2212,109 @@ impl<'ast> SemanticsBuilder<'ast> {
 		}
 	}
 
-	/// Resolves and validates the named arguments of a `package "dep" as alias`
-	/// instance site against the target package's parameter frame, recording
-	/// its resolved slot-order argument list and bound-checking obligations.
+	/// Resolves any declared default on a `package type` or `package const`
+	/// parameter in its own package's scope and parameter frame.
+	fn resolve_package_param_default(
+		&mut self,
+		sema: &mut Semantics,
+		obligations: &mut Vec<TypeObligation>,
+		scope: LexicalScope,
+		param_index: PackageParamIdx,
+		item: ast::ItemId,
+	) {
+		let file_id = scope.file_id;
+		let infer_policy =
+			&mut InferPolicy::Reject(InferSignatureKind::PackageInstanceArg);
+		match self.ast(file_id).item(item) {
+			ast::Item::PackageType {
+				name,
+				default: Some(default_ty),
+				..
+			} => {
+				let span = self.ast(file_id).type_span(default_ty);
+				let mut value = self.resolve_type_expression(
+					sema,
+					obligations,
+					scope,
+					default_ty,
+					infer_policy,
+				);
+				if value != TypeIndex::ERROR && sema.is_constant_type(value) {
+					sema.diagnostics.push(report_argument_kind(
+						self.strings,
+						SourceSpan::new(file_id, span),
+						name.inner,
+						"a type",
+						"a constant",
+					));
+					value = TypeIndex::ERROR;
+				}
+				sema.package_param_defaults[usize::from(param_index)] =
+					Some(value);
+			}
+			ast::Item::PackageConst {
+				default: Some(default_const),
+				..
+			} => {
+				let span = self.ast(file_id).const_span(default_const);
+				let slot =
+					sema.decls.package_params[usize::from(param_index)].index;
+				let expected_ty = sema
+					.generic_frames
+					.const_param_type_at(scope.generic_frame, slot)
+					.unwrap_or(TypeIndex::ERROR);
+				let mut value = self.constant_argument(
+					sema,
+					obligations,
+					scope,
+					default_const,
+					infer_policy,
+				);
+				if expected_ty != TypeIndex::ERROR
+					&& value != TypeIndex::ERROR
+					&& !sema.check_constant_argument(
+						self.strings,
+						obligations,
+						scope,
+						SourceSpan::new(file_id, span),
+						expected_ty,
+						self.ast(file_id).constant(default_const),
+						&mut value,
+					) {
+					value = TypeIndex::ERROR;
+				}
+				sema.package_param_defaults[usize::from(param_index)] =
+					Some(value);
+			}
+			_ => {}
+		}
+	}
+
+	/// Resolves and validates the named arguments of a
+	/// `use package("dep")::<...>` instance site against the target package's
+	/// parameter frame, recording its resolved slot-order argument list and
+	/// bound-checking obligations.
 	fn resolve_package_instance(
 		&mut self,
 		sema: &mut Semantics,
 		obligations: &mut Vec<TypeObligation>,
 		scope: LexicalScope,
 		instance: PackageInstanceIdx,
-		item: ast::ItemId,
+		tree: ast::UseTreeId,
 	) {
 		let file_id = scope.file_id;
-		let Some(target_pkg) = sema.decls.namespaces.package_instances()
-			[usize::from(instance)]
-		.package
+		let decl =
+			&sema.decls.namespaces.package_instances()[usize::from(instance)];
+		let super::decls::PackageInstanceKind::Dependency {
+			key,
+			package: target_pkg,
+		} = decl.kind
 		else {
 			return;
 		};
-		let ast::Item::PackageInstance {
-			alias, arguments, ..
-		} = self.ast(file_id).item(item)
+		let site_span = key.span;
+		let ast::UseTree::Package { type_args, .. } =
+			self.ast(file_id).use_tree(tree)
 		else {
 			unreachable!();
 		};
@@ -2233,16 +2324,15 @@ impl<'ast> SemanticsBuilder<'ast> {
 			obligations,
 			scope,
 			target_pkg,
-			alias,
-			arguments,
+			site_span,
+			type_args,
 		);
 		if target_frame != GenericFrameIdx::ROOT {
 			let generic_args =
 				sema.generic_args.push(args.iter().map(|slot| {
-					slot.as_ref()
-						.map_or((TypeIndex::ERROR, alias.span), |arg| {
-							(arg.value.inner, arg.value.span)
-						})
+					slot.as_ref().map_or((TypeIndex::ERROR, site_span), |arg| {
+						(arg.value.inner, arg.value.span)
+					})
 				}));
 			sema.record_bounds_check(
 				obligations,
@@ -2251,7 +2341,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					frame: target_frame,
 					args: generic_args,
 				},
-				SourceSpan::new(file_id, alias.span),
+				SourceSpan::new(file_id, site_span),
 				GenericFrameOwner::Package(target_pkg),
 			);
 			sema.package_instance_args[usize::from(instance)] =
@@ -2271,117 +2361,290 @@ impl<'ast> SemanticsBuilder<'ast> {
 		obligations: &mut Vec<TypeObligation>,
 		scope: LexicalScope,
 		target_pkg: PackageId,
-		alias: Spanned<SymbolU32>,
-		arguments: ast::List<ast::GenericBinding>,
+		site_span: TextSpan,
+		type_args: Option<ast::TypeArgsId>,
 	) -> SmallVec<[Option<PackageArgument>; 4]> {
 		let file_id = scope.file_id;
 		let target_frame = sema.package_frame(target_pkg);
 		let param_count = sema.generic_frames.params(target_frame).len();
 		let mut args: SmallVec<[Option<PackageArgument>; 4]> =
 			smallvec::smallvec![None; param_count];
+		let mut written_by_slot: SmallVec<[Option<ast::GenericArgument>; 4]> =
+			smallvec::smallvec![None; param_count];
+		let mut arg_types: SmallVec<[TypeIndex; 4]> =
+			smallvec::smallvec![TypeIndex::ERROR; param_count];
 		let infer_policy =
 			&mut InferPolicy::Reject(InferSignatureKind::PackageInstanceArg);
 
-		for spanned in self.ast(file_id).spanned(arguments) {
-			let binding = spanned.inner;
-			// A missing name (`{ const }`) was already reported by the parser.
-			if binding.name.inner == Keyword::Error.symbol() {
-				continue;
-			}
-			let written = self.package_argument_rhs(sema, file_id, binding);
+		if let Some(type_args_id) = type_args {
+			let type_args = self.ast(file_id).type_args(type_args_id);
+			if let Some(labels) = type_args.labels {
+				let entries: SmallVec<
+					[(Spanned<SymbolU32>, ast::GenericArgument); 4],
+				> = self
+					.ast(file_id)
+					.list(labels)
+					.iter()
+					.copied()
+					.zip(
+						self.ast(file_id)
+							.list(type_args.values)
+							.iter()
+							.copied(),
+					)
+					.collect();
 
-			let slot = sema
-				.generic_frames
-				.params(target_frame)
-				.iter()
-				.position(|param| param.name.inner == binding.name.inner);
-			let Some(slot) = slot else {
-				let name_str =
-					self.strings.resolve(binding.name.inner).unwrap();
-				let mut diagnostic = Diagnostic::error()
-					.with_code(DiagnosticCode::UnknownParameterName.code())
-					.with_message(format!(
-						"package has no parameter named `{name_str}`"
-					))
-					.with_label(
-						SourceSpan::new(file_id, binding.name.span)
-							.primary_label()
-							.with_message("unknown package parameter"),
+				for (label, written) in entries {
+					if label.inner == Keyword::Error.symbol() {
+						continue;
+					}
+					let slot = sema
+						.generic_frames
+						.params(target_frame)
+						.iter()
+						.position(|param| param.name.inner == label.inner);
+					let Some(slot) = slot else {
+						let name_str =
+							self.strings.resolve(label.inner).unwrap();
+						let mut diagnostic = Diagnostic::error()
+							.with_code(
+								DiagnosticCode::UnknownParameterName.code(),
+							)
+							.with_message(format!(
+								"package has no parameter named `{name_str}`"
+							))
+							.with_label(
+								SourceSpan::new(file_id, label.span)
+									.primary_label()
+									.with_message("unknown package parameter"),
+							);
+						if param_count == 0 {
+							diagnostic = diagnostic.with_note(
+								"this package declares no parameters",
+							);
+						}
+						sema.diagnostics.push(diagnostic);
+						self.resolve_type_argument(
+							sema,
+							obligations,
+							scope,
+							written,
+							infer_policy,
+						);
+						continue;
+					};
+
+					let param_idx = sema.decls.package_param_lists
+						[target_pkg.as_usize()][slot];
+					sema.resolutions.record(
+						Site::Name(SourceSpan::new(file_id, label.span)),
+						Reference::Item {
+							item: param_idx.loc(&sema.decls),
+							route: Route::Direct,
+						},
 					);
-				if param_count == 0 {
-					diagnostic = diagnostic
-						.with_note("this package declares no parameters");
-				}
-				sema.diagnostics.push(diagnostic);
-				// Still resolve any written type expression so inner errors
-				// surface.
-				if let Some(ast::GenericArgument::Type(ty)) = written {
-					self.resolve_type_expression(
+
+					if let Some(first) = args[slot] {
+						let name_str =
+							self.strings.resolve(label.inner).unwrap();
+						sema.diagnostics.push(
+							Diagnostic::error()
+								.with_code(
+									DiagnosticCode::DuplicateNamedArgument
+										.code(),
+								)
+								.with_message(format!(
+									"duplicate argument for package parameter \
+									 `{name_str}`"
+								))
+								.with_label(
+									SourceSpan::new(file_id, label.span)
+										.primary_label()
+										.with_message("supplied again here"),
+								)
+								.with_label(
+									SourceSpan::new(file_id, first.name_span)
+										.secondary_label()
+										.with_message("first supplied here"),
+								),
+						);
+						continue;
+					}
+
+					let value_span =
+						self.ast(file_id).generic_argument_span(written);
+					let value = self.resolve_type_argument(
 						sema,
 						obligations,
 						scope,
-						ty,
+						written,
 						infer_policy,
 					);
+					written_by_slot[slot] = Some(written);
+					arg_types[slot] = value;
+					args[slot] = Some(PackageArgument {
+						name_span: label.span,
+						value: Spanned {
+							inner: value,
+							span: value_span,
+						},
+					});
 				}
-				continue;
-			};
-
-			let param_idx =
-				sema.decls.package_param_lists[target_pkg.as_usize()][slot];
-			sema.resolutions.record(
-				Site::Name(SourceSpan::new(file_id, binding.name.span)),
-				Reference::Item {
-					item: param_idx.loc(&sema.decls),
-					route: Route::Direct,
-				},
-			);
-
-			if let Some(first) = args[slot] {
-				let name_str =
-					self.strings.resolve(binding.name.inner).unwrap();
-				sema.diagnostics.push(
-					Diagnostic::error()
-						.with_code(
-							DiagnosticCode::DuplicateNamedArgument.code(),
-						)
-						.with_message(format!(
-							"duplicate argument for package parameter \
-							 `{name_str}`"
-						))
-						.with_label(
-							SourceSpan::new(file_id, binding.name.span)
-								.primary_label()
-								.with_message("supplied again here"),
-						)
-						.with_label(
-							SourceSpan::new(file_id, first.name_span)
-								.secondary_label()
-								.with_message("first supplied here"),
-						),
-				);
-				continue;
 			}
-			let supplied = args[slot].insert(PackageArgument {
-				name_span: binding.name.span,
-				value: Spanned {
-					inner: TypeIndex::ERROR,
-					span: alias.span,
-				},
-			});
+		}
 
-			let Some(written) = written else {
-				continue;
-			};
-			let param = sema.generic_frames.params(target_frame)[slot];
-			if let Some(value) = self.resolve_package_argument(
-				sema,
+		if target_frame != GenericFrameIdx::ROOT {
+			sema.check_argument_kinds(
+				self.strings,
 				obligations,
 				scope,
-				param,
-				written,
-			) {
-				supplied.value = value;
+				self.asts,
+				target_frame,
+				&written_by_slot,
+				&mut arg_types,
+			);
+			for (slot, arg) in args.iter_mut().enumerate() {
+				if let Some(supplied) = arg {
+					supplied.value.inner = arg_types[slot];
+				}
+			}
+
+			// Fill omitted parameters from their declared defaults (if any).
+			let mut defaulted: SmallVec<[bool; 4]> =
+				smallvec::smallvec![false; param_count];
+			let mut any_defaulted = false;
+			for slot in 0..param_count {
+				if args[slot].is_some() {
+					continue;
+				}
+				let param_idx =
+					sema.decls.package_param_lists[target_pkg.as_usize()][slot];
+				_ = self.ensure_signature(
+					sema,
+					QueryInfo {
+						query: SignatureQuery::PackageParam(param_idx),
+						requested_at: Some(SourceSpan::new(file_id, site_span)),
+					},
+				);
+				if let Some(default_ty) =
+					sema.package_param_defaults[usize::from(param_idx)]
+				{
+					defaulted[slot] = true;
+					any_defaulted = true;
+					arg_types[slot] = default_ty;
+					args[slot] = Some(PackageArgument {
+						name_span: site_span,
+						value: Spanned {
+							inner: default_ty,
+							span: site_span,
+						},
+					});
+				}
+			}
+
+			if any_defaulted {
+				// Expand defaults referencing sibling defaults strictly within
+				// `target_frame`, leaving supplied slots as `target_frame`'s
+				// own parameters so enclosing-package params are never
+				// double-substituted.
+				let mut sub: SmallVec<[TypeIndex; 4]> = (0..param_count)
+					.map(|slot| {
+						if defaulted[slot] {
+							arg_types[slot]
+						} else if args[slot].is_some() {
+							sema.generic_frames.param_types(target_frame)[slot]
+						} else {
+							TypeIndex::ERROR
+						}
+					})
+					.collect();
+				for _ in 0..param_count {
+					let mut changed = false;
+					for slot in 0..param_count {
+						if !defaulted[slot] {
+							continue;
+						}
+						let next =
+							sema.substitute_type(sub[slot], target_frame, &sub);
+						if next != sub[slot] {
+							sub[slot] = next;
+							changed = true;
+						}
+					}
+					if !changed {
+						break;
+					}
+				}
+				// Check for cyclic defaults (e.g. `A = B; B = A;` or `A = A;`).
+				for slot in 0..param_count {
+					if defaulted[slot]
+						&& sema.types.references_param(sub[slot], |idx| {
+							defaulted
+								.get(idx as usize)
+								.copied()
+								.unwrap_or(false)
+						}) {
+						let param_idx = sema.decls.package_param_lists
+							[target_pkg.as_usize()][slot];
+						let param_loc = param_idx.loc(&sema.decls);
+						let param_decl = sema.decls.item(param_loc);
+						let param_name = self
+							.strings
+							.resolve(param_decl.name.inner)
+							.unwrap();
+						sema.diagnostics.push(
+							Diagnostic::error()
+								.with_code(
+									DiagnosticCode::CyclicPackageInstance
+										.code(),
+								)
+								.with_message(format!(
+									"cyclic default for package parameter \
+									 `{param_name}`"
+								))
+								.with_label(
+									SourceSpan::new(file_id, site_span)
+										.primary_label()
+										.with_message(
+											"instantiating package here",
+										),
+								)
+								.with_label(
+									SourceSpan::new(
+										sema.decls.file_id(param_loc),
+										param_decl.name.span,
+									)
+									.secondary_label()
+									.with_message("default depends on itself"),
+								),
+						);
+						sub[slot] = TypeIndex::ERROR;
+					}
+				}
+				// Now perform one final substitution from `target_frame` to the
+				// supplied arguments in the enclosing scope.
+				let final_sub: SmallVec<[TypeIndex; 4]> = (0..param_count)
+					.map(|slot| {
+						if !defaulted[slot] && args[slot].is_some() {
+							arg_types[slot]
+						} else {
+							TypeIndex::ERROR
+						}
+					})
+					.collect();
+				for slot in 0..param_count {
+					if defaulted[slot] {
+						let resolved = sema.substitute_type(
+							sub[slot],
+							target_frame,
+							&final_sub,
+						);
+						arg_types[slot] = resolved;
+						if let Some(supplied) = &mut args[slot] {
+							supplied.value.inner = resolved;
+						}
+					}
+				}
 			}
 		}
 
@@ -2400,7 +2663,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				})
 				.collect();
 			let mut labels = vec![
-				SourceSpan::new(file_id, alias.span)
+				SourceSpan::new(file_id, site_span)
 					.primary_label()
 					.with_message(format!("missing {}", names.join(", "))),
 			];
@@ -2429,156 +2692,6 @@ impl<'ast> SemanticsBuilder<'ast> {
 		}
 
 		args
-	}
-
-	/// Interprets a binding as a supplied argument, not a constraint. Recover
-	/// an equality after an illegal annotation, but leave parser-reported
-	/// incomplete entries alone so their names can still occupy a slot.
-	fn package_argument_rhs(
-		&self,
-		sema: &mut Semantics,
-		file_id: FileId,
-		binding: ast::GenericBinding,
-	) -> Option<ast::GenericArgument> {
-		let ast = self.ast(file_id);
-		if let ast::GenericBindingKind::TypeEquals(ty)
-		| ast::GenericBindingKind::ConstType(ty) = binding.kind
-			&& matches!(ast.ty(ty), ast::TypeExpression::Error)
-			&& ast.type_span(ty).start == binding.name.span.end
-		{
-			return None;
-		}
-		let annotation = match binding.kind {
-			ast::GenericBindingKind::TypeBound(bound)
-			| ast::GenericBindingKind::TypeBoundEquals(bound, _) => Some((
-				ast.bound_span(bound),
-				"bounds are not allowed on generic arguments",
-				"use `=` to supply a type argument",
-			)),
-			ast::GenericBindingKind::ConstType(ty)
-			| ast::GenericBindingKind::ConstTypeEquals(ty, _) => Some((
-				ast.type_span(ty),
-				"type annotations are not allowed on generic arguments",
-				"use `=` to supply a constant argument",
-			)),
-			_ => None,
-		};
-		if let Some((span, message, hint)) = annotation {
-			sema.diagnostics.push(
-				Diagnostic::error()
-					.with_code(DiagnosticCode::GenericArgumentConstraint.code())
-					.with_message(message)
-					.with_label(
-						SourceSpan::new(file_id, span)
-							.primary_label()
-							.with_message(hint),
-					),
-			);
-		}
-		match binding.kind {
-			ast::GenericBindingKind::TypeEquals(ty)
-			| ast::GenericBindingKind::TypeBoundEquals(_, ty) => {
-				Some(ast::GenericArgument::Type(ty))
-			}
-			ast::GenericBindingKind::ConstEquals(constant)
-			| ast::GenericBindingKind::ConstTypeEquals(_, constant) => {
-				Some(ast::GenericArgument::Const(constant))
-			}
-			ast::GenericBindingKind::TypeBound(_)
-			| ast::GenericBindingKind::ConstType(_) => None,
-		}
-	}
-
-	/// Named syntax establishes the argument's kind before its RHS is resolved.
-	/// Unlike positional arguments, a type-shaped RHS cannot implicitly supply
-	/// a constant parameter, and inference is rejected at this boundary.
-	fn resolve_package_argument(
-		&mut self,
-		sema: &mut Semantics,
-		obligations: &mut Vec<TypeObligation>,
-		scope: LexicalScope,
-		param: GenericParamDecl,
-		written: ast::GenericArgument,
-	) -> Option<Spanned<TypeIndex>> {
-		let ast = self.ast(scope.file_id);
-		let span = ast.generic_argument_span(written);
-		let infer_policy =
-			&mut InferPolicy::Reject(InferSignatureKind::PackageInstanceArg);
-		let site = SourceSpan::new(scope.file_id, span);
-		let value = match (param.kind, written) {
-			(ParamKind::Type, ast::GenericArgument::Type(ty)) => {
-				let value = self.resolve_type_expression(
-					sema,
-					obligations,
-					scope,
-					ty,
-					infer_policy,
-				);
-				if sema.types.const_param_type(value).is_some() {
-					sema.diagnostics.push(report_argument_kind(
-						self.strings,
-						site,
-						param.name.inner,
-						"a type",
-						"a constant",
-					));
-					return None;
-				}
-				value
-			}
-			(
-				ParamKind::Const { ty },
-				ast::GenericArgument::Const(constant),
-			) => {
-				let mut value = self.constant_argument(
-					sema,
-					obligations,
-					scope,
-					constant,
-					infer_policy,
-				);
-				if ty != TypeIndex::ERROR
-					&& !sema.check_constant_argument(
-						self.strings,
-						obligations,
-						scope,
-						site,
-						ty,
-						ast.constant(constant),
-						&mut value,
-					) {
-					return None;
-				}
-				value
-			}
-			(ParamKind::Const { .. }, ast::GenericArgument::Type(_)) => {
-				let name = self.strings.resolve(param.name.inner).unwrap();
-				sema.diagnostics.push(
-					report_argument_kind(
-						self.strings,
-						site,
-						param.name.inner,
-						"a constant",
-						"a type",
-					)
-					.with_note(format!(
-						"write `const {name} = ...` to supply a constant argument"
-					)),
-				);
-				return None;
-			}
-			(ParamKind::Type, ast::GenericArgument::Const(_)) => {
-				sema.diagnostics.push(report_argument_kind(
-					self.strings,
-					site,
-					param.name.inner,
-					"a type",
-					"a constant",
-				));
-				return None;
-			}
-		};
-		Some(Spanned { inner: value, span })
 	}
 
 	/// Ensures every explicit package instance traversed by `segments` has its
@@ -3871,11 +3984,23 @@ impl<'ast> SemanticsBuilder<'ast> {
 		let pkg_frame = sema
 			.package_frame(sema.decls.namespaces.scope(namespace).package_id);
 		match ast_node {
-			AstNodeRef::PackageParam { param_index, .. } => {
-				// Resolved up front by `build_package_frames`.
+			AstNodeRef::PackageParam { param_index, item } => {
+				// Frame and bounds were built up front by `build_package_frames`;
+				// resolve any declared default here.
+				self.resolve_package_param_default(
+					sema,
+					obligations,
+					LexicalScope {
+						file_id,
+						namespace,
+						generic_frame: pkg_frame,
+					},
+					param_index,
+					item,
+				);
 				SignatureLocation::PackageParam(param_index)
 			}
-			AstNodeRef::PackageInstance { instance, item } => {
+			AstNodeRef::PackageInstance { instance, tree } => {
 				self.resolve_package_instance(
 					sema,
 					obligations,
@@ -3885,7 +4010,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 						generic_frame: pkg_frame,
 					},
 					instance,
-					item,
+					tree,
 				);
 				SignatureLocation::PackageInstance(instance)
 			}
@@ -6827,8 +6952,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 	}
 
 	/// The declaration a cycle diagnostic names for `query`, or `None` for an
-	/// impl, which is not a declaration and has no name: its step is described
-	/// by the span it is at instead.
+	/// impl or package instance (which have no declaration row).
 	fn query_decl(sema: &Semantics, query: SignatureQuery) -> Option<ItemLoc> {
 		let decls = &sema.decls;
 		Some(match query {
@@ -6843,8 +6967,9 @@ impl<'ast> SemanticsBuilder<'ast> {
 			SignatureQuery::Memory(index) => index.loc(decls),
 			SignatureQuery::Global(index) => index.loc(decls),
 			SignatureQuery::PackageParam(index) => index.loc(decls),
-			SignatureQuery::PackageInstance(index) => index.loc(decls),
-			SignatureQuery::TraitImpl(_) | SignatureQuery::InherentImpl(_) => {
+			SignatureQuery::PackageInstance(_)
+			| SignatureQuery::TraitImpl(_)
+			| SignatureQuery::InherentImpl(_) => {
 				return None;
 			}
 		})
@@ -6878,8 +7003,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 		let chain = &self.query_stack[position..];
 
 		let root = match Self::query_decl(sema, query) {
-			Some(key) => {
-				let name = sema.decls.item(key).name.inner;
+			Some(loc) => {
+				let name = sema.decls.item(loc).name.inner;
 				describe(self.strings.resolve(name).unwrap())
 			}
 			None => self.describe_cycle_step(sema, query),
@@ -6916,6 +7041,14 @@ impl<'ast> SemanticsBuilder<'ast> {
 		sema: &Semantics,
 		query: SignatureQuery,
 	) -> String {
+		if let SignatureQuery::PackageInstance(index) = query {
+			let name = sema.decls.namespaces.package_instances()
+				[usize::from(index)]
+			.key()
+			.and_then(|key| self.strings.resolve(key.inner))
+			.unwrap_or("package");
+			return format!("instantiating package `{name}`");
+		}
 		let Some(key) = Self::query_decl(sema, query) else {
 			return "resolving the header of this impl".to_owned();
 		};
@@ -6934,9 +7067,6 @@ impl<'ast> SemanticsBuilder<'ast> {
 			}
 			SignatureQuery::StructParams(_) => {
 				format!("resolving the type parameters of struct `{name}`")
-			}
-			SignatureQuery::PackageInstance(_) => {
-				format!("instantiating package `{name}`")
 			}
 			_ => format!(
 				"resolving {} `{name}`",
@@ -11943,12 +12073,10 @@ pub(super) mod tests {
 				indoc! {"
 					memory heap: u32;
 					const LIMIT: u32 = 64;
-					package \"dep\" as dep {
-						const CHECKED = True,
-						const OFF = -4,
-						const CAP = LIMIT,
-						M = heap,
-					}
+					use package(\"dep\")::<CHECKED = True,
+						OFF = -4,
+						CAP = LIMIT,
+						M = heap,> as dep;
 				"},
 			),
 		]);
@@ -12015,20 +12143,16 @@ pub(super) mod tests {
 				indoc! {"
 					package type OuterM: Memory::{ Size = u32 };
 					package const OUTER_CAP: u32;
-					package \"leaf\" as leaf {
-						M = OuterM,
-						const CAP = OUTER_CAP,
-					}
+					use package(\"leaf\")::<M = OuterM,
+						CAP = OUTER_CAP,> as leaf;
 				"},
 			),
 			(
 				"/app/main.wx",
 				indoc! {"
 					memory heap: u32;
-					package \"mid\" as mid {
-						OuterM = heap,
-						const OUTER_CAP = 128,
-					}
+					use package(\"mid\")::<OuterM = heap,
+						OUTER_CAP = 128,> as mid;
 				"},
 			),
 		]);
@@ -12050,9 +12174,9 @@ pub(super) mod tests {
 			(
 				"/app/main.wx",
 				indoc! {"
-					package \"plain\" as a;
-					package \"plain\" as b {}
-					package \"plain\" as c { X = u32 }
+					use package(\"plain\") as a;
+					use package(\"plain\")::<> as b;
+					use package(\"plain\")::<X = u32> as c;
 				"},
 			),
 		]);
@@ -12080,12 +12204,12 @@ pub(super) mod tests {
 			),
 		];
 
-		// Missing all arguments (`package "dep" as dep;`).
+		// Missing all arguments (`use package("dep") as dep;`).
 		let missing = manifest_case(&[
 			dep_files[0],
 			dep_files[1],
 			dep_files[2],
-			("/app/main.wx", r#"package "dep" as dep;"#),
+			("/app/main.wx", r#"use package("dep") as dep;"#),
 		]);
 		missing
 			.diagnostics()
@@ -12100,12 +12224,10 @@ pub(super) mod tests {
 				"/app/main.wx",
 				indoc! {"
 					memory heap: u32;
-					package \"dep\" as dep {
-						M = heap,
+					use package(\"dep\")::<M = heap,
 						M = heap,
 						NOPE = u32,
-						const CAP = 8,
-					}
+						CAP = 8,> as dep;
 				"},
 			),
 		]);
@@ -12122,10 +12244,8 @@ pub(super) mod tests {
 			(
 				"/app/main.wx",
 				indoc! {"
-					package \"dep\" as dep {
-						const M = 4,
-						CAP = u32,
-					}
+					use package(\"dep\")::<M = 4,
+						CAP = u32,> as dep;
 				"},
 			),
 		]);
@@ -12133,80 +12253,39 @@ pub(super) mod tests {
 			DiagnosticCode::GenericArgumentKind,
 			DiagnosticCode::GenericArgumentKind,
 		]);
-
-		// Constraints (`: Bound` / `: Type`) rejected on generic arguments.
-		let constraints = manifest_case(&[
-			dep_files[0],
-			dep_files[1],
-			dep_files[2],
-			(
-				"/app/main.wx",
-				indoc! {"
-					memory heap: u32;
-					package \"dep\" as dep {
-						M: Memory = heap,
-						const CAP: u32 = 8,
-					}
-				"},
-			),
-		]);
-		constraints.diagnostics().assert_codes(&[
-			DiagnosticCode::GenericArgumentConstraint,
-			DiagnosticCode::GenericArgumentConstraint,
-		]);
 	}
 
 	#[test]
 	fn package_instance_invalid_supplied_arguments_are_not_missing() {
-		for (bindings, expected) in [
+		let source =
+			"use package(\"dep\")::<M = 4, CAP = 300, CAP = 8> as dep;";
+		let case = manifest_case(&[
 			(
-				"const M = 4, const CAP = 300, const CAP = 8",
-				&[
-					DiagnosticCode::GenericArgumentKind,
-					DiagnosticCode::ConstantOutOfRange,
-					DiagnosticCode::DuplicateNamedArgument,
-				][..],
+				"/app/wx.json",
+				r#"{
+					"entry": "main.wx",
+					"dependencies": { "dep": { "type": "local", "path": "../dep" } }
+				}"#,
 			),
-			(
-				"M: Memory, const CAP: u8",
-				&[
-					DiagnosticCode::GenericArgumentConstraint,
-					DiagnosticCode::GenericArgumentConstraint,
-				][..],
-			),
-			(
-				"M, const CAP",
-				// Parsing already reports these incomplete entries; checking
-				// must not add annotation or missing-argument diagnostics.
-				&[][..],
-			),
-		] {
-			let source = format!("package \"dep\" as dep {{ {bindings} }}");
-			let case = manifest_case(&[
-				(
-					"/app/wx.json",
-					r#"{
-						"entry": "main.wx",
-						"dependencies": { "dep": { "type": "local", "path": "../dep" } }
-					}"#,
-				),
-				("/dep/wx.json", r#"{ "entry": "main.wx" }"#),
-				("/dep/main.wx", "package type M; package const CAP: u8;"),
-				("/app/main.wx", &source),
-			]);
-			case.diagnostics().assert_codes(expected);
-			let DeclKind::PackageInstance(instance) = case.resolve("dep")
-			else {
-				panic!("expected a package instance");
-			};
-			let args = case
-				.sema
-				.types
-				.list(case.sema.package_instance_args[usize::from(instance)]);
-			// Invalid first arguments still occupy their slots; a later
-			// duplicate cannot replace one with a valid value.
-			assert_eq!(args, [TypeIndex::ERROR; 2], "{bindings}");
-		}
+			("/dep/wx.json", r#"{ "entry": "main.wx" }"#),
+			("/dep/main.wx", "package type M; package const CAP: u8;"),
+			("/app/main.wx", source),
+		]);
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::DuplicateNamedArgument,
+			DiagnosticCode::GenericArgumentKind,
+			DiagnosticCode::ConstantOutOfRange,
+		]);
+		let DeclKind::PackageInstance(instance) = case.resolve("dep") else {
+			panic!("expected a package instance");
+		};
+		let args = case
+			.sema
+			.types
+			.list(case.sema.package_instance_args[usize::from(instance)]);
+		// Invalid first arguments still occupy their slots; a later
+		// duplicate cannot replace one with a valid value.
+		assert_eq!(args, [TypeIndex::ERROR; 2]);
 	}
 
 	#[test]
@@ -12237,10 +12316,8 @@ pub(super) mod tests {
 			(
 				"/app/main.wx",
 				indoc! {"
-					package \"dep\" as dep {
-						M = u32,
-						const CAP = 300,
-					}
+					use package(\"dep\")::<M = u32,
+						CAP = 300,> as dep;
 				"},
 			),
 		]);
@@ -12260,10 +12337,8 @@ pub(super) mod tests {
 				indoc! {"
 					memory mem64: u64;
 					const BIG: i64 = 1;
-					package \"dep\" as dep {
-						M = mem64,
-						const CAP = BIG,
-					}
+					use package(\"dep\")::<M = mem64,
+						CAP = BIG,> as dep;
 				"},
 			),
 		]);
@@ -12304,14 +12379,14 @@ pub(super) mod tests {
 			),
 		];
 
-		// Self-cycle: `package "a" as a { T = a::Foo }`.
+		// Self-cycle: `use package("a")::<T = a::Foo> as a;`.
 		let self_cycle = manifest_case(&[
 			base[0],
 			base[1],
 			base[2],
 			base[3],
 			base[4],
-			("/app/main.wx", r#"package "a" as a { T = a::Foo }"#),
+			("/app/main.wx", r#"use package("a")::<T = a::Foo> as a;"#),
 		]);
 		self_cycle
 			.diagnostics()
@@ -12327,8 +12402,8 @@ pub(super) mod tests {
 			(
 				"/app/main.wx",
 				indoc! {"
-					package \"a\" as a { T = b::Bar }
-					package \"b\" as b { U = a::Foo }
+					use package(\"a\")::<T = b::Bar> as a;
+					use package(\"b\")::<U = a::Foo> as b;
 				"},
 			),
 		]);
@@ -12358,14 +12433,165 @@ pub(super) mod tests {
 			(
 				"/app/main.wx",
 				indoc! {"
-					package \"a\" as a { const N = b::Y }
-					package \"b\" as b { const M = a::X }
+					use package(\"a\")::<N = b::Y> as a;
+					use package(\"b\")::<M = a::X> as b;
 				"},
 			),
 		]);
 		const_cycle
 			.diagnostics()
 			.assert_codes(&[DiagnosticCode::CyclicPackageInstance]);
+	}
+
+	#[test]
+	fn use_package_root_imports_and_diagnostics() {
+		// Alias, direct path, group, glob, and re-export of a parameterless dependency.
+		let case = manifest_case(&[
+			(
+				"/app/wx.json",
+				r#"{
+					"entry": "main.wx",
+					"dependencies": { "math": { "type": "local", "path": "../math" } }
+				}"#,
+			),
+			("/math/wx.json", r#"{ "entry": "main.wx" }"#),
+			(
+				"/math/main.wx",
+				indoc! {"
+					pub const ONE: i32 = 1;
+					pub const TWO: i32 = 2;
+					pub func add(a: i32, b: i32) -> i32 { a + b }
+				"},
+			),
+			(
+				"/app/main.wx",
+				indoc! {"
+					pub use package(\"math\") as m;
+					use package(\"math\")::add as plus;
+					use package(\"math\")::{ONE, TWO};
+					mod all {
+						pub use package(\"math\")::*;
+					}
+
+					pub func run() -> i32 {
+						m::add(plus(ONE, TWO), all::ONE)
+					}
+				"},
+			),
+		]);
+		case.diagnostics().assert_no_errors();
+
+		// Unknown dependency key reports UnknownPackage without cascading errors.
+		let unknown = manifest_case(&[
+			("/app/wx.json", r#"{ "entry": "main.wx" }"#),
+			(
+				"/app/main.wx",
+				indoc! {"
+					use package(\"missing\") as m;
+					use package(\"missing\")::Foo;
+				"},
+			),
+		]);
+		unknown.diagnostics().assert_codes(&[
+			DiagnosticCode::UnknownPackage,
+			DiagnosticCode::UnknownPackage,
+		]);
+
+		// Parameterized package without arguments reports missing parameter.
+		let missing_param = manifest_case(&[
+			(
+				"/app/wx.json",
+				r#"{
+					"entry": "main.wx",
+					"dependencies": { "dep": { "type": "local", "path": "../dep" } }
+				}"#,
+			),
+			("/dep/wx.json", r#"{ "entry": "main.wx" }"#),
+			("/dep/main.wx", "pub package type T: StackValue;\n"),
+			("/app/main.wx", "use package(\"dep\") as dep;\n"),
+		]);
+		missing_param
+			.diagnostics()
+			.assert_codes(&[DiagnosticCode::MissingArguments]);
+	}
+
+	#[test]
+	fn package_parameter_defaults_and_cycles() {
+		// All-defaulted package can be named without `::<...>`, partially
+		// overridden, and shares applicative identity with explicit defaults.
+		let case = manifest_case(&[
+			(
+				"/app/wx.json",
+				r#"{
+					"entry": "main.wx",
+					"dependencies": { "dep": { "type": "local", "path": "../dep" } }
+				}"#,
+			),
+			("/dep/wx.json", r#"{ "entry": "main.wx" }"#),
+			(
+				"/dep/main.wx",
+				indoc! {"
+					pub package type A: StackValue = u32;
+					pub package type B: StackValue = A;
+					pub package const N: u32 = 8;
+					pub struct Boxed(pub value: B);
+				"},
+			),
+			(
+				"/app/main.wx",
+				indoc! {"
+					use package(\"dep\") as d1;
+					use package(\"dep\")::<A = u32, B = u32, N = 8> as d2;
+					use package(\"dep\")::<A = i64> as d3;
+
+					func same(x: d1::Boxed) -> d2::Boxed { x }
+					func wider(x: d3::Boxed) -> i64 { x.value }
+					func n() -> u32 { d1::N + d3::N }
+				"},
+			),
+		]);
+		case.diagnostics().assert_no_errors();
+
+		// Cyclic defaults are reported as CyclicPackageInstance.
+		let cyclic = manifest_case(&[
+			(
+				"/app/wx.json",
+				r#"{
+					"entry": "main.wx",
+					"dependencies": { "dep": { "type": "local", "path": "../dep" } }
+				}"#,
+			),
+			("/dep/wx.json", r#"{ "entry": "main.wx" }"#),
+			(
+				"/dep/main.wx",
+				indoc! {"
+					pub package type A = B;
+					pub package type B = A;
+				"},
+			),
+			("/app/main.wx", "use package(\"dep\") as d;\n"),
+		]);
+		cyclic.diagnostics().assert_codes(&[
+			DiagnosticCode::CyclicPackageInstance,
+			DiagnosticCode::CyclicPackageInstance,
+		]);
+
+		// Out-of-range constant default is reported at the declaration.
+		let bad_const = manifest_case(&[
+			(
+				"/app/wx.json",
+				r#"{
+					"entry": "main.wx",
+					"dependencies": { "dep": { "type": "local", "path": "../dep" } }
+				}"#,
+			),
+			("/dep/wx.json", r#"{ "entry": "main.wx" }"#),
+			("/dep/main.wx", "pub package const N: u8 = 300;\n"),
+			("/app/main.wx", "use package(\"dep\") as d;\n"),
+		]);
+		bad_const
+			.diagnostics()
+			.assert_codes(&[DiagnosticCode::ConstantOutOfRange]);
 	}
 
 	#[test]
@@ -12412,9 +12638,9 @@ pub(super) mod tests {
 					memory heap1: u32;
 					memory heap2: u32;
 
-					package \"dep\" as a { M = heap1, const CAP = 16 }
-					package \"dep\" as a2 { M = heap1, const CAP = 16 }
-					package \"dep\" as b { M = heap2, const CAP = 32 }
+					use package(\"dep\")::<M = heap1, CAP = 16> as a;
+					use package(\"dep\")::<M = heap1, CAP = 16> as a2;
+					use package(\"dep\")::<M = heap2, CAP = 32> as b;
 
 					func accept_a(x: a::Buf) -> heap1::&[u8; 16] {
 						x.get()
@@ -12461,8 +12687,8 @@ pub(super) mod tests {
 					memory heap1: u32;
 					memory heap2: u32;
 
-					package \"dep\" as a { M = heap1, const CAP = 16 }
-					package \"dep\" as b { M = heap2, const CAP = 32 }
+					use package(\"dep\")::<M = heap1, CAP = 16> as a;
+					use package(\"dep\")::<M = heap2, CAP = 32> as b;
 
 					func bad(x: b::Buf, f: b::Flag) {
 						local _: a::Buf = x;
@@ -12503,8 +12729,8 @@ pub(super) mod tests {
 
 		let mut equal = case(indoc! {"
 			const FOUR: u32 = 2 + 2;
-			package \"dep\" as a { const N = 4 }
-			package \"dep\" as b { const N = FOUR }
+			use package(\"dep\")::<N = 4> as a;
+			use package(\"dep\")::<N = FOUR> as b;
 			func literal(x: (a::Flag, a::heap, a::state)) {}
 			func named(x: (b::Flag, b::heap, b::state)) {}
 			func convert(x: a::Flag, p: a::heap::&u8, g: a::state)
@@ -12557,8 +12783,8 @@ pub(super) mod tests {
 
 		let distinct = case(indoc! {"
 			const FIVE: u32 = 2 + 3;
-			package \"dep\" as a { const N = 4 }
-			package \"dep\" as b { const N = FIVE }
+			use package(\"dep\")::<N = 4> as a;
+			use package(\"dep\")::<N = FIVE> as b;
 			func bad(x: a::Flag, p: a::heap::&u8, g: a::state) {
 				local _: b::Flag = x;
 				local _: b::heap::&u8 = p;
@@ -12581,7 +12807,7 @@ pub(super) mod tests {
 		"};
 		let mid_src = indoc! {"
 			package type X: StackValue;
-			package \"leaf\" as leaf { T = X }
+			use package(\"leaf\")::<T = X> as leaf;
 			pub use leaf::Box as MidBox;
 			pub use leaf::unwrap as mid_unwrap;
 		"};
@@ -12610,8 +12836,8 @@ pub(super) mod tests {
 			(
 				"/app/main.wx",
 				indoc! {"
-					package \"mid\" as mid { X = u32 }
-					package \"leaf\" as direct { T = u32 }
+					use package(\"mid\")::<X = u32> as mid;
+					use package(\"leaf\")::<T = u32> as direct;
 
 					func diamond() -> u32 {
 						local b1: mid::MidBox = direct::Box(42);
@@ -12647,8 +12873,8 @@ pub(super) mod tests {
 			(
 				"/app/main.wx",
 				indoc! {"
-					package \"mid\" as mid { X = u32 }
-					package \"leaf\" as other { T = i64 }
+					use package(\"mid\")::<X = u32> as mid;
+					use package(\"leaf\")::<T = i64> as other;
 
 					func bad(x: other::Box) {
 						local _: mid::MidBox = x;
@@ -12690,8 +12916,8 @@ pub(super) mod tests {
 					memory heap1: u32;
 					memory heap2: u32;
 
-					package \"dep\" as a { M = heap1 }
-					package \"dep\" as b { M = heap2 }
+					use package(\"dep\")::<M = heap1> as a;
+					use package(\"dep\")::<M = heap2> as b;
 
 					func use_a<T: a::Reader>(x: T) -> heap1::&u8 {
 						x.read()
@@ -12723,8 +12949,8 @@ pub(super) mod tests {
 					memory heap1: u32;
 					memory heap2: u32;
 
-					package \"dep\" as a { M = heap1 }
-					package \"dep\" as b { M = heap2 }
+					use package(\"dep\")::<M = heap1> as a;
+					use package(\"dep\")::<M = heap2> as b;
 
 					func use_a<T: a::Reader>(x: T) -> heap1::&u8 {
 						x.read()
@@ -12767,8 +12993,8 @@ pub(super) mod tests {
 			(
 				"/app/main.wx",
 				indoc! {"
-					package \"dep\" as a { T = u32 }
-					package \"dep\" as b { T = i64 }
+					use package(\"dep\")::<T = u32> as a;
+					use package(\"dep\")::<T = i64> as b;
 
 					struct Local();
 					impl Local: a::Pass {
@@ -12809,8 +13035,8 @@ pub(super) mod tests {
 			(
 				"/app/main.wx",
 				indoc! {"
-					package \"dep\" as a { T = u32 }
-					package \"dep\" as b { T = i64 }
+					use package(\"dep\")::<T = u32> as a;
+					use package(\"dep\")::<T = i64> as b;
 
 					struct Local();
 					impl Local: a::Pass {

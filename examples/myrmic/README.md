@@ -18,8 +18,8 @@ return `myrmic::HandlerResult` directly while matching Myrmic's
 `(i64, i64, i64, i64, i32) -> i32` export ABI:
 
 ```wx
-package "myrmic" as myrmic { M = heap }
-package "alloc" as alloc;
+use package("myrmic")::<M = heap> as myrmic;
+use package("alloc") as alloc;
 
 #[memory_limits{ min_pages: 1 }]
 memory heap: u32;

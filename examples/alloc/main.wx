@@ -7,7 +7,7 @@
 //
 // Usage:
 //
-//   package "alloc" as alloc;
+//   use package("alloc") as alloc;
 //
 //   func allocator() -> heap::*alloc::BumpAllocator<heap> {
 //       alloc::BumpAllocator::<Mem = heap>::bootstrap(heap)

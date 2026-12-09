@@ -2,7 +2,7 @@
 // `wasi_snapshot_preview1` module (the raw core-wasm ABI WASI hosts expose),
 // builds a WASI iovec in linear memory, and writes it to fd 1 (stdout).
 
-package "alloc" as alloc;
+use package("alloc") as alloc;
 
 enum FileDescriptor(value: u8) {
     StdIn = 0,

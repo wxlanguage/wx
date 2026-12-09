@@ -211,7 +211,7 @@ fn editing_a_dependency_file_does_not_clear_the_dependent_root() {
 	state.open_documents.insert(
 		hashing_main.clone(),
 		open_document(
-			"package \"pow\" as pow;\nfunc test() -> i32 { pow::pow(2, 3) }\nexport { test }\n",
+			"use package(\"pow\") as pow;\nfunc test() -> i32 { pow::pow(2, 3) }\nexport { test }\n",
 		),
 	);
 	state.open_documents.insert(
@@ -403,7 +403,7 @@ fn a_shared_file_resolves_to_its_own_project_whatever_the_hash_order() {
 		);
 		state.open_documents.insert(
 			PathBuf::from(consumer).join("main.wx"),
-			open_document("package \"dep\" as dep;\nfunc main() {}\n"),
+			open_document("use package(\"dep\") as dep;\nfunc main() {}\n"),
 		);
 	}
 	let dep_dir = PathBuf::from("/dep");
@@ -979,7 +979,7 @@ async fn initialization_advertises_references_and_completion_triggers() {
 fn references_reach_dependencies_without_comparing_ids_from_other_snapshots() {
 	let app = PathBuf::from("/refs/app/main.wx");
 	let lib = PathBuf::from("/refs/lib/main.wx");
-	let source = "package \"lib\" as lib; func main() { lib::run(); }";
+	let source = "use package(\"lib\") as lib; func main() { lib::run(); }";
 	let lib_source = "pub func run() {} func other() { run(); }";
 	let mut state = ServerState::default();
 	state
@@ -5834,23 +5834,23 @@ fn completion_of_a_package_key_offers_the_manifests_dependencies() {
 		end: Position::new(0, end),
 	};
 	// Between empty quotes; the core is not offered.
-	let items = package_key_items("package \"$0\" as lib;\n").unwrap();
+	let items = package_key_items("use package(\"$0\") as lib;\n").unwrap();
 	assert_eq!(
 		package_key_edits(&items),
 		[
-			("lib", span(9, 9), "lib"),
-			("odd\"key", span(9, 9), "odd\\\"key")
+			("lib", span(13, 13), "lib"),
+			("odd\"key", span(13, 13), "odd\\\"key")
 		]
 	);
 	// Inside a written key, all of it is replaced.
-	let items = package_key_items("package \"l$0i\" as lib;\n").unwrap();
-	assert_eq!(package_key_edits(&items)[0], ("lib", span(9, 11), "lib"));
+	let items = package_key_items("use package(\"l$0i\") as lib;\n").unwrap();
+	assert_eq!(package_key_edits(&items)[0], ("lib", span(13, 15), "lib"));
 	// An open literal is closed, and nothing after the cursor is replaced.
-	let items = package_key_items("package \"l$0").unwrap();
-	assert_eq!(package_key_edits(&items)[0], ("lib", span(9, 10), "lib\""));
+	let items = package_key_items("use package(\"l$0").unwrap();
+	assert_eq!(package_key_edits(&items)[0], ("lib", span(13, 14), "lib\""));
 	// Before the opening quote and after the closing one is not the key.
-	assert!(package_key_items("package $0\"lib\" as lib;\n").is_none());
-	assert!(package_key_items("package \"lib\"$0 as lib;\n").is_none());
+	assert!(package_key_items("use package($0\"lib\") as lib;\n").is_none());
+	assert!(package_key_items("use package(\"lib\"$0) as lib;\n").is_none());
 	// Nor is another string literal.
 	assert!(
 		package_key_items("import \"$0env\" as env { func f(); }\n").is_none()
@@ -5859,7 +5859,7 @@ fn completion_of_a_package_key_offers_the_manifests_dependencies() {
 
 #[test]
 fn goto_definition_on_a_package_key_opens_the_packages_entry_file() {
-	let source = "package \"lib\" as lib;\nfunc main() { lib::run(); }\n";
+	let source = "use package(\"lib\") as lib;\nfunc main() { lib::run(); }\n";
 	let state = package_keys_state(source);
 	let app = Uri::from_file_path(KEYS_APP).unwrap();
 	let definition = |needle, occurrence| match requests::goto_definition(
@@ -5870,7 +5870,7 @@ fn goto_definition_on_a_package_key_opens_the_packages_entry_file() {
 		other => panic!("{needle}: {other:?}"),
 	};
 	// On the key, from either quote, into the package.
-	for needle in ["\"lib\"", "lib\" as"] {
+	for needle in ["\"lib\"", "lib\") as"] {
 		let location = definition(needle, 0);
 		assert_eq!(location.uri, Uri::from_file_path(KEYS_LIB).unwrap());
 		assert_eq!(location.range, Range::default());
@@ -5885,7 +5885,7 @@ fn goto_definition_on_a_package_key_opens_the_packages_entry_file() {
 
 #[test]
 fn hover_on_a_package_key_shows_where_its_package_is() {
-	let source = "package \"lib\" as lib;\nfunc main() { lib::run(); }\n";
+	let source = "use package(\"lib\") as lib;\nfunc main() { lib::run(); }\n";
 	let state = package_keys_state(source);
 	let app = Uri::from_file_path(KEYS_APP).unwrap();
 	assert_eq!(
@@ -5896,7 +5896,7 @@ fn hover_on_a_package_key_shows_where_its_package_is() {
 	for needle in ["lib;", "lib::"] {
 		assert_eq!(
 			hover_text(&state, &app, source, needle, 0).as_deref(),
-			Some("```wx\npackage \"lib\" as lib\n```"),
+			Some("```wx\nuse package(\"lib\") as lib\n```"),
 			"{needle}"
 		);
 	}
@@ -5904,7 +5904,7 @@ fn hover_on_a_package_key_shows_where_its_package_is() {
 
 #[test]
 fn semantic_tokens_leave_a_package_key_a_string() {
-	let source = "package \"lib\" as lib;\nfunc main() { lib::run(); }\n";
+	let source = "use package(\"lib\") as lib;\nfunc main() { lib::run(); }\n";
 	let state = package_keys_state(source);
 	let app = Uri::from_file_path(KEYS_APP).unwrap();
 	let tokens = semantic_tokens(&state, &app, source, None);
@@ -5913,6 +5913,25 @@ fn semantic_tokens_leave_a_package_key_a_string() {
 		"{tokens:?}"
 	);
 	assert!(tokens.contains(&"lib:namespace.declaration".to_owned()));
+
+	// Direct path import (`use package("lib")::run;`) also leaves `"lib"` as a
+	// string and lets go-to-definition open the target package's entry file.
+	let direct = "use package(\"lib\")::run;\nfunc main() { run(); }\n";
+	let direct_state = package_keys_state(direct);
+	let direct_tokens = semantic_tokens(&direct_state, &app, direct, None);
+	assert!(
+		!direct_tokens.iter().any(|token| token.starts_with('"')),
+		"{direct_tokens:?}"
+	);
+	let GotoDefinitionResponse::Scalar(location) = requests::goto_definition(
+		&direct_state,
+		&definition_params(&app, position_of(direct, "\"lib\"", 0)),
+	)
+	.expect("definition on package key") else {
+		panic!("expected scalar location");
+	};
+	assert_eq!(location.uri, Uri::from_file_path(KEYS_LIB).unwrap());
+	assert_eq!(location.range, Range::default());
 }
 
 /// Only a written `block` or loop is a jump target, so nothing claims a
@@ -6024,17 +6043,18 @@ pub func cap() -> u32 { CAP }
 		}
 	};
 
-	// Empty argument block offers both `M` and `CAP` (with `const CAP` insert text).
-	let items = complete_at("memory heap: u32;\npackage \"dep\" as d { $0 }\n")
-		.expect("offers package params");
+	// Empty argument list offers both `M` and `CAP`.
+	let items =
+		complete_at("memory heap: u32;\nuse package(\"dep\")::<$0> as d;\n")
+			.expect("offers package params");
 	let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
 	assert_eq!(labels, ["M", "CAP"]);
 	assert_eq!(items[0].insert_text, None);
-	assert_eq!(items[1].insert_text.as_deref(), Some("const CAP"));
+	assert_eq!(items[1].insert_text, None);
 
 	// Already-supplied `M` is filtered out, leaving only `CAP`.
 	let remaining = complete_at(
-		"memory heap: u32;\npackage \"dep\" as d { M = heap, $0 }\n",
+		"memory heap: u32;\nuse package(\"dep\")::<M = heap, $0> as d;\n",
 	)
 	.expect("offers remaining package param");
 	let remaining_labels: Vec<&str> =
@@ -6043,7 +6063,7 @@ pub func cap() -> u32 { CAP }
 
 	// RHS of `M = ` offers types in scope (like `heap`).
 	let rhs_types = complete_at(
-			"memory heap: u32;\nconst LIMIT: u32 = 64;\npackage \"dep\" as d { M = h$0 }\n",
+			"memory heap: u32;\nconst LIMIT: u32 = 64;\nuse package(\"dep\")::<M = h$0> as d;\n",
 		)
 		.expect("offers types on RHS");
 	let rhs_type_labels: Vec<&str> =
@@ -6055,7 +6075,7 @@ pub func cap() -> u32 { CAP }
 
 	// RHS of `const CAP = ` offers constants in scope (like `LIMIT`).
 	let rhs_consts = complete_at(
-			"memory heap: u32;\nconst LIMIT: u32 = 64;\npackage \"dep\" as d { M = heap, const CAP = L$0 }\n",
+			"memory heap: u32;\nconst LIMIT: u32 = 64;\nuse package(\"dep\")::<M = heap, CAP = L$0> as d;\n",
 		)
 		.expect("offers constants on RHS");
 	let rhs_const_labels: Vec<&str> =
@@ -6077,7 +6097,7 @@ pub func cap() -> u32 { CAP }
 ";
 	let app_source = "\
 memory heap: u32;
-package \"dep\" as d { M = heap, const CAP = 64 }
+use package(\"dep\")::<M = heap, CAP = 64> as d;
 func run() -> u32 { d::cap() }
 ";
 	let mut state = ServerState::default();
@@ -6103,7 +6123,8 @@ func run() -> u32 { d::cap() }
 	let dep_uri = Uri::from_file_path(&dep).unwrap();
 
 	// Hover on instance alias `d` shows the applied instance arguments.
-	let alias_col = "package \"dep\" as ".len() as u32;
+	let alias_col =
+		"use package(\"dep\")::<M = heap, CAP = 64> as ".len() as u32;
 	let hover = crate::requests::hover(
 		&state,
 		&HoverParams {
@@ -6126,13 +6147,13 @@ func run() -> u32 { d::cap() }
 	assert!(
 		markup
 			.value
-			.contains("package \"dep\" as d { M = heap, const CAP = 64 }"),
+			.contains("use package(\"dep\")::<M = heap, CAP = 64> as d"),
 		"unexpected hover: {}",
 		markup.value
 	);
 
-	// Go-to-definition on `CAP` in the instance block jumps to `dep/main.wx`.
-	let cap_col = "package \"dep\" as d { M = heap, const ".len() as u32;
+	// Go-to-definition on `CAP` in the instance list jumps to `dep/main.wx`.
+	let cap_col = "use package(\"dep\")::<M = heap, ".len() as u32;
 	let def = crate::requests::goto_definition(
 		&state,
 		&GotoDefinitionParams {

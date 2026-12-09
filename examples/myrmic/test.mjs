@@ -74,8 +74,8 @@ function fnv1a32(str) {
 
 // ── Test 1: Realistic Counter cell + minimal import table check ──────────────
 const counterCellSource = `
-package "myrmic" as myrmic { M = heap }
-package "alloc" as alloc;
+use package("myrmic")::<M = heap> as myrmic;
+use package("alloc") as alloc;
 
 #[memory_limits{ min_pages: 1 }]
 memory heap: u32;
@@ -156,8 +156,8 @@ export {
 
 // ── Test 2: Full SDK host-module & Postcard wire verification ────────────────
 const fullSdkSource = `
-package "myrmic" as myrmic { M = heap }
-package "alloc" as alloc;
+use package("myrmic")::<M = heap> as myrmic;
+use package("alloc") as alloc;
 
 #[memory_limits{ min_pages: 1 }]
 memory heap: u32;
@@ -402,7 +402,7 @@ export {
 
 // ── Test 3: All 65 raw imports present and matching myrmic-wasm-host ─────────
 const all65ImportsSource = `
-package "myrmic" as myrmic { M = heap }
+use package("myrmic")::<M = heap> as myrmic;
 
 #[memory_limits{ min_pages: 1 }]
 memory heap: u32;

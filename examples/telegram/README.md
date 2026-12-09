@@ -39,7 +39,7 @@ the action type. A command can have aliases by adding rows with the same action.
 ## A minimal bot
 
 ```wx
-package "telegram" as telegram;
+use package("telegram") as telegram;
 
 use telegram::{Input, Response};
 

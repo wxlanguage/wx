@@ -1020,6 +1020,35 @@ pub enum UseTree {
 		/// The braces, `{` through `}`.
 		braces: TextSpan,
 	},
+	/// `package("name")` or `package("name")::<M = heap>`: a dependency package
+	/// as the root of a `use` tree, followed by `as alias`, `::path`, `::{ .. }`,
+	/// or `::*`.
+	Package {
+		/// The raw quoted manifest key, decoded where it is resolved.
+		package: TextSpan,
+		/// Named package arguments `::<M = heap, CAP = 64>`, if written.
+		type_args: Option<TypeArgsId>,
+		/// What follows `package("name")` (and any arguments).
+		rest: UsePackageRest,
+	},
+}
+
+/// What follows `package("name")` at the root of a `use` tree.
+#[derive(Clone, Copy)]
+#[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
+pub enum UsePackageRest {
+	/// `use package("x") as y;`
+	Alias(Spanned<SymbolU32>),
+	/// `use package("x")::foo;` or `use package("x")::foo::{a, b};`
+	Path(UseTreeId),
+	/// `use package("x")::{a, b};`
+	Group {
+		branches: List<UseTree>,
+		/// The braces, `{` through `}`.
+		braces: TextSpan,
+	},
+	/// `use package("x")::*;`
+	Glob,
 }
 
 #[derive(Clone, Copy)]
@@ -1096,12 +1125,18 @@ pub enum Item {
 		package_at: TextOffset,
 		name: Spanned<SymbolU32>,
 		ty: TypeId,
+		/// `package const N: u32 = 64;`: default when an application leaves
+		/// this parameter out.
+		default: Option<ConstId>,
 	},
 	PackageType {
 		package_at: TextOffset,
 		name: Spanned<SymbolU32>,
 		/// `package type X: Ord;`: what every argument for it satisfies.
 		bounds: Option<BoundId>,
+		/// `package type X: Ord = u32;`: default when an application leaves
+		/// this parameter out.
+		default: Option<TypeId>,
 	},
 	Global {
 		mut_at: Option<TextOffset>,
@@ -1182,21 +1217,6 @@ pub enum Item {
 	ModuleDeclaration {
 		name: Spanned<SymbolU32>,
 	},
-	/// A package instance, `package "math" as math;` or
-	/// `package "alloc" as alloc { M = heap, const CAP = 64 }` — instantiates
-	/// the package the manifest declares under the key and binds it here under
-	/// `alias`. With `pub`, whoever can see this module can also name the
-	/// package through it. Allowed in any module, not just a package's root.
-	PackageInstance {
-		/// The raw quoted manifest key, decoded where it is resolved.
-		package: TextSpan,
-		alias: Spanned<SymbolU32>,
-		/// Where `{` starts when written with an argument block (even if
-		/// empty); the item's span ends at `}`. `None` for
-		/// `package "dep" as dep;`.
-		open_brace: Option<TextOffset>,
-		arguments: List<GenericBinding>,
-	},
 	Trait {
 		name: Spanned<SymbolU32>,
 		/// Supertrait bounds: `trait X: Y + Z { ... }`.  `None` = no bounds.
@@ -1268,8 +1288,7 @@ impl Item {
 			| Item::TypeAlias { .. }
 			| Item::Struct { .. }
 			| Item::Use { .. } => false,
-			Item::PackageInstance { open_brace, .. }
-			| Item::InherentImpl { open_brace, .. }
+			Item::InherentImpl { open_brace, .. }
 			| Item::TraitImpl { open_brace, .. } => open_brace.is_some(),
 		}
 	}

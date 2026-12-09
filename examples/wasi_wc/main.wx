@@ -2,11 +2,11 @@
 //
 // A line is a byte 10. A word is a maximal run of bytes that are not ASCII
 // whitespace (9 to 13 and 32). There is no Unicode handling.
-package "wasi" as wasi { M = heap }
+use package("wasi")::<M = heap> as wasi;
 
-package "fmt" as fmt;
+use package("fmt") as fmt;
 use wasi::Fd;
-package "alloc" as alloc;
+use package("alloc") as alloc;
 
 #[memory_limits{ min_pages: 1 }]
 memory heap: u32;

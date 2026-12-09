@@ -1212,7 +1212,7 @@ mod tests {
 			"mod nested { impl super::dep::Kind: super::dep::Foreign {} }",
 		] {
 			let source = format!(
-				"package \"dep\" as dep; struct Local(); {implementation}"
+				"use package(\"dep\") as dep; struct Local(); {implementation}"
 			);
 			let case = TestCase::with_dependency(&source, DEPENDENCY);
 			case.diagnostics()
@@ -1242,7 +1242,7 @@ mod tests {
 			"mod nested { impl super::Kind: super::dep::Foreign {} }",
 		] {
 			let source = format!(
-				"package \"dep\" as dep;
+				"use package(\"dep\") as dep;
 				 trait Ours {{}} struct Local<T>(value: T);
 				 enum Kind(value: u8) {{ A = 0 }}
 				 {implementation}"
@@ -1254,7 +1254,7 @@ mod tests {
 
 	#[test]
 	fn trait_impl_locality_diagnostic_labels_both_foreign_declarations() {
-		let source = r#"package "dep" as dep; impl i32: dep::Foreign {}"#;
+		let source = r#"use package("dep") as dep; impl i32: dep::Foreign {}"#;
 		let case = TestCase::with_dependency(source, "pub trait Foreign {}");
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::ForeignTraitImpl]);
@@ -1300,7 +1300,7 @@ mod tests {
 			"funcref", "Bool", "Char",
 		] {
 			let source = format!(
-				"package \"dep\" as dep;
+				"use package(\"dep\") as dep;
 				 use core::{target} as Imported;
 				 impl Imported: dep::Foreign {{}}"
 			);
@@ -1345,7 +1345,8 @@ mod tests {
 			"impl<T> T: dep::Foreign {}",
 			"type Alias = i32; impl Alias: dep::Foreign {}",
 		] {
-			let source = format!("package \"dep\" as dep; {implementation}");
+			let source =
+				format!("use package(\"dep\") as dep; {implementation}");
 			let case =
 				TestCase::with_dependency(&source, "pub trait Foreign {}");
 			case.diagnostics()
@@ -1356,7 +1357,7 @@ mod tests {
 	#[test]
 	fn inherent_impl_locality_rejects_foreign_targets_through_imports() {
 		const SOURCE: &str = indoc! {r#"
-			package "dep" as dep;
+			use package("dep") as dep;
 			use dep::Point as Imported;
 			impl Imported {}
 			mod nested {

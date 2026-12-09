@@ -6,7 +6,6 @@
 
 use string_interner::symbol::SymbolU32;
 use tower_lsp_server::ls_types::{CompletionItem, CompletionItemLabelDetails};
-use wx_compiler::diagnostics::SourceSpan;
 use wx_compiler::symbols::Keyword;
 use wx_compiler::tir::{
 	BodyOwner, DeclKind, Definition, MemberKind, TypeFormatter, TypeIndex,
@@ -189,13 +188,13 @@ pub(super) fn complete(
 			Some(items)
 		}
 		SlotSite::PackageParam {
-			alias,
+			key,
 			entry,
 			written,
 		} => {
-			let Definition::Item(loc) =
-				snapshot.declared_at(SourceSpan::new(file, alias))?
-			else {
+			let (_, reference) =
+				query::symbol_at(&snapshot.references, file, key.start)?;
+			let Definition::Item(loc) = reference.definition() else {
 				return None;
 			};
 			let DeclKind::PackageInstance(instance) =
@@ -205,7 +204,7 @@ pub(super) fn complete(
 			};
 			let target = snapshot.sema.decls.namespaces.package_instances()
 				[usize::from(instance)]
-			.package?;
+			.package()?;
 			let params =
 				&snapshot.sema.decls.package_param_lists[target.as_usize()];
 			let items = params
@@ -227,21 +226,15 @@ pub(super) fn complete(
 						.then_some((name, param.loc, is_const))
 				})
 				.enumerate()
-				.map(|(at, (name, loc, is_const))| {
-					let mut item = slot_item(
+				.map(|(at, (name, loc, _is_const))| {
+					slot_item(
 						snapshot,
 						name,
 						Definition::Item(loc),
 						at,
 						None,
 						label_details,
-					);
-					if matches!(entry, Entry::Unmarked) && is_const {
-						item.insert_text =
-							Some(format!("const {}", item.label));
-						item.filter_text = Some(item.label.clone());
-					}
-					item
+					)
 				})
 				.collect();
 			Some(items)

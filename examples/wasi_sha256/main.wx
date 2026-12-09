@@ -7,11 +7,11 @@
 // each argument is a path relative to the preopened directory, or `-` for
 // standard input. The hash itself is the generic `sha256` package: this file
 // only moves bytes and formats the result.
-package "wasi" as wasi { M = heap }
+use package("wasi")::<M = heap> as wasi;
 
-package "sha256" as sha256;
+use package("sha256") as sha256;
 use wasi::{Errno, Fd};
-package "alloc" as alloc;
+use package("alloc") as alloc;
 type Arena = alloc::BumpAllocator<heap>;
 
 #[memory_limits{ min_pages: 1 }]

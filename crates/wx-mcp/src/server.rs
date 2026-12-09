@@ -33,7 +33,7 @@ package from disk, so it sees your latest edits.
 then wx_describe for one item.
 - Items are named by their paths as written in the root package's entry \
 file: its own items unprefixed (`net::Client`), a dependency's through the \
-package instance naming it (`package \"json\" as json;` gives `json::Value`), \
+package instance naming it (`use package(\"json\") as json;` gives `json::Value`), \
 core's unprefixed, as the prelude makes them. Paths the tools print can be \
 passed back to them.
 - The core library's source is the resource wx://core/main.wx.";

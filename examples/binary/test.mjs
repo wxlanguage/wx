@@ -39,7 +39,7 @@ func write_${name}(bytes: target::*[u8], value: ${type}) -> (u32, ${size}, ${siz
     }).join("\n");
     const names = formats.flatMap(([name]) => [`read_${name}`, `write_${name}`]);
     await writeFile(join(dir, "main.wx"), `
-package "binary" as binary;
+use package("binary") as binary;
 use binary::{Reader, Writer};
 use ptr::address;
 #[memory_limits{ min_pages: 1 }]

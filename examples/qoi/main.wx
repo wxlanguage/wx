@@ -1,7 +1,7 @@
 // QOI (Quite OK Image) decoding without an allocator.
 // The host must supply distinct input and output memories so they cannot alias.
 // WX keeps their pointer types separate; the host owns the import contract.
-package "binary" as binary;
+use package("binary") as binary;
 
 use ptr::RawPtr;
 use binary::Reader;

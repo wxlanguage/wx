@@ -2,7 +2,7 @@
 // of a buffer the caller gives it and returns a view of the digits, so it
 // works in any memory and with any output (a file descriptor, a buffer, a
 // test). Print with `fd.write(arena, fmt::decimal(buffer, 42))`.
-package "slices" as slices;
+use package("slices") as slices;
 
 /// The room `decimal` needs for any `u32`.
 pub const DECIMAL_LEN: u32 = 10;

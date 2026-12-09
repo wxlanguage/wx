@@ -10,7 +10,7 @@
 // zero-initialises a fresh memory, so slot 0 means "empty" without a
 // bootstrap step.
 
-package "telegram" as telegram;
+use package("telegram") as telegram;
 
 use ptr::RawPtr;
 use telegram::{Command, Input, Response, Text};

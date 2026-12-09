@@ -14,7 +14,7 @@ const source = `
 import "host" as host { memory heap: u32; }
 use host::heap;
 use ptr::RawPtr;
-package "wasi" as wasi { M = heap }
+use package("wasi")::<M = heap> as wasi;
 
 // Host-reserved cells, disjoint from the tested payload/storage regions.
 func io() -> wasi::IoScratch {

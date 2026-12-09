@@ -125,6 +125,7 @@ define_text! {
 		// compound tokens
 		ExportLBrace => "export {",
 		FuncParen    => "func(",
+		PackageParen => "package(",
 		// binary operators
 		Add       => "+",
 		Sub       => "-",
@@ -808,24 +809,39 @@ impl<'a> Builder<'a> {
 					}
 				}
 			}
-			ast::Item::PackageConst { name, ty, .. } => {
-				let items = [
+			ast::Item::PackageConst {
+				name, ty, default, ..
+			} => {
+				let mut items = vec![
 					self.text(Text::Package),
 					self.text(Text::Const),
 					self.symbol(name.inner),
 					self.text(Text::ColonSp),
 					self.build_type_expression(*ty),
-					self.text(Text::Semi),
 				];
+				if let Some(default) = default {
+					items.push(self.text(Text::EqSp));
+					items.push(self.build_const_argument(*default));
+				}
+				items.push(self.text(Text::Semi));
 				self.arena.concat(&items)
 			}
-			ast::Item::PackageType { name, bounds, .. } => {
+			ast::Item::PackageType {
+				name,
+				bounds,
+				default,
+				..
+			} => {
 				let mut items = Vec::new();
 				items.push(self.text(Text::Package));
 				items.push(self.text(Text::TypeKw));
 				items.push(self.symbol(name.inner));
 				items.extend(generic_params);
 				self.push_bounds(&mut items, *bounds);
+				if let Some(default) = default {
+					items.push(self.text(Text::EqSp));
+					items.push(self.build_type_expression(*default));
+				}
 				items.push(self.text(Text::Semi));
 				self.arena.concat(&items)
 			}
@@ -935,30 +951,6 @@ impl<'a> Builder<'a> {
 				*bounds,
 				*body,
 			),
-			ast::Item::PackageInstance {
-				package,
-				alias,
-				open_brace,
-				arguments,
-			} => {
-				let mut parts = vec![
-					self.text(Text::Package),
-					self.source_text(*package),
-					self.text(Text::As),
-					self.symbol(alias.inner),
-				];
-				match *open_brace {
-					Some(open_brace) => {
-						parts.push(self.text(Text::Space));
-						parts.push(self.build_generic_bindings(
-							TextSpan::new(open_brace, span.end),
-							*arguments,
-						));
-					}
-					None => parts.push(self.text(Text::Semi)),
-				}
-				self.arena.concat(&parts)
-			}
 			ast::Item::Use { tree } => {
 				let mut items: Vec<NodeId> = Vec::new();
 				items.push(self.text(Text::Use));
@@ -1021,6 +1013,57 @@ impl<'a> Builder<'a> {
 					&entries,
 				);
 				self.arena.concat(&[segment, colons, group])
+			}
+			ast::UseTree::Package {
+				package,
+				type_args,
+				rest,
+			} => {
+				let open = self.text(Text::PackageParen);
+				let key = self.source_text(package);
+				let close = self.text(Text::RParen);
+				let head = match type_args {
+					Some(args) => {
+						let args = self
+							.build_named_type_args(self.ast.type_args(args));
+						self.arena.concat(&[open, key, close, args])
+					}
+					None => self.arena.concat(&[open, key, close]),
+				};
+				match rest {
+					ast::UsePackageRest::Alias(alias) => {
+						let as_kw = self.text(Text::As);
+						let alias = self.symbol(alias.inner);
+						self.arena.concat(&[head, as_kw, alias])
+					}
+					ast::UsePackageRest::Path(rest) => {
+						let colons = self.text(Text::ColonColon);
+						let rest = self.build_use_tree(self.ast.use_tree(rest));
+						self.arena.concat(&[head, colons, rest])
+					}
+					ast::UsePackageRest::Group { branches, braces } => {
+						let colons = self.text(Text::ColonColon);
+						let entries: Vec<_> = self
+							.ast
+							.spanned(branches)
+							.map(|branch| {
+								(branch.span, self.build_use_tree(branch.inner))
+							})
+							.collect();
+						let group = self.build_filled_list(
+							braces,
+							Text::LBrace,
+							Text::RBrace,
+							&entries,
+						);
+						self.arena.concat(&[head, colons, group])
+					}
+					ast::UsePackageRest::Glob => {
+						let colons = self.text(Text::ColonColon);
+						let star = self.text(Text::Star);
+						self.arena.concat(&[head, colons, star])
+					}
+				}
 			}
 		}
 	}
@@ -3211,6 +3254,27 @@ impl<'a> Builder<'a> {
 						items.push(self.text(Text::EqSp));
 						items.push(self.build_type_argument(arg));
 					}
+				}
+			}
+		}
+		items.push(self.text(Text::Gt));
+		self.arena.concat(&items)
+	}
+
+	fn build_named_type_args(&mut self, args: ast::TypeArgs) -> NodeId {
+		let mut items: SmallVec<[NodeId; 8]> =
+			smallvec![self.text(Text::ColonColonLt)];
+		if let Some(labels) = args.labels {
+			let labels = self.ast.list(labels);
+			let values = self.ast.list(args.values);
+			for (i, (label, &arg)) in labels.iter().zip(values).enumerate() {
+				if i > 0 {
+					items.push(self.text(Text::CommaSp));
+				}
+				items.push(self.symbol(label.inner));
+				if !self.ast.is_shorthand(args, i) {
+					items.push(self.text(Text::EqSp));
+					items.push(self.build_type_argument(arg));
 				}
 			}
 		}

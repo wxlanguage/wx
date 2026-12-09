@@ -1491,6 +1491,7 @@ impl Semantics {
 				| NameUse::Constant
 				| NameUse::Pattern
 				| NameUse::Type
+				| NameUse::TypeArgument
 		) {
 			return Vec::new();
 		}

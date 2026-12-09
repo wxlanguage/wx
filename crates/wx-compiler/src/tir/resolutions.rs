@@ -539,7 +539,7 @@ impl Semantics {
 		is_local: impl Fn(SymbolU32) -> bool,
 		found: &mut Vec<(SymbolU32, Definition)>,
 	) {
-		if used_as == NameUse::Type {
+		if matches!(used_as, NameUse::Type | NameUse::TypeArgument) {
 			let chain = std::iter::successors(Some(frame), |&frame| {
 				self.generic_frames.parent(frame)
 			});
@@ -589,9 +589,10 @@ impl Semantics {
 					&& kind.type_role() != Some(TypeRole::Namespace))
 					|| self.generic_frames.resolve(frame, name).is_some()
 			}
-			NameUse::Type | NameUse::Pattern | NameUse::Constant => {
-				self.generic_frames.resolve(frame, name).is_some()
-			}
+			NameUse::Type
+			| NameUse::TypeArgument
+			| NameUse::Pattern
+			| NameUse::Constant => self.generic_frames.resolve(frame, name).is_some(),
 			_ => false,
 		};
 		let listed = |name: SymbolU32, kind: DeclKind| {

@@ -11,7 +11,7 @@
 //   - Swarm event publishing (`thermostat_mode_changed`, `overheat_alert`) and
 //     event handling (`event_window_opened`, `event_window_closed`)
 
-package "myrmic" as myrmic { M = heap }
+use package("myrmic")::<M = heap> as myrmic;
 
 mod config;
 

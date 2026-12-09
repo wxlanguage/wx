@@ -4735,6 +4735,17 @@ impl<'ctx> Parser<'ctx> {
 		use_span: TextSpan,
 	) -> Result<Spanned<UseTree>, ()> {
 		let token = parser.lexer.peek();
+		if token.inner == Token::Keyword(Keyword::Package) {
+			let package_span = parser.lexer.next().span;
+			if parser.lexer.peek().inner == Token::OpenParen {
+				return Self::parse_use_package(parser, package_span);
+			}
+			let segment = Spanned {
+				inner: Keyword::Package.symbol(),
+				span: package_span,
+			};
+			return Self::parse_use_tree_after(parser, segment);
+		}
 		if Self::starts_path(token.inner)
 			|| matches!(token.inner, Token::Star | Token::OpenBrace)
 		{
@@ -4753,6 +4764,144 @@ impl<'ctx> Parser<'ctx> {
 				alias: None,
 			},
 			span: missing.span,
+		})
+	}
+
+	/// `package("name")` or `package("name")::<M = heap>` at the root of a `use`
+	/// tree, followed by `as alias`, `::path`, `::{ .. }`, or `::*`. The
+	/// `package` keyword has already been consumed and `(` is next.
+	fn parse_use_package(
+		parser: &mut Parser,
+		package_span: TextSpan,
+	) -> Result<Spanned<UseTree>, ()> {
+		_ = parser.lexer.next(); // consume "("
+		let package = parser.next_expect(Token::String)?.span;
+		let Ok(close_paren) = parser.next_expect(Token::CloseParen) else {
+			let missing = Spanned {
+				inner: Keyword::Error.symbol(),
+				span: TextSpan::new(package.end, package.end),
+			};
+			return Ok(Spanned {
+				inner: UseTree::Package {
+					package,
+					type_args: None,
+					rest: UsePackageRest::Alias(missing),
+				},
+				span: TextSpan::new(package_span.start, package.end),
+			});
+		};
+		let close_paren = close_paren.span;
+
+		let mut type_args = None;
+		let mut head_end = close_paren.end;
+		let mut pending_colons = None;
+
+		if parser.lexer.peek().inner == Token::ColonColon {
+			let colons = parser.lexer.next();
+			if parser.at_open_angle() {
+				let args = parser.parse_named_type_args()?;
+				head_end = args.span.end;
+				type_args = Some(parser.ast.push_type_args(args));
+			} else {
+				pending_colons = Some(colons);
+			}
+		}
+
+		let colons = pending_colons.or_else(|| {
+			(parser.lexer.peek().inner == Token::ColonColon)
+				.then(|| parser.lexer.next())
+		});
+		if let Some(colons) = colons {
+			let token = parser.lexer.peek();
+			let (rest, end) = match token.inner {
+				Token::Star => {
+					(UsePackageRest::Glob, parser.lexer.next().span.end)
+				}
+				Token::OpenBrace => {
+					let branches =
+						parser.separated(BRACES, Self::parse_use_tree)?;
+					let branches = parser.push_delimited_nodes(branches);
+					(
+						UsePackageRest::Group {
+							branches: branches.inner,
+							braces: branches.span,
+						},
+						branches.span.end,
+					)
+				}
+				token if Self::is_segment_identifier(token) => {
+					let rest = Self::parse_use_tree(parser)?;
+					let end = rest.span.end;
+					let rest = parser.ast.push_node(rest.inner, rest.span);
+					(UsePackageRest::Path(rest), end)
+				}
+				_ => {
+					parser.diagnostics.push(report_expected_use_segment(
+						parser.file_id,
+						token,
+					));
+					let at = colons.span.end;
+					let missing = Spanned {
+						inner: Keyword::Error.symbol(),
+						span: TextSpan::new(at, at),
+					};
+					let rest = parser.ast.push_node(
+						UseTree::Name {
+							segment: missing,
+							alias: None,
+						},
+						missing.span,
+					);
+					(UsePackageRest::Path(rest), at)
+				}
+			};
+			return Ok(Spanned {
+				inner: UseTree::Package {
+					package,
+					type_args,
+					rest,
+				},
+				span: TextSpan::new(package_span.start, end),
+			});
+		}
+
+		let token = parser.lexer.peek();
+		if token.inner == Token::Keyword(Keyword::As) {
+			_ = parser.lexer.next(); // consume "as"
+			let alias = parser.expect_identifier()?;
+			return Ok(Spanned {
+				inner: UseTree::Package {
+					package,
+					type_args,
+					rest: UsePackageRest::Alias(alias),
+				},
+				span: TextSpan::new(package_span.start, alias.span.end),
+			});
+		}
+
+		parser.diagnostics.push(
+			Diagnostic::error()
+				.with_code(DiagnosticCode::MissingPackageAlias.code())
+				.with_message(
+					"a package import requires an `as` alias or a `::` path",
+				)
+				.with_label(
+					SourceSpan::new(parser.file_id, token.span)
+						.primary_label()
+						.with_message("expected `as <name>` or `::` here"),
+				),
+		);
+		let missing = Spanned {
+			inner: Keyword::Error.symbol(),
+			span: TextSpan::new(head_end, head_end),
+		};
+		Ok(Spanned {
+			inner: UseTree::Package {
+				package,
+				type_args,
+				rest: UsePackageRest::Alias(missing),
+			},
+			span: TextSpan::new(package_span.start, head_end),
 		})
 	}
 
@@ -4780,6 +4929,13 @@ impl<'ctx> Parser<'ctx> {
 	/// (`a::{b::{c, d}, e}`) — there is no single prefix to collect.
 	fn parse_use_tree(parser: &mut Parser) -> Result<Spanned<UseTree>, ()> {
 		let segment = parser.expect_path_root()?;
+		Self::parse_use_tree_after(parser, segment)
+	}
+
+	fn parse_use_tree_after(
+		parser: &mut Parser,
+		segment: Spanned<SymbolU32>,
+	) -> Result<Spanned<UseTree>, ()> {
 		let token = parser.lexer.peek();
 		if token.inner == Token::ColonColon {
 			let colons = parser.lexer.next();
@@ -4865,34 +5021,32 @@ impl<'ctx> Parser<'ctx> {
 		})
 	}
 
-	/// `package const`, `package type`, or a package instance.
+	/// `package const` or `package type`.
 	fn parse_crate_item(
 		parser: &mut Parser,
 	) -> Result<Spanned<ParsedItem>, ()> {
 		let package_span = parser.lexer.next().span;
-		if parser.lexer.peek().inner == Token::String {
-			return Parser::parse_package_instance(parser, package_span);
-		}
 		let (item, generics, end) = match parser.peek_keyword() {
 			Some(Keyword::Const) => {
 				parser.lexer.next();
 				let name = parser.expect_identifier()?;
 				parser.next_expect(Token::Colon)?;
 				let ty = parser.parse_type_expression()?;
-				let end = if parser.lexer.next_if(Token::Eq).is_some() {
-					let value =
-						parser.parse_expression(BindingPower::Default)?;
-					let span = parser.ast.exprs.spans[usize::from(value)];
-					parser.report_crate_member_body(span);
-					span.end
-				} else {
-					parser.ast.types.spans[usize::from(ty)].end
-				};
+				let (default, end) =
+					if parser.lexer.next_if(Token::Eq).is_some() {
+						let value = parser.parse_const_argument()?;
+						let end =
+							parser.ast.consts.spans[usize::from(value)].end;
+						(Some(value), end)
+					} else {
+						(None, parser.ast.types.spans[usize::from(ty)].end)
+					};
 				(
 					Item::PackageConst {
 						package_at: package_span.start,
 						name,
 						ty,
+						default,
 					},
 					None,
 					end,
@@ -4904,25 +5058,26 @@ impl<'ctx> Parser<'ctx> {
 				let name_span = name.span;
 				let generics = parser.parse_optional_generics()?;
 				let bounds = parser.parse_optional_bounds()?;
-				let end = if parser.lexer.next_if(Token::Eq).is_some() {
-					let body = parser.parse_type_expression()?;
-					parser.report_crate_member_body(
-						parser.ast.types.spans[usize::from(body)],
-					);
-					parser.ast.types.spans[usize::from(body)].end
-				} else {
-					match bounds {
-						Some(bounds) => {
-							parser.ast.bounds.spans[usize::from(bounds)].end
-						}
-						None => name_span.end,
-					}
-				};
+				let (default, end) =
+					if parser.lexer.next_if(Token::Eq).is_some() {
+						let body = parser.parse_type_expression()?;
+						let end = parser.ast.types.spans[usize::from(body)].end;
+						(Some(body), end)
+					} else {
+						let end = match bounds {
+							Some(bounds) => {
+								parser.ast.bounds.spans[usize::from(bounds)].end
+							}
+							None => name_span.end,
+						};
+						(None, end)
+					};
 				(
 					Item::PackageType {
 						package_at: package_span.start,
 						name,
 						bounds,
+						default,
 					},
 					generics,
 					end,
@@ -4939,68 +5094,6 @@ impl<'ctx> Parser<'ctx> {
 		Ok(Spanned {
 			inner: ParsedItem { item, generics },
 			span: TextSpan::new(package_span.start, end),
-		})
-	}
-
-	fn report_crate_member_body(&mut self, span: TextSpan) {
-		self.diagnostics.push(
-			Diagnostic::error()
-				.with_code(DiagnosticCode::PackageMemberHasBody.code())
-				.with_message("a package member cannot have a body")
-				.with_label(
-					Label::primary(self.file_id, span)
-						.with_message("remove this body"),
-				),
-		);
-	}
-
-	/// `package "name" as alias;` or `package "name" as alias { ... }`. The
-	/// trailing `;` when there is no argument block is left for the caller,
-	/// like every other item's.
-	fn parse_package_instance(
-		parser: &mut Parser,
-		package_span: TextSpan,
-	) -> Result<Spanned<ParsedItem>, ()> {
-		let package = parser.next_expect(Token::String)?.span;
-
-		let token = parser.lexer.peek();
-		let alias = if matches!(parser.peek_keyword(), Some(Keyword::As)) {
-			_ = parser.lexer.next(); // consume "as"
-			parser.expect_identifier()?
-		} else {
-			parser.diagnostics.push(
-				Diagnostic::error()
-					.with_code(DiagnosticCode::MissingPackageAlias.code())
-					.with_message("a package instance requires an `as` alias")
-					.with_label(
-						SourceSpan::new(parser.file_id, token.span)
-							.primary_label()
-							.with_message("expected `as <name>` here"),
-					),
-			);
-			Spanned {
-				inner: Keyword::Error.symbol(),
-				span: TextSpan::new(token.span.start, token.span.start),
-			}
-		};
-
-		let (open_brace, arguments, end) =
-			if parser.lexer.peek().inner == Token::OpenBrace {
-				let bindings = parser.parse_generic_bindings()?;
-				(Some(bindings.span.start), bindings.inner, bindings.span.end)
-			} else {
-				(None, List::EMPTY, package.end.max(alias.span.end))
-			};
-
-		Ok(Spanned {
-			span: TextSpan::new(package_span.start, end),
-			inner: Item::PackageInstance {
-				package,
-				alias,
-				open_brace,
-				arguments,
-			}
-			.into(),
 		})
 	}
 

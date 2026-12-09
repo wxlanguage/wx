@@ -11,37 +11,37 @@ const N5: u32 = 2 + 3;
 const N6: u32 = 3 + 3;
 const N7: u32 = 3 + 4;
 
-package "leaf" as a0 { T = u32, const N = 0 }
+use package("leaf")::<T = u32, N = 0> as a0;
 
-package "leaf" as a1 { T = u32, const N = 1 }
+use package("leaf")::<T = u32, N = 1> as a1;
 
-package "leaf" as a2 { T = u32, const N = 2 }
+use package("leaf")::<T = u32, N = 2> as a2;
 
-package "leaf" as a3 { T = u32, const N = 3 }
+use package("leaf")::<T = u32, N = 3> as a3;
 
-package "leaf" as a4 { T = u32, const N = 4 }
+use package("leaf")::<T = u32, N = 4> as a4;
 
-package "leaf" as a5 { T = u32, const N = 5 }
+use package("leaf")::<T = u32, N = 5> as a5;
 
-package "leaf" as a6 { T = u32, const N = 6 }
+use package("leaf")::<T = u32, N = 6> as a6;
 
-package "leaf" as a7 { T = u32, const N = 7 }
+use package("leaf")::<T = u32, N = 7> as a7;
 
-package "mid" as b0 { T = u32, const N = N0 }
+use package("mid")::<T = u32, N = N0> as b0;
 
-package "mid" as b1 { T = u32, const N = N1 }
+use package("mid")::<T = u32, N = N1> as b1;
 
-package "mid" as b2 { T = u32, const N = N2 }
+use package("mid")::<T = u32, N = N2> as b2;
 
-package "mid" as b3 { T = u32, const N = N3 }
+use package("mid")::<T = u32, N = N3> as b3;
 
-package "mid" as b4 { T = u32, const N = N4 }
+use package("mid")::<T = u32, N = N4> as b4;
 
-package "mid" as b5 { T = u32, const N = N5 }
+use package("mid")::<T = u32, N = N5> as b5;
 
-package "mid" as b6 { T = u32, const N = N6 }
+use package("mid")::<T = u32, N = N6> as b6;
 
-package "mid" as b7 { T = u32, const N = N7 }
+use package("mid")::<T = u32, N = N7> as b7;
 
 func case0(x: a0::Wrap<a0::heap::&u8>, f: a0::Flag, g: a0::state) -> (
     b0::Wrap<b0::heap::&u8>,

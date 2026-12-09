@@ -41,7 +41,7 @@
 //
 // Not tested: a 64-bit memory (`M::Size = u64`).
 
-package "alloc" as alloc;
+use package("alloc") as alloc;
 
 #[memory_limits{ min_pages: 1 }]
 memory heap: u32;

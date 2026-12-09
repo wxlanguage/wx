@@ -8623,7 +8623,7 @@ mod tests {
 					(
 						"main.wx".to_string(),
 						format!(
-							"package \"dep\" as dep; use dep::S; {import}
+							"use package(\"dep\") as dep; use dep::S; {import}
 							 func f(x: S) -> u32 {{ x.extension() }}"
 						),
 					),

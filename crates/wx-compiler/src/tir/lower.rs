@@ -11555,9 +11555,9 @@ mod tests {
 			(
 				"/app/main.wx",
 				r#"
-				package "counter" as a { const INIT = 10, const STEP = 3 }
-				package "counter" as a2 { const INIT = 10, const STEP = 3 }
-				package "counter" as b { const INIT = 100, const STEP = 7 }
+				use package("counter")::<INIT = 10, STEP = 3> as a;
+				use package("counter")::<INIT = 10, STEP = 3> as a2;
+				use package("counter")::<INIT = 100, STEP = 7> as b;
 
 				func bump_a() -> i32 { a::bump() }
 				func bump_a2() -> i32 { a2::bump() }
@@ -11647,8 +11647,8 @@ mod tests {
 				#[memory_limits{ min_pages: 1 }]
 				memory mem_b: u32;
 
-				package "buf" as a { M = mem_a, const TAG = 1 }
-				package "buf" as b { M = mem_b, const TAG = 2 }
+				use package("buf")::<M = mem_a, TAG = 1> as a;
+				use package("buf")::<M = mem_b, TAG = 2> as b;
 
 				func byte_a() -> u8 { a::first_byte_plus_tag() }
 				func byte_b() -> u8 { b::first_byte_plus_tag() }
@@ -11721,8 +11721,8 @@ mod tests {
 			(
 				"/app/main.wx",
 				r#"
-				package "ops" as a { const FACTOR = 3 }
-				package "ops" as b { const FACTOR = 10 }
+				use package("ops")::<FACTOR = 3> as a;
+				use package("ops")::<FACTOR = 10> as b;
 
 				struct Local(v: i32);
 				impl Local: a::Scale {
@@ -11785,8 +11785,8 @@ mod tests {
 				"/app/main.wx",
 				r#"
 				const FOUR: u32 = 2 + 2;
-				package "dep" as a { const N = 4 }
-				package "dep" as b { const N = FOUR }
+				use package("dep")::<N = 4> as a;
+				use package("dep")::<N = FOUR> as b;
 
 				func read(p: b::heap::*u32, g: b::state, flag: b::Flag) -> u32 {
 					p.* + g.get() + match (flag) {
@@ -11860,10 +11860,8 @@ mod tests {
 				package const C: u32;
 				package const D: u32;
 				package const E: u32;
-				pub package "leaf" as inner {
-					T = T, const A = A, const B = B,
-					const C = C, const D = D, const E = E,
-				}
+				pub use package("leaf")::<T = T, A = A, B = B,
+					C = C, D = D, E = E,> as inner;
 				"#,
 			),
 			(
@@ -11874,14 +11872,10 @@ mod tests {
 				const THREE: u32 = 3;
 				const FOUR: u32 = 4;
 				const FIVE: u32 = 5;
-				package "mid" as mid {
-					const E = FIVE, const D = FOUR, const C = THREE,
-					const B = TWO, const A = ONE, T = u32,
-				}
-				package "leaf" as direct {
-					T = u32, const A = 1, const B = 2,
-					const C = 3, const D = 4, const E = 5,
-				}
+				use package("mid")::<E = FIVE, D = FOUR, C = THREE,
+					B = TWO, A = ONE, T = u32,> as mid;
+				use package("leaf")::<T = u32, A = 1, B = 2,
+					C = 3, D = 4, E = 5,> as direct;
 				func run() -> u32 {
 					local x: mid::inner::Wrap<u32> = mid::inner::Wrap(7, 11);
 					local y: direct::Wrap<u32> = direct::id(x);
@@ -11941,7 +11935,7 @@ mod tests {
 				"/mid/main.wx",
 				r#"
 				package const K: u32;
-				pub package "leaf" as inner { const N = K }
+				pub use package("leaf")::<N = K> as inner;
 
 				pub func inspect(t: inner::Token) -> u32 {
 					match (t.mode) {
@@ -11955,8 +11949,8 @@ mod tests {
 			(
 				"/app/main.wx",
 				r#"
-				package "leaf" as direct { const N = 40 }
-				package "mid" as m { const K = 40 }
+				use package("leaf")::<N = 40> as direct;
+				use package("mid")::<K = 40> as m;
 
 				func on_val() -> u32 { m::inspect(direct::make(direct::Mode::On)) }
 				func off_val() -> u32 { m::inspect(direct::make(direct::Mode::Off)) }
@@ -12147,5 +12141,59 @@ mod tests {
 			// 10 + 25 + 7 = 42
 			assert_eq!(result, 42);
 		}
+	}
+
+	#[test]
+	fn package_parameter_defaults_execute_and_share_identity() {
+		let (mir, bytes) = emit_manifest_wasm(&[
+			(
+				"/app/wx.json",
+				r#"{
+					"entry": "main.wx",
+					"dependencies": { "counter": { "type": "local", "path": "../counter" } }
+				}"#,
+			),
+			("/counter/wx.json", r#"{ "entry": "main.wx" }"#),
+			(
+				"/counter/main.wx",
+				r#"
+				pub package const INIT: i32 = 10;
+				pub package const STEP: i32 = 3;
+				global mut count: i32 = INIT;
+				pub func bump() -> i32 {
+					count.set(count.get() + STEP);
+					count.get()
+				}
+				"#,
+			),
+			(
+				"/app/main.wx",
+				r#"
+				use package("counter") as def;
+				use package("counter")::<INIT = 10, STEP = 3> as explicit;
+				use package("counter")::<STEP = 5> as fast;
+
+				func run() -> i32 {
+					local a = def::bump();      // 13
+					local b = explicit::bump(); // 16 (shared with def)
+					local c = fast::bump();     // 15 (INIT defaults to 10, STEP = 5)
+					a * 10000 + b * 100 + c
+				}
+				export { run }
+				"#,
+			),
+		]);
+		assert_eq!(mir.globals.len(), 2);
+
+		let engine = wasmtime::Engine::default();
+		let module = wasmtime::Module::new(&engine, &bytes)
+			.expect("lowered module must be valid Wasm");
+		let mut store = wasmtime::Store::new(&engine, ());
+		let instance = wasmtime::Instance::new(&mut store, &module, &[])
+			.expect("module must instantiate");
+		let run = instance
+			.get_typed_func::<(), i32>(&mut store, "run")
+			.unwrap();
+		assert_eq!(run.call(&mut store, ()).unwrap(), 131615);
 	}
 }

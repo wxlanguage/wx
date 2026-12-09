@@ -4,7 +4,7 @@
 // `"temperature"` events, and drives the `"heat_relay"` DigitalState outlet
 // in response to `command_set_heating`.
 
-package "myrmic" as myrmic { M = heap }
+use package("myrmic")::<M = heap> as myrmic;
 
 use ptr::RawPtr;
 use myrmic::{HandlerResult, Metadata, Option, Outlet, Tap};

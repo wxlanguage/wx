@@ -4,7 +4,7 @@
 // command table, and a handler. There is no framework edit and no command
 // hardcoded in the library.
 
-package "telegram" as telegram;
+use package("telegram") as telegram;
 
 use telegram::{Command, Input, Response};
 

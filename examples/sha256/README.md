@@ -10,7 +10,7 @@ The package itself is a library. The exported `hash`, `hmac`, `pbkdf2` and
 generic functions; WX callers should use the generic API directly.
 
 ```wx
-package "sha256" as sha256;
+use package("sha256") as sha256;
 
 // One shot: hash a view of any memory into a view of any other.
 local digest = arena.allocate_slice_uninit::<T = u8>(32);

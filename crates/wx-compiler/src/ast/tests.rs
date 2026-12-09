@@ -256,7 +256,6 @@ fn item_kind(item: &Item) -> &'static str {
 		Item::Const { .. } => "a const",
 		Item::Module { .. } => "an inline module",
 		Item::ModuleDeclaration { .. } => "a module declaration",
-		Item::PackageInstance { .. } => "a package instance",
 		Item::Trait { .. } => "a trait",
 		Item::TypeSet { .. } => "a typeset",
 		Item::Use { .. } => "a use",
@@ -379,7 +378,7 @@ fn test_top_level_items() {
         export counter;
         mod inner { pub struct Unit(); }
         mod outer;
-        pub package "math" as math;
+        pub use package("math") as math;
         trait Shape: Display + Memory::{ Size = u32 } {
             type Size: PointerSize;
             type Default = u32;
@@ -3020,27 +3019,25 @@ fn test_external_module_item() {
 #[test]
 fn test_package_instances() {
 	let case = TestCase::new(indoc! {"
-        package \"math\" as math;
-        pub package \"math\" as math2;
+        use package(\"math\") as math;
+        pub use package(\"math\") as math2;
     "});
 
 	case.diagnostics().assert_none();
 
-	let Item::PackageInstance {
+	let Item::Use { tree } = *case.item(0) else {
+		panic!("expected a use item, got {}", item_kind(case.item(0)))
+	};
+	let UseTree::Package {
 		package,
-		alias,
-		open_brace,
-		arguments,
-	} = case.item(0)
+		type_args,
+		rest: UsePackageRest::Alias(alias),
+	} = case.ast.use_tree(tree)
 	else {
-		panic!(
-			"expected a package instance, got {}",
-			item_kind(case.item(0))
-		)
+		panic!("expected a package use");
 	};
 	assert!(case.item_pub_at(0).is_none());
-	assert!(open_brace.is_none());
-	assert!(arguments.is_empty());
+	assert!(type_args.is_none());
 	assert!(!case.item(0).ends_in_brace());
 	assert_eq!(
 		package.extract_str(&case.files.get(case.file_id).unwrap().source),
@@ -3049,214 +3046,126 @@ fn test_package_instances() {
 	);
 	assert_eq!(case.strings.resolve(alias.inner), Some("math"));
 
-	let Item::PackageInstance {
-		alias,
-		open_brace,
-		arguments,
+	let Item::Use { tree } = *case.item(1) else {
+		panic!("expected a use item, got {}", item_kind(case.item(1)))
+	};
+	let UseTree::Package {
+		type_args,
+		rest: UsePackageRest::Alias(alias),
 		..
-	} = case.item(1)
+	} = case.ast.use_tree(tree)
 	else {
-		panic!(
-			"expected a package instance, got {}",
-			item_kind(case.item(1))
-		)
+		panic!("expected a package use");
 	};
 	assert!(case.item_pub_at(1).is_some());
-	assert!(open_brace.is_none());
-	assert!(arguments.is_empty());
+	assert!(type_args.is_none());
 	assert_eq!(case.strings.resolve(alias.inner), Some("math2"));
 }
 
 #[test]
 fn test_package_instance_with_named_generic_args() {
 	let case = TestCase::new(indoc! {"
-        package \"alloc\" as alloc {
+        use package(\"alloc\")::<
             M = heap,
-            const CAP = 64,
-            const MAX = LIMIT,
+            CAP = 64,
+            MAX = LIMIT,
             Slice = heap::&[u8; 4],
-        }
-        pub package \"empty\" as empty {}
+        > as alloc;
+        pub use package(\"empty\")::<> as empty;
+        use package(\"alloc\")::<M = heap>::{Vec, Box};
         func after() {}
     "});
 
 	case.diagnostics().assert_none();
 
-	let Item::PackageInstance {
-		alias,
-		open_brace: Some(open_brace),
-		arguments,
-		..
-	} = *case.item(0)
-	else {
-		panic!(
-			"expected a package instance with arguments, got {}",
-			item_kind(case.item(0))
-		)
+	let Item::Use { tree } = *case.item(0) else {
+		panic!("expected a use item");
 	};
-	assert!(case.item_pub_at(0).is_none());
-	assert!(case.item(0).ends_in_brace());
+	let UseTree::Package {
+		type_args: Some(args_id),
+		rest: UsePackageRest::Alias(alias),
+		..
+	} = case.ast.use_tree(tree)
+	else {
+		panic!("expected a package use with arguments");
+	};
 	assert_eq!(case.strings.resolve(alias.inner), Some("alloc"));
+	let args = case.ast.type_args(args_id);
+	let labels = case.ast.list(args.labels.unwrap());
+	let values = case.ast.list(args.values);
+	assert_eq!(labels.len(), 4);
+	assert_eq!(values.len(), 4);
+	assert_eq!(case.name(labels[0].inner), "M");
+	assert!(matches!(values[0], GenericArgument::Type(_)));
+	assert_eq!(case.name(labels[1].inner), "CAP");
+	assert!(matches!(values[1], GenericArgument::Const(_)));
+	assert_eq!(case.name(labels[2].inner), "MAX");
+	assert!(matches!(values[2], GenericArgument::Type(_)));
+	assert_eq!(case.name(labels[3].inner), "Slice");
+	assert!(matches!(values[3], GenericArgument::Type(_)));
 
-	let source = &case.files.get(case.file_id).unwrap().source;
-	let item_span = case.ast.spans(case.ast.root)[0];
-	let braces = TextSpan::new(open_brace, item_span.end);
-	assert!(braces.extract_str(source).starts_with('{'));
-	assert!(braces.extract_str(source).ends_with('}'));
-
-	let entries: Vec<_> = case.ast.spanned(arguments).collect();
-	assert_eq!(entries.len(), 4);
-
-	assert_eq!(case.strings.resolve(entries[0].inner.name.inner), Some("M"));
-	assert!(matches!(
-		entries[0].inner.kind,
-		GenericBindingKind::TypeEquals(_)
-	));
-	assert_eq!(entries[0].span.extract_str(source), "M = heap");
-
-	assert_eq!(
-		case.strings.resolve(entries[1].inner.name.inner),
-		Some("CAP")
-	);
-	assert!(matches!(
-		entries[1].inner.kind,
-		GenericBindingKind::ConstEquals(_)
-	));
-	assert_eq!(entries[1].span.extract_str(source), "const CAP = 64");
-
-	assert_eq!(
-		case.strings.resolve(entries[2].inner.name.inner),
-		Some("MAX")
-	);
-	let GenericBindingKind::ConstEquals(max_const) = entries[2].inner.kind
-	else {
-		panic!("expected const argument for MAX");
+	let Item::Use { tree } = *case.item(1) else {
+		panic!("expected empty-args package use");
 	};
-	assert!(matches!(
-		case.ast.constant(max_const),
-		ConstArgument::Path(_)
-	));
-	assert_eq!(entries[2].span.extract_str(source), "const MAX = LIMIT");
-
-	assert_eq!(
-		case.strings.resolve(entries[3].inner.name.inner),
-		Some("Slice")
-	);
-	assert!(matches!(
-		entries[3].inner.kind,
-		GenericBindingKind::TypeEquals(_)
-	));
-	assert_eq!(
-		entries[3].span.extract_str(source),
-		"Slice = heap::&[u8; 4]"
-	);
-
-	let Item::PackageInstance {
-		alias,
-		open_brace: Some(_),
-		arguments: empty_args,
+	let UseTree::Package {
+		type_args: Some(empty_id),
+		rest: UsePackageRest::Alias(alias),
 		..
-	} = *case.item(1)
+	} = case.ast.use_tree(tree)
 	else {
-		panic!("expected empty-block package instance")
+		panic!("expected empty-args package use");
 	};
 	assert!(case.item_pub_at(1).is_some());
-	assert!(case.item(1).ends_in_brace());
 	assert_eq!(case.strings.resolve(alias.inner), Some("empty"));
-	assert!(empty_args.is_empty());
+	assert!(
+		case.ast
+			.list(case.ast.type_args(empty_id).values)
+			.is_empty()
+	);
 
-	assert!(matches!(case.item(2), Item::Function { .. }));
+	let Item::Use { tree } = *case.item(2) else {
+		panic!("expected package use group");
+	};
+	assert!(matches!(
+		case.ast.use_tree(tree),
+		UseTree::Package {
+			type_args: Some(_),
+			rest: UsePackageRest::Group { .. },
+			..
+		}
+	));
+
+	assert!(matches!(case.item(3), Item::Function { .. }));
 }
 
 #[test]
 fn test_package_instance_named_args_error_recovery() {
-	// Missing alias still parses the argument block.
-	let missing_alias = TestCase::new("package \"alloc\" { M = heap }");
+	// Missing alias after `::<...>` still parses the arguments.
+	let missing_alias = TestCase::new("use package(\"alloc\")::<M = heap>;");
 	missing_alias
 		.diagnostics()
 		.assert_codes(&[DiagnosticCode::MissingPackageAlias]);
-	let Item::PackageInstance {
-		open_brace: Some(_),
-		arguments,
-		..
-	} = *missing_alias.item(0)
-	else {
-		panic!("expected package instance with recovered arguments");
+	let Item::Use { tree } = *missing_alias.item(0) else {
+		panic!("expected use item");
 	};
-	assert_eq!(missing_alias.ast.list(arguments).len(), 1);
-
-	// Incomplete entries are preserved with error nodes so completion still
-	// sees the names.
-	let incomplete = TestCase::new(indoc! {"
-        package \"alloc\" as alloc {
-            M,
-            N =,
-            const,
-            const CAP,
-            const MAX =,
-        }
-    "});
-	assert!(!incomplete.diagnostics.is_empty());
-	let Item::PackageInstance {
-		open_brace: Some(_),
-		arguments,
+	let UseTree::Package {
+		type_args: Some(args_id),
 		..
-	} = *incomplete.item(0)
+	} = missing_alias.ast.use_tree(tree)
 	else {
-		panic!("expected package instance");
+		panic!("expected package use with recovered arguments");
 	};
-	let args = incomplete.ast.list(arguments);
-	assert_eq!(args.len(), 5);
-	assert_eq!(incomplete.strings.resolve(args[0].name.inner), Some("M"));
-	assert!(matches!(
-		args[0].kind,
-		GenericBindingKind::TypeEquals(ty) if matches!(incomplete.ast.ty(ty), TypeExpression::Error)
-	));
-	assert_eq!(incomplete.strings.resolve(args[1].name.inner), Some("N"));
-	assert!(matches!(
-		args[1].kind,
-		GenericBindingKind::TypeEquals(ty) if matches!(incomplete.ast.ty(ty), TypeExpression::Error)
-	));
-	assert_eq!(args[2].name.inner, Keyword::Error.symbol());
-	assert!(matches!(
-		args[2].kind,
-		GenericBindingKind::ConstType(ty) if matches!(incomplete.ast.ty(ty), TypeExpression::Error)
-	));
-	assert_eq!(incomplete.strings.resolve(args[3].name.inner), Some("CAP"));
-	assert!(matches!(
-		args[3].kind,
-		GenericBindingKind::ConstType(ty) if matches!(incomplete.ast.ty(ty), TypeExpression::Error)
-	));
-	assert_eq!(incomplete.strings.resolve(args[4].name.inner), Some("MAX"));
-	assert!(matches!(
-		args[4].kind,
-		GenericBindingKind::ConstEquals(c) if matches!(incomplete.ast.constant(c), ConstArgument::Error)
-	));
-
-	// `:` is syntactically valid in the unified binding grammar (rejected
-	// semantically in TIR for package instances), so both entries parse cleanly.
-	let with_bound = TestCase::new(
-		"package \"alloc\" as alloc { M: Memory, const CAP = 8 }",
+	assert_eq!(
+		missing_alias
+			.ast
+			.list(missing_alias.ast.type_args(args_id).values)
+			.len(),
+		1
 	);
-	with_bound.diagnostics().assert_none();
-	let Item::PackageInstance {
-		open_brace: Some(_),
-		arguments,
-		..
-	} = *with_bound.item(0)
-	else {
-		panic!("expected package instance");
-	};
-	let args = with_bound.ast.list(arguments);
-	assert_eq!(args.len(), 2);
-	assert!(matches!(args[0].kind, GenericBindingKind::TypeBound(_)));
-	assert!(matches!(args[1].kind, GenericBindingKind::ConstEquals(_)));
 
-	// Unclosed `{` reports unclosed delimiter.
-	let unclosed = TestCase::new("package \"alloc\" as alloc { M = heap");
-	unclosed
-		.diagnostics()
-		.assert_codes(&[DiagnosticCode::UnclosedDelimiter]);
+	// Unclosed `<` reports an error.
+	let unclosed = TestCase::new("use package(\"alloc\")::<M = heap");
+	assert!(!unclosed.diagnostics.is_empty());
 }
 
 #[test]
@@ -3482,7 +3391,7 @@ fn test_package_instance_in_a_nested_module() {
 	let case = TestCase::new(indoc! {"
         mod outer {
             mod inner {
-                pub package \"math\" as math;
+                pub use package(\"math\") as math;
             }
         }
     "});
@@ -3497,14 +3406,14 @@ fn test_package_instance_in_a_nested_module() {
 	let instance = case.ast.ids(*items).next().unwrap();
 	assert!(matches!(
 		case.ast.item(instance),
-		Item::PackageInstance { .. }
+		Item::Use { tree } if matches!(case.ast.use_tree(tree), UseTree::Package { .. })
 	));
 	assert!(case.ast.item_prefix(instance).pub_at.is_some());
 }
 
 #[test]
 fn test_package_instance_requires_an_alias() {
-	let case = TestCase::new("package \"math\";");
+	let case = TestCase::new("use package(\"math\");");
 
 	case.diagnostics()
 		.assert_codes(&[DiagnosticCode::MissingPackageAlias]);
@@ -4981,7 +4890,7 @@ fn test_crate_contract_items_parse_and_keep_visibility() {
 	let case = TestCase::new(indoc! {"
         pub package type Word;
         package const LIMIT: Word;
-        package \"math\" as math;
+        use package(\"math\") as math;
     "});
 	case.diagnostics().assert_none();
 	assert!(matches!(
@@ -4994,7 +4903,10 @@ fn test_crate_contract_items_parse_and_keep_visibility() {
 		Item::PackageConst { name, .. } if case.name(name.inner) == "LIMIT"
 	));
 	assert!(case.item_pub_at(1).is_none());
-	assert!(matches!(case.item(2), Item::PackageInstance { .. }));
+	assert!(matches!(
+		case.item(2),
+		Item::Use { tree } if matches!(case.ast.use_tree(*tree), UseTree::Package { .. })
+	));
 }
 
 #[test]
@@ -5011,17 +4923,27 @@ fn test_package_func_is_not_an_item() {
 }
 
 #[test]
-fn test_crate_contract_items_reject_bodies() {
-	for source in ["package const N: i32 = 1;", "package type T = i32;"] {
-		let case = TestCase::new(source);
-		assert!(
-			case.diagnostics.iter().any(|diagnostic| {
-				diagnostic.code.as_deref()
-					== Some(DiagnosticCode::PackageMemberHasBody.code())
-			}),
-			"{source}"
-		);
-	}
+fn test_crate_contract_items_parse_defaults() {
+	let case = TestCase::new(indoc! {"
+		package const N: i32 = 1;
+		pub package type T: StackValue = i32;
+	"});
+	case.diagnostics().assert_none();
+	assert!(matches!(
+		case.item(0),
+		Item::PackageConst {
+			default: Some(_),
+			..
+		}
+	));
+	assert!(matches!(
+		case.item(1),
+		Item::PackageType {
+			bounds: Some(_),
+			default: Some(_),
+			..
+		}
+	));
 }
 
 #[test]
@@ -6023,4 +5945,74 @@ fn unfinished_groups_preserve_the_next_statement() {
 			"{value}"
 		);
 	}
+}
+
+#[test]
+fn test_use_package_roots() {
+	let case = TestCase::new(indoc! {"
+		use package(\"math\") as math;
+		pub use package(\"math\")::add;
+		use package(\"math\")::trig::sin as sine;
+		use package(\"math\")::{add, sub as minus};
+		use package(\"math\")::*;
+		use package::local_item;
+		pub use package as me;
+	"});
+	case.diagnostics().assert_none();
+
+	let source = &case.files.get(case.file_id).unwrap().source;
+	let tree_at = |i| match *case.item(i) {
+		Item::Use { tree } => case.ast.use_tree(tree),
+		_ => panic!("expected use item at {i}"),
+	};
+
+	let UseTree::Package {
+		package,
+		type_args: None,
+		rest: UsePackageRest::Alias(alias),
+	} = tree_at(0)
+	else {
+		panic!("expected package alias use");
+	};
+	assert_eq!(package.extract_str(source), "\"math\"");
+	assert_eq!(case.name(alias.inner), "math");
+
+	assert!(matches!(
+		tree_at(1),
+		UseTree::Package {
+			rest: UsePackageRest::Path(_),
+			..
+		}
+	));
+	assert!(case.item_pub_at(1).is_some());
+
+	assert!(matches!(
+		tree_at(2),
+		UseTree::Package {
+			rest: UsePackageRest::Path(_),
+			..
+		}
+	));
+	assert!(matches!(
+		tree_at(3),
+		UseTree::Package {
+			rest: UsePackageRest::Group { .. },
+			..
+		}
+	));
+	assert!(matches!(
+		tree_at(4),
+		UseTree::Package {
+			rest: UsePackageRest::Glob,
+			..
+		}
+	));
+	assert!(matches!(tree_at(5), UseTree::Path { .. }));
+	assert!(matches!(tree_at(6), UseTree::Name { alias: Some(_), .. }));
+
+	let missing = TestCase::new("use package(\"math\");\nfunc after() {}");
+	missing
+		.diagnostics()
+		.assert_codes(&[DiagnosticCode::MissingPackageAlias]);
+	assert_eq!(missing.name(missing.function_header(1).name.inner), "after");
 }

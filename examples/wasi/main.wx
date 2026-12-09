@@ -1,6 +1,6 @@
 // Allocation-free, typed WASI Preview 1 operations over application-owned memory.
 //
-//   package "wasi" as wasi { M = heap }
+//   use package("wasi")::<M = heap> as wasi;
 //
 // The application exports M as "memory" for the host. It chooses the allocator,
 // storage regions and lifetimes. Operations never allocate or retain buffers;
@@ -9,7 +9,7 @@
 use ptr::RawPtr;
 
 pub mod raw;
-package "slices" as slices;
+use package("slices") as slices;
 
 /// Preview 1 uses 32-bit addresses.
 pub package type M: Memory::{ Size = u32 };

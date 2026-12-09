@@ -70,7 +70,7 @@ expression: case.tree()
 
 (mod-decl outer)
 
-(package pub "math" math)
+(use pub (as package("math") math))
 
 (trait Shape
   (supertraits Display + Memory::{ Size = u32 })

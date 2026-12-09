@@ -154,7 +154,7 @@ shapes::Point::origin — func origin() -> Point  [main.wx:7:18]"
 		),
 		(
 			"app/main.wx",
-			"package \"geometry\" as geometry;\nfunc main() {}\n",
+			"use package(\"geometry\") as geometry;\nfunc main() {}\n",
 		),
 		("lib/wx.json", r#"{ "entry": "lib.wx" }"#),
 		(
@@ -199,7 +199,7 @@ shapes::Point::origin — func origin() -> Point  [main.wx:7:18]"
 			),
 			(
 				"app/main.wx",
-				"memory heap: u32;\npackage \"buf\" as b { M = heap, const CAP = 64 }\nfunc run() -> u32 { b::cap() }\n",
+				"memory heap: u32;\nuse package(\"buf\")::<M = heap, CAP = 64> as b;\nfunc run() -> u32 { b::cap() }\n",
 			),
 			("buf/wx.json", r#"{ "entry": "main.wx" }"#),
 			(
@@ -238,7 +238,7 @@ shapes::Point::origin — func origin() -> Point  [main.wx:7:18]"
 			"{line2}"
 		);
 		assert!(
-			line2.contains("CAP (column 38): `package const CAP: u32`"),
+			line2.contains("CAP (column 32): `package const CAP: u32`"),
 			"{line2}"
 		);
 		let line3 = crate::tools::inspect::inspect(
@@ -247,7 +247,7 @@ shapes::Point::origin — func origin() -> Point  [main.wx:7:18]"
 		)
 		.unwrap();
 		assert!(
-			line3.contains("package \"buf\" as b { M = heap, const CAP = 64 }"),
+			line3.contains("use package(\"buf\")::<M = heap, CAP = 64> as b"),
 			"{line3}"
 		);
 	}

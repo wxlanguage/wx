@@ -197,6 +197,13 @@ impl Semantics {
 					}
 					true
 				}
+				// An argument whose type expression already failed to resolve
+				// (`ERROR`) was reported at its own error.
+				(ParamKind::Const { .. }, ast::GenericArgument::Type(_))
+					if *arg == TypeIndex::ERROR =>
+				{
+					true
+				}
 				(ParamKind::Const { .. }, ast::GenericArgument::Type(_)) => {
 					self.diagnostics.push(report_argument_kind(
 						strings,

@@ -1,7 +1,7 @@
 #[memory_limits{ min_pages: 4 }]
 memory heap: u32;
 
-package "math" as math;
+use package("math") as math;
 
 use ptr::RawPtr;
 use math::Float;

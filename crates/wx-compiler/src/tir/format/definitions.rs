@@ -11,8 +11,9 @@ use std::fmt::Write as _;
 use string_interner::symbol::SymbolU32;
 
 use crate::ast::{Keyword, Spanned, StringInterner};
+use crate::tir::ItemLoc;
 use crate::tir::clauses::AssumptionEnvIdx;
-use crate::tir::decls::{PackageInstanceIdx, PackageParamKind};
+use crate::tir::decls::PackageInstanceIdx;
 use crate::tir::format::TypeFormatter;
 use crate::tir::typecheck::InferenceTable;
 use crate::tir::{
@@ -192,6 +193,12 @@ impl<'a> DefinitionFormatter<'a> {
 						sema.decls.item(param.loc).name,
 						ty,
 					);
+					if let Some(default) =
+						sema.package_param_defaults[usize::from(index)]
+					{
+						f.push_str(" = ");
+						self.write_type(f, default);
+					}
 				}
 				DeclKind::PackageType(index) => {
 					let param = &sema.decls.package_params[usize::from(index)];
@@ -204,6 +211,12 @@ impl<'a> DefinitionFormatter<'a> {
 							index: param.index,
 						},
 					);
+					if let Some(default) =
+						sema.package_param_defaults[usize::from(index)]
+					{
+						f.push_str(" = ");
+						self.write_type(f, default);
+					}
 				}
 				DeclKind::TypeAlias(index) => {
 					let alias = &sema.decls.aliases[usize::from(index)];
@@ -274,7 +287,7 @@ impl<'a> DefinitionFormatter<'a> {
 					f.push_str(self.name(sema.decls.item(decl.loc).name));
 				}
 				DeclKind::PackageInstance(index) => {
-					self.write_package_instance(f, index)
+					self.write_package_instance(f, key, index)
 				}
 			},
 			Definition::GenericParam { frame, index } => {
@@ -917,47 +930,58 @@ impl<'a> DefinitionFormatter<'a> {
 		self.write_type(f, ty);
 	}
 
-	/// `package "key" as alias { const N = 4, T = u8 }`: a package instance
+	/// `use package("key")::<N = 4, T = u8> as alias`: a package instance
 	/// with the arguments it is given. A self-package instance (`package::`)
 	/// is named by no name of its own, only by the key each dependent
 	/// declares it under; `documentation` says where its source is.
 	fn write_package_instance(
 		&self,
 		f: &mut String,
+		loc: ItemLoc,
 		index: PackageInstanceIdx,
 	) {
 		let sema = self.sema;
 		let decl =
 			&sema.decls.namespaces.package_instances()[usize::from(index)];
-		let Some(package_name) = decl.package_name else {
-			f.push_str("package");
-			return;
-		};
-		f.push_str("package \"");
-		f.push_str(self.name(package_name));
-		f.push_str("\" as ");
-		f.push_str(self.name(sema.decls.item(decl.loc).name));
-		let Some(target) = decl.package else {
-			return;
-		};
-		let args = sema
-			.types
-			.list(sema.package_instance_args[usize::from(index)]);
-		let params = &sema.decls.package_param_lists[target.as_usize()];
-		if params.is_empty() || params.len() != args.len() {
-			return;
-		}
-		f.push_str(" { ");
-		write_separated(f, params.iter().zip(args), |f, (&param, &arg)| {
-			let param = &sema.decls.package_params[usize::from(param)];
-			if param.kind == PackageParamKind::Const {
-				f.push_str("const ");
+		let (key, target) = match decl.kind {
+			crate::tir::decls::PackageInstanceKind::SelfPackage(_) => {
+				f.push_str("package");
+				return;
 			}
-			f.push_str(self.name(sema.decls.item(param.loc).name));
-			f.push_str(" = ");
-			self.write_type(f, arg);
-		});
-		f.push_str(" }");
+			crate::tir::decls::PackageInstanceKind::Dependency {
+				key,
+				package,
+			} => (key, Some(package)),
+			crate::tir::decls::PackageInstanceKind::Unknown { key } => {
+				(key, None)
+			}
+		};
+		f.push_str("use package(\"");
+		f.push_str(self.name(key));
+		f.push_str("\")");
+		if let Some(target) = target {
+			let args = sema
+				.types
+				.list(sema.package_instance_args[usize::from(index)]);
+			let params = &sema.decls.package_param_lists[target.as_usize()];
+			if !params.is_empty() && params.len() == args.len() {
+				f.push_str("::<");
+				write_separated(
+					f,
+					params.iter().zip(args),
+					|f, (&param, &arg)| {
+						let param =
+							&sema.decls.package_params[usize::from(param)];
+						f.push_str(self.name(sema.decls.item(param.loc).name));
+						f.push_str(" = ");
+						self.write_type(f, arg);
+					},
+				);
+				f.push('>');
+			}
+		}
+		f.push_str(" as ");
+		f.push_str(self.name(sema.decls.item(loc).name));
 	}
 }
 

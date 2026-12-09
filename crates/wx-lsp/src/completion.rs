@@ -28,7 +28,7 @@ use wx_compiler::ast::{
 	GenericBindingKind, GenericParam, ImportDeclaration, ImportEntry, InColumn,
 	Item, ItemId, List, NamedList, PatId, Path, PathSegment, Pattern,
 	PatternElement, PatternFieldItem, QualifiedPathRoot, Spanned, Statement,
-	TypeExpression, TypeId, UseTree, rest_span,
+	TypeExpression, TypeId, UsePackageRest, UseTree, rest_span,
 };
 use wx_compiler::diagnostics::{SourceSpan, TextOffset, TextSpan};
 use wx_compiler::tir::{
@@ -464,12 +464,12 @@ pub(crate) enum SlotSite {
 		entry: Entry,
 		written: Vec<SymbolU32>,
 	},
-	/// The name of a parameter in a `package "dep" as alias { .. }` block,
-	/// the `entry` at the cursor: a parameter of the target package of the
-	/// instance whose alias is written at `alias`, not among the `written`
-	/// ones.
+	/// The name of a parameter in a `use package("dep")::< .. >` list,
+	/// minus those written already.
 	PackageParam {
-		alias: TextSpan,
+		/// The quoted dependency key span, whose `Site::Label` reference
+		/// resolves to the target package.
+		key: TextSpan,
 		entry: Entry,
 		written: Vec<SymbolU32>,
 	},
@@ -661,17 +661,25 @@ impl Cursor<'_> {
 			Item::Function { header, body } => {
 				self.function(header, generic_params, *body)
 			}
-			Item::PackageConst { name, ty, .. }
-			| Item::Memory { name, size: ty, .. } => {
+			Item::PackageConst {
+				name, ty, default, ..
+			} => Within::Signature(Anchor::Name(name.span)).position(
+				self.ty(*ty).or_else(|| self.const_argument((*default)?)),
+			),
+			Item::Memory { name, size: ty, .. } => {
 				Within::Signature(Anchor::Name(name.span))
 					.position(self.ty(*ty))
 			}
-			Item::PackageType { name, bounds, .. } => {
-				Within::Signature(Anchor::Name(name.span)).position(
-					self.generic_params(generic_params)
-						.or_else(|| self.bound((*bounds)?)),
-				)
-			}
+			Item::PackageType {
+				name,
+				bounds,
+				default,
+				..
+			} => Within::Signature(Anchor::Name(name.span)).position(
+				self.generic_params(generic_params)
+					.or_else(|| self.bound((*bounds)?))
+					.or_else(|| self.ty((*default)?)),
+			),
 			Item::Global {
 				name, ty, value, ..
 			} => self.constant(name.span, *ty, *value),
@@ -787,25 +795,6 @@ impl Cursor<'_> {
 			Item::Export { .. }
 			| Item::ExportBlock { .. }
 			| Item::ModuleDeclaration { .. } => None,
-			// Between the quotes, or after the opening one of a literal not
-			// closed yet; or inside the `{ .. }` argument block.
-			Item::PackageInstance {
-				package,
-				alias,
-				open_brace,
-				arguments,
-				..
-			} => {
-				if package.start < self.offset && self.offset <= package.end {
-					return Within::Use(scope).position(Some(
-						Site::PackageKey { literal: *package },
-					));
-				}
-				let open = (*open_brace)?;
-				Within::Use(scope).position(
-					self.package_bindings(alias.span, *arguments, open),
-				)
-			}
 		}
 	}
 
@@ -893,6 +882,75 @@ impl Cursor<'_> {
 								})
 								.collect(),
 						})),
+					}
+				}
+			}
+			UseTree::Package {
+				package,
+				type_args,
+				rest,
+			} => {
+				if package.start < self.offset && self.offset <= package.end {
+					return Within::Use(scope)
+						.position(Some(Site::PackageKey { literal: package }));
+				}
+				if let Some(args_id) = type_args
+					&& let Some(site) = self
+						.package_type_args(package, self.ast.type_args(args_id))
+				{
+					return Within::Use(scope).position(Some(site));
+				}
+				match rest {
+					UsePackageRest::Alias(_) | UsePackageRest::Glob => None,
+					UsePackageRest::Path(rest) => {
+						let rest = self.ast.use_tree(rest);
+						return self.use_tree(rest, Some(package), scope);
+					}
+					UsePackageRest::Group { branches, braces } => {
+						if !self.inside(braces) {
+							None
+						} else {
+							let trees = self.ast.list(branches);
+							let at = self.child_index_by(
+								self.ast.spans(branches),
+								|span| *span,
+							);
+							match at.map(|index| trees[index]) {
+								Some(UseTree::Name {
+									segment: name, ..
+								}) if !self.at(name.span) => None,
+								Some(
+									branch @ (UseTree::Path { .. }
+									| UseTree::Glob { .. }
+									| UseTree::Group { .. }),
+								) => {
+									return self.use_tree(
+										branch,
+										Some(package),
+										scope,
+									);
+								}
+								_ => Some(Site::Reference(
+									ReferenceSite::Import {
+										prefix: package,
+										written: (trees.iter().enumerate())
+											.filter(|&(index, _)| {
+												Some(index) != at
+											})
+											.filter_map(
+												|(_, tree)| match tree {
+													UseTree::Name {
+														segment,
+														..
+													} => Some(segment.inner),
+													_ => None,
+												},
+											)
+											.collect(),
+									},
+								)),
+							}
+						}
 					}
 				}
 			}
@@ -1013,48 +1071,43 @@ impl Cursor<'_> {
 		}
 	}
 
-	/// A `package "dep" as alias { .. }` argument list, in its braces:
-	/// parameter names on the left, types/constants on the right.
-	fn package_bindings(
+	/// A `use package("dep")::< .. >` argument list: parameter names on the
+	/// left, types/constants on the right.
+	fn package_type_args(
 		&self,
-		alias: TextSpan,
-		bindings: List<GenericBinding>,
-		open_brace: TextOffset,
+		key: TextSpan,
+		args: wx_compiler::ast::TypeArgs,
 	) -> Option<Site> {
-		if self.offset <= open_brace {
+		let ast = self.ast;
+		let labels = args.labels.map(|labels| ast.list(labels));
+		let label_at = labels
+			.and_then(|labels| self.child_index_by(labels, |label| label.span));
+		if label_at.is_none()
+			&& let Some(&argument) = self
+				.child_by(ast.list(args.values), |&argument| {
+					ast.generic_argument_span(argument)
+				}) {
+			return match argument {
+				GenericArgument::Type(ty) => {
+					self.ty_as(ty, NameUse::TypeArgument)
+				}
+				GenericArgument::Const(constant) => {
+					self.const_argument(constant)
+				}
+			};
+		}
+		let labels = labels?;
+		if label_at.is_none() && !self.inside(args.span) {
 			return None;
 		}
-		let list = self.ast.list(bindings);
-		let spans = self.ast.spans(bindings);
-		let at = self.child_index_by(spans, |&span| span);
-		let mut entry = Entry::Unmarked;
-		if let Some(at) = at {
-			let binding = &list[at];
-			if !self.at(binding.name.span) {
-				return match binding.kind {
-					GenericBindingKind::TypeEquals(ty)
-					| GenericBindingKind::ConstType(ty) => self.ty(ty),
-					GenericBindingKind::TypeBound(bound) => self.bound(bound),
-					GenericBindingKind::TypeBoundEquals(bound, ty) => {
-						self.bound(bound).or_else(|| self.ty(ty))
-					}
-					GenericBindingKind::ConstEquals(value) => {
-						self.const_argument(value)
-					}
-					GenericBindingKind::ConstTypeEquals(ty, value) => {
-						self.ty(ty).or_else(|| self.const_argument(value))
-					}
-				};
-			}
-			entry = self.entry(binding);
-		}
+		let written = (labels.iter().enumerate())
+			.filter(|&(index, _)| Some(index) != label_at)
+			.map(|(_, label)| label.inner)
+			.collect();
 		Some(Site::Slot(SlotSite::PackageParam {
-			alias,
-			entry,
-			written: (list.iter().enumerate())
-				.filter(|&(index, _)| Some(index) != at)
-				.map(|(_, binding)| binding.name.inner)
-				.collect(),
+			key,
+			entry: Entry::Unmarked,
+			written,
 		}))
 	}
 
@@ -1393,6 +1446,10 @@ impl Cursor<'_> {
 	}
 
 	fn ty(&self, ty: TypeId) -> Option<Site> {
+		self.ty_as(ty, NameUse::Type)
+	}
+
+	fn ty_as(&self, ty: TypeId, used_as: NameUse) -> Option<Site> {
 		let ast = self.ast;
 		if !self.at(ast.type_span(ty)) {
 			return None;
@@ -1400,10 +1457,10 @@ impl Cursor<'_> {
 		match ast.ty(ty) {
 			// A type the parser expected and did not find, or a bare type name.
 			TypeExpression::Error | TypeExpression::Ident(_) => {
-				Some(Site::Reference(ReferenceSite::Name(NameUse::Type)))
+				Some(Site::Reference(ReferenceSite::Name(used_as)))
 			}
 			TypeExpression::Path(segments) => {
-				self.path(ast.list(segments), NameUse::Type)
+				self.path(ast.list(segments), used_as)
 			}
 			TypeExpression::Tuple { elements } => self
 				.ty(*self
@@ -1708,7 +1765,9 @@ impl Cursor<'_> {
 					ast.generic_argument_span(argument)
 				}) {
 			return match argument {
-				GenericArgument::Type(ty) => self.ty(ty),
+				GenericArgument::Type(ty) => {
+					self.ty_as(ty, NameUse::TypeArgument)
+				}
 				GenericArgument::Const(constant) => {
 					self.const_argument(constant)
 				}

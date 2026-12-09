@@ -6,7 +6,7 @@
 //
 // Instantiate with your cell's 32-bit linear memory and export it as `"memory"`:
 //
-//   package "myrmic" as myrmic { M = heap }
+//   use package("myrmic")::<M = heap> as myrmic;
 //
 //   #[memory_limits{ min_pages: 1 }]
 //   memory heap: u32;
