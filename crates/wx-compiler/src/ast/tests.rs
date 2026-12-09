@@ -58,6 +58,12 @@ impl TestCase {
 	}
 
 	/// The signature of the function item at `index`.
+	/// The generic parameters item `index` declares.
+	fn generic_params(&self, index: usize) -> List<GenericParam> {
+		self.ast
+			.generic_params(self.ast.ids(self.ast.root).nth(index).unwrap())
+	}
+
 	fn function_signature(&self, index: usize) -> &FunctionSignature {
 		let Item::Function { signature, .. } = self.item(index) else {
 			panic!(
@@ -152,7 +158,10 @@ impl TestCase {
 
 	/// The entries of function `index`'s block; see [`TestCase::entries`].
 	fn function_block(&self, index: usize) -> Vec<Entry> {
-		let Item::Function { block, .. } = self.item(index) else {
+		let Item::Function {
+			body: Some(block), ..
+		} = self.item(index)
+		else {
 			panic!(
 				"item {index} is {}, not a function",
 				item_kind(self.item(index))
@@ -231,8 +240,8 @@ fn shape_of(expression: &str) -> String {
 /// parsed instead of only what was wanted.
 fn item_kind(item: &Item) -> &'static str {
 	match item {
-		Item::Function { .. } => "a function",
-		Item::FunctionDeclaration { .. } => "a function declaration",
+		Item::Function { body: Some(_), .. } => "a function",
+		Item::Function { body: None, .. } => "a function declaration",
 		Item::PackageConst { .. } => "a package constant",
 		Item::PackageType { .. } => "a package type",
 		Item::Global { .. } => "a global",
@@ -572,23 +581,18 @@ fn test_impl() {
 		panic!("item 0 is {}, not an impl", item_kind(case.item(0)))
 	};
 	assert_eq!(items.len(), 1);
-	let ImplItem::Function {
-		pub_at,
-		attributes,
-		signature,
-		..
-	} = &case.ast.list(*items)[0]
-	else {
+	let member = case.ast.ids(*items).next().unwrap();
+	let Item::Function { signature, .. } = case.ast.item(member) else {
 		panic!("expected a method")
 	};
-	let signature = case.ast.signature(*signature);
+	let ItemPrefix {
+		pub_at, attributes, ..
+	} = case.ast.item_prefix(member);
+	let signature = case.ast.signature(signature);
 	assert_eq!(case.name(signature.name.inner), "double");
 	assert!(pub_at.is_some(), "`pub func` should record a pub span");
 	assert_eq!(attributes.len(), 1);
-	assert_eq!(
-		case.name(case.ast.list(*attributes)[0].name.inner),
-		"inline"
-	);
+	assert_eq!(case.name(case.ast.list(attributes)[0].name.inner), "inline");
 }
 
 #[test]
@@ -682,6 +686,39 @@ fn an_impl_header_takes_its_type_then_one_trait() {
 					"{source}"
 				);
 			},
+		);
+	}
+}
+
+#[test]
+fn members_parse_as_any_item() {
+	// An impl's and a trait's members are read as items anywhere are, with
+	// no rule of their own: what each body takes, and what a member must
+	// write there, is checking's question.
+	for source in [
+		"impl P { func f(); func g() {} }",
+		"impl P { const N: u32; func g() {} }",
+		"impl P { type A; func g() {} }",
+		"impl P { struct S(x: i32); func g() {} }",
+		"trait T { const N = 1; func g(); }",
+		"trait T { global G: u32 = 0; func g(); }",
+		"const X: u32; func g() {}",
+	] {
+		let case = TestCase::new(source);
+		case.diagnostics().assert_none();
+		let items = match case.item(0) {
+			Item::InherentImpl { items, .. } | Item::Trait { items, .. } => {
+				case.ast.list(*items)
+			}
+			_ => case.ast.list(case.ast.root),
+		};
+		let Item::Function { signature, .. } = items.last().unwrap() else {
+			panic!("{source}: expected `g` last")
+		};
+		assert_eq!(
+			case.name(case.ast.signature(*signature).name.inner),
+			"g",
+			"{source}"
 		);
 	}
 }
@@ -797,38 +834,34 @@ fn test_trait_items() {
 	);
 	assert_eq!(items.len(), 3);
 
-	let TraitItem::Const { name, .. } = &case.ast.list(*items)[0] else {
+	let Item::Const { name, .. } = &case.ast.list(*items)[0] else {
 		panic!("expected an associated const")
 	};
 	assert_eq!(case.name(name.inner), "SIZE");
 
 	// `render` is abstract, `grow` carries a default body
-	let TraitItem::Function {
-		signature, body, ..
+	// `render` is a declaration, which impls provide
+	let Item::Function {
+		signature,
+		body: None,
 	} = &case.ast.list(*items)[1]
 	else {
-		panic!("expected a trait method")
+		panic!("`func render(self: Self);` has no default body")
 	};
 	let signature = case.ast.signature(*signature);
 	assert_eq!(case.name(signature.name.inner), "render");
-	assert!(
-		body.is_none(),
-		"`func render(self: Self);` has no default body"
-	);
 
-	let TraitItem::Function {
+	let grow = case.ast.ids(*items).nth(2).unwrap();
+	let Item::Function {
 		signature,
-		body,
-		attributes,
-		..
-	} = &case.ast.list(*items)[2]
+		body: Some(_),
+	} = case.ast.item(grow)
 	else {
-		panic!("expected a trait method")
+		panic!("`grow` has a default body")
 	};
-	let signature = case.ast.signature(*signature);
+	let signature = case.ast.signature(signature);
 	assert_eq!(case.name(signature.name.inner), "grow");
-	assert!(body.is_some(), "`grow` has a default body");
-	assert_eq!(attributes.len(), 1);
+	assert_eq!(case.ast.item_prefix(grow).attributes.len(), 1);
 }
 
 /// The `pub` has to survive parsing even where it is an error, or the
@@ -844,10 +877,9 @@ fn test_pub_on_impl_assoc_type_is_recorded() {
 	let Item::TraitImpl { items, .. } = case.item(0) else {
 		panic!("expected trait impl item")
 	};
-	let ImplItem::AssocType { pub_at, .. } = &case.ast.list(*items)[0] else {
-		panic!("expected an associated type")
-	};
-	assert!(pub_at.is_some());
+	let member = case.ast.ids(*items).next().unwrap();
+	assert!(matches!(case.ast.item(member), Item::TypeAlias { .. }));
+	assert!(case.ast.item_prefix(member).pub_at.is_some());
 }
 
 #[test]
@@ -1531,7 +1563,7 @@ fn a_loop_parameter_without_an_initial_value_is_reported() {
 	] {
 		let case = TestCase::new(&format!("func f() {{ {body} }}"));
 		case.diagnostics()
-			.assert_codes(&[DiagnosticCode::MissingInitializer]);
+			.assert_codes(&[DiagnosticCode::MissingLocalInitializer]);
 	}
 }
 
@@ -1570,7 +1602,7 @@ fn a_missing_expression_is_reported_once_where_it_was_expected() {
 		("f(a, :)", DiagnosticCode::UnexpectedToken),
 		("break 1 +", DiagnosticCode::IncompleteExpression),
 		("return -", DiagnosticCode::IncompleteExpression),
-		("local x = ;", DiagnosticCode::MissingInitializer),
+		("local x = ;", DiagnosticCode::MissingLocalInitializer),
 		// The operand is what is missing, not the initializer.
 		("local x = 1 + ;", DiagnosticCode::IncompleteExpression),
 	] {
@@ -2854,24 +2886,17 @@ fn test_invalid_attribute_and_namespace_diagnostics() {
 
 #[test]
 fn test_missing_initializer() {
+	// A local needs its value where it is written; a global, like any
+	// item's body, is checking's to ask for.
 	let case = TestCase::new(indoc! {"
         func f() {
             local x: i32
         }
-        global y: i32
+        global y: i32;
     "});
-	let missing_initializer_count = case
-		.diagnostics
-		.iter()
-		.filter(|d| {
-			d.code.as_deref() == Some(DiagnosticCode::MissingInitializer.code())
-		})
-		.count();
-	assert_eq!(
-		missing_initializer_count, 2,
-		"expected one MissingInitializer for local and one for global"
-	);
-	assert_eq!(case.ast.root.len(), 1);
+	case.diagnostics()
+		.assert_codes(&[DiagnosticCode::MissingLocalInitializer]);
+	assert_eq!(case.ast.root.len(), 2);
 	// The local is kept, its value an error node.
 	let [statement] = *case.function_block(0) else {
 		panic!("expected the local to be kept");
@@ -2881,6 +2906,7 @@ fn test_missing_initializer() {
 		Entry::Statement(Statement::LocalDefinition { value, .. })
 			if matches!(case.ast.expr(value), Expression::Error)
 	));
+	assert!(matches!(case.item(1), Item::Global { value: None, .. }));
 }
 
 #[test]
@@ -2949,7 +2975,7 @@ fn test_module_pub_items_and_associated_types() {
 	assert!(case.item_pub_at(2).is_some());
 	assert!(matches!(
 		case.ast.list(*trait_items)[0],
-		TraitItem::AssociatedType { ref bounds, .. }
+		Item::TypeAlias { ref bounds, .. }
 			if matches!(
 				bounds.map(|b| case.ast.bound(b)),
 				Some(BoundExpression::BoundList(list)) if list.len() == 2
@@ -2964,7 +2990,7 @@ fn test_module_pub_items_and_associated_types() {
 	};
 	assert!(matches!(
 		case.ast.list(*impl_items)[0],
-		ImplItem::AssocType { .. }
+		Item::TypeAlias { body: Some(_), .. }
 	));
 }
 
@@ -3230,14 +3256,11 @@ fn generic_binding_supports_combined_constraint_and_value() {
 		"func f<M: Memory where { Size: UnsignedInt = u32, const ALIGN: u32 = 8 }>() {}",
 	);
 	case.diagnostics().assert_none();
-	let Item::Function { signature, .. } = case.item(0) else {
-		panic!("expected function");
-	};
-	let sig = case.ast.signature(*signature);
+	assert!(matches!(case.item(0), Item::Function { .. }));
 	let GenericParam::Type {
 		bounds: Some(bound),
 		..
-	} = case.ast.list(sig.generic_params)[0]
+	} = case.ast.list(case.generic_params(0))[0]
 	else {
 		panic!("expected bounded type param");
 	};
@@ -3355,7 +3378,7 @@ fn test_generic_signatures() {
 	let signature = case.function_signature(0);
 	let params: Vec<&str> = case
 		.ast
-		.list(signature.generic_params)
+		.list(case.generic_params(0))
 		.iter()
 		.map(|param| case.name(param.name().inner))
 		.collect();
@@ -3363,7 +3386,7 @@ fn test_generic_signatures() {
 	// only the bounded ones carry a bound expression
 	let bounded: Vec<bool> = case
 		.ast
-		.list(signature.generic_params)
+		.list(case.generic_params(0))
 		.iter()
 		.map(|param| bounds(param).is_some())
 		.collect();
@@ -3378,7 +3401,7 @@ fn a_type_parameter_and_a_binding_span_what_is_written() {
 	let case = TestCase::new(source);
 	case.diagnostics().assert_none();
 	let text = |span: TextSpan| span.extract_str(source);
-	let generic_params = case.function_signature(0).generic_params;
+	let generic_params = case.generic_params(0);
 	let params = case.ast.list(generic_params);
 	let spans = case.ast.spans(generic_params);
 	assert_eq!(text(spans[0]), "T: Memory where { Size = u32 }");
@@ -3395,9 +3418,7 @@ fn a_type_parameter_and_a_binding_span_what_is_written() {
 fn a_constant_parameter_is_marked_and_typed() {
 	let case = TestCase::new("func f<T: Add, const N: u32>() {}");
 	case.diagnostics().assert_none();
-	let [first, second] =
-		case.ast.list(case.function_signature(0).generic_params)
-	else {
+	let [first, second] = case.ast.list(case.generic_params(0)) else {
 		panic!("expected two parameters")
 	};
 	assert!(matches!(
@@ -3593,29 +3614,24 @@ fn test_generic_struct() {
         );
     "});
 	case.diagnostics().assert_none();
-	let Item::Struct {
-		name,
-		generic_params,
-		fields,
-		..
-	} = case.item(0)
-	else {
+	let generic_params = case.generic_params(0);
+	let Item::Struct { name, fields, .. } = case.item(0) else {
 		panic!("expected struct item")
 	};
 	assert_eq!(case.strings.resolve(name.inner), Some("Pair"));
 	assert_eq!(generic_params.len(), 2);
 	assert_eq!(
 		case.strings
-			.resolve(case.ast.list(*generic_params)[0].name().inner),
+			.resolve(case.ast.list(generic_params)[0].name().inner),
 		Some("T")
 	);
-	assert!(bounds(&case.ast.list(*generic_params)[0]).is_none());
+	assert!(bounds(&case.ast.list(generic_params)[0]).is_none());
 	assert_eq!(
 		case.strings
-			.resolve(case.ast.list(*generic_params)[1].name().inner),
+			.resolve(case.ast.list(generic_params)[1].name().inner),
 		Some("U")
 	);
-	assert!(bounds(&case.ast.list(*generic_params)[1]).is_none());
+	assert!(bounds(&case.ast.list(generic_params)[1]).is_none());
 	assert_eq!(fields.len(), 2);
 }
 
@@ -3627,14 +3643,49 @@ fn test_generic_struct_with_bounds() {
         );
     "});
 	case.diagnostics().assert_none();
-	let Item::Struct { generic_params, .. } = case.item(0) else {
-		panic!("expected struct item")
-	};
+	assert!(matches!(case.item(0), Item::Struct { .. }));
+	let generic_params = case.generic_params(0);
 	assert_eq!(generic_params.len(), 1);
 	assert!(matches!(
-		bounds(&case.ast.list(*generic_params)[0]).map(|b| case.ast.bound(b)),
+		bounds(&case.ast.list(generic_params)[0]).map(|b| case.ast.bound(b)),
 		Some(BoundExpression::BoundList(list)) if list.len() == 2
 	));
+}
+
+#[test]
+fn an_associated_type_keeps_its_generics() {
+	// Generic like any type alias as written; checking reports what it does
+	// not support yet.
+	let case = TestCase::new("trait T { type Item<U>: Eq; }");
+	case.diagnostics().assert_none();
+	let Item::Trait { items, .. } = case.item(0) else {
+		panic!("expected a trait")
+	};
+	let member = case.ast.ids(*items).next().unwrap();
+	assert!(matches!(case.ast.item(member), Item::TypeAlias { .. }));
+	let params = case.ast.generic_params(member);
+	assert_eq!(case.name(case.ast.list(params)[0].name().inner), "U");
+}
+
+#[test]
+fn imported_items_cannot_be_generic() {
+	// The host provides one function per import, so there is nothing to
+	// instantiate: `<...>` is reported where it is written, and the entry
+	// is still read.
+	let source = "import \"env\" as env { func log<T>(x: T); }";
+	let case = TestCase::new(source);
+	case.diagnostics().assert_error_with(
+		DiagnosticCode::UnexpectedToken,
+		|diagnostic| {
+			assert_eq!(diagnostic.message, "imported items cannot be generic");
+			let at = source.find("<T>").unwrap();
+			assert_eq!(diagnostic.labels[0].range, at..at + 3);
+		},
+	);
+	let Item::Import { entries, .. } = case.item(0) else {
+		panic!("expected an import")
+	};
+	assert_eq!(entries.len(), 1);
 }
 
 #[test]
@@ -3885,10 +3936,7 @@ fn test_path_continues_after_a_segment_with_type_args() {
         func make(x: Vec<i32>::Item) {}
     "});
 	case.diagnostics().assert_none();
-	let Item::Function { signature, .. } = case.item(0) else {
-		panic!("expected function")
-	};
-	let signature = case.ast.signature(*signature);
+	let signature = case.function_signature(0);
 	let param_ty = case.ast.ty(case.ast.list(signature.params)[0].ty.unwrap());
 	let TypeExpression::Path(segments) = param_ty else {
 		panic!("expected a path")
@@ -3920,11 +3968,8 @@ fn test_where_binding_parses_as_bound_with_bindings() {
         func f<T: Memory where { Size = u32 }>(t: T) {}
     "});
 	case.diagnostics().assert_none();
-	let Item::Function { signature, .. } = case.item(0) else {
-		panic!("expected function")
-	};
-	let signature = case.ast.signature(*signature);
-	let bounds = bounds(&case.ast.list(signature.generic_params)[0])
+	assert!(matches!(case.item(0), Item::Function { .. }));
+	let bounds = bounds(&case.ast.list(case.generic_params(0))[0])
 		.expect("expected bounds");
 	let BoundExpression::WithBindings { path, bindings, .. } =
 		case.ast.bound(bounds)
@@ -3941,13 +3986,10 @@ fn a_constant_binding_is_marked_const() {
         func f<A: Array where { const LEN: u8 }, B: Array where { const LEN = 4 }>() {}
     "});
 	case.diagnostics().assert_none();
-	let Item::Function { signature, .. } = case.item(0) else {
-		panic!("expected function")
-	};
-	let signature = case.ast.signature(*signature);
+	assert!(matches!(case.item(0), Item::Function { .. }));
 	let kinds: Vec<_> = case
 		.ast
-		.list(signature.generic_params)
+		.list(case.generic_params(0))
 		.iter()
 		.map(|param| {
 			let bounds = bounds(param).expect("expected bounds");
@@ -3977,15 +4019,16 @@ fn self_is_a_type_parameter_name() {
 	let Item::Trait { items, .. } = case.item(0) else {
 		panic!("expected trait")
 	};
-	let TraitItem::Function { signature, .. } = &case.ast.list(*items)[0]
-	else {
-		panic!("expected function")
-	};
-	let signature = case.ast.signature(*signature);
-	assert_eq!(signature.generic_params.len(), 2);
+	let function = case.ast.ids(*items).next().unwrap();
+	assert!(matches!(
+		case.ast.item(function),
+		Item::Function { body: None, .. }
+	));
+	let generic_params = case.ast.generic_params(function);
+	assert_eq!(generic_params.len(), 2);
 	assert_eq!(
 		case.strings
-			.resolve(case.ast.list(signature.generic_params)[0].name().inner),
+			.resolve(case.ast.list(generic_params)[0].name().inner),
 		Some("Self")
 	);
 }
@@ -4124,7 +4167,7 @@ fn a_missing_bound_keeps_its_owner_and_spans_the_gap() {
 				..
 			} => *bound,
 			Item::Trait { items, .. } => {
-				let TraitItem::AssociatedType {
+				let Item::TypeAlias {
 					bounds: Some(bound),
 					..
 				} = case.ast.list(*items)[0]
@@ -4133,10 +4176,9 @@ fn a_missing_bound_keeps_its_owner_and_spans_the_gap() {
 				};
 				bound
 			}
-			Item::Function { signature, .. } => {
-				let signature = case.ast.signature(*signature);
-				let bound = bounds(&case.ast.list(signature.generic_params)[0])
-					.unwrap();
+			Item::Function { .. } => {
+				let bound =
+					bounds(&case.ast.list(case.generic_params(0))[0]).unwrap();
 				if let BoundExpression::WithBindings { bindings, .. } =
 					case.ast.bound(bound)
 				{
@@ -4191,10 +4233,7 @@ fn a_binding_with_nothing_after_its_name_or_its_eq_keeps_the_bound() {
 		let case = TestCase::new(source);
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::UnexpectedToken]);
-		let bound = bounds(
-			&case.ast.list(case.function_signature(0).generic_params)[0],
-		)
-		.unwrap();
+		let bound = bounds(&case.ast.list(case.generic_params(0))[0]).unwrap();
 		let BoundExpression::WithBindings {
 			bindings,
 			open_brace,
@@ -4566,24 +4605,12 @@ fn a_missing_function_result_keeps_the_body_and_spans_the_gap() {
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::UnexpectedToken]);
 		let (signature, body) = match case.item(0) {
-			Item::Function {
-				signature, block, ..
-			} => (signature, Some(*block)),
-			Item::InherentImpl { items, .. } => {
-				let ImplItem::Function {
-					signature, block, ..
-				} = &case.ast.list(*items)[0]
+			Item::Function { signature, body } => (signature, *body),
+			Item::InherentImpl { items, .. } | Item::Trait { items, .. } => {
+				let Item::Function { signature, body } =
+					&case.ast.list(*items)[0]
 				else {
 					panic!("expected a method")
-				};
-				(signature, Some(*block))
-			}
-			Item::Trait { items, .. } => {
-				let TraitItem::Function {
-					signature, body, ..
-				} = &case.ast.list(*items)[0]
-				else {
-					panic!("expected a trait method")
 				};
 				(signature, *body)
 			}
@@ -4676,16 +4703,11 @@ fn test_type_alias_item() {
 	};
 	assert_eq!(case.name(name.inner), "Id");
 
-	let Item::TypeAlias {
-		name,
-		generic_params,
-		..
-	} = case.item(1)
-	else {
+	let Item::TypeAlias { name, .. } = case.item(1) else {
 		panic!("item 1 is {}, not a type alias", item_kind(case.item(1)))
 	};
 	assert_eq!(case.name(name.inner), "Pair");
-	assert_eq!(generic_params.len(), 1);
+	assert_eq!(case.generic_params(1).len(), 1);
 }
 
 #[test]
@@ -4714,9 +4736,9 @@ fn test_imported_function_is_a_declaration_without_a_body() {
 
 #[test]
 fn test_bodyless_function_is_a_declaration() {
-	// A `func` with no block is an `Item::FunctionDeclaration` rather than an
-	// `Item::Function` with an empty body — that split is what lets
-	// `#[intrinsic]` and imported functions carry a signature and nothing else.
+	// A `func` with no block keeps no body rather than an empty one, which
+	// is what lets `#[intrinsic]` functions carry a signature and nothing
+	// else.
 	let case = TestCase::new(indoc! {"
         #[intrinsic]
         func raw_load(address: u32) -> i32;
@@ -4725,7 +4747,11 @@ fn test_bodyless_function_is_a_declaration() {
     "});
 	case.diagnostics().assert_none();
 
-	let Item::FunctionDeclaration { signature } = case.item(0) else {
+	let Item::Function {
+		signature,
+		body: None,
+	} = case.item(0)
+	else {
 		panic!(
 			"item 0 is {}, not a function declaration",
 			item_kind(case.item(0))
@@ -4739,7 +4765,7 @@ fn test_bodyless_function_is_a_declaration() {
 	);
 
 	// the one with a body still parses as a plain function
-	assert!(matches!(case.item(1), Item::Function { .. }));
+	assert!(matches!(case.item(1), Item::Function { body: Some(_), .. }));
 }
 
 #[test]
@@ -4767,7 +4793,7 @@ fn test_declared_types_parse_their_bounds() {
 	};
 	assert!(matches!(
 		case.ast.list(*items)[0],
-		ImplItem::AssocType {
+		Item::TypeAlias {
 			bounds: Some(_),
 			..
 		}
@@ -4834,7 +4860,7 @@ fn test_impl_associated_const() {
 	let Item::InherentImpl { items, .. } = case.item(0) else {
 		panic!("item 0 is {}, not an impl", item_kind(case.item(0)))
 	};
-	let ImplItem::Constant { name, ty, .. } = &case.ast.list(*items)[0] else {
+	let Item::Const { name, ty, .. } = &case.ast.list(*items)[0] else {
 		panic!("expected an associated const")
 	};
 	assert_eq!(case.name(name.inner), "ZERO");
@@ -4937,7 +4963,7 @@ fn attributes_share_named_argument_syntax_and_keep_their_spans() {
 fn test_local_without_initializer_reports() {
 	let case = TestCase::new("func f() { local x: i32; }");
 	case.diagnostics()
-		.assert_codes(&[DiagnosticCode::MissingInitializer]);
+		.assert_codes(&[DiagnosticCode::MissingLocalInitializer]);
 }
 
 #[test]
@@ -5667,7 +5693,7 @@ fn local_parts(case: &TestCase) -> (Option<TextSpan>, TextSpan, bool, bool) {
 fn a_local_with_a_type_and_no_value_keeps_its_type() {
 	let case = TestCase::new("func f() { local x: Fo }");
 	case.diagnostics()
-		.assert_codes(&[DiagnosticCode::MissingInitializer]);
+		.assert_codes(&[DiagnosticCode::MissingLocalInitializer]);
 	let (ty, value, ty_missing, value_missing) = local_parts(&case);
 	assert_eq!(ty, Some(TextSpan::from(20..22)));
 	assert!(!ty_missing && value_missing);
@@ -5688,7 +5714,7 @@ fn a_local_with_no_type_after_its_colon_keeps_the_rest() {
 fn a_local_with_no_value_after_its_eq_ends_its_statement() {
 	let case = TestCase::new("func f() { local y =  ; g(); }");
 	case.diagnostics()
-		.assert_codes(&[DiagnosticCode::MissingInitializer]);
+		.assert_codes(&[DiagnosticCode::MissingLocalInitializer]);
 	let block = case.function_block(0);
 	assert_eq!(block.len(), 2, "the next statement still parses");
 	let Entry::Statement(Statement::LocalDefinition { value, .. }) = block[0]

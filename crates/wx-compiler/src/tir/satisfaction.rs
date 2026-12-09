@@ -1157,7 +1157,7 @@ fn report_unassumable_clause(
 	clause: &str,
 ) -> Diagnostic<FileId> {
 	Diagnostic::bug()
-		.with_code(DiagnosticCode::UnsupportedExpression.code())
+		.with_code(DiagnosticCode::Unsupported.code())
 		.with_message(format!("assuming `{clause}` is not supported yet"))
 		.with_label(at.primary_label().with_message(
 			"a bound on `Self` here is assumed only about a parameter or a \

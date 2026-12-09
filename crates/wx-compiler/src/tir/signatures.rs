@@ -171,10 +171,10 @@ pub struct TraitSignature {
 	pub generic_params: GenericFrameIdx,
 }
 
-/// A resolved `func name<...>(params) -> Result { ... }` — covers both
-/// `Item::Function` and `Item::FunctionDeclaration` (an `import` block's
-/// bodiless signature), which share one `FunctionSignature` shape in the
-/// AST and so share one resolved shape here too. No name/identity fields:
+/// A resolved `func name<...>(params) -> Result { ... }` — covers an
+/// `Item::Function`, with or without its body, and an `import` block's
+/// function, which share one `FunctionSignature` shape in the AST and so
+/// share one resolved shape here too. No name/identity fields:
 /// unlike `AliasSignature`, nothing needs to display a function's name
 /// from just this struct — the one place that will (diagnostics, once
 /// bodies exist) already has the `SignatureQuery` to look the name up from `decls`.
@@ -1709,17 +1709,77 @@ fn report_missing_enum_repr(
 		)
 }
 
+/// Associated types are parsed with generic parameters, as any type alias,
+/// but are not generic yet: what a use's arguments mean for an impl's value
+/// is not designed.
+fn report_generic_assoc_type(
+	file_id: FileId,
+	params: TextSpan,
+) -> Diagnostic<FileId> {
+	Diagnostic::error()
+		.with_code(DiagnosticCode::Unsupported.code())
+		.with_message("generic associated types are not supported yet")
+		.with_label(SourceSpan::new(file_id, params).primary_label())
+}
+
+/// A function of an impl written without its body.
+fn report_missing_function_body(
+	file_id: FileId,
+	name: TextSpan,
+) -> Diagnostic<FileId> {
+	Diagnostic::error()
+		.with_code(DiagnosticCode::MissingItemBody.code())
+		.with_message("missing body for `func` item")
+		.with_label(
+			SourceSpan::new(file_id, name)
+				.primary_label()
+				.with_message("expected `{ ... }` here"),
+		)
+}
+
+/// A constant written without its body, its value, which only a trait's
+/// leaves to the impls.
+fn report_missing_constant_body(
+	file_id: FileId,
+	name: Spanned<SymbolU32>,
+) -> Diagnostic<FileId> {
+	Diagnostic::error()
+		.with_code(DiagnosticCode::MissingItemBody.code())
+		.with_message("missing body for `const` item")
+		.with_label(
+			SourceSpan::new(file_id, name.span)
+				.primary_label()
+				.with_message("expected `= value` here"),
+		)
+}
+
+/// A global written without its body, its initial value.
+fn report_missing_global_body(
+	file_id: FileId,
+	name: Spanned<SymbolU32>,
+) -> Diagnostic<FileId> {
+	Diagnostic::error()
+		.with_code(DiagnosticCode::MissingItemBody.code())
+		.with_message("missing body for `global` item")
+		.with_label(
+			SourceSpan::new(file_id, name.span)
+				.primary_label()
+				.with_message("expected `= value` here"),
+		)
+}
+
+/// A type alias, or an impl's associated type, written without its body.
 fn report_missing_type_alias_body(
 	file_id: FileId,
 	span: TextSpan,
 ) -> Diagnostic<FileId> {
 	Diagnostic::error()
-		.with_code(DiagnosticCode::MissingTypeAliasBody.code())
-		.with_message("free type alias without body")
+		.with_code(DiagnosticCode::MissingItemBody.code())
+		.with_message("missing body for `type` item")
 		.with_label(
 			SourceSpan::new(file_id, span)
 				.primary_label()
-				.with_message("provide a definition for the type: `= <type>;`"),
+				.with_message("expected `= Type` here"),
 		)
 }
 
@@ -2669,7 +2729,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 			match entry.node {
 				AstNodeRef::Function { item, .. } => {
 					if let ast::Item::Function {
-						signature, block, ..
+						signature,
+						body: Some(block),
 					} = ast.item(item)
 					{
 						self.check_function_body(
@@ -2682,11 +2743,10 @@ impl<'ast> SemanticsBuilder<'ast> {
 				}
 				AstNodeRef::TraitFunction { item, .. } => {
 					// A required trait method has no block.
-					if let ast::TraitItem::Function {
+					if let ast::Item::Function {
 						signature,
 						body: Some(block),
-						..
-					} = ast.trait_item(item)
+					} = ast.item(item)
 					{
 						self.check_function_body(
 							sema,
@@ -2698,21 +2758,40 @@ impl<'ast> SemanticsBuilder<'ast> {
 				}
 				AstNodeRef::TraitImplFunction { item, .. }
 				| AstNodeRef::InherentImplFunction { item, .. } => {
-					if let ast::ImplItem::Function {
-						signature, block, ..
-					} = ast.impl_item(item)
-					{
-						self.check_function_body(
+					let ast::Item::Function { signature, body } =
+						ast.item(item)
+					else {
+						unreachable!("an impl's function")
+					};
+					// An impl provides its functions: each has its body.
+					match body {
+						Some(block) => self.check_function_body(
 							sema,
 							entry,
 							ast.signature(signature),
 							block,
-						);
+						),
+						None => {
+							sema.diagnostics.push(
+								report_missing_function_body(
+									entry.file_id,
+									ast.signature(signature).name.span,
+								),
+							);
+						}
 					}
 				}
 				AstNodeRef::Global { global_index, item } => {
-					let ast::Item::Global { value, .. } = ast.item(item) else {
+					let ast::Item::Global { name, value, .. } = ast.item(item)
+					else {
 						unreachable!("a global's entry is a global")
+					};
+					let Some(value) = value else {
+						sema.diagnostics.push(report_missing_global_body(
+							entry.file_id,
+							name,
+						));
+						continue;
 					};
 					let owner = BodyOwner::Global(global_index);
 					let scope = sema.owner_scope(owner);
@@ -2817,7 +2896,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		let site = self.type_site(scope.file_id, type_expr);
 		let diagnostic = if ty.is_const_kind() || sema.types.has_param(ty) {
 			Diagnostic::bug()
-				.with_code(DiagnosticCode::UnsupportedExpression.code())
+				.with_code(DiagnosticCode::Unsupported.code())
 				.with_message(
 					"a constant parameter whose type is not fixed by its \
 					 declaration is not supported yet",
@@ -3304,6 +3383,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		file_id: FileId,
 		namespace: Scope,
 		function_index: FunctionIdx,
+		generic_params: ast::List<ast::GenericParam>,
 		signature: &ast::FunctionSignature,
 	) -> SignatureLocation {
 		let pkg_frame = sema
@@ -3315,7 +3395,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			namespace,
 			GenericFrameOwner::Function(function_index),
 			pkg_frame,
-			signature.generic_params,
+			generic_params,
 		);
 
 		let param_types: Vec<TypeIndex> = self
@@ -3403,6 +3483,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		namespace: Scope,
 		function_index: FunctionIdx,
 		parent: GenericFrameIdx,
+		generic_params: ast::List<ast::GenericParam>,
 		signature: &ast::FunctionSignature,
 	) -> SignatureLocation {
 		let frame = self.resolve_generic_params(
@@ -3412,7 +3493,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			namespace,
 			GenericFrameOwner::Function(function_index),
 			parent,
-			signature.generic_params,
+			generic_params,
 		);
 
 		// Definition collection diagnoses misplaced receivers.
@@ -3537,9 +3618,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				{
 					sema.diagnostics.push(
 						Diagnostic::bug()
-							.with_code(
-								DiagnosticCode::UnsupportedExpression.code(),
-							)
+							.with_code(DiagnosticCode::Unsupported.code())
 							.with_message(
 								"an untyped constant in an impl is not supported by the checker yet",
 							)
@@ -3584,13 +3663,27 @@ impl<'ast> SemanticsBuilder<'ast> {
 		let assumption_env = sema.assumption_envs.written(scope.generic_frame);
 		let ast = self.ast(entry.file_id);
 		let value = match entry.node {
-			AstNodeRef::Constant { item, .. } => match ast.item(item) {
-				ast::Item::Const { value, .. } => value,
-				_ => unreachable!(),
-			},
-			AstNodeRef::TraitConst { item, .. } => {
-				let ast::TraitItem::Const { value, .. } = ast.trait_item(item)
+			AstNodeRef::Constant { item, .. }
+			| AstNodeRef::TraitImplConstant { item, .. }
+			| AstNodeRef::InherentImplConst { item, .. } => {
+				let ast::Item::Const { name, value, .. } = ast.item(item)
 				else {
+					unreachable!("a constant's entry is a constant")
+				};
+				// Only a trait's constant leaves its value to the impls.
+				let Some(value) = value else {
+					sema.diagnostics.push(report_missing_constant_body(
+						entry.file_id,
+						name,
+					));
+					sema.const_bodies[usize::from(const_index)] =
+						ConstBody::Missing;
+					return;
+				};
+				value
+			}
+			AstNodeRef::TraitConst { item, .. } => {
+				let ast::Item::Const { value, .. } = ast.item(item) else {
 					unreachable!()
 				};
 				// A required trait constant has no initializer.
@@ -3598,14 +3691,6 @@ impl<'ast> SemanticsBuilder<'ast> {
 					sema.const_bodies[usize::from(const_index)] =
 						ConstBody::Missing;
 					return;
-				};
-				value
-			}
-			AstNodeRef::TraitImplConstant { item, .. }
-			| AstNodeRef::InherentImplConst { item, .. } => {
-				let ast::ImplItem::Constant { value, .. } = ast.impl_item(item)
-				else {
-					unreachable!()
 				};
 				value
 			}
@@ -3746,11 +3831,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		let AstNodeRef::Struct { item, .. } = ast_node else {
 			unreachable!("a struct's parameters are read from its declaration")
 		};
-		let ast::Item::Struct { generic_params, .. } =
-			self.ast(file_id).item(item)
-		else {
-			unreachable!()
-		};
+		let generic_params = self.ast(file_id).generic_params(item);
 		let pkg_frame = sema
 			.package_frame(sema.decls.namespaces.scope(namespace).package_id);
 		let generic_frame = self.resolve_generic_params(
@@ -3800,12 +3881,9 @@ impl<'ast> SemanticsBuilder<'ast> {
 				item,
 				type_alias_index,
 			} => {
+				let generic_params = ast.generic_params(item);
 				let ast::Item::TypeAlias {
-					name,
-					generic_params,
-					body,
-					bounds,
-					..
+					name, body, bounds, ..
 				} = &ast.item(item)
 				else {
 					unreachable!()
@@ -3827,7 +3905,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 								namespace,
 								GenericFrameOwner::TypeAlias(type_alias_index),
 								pkg_frame,
-								*generic_params,
+								generic_params,
 							);
 							let target = match body {
 								Some(body) => self.resolve_type(
@@ -3952,8 +4030,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 				item,
 				function_index,
 			} => {
-				let item = &ast.trait_item(item);
-				let ast::TraitItem::Function { signature, .. } = item else {
+				let node = &ast.item(item);
+				let ast::Item::Function { signature, .. } = node else {
 					unreachable!()
 				};
 
@@ -3982,6 +4060,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					namespace,
 					function_index,
 					self_frame,
+					ast.generic_params(item),
 					ast.signature(*signature),
 				)
 			}
@@ -3990,8 +4069,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 				trait_index,
 				item,
 			} => {
-				let item = &ast.trait_item(item);
-				let ast::TraitItem::Const { ty, .. } = item else {
+				let item = &ast.item(item);
+				let ast::Item::Const { name, ty, .. } = item else {
 					unreachable!()
 				};
 
@@ -4012,8 +4091,19 @@ impl<'ast> SemanticsBuilder<'ast> {
 					generic_frame: self_frame,
 				};
 				// A literal kind leaves this constant untyped; each use gives it a type.
-				let resolved_ty =
-					self.resolve_constant_type(sema, obligations, lexical, *ty);
+				let resolved_ty = match ty {
+					Some(ty) => self.resolve_constant_type(
+						sema,
+						obligations,
+						lexical,
+						*ty,
+					),
+					None => {
+						sema.diagnostics
+							.push(report_missing_constant_type(file_id, *name));
+						TypeIndex::ERROR
+					}
+				};
 
 				sema.constants[usize::from(const_index)] = ConstantSignature {
 					ty: resolved_ty,
@@ -4026,11 +4116,18 @@ impl<'ast> SemanticsBuilder<'ast> {
 				trait_index,
 				item,
 			} => {
-				let item = &ast.trait_item(item);
-				let ast::TraitItem::AssociatedType {
+				// Its own parameters would be resolved here, not supported yet.
+				if let Some(generics) = ast.item_generics(item) {
+					sema.diagnostics.push(report_generic_assoc_type(
+						file_id,
+						generics.span,
+					));
+				}
+				let item = &ast.item(item);
+				let ast::Item::TypeAlias {
 					name,
 					bounds,
-					value,
+					body: value,
 					..
 				} = item
 				else {
@@ -4097,8 +4194,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 				block_index,
 				function_index,
 			} => {
-				let item = &ast.impl_item(item);
-				let ast::ImplItem::Function { signature, .. } = item else {
+				let node = &ast.item(item);
+				let ast::Item::Function { signature, .. } = node else {
 					unreachable!()
 				};
 				let impl_decl_id = SignatureQuery::TraitImpl(block_index);
@@ -4120,6 +4217,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					namespace,
 					function_index,
 					frame,
+					ast.generic_params(item),
 					ast.signature(*signature),
 				)
 			}
@@ -4128,8 +4226,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 				block_index,
 				const_index,
 			} => {
-				let item = &ast.impl_item(item);
-				let ast::ImplItem::Constant { name, ty, .. } = item else {
+				let item = &ast.item(item);
+				let ast::Item::Const { name, ty, .. } = item else {
 					unreachable!()
 				};
 				let impl_decl_id = SignatureQuery::TraitImpl(block_index);
@@ -4160,8 +4258,15 @@ impl<'ast> SemanticsBuilder<'ast> {
 				item,
 				block_index,
 			} => {
-				let item = &ast.impl_item(item);
-				let ast::ImplItem::AssocType { ty, .. } = item else {
+				// Its own parameters would be resolved here, not supported yet.
+				if let Some(generics) = ast.item_generics(item) {
+					sema.diagnostics.push(report_generic_assoc_type(
+						file_id,
+						generics.span,
+					));
+				}
+				let item = &ast.item(item);
+				let ast::Item::TypeAlias { name, body, .. } = item else {
 					unreachable!()
 				};
 
@@ -4187,18 +4292,26 @@ impl<'ast> SemanticsBuilder<'ast> {
 					)
 					.generic_params;
 
-				let resolved_ty = self.resolve_assoc_value(
-					sema,
-					obligations,
-					LexicalScope {
-						file_id,
-						namespace,
-						generic_frame: frame,
-					},
-					block_index,
-					assoc_type_index,
-					*ty,
-				);
+				let resolved_ty = match body {
+					Some(ty) => self.resolve_assoc_value(
+						sema,
+						obligations,
+						LexicalScope {
+							file_id,
+							namespace,
+							generic_frame: frame,
+						},
+						block_index,
+						assoc_type_index,
+						*ty,
+					),
+					None => {
+						sema.diagnostics.push(report_missing_type_alias_body(
+							file_id, name.span,
+						));
+						TypeIndex::ERROR
+					}
+				};
 
 				sema.aliases[usize::from(assoc_type_index)] =
 					Some(AliasSignature::impl_value(frame, resolved_ty));
@@ -4410,10 +4523,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 				item,
 				func_index: function_index,
 			} => {
-				let item = &ast.item(item);
-				let (ast::Item::Function { signature, .. }
-				| ast::Item::FunctionDeclaration { signature, .. }) = item
-				else {
+				let node = &ast.item(item);
+				let ast::Item::Function { signature, .. } = node else {
 					unreachable!()
 				};
 				if sema.decls.is_intrinsic(function_index) {
@@ -4437,6 +4548,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					file_id,
 					namespace,
 					function_index,
+					ast.generic_params(item),
 					ast.signature(*signature),
 				)
 			}
@@ -4465,16 +4577,13 @@ impl<'ast> SemanticsBuilder<'ast> {
 					file_id,
 					namespace,
 					function_index,
+					ast::List::EMPTY,
 					ast.signature(*signature),
 				)
 			}
 			AstNodeRef::InherentImplBlock { item, block_index } => {
-				let item = &ast.item(item);
-				let ast::Item::InherentImpl {
-					generic_params,
-					target,
-					..
-				} = item
+				let generic_params = ast.generic_params(item);
+				let ast::Item::InherentImpl { target, .. } = &ast.item(item)
 				else {
 					unreachable!()
 				};
@@ -4485,7 +4594,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					namespace,
 					GenericFrameOwner::InherentImpl(block_index),
 					pkg_frame,
-					*generic_params,
+					generic_params,
 				);
 				let target_type = self.resolve_impl_target(
 					sema,
@@ -4522,8 +4631,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 				block_index,
 				function_index,
 			} => {
-				let item = &ast.impl_item(item);
-				let ast::ImplItem::Function { signature, .. } = item else {
+				let node = &ast.item(item);
+				let ast::Item::Function { signature, .. } = node else {
 					unreachable!()
 				};
 
@@ -4551,6 +4660,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					namespace,
 					function_index,
 					frame,
+					ast.generic_params(item),
 					ast.signature(*signature),
 				)
 			}
@@ -4559,8 +4669,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 				item,
 				block_index,
 			} => {
-				let item = &ast.impl_item(item);
-				let ast::ImplItem::Constant { name, ty, .. } = item else {
+				let item = &ast.item(item);
+				let ast::Item::Const { name, ty, .. } = item else {
 					unreachable!()
 				};
 				// See `InherentImplFunction`'s identical force — same
@@ -4594,9 +4704,16 @@ impl<'ast> SemanticsBuilder<'ast> {
 				item,
 				block_index,
 			} => {
-				let ast::ImplItem::AssocType {
-					name, bounds, ty, ..
-				} = ast.impl_item(item)
+				// Its own parameters would be resolved here, not supported yet.
+				if let Some(generics) = ast.item_generics(item) {
+					sema.diagnostics.push(report_generic_assoc_type(
+						file_id,
+						generics.span,
+					));
+				}
+				let ast::Item::TypeAlias {
+					name, bounds, body, ..
+				} = ast.item(item)
 				else {
 					unreachable!()
 				};
@@ -4617,13 +4734,21 @@ impl<'ast> SemanticsBuilder<'ast> {
 					namespace,
 					generic_frame: frame,
 				};
-				let target = self.resolve_type(
-					sema,
-					obligations,
-					scope,
-					ty,
-					&mut InferPolicy::Reject(InferSignatureKind::TypeAlias),
-				);
+				let target = match body {
+					Some(ty) => self.resolve_type(
+						sema,
+						obligations,
+						scope,
+						ty,
+						&mut InferPolicy::Reject(InferSignatureKind::TypeAlias),
+					),
+					None => {
+						sema.diagnostics.push(report_missing_type_alias_body(
+							file_id, name.span,
+						));
+						TypeIndex::ERROR
+					}
+				};
 				sema.aliases[usize::from(alias_index)] =
 					Some(self.claimed_alias(
 						sema,
@@ -4637,13 +4762,10 @@ impl<'ast> SemanticsBuilder<'ast> {
 				SignatureLocation::Alias(alias_index)
 			}
 			AstNodeRef::TraitImplBlock { item, block_index } => {
-				let item = &ast.item(item);
+				let generic_params = ast.generic_params(item);
 				let ast::Item::TraitImpl {
-					generic_params,
-					trait_name,
-					target,
-					..
-				} = item
+					trait_name, target, ..
+				} = &ast.item(item)
 				else {
 					unreachable!()
 				};
@@ -4654,7 +4776,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					namespace,
 					GenericFrameOwner::TraitImpl(block_index),
 					pkg_frame,
-					*generic_params,
+					generic_params,
 				);
 				let header = sema.impl_dispatch.trait_header(block_index);
 				let impl_scope = LexicalScope {
@@ -4850,10 +4972,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 						);
 						sema.diagnostics.push(
 							Diagnostic::bug()
-								.with_code(
-									DiagnosticCode::UnsupportedExpression
-										.code(),
-								)
+								.with_code(DiagnosticCode::Unsupported.code())
 								.with_message(
 									"an enum's repr of several fields is not \
 									 supported yet",
@@ -7045,9 +7164,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				| ast::GenericBindingKind::ConstTypeEquals(_, _) => {
 					sema.diagnostics.push(
 						Diagnostic::bug()
-							.with_code(
-								DiagnosticCode::UnsupportedExpression.code(),
-							)
+							.with_code(DiagnosticCode::Unsupported.code())
 							.with_message(
 								"a constant's value in a bound is not \
 								 supported yet",
@@ -9467,7 +9584,7 @@ pub(super) mod tests {
 			// unsupported, which these tests do not concern.
 			sema.diagnostics.retain(|diagnostic| {
 				diagnostic.code.as_deref()
-					!= Some(DiagnosticCode::UnsupportedExpression.code())
+					!= Some(DiagnosticCode::Unsupported.code())
 			});
 			Self {
 				files: graph.files,
@@ -12663,7 +12780,7 @@ pub(super) mod tests {
 		);
 		assert_eq!(
 			case.sema.diagnostics[0].code.as_deref(),
-			Some(DiagnosticCode::MissingTypeAliasBody.code())
+			Some(DiagnosticCode::MissingItemBody.code())
 		);
 		assert_eq!(case.alias_target("X"), TypeIndex::ERROR);
 	}
@@ -21669,7 +21786,7 @@ pub(super) mod tests {
 			assert_graph_clean(&graph);
 			let sema = crate::tir::check(&graph, &mut strings);
 			DiagnosticView::new("check", sema.diagnostics(), &graph.files)
-				.assert_codes(&[DiagnosticCode::UnsupportedExpression]);
+				.assert_codes(&[DiagnosticCode::Unsupported]);
 		}
 	}
 

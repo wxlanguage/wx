@@ -3226,8 +3226,8 @@ fn checked_format(source: &str, width: u32, indent: u8) -> String {
 	let reparsed_items = reparsed.ast.list(reparsed.ast.root);
 	for (before, after) in items.iter().zip(reparsed_items) {
 		if let (
-			ast::Item::Function { block: a, .. },
-			ast::Item::Function { block: b, .. },
+			ast::Item::Function { body: Some(a), .. },
+			ast::Item::Function { body: Some(b), .. },
 		) = (*before, *after)
 		{
 			Roles {

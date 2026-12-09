@@ -141,21 +141,18 @@ impl<'a> Printer<'a> {
 	// ── Items ───────────────────────────────────────────────────────────────
 
 	fn item(&self, id: ItemId) -> Sexp {
-		let ItemPrefix { attributes, pub_at } = self.ast.item_prefix(id);
+		let ItemPrefix {
+			attributes, pub_at, ..
+		} = self.ast.item_prefix(id);
+		let generic_params = self.ast.generic_params(id);
 		match self.ast.item(id) {
-			Item::Function { signature, block } => self.function(
+			Item::Function { signature, body } => self.function(
 				"func",
 				pub_at,
 				attributes,
+				generic_params,
 				self.ast.signature(signature),
-				Some(block),
-			),
-			Item::FunctionDeclaration { signature } => self.function(
-				"func",
-				pub_at,
-				attributes,
-				self.ast.signature(signature),
-				None,
+				body,
 			),
 			Item::PackageConst { name, ty, .. } => Sexp::head(
 				"package-const",
@@ -165,12 +162,7 @@ impl<'a> Printer<'a> {
 					.chain(self.attributes(attributes))
 					.chain([Sexp::head("type", [Sexp::atom(self.ty(ty))])]),
 			),
-			Item::PackageType {
-				name,
-				generic_params,
-				bounds,
-				..
-			} => Sexp::head(
+			Item::PackageType { name, bounds, .. } => Sexp::head(
 				"package-type",
 				self.visibility(pub_at)
 					.into_iter()
@@ -192,7 +184,7 @@ impl<'a> Printer<'a> {
 					.chain([Sexp::atom(self.name(name.inner))])
 					.chain(self.attributes(attributes))
 					.chain(self.annotation(ty))
-					.chain([self.expr(value)]),
+					.chain(value.map(|value| self.expr(value))),
 			),
 			Item::Export { entry, .. } => {
 				Sexp::head("export", [self.export_entry(&entry)])
@@ -260,25 +252,14 @@ impl<'a> Printer<'a> {
 						}
 					})),
 			),
-			Item::InherentImpl {
-				generic_params,
-				target,
-				items,
-				..
-			} => Sexp::head(
+			Item::InherentImpl { target, items, .. } => Sexp::head(
 				"impl",
 				[Sexp::atom(self.type_path(target.segments))]
 					.into_iter()
 					.chain(self.generic_params(generic_params))
-					.chain(
-						self.ast
-							.list(items)
-							.iter()
-							.map(|item| self.impl_item(item)),
-					),
+					.chain(self.ast.ids(items).map(|item| self.item(item))),
 			),
 			Item::TraitImpl {
-				generic_params,
 				trait_name,
 				target,
 				items,
@@ -292,19 +273,9 @@ impl<'a> Printer<'a> {
 				]
 				.into_iter()
 				.chain(self.generic_params(generic_params))
-				.chain(
-					self.ast
-						.list(items)
-						.iter()
-						.map(|item| self.impl_item(item)),
-				),
+				.chain(self.ast.ids(items).map(|item| self.item(item))),
 			),
-			Item::Struct {
-				name,
-				generic_params,
-				fields,
-				..
-			} => Sexp::head(
+			Item::Struct { name, fields, .. } => Sexp::head(
 				"struct",
 				self.visibility(pub_at)
 					.into_iter()
@@ -335,7 +306,7 @@ impl<'a> Printer<'a> {
 					.chain([Sexp::atom(self.name(name.inner))])
 					.chain(self.attributes(attributes))
 					.chain(self.annotation(ty))
-					.chain([self.expr(value)]),
+					.chain(value.map(|value| self.expr(value))),
 			),
 			Item::Module { name, items, .. } => Sexp::head(
 				"mod",
@@ -388,12 +359,7 @@ impl<'a> Printer<'a> {
 							[Sexp::atom(self.bound(bound))],
 						)
 					}))
-					.chain(
-						self.ast
-							.list(items)
-							.iter()
-							.map(|item| self.trait_item(item)),
-					),
+					.chain(self.ast.ids(items).map(|item| self.item(item))),
 			),
 			Item::TypeSet {
 				name,
@@ -419,11 +385,7 @@ impl<'a> Printer<'a> {
 					.chain([self.use_tree(String::new(), tree)]),
 			),
 			Item::TypeAlias {
-				name,
-				generic_params,
-				bounds,
-				body,
-				..
+				name, bounds, body, ..
 			} => Sexp::head(
 				"type",
 				self.visibility(pub_at)
@@ -437,104 +399,10 @@ impl<'a> Printer<'a> {
 		}
 	}
 
-	fn impl_item(&self, item: &ImplItem) -> Sexp {
-		match *item {
-			ImplItem::Function {
-				pub_at,
-				attributes,
-				signature,
-				block,
-			} => self.function(
-				"func",
-				pub_at,
-				attributes,
-				self.ast.signature(signature),
-				Some(block),
-			),
-			ImplItem::Constant {
-				pub_at,
-				name,
-				ty,
-				value,
-				attributes,
-			} => Sexp::head(
-				"const",
-				self.visibility(pub_at)
-					.into_iter()
-					.chain([Sexp::atom(self.name(name.inner))])
-					.chain(self.attributes(attributes))
-					.chain(self.annotation(ty))
-					.chain([self.expr(value)]),
-			),
-			ImplItem::AssocType {
-				pub_at,
-				name,
-				bounds,
-				ty,
-				attributes,
-			} => Sexp::head(
-				"type",
-				self.visibility(pub_at)
-					.into_iter()
-					.chain([Sexp::atom(self.name(name.inner))])
-					.chain(self.attributes(attributes))
-					.chain(self.declared_bounds(bounds))
-					.chain([Sexp::atom(self.ty(ty))]),
-			),
-		}
-	}
-
 	/// `(bounds ..)` for what a declared type satisfies, when written.
 	fn declared_bounds(&self, bounds: Option<BoundId>) -> Option<Sexp> {
 		bounds
 			.map(|bound| Sexp::head("bounds", [Sexp::atom(self.bound(bound))]))
-	}
-
-	fn trait_item(&self, item: &TraitItem) -> Sexp {
-		match *item {
-			TraitItem::Function {
-				attributes,
-				signature,
-				body,
-				..
-			} => self.function(
-				"func",
-				None,
-				attributes,
-				self.ast.signature(signature),
-				body,
-			),
-			TraitItem::Const {
-				name,
-				attributes,
-				ty,
-				value,
-				..
-			} => Sexp::head(
-				"const",
-				[Sexp::atom(self.name(name.inner))]
-					.into_iter()
-					.chain(self.attributes(attributes))
-					.chain(self.annotation(Some(ty)))
-					.chain(value.map(|value| self.expr(value))),
-			),
-			TraitItem::AssociatedType {
-				name,
-				attributes,
-				bounds,
-				value,
-				..
-			} => Sexp::head(
-				"type",
-				[Sexp::atom(self.name(name.inner))]
-					.into_iter()
-					.chain(self.attributes(attributes))
-					.chain(self.declared_bounds(bounds))
-					.chain(value.map(|value| {
-						Sexp::head("default", [Sexp::atom(self.ty(value))])
-					})),
-			),
-		}
 	}
 
 	/// `(head pub name (attr ..) (type-params ..) (params ..) (result ..)
@@ -544,6 +412,7 @@ impl<'a> Printer<'a> {
 		head: &str,
 		pub_at: Option<TextOffset>,
 		attributes: List<Attribute>,
+		generic_params: List<GenericParam>,
 		signature: &FunctionSignature,
 		block: Option<BlockId>,
 	) -> Sexp {
@@ -551,7 +420,7 @@ impl<'a> Printer<'a> {
 			head,
 			self.visibility(pub_at)
 				.into_iter()
-				.chain(self.signature(signature, attributes))
+				.chain(self.signature(signature, attributes, generic_params))
 				.chain(block.map(|block| self.block("block", None, block))),
 		)
 	}
@@ -561,6 +430,7 @@ impl<'a> Printer<'a> {
 		&self,
 		signature: &FunctionSignature,
 		attributes: List<Attribute>,
+		generic_params: List<GenericParam>,
 	) -> impl Iterator<Item = Sexp> + use<'_, 'a> {
 		let params =
 			self.ast.list(signature.params).iter().map(|param| {
@@ -569,7 +439,7 @@ impl<'a> Printer<'a> {
 		[Sexp::atom(self.name(signature.name.inner))]
 			.into_iter()
 			.chain(self.attributes(attributes))
-			.chain(self.generic_params(signature.generic_params))
+			.chain(self.generic_params(generic_params))
 			.chain([Sexp::head("params", params)])
 			.chain(signature.result.map(|result| {
 				Sexp::head("result", [Sexp::atom(self.ty(result))])
@@ -660,6 +530,7 @@ impl<'a> Printer<'a> {
 						"func",
 						external.into_iter().chain(self.signature(
 							self.ast.signature(signature),
+							List::EMPTY,
 							List::EMPTY,
 						)),
 					),

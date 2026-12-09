@@ -25,10 +25,10 @@ use wx_compiler::ast::{
 	AST, Block, BlockId, BoundExpression, BoundId, Branch, Comment, CommentMap,
 	ConstArgument, ConstId, Destructure, EnumVariant, ExprId, Expression,
 	FunctionTypeParam, GenericArgument, GenericBinding, GenericBindingKind,
-	GenericParam, ImplItem, ImportDeclaration, ImportEntry, InColumn, Item,
-	List, NamedArgument, PatId, Path, PathSegment, Pattern, PatternElement,
+	GenericParam, ImportDeclaration, ImportEntry, InColumn, Item, ItemId, List,
+	NamedArgument, PatId, Path, PathSegment, Pattern, PatternElement,
 	PatternFieldItem, QualifiedPathRoot, SignatureId, Spanned, Statement,
-	TraitItem, TypeExpression, TypeId, UseTree, rest_span,
+	TypeExpression, TypeId, UseTree, rest_span,
 };
 use wx_compiler::diagnostics::{SourceSpan, TextOffset, TextSpan};
 use wx_compiler::tir::{
@@ -554,7 +554,7 @@ pub(crate) fn position_at(
 	if comment.is_some_and(|comment| comment.span.start < offset) {
 		return None;
 	}
-	cursor.item(&cursor.node(ast.root)?, Enclosing::File)
+	cursor.item(cursor.item_at(ast.root)?, Enclosing::File)
 }
 
 /// A piece of syntax the walker searches by where it is written.
@@ -613,6 +613,12 @@ impl Cursor<'_> {
 		Some(self.ast.list(list)[index])
 	}
 
+	/// The item of `items` the cursor touches, as `node` finds it.
+	fn item_at(&self, items: List<Item>) -> Option<ItemId> {
+		let index = self.child_index_by(self.ast.spans(items), |span| *span)?;
+		self.ast.ids(items).nth(index)
+	}
+
 	/// `child`, for siblings whose spans are read through the tree (`span`):
 	/// the ids of types, bounds and type arguments.
 	fn child_by<'s, T>(
@@ -642,34 +648,29 @@ impl Cursor<'_> {
 	}
 
 	/// An item written in the scope `scope`.
-	fn item(&self, item: &Item, scope: Enclosing) -> Option<Position> {
-		match item {
-			Item::Function {
-				signature, block, ..
-			} => self.function(*signature, Some(*block)),
-			Item::FunctionDeclaration { signature, .. } => {
-				self.function(*signature, None)
+	fn item(&self, id: ItemId, scope: Enclosing) -> Option<Position> {
+		let generic_params = self.ast.generic_params(id);
+		match &self.ast.item(id) {
+			Item::Function { signature, body } => {
+				self.function(*signature, generic_params, *body)
 			}
 			Item::PackageConst { name, ty, .. }
 			| Item::Memory { name, size: ty, .. } => {
 				Within::Signature(Anchor::Name(name.span))
 					.position(self.ty(*ty))
 			}
-			Item::PackageType {
-				name,
-				generic_params,
-				bounds,
-				..
-			} => Within::Signature(Anchor::Name(name.span)).position(
-				self.generic_params(*generic_params)
-					.or_else(|| self.bound((*bounds)?)),
-			),
+			Item::PackageType { name, bounds, .. } => {
+				Within::Signature(Anchor::Name(name.span)).position(
+					self.generic_params(generic_params)
+						.or_else(|| self.bound((*bounds)?)),
+				)
+			}
 			Item::Global {
 				name, ty, value, ..
-			}
-			| Item::Const {
+			} => self.constant(name.span, *ty, *value),
+			Item::Const {
 				name, ty, value, ..
-			} => self.constant(name.span, *ty, Some(*value)),
+			} => self.constant(name.span, *ty, *value),
 			Item::Enum {
 				name,
 				repr,
@@ -682,23 +683,16 @@ impl Cursor<'_> {
 					Within::Body(variant.name.span)
 						.position(self.expression(variant.value?))
 				}),
-			Item::Struct {
-				name,
-				generic_params,
-				fields,
-				..
-			} => Within::Signature(Anchor::Name(name.span)).position(
-				self.generic_params(*generic_params)
-					.or_else(|| self.ty(self.node(*fields)?.ty?)),
-			),
+			Item::Struct { name, fields, .. } => {
+				Within::Signature(Anchor::Name(name.span)).position(
+					self.generic_params(generic_params)
+						.or_else(|| self.ty(self.node(*fields)?.ty?)),
+				)
+			}
 			Item::TypeAlias {
-				name,
-				generic_params,
-				bounds,
-				body,
-				..
+				name, bounds, body, ..
 			} => Within::Signature(Anchor::Name(name.span)).position(
-				self.generic_params(*generic_params)
+				self.generic_params(generic_params)
 					.or_else(|| self.bound((*bounds)?))
 					.or_else(|| self.ty((*body)?)),
 			),
@@ -732,39 +726,20 @@ impl Cursor<'_> {
 							.as_ref()
 							.and_then(|bounds| self.bound(*bounds)),
 					)
-					.or_else(|| match &self.node(*items)? {
-						TraitItem::Function {
-							signature, body, ..
-						} => self.function(*signature, *body),
-						TraitItem::Const {
-							name, ty, value, ..
-						} => self.constant(name.span, Some(*ty), *value),
-						// Read in the trait's scope, where `Self` is the
-						// trait's.
-						TraitItem::AssociatedType { bounds, value, .. } => {
-							header.position(
-								bounds
-									.as_ref()
-									.and_then(|bounds| self.bound(*bounds))
-									.or_else(|| self.ty(*value.as_ref()?)),
-							)
-						}
-					})
+					// An associated type is read in the trait's scope, where
+					// `Self` is the trait's.
+					.or_else(|| self.member(self.item_at(*items)?, header))
 			}
-			Item::InherentImpl {
-				generic_params,
-				target,
-				items,
-				..
-			} => self.impl_block(*generic_params, None, target, *items),
+			Item::InherentImpl { target, items, .. } => {
+				self.impl_block(generic_params, None, target, *items)
+			}
 			Item::TraitImpl {
-				generic_params,
 				trait_name,
 				target,
 				items,
 				..
 			} => self.impl_block(
-				*generic_params,
+				generic_params,
 				Some(trait_name),
 				target,
 				*items,
@@ -787,7 +762,7 @@ impl Cursor<'_> {
 				};
 				match declaration {
 					ImportDeclaration::Function { signature } => {
-						self.function(*signature, None)
+						self.function(*signature, List::EMPTY, None)
 					}
 					ImportDeclaration::Global { name, ty, .. }
 					| ImportDeclaration::Memory { name, size: ty } => {
@@ -797,7 +772,7 @@ impl Cursor<'_> {
 				}
 			}
 			Item::Module { name, items, .. } => {
-				self.item(&self.node(*items)?, Enclosing::Name(name.span))
+				self.item(self.item_at(*items)?, Enclosing::Name(name.span))
 			}
 			Item::Use { tree, .. } => {
 				self.use_tree(self.ast.use_tree(*tree), None, scope)
@@ -922,12 +897,13 @@ impl Cursor<'_> {
 	fn function(
 		&self,
 		signature: SignatureId,
+		generic_params: List<GenericParam>,
 		body: Option<BlockId>,
 	) -> Option<Position> {
 		let signature = self.ast.signature(signature);
 		let name = signature.name.span;
 		let site = self
-			.generic_params(signature.generic_params)
+			.generic_params(generic_params)
 			.or_else(|| self.ty(self.node(signature.params)?.ty?))
 			.or_else(|| self.ty(signature.result?));
 		Within::Signature(Anchor::Name(name))
@@ -953,7 +929,7 @@ impl Cursor<'_> {
 		generic_params: List<GenericParam>,
 		trait_name: Option<&Path>,
 		target: &Path,
-		items: List<ImplItem>,
+		items: List<Item>,
 	) -> Option<Position> {
 		let header =
 			Within::Signature(Anchor::ImplTarget(target.span(self.ast)));
@@ -965,22 +941,30 @@ impl Cursor<'_> {
 			.or_else(|| {
 				self.path(self.ast.list(target.segments), NameUse::Type)
 			});
-		header.position(site).or_else(|| {
-			match &self.node(items)? {
-				ImplItem::Function {
-					signature, block, ..
-				} => self.function(*signature, Some(*block)),
-				ImplItem::Constant {
-					name, ty, value, ..
-				} => self.constant(name.span, *ty, Some(*value)),
-				// Read in the impl's scope.
-				ImplItem::AssocType { bounds, ty, .. } => header.position(
-					bounds
-						.and_then(|bounds| self.bound(bounds))
-						.or_else(|| self.ty(*ty)),
-				),
+		// An associated type is read in the impl's scope.
+		header
+			.position(site)
+			.or_else(|| self.member(self.item_at(items)?, header))
+	}
+
+	/// A member of an impl or a trait, whose associated type is read in the
+	/// scope of `header`.
+	fn member(&self, id: ItemId, header: Within) -> Option<Position> {
+		let generic_params = self.ast.generic_params(id);
+		match &self.ast.item(id) {
+			Item::Function { signature, body } => {
+				self.function(*signature, generic_params, *body)
 			}
-		})
+			Item::Const {
+				name, ty, value, ..
+			} => self.constant(name.span, *ty, *value),
+			Item::TypeAlias { bounds, body, .. } => header.position(
+				bounds
+					.and_then(|bounds| self.bound(bounds))
+					.or_else(|| self.ty((*body)?)),
+			),
+			_ => None,
+		}
 	}
 
 	fn generic_params(&self, params: List<GenericParam>) -> Option<Site> {

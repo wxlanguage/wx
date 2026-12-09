@@ -4,7 +4,7 @@
 //!
 //! Blocks, locals and control flow are in `blocks`, patterns in `patterns`,
 //! places and assignment in `places`, function calls in `calls`. A form the
-//! checker does not cover yet is reported once (`UnsupportedExpression`) and
+//! checker does not cover yet is reported once (`Unsupported`) and
 //! checked as an error node.
 //!
 //! Operators are checked through their trait (`OperatorTraits`): the trait
@@ -909,8 +909,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 							self.sema.diagnostics.push(
 								Diagnostic::error()
 									.with_code(
-										DiagnosticCode::UnsupportedExpression
-											.code(),
+										DiagnosticCode::Unsupported.code(),
 									)
 									.with_message(
 										"numeric literal storage limit exceeded",
@@ -1082,7 +1081,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 	fn report_unsupported(&mut self, span: TextSpan, what: &str) {
 		self.sema.diagnostics.push(
 			Diagnostic::bug()
-				.with_code(DiagnosticCode::UnsupportedExpression.code())
+				.with_code(DiagnosticCode::Unsupported.code())
 				.with_message(format!("checking {what} is not supported yet"))
 				.with_label(Label::primary(self.scope.file_id, span)),
 		);
@@ -3882,7 +3881,7 @@ mod tests {
 					.is_some_and(|label| label.file_id != root_file);
 				!(in_core
 					&& diagnostic.code.as_deref()
-						== Some(DiagnosticCode::UnsupportedExpression.code()))
+						== Some(DiagnosticCode::Unsupported.code()))
 			});
 			Self {
 				files: graph.files,
@@ -6737,12 +6736,9 @@ mod tests {
 			),
 			(
 				"func f<const N: const_int>() {}",
-				DiagnosticCode::UnsupportedExpression,
+				DiagnosticCode::Unsupported,
 			),
-			(
-				"func f<T, const N: T>() {}",
-				DiagnosticCode::UnsupportedExpression,
-			),
+			("func f<T, const N: T>() {}", DiagnosticCode::Unsupported),
 		] {
 			TestCase::new(source).diagnostics().assert_codes(&[code]);
 		}
@@ -6848,7 +6844,7 @@ mod tests {
 				func g<A: Array where { const LEN: u8 }, B: Array where { const LEN = 4 }>() {}
 			"#});
 		case.diagnostics()
-			.assert_codes(&[DiagnosticCode::UnsupportedExpression]);
+			.assert_codes(&[DiagnosticCode::Unsupported]);
 	}
 
 	#[test]
@@ -7354,7 +7350,7 @@ mod tests {
 				"#}
 		));
 		case.diagnostics()
-			.assert_codes(&[DiagnosticCode::UnsupportedExpression]);
+			.assert_codes(&[DiagnosticCode::Unsupported]);
 		case.diagnostics().assert_error_saying(
 			"assuming `Wrap2<T>: Show` is not supported yet",
 		);
@@ -7697,6 +7693,102 @@ mod tests {
 			"#});
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::ImplAssocTypeBounds]);
+	}
+
+	#[test]
+	fn items_are_checked_against_what_holds_them() {
+		// Read as any item, and reported once where checking reads the body
+		// that is missing or the item that does not belong, with nothing
+		// after it.
+		for (source, code, saying) in [
+			(
+				"struct P(); impl P { func f(); }",
+				DiagnosticCode::MissingItemBody,
+				"missing body for `func` item",
+			),
+			(
+				"struct P(); trait T { func f(); }\nimpl P: T { func f(); }",
+				DiagnosticCode::MissingItemBody,
+				"missing body for `func` item",
+			),
+			(
+				"struct P(); impl P { const N: u32; }",
+				DiagnosticCode::MissingItemBody,
+				"missing body for `const` item",
+			),
+			(
+				"const X: u32;",
+				DiagnosticCode::MissingItemBody,
+				"missing body for `const` item",
+			),
+			(
+				"global G: u32;",
+				DiagnosticCode::MissingItemBody,
+				"missing body for `global` item",
+			),
+			(
+				"struct P(); impl P { type A; }",
+				DiagnosticCode::MissingItemBody,
+				"missing body for `type` item",
+			),
+			(
+				"struct P(); trait T { type A; } impl P: T { type A; }",
+				DiagnosticCode::MissingItemBody,
+				"missing body for `type` item",
+			),
+			(
+				"trait T { const N = 1; }",
+				DiagnosticCode::MissingConstantType,
+				"missing type for `const` item",
+			),
+			(
+				"struct P(); impl P { struct S(x: i32); }",
+				DiagnosticCode::InvalidItem,
+				"this item cannot be declared in an impl",
+			),
+			(
+				"trait T { global G: u32 = 0; }",
+				DiagnosticCode::InvalidItem,
+				"this item cannot be declared in a trait",
+			),
+		] {
+			let case = TestCase::new(source);
+			case.diagnostics().assert_codes(&[code]);
+			assert_eq!(case.diagnostics().all()[0].message, saying, "{source}");
+		}
+	}
+
+	#[test]
+	fn generic_associated_types_are_not_supported_yet() {
+		// Parsed as any generic alias, and reported once where checking
+		// would need them: in a trait, a trait impl and an inherent impl.
+		for (source, params) in [
+			("trait Tr { type Item<T>; }", "<T>"),
+			(
+				"struct S(); trait Tr { type Item; } impl S: Tr { type Item<T> = u32; }",
+				"<T>",
+			),
+			("struct S(); impl S { type Item<T, U> = u32; }", "<T, U>"),
+		] {
+			let case = TestCase::new(source);
+			case.diagnostics()
+				.assert_codes(&[DiagnosticCode::Unsupported]);
+			case.diagnostics().assert_error_with(
+				DiagnosticCode::Unsupported,
+				|diagnostic| {
+					assert_eq!(
+						diagnostic.message,
+						"generic associated types are not supported yet"
+					);
+					let at = source.find(params).unwrap();
+					assert_eq!(
+						diagnostic.labels[0].range,
+						at..at + params.len(),
+						"{source}"
+					);
+				},
+			);
+		}
 	}
 
 	#[test]
@@ -11226,7 +11318,7 @@ mod tests {
 			}
 		"});
 		DiagnosticView::new("parse", &parser, &case.files).assert_codes(&[
-			DiagnosticCode::MissingInitializer,
+			DiagnosticCode::MissingLocalInitializer,
 			DiagnosticCode::MissingSemicolon,
 			DiagnosticCode::UnexpectedToken,
 		]);

@@ -1116,12 +1116,17 @@ impl<'ast> SemanticsBuilder<'ast> {
 						else {
 							unreachable!("a trait impl's associated type")
 						};
-						let ast::ImplItem::AssocType { ty, .. } =
-							self.ast(entry.file_id).impl_item(item)
+						let ast::Item::TypeAlias { name, body, .. } =
+							self.ast(entry.file_id).item(item)
 						else {
 							unreachable!("a trait impl's associated type")
 						};
-						self.type_site(entry.file_id, ty)
+						// One written without its type is reported where
+						// it is resolved; its name stands for it.
+						match body {
+							Some(ty) => self.type_site(entry.file_id, ty),
+							None => SourceSpan::new(entry.file_id, name.span),
+						}
 					}
 					_ => at_target,
 				};
@@ -1407,8 +1412,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 					return false;
 				};
 				matches!(
-					self.ast(entry.file_id).trait_item(item),
-					ast::TraitItem::Function { body: Some(_), .. }
+					self.ast(entry.file_id).item(item),
+					ast::Item::Function { body: Some(_), .. }
 				)
 			}
 			MemberKind::Constant(index) => {
@@ -1417,8 +1422,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 					return false;
 				};
 				matches!(
-					self.ast(entry.file_id).trait_item(item),
-					ast::TraitItem::Const { value: Some(_), .. }
+					self.ast(entry.file_id).item(item),
+					ast::Item::Const { value: Some(_), .. }
 				)
 			}
 		}
@@ -1674,9 +1679,10 @@ impl<'ast> SemanticsBuilder<'ast> {
 		let AstNodeRef::TraitConst { item, .. } = expected_entry.node else {
 			unreachable!("a trait's constant")
 		};
-		let ast::TraitItem::Const {
-			ty: expected_ty, ..
-		} = self.ast(expected_entry.file_id).trait_item(item)
+		let ast::Item::Const {
+			ty: Some(expected_ty),
+			..
+		} = self.ast(expected_entry.file_id).item(item)
 		else {
 			unreachable!("a trait's constant")
 		};
@@ -1685,8 +1691,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 		else {
 			unreachable!("a trait impl's constant")
 		};
-		let ast::ImplItem::Constant { ty: Some(ty), .. } =
-			self.ast(found_entry.file_id).impl_item(item)
+		let ast::Item::Const { ty: Some(ty), .. } =
+			self.ast(found_entry.file_id).item(item)
 		else {
 			unreachable!("a trait impl's constant with a written type")
 		};
@@ -1719,16 +1725,14 @@ impl<'ast> SemanticsBuilder<'ast> {
 		let ast = self.ast(entry.file_id);
 		match entry.node {
 			AstNodeRef::TraitFunction { item, .. } => {
-				let ast::TraitItem::Function { signature, .. } =
-					ast.trait_item(item)
+				let ast::Item::Function { signature, .. } = ast.item(item)
 				else {
 					unreachable!("a trait's function")
 				};
 				*ast.signature(signature)
 			}
 			AstNodeRef::TraitImplFunction { item, .. } => {
-				let ast::ImplItem::Function { signature, .. } =
-					ast.impl_item(item)
+				let ast::Item::Function { signature, .. } = ast.item(item)
 				else {
 					unreachable!("a trait impl's function")
 				};

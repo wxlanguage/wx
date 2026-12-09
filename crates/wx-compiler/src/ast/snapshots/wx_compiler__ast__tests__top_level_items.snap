@@ -75,7 +75,7 @@ expression: case.tree()
 (trait Shape
   (supertraits Display + Memory where { Size = u32 })
   (type Size (bounds PointerSize))
-  (type Default (default u32))
+  (type Default u32)
   (const SIDES (type u32))
   (const CORNERS (type u32) 4)
   (func area (params (self Self)) (result f32))

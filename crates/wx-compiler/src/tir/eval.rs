@@ -2543,9 +2543,7 @@ impl EvalErrorKind {
 	fn code(self) -> DiagnosticCode {
 		match self {
 			Self::NotConst => DiagnosticCode::NotConstEvaluatable,
-			Self::UnsupportedFloatArithmetic => {
-				DiagnosticCode::UnsupportedExpression
-			}
+			Self::UnsupportedFloatArithmetic => DiagnosticCode::Unsupported,
 			_ => DiagnosticCode::ConstEvaluationFailed,
 		}
 	}
@@ -3339,7 +3337,7 @@ mod tests {
 					.is_some_and(|label| label.file_id != root_file);
 				!(in_core
 					&& diagnostic.code.as_deref()
-						== Some(DiagnosticCode::UnsupportedExpression.code()))
+						== Some(DiagnosticCode::Unsupported.code()))
 			});
 			Self {
 				files: graph.files,
@@ -3935,11 +3933,11 @@ mod tests {
 			),
 			(
 				"const F: const_float = 1.0 + 2.0;",
-				DiagnosticCode::UnsupportedExpression,
+				DiagnosticCode::Unsupported,
 			),
 			(
 				"const F: const_float = 1.0 / 3.0;",
-				DiagnosticCode::UnsupportedExpression,
+				DiagnosticCode::Unsupported,
 			),
 			("const F: const_float = 1;", DiagnosticCode::TypeMistmatch),
 			(

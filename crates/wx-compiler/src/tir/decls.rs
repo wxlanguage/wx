@@ -476,8 +476,8 @@ impl AttributeTarget {
 	/// take none.
 	fn of_item(item: &ast::Item) -> Option<Self> {
 		Some(match item {
-			ast::Item::Function { .. } => Self::Function,
-			ast::Item::FunctionDeclaration { .. } => Self::FunctionDeclaration,
+			ast::Item::Function { body: Some(_), .. } => Self::Function,
+			ast::Item::Function { body: None, .. } => Self::FunctionDeclaration,
 			ast::Item::Struct { .. } => Self::Struct,
 			ast::Item::Memory { .. } => Self::Memory,
 			ast::Item::Enum { .. } => Self::Enum,
@@ -502,41 +502,17 @@ impl AttributeTarget {
 		})
 	}
 
-	fn of_trait_item(
-		item: &ast::TraitItem,
-	) -> (Self, ast::List<ast::Attribute>) {
-		match item {
-			ast::TraitItem::Function {
-				attributes,
-				body: Some(_),
-				..
-			} => (Self::Function, *attributes),
-			ast::TraitItem::Function {
-				attributes,
-				body: None,
-				..
-			} => (Self::RequiredFunction, *attributes),
-			ast::TraitItem::Const { attributes, .. } => {
-				(Self::Constant, *attributes)
-			}
-			ast::TraitItem::AssociatedType { attributes, .. } => {
-				(Self::AssociatedType, *attributes)
-			}
-		}
-	}
-
-	fn of_impl_item(item: &ast::ImplItem) -> (Self, ast::List<ast::Attribute>) {
-		match item {
-			ast::ImplItem::Function { attributes, .. } => {
-				(Self::Function, *attributes)
-			}
-			ast::ImplItem::Constant { attributes, .. } => {
-				(Self::Constant, *attributes)
-			}
-			ast::ImplItem::AssocType { attributes, .. } => {
-				(Self::AssociatedType, *attributes)
-			}
-		}
+	/// What an impl's or a trait's member is: a function, a trait's required
+	/// function, a constant or an associated type; `None` for the kinds of
+	/// item neither holds.
+	fn of_member(item: &ast::Item) -> Option<Self> {
+		Some(match item {
+			ast::Item::Function { body: Some(_), .. } => Self::Function,
+			ast::Item::Function { body: None, .. } => Self::RequiredFunction,
+			ast::Item::Const { .. } => Self::Constant,
+			ast::Item::TypeAlias { .. } => Self::AssociatedType,
+			_ => return None,
+		})
 	}
 }
 
@@ -1017,13 +993,13 @@ pub(super) enum AstNodeRef {
 	},
 	TraitFunction {
 		trait_index: TraitIdx,
-		item: ast::TraitItemId,
+		item: ast::ItemId,
 		function_index: FunctionIdx,
 	},
 	TraitConst {
 		const_index: ConstIdx,
 		trait_index: TraitIdx,
-		item: ast::TraitItemId,
+		item: ast::ItemId,
 	},
 	EnumVariant {
 		const_index: ConstIdx,
@@ -1033,25 +1009,25 @@ pub(super) enum AstNodeRef {
 	TraitAssocType {
 		assoc_type_index: AliasIdx,
 		trait_index: TraitIdx,
-		item: ast::TraitItemId,
+		item: ast::ItemId,
 	},
 	TraitImplBlock {
 		item: ast::ItemId,
 		block_index: TraitImplIdx,
 	},
 	TraitImplFunction {
-		item: ast::ImplItemId,
+		item: ast::ItemId,
 		block_index: TraitImplIdx,
 		function_index: FunctionIdx,
 	},
 	TraitImplConstant {
 		const_index: ConstIdx,
-		item: ast::ImplItemId,
+		item: ast::ItemId,
 		block_index: TraitImplIdx,
 	},
 	TraitImplAssocType {
 		assoc_type_index: AliasIdx,
-		item: ast::ImplItemId,
+		item: ast::ItemId,
 		block_index: TraitImplIdx,
 	},
 	InherentImplBlock {
@@ -1059,18 +1035,18 @@ pub(super) enum AstNodeRef {
 		block_index: InherentImplIdx,
 	},
 	InherentImplFunction {
-		item: ast::ImplItemId,
+		item: ast::ItemId,
 		block_index: InherentImplIdx,
 		function_index: FunctionIdx,
 	},
 	InherentImplConst {
 		const_index: ConstIdx,
-		item: ast::ImplItemId,
+		item: ast::ItemId,
 		block_index: InherentImplIdx,
 	},
 	InherentImplAssocType {
 		alias_index: AliasIdx,
-		item: ast::ImplItemId,
+		item: ast::ItemId,
 		block_index: InherentImplIdx,
 	},
 	ImportedMemory {
@@ -4474,6 +4450,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 		let ast::ItemPrefix {
 			attributes: written,
 			pub_at,
+			..
 		} = ast.item_prefix(id);
 		let attributes = match AttributeTarget::of_item(item) {
 			Some(target) => {
@@ -4491,8 +4468,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 			None => Attributes::empty(),
 		};
 		match item {
-			ast::Item::Function { signature, .. }
-			| ast::Item::FunctionDeclaration { signature, .. } => {
+			ast::Item::Function { signature, .. } => {
 				let signature = ast.signature(*signature);
 				let func_index = FunctionIdx::new(
 					u32::try_from(self.functions.len()).unwrap(),
@@ -4752,18 +4728,14 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					});
 				}
 			}
-			ast::Item::PackageType {
-				name,
-				generic_params_span,
-				..
-			} => {
+			ast::Item::PackageType { name, .. } => {
 				self.scan_package_param(
 					id,
 					file_id,
 					namespace,
 					pub_at,
 					*name,
-					*generic_params_span,
+					ast.item_generics(id).map(|generics| generics.span),
 					PackageParamKind::Type,
 				);
 			}
@@ -4955,9 +4927,17 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				let mut bindings: FxHashMap<SymbolU32, MemberIdx> =
 					FxHashMap::default();
 				for (member_id, item) in ast.ids(*items).zip(ast.list(*items)) {
-					let (ast::TraitItem::Function { pub_at, .. }
-					| ast::TraitItem::Const { pub_at, .. }
-					| ast::TraitItem::AssociatedType { pub_at, .. }) = *item;
+					let Some(target) = AttributeTarget::of_member(item) else {
+						self.diagnostics.push(report_not_a_member(
+							file_id,
+							ast.item_span(member_id),
+							MemberHolder::Trait,
+						));
+						continue;
+					};
+					let ast::ItemPrefix {
+						attributes, pub_at, ..
+					} = ast.item_prefix(member_id);
 					if let Some(pub_at) = pub_at {
 						self.diagnostics.push(
 							report_visibility_not_permitted(file_id, pub_at)
@@ -4969,12 +4949,10 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					}
 					let member_index =
 						MemberIdx::new(u32::try_from(members.len()).unwrap());
-					let (target, attributes) =
-						AttributeTarget::of_trait_item(item);
 					let attributes =
 						self.scan_attributes(file_id, target, attributes);
 					let (member, key) = match item {
-						ast::TraitItem::Function { signature, .. } => {
+						ast::Item::Function { signature, .. } => {
 							let signature = ast.signature(*signature);
 							let params = self.scan_impl_function_params(
 								file_id,
@@ -5028,7 +5006,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 								signature.name.inner,
 							)
 						}
-						ast::TraitItem::Const { name, .. } => {
+						ast::Item::Const { name, .. } => {
 							let const_index = ConstIdx::new(
 								u32::try_from(self.constants.len()).unwrap(),
 							);
@@ -5061,7 +5039,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 								name.inner,
 							)
 						}
-						ast::TraitItem::AssociatedType { name, .. } => {
+						ast::Item::TypeAlias { name, .. } => {
 							let assoc_type_index = AliasIdx::new(
 								u32::try_from(self.aliases.len()).unwrap(),
 							);
@@ -5096,6 +5074,9 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 								name.inner,
 							)
 						}
+						_ => unreachable!(
+							"the parser keeps only members in a body"
+						),
 					};
 					if let Some(&collision) = bindings.get(&key) {
 						self.diagnostics.push(
@@ -5199,16 +5180,24 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				for (member_id, impl_item) in
 					ast.ids(*items).zip(ast.list(*items))
 				{
+					let Some(target) = AttributeTarget::of_member(impl_item)
+					else {
+						self.diagnostics.push(report_not_a_member(
+							file_id,
+							ast.item_span(member_id),
+							MemberHolder::Impl,
+						));
+						continue;
+					};
 					let member_index =
 						MemberIdx::new(u32::try_from(members.len()).unwrap());
-					let (target, attributes) =
-						AttributeTarget::of_impl_item(impl_item);
+					let ast::ItemPrefix {
+						attributes, pub_at, ..
+					} = ast.item_prefix(member_id);
 					let attributes =
 						self.scan_attributes(file_id, target, attributes);
 					let (member, key, binding) = match impl_item {
-						ast::ImplItem::Function {
-							signature, pub_at, ..
-						} => {
+						ast::Item::Function { signature, .. } => {
 							let signature = ast.signature(*signature);
 							let params = self.scan_impl_function_params(
 								file_id,
@@ -5230,7 +5219,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 								ItemDecl::new(
 									DeclKind::Function(function_index),
 									signature.name,
-									Visibility::from(*pub_at),
+									Visibility::from(pub_at),
 								),
 							);
 							self.functions.push(FunctionDecl {
@@ -5263,7 +5252,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 								member_index,
 							)
 						}
-						ast::ImplItem::Constant { name, pub_at, .. } => {
+						ast::Item::Const { name, .. } => {
 							let const_index = ConstIdx::new(
 								u32::try_from(self.constants.len()).unwrap(),
 							);
@@ -5272,7 +5261,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 								ItemDecl::new(
 									DeclKind::Const(const_index),
 									*name,
-									Visibility::from(*pub_at),
+									Visibility::from(pub_at),
 								),
 							);
 							self.constants.push(ConstDecl {
@@ -5297,7 +5286,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 								member_index,
 							)
 						}
-						ast::ImplItem::AssocType { name, pub_at, .. } => {
+						ast::Item::TypeAlias { name, .. } => {
 							let alias_index = AliasIdx::new(
 								u32::try_from(self.aliases.len()).unwrap(),
 							);
@@ -5306,7 +5295,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 								ItemDecl::new(
 									DeclKind::AssocType(alias_index),
 									*name,
-									Visibility::from(*pub_at),
+									Visibility::from(pub_at),
 								),
 							);
 							self.aliases.push(AliasDecl {
@@ -5333,6 +5322,9 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 								member_index,
 							)
 						}
+						_ => unreachable!(
+							"the parser keeps only members in a body"
+						),
 					};
 					if let Some(&collision) = bindings.get(&key) {
 						self.diagnostics.push(
@@ -5705,12 +5697,9 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 			ast::Item::TraitImpl { items, .. } => {
 				// A trait impl and its members are reachable exactly where the
 				// trait is, so a `pub` on either decides nothing.
-				let member_pubs = ast.list(*items).iter().filter_map(|item| {
-					let (ast::ImplItem::Function { pub_at, .. }
-					| ast::ImplItem::Constant { pub_at, .. }
-					| ast::ImplItem::AssocType { pub_at, .. }) = *item;
-					pub_at
-				});
+				let member_pubs = ast
+					.ids(*items)
+					.filter_map(|member| ast.item_prefix(member).pub_at);
 				for pub_at in pub_at.iter().copied().chain(member_pubs) {
 					self.diagnostics.push(
 						report_visibility_not_permitted(file_id, pub_at)
@@ -5740,14 +5729,23 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					},
 				});
 				for (member_id, item) in ast.ids(*items).zip(ast.list(*items)) {
+					let Some(target) = AttributeTarget::of_member(item) else {
+						self.diagnostics.push(report_not_a_member(
+							file_id,
+							ast.item_span(member_id),
+							MemberHolder::Impl,
+						));
+						continue;
+					};
 					let member_index =
 						MemberIdx::new(u32::try_from(members.len()).unwrap());
-					let (target, attributes) =
-						AttributeTarget::of_impl_item(item);
-					let attributes =
-						self.scan_attributes(file_id, target, attributes);
+					let attributes = self.scan_attributes(
+						file_id,
+						target,
+						ast.item_prefix(member_id).attributes,
+					);
 					let (member, key) = match item {
-						ast::ImplItem::Function { signature, .. } => {
+						ast::Item::Function { signature, .. } => {
 							let signature = ast.signature(*signature);
 							let params = self.scan_impl_function_params(
 								file_id,
@@ -5801,7 +5799,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 								signature.name.inner,
 							)
 						}
-						ast::ImplItem::Constant { name, .. } => {
+						ast::Item::Const { name, .. } => {
 							let const_index = ConstIdx::new(
 								u32::try_from(self.constants.len()).unwrap(),
 							);
@@ -5834,7 +5832,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 								name.inner,
 							)
 						}
-						ast::ImplItem::AssocType { name, bounds, .. } => {
+						ast::Item::TypeAlias { name, bounds, .. } => {
 							// The trait declares what it satisfies; the impl
 							// gives only its value.
 							if let Some(bounds) = bounds {
@@ -5895,6 +5893,9 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 								name.inner,
 							)
 						}
+						_ => unreachable!(
+							"the parser keeps only members in a body"
+						),
 					};
 
 					if let Some(&collision) = bindings.get(&key) {
@@ -6167,6 +6168,31 @@ pub(super) fn report_duplicate_parameter(
 
 /// A `pub` where visibility decides nothing: on an impl, an export, a
 /// trait impl's member or a host import declaration.
+/// What holds members: a body whose items are only functions, constants and
+/// associated types.
+#[derive(Clone, Copy)]
+enum MemberHolder {
+	Trait,
+	Impl,
+}
+
+/// An item written in a trait's or an impl's body that neither holds.
+fn report_not_a_member(
+	file_id: FileId,
+	span: TextSpan,
+	holder: MemberHolder,
+) -> Diagnostic<FileId> {
+	let owner = match holder {
+		MemberHolder::Trait => "a trait",
+		MemberHolder::Impl => "an impl",
+	};
+	Diagnostic::error()
+		.with_code(DiagnosticCode::InvalidItem.code())
+		.with_message(format!("this item cannot be declared in {owner}"))
+		.with_label(SourceSpan::new(file_id, span).primary_label())
+		.with_note(format!("{owner} holds functions, constants and types"))
+}
+
 fn report_visibility_not_permitted(
 	file_id: FileId,
 	pub_at: TextOffset,

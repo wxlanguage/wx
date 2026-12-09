@@ -36,7 +36,7 @@
 //! references (`call_ref`, function types), constants of function or vector
 //! type and float constant patterns (floats have no total equality) are not
 //! lowered yet. Every other checked form is reported as
-//! `UnsupportedExpression`; no unsupported form becomes `Noop` and no
+//! `Unsupported`; no unsupported form becomes `Noop` and no
 //! unsupported form disappears from the output.
 
 use std::collections::{HashMap, VecDeque};
@@ -2500,7 +2500,7 @@ impl<'a> Lowerer<'a> {
 	) -> Result<(), ()> {
 		self.sema.diagnostics.push(
 			Diagnostic::bug()
-				.with_code(DiagnosticCode::UnsupportedExpression.code())
+				.with_code(DiagnosticCode::Unsupported.code())
 				.with_message(format!("lowering {what} is not supported yet"))
 				.with_label(Label::primary(file_id, span)),
 		);
@@ -3909,7 +3909,7 @@ mod tests {
 		assert!(
 			diagnostics.iter().any(|d| d.message.contains(message)
 				&& d.code.as_deref()
-					== Some(DiagnosticCode::UnsupportedExpression.code())
+					== Some(DiagnosticCode::Unsupported.code())
 				&& !d.labels.is_empty()),
 			"expected {message:?}, got {diagnostics:#?}"
 		);

@@ -286,7 +286,6 @@ impl<'a, 'ast> ImplDispatchBuilder<'a, 'ast> {
 			match &entry.node {
 				AstNodeRef::InherentImplBlock { item, block_index } => {
 					let ast::Item::InherentImpl {
-						generic_params,
 						target: target_path,
 						..
 					} = &ast.item(*item)
@@ -297,7 +296,7 @@ impl<'a, 'ast> ImplDispatchBuilder<'a, 'ast> {
 						entry.file_id,
 						entry.namespace,
 						target_path,
-						*generic_params,
+						ast.generic_params(*item),
 					) else {
 						continue;
 					};
@@ -316,7 +315,6 @@ impl<'a, 'ast> ImplDispatchBuilder<'a, 'ast> {
 				}
 				AstNodeRef::TraitImplBlock { item, block_index } => {
 					let ast::Item::TraitImpl {
-						generic_params,
 						trait_name,
 						target: target_path,
 						..
@@ -329,7 +327,7 @@ impl<'a, 'ast> ImplDispatchBuilder<'a, 'ast> {
 							entry.file_id,
 							entry.namespace,
 							target_path,
-							*generic_params,
+							ast.generic_params(*item),
 						)
 						.ok()
 						.map(|(inner, bucket)| {

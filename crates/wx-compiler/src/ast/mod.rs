@@ -941,121 +941,9 @@ pub struct Attribute {
 
 #[derive(Clone, Copy)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
-pub enum ImplItem {
-	/// A method or associated function — TIR distinguishes the two after
-	/// parsing, by checking whether the first param is named `self`.
-	Function {
-		pub_at: Option<TextOffset>,
-		attributes: List<Attribute>,
-		signature: SignatureId,
-		block: BlockId,
-	},
-	Constant {
-		pub_at: Option<TextOffset>,
-		name: Spanned<SymbolU32>,
-		ty: Option<TypeId>,
-		value: ExprId,
-		attributes: List<Attribute>,
-	},
-	/// A trait impl's value for an associated type, or an inherent impl's
-	/// alias.
-	AssocType {
-		/// An inherent alias's visibility. In a trait impl visibility comes
-		/// from the trait, so it is reported there, and kept so the formatter
-		/// round-trips it.
-		pub_at: Option<TextOffset>,
-		name: Spanned<SymbolU32>,
-		/// An inherent alias's claim, as on a type alias. Reported in a trait
-		/// impl: the trait declares what the associated type satisfies.
-		bounds: Option<BoundId>,
-		ty: TypeId,
-		attributes: List<Attribute>,
-	},
-}
-
-#[derive(Clone, Copy)]
-#[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
-pub enum TraitItem {
-	/// A method with an optional default body.
-	Function {
-		/// A `pub` written before it, which checking rejects: trait items
-		/// share their trait's visibility. Likewise on the other kinds.
-		pub_at: Option<TextOffset>,
-		attributes: List<Attribute>,
-		signature: SignatureId,
-		/// `None` = abstract (must be provided by impl); `Some` = default
-		/// implementation.
-		body: Option<BlockId>,
-	},
-	/// An associated constant declaration, with an optional default value.
-	/// `None` = abstract (must be provided by every impl); `Some` = a
-	/// default value impls may omit and inherit as-is.
-	Const {
-		pub_at: Option<TextOffset>,
-		name: Spanned<SymbolU32>,
-		attributes: List<Attribute>,
-		ty: TypeId,
-		value: Option<ExprId>,
-	},
-	/// An associated type declaration, optionally with a default value.
-	AssociatedType {
-		pub_at: Option<TextOffset>,
-		name: Spanned<SymbolU32>,
-		attributes: List<Attribute>,
-		/// Trait bounds the concrete type must satisfy. `None` = unconstrained.
-		bounds: Option<BoundId>,
-		/// Used when an impl does not provide this associated type.
-		value: Option<TypeId>,
-	},
-}
-
-impl ImplItem {
-	/// Whether the member ends at its own `}` (a function), so no `;` follows
-	/// it; see [`Item::ends_in_brace`].
-	pub fn ends_in_brace(&self) -> bool {
-		match self {
-			ImplItem::Function { .. } => true,
-			ImplItem::Constant { .. } | ImplItem::AssocType { .. } => false,
-		}
-	}
-
-	pub fn attributes(&self) -> List<Attribute> {
-		match *self {
-			ImplItem::Function { attributes, .. }
-			| ImplItem::Constant { attributes, .. }
-			| ImplItem::AssocType { attributes, .. } => attributes,
-		}
-	}
-}
-
-impl TraitItem {
-	/// Whether the member ends at its own `}` (a function with a default
-	/// body), so no `;` follows it; see [`Item::ends_in_brace`].
-	pub fn ends_in_brace(&self) -> bool {
-		match self {
-			TraitItem::Function { body, .. } => body.is_some(),
-			TraitItem::Const { .. } | TraitItem::AssociatedType { .. } => false,
-		}
-	}
-
-	pub fn attributes(&self) -> List<Attribute> {
-		match *self {
-			TraitItem::Function { attributes, .. }
-			| TraitItem::Const { attributes, .. }
-			| TraitItem::AssociatedType { attributes, .. } => attributes,
-		}
-	}
-}
-
-#[derive(Clone, Copy)]
-#[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
 pub struct FunctionSignature {
 	pub func_at: TextOffset,
 	pub name: Spanned<SymbolU32>,
-	/// Generic type parameters `<T, U: Bound>`. Empty = monomorphic.
-	pub generic_params: List<GenericParam>,
-	/// `<` through `>`, when written.
-	pub generic_params_span: Option<TextSpan>,
 	pub params: List<FunctionParam>,
 	/// The parentheses, `(` through `)`.
 	pub params_span: TextSpan,
@@ -1159,12 +1047,12 @@ pub struct EnumVariant {
 #[derive(Clone, Copy)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
 pub enum Item {
+	/// `func f(..) { .. }`, or `func f(..);` with no body: a trait's function
+	/// that impls provide, or one provided by the host or as an intrinsic.
+	/// Checking reports a missing body where one is needed.
 	Function {
 		signature: SignatureId,
-		block: BlockId,
-	},
-	FunctionDeclaration {
-		signature: SignatureId,
+		body: Option<BlockId>,
 	},
 	PackageConst {
 		package_at: TextOffset,
@@ -1174,9 +1062,6 @@ pub enum Item {
 	PackageType {
 		package_at: TextOffset,
 		name: Spanned<SymbolU32>,
-		generic_params: List<GenericParam>,
-		/// `<` through `>`, when written.
-		generic_params_span: Option<TextSpan>,
 		/// `package type X: Ord;`: what every argument for it satisfies.
 		bounds: Option<BoundId>,
 	},
@@ -1184,7 +1069,8 @@ pub enum Item {
 		mut_at: Option<TextOffset>,
 		name: Spanned<SymbolU32>,
 		ty: Option<TypeId>,
-		value: ExprId,
+		/// Its initial value; checking reports one left out.
+		value: Option<ExprId>,
 	},
 	Export {
 		entry: ExportEntry,
@@ -1209,30 +1095,26 @@ pub enum Item {
 		name: Spanned<SymbolU32>,
 		variants: List<EnumVariant>,
 	},
-	/// `impl Type { ... }`, or `impl Type;`
+	/// `impl Type { ... }`, or `impl Type;`. Its members are items, parsed
+	/// as anywhere: checking takes a `Function`, a `Const` with its value
+	/// and a `TypeAlias` with its body, and reports any other.
 	InherentImpl {
-		generic_params: List<GenericParam>,
-		/// `<` through `>`, when written.
-		generic_params_span: Option<TextSpan>,
 		target: Path,
 		/// Where `{` starts when the block is written (even if empty); the
 		/// item's span ends at `}`. `None` for `impl Type;`, which has no
 		/// members, as an empty block.
 		open_brace: Option<TextOffset>,
-		items: List<ImplItem>,
+		items: List<Item>,
 	},
 	/// `impl Type: Trait { ... }` / `impl<T> Type<T>: Trait { ... }`,
-	/// or `impl Type: Eq;`
+	/// or `impl Type: Eq;`, with members as an inherent impl's.
 	TraitImpl {
-		generic_params: List<GenericParam>,
-		/// `<` through `>`, when written.
-		generic_params_span: Option<TextSpan>,
 		/// Plain path to the trait, e.g. `module::Trait`.
 		trait_name: Path,
 		target: Path,
 		/// As for an inherent impl: `None` when the block is left out.
 		open_brace: Option<TextOffset>,
-		items: List<ImplItem>,
+		items: List<Item>,
 	},
 	/// `struct Point(x: i32, y: i32);`, `struct Pair(i32, i32);` — one form
 	/// for every struct. A field's name is optional, field by field, like its
@@ -1240,19 +1122,18 @@ pub enum Item {
 	/// name when every field has one.
 	Struct {
 		name: Spanned<SymbolU32>,
-		generic_params: List<GenericParam>,
-		/// `<` through `>`, when written.
-		generic_params_span: Option<TextSpan>,
 		fields: List<StructField>,
 	},
 	Memory {
 		name: Spanned<SymbolU32>,
 		size: TypeId,
 	},
+	/// `const N: T = value`. Only a trait's constant may leave out its value,
+	/// which impls then provide; checking reports a missing one elsewhere.
 	Const {
 		name: Spanned<SymbolU32>,
 		ty: Option<TypeId>,
-		value: ExprId,
+		value: Option<ExprId>,
 	},
 	Module {
 		name: Spanned<SymbolU32>,
@@ -1282,7 +1163,12 @@ pub enum Item {
 		name: Spanned<SymbolU32>,
 		/// Supertrait bounds: `trait X: Y + Z { ... }`.  `None` = no bounds.
 		supertraits: Option<BoundId>,
-		items: List<TraitItem>,
+		/// Its members, as items: a `Function`, its body a default, which
+		/// impls must provide when it has none; a `Const` with
+		/// its type, its value a default; a `TypeAlias`, its bounds what
+		/// every impl's type satisfies and its body a default. Checking
+		/// reports any other kind.
+		items: List<Item>,
 	},
 	/// `typeset Name: A + B { T1, T2, ... }` — a closed compile-time set of
 	/// concrete types. The optional bound clause after `:` applies to every
@@ -1303,9 +1189,6 @@ pub enum Item {
 	/// declaration (primitives).
 	TypeAlias {
 		name: Spanned<SymbolU32>,
-		generic_params: List<GenericParam>,
-		/// `<` through `>`, when written.
-		generic_params_span: Option<TextSpan>,
 		/// `type X: Ord = u32;`: what the aliased type must satisfy, checked
 		/// where the alias is declared. The alias stays transparent.
 		bounds: Option<BoundId>,
@@ -1330,8 +1213,8 @@ impl Item {
 	/// in `;` it keeps the author's.
 	pub fn ends_in_brace(&self) -> bool {
 		match self {
-			Item::Function { .. }
-			| Item::ExportBlock { .. }
+			Item::Function { body, .. } => body.is_some(),
+			Item::ExportBlock { .. }
 			| Item::Import { .. }
 			| Item::Enum { .. }
 			| Item::Module { .. }
@@ -1343,7 +1226,6 @@ impl Item {
 			| Item::PackageConst { .. }
 			| Item::PackageType { .. }
 			| Item::Memory { .. }
-			| Item::FunctionDeclaration { .. }
 			| Item::ModuleDeclaration { .. }
 			| Item::TypeAlias { .. }
 			| Item::Struct { .. }
@@ -1358,14 +1240,6 @@ impl Item {
 index_newtype!(
 	/// An item, in its file's [`AST`].
 	ItemId
-);
-index_newtype!(
-	/// A member of an `impl` block, in its file's [`AST`].
-	ImplItemId
-);
-index_newtype!(
-	/// A member of a trait, in its file's [`AST`].
-	TraitItemId
 );
 index_newtype!(
 	/// A node of a `use` tree, in its file's [`AST`].
@@ -1403,6 +1277,10 @@ index_newtype!(
 index_newtype!(
 	/// A function's signature, in its file's [`AST`].
 	SignatureId
+);
+index_newtype!(
+	/// An item's generics, in its file's [`AST`].
+	GenericsId
 );
 index_newtype!(
 	/// A pattern, in its file's [`AST`].
@@ -1556,8 +1434,6 @@ listed! {
 }
 
 columns! {
-	ImplItem => impl_items,
-	TraitItem => trait_items,
 	UseTree => use_trees,
 	GenericParam => generic_params,
 	GenericBinding => generic_bindings,
@@ -1582,22 +1458,33 @@ impl InColumn for Item {
 
 identified! {
 	Item => ItemId,
-	ImplItem => ImplItemId,
-	TraitItem => TraitItemId,
 	UseTree => UseTreeId,
 	EnumVariant => EnumVariantId,
 	ImportEntry => ImportEntryId,
 }
 
-/// What is written before an item, which every kind of item may have: its
-/// attributes and its `pub`. Whether either is allowed on the item is
-/// checking's question.
+/// What every kind of item may have, so no kind carries its own: the
+/// attributes and the `pub` written before it, and the generics its header
+/// declares. Whether each is allowed on the item is checking's question.
 #[derive(Clone, Copy)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
 pub struct ItemPrefix {
 	pub attributes: List<Attribute>,
 	/// Where the `pub` starts, if one is written.
 	pub pub_at: Option<TextOffset>,
+	/// Its `<...>`, when written, read with [`AST::item_generics`].
+	pub generics: Option<GenericsId>,
+}
+
+/// The generics an item's header declares: its parameters, `<T: Bound,
+/// const N: u32>`. Kept apart from the item, its prefix pointing to them,
+/// so only an item that writes them pays for them.
+#[derive(Clone, Copy)]
+#[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
+pub struct Generics {
+	pub params: List<GenericParam>,
+	/// `<` through `>`.
+	pub span: TextSpan,
 }
 
 /// An item as the parser reads it, with its prefix.
@@ -1708,6 +1595,7 @@ pub struct AST {
 	qualified_roots: Box<[QualifiedPathRoot]>,
 	loop_headers: Box<[LoopHeader]>,
 	signatures: Box<[FunctionSignature]>,
+	generics: Box<[Generics]>,
 	segments: Box<[PathSegment]>,
 	type_args: Box<[GenericArgument]>,
 	type_lists: Box<[TypeId]>,
@@ -1721,8 +1609,6 @@ pub struct AST {
 	named_arguments: Box<[NamedArgument]>,
 	arms: Box<[MatchArm]>,
 	items: ItemColumn,
-	impl_items: Column<ImplItem>,
-	trait_items: Column<TraitItem>,
 	use_trees: Column<UseTree>,
 	generic_params: Column<GenericParam>,
 	generic_bindings: Column<GenericBinding>,
@@ -1748,6 +1634,7 @@ struct AstBuilder {
 	qualified_roots: Vec<QualifiedPathRoot>,
 	loop_headers: Vec<LoopHeader>,
 	signatures: Vec<FunctionSignature>,
+	generics: Vec<Generics>,
 	segments: Vec<PathSegment>,
 	type_args: Vec<GenericArgument>,
 	type_lists: Vec<TypeId>,
@@ -1761,8 +1648,6 @@ struct AstBuilder {
 	named_arguments: Vec<NamedArgument>,
 	arms: Vec<MatchArm>,
 	items: ItemColumnBuilder,
-	impl_items: ColumnBuilder<ImplItem>,
-	trait_items: ColumnBuilder<TraitItem>,
 	use_trees: ColumnBuilder<UseTree>,
 	generic_params: ColumnBuilder<GenericParam>,
 	generic_bindings: ColumnBuilder<GenericBinding>,
@@ -1794,6 +1679,7 @@ impl AstBuilder {
 			qualified_roots: self.qualified_roots.into_boxed_slice(),
 			loop_headers: self.loop_headers.into_boxed_slice(),
 			signatures: self.signatures.into_boxed_slice(),
+			generics: self.generics.into_boxed_slice(),
 			segments: self.segments.into_boxed_slice(),
 			type_args: self.type_args.into_boxed_slice(),
 			type_lists: self.type_lists.into_boxed_slice(),
@@ -1807,8 +1693,6 @@ impl AstBuilder {
 			named_arguments: self.named_arguments.into_boxed_slice(),
 			arms: self.arms.into_boxed_slice(),
 			items: self.items.finish(),
-			impl_items: self.impl_items.finish(),
-			trait_items: self.trait_items.finish(),
 			use_trees: self.use_trees.finish(),
 			generic_params: self.generic_params.finish(),
 			generic_bindings: self.generic_bindings.finish(),
@@ -1872,6 +1756,12 @@ impl AstBuilder {
 		let id =
 			LoopHeaderId::new(u32::try_from(self.loop_headers.len()).unwrap());
 		self.loop_headers.push(header);
+		id
+	}
+
+	fn push_generics(&mut self, generics: Generics) -> GenericsId {
+		let id = GenericsId::new(u32::try_from(self.generics.len()).unwrap());
+		self.generics.push(generics);
 		id
 	}
 
@@ -2117,20 +2007,17 @@ impl AST {
 		self.items.prefixes[usize::from(id)]
 	}
 
-	pub fn impl_item(&self, id: ImplItemId) -> ImplItem {
-		self.impl_items.kinds[usize::from(id)]
+	/// The generics the item's header declares, if it writes `<...>`.
+	pub fn item_generics(&self, id: ItemId) -> Option<Generics> {
+		self.item_prefix(id)
+			.generics
+			.map(|generics| self.generics[usize::from(generics)])
 	}
 
-	pub fn impl_item_span(&self, id: ImplItemId) -> TextSpan {
-		self.impl_items.spans[usize::from(id)]
-	}
-
-	pub fn trait_item(&self, id: TraitItemId) -> TraitItem {
-		self.trait_items.kinds[usize::from(id)]
-	}
-
-	pub fn trait_item_span(&self, id: TraitItemId) -> TextSpan {
-		self.trait_items.spans[usize::from(id)]
+	/// The item's generic parameters: none if it writes no `<...>`.
+	pub fn generic_params(&self, id: ItemId) -> List<GenericParam> {
+		self.item_generics(id)
+			.map_or(List::EMPTY, |generics| generics.params)
 	}
 
 	pub fn enum_variant(&self, id: EnumVariantId) -> EnumVariant {
