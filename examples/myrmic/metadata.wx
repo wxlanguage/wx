@@ -38,12 +38,12 @@ impl Sri {
 
     /// Recombines the `(hi, lo)` `i64` halves passed across the Myrmic Wasm ABI.
     pub func from_parts(hi: i64, lo: i64) -> Self {
-        Self{ hi: transmute::<i64, u64>(hi), lo: transmute::<i64, u64>(lo) }
+        Self{ hi: transmute::<Into = u64>(hi), lo: transmute::<Into = u64>(lo) }
     }
 
     /// Splits into `(hi, lo)` `i64` halves matching the Myrmic Wasm ABI.
     pub func to_parts(self: Self) -> (i64, i64) {
-        (transmute::<u64, i64>(self.hi), transmute::<u64, i64>(self.lo))
+        (transmute::<Into = i64>(self.hi), transmute::<Into = i64>(self.lo))
     }
 
     pub func is_nil(self: Self) -> Bool {
@@ -161,9 +161,9 @@ pub func fail(message: M::&[u8]) -> HandlerResult {
 
 func hex_nibble(n: u32) -> u8 {
     if (n < 10) {
-        transmute::<u32, u8>('0' + n)
+        transmute::<Into = u8>('0' + n)
     } else {
-        transmute::<u32, u8>('a' + (n - 10))
+        transmute::<Into = u8>('a' + (n - 10))
     }
 }
 
@@ -171,8 +171,8 @@ func write_hex_u64(dst: M::*[u8], offset: u32, value: u64, digits: u32) {
     loop (i: u32 = 0) {
         if (i == digits) { break };
         local shift = u64_extend_u32((digits - 1 - i) * 4);
-        local nib = transmute::<i32, u32>(
-            i32_wrap_i64(transmute::<u64, i64>((value >> shift) & 0xF)),
+        local nib = transmute::<Into = u32>(
+            i32_wrap_i64(transmute::<Into = i64>((value >> shift) & 0xF)),
         );
         dst[offset + i] = hex_nibble(nib);
         continue i + 1;
@@ -182,7 +182,7 @@ func write_hex_u64(dst: M::*[u8], offset: u32, value: u64, digits: u32) {
 func read_be_u64(bytes: M::&[u8], offset: u32) -> u64 {
     loop (i: u32 = 0, acc: u64 = 0) {
         if (i == 8) { break acc };
-        local b = u64_extend_u32(transmute::<u8, u32>(bytes[offset + i]));
+        local b = u64_extend_u32(transmute::<Into = u32>(bytes[offset + i]));
         continue (i + 1, (acc << 8) | b);
     }
 }
@@ -191,8 +191,8 @@ func write_be_u64(dst: M::*[u8], offset: u32, value: u64) {
     loop (i: u32 = 0) {
         if (i == 8) { break };
         local shift = u64_extend_u32((7 - i) * 8);
-        dst[offset + i] = transmute::<i32, u8>(
-            i32_wrap_i64(transmute::<u64, i64>((value >> shift) & 0xFF)),
+        dst[offset + i] = transmute::<Into = u8>(
+            i32_wrap_i64(transmute::<Into = i64>((value >> shift) & 0xFF)),
         );
         continue i + 1;
     }
@@ -202,8 +202,8 @@ func write_be_u64_enc(enc: Encoder, value: u64) -> Encoder {
     loop (i: u32 = 0, cur = enc) {
         if (i == 8) { break cur };
         local shift = u64_extend_u32((7 - i) * 8);
-        local byte = transmute::<i32, u8>(
-            i32_wrap_i64(transmute::<u64, i64>((value >> shift) & 0xFF)),
+        local byte = transmute::<Into = u8>(
+            i32_wrap_i64(transmute::<Into = i64>((value >> shift) & 0xFF)),
         );
         continue (i + 1, cur.write_u8(byte));
     }

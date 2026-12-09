@@ -17,7 +17,8 @@ global mut bump: u32 = 4;
 func alloc<
     T: Sized::{ const SIZE: heap::Size, const ALIGN: heap::Size },
 >() -> heap::*T {
-    local ptr = RawPtr::<heap, T>::from_addr(bump.get()).align_up(T::ALIGN);
+    local ptr =
+        RawPtr::<Mem = heap, T>::from_addr(bump.get()).align_up(T::ALIGN);
 
     local new_end = ptr.addr() + T::SIZE;
     local cur_end = heap.size_bytes();
@@ -54,13 +55,13 @@ global mut food_y: i32 = 12;
 global mut acc_ms: i64 = 0;
 
 func push_front(x: i32, y: i32) {
-    local n = alloc::<Node>();
+    local n = alloc::<T = Node>();
     n.* = Node{ x, y, next: RawPtr::from_addr(head.get()) };
     head.set(RawPtr::from_ptr(n).addr());
 }
 
 func pop_back() {
-    local first = RawPtr::<heap, Node>::from_addr(head.get());
+    local first = RawPtr::<Mem = heap, T = Node>::from_addr(head.get());
     if (first.is_null()) { return };
     if (first.as_ref().next.is_null()) {
         head.set(0);
@@ -77,7 +78,7 @@ func pop_back() {
 }
 
 func contains(x: i32, y: i32) -> Bool {
-    loop (curr = RawPtr::<heap, Node>::from_addr(head.get())) {
+    loop (curr = RawPtr::<Mem = heap, T = Node>::from_addr(head.get())) {
         if (curr.is_null()) { break False };
         local n = curr.as_ref();
         if (n.x == x && n.y == y) { break True };
@@ -128,7 +129,7 @@ func turn(key: i32, current: Direction) -> Direction {
 func step() {
     dir.set(turn(host::poll_key(), dir.get()));
 
-    local first = RawPtr::<heap, Node>::from_addr(head.get());
+    local first = RawPtr::<Mem = heap, T = Node>::from_addr(head.get());
     local (mut hx, mut hy) = if (first.is_null()) {
         (0, 0)
     } else {
@@ -177,7 +178,7 @@ func draw() {
 
     // The head is red, then the body green.
     loop (
-        curr = RawPtr::<heap, Node>::from_addr(head.get()),
+        curr = RawPtr::<Mem = heap, T = Node>::from_addr(head.get()),
         color: u32 = 0xFFFF0000,
     ) {
         if (curr.is_null()) { break };

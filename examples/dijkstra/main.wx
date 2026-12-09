@@ -33,7 +33,7 @@ func bootstrap() -> heap::*Bump {
     // the field this value is stored in.
     bump.* = Bump(
         RawPtr::from_addr(
-            transmute::<_, u32>(heap::DATA_END) + <Bump as Sized>::SIZE,
+            transmute::<Into = u32>(heap::DATA_END) + <Bump as Sized>::SIZE,
         ),
     );
     bump
@@ -110,7 +110,7 @@ impl<
         local items = self.alloc.allocate(Layout::array::<T>(cap));
         memory_copy(
             items,
-            self.items.cast::<u8>().as_ref(),
+            self.items.cast::<U = u8>().as_ref(),
             self.len * T::SIZE,
         );
         self.items = RawPtr::from_ptr(transmute(items));
@@ -139,7 +139,7 @@ func key(km: u32, town: u32) -> u64 {
 }
 
 func low_half(word: u64) -> u32 {
-    transmute(i32_wrap_i64(transmute::<u64, i64>(word)))
+    transmute(i32_wrap_i64(transmute::<Into = i64>(word)))
 }
 
 // The length of the shortest route from `start` to `goal`, or `UNREACHED`.

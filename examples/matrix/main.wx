@@ -73,12 +73,12 @@ impl<T: Integer> Matrix<T> {
 
     /// Every value, row after row.
     pub func as_flat<M: Memory>(self: M::&Self) -> M::&[T] {
-        transmute::<_, M::&[[T]]>(self).as_flattened()
+        transmute::<Into = M::&[[T]]>(self).as_flattened()
     }
 
     /// Every value, row after row, writable.
     pub func as_flat_mut<M: Memory>(self: M::*Self) -> M::*[T] {
-        transmute::<_, M::*[[T]]>(self).as_flattened_mut()
+        transmute::<Into = M::*[[T]]>(self).as_flattened_mut()
     }
 
     pub func rows<M: Memory>(self: M::&Self) -> M::Size {
@@ -211,22 +211,22 @@ func sum_slice<M: Memory, T: Integer>(values: M::&[T]) -> T {
 // ── exported entry points ────────────────────────────────────────────────────
 
 func heap_alloc() -> heap::*alloc::BumpAllocator<heap> {
-    alloc::BumpAllocator::<heap>::bootstrap(heap)
+    alloc::BumpAllocator::<Mem = heap>::bootstrap(heap)
 }
 
 func scratch_alloc() -> scratch::*alloc::BumpAllocator<scratch> {
-    alloc::BumpAllocator::<scratch>::bootstrap(scratch)
+    alloc::BumpAllocator::<Mem = scratch>::bootstrap(scratch)
 }
 
 /// A `r` by `c` sequence matrix `a` of `i32` in `heap`, and checks over it:
 /// (rows, cols, sum, sum of row 1, aᵀ[2][1], trace of a * aᵀ).
 pub func demo(r: u32, c: u32) -> (u32, u32, i32, i32, i32, i32) {
     local alloc = heap_alloc();
-    local a = Matrix::<i32>::zeros(alloc, r, c);
+    local a = Matrix::<T = i32>::zeros(alloc, r, c);
     a.fill_sequence();
-    local at = Matrix::<i32>::zeros(alloc, c, r);
+    local at = Matrix::<T = i32>::zeros(alloc, c, r);
     a.transpose_into(at);
-    local aat = Matrix::<i32>::zeros(alloc, r, r);
+    local aat = Matrix::<T = i32>::zeros(alloc, r, r);
     a.mul_into(at, aat);
     (
         a.rows(),
@@ -241,19 +241,19 @@ pub func demo(r: u32, c: u32) -> (u32, u32, i32, i32, i32, i32) {
 /// `(a + I) * I` keeps `a + I`; its sum is `sum(a) + n`. In `i64`.
 pub func identity_check(n: u32) -> i64 {
     local alloc = heap_alloc();
-    local a = Matrix::<i64>::zeros(alloc, n, n);
+    local a = Matrix::<T = i64>::zeros(alloc, n, n);
     a.fill_sequence();
-    local id = Matrix::<i64>::zeros(alloc, n, n);
+    local id = Matrix::<T = i64>::zeros(alloc, n, n);
     id.fill_identity();
     a.add_assign(id);
-    local product = Matrix::<i64>::zeros(alloc, n, n);
+    local product = Matrix::<T = i64>::zeros(alloc, n, n);
     a.mul_into(id, product);
     product.sum()
 }
 
 /// The sequence sum in `u8` in the other memory, where it wraps modulo 256.
 pub func scratch_sum_u8(r: u32, c: u32) -> u8 {
-    local a = Matrix::<u8>::zeros(scratch_alloc(), r, c);
+    local a = Matrix::<T = u8>::zeros(scratch_alloc(), r, c);
     a.fill_sequence();
     a.sum()
 }

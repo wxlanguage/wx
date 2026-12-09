@@ -30,10 +30,10 @@ struct Scratch(
 func scratch() -> Scratch {
     local end = RawPtr::from_ptr(heap::DATA_END).addr();
     local start = if (end == 0) { 8 } else { end };
-    local base = RawPtr::<heap, u8>::from_addr(start).align_up(8);
+    local base = RawPtr::<Mem = heap, T = u8>::from_addr(start).align_up(8);
     Scratch{
-        ts_slot: base.cast::<u64>().as_ptr(),
-        id_slot: base.add(8).cast::<u32>().as_ptr(),
+        ts_slot: base.cast::<U = u64>().as_ptr(),
+        id_slot: base.add(8).cast::<U = u32>().as_ptr(),
         req_buf: ptr::slice_from_parts_mut(base.add(16).as_ptr(), 128),
         val_buf: ptr::slice_from_parts_mut(base.add(144).as_ptr(), 32),
         arg_buf: ptr::slice_from_parts_mut(base.add(176).as_ptr(), 32),

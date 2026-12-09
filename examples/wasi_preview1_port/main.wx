@@ -344,7 +344,9 @@ struct SubscriptionU(tag: Eventtype, clock: SubscriptionClock);
 func subscription_u_as_fd_readwrite(
     u: heap::*SubscriptionU,
 ) -> heap::*SubscriptionFdReadwrite {
-    RawPtr::<heap, SubscriptionFdReadwrite>::from_addr(ptr::address(u.clock.&))
+    RawPtr::<Mem = heap, T = SubscriptionFdReadwrite>::from_addr(
+        ptr::address(u.clock.&),
+    )
         .as_ptr()
 }
 
@@ -649,14 +651,14 @@ import "wasi_snapshot_preview1" as wasi {
 /// The shared bump allocator for `heap`. `bootstrap` places it right after
 /// static data on first use and returns the same allocator afterwards.
 func allocator() -> heap::*alloc::BumpAllocator<heap> {
-    alloc::BumpAllocator::<heap>::bootstrap(heap)
+    alloc::BumpAllocator::<Mem = heap>::bootstrap(heap)
 }
 
 func write_all(fd: Fd, bytes: heap::&[u8]) {
     local alloc = allocator();
-    local io_vecs = alloc.allocate_slice_uninit::<heap::&[u8]>(1);
+    local io_vecs = alloc.allocate_slice_uninit::<T = heap::&[u8]>(1);
     io_vecs[0] = bytes;
-    local nwritten = alloc.allocate_value::<u32>(0);
+    local nwritten = alloc.allocate_value::<T = u32>(0);
     if (wasi::fd_write(fd, io_vecs.*.&, nwritten) != Errno::Success) { trap() };
 }
 
@@ -664,10 +666,10 @@ func write_all(fd: Fd, bytes: heap::&[u8]) {
 // small (enum tags, event counts), so a 10-digit buffer is more than enough.
 func write_decimal(fd: Fd, value: u32) {
     local alloc = allocator();
-    local buf = alloc.allocate_slice_uninit::<u8>(10);
+    local buf = alloc.allocate_slice_uninit::<T = u8>(10);
     local i = loop (mut i: u32 = 10, value = value) {
         i -= 1;
-        buf[i] = '0' + transmute::<_, u8>(value % 10);
+        buf[i] = '0' + transmute::<Into = u8>(value % 10);
         local rest = value / 10;
         if (rest == 0) { break i };
         (i, rest)
@@ -679,7 +681,7 @@ func main() {
     local alloc = allocator();
 
     // clock_time_get: a plain scalar (u64) out-param.
-    local time_ptr = alloc.allocate_value::<u64>(0);
+    local time_ptr = alloc.allocate_value::<T = u64>(0);
     if (wasi::clock_time_get(ClockId::Monotonic, 0, time_ptr)
         != Errno::Success) {
         trap()
@@ -724,7 +726,7 @@ func main() {
         event_type: Eventtype::Clock,
         fd_readwrite: EventFdReadwrite{ nbytes: 0, flags: 0 },
     });
-    local nevents_ptr = alloc.allocate_value::<u32>(0);
+    local nevents_ptr = alloc.allocate_value::<T = u32>(0);
     local poll_result = wasi::poll_oneoff(sub_ptr, event_ptr, 1, nevents_ptr);
     write_all(Fd::Stdout, "poll_oneoff: errno=");
     write_decimal(Fd::Stdout, transmute(poll_result));

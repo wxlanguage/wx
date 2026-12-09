@@ -18,7 +18,7 @@ use smallvec::SmallVec;
 use super::clauses::{AssumptionEnvIdx, PublishedClauses, SourceClauseId};
 use string_interner::symbol::SymbolU32;
 
-use super::decls::{DeclKind, Declarations, TraitIdx};
+use super::decls::{DeclKind, Declarations, MemberKind, TraitIdx};
 use super::eval::const_param_bits;
 use super::impls::ImplTarget;
 use super::literals::{
@@ -26,6 +26,7 @@ use super::literals::{
 };
 use super::members::{MemberLookup, report_no_such_type_member};
 use super::obligations::{BoundRequirements, TypeObligation};
+use super::resolutions::{Definition, Reference, Site};
 use super::signatures::{LexicalScope, Semantics};
 use super::solver::{
 	NormalizationDepth, RewriteMode, SolverError, Subjects, UnsatisfiedClause,
@@ -60,16 +61,14 @@ impl Semantics {
 		});
 	}
 
-	/// Checks a resolved type-argument buffer against `params_frame`, `owner`'s
-	/// own frame (`ROOT` when it declares no parameters). Leaves as many
-	/// arguments as the frame declares. A wrong count is reported and makes every one `ERROR`:
-	/// there is no sensible pairing to salvage, and the caller still sees a
-	/// `Wrapper`, not a second "not a struct" error. Otherwise the arguments
-	/// are kept as written, and the frame's bounds are recorded, each failure
-	/// reported at the argument it is about, so `T: A + B` is two reports
-	/// when an argument satisfies neither. `parent_args` are the arguments of
-	/// the frames around `params_frame`, outer first, which a bound may name;
-	/// a failure about one is reported at the segment.
+	/// Checks `args`, resolved from `written` as `bind_type_args` bound them
+	/// to `params_frame`, `owner`'s own frame (`ROOT` when it declares no
+	/// parameters). Each is checked against its parameter's kind, and the
+	/// frame's bounds are recorded, each failure reported at the argument it
+	/// is about, so `T: A + B` is two reports when an argument satisfies
+	/// neither. `parent_args` are the arguments of the frames around
+	/// `params_frame`, outer first, which a bound may name; a failure about
+	/// one is reported at the segment.
 	pub(super) fn check_type_args(
 		&mut self,
 		strings: &StringInterner,
@@ -79,24 +78,11 @@ impl Semantics {
 		segment: &ast::PathSegment,
 		params_frame: GenericFrameIdx,
 		parent_args: &[TypeIndex],
-		args: &mut SmallVec<[TypeIndex; 4]>,
+		written: &[Option<ast::GenericArgument>],
+		args: &mut [TypeIndex],
 		owner: GenericFrameOwner,
 	) {
-		if !self.check_type_arg_count(
-			strings,
-			scope,
-			asts,
-			segment,
-			params_frame,
-			owner,
-		) {
-			let expected = self.generic_frames.params(params_frame).len();
-			args.clear();
-			args.resize(expected, TypeIndex::ERROR);
-			return;
-		}
 		if params_frame == GenericFrameIdx::ROOT {
-			args.clear();
 			return;
 		}
 		self.check_argument_kinds(
@@ -104,8 +90,8 @@ impl Semantics {
 			obligations,
 			scope,
 			asts,
-			segment,
 			params_frame,
+			written,
 			args,
 		);
 		debug_assert_eq!(
@@ -115,10 +101,11 @@ impl Semantics {
 		);
 		let parents = parent_args.iter().map(|&ty| (ty, segment.ident.span));
 		let ast = &asts[scope.file_id.as_usize()];
-		let written = ast
-			.list(segment.type_args)
-			.iter()
-			.map(|&argument| ast.generic_argument_span(argument));
+		let written = written.iter().map(|&argument| {
+			argument.map_or(segment.ident.span, |argument| {
+				ast.generic_argument_span(argument)
+			})
+		});
 		let generic_args = self
 			.generic_args
 			.push(parents.chain(args.iter().copied().zip(written)));
@@ -134,8 +121,8 @@ impl Semantics {
 		);
 	}
 
-	/// Whether each of `args`, written in `segment` for `params_frame`'s own
-	/// parameters, is of its parameter's kind: a type for a type parameter, a
+	/// Whether each of `args`, resolved from `written` for `params_frame`'s
+	/// own parameters in slot order, is of its parameter's kind: a type for a type parameter, a
 	/// constant for a constant one. A literal is checked against the declared
 	/// type here, where its sign is still written; a named constant records
 	/// that its type is the declared one (`TypeObligation::ConstantType`).
@@ -146,14 +133,17 @@ impl Semantics {
 		obligations: &mut Vec<TypeObligation>,
 		scope: LexicalScope,
 		asts: &[ast::AST],
-		segment: &ast::PathSegment,
 		params_frame: GenericFrameIdx,
+		written: &[Option<ast::GenericArgument>],
 		args: &mut [TypeIndex],
 	) {
 		let ast = &asts[scope.file_id.as_usize()];
-		for (index, (arg, &written)) in
-			args.iter_mut().zip(ast.list(segment.type_args)).enumerate()
+		for (index, (arg, &written)) in args.iter_mut().zip(written).enumerate()
 		{
+			// A parameter left out has nothing written to check.
+			let Some(written) = written else {
+				continue;
+			};
 			let index = u32::try_from(index).unwrap();
 			let site = SourceSpan::new(
 				scope.file_id,
@@ -362,9 +352,12 @@ impl Semantics {
 		true
 	}
 
-	/// Whether `segment` writes as many type arguments as `params_frame`
-	/// declares; reports the mismatch when it does not.
-	pub(super) fn check_type_arg_count(
+	/// Checks the names of `segment`'s named type arguments against
+	/// `params_frame`, `owner`'s own frame: each is recorded as a reference
+	/// to the parameter it names, and a name no parameter has, a name given
+	/// twice, and, when `omitted` is `Missing`, a parameter left out are
+	/// reported. Positional arguments have no names to check.
+	pub(super) fn check_type_arg_names(
 		&mut self,
 		strings: &StringInterner,
 		scope: LexicalScope,
@@ -372,11 +365,131 @@ impl Semantics {
 		segment: &ast::PathSegment,
 		params_frame: GenericFrameIdx,
 		owner: GenericFrameOwner,
-	) -> bool {
-		let expected = self.generic_frames.params(params_frame).len();
-		if segment.type_args.len() == expected {
-			return true;
+		omitted: OmittedTypeArgs,
+	) {
+		let ast = &asts[scope.file_id.as_usize()];
+		let Some(labels) =
+			ast.segment_type_args(segment).and_then(|a| a.labels)
+		else {
+			return;
+		};
+		let labels = ast.list(labels);
+		let Self {
+			generic_frames,
+			decls,
+			diagnostics,
+			resolutions,
+			..
+		} = self;
+		let params = generic_frames.params(params_frame);
+		let declared_at = owner.name(decls).map(|declared| {
+			SourceSpan::new(owner.file_id(decls), declared.span)
+				.secondary_label()
+				.with_message(format!("{} defined here", owner.noun()))
+		});
+		let target = strings.resolve(segment.ident.inner).unwrap();
+		for (at, &name) in labels.iter().enumerate() {
+			let site = SourceSpan::new(scope.file_id, name.span);
+			let text = strings.resolve(name.inner).unwrap();
+			let Some(index) = params
+				.iter()
+				.position(|param| param.name.inner == name.inner)
+			else {
+				diagnostics.push(
+					Diagnostic::error()
+						.with_code(DiagnosticCode::UnknownParameterName.code())
+						.with_message(format!(
+							"{} `{target}` has no generic parameter named `{text}`",
+							owner.noun()
+						))
+						.with_labels(
+							std::iter::once(site.primary_label())
+								.chain(declared_at.clone())
+								.collect(),
+						),
+				);
+				continue;
+			};
+			// A label, as a named argument's parameter is: a shorthand's name
+			// is also its value.
+			resolutions.record(
+				Site::Label(site),
+				Reference::GenericParam {
+					frame: params_frame,
+					index: u32::try_from(index).unwrap(),
+				},
+			);
+			if let Some(first) = labels[..at]
+				.iter()
+				.find(|earlier| earlier.inner == name.inner)
+			{
+				diagnostics.push(
+					Diagnostic::error()
+						.with_code(
+							DiagnosticCode::DuplicateNamedArgument.code(),
+						)
+						.with_message(format!(
+							"type argument `{text}` given more than once"
+						))
+						.with_labels(vec![
+							site.primary_label(),
+							SourceSpan::new(scope.file_id, first.span)
+								.secondary_label()
+								.with_message("first given here"),
+						]),
+				);
+			}
 		}
+		if let OmittedTypeArgs::Missing = omitted {
+			let missing: Vec<String> = params
+				.iter()
+				.filter(|param| {
+					!labels.iter().any(|label| label.inner == param.name.inner)
+				})
+				.map(|param| {
+					format!("`{}`", strings.resolve(param.name.inner).unwrap())
+				})
+				.collect();
+			if !missing.is_empty() {
+				diagnostics.push(
+					Diagnostic::error()
+						.with_code(DiagnosticCode::MissingArguments.code())
+						.with_message(format!(
+							"missing type argument{} {} for {} `{target}`",
+							if missing.len() == 1 { "" } else { "s" },
+							missing.join(", "),
+							owner.noun(),
+						))
+						.with_labels(
+							std::iter::once(
+								SourceSpan::new(
+									scope.file_id,
+									ast.type_args_span(segment),
+								)
+								.primary_label()
+								.with_message(
+									"a type names every generic parameter",
+								),
+							)
+							.chain(declared_at)
+							.collect(),
+						),
+				);
+			}
+		}
+	}
+
+	/// Reports type arguments written in `segment` that `bind_type_args`
+	/// could not bind to `params_frame`'s parameters.
+	pub(super) fn report_unbound_type_args(
+		&mut self,
+		strings: &StringInterner,
+		scope: LexicalScope,
+		asts: &[ast::AST],
+		segment: &ast::PathSegment,
+		params_frame: GenericFrameIdx,
+		owner: GenericFrameOwner,
+	) {
 		self.diagnostics.push(report_type_arg_count_mismatch(
 			strings,
 			&self.decls,
@@ -386,8 +499,109 @@ impl Semantics {
 			owner,
 			self.generic_frames.params(params_frame),
 		));
-		false
 	}
+}
+
+/// For each of `params`, in slot order, which of `args` is written for it,
+/// by its index in written order: positional arguments in order, named ones
+/// by name, the first when a name is given twice. A parameter no argument
+/// names is `None`. `None` overall when positional arguments are not one for
+/// each parameter, as writing no list is not when there are any. Every
+/// reading of a written argument goes through this pairing, so it is decided
+/// in one place.
+pub(super) fn bind_type_args(
+	ast: &ast::AST,
+	args: Option<ast::TypeArgs>,
+	params: &[GenericParamDecl],
+) -> Option<SmallVec<[Option<usize>; 4]>> {
+	let Some(args) = args else {
+		return params.is_empty().then(SmallVec::new);
+	};
+	match args.labels {
+		None => (args.values.len() == params.len())
+			.then(|| (0..params.len()).map(Some).collect()),
+		Some(labels) => {
+			let labels = ast.list(labels);
+			Some(
+				params
+					.iter()
+					.map(|param| {
+						labels
+							.iter()
+							.position(|label| label.inner == param.name.inner)
+					})
+					.collect(),
+			)
+		}
+	}
+}
+
+/// The argument written for each of `params`, in slot order, as
+/// `bind_type_args` pairs them.
+pub(super) fn bound_type_args(
+	ast: &ast::AST,
+	args: Option<ast::TypeArgs>,
+	params: &[GenericParamDecl],
+) -> Option<SmallVec<[Option<ast::GenericArgument>; 4]>> {
+	let written = ast.list(args.map_or(ast::List::EMPTY, |args| args.values));
+	let binding = bind_type_args(ast, args, params)?;
+	Some(binding.iter().map(|at| at.map(|at| written[at])).collect())
+}
+
+impl Semantics {
+	/// The names a named list of type arguments written on `target` can
+	/// give, with the parameter each names, in declaration order: the own
+	/// parameters of a struct, a function or method, or a type alias.
+	/// Nothing for what takes no type arguments.
+	pub fn type_argument_names(
+		&self,
+		target: Definition,
+	) -> Vec<(SymbolU32, Definition)> {
+		let (frame, owner) = match target {
+			Definition::Item(loc) => match self.declaration_kind(loc) {
+				DeclKind::Struct(index) => (
+					self.structs[usize::from(index)].generic_params,
+					GenericFrameOwner::Struct(index),
+				),
+				DeclKind::Function(index) => (
+					self.functions[usize::from(index)].generic_params,
+					GenericFrameOwner::Function(index),
+				),
+				DeclKind::TypeAlias(index) => match self.alias(index) {
+					Some(alias) => (
+						alias.generic_params,
+						GenericFrameOwner::TypeAlias(index),
+					),
+					None => return Vec::new(),
+				},
+				_ => return Vec::new(),
+			},
+			Definition::Member(
+				MemberKind::Function(index) | MemberKind::Method(index),
+			) => (
+				self.functions[usize::from(index)].generic_params,
+				GenericFrameOwner::Function(index),
+			),
+			_ => return Vec::new(),
+		};
+		let frame = self.generic_frames.own_frame(frame, owner);
+		(self.generic_frames.params(frame).iter())
+			.enumerate()
+			.map(|(index, param)| {
+				let index = u32::try_from(index).unwrap();
+				(param.name.inner, Definition::GenericParam { frame, index })
+			})
+			.collect()
+	}
+}
+
+/// What a parameter that a list of named type arguments leaves out is: in
+/// an expression, inferred, as if written `_`; in a type, where every
+/// parameter is written, missing.
+#[derive(Clone, Copy)]
+pub(super) enum OmittedTypeArgs {
+	Inferred,
+	Missing,
 }
 
 /// The parameter `param` takes `expected`, a type or a constant, and is
@@ -1051,7 +1265,7 @@ pub(super) fn report_type_args_not_allowed(
 			.primary_label()
 			.with_message(format!(
 				"type argument{} not allowed",
-				if segment.type_args.len() == 1 {
+				if ast.type_arg_values(segment).len() == 1 {
 					""
 				} else {
 					"s"
@@ -1094,7 +1308,7 @@ fn report_type_arg_count_mismatch(
 	let declaration = owner.name(decls).map(|declared| {
 		(SourceSpan::new(owner.file_id(decls), declared.span), params)
 	});
-	let args = ast.list(segment.type_args);
+	let args = ast.list(ast.type_arg_values(segment));
 	let params = declaration.map_or(&[][..], |(_, params)| params);
 	let expected = params.len();
 	let found = args.len();

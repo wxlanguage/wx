@@ -98,10 +98,10 @@ const COMMANDS: telegram::text::&[Command<Action>] = [
 
 // ── state table ──────────────────────────────────────────────────────────────
 func chats() -> quiz::*[ChatSlot] {
-    local base = RawPtr::<quiz, u8>::from_ptr(quiz::DATA_END)
+    local base = RawPtr::<Mem = quiz, T = u8>::from_ptr(quiz::DATA_END)
         .align_up(<ChatSlot as Sized>::ALIGN);
     ptr::slice_from_parts_mut(
-        transmute::<_, quiz::*ChatSlot>(base.as_ptr()),
+        transmute::<Into = quiz::*ChatSlot>(base.as_ptr()),
         MAX_CHATS,
     )
 }
@@ -426,14 +426,14 @@ func answer_quiz(res: Response, chat_id: i64, answer: Input) -> Response {
     local choice = telegram::parse_u32(telegram::trim(answer)).unwrap_or(0);
     if (choice < 1 || choice > 3) { return res.text("Reply with 1, 2 or 3.") };
     local q = question_at(slots[index].question);
-    local correct = choice == transmute::<u8, u32>(q.answer);
+    local correct = choice == transmute::<Into = u32>(q.answer);
     if (correct) { slots[index].score = slots[index].score + 1 };
     slots[index].answered = slots[index].answered + 1;
     local o = if (correct) {
         res.text("Correct!")
     } else {
         res.text("Nope. The answer was ")
-            .decimal(transmute::<u8, u32>(q.answer))
+            .decimal(transmute::<Into = u32>(q.answer))
             .text(".")
     };
     local o = o.text(" Score: ")
@@ -456,7 +456,7 @@ func skip_question(res: Response, chat_id: i64) -> Response {
     }
     local q = question_at(slots[index].question);
     local o = res.text("Skipped. The answer was ")
-        .decimal(transmute::<u8, u32>(q.answer))
+        .decimal(transmute::<Into = u32>(q.answer))
         .text(".\n\n");
     slots[index].question = next_question(slots[index].question);
     ask(o, index)

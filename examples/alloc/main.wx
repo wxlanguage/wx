@@ -10,7 +10,7 @@
 //   package "alloc" as alloc;
 //
 //   func allocator() -> heap::*alloc::BumpAllocator<heap> {
-//       alloc::BumpAllocator::<heap>::bootstrap(heap)
+//       alloc::BumpAllocator::<Mem = heap>::bootstrap(heap)
 //   }
 //
 // `bootstrap` places the allocator right after static data and is idempotent,
@@ -35,13 +35,13 @@ impl<Mem: Memory> BumpAllocator<Mem> {
     /// helpers can call this without threading a pointer through every
     /// signature.
     pub func bootstrap(mem: Mem) -> Mem::*Self {
-        local layout = Layout::<Mem>::of::<Mem::Size>();
+        local layout = Layout::<Mem>::of::<T = Mem::Size>();
         local align = layout.align();
         local end = RawPtr::from_ptr(Mem::DATA_END).addr();
         // Address 0 is `RawPtr::null()`, so nothing is placed there: with no
         // static data the first usable address is 1, which aligns up to `align`.
         local start = if (end == 0) { 1 } else { end };
-        local base = RawPtr::<Mem, u8>::from_addr(start).align_up(align);
+        local base = RawPtr::<Mem, T = u8>::from_addr(start).align_up(align);
         local this: Mem::*Self = transmute(base.addr());
         // Wasm memory is zero-initialized and a live `next` is never 0, so a
         // null `next` means "not bootstrapped yet".

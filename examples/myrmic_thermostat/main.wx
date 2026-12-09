@@ -49,7 +49,7 @@ const STATUS_LED_PIN: u32 = 2;
 ///
 /// Ideally this would be a single contiguous struct with inline arrays (e.g.
 /// `req_buf: [u8; 256]`) passed around as one `heap::*Workspace` pointer via
-/// `Layout::of::<Workspace>()`. WX currently only provides shared place
+/// `Layout::of::<T = Workspace>()`. WX currently only provides shared place
 /// address-of (`.&` -> `heap::&T`), not safe exclusive field projection
 /// (`heap::*T`), so each mutable scratch region is carved out explicitly here
 /// instead of using `RawPtr::from_ref(...).as_ptr()`.
@@ -65,10 +65,10 @@ struct Workspace(
 func workspace() -> Workspace {
     local end = RawPtr::from_ptr(heap::DATA_END).addr();
     local start = if (end == 0) { 8 } else { end };
-    local base = RawPtr::<heap, u8>::from_addr(start).align_up(8);
+    local base = RawPtr::<Mem = heap, T = u8>::from_addr(start).align_up(8);
     Workspace{
-        ts_slot: base.cast::<u64>().as_ptr(),
-        id_slot: base.add(8).cast::<u32>().as_ptr(),
+        ts_slot: base.cast::<U = u64>().as_ptr(),
+        id_slot: base.add(8).cast::<U = u32>().as_ptr(),
         req_buf: ptr::slice_from_parts_mut(base.add(16).as_ptr(), 256),
         rsp_buf: ptr::slice_from_parts_mut(base.add(272).as_ptr(), 128),
         val_buf: ptr::slice_from_parts_mut(base.add(400).as_ptr(), 64),
@@ -334,7 +334,7 @@ func schedule_poll_timer(poll_ms: u64, ws: Workspace) -> Result<TimerHandle> {
         "command_tick",
         poll_ms,
         poll_ms,
-        Option::<u32>::none(0),
+        Option::<T = u32>::none(0),
         True,
         ws.req_buf,
     )

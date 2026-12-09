@@ -29,7 +29,7 @@ pub func decimal<M: Memory>(buffer: M::*[u8], value: u32) -> M::&[u8] {
 pub func signed<M: Memory>(buffer: M::*[u8], value: i32) -> M::&[u8] {
     if (value >= 0) { return decimal::<M>(buffer, transmute(value)) };
     // The magnitude as a `u32`, which also holds that of the smallest `i32`.
-    local digits = decimal::<M>(buffer, 0 - transmute::<i32, u32>(value));
+    local digits = decimal::<M>(buffer, 0 - transmute::<Into = u32>(value));
     local at = buffer.len() - digits.len() - 1;
     buffer[at] = '-';
     slices::slice_at(buffer, at, digits.len() + 1)

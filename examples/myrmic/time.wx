@@ -23,8 +23,8 @@ impl Duration {
     pub func from_millis(millis: u64) -> Self {
         local secs = millis / 1000;
         local rem = millis % 1000;
-        local nanos = transmute::<i32, u32>(
-            i32_wrap_i64(transmute::<u64, i64>(rem * 1_000_000)),
+        local nanos = transmute::<Into = u32>(
+            i32_wrap_i64(transmute::<Into = i64>(rem * 1_000_000)),
         );
         Self{ secs, nanos }
     }
@@ -32,8 +32,8 @@ impl Duration {
     pub func from_micros(micros: u64) -> Self {
         local secs = micros / 1_000_000;
         local rem = micros % 1_000_000;
-        local nanos = transmute::<i32, u32>(
-            i32_wrap_i64(transmute::<u64, i64>(rem * 1000)),
+        local nanos = transmute::<Into = u32>(
+            i32_wrap_i64(transmute::<Into = i64>(rem * 1000)),
         );
         Self{ secs, nanos }
     }
@@ -42,7 +42,7 @@ impl Duration {
         local secs = nanos / 1_000_000_000;
         local rem = nanos % 1_000_000_000;
         local sub =
-            transmute::<i32, u32>(i32_wrap_i64(transmute::<u64, i64>(rem)));
+            transmute::<Into = u32>(i32_wrap_i64(transmute::<Into = i64>(rem)));
         Self{ secs, nanos: sub }
     }
 

@@ -786,9 +786,12 @@ impl BodyBuilder<'_, '_> {
 	fn build_named_state(
 		&mut self,
 		target: ScopeIdx,
-		arguments: &[ast::NamedArgument],
+		arguments: ast::NamedList,
 		span: TextSpan,
 	) -> ExprIdx {
+		let ast = self.ast();
+		let labels = ast.list(arguments.labels);
+		let arg_values = ast.list(arguments.values);
 		let params: Vec<LocalIdx> = self.body.scope_locals(target).collect();
 		let names: Vec<Option<SymbolU32>> = (params.iter())
 			.map(|&param| self.body.local(param).name.inner)
@@ -799,12 +802,12 @@ impl BodyBuilder<'_, '_> {
 		let mut types = vec![TypeIndex::ERROR; params.len()];
 		let mut values = Vec::with_capacity(matches.len());
 		for &NamedMatch { argument, param } in &matches {
-			let argument = &arguments[argument as usize];
+			let at = argument as usize;
 			let local = params[param as usize];
 			self.sema.resolutions.record(
 				Site::Label(SourceSpan::new(
 					self.scope.file_id,
-					argument.name.span,
+					labels[at].span,
 				)),
 				Reference::Local {
 					owner: self.owner,
@@ -812,7 +815,7 @@ impl BodyBuilder<'_, '_> {
 				},
 			);
 			let ty = self.body.local(local).ty;
-			let value = self.build_named_argument(argument, Some(ty));
+			let value = self.build(arg_values[at], Some(ty));
 			let value = self.expect(value, ty);
 			types[param as usize] = self.body.ty(value);
 			values.push(value);
@@ -836,11 +839,11 @@ impl BodyBuilder<'_, '_> {
 	/// against nothing, standing in an error node for the list.
 	pub(super) fn build_named_values(
 		&mut self,
-		arguments: &[ast::NamedArgument],
+		arguments: ast::NamedList,
 		span: TextSpan,
 	) -> ExprIdx {
-		for argument in arguments {
-			self.build_named_argument(argument, Some(TypeIndex::ERROR));
+		for &value in self.ast().list(arguments.values) {
+			self.build(value, Some(TypeIndex::ERROR));
 		}
 		self.body.push(ExprKind::Error, TypeIndex::ERROR, span)
 	}
@@ -895,10 +898,7 @@ impl BodyBuilder<'_, '_> {
 				if let ast::Expression::NamedList { arguments } =
 					ast.expr(value)
 				{
-					self.build_named_values(
-						ast.list(arguments),
-						ast.expr_span(value),
-					);
+					self.build_named_values(arguments, ast.expr_span(value));
 				} else {
 					self.build(value, Some(TypeIndex::ERROR));
 				}
@@ -911,11 +911,7 @@ impl BodyBuilder<'_, '_> {
 			let ast = self.ast();
 			let value = match ast.expr(value) {
 				ast::Expression::NamedList { arguments } => self
-					.build_named_state(
-						scope,
-						ast.list(arguments),
-						ast.expr_span(value),
-					),
+					.build_named_state(scope, arguments, ast.expr_span(value)),
 				_ => self.build(value, Some(state)),
 			};
 			self.expect(value, state)

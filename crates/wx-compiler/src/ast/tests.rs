@@ -283,7 +283,7 @@ fn call_type_args(case: &TestCase, index: usize) -> Vec<String> {
 		panic!("expected a path callee")
 	};
 	case.ast
-		.list(case.ast.list(segments)[0].type_args)
+		.list(case.ast.type_arg_values(&case.ast.list(segments)[0]))
 		.iter()
 		.map(|&arg| match arg {
 			GenericArgument::Type(_) => "type".to_string(),
@@ -430,10 +430,8 @@ fn test_enum_repr_after_name() {
 	assert_eq!(case.strings.resolve(name.inner), Some("Status"));
 	assert!(matches!(
 		case.ast.list(*repr).first().map(|repr| case.ast.ty(repr.ty.unwrap())),
-		Some(TypeExpression::Path(p))
-			if p.len() == 1
-				&& case.strings.resolve(case.ast.list(p)[0].ident.inner)
-					== Some("i32")
+		Some(TypeExpression::Ident(name))
+			if case.strings.resolve(name) == Some("i32")
 	));
 	assert_eq!(variants.len(), 2);
 }
@@ -1650,11 +1648,8 @@ fn an_ascription_is_only_an_element() {
 }
 
 impl TestCase {
-	/// A named call's path callee and arguments.
-	fn named_call(
-		&self,
-		expression: Expression,
-	) -> (&[PathSegment], &[NamedArgument]) {
+	/// A named call's callee expression and arguments.
+	fn named_call(&self, expression: Expression) -> (Expression, NamedList) {
 		let Expression::Call { callee, arguments } = expression else {
 			panic!("expected a call")
 		};
@@ -1662,10 +1657,7 @@ impl TestCase {
 		else {
 			panic!("expected a named call")
 		};
-		let Expression::Path(path) = self.ast.expr(callee) else {
-			panic!("expected a path callee")
-		};
-		(self.ast.list(path), arguments)
+		(self.ast.expr(callee), arguments)
 	}
 
 	/// A positional argument list's arguments.
@@ -1690,11 +1682,11 @@ fn a_named_argument_with_no_value_keeps_its_name() {
 	let (_, arguments) =
 		case.named_call(case.statement_expression(&case.function_block(0), 0));
 	assert_eq!(arguments.len(), 2);
-	let value = (arguments[0].value)
-		.expect("the value is kept, not read as a shorthand");
-	assert!(matches!(case.ast.expr(value), Expression::Error));
-	assert_eq!(case.ast.expr_span(value).extract_str(source), " ");
-	assert!(arguments[1].value.is_some());
+	let values = case.ast.list(arguments.values);
+	assert!(!case.ast.is_shorthand(arguments, 0));
+	assert!(matches!(case.ast.expr(values[0]), Expression::Error));
+	assert_eq!(case.ast.expr_span(values[0]).extract_str(source), " ");
+	assert!(!case.ast.is_shorthand(arguments, 1));
 }
 
 #[test]
@@ -1733,18 +1725,25 @@ fn test_named_call() {
 		case.named_call(case.local_definition_value(&statements, index))
 	};
 
-	// explicit `x: x` records a value; shorthand `x` leaves it `None`
-	let (path, explicit) = call(0);
-	assert_eq!(case.name(path[0].ident.inner), "Point");
-	assert!(explicit.iter().all(|f| f.value.is_some()));
+	// explicit `x: x` is not shorthand; shorthand `x` is
+	let (callee, explicit) = call(0);
+	let Expression::Ident(name) = callee else {
+		panic!("expected an identifier callee")
+	};
+	assert_eq!(case.name(name), "Point");
+	assert!((0..explicit.len()).all(|at| !case.ast.is_shorthand(explicit, at)));
 
 	let (_, shorthand) = call(1);
 	assert!(
-		shorthand.iter().all(|f| f.value.is_none()),
-		"`Point{{ x, y }}` is shorthand, so no explicit values"
+		(0..shorthand.len()).all(|at| case.ast.is_shorthand(shorthand, at)),
+		"`Point{{ x, y }}` is shorthand"
 	);
-	let names: Vec<&str> =
-		shorthand.iter().map(|f| case.name(f.name.inner)).collect();
+	let names: Vec<&str> = case
+		.ast
+		.list(shorthand.labels)
+		.iter()
+		.map(|label| case.name(label.inner))
+		.collect();
 	assert_eq!(names, ["x", "y"]);
 
 	assert!(call(2).1.is_empty());
@@ -1757,6 +1756,28 @@ fn test_named_call() {
 }
 
 #[test]
+fn named_list_shorthand_stores_an_ident_over_the_labels_span() {
+	let case = TestCase::new("func f(x: i32) { g{ x, y: x }; }");
+	case.diagnostics().assert_none();
+	let (_, arguments) =
+		case.named_call(case.statement_expression(&case.function_block(0), 0));
+	let labels = case.ast.list(arguments.labels);
+	let values = case.ast.list(arguments.values);
+	assert_eq!(labels.len(), 2);
+	assert_eq!(values.len(), 2);
+
+	assert!(case.ast.is_shorthand(arguments, 0));
+	assert_eq!(case.ast.expr_span(values[0]), labels[0].span);
+	assert!(matches!(
+		case.ast.expr(values[0]),
+		Expression::Ident(name) if name == labels[0].inner
+	));
+
+	assert!(!case.ast.is_shorthand(arguments, 1));
+	assert_ne!(case.ast.expr_span(values[1]), labels[1].span);
+}
+
+#[test]
 fn test_named_method_call_and_turbofish() {
 	let case = TestCase::new(indoc! {"
         func make(x: f32, y: f32, o: Obj) {
@@ -1766,11 +1787,15 @@ fn test_named_method_call_and_turbofish() {
     "});
 	case.diagnostics().assert_none();
 	let stmts = case.function_block(0);
-	let (path, arguments) =
+	let (callee, arguments) =
 		case.named_call(case.local_definition_value(&stmts, 0));
+	let Expression::Path(path) = callee else {
+		panic!("expected a path callee")
+	};
+	let path = case.ast.list(path);
 	// the turbofish binds to the final segment: `Point::<f32>`
 	assert_eq!(path.len(), 1);
-	assert_eq!(path[0].type_args.len(), 1);
+	assert_eq!(case.ast.type_arg_values(&path[0]).len(), 1);
 	assert_eq!(arguments.len(), 2);
 
 	let Expression::Call { callee, arguments } =
@@ -1803,7 +1828,7 @@ fn a_receiver_is_given_by_name_as_self() {
 	for index in 0..2 {
 		let (_, arguments) =
 			case.named_call(case.statement_expression(&stmts, index));
-		assert_eq!(case.name(arguments[0].name.inner), "self");
+		assert_eq!(case.name(case.ast.list(arguments.labels)[0].inner), "self");
 	}
 
 	let case = TestCase::new("func f() { g{ loop: 1 }; }");
@@ -2264,18 +2289,18 @@ fn short_and_long_paths_preserve_every_segment() {
 		let case = TestCase::new(&source);
 		case.diagnostics().assert_none();
 		let statements = case.function_block(0);
-		let Expression::Path(segments) =
-			case.local_definition_value(&statements, 0)
-		else {
-			panic!("expected a path");
+		let actual = match case.local_definition_value(&statements, 0) {
+			Expression::Ident(name) => case.name(name).to_string(),
+			Expression::Path(segments) => case
+				.ast
+				.list(segments)
+				.iter()
+				.map(|segment| case.name(segment.ident.inner))
+				.collect::<Vec<_>>()
+				.join("::"),
+			_ => panic!("expected an ident or path"),
 		};
-		let actual: Vec<_> = case
-			.ast
-			.list(segments)
-			.iter()
-			.map(|segment| case.name(segment.ident.inner))
-			.collect();
-		assert_eq!(actual.join("::"), path);
+		assert_eq!(actual, path);
 
 		let source = format!("func f(p: {path}::&u8) {{}}");
 		let case = TestCase::new(&source);
@@ -3310,6 +3335,146 @@ fn a_bound_constrains_its_members_after_colons() {
 	assert!(matches!(case.item(0), Item::Function { body: Some(_), .. }));
 }
 
+/// A segment's type arguments, rendered as written: `T = type` for a named
+/// one, `T` for a shorthand, `type` or `literal` for a positional one.
+fn rendered_type_args(case: &TestCase, segment: &PathSegment) -> Vec<String> {
+	let values =
+		case.ast
+			.list(case.ast.type_arg_values(segment))
+			.iter()
+			.map(|&arg| match arg {
+				GenericArgument::Type(_) => "type",
+				GenericArgument::Const(_) => "literal",
+			});
+	let args = case.ast.segment_type_args(segment);
+	match args.and_then(|args| args.labels) {
+		None => values.map(str::to_string).collect(),
+		Some(labels) => case
+			.ast
+			.list(labels)
+			.iter()
+			.zip(values)
+			.enumerate()
+			.map(|(at, (label, value))| {
+				let label = case.name(label.inner);
+				if case.ast.is_shorthand(args.unwrap(), at) {
+					label.to_string()
+				} else {
+					format!("{label} = {value}")
+				}
+			})
+			.collect(),
+	}
+}
+
+/// The first segment of the callee of statement `index`, a call, in the
+/// first function.
+fn call_segment_at(case: &TestCase, index: usize) -> PathSegment {
+	let Expression::Call { callee, .. } =
+		case.statement_expression(&case.function_block(0), index)
+	else {
+		panic!("expected a call")
+	};
+	let Expression::Path(segments) = case.ast.expr(callee) else {
+		panic!("expected a path callee")
+	};
+	case.ast.list(segments)[0]
+}
+
+/// The segments of the type alias at `index`.
+fn alias_segments(case: &TestCase, index: usize) -> Vec<PathSegment> {
+	let Item::TypeAlias {
+		body: Some(body), ..
+	} = case.item(index)
+	else {
+		panic!("expected a type alias with a body")
+	};
+	let TypeExpression::Path(segments) = case.ast.ty(*body) else {
+		panic!("expected a path type")
+	};
+	case.ast.list(segments).to_vec()
+}
+
+/// In a type, `<…>` after a name is positional and `::<…>` is named, and
+/// the path goes on after either. `T` alone is shorthand for `T = T`. A
+/// name takes one list.
+#[test]
+fn a_type_names_its_arguments_after_colons() {
+	let case = TestCase::new(indoc! {"
+		type A = Pair::<B = u8, A = 4>::Item;
+		type B = Pair<u8, 4>::Item;
+		type C = Pair<u8>::<A = u8>;
+		type D = Pair::<A, B = A>;
+	"});
+	case.diagnostics()
+		.assert_codes(&[DiagnosticCode::UnexpectedToken]);
+	case.diagnostics()
+		.assert_error_saying("type arguments are already written on this name");
+	let named = alias_segments(&case, 0);
+	assert_eq!(named.len(), 2);
+	assert_eq!(
+		rendered_type_args(&case, &named[0]),
+		["B = type", "A = literal"]
+	);
+	let positional = alias_segments(&case, 1);
+	assert_eq!(
+		rendered_type_args(&case, &positional[0]),
+		["type", "literal"]
+	);
+	// The second list is dropped; the first is kept.
+	let twice = alias_segments(&case, 2);
+	assert_eq!(rendered_type_args(&case, &twice[0]), ["type"]);
+	// The shorthand's value is the path `A`, at its label.
+	let shorthand = alias_segments(&case, 3);
+	assert_eq!(rendered_type_args(&case, &shorthand[0]), ["A", "B = type"]);
+}
+
+/// In an expression, type arguments are only named, after `::`, as a
+/// type's named ones are: a bare name is a shorthand, and an argument
+/// written without a name is reported where its name should be.
+#[test]
+fn an_expression_names_its_type_arguments() {
+	let case = TestCase::new("func f() { id::<T = u8, U, N = 4>(1); }");
+	case.diagnostics().assert_none();
+	assert_eq!(
+		rendered_type_args(&case, &call_segment_at(&case, 0)),
+		["T = type", "U", "N = literal"]
+	);
+
+	let case = TestCase::new("func f() { id::<4>(1); }");
+	case.diagnostics()
+		.assert_codes(&[DiagnosticCode::UnexpectedToken]);
+}
+
+/// A list still being typed ends where what encloses it does, reported
+/// once as unclosed, and keeps what it read, along with where it stopped:
+/// the path and the code after it are kept too.
+#[test]
+fn an_unclosed_type_argument_list_keeps_what_it_read() {
+	let source = "type X = Pair::<A = u8;\nfunc g() {}";
+	let case = TestCase::new(source);
+	case.diagnostics()
+		.assert_codes(&[DiagnosticCode::UnclosedDelimiter]);
+	let segment = alias_segments(&case, 0)[0];
+	assert_eq!(rendered_type_args(&case, &segment), ["A = type"]);
+	let at = |text: &str| TextOffset::from(source.find(text).unwrap() as u32);
+	assert_eq!(
+		case.ast.segment_type_args(&segment).unwrap().span,
+		TextSpan::new(at("<"), at(";"))
+	);
+	assert!(matches!(case.item(1), Item::Function { .. }));
+
+	// Two arguments without a comma between them: the comma is reported,
+	// and the list goes on to its `>`.
+	let case = TestCase::new("type X = Pair<u8 u16>;");
+	case.diagnostics()
+		.assert_codes(&[DiagnosticCode::MissingComma]);
+	assert_eq!(
+		rendered_type_args(&case, &alias_segments(&case, 0)[0]),
+		["type", "type"]
+	);
+}
+
 /// A package instance is an item like any other, so it is not limited to the
 /// package root.
 #[test]
@@ -3462,7 +3627,7 @@ fn a_constant_parameter_is_marked_and_typed() {
 		panic!("expected a constant parameter")
 	};
 	assert_eq!(case.name(name.inner), "N");
-	assert!(matches!(case.ast.ty(*ty), TypeExpression::Path(_)));
+	assert!(matches!(case.ast.ty(*ty), TypeExpression::Ident(_)));
 
 	// A constant's type is always written.
 	let case = TestCase::new("func f<const N>() {}");
@@ -3474,7 +3639,7 @@ fn a_constant_parameter_is_marked_and_typed() {
 fn a_type_argument_is_a_constant_only_when_it_is_a_literal() {
 	let case = TestCase::new(indoc! {"
         func f() {
-            g::<u32, 5, -1, True, 'a', SIZE, T::N, _>();
+            g::<A = u32, B = 5, C = -1, D = True, E = 'a', F = SIZE, G = T::N, H = _>();
         }
     "});
 	case.diagnostics().assert_none();
@@ -3506,12 +3671,12 @@ fn a_type_path_takes_constant_arguments() {
 	};
 	let segments = case.ast.list(segments);
 	assert!(matches!(
-		case.ast.list(segments[0].type_args),
+		case.ast.list(case.ast.type_arg_values(&segments[0])),
 		&[
 			GenericArgument::Type(_),
 			GenericArgument::Type(path),
 			GenericArgument::Const(literal),
-		] if matches!(case.ast.ty(path), TypeExpression::Path(_))
+		] if matches!(case.ast.ty(path), TypeExpression::Ident(_))
 			&& matches!(
 				case.ast.constant(literal),
 				ConstArgument::Literal(Literal::Int(4))
@@ -3588,7 +3753,7 @@ fn a_constant_path_may_start_from_a_bracketed_type() {
 		panic!("expected a path")
 	};
 	assert!(matches!(
-		case.ast.list(case.ast.list(segments)[0].type_args),
+		case.ast.list(case.ast.type_arg_values(&case.ast.list(segments)[0])),
 		&[GenericArgument::Type(ty)]
 			if matches!(
 				case.ast.ty(ty),
@@ -3898,7 +4063,7 @@ fn test_turbofish_call() {
 	// the turbofish binds to the final segment, not to the call
 	assert_eq!(segments.len(), 1);
 	assert_eq!(case.name(segments[0].ident.inner), "identity");
-	assert_eq!(segments[0].type_args.len(), 1);
+	assert_eq!(case.ast.type_arg_values(&segments[0]).len(), 1);
 }
 
 #[test]
@@ -3923,7 +4088,7 @@ fn test_turbofish_method_call() {
 	};
 	let method = case.ast.segment(member);
 	assert_eq!(case.name(method.ident.inner), "transform");
-	assert_eq!(method.type_args.len(), 1);
+	assert_eq!(case.ast.type_arg_values(&method).len(), 1);
 	assert!(case.positional(arguments).is_empty());
 }
 
@@ -3946,13 +4111,13 @@ fn test_generic_application_type_args() {
 	};
 	let segments = case.ast.list(segments);
 	assert_eq!(segments.len(), 1);
-	let type_args = case.ast.list(segments[0].type_args);
+	let type_args = case.ast.list(case.ast.type_arg_values(&segments[0]));
 	assert_eq!(type_args.len(), 2);
 	for &argument in type_args {
 		assert!(matches!(
 			argument,
 			GenericArgument::Type(ty)
-				if matches!(case.ast.ty(ty), TypeExpression::Path(_))
+				if matches!(case.ast.ty(ty), TypeExpression::Ident(_))
 		));
 	}
 }
@@ -3971,20 +4136,20 @@ fn test_path_continues_after_a_segment_with_type_args() {
 	let segments = case.ast.list(segments);
 	assert_eq!(segments.len(), 2);
 	assert_eq!(case.name(segments[0].ident.inner), "Vec");
-	assert_eq!(segments[0].type_args.len(), 1);
+	assert_eq!(case.ast.type_arg_values(&segments[0]).len(), 1);
 	assert_eq!(case.name(segments[1].ident.inner), "Item");
-	assert!(segments[1].type_args.is_empty());
+	assert!(segments[1].type_args.is_none());
 }
 
 #[test]
 fn test_double_right_arrow_split() {
 	// Regression: `>>` in nested generics was eagerly lexed as `DoubleRightArrow`
 	// instead of two separate `>` tokens. Test across type expressions,
-	// bare generics in a bound, and turbofish in an expression.
+	// bare generics in a bound, and named arguments in an expression.
 	let case = TestCase::new(indoc! {"
         func type_expr(x: Outer<Inner<u32>>) {}
         func bound_generic<T: Wrapper<Inner<u32>>>(t: T) {}
-        func method_turbofish(obj: Foo) { obj.transform::<Vec<u32>>() }
+        func method_turbofish(obj: Foo) { obj.transform::<T = Vec<u32>>() }
     "});
 	case.diagnostics().assert_none();
 }
@@ -4540,11 +4705,11 @@ fn test_keyword_expressions() {
 
 	assert!(matches!(
 		case.local_definition_value(&statements, 0),
-		Expression::Path(_)
+		Expression::Ident(_)
 	));
 	assert!(matches!(
 		case.local_definition_value(&statements, 1),
-		Expression::Path(_)
+		Expression::Ident(_)
 	));
 
 	// `return` carries an optional value
@@ -4581,7 +4746,7 @@ fn test_turbofish_on_a_member_is_kept_on_its_segment() {
 	else {
 		panic!("expected an object access")
 	};
-	assert_eq!(case.ast.segment(member).type_args.len(), 1);
+	assert_eq!(case.ast.type_arg_values(&case.ast.segment(member)).len(), 1);
 }
 
 #[test]
@@ -4603,13 +4768,10 @@ fn test_literal_kind_type() {
 	let Item::Const { ty: Some(ty), .. } = case.item(0) else {
 		panic!("expected a typed constant");
 	};
-	let TypeExpression::Path(segments) = case.ast.ty(*ty) else {
+	let TypeExpression::Ident(name) = case.ast.ty(*ty) else {
 		panic!("expected a literal kind");
 	};
-	assert_eq!(
-		case.name(case.ast.list(segments)[0].ident.inner),
-		"const_int"
-	);
+	assert_eq!(case.name(name), "const_int");
 	assert_eq!(case.ast.type_span(*ty), TextSpan::from(9..18));
 }
 
@@ -4903,15 +5065,14 @@ fn test_attribute_with_arguments() {
 	};
 	let arguments: Vec<(&str, u64)> = case
 		.ast
-		.list(*args)
+		.list(args.labels)
 		.iter()
-		.map(|arg| {
-			let Some(Expression::Int { value }) =
-				arg.value.map(|value| case.ast.expr(value))
-			else {
+		.zip(case.ast.list(args.values))
+		.map(|(label, &value)| {
+			let Expression::Int { value } = case.ast.expr(value) else {
 				panic!("expected an integer value")
 			};
-			(case.name(arg.name.inner), value)
+			(case.name(label.inner), value)
 		})
 		.collect();
 	assert_eq!(arguments, [("min_pages", 1), ("max_pages", 4)]);
@@ -4944,16 +5105,20 @@ fn attributes_share_named_argument_syntax_and_keep_their_spans() {
 	let AttributeValue::Named(args) = written[2].value else {
 		panic!("expected named arguments");
 	};
-	let [value, shorthand] = case.ast.list(args) else {
+	let [value_label, shorthand_label] = case.ast.list(args.labels) else {
 		panic!("expected two arguments");
 	};
-	assert_eq!(case.name(value.name.inner), "value");
+	let [value_expr, _] = case.ast.list(args.values) else {
+		panic!("expected two arguments");
+	};
+	assert_eq!(case.name(value_label.inner), "value");
+	assert!(!case.ast.is_shorthand(args, 0));
 	assert_eq!(
-		case.shape(value.value.unwrap()),
+		case.shape(*value_expr),
 		"(call Point (named (x (tuple (: 1 u8)))))"
 	);
-	assert_eq!(case.name(shorthand.name.inner), "shorthand");
-	assert!(shorthand.value.is_none());
+	assert_eq!(case.name(shorthand_label.inner), "shorthand");
+	assert!(case.ast.is_shorthand(args, 1));
 	let function = case.ast.ids(case.ast.root).next().unwrap();
 	let spans: Vec<_> = case
 		.ast
@@ -5085,9 +5250,8 @@ fn string_contexts_preserve_raw_spans_without_interning_contents() {
 	let AttributeValue::Named(args) = &case.item_attributes(0)[0].value else {
 		panic!("expected attribute args");
 	};
-	let Some(value) = case.ast.list(*args)[0].value else {
-		panic!("expected a written value");
-	};
+	let value = case.ast.list(args.values)[0];
+	assert!(!case.ast.is_shorthand(*args, 0));
 	assert!(matches!(case.ast.expr(value), Expression::String));
 	let arg = &case.ast.expr_span(value);
 	let Item::Import { external_name, .. } = case.item(1) else {
@@ -5166,7 +5330,7 @@ fn a_type_argument_list_may_open_with_a_qualified_type() {
 	};
 	assert_eq!(case.name(segment.ident.inner), "Is");
 	let &[GenericArgument::Type(first), GenericArgument::Type(_)] =
-		case.ast.list(segment.type_args)
+		case.ast.list(case.ast.type_arg_values(segment))
 	else {
 		panic!("expected two type arguments, got {:?}", segment.type_args)
 	};
@@ -5184,9 +5348,9 @@ fn every_generic_argument_site_may_open_with_a_qualified_type() {
 		"func f(x: <A as B<<C as D>::E>>::F) {}",
 		"func f() { <<A as B>::C as D>::g(); }",
 		"func f() { local p: Is<<A as B>::C> = 0; }",
-		"func f() { g::<<A as B>::C>(); }",
-		"func f() { x.m::<<A as B>::C>(); }",
-		"func f() { match (x) { P::<<A as B>::C>(..) => {} } }",
+		"func f() { g::<T = <A as B>::C>(); }",
+		"func f() { x.m::<T = <A as B>::C>(); }",
+		"func f() { match (x) { P::<T = <A as B>::C>(..) => {} } }",
 	] {
 		TestCase::new(source).diagnostics().assert_none();
 	}

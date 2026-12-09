@@ -8,9 +8,9 @@ package "alloc" as alloc;
 memory heap: u32;
 
 func main() {
-    local arena = alloc::BumpAllocator::<heap>::bootstrap(heap);
+    local arena = alloc::BumpAllocator::<Mem = heap>::bootstrap(heap);
     local scratch = wasi::IoScratch::new_in(arena);
-    local buffer = arena.allocate_slice_uninit::<u8>(4096);
+    local buffer = arena.allocate_slice_uninit::<T = u8>(4096);
     loop {
         local chunk = Fd::STDIN.read(scratch, buffer).or_exit();
         if (chunk.len() == 0) { break };

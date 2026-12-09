@@ -3422,7 +3422,7 @@ mod tests {
 				const INHERITED: u32 = P::X;
 				const OVERRIDDEN: u32 = <Q as Tr>::X;
 				const OF_GENERIC_IMPL: u32 = <W<P> as Tr>::Y;
-				const INHERITED_BY_GENERIC_IMPL: u32 = W::<Q>::X;
+				const INHERITED_BY_GENERIC_IMPL: u32 = W::<T = Q>::X;
 			"#});
 		case.diagnostics().assert_none();
 		assert_eq!(case.value("INHERITED"), [ConstScalar::u32(8)]);

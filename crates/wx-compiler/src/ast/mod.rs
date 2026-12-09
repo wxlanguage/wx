@@ -265,7 +265,7 @@ pub enum Expression {
 	/// arguments or a `continue`'s direct operand, where a declaration gives
 	/// them; TIR reports one anywhere else. Its span includes its braces.
 	NamedList {
-		arguments: List<NamedArgument>,
+		arguments: NamedList,
 	},
 	/// `{expr}.{member}`, or `{expr}.{member}::<...>`: the type arguments
 	/// are only meaningful when it is called, which makes it a method
@@ -335,7 +335,12 @@ pub enum Expression {
 	String,
 	/// 'a' — raw source text (including quotes) is recovered from span
 	Char,
-	/// A `::` separated path: `foo`, `module::Point`, `module::Point::<i32>`.
+	/// A single bare identifier with no `::` or type arguments: `x`, `foo`,
+	/// `self`. Its span is the expression's own span, avoiding a `PathSegment`
+	/// allocation for the common case.
+	Ident(SymbolU32),
+	/// A `::` separated or parameterized path: `module::Point`,
+	/// `Point::<T = i32>`.
 	Path(List<PathSegment>),
 	/// `<Type as Trait>::item` — a qualified path pinning down exactly
 	/// which trait's item is meant. Composes with the usual postfix grammar
@@ -389,16 +394,27 @@ const _: () = assert!(size_of::<Expression>() <= 24);
 #[derive(Clone, Copy)]
 pub enum ArgumentList<'a> {
 	Positional(&'a [ExprId]),
-	Named(&'a [NamedArgument]),
+	Named(NamedList),
 }
 
-/// `name: expr`, or the shorthand `name` for `name: name`, in a named list.
+/// A list of named values, `{ x: a, y }`: `labels[i]` names `values[i]`.
+/// A shorthand `y` stores the identifier expression `y` over the label's span
+/// ([`AST::is_shorthand`]).
 #[derive(Clone, Copy)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
-pub struct NamedArgument {
-	pub name: Spanned<SymbolU32>,
-	/// `None` means shorthand: `{ name }` is equivalent to `{ name: name }`
-	pub value: Option<ExprId>,
+pub struct NamedList {
+	pub labels: List<Spanned<SymbolU32>>,
+	pub values: List<ExprId>,
+}
+
+impl NamedList {
+	pub fn len(self) -> usize {
+		self.values.len()
+	}
+
+	pub fn is_empty(self) -> bool {
+		self.values.is_empty()
+	}
 }
 
 /// A loop's parameters, `(a: u32 = 0, b = n)` between its label and its
@@ -447,25 +463,41 @@ pub struct Block {
 	pub tail: Option<ExprId>,
 }
 
-/// One segment of a `::` path, with optional turbofish type args.
-/// `Point` → `PathSegment { ident: "Point", type_args: [] }`
-/// `Point<i32>` → `PathSegment { ident: "Point", type_args: [i32] }`. The
-/// spelling of `type_args` depends on which parser produced the segment —
-/// bare `<...>` from `parse_type_path`, turbofish `::<...>` from
-/// `parse_value_path` — never both; empty when no type args are provided.
+/// One segment of a `::` path, with the type arguments written on it:
+/// `Point`, `Point<i32>` or `Point::<T = i32>`.
 #[derive(Clone, Copy)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
 pub struct PathSegment {
 	pub ident: Spanned<SymbolU32>,
-	pub type_args: List<GenericArgument>,
+	/// `None` when the segment writes no list; read with
+	/// [`AST::segment_type_args`].
+	pub type_args: Option<TypeArgsId>,
+}
+
+const _: () = assert!(size_of::<PathSegment>() <= 16);
+
+/// The type argument list a path segment writes, in one of two forms that
+/// never mix: by position, `Box<u32>`, or by the parameter's name,
+/// `Box::<T = u32>`, which may leave a parameter out in an expression, to
+/// be inferred. Either way the arguments are `values`, in written order;
+/// named ones also have `labels`, one per value at the same index, in the
+/// label list any named list writes its names to.
+#[derive(Clone, Copy)]
+#[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
+pub struct TypeArgs {
+	pub values: List<GenericArgument>,
+	/// The parameter each value is for; `None` when written by position.
+	pub labels: Option<List<Spanned<SymbolU32>>>,
+	/// From the `<` to the `>`, or to where a list left unclosed stops.
+	pub span: TextSpan,
 }
 
 impl PathSegment {
-	/// A segment with no type arguments.
+	/// A segment with no type argument list.
 	pub fn new(ident: Spanned<SymbolU32>) -> Self {
 		Self {
 			ident,
-			type_args: List::EMPTY,
+			type_args: None,
 		}
 	}
 
@@ -688,8 +720,12 @@ pub enum TypeExpression {
 	Infer,
 	/// `!`, the type of an expression that never produces a value.
 	Never,
-	/// `i32`, `module::Type`, `Point<i32>`, `module::Wrapper<T>` — a flat path
-	/// of segments; any segment (including the first) may carry bare
+	/// A single bare type name with no `::` or generic arguments: `i32`, `T`,
+	/// `Self`. Its span is the type's own span, avoiding a `PathSegment`
+	/// allocation for the common case.
+	Ident(SymbolU32),
+	/// `module::Type`, `Point<i32>`, `module::Wrapper<T>` — a `::` separated
+	/// or parameterized path; any segment (including the first) may carry bare
 	/// `<...>` generic arguments. Turbofish is never accepted in type
 	/// position, only in expression position (see `parse_value_path`).
 	Path(List<PathSegment>),
@@ -927,7 +963,7 @@ pub enum AttributeValue {
 	Word,
 	/// `#[memory_limits{ min_pages: 1, max_pages: 10 }]` — arguments by name.
 	/// What each value may be is the attribute's to say, where it is resolved.
-	Named(List<NamedArgument>),
+	Named(NamedList),
 }
 
 /// A single attribute on an item, e.g. `#[inline]` or
@@ -1281,6 +1317,10 @@ index_newtype!(
 	GenericsId
 );
 index_newtype!(
+	/// A path segment's type arguments, in its file's [`AST`].
+	TypeArgsId
+);
+index_newtype!(
 	/// A pattern, in its file's [`AST`].
 	PatId
 );
@@ -1337,6 +1377,34 @@ impl<T> List<T> {
 
 	fn range(self) -> std::ops::Range<usize> {
 		self.start as usize..(self.start + self.len) as usize
+	}
+}
+
+/// A named argument list whose entries may be written as shorthands
+/// ([`AST::is_shorthand`]), where a single name stands for both label and
+/// value.
+pub trait NamedArgs: Copy {
+	fn labels(self) -> Option<List<Spanned<SymbolU32>>>;
+	fn value_span(self, ast: &AST, at: usize) -> TextSpan;
+}
+
+impl NamedArgs for TypeArgs {
+	fn labels(self) -> Option<List<Spanned<SymbolU32>>> {
+		self.labels
+	}
+
+	fn value_span(self, ast: &AST, at: usize) -> TextSpan {
+		ast.generic_argument_span(ast.list(self.values)[at])
+	}
+}
+
+impl NamedArgs for NamedList {
+	fn labels(self) -> Option<List<Spanned<SymbolU32>>> {
+		Some(self.labels)
+	}
+
+	fn value_span(self, ast: &AST, at: usize) -> TextSpan {
+		ast.expr_span(ast.list(self.values)[at])
 	}
 }
 
@@ -1417,6 +1485,7 @@ macro_rules! identified {
 listed! {
 	PathSegment => segments,
 	GenericArgument => type_args,
+	Spanned<SymbolU32> => labels,
 	TypeId => type_lists,
 	BoundId => bound_lists,
 	FunctionTypeParam => function_type_params,
@@ -1425,7 +1494,6 @@ listed! {
 	PatternFieldItem => pattern_fields,
 	ExprId => expr_lists,
 	StmtId => stmt_lists,
-	NamedArgument => named_arguments,
 	MatchArm => arms,
 	ExportEntry => export_entries,
 	Path => paths,
@@ -1593,8 +1661,11 @@ pub struct AST {
 	qualified_roots: Box<[QualifiedPathRoot]>,
 	loop_headers: Box<[LoopHeader]>,
 	generics: Box<[Generics]>,
+	type_arg_lists: Box<[TypeArgs]>,
 	segments: Box<[PathSegment]>,
 	type_args: Box<[GenericArgument]>,
+	/// The names of named lists' entries, each list's alongside its values.
+	labels: Box<[Spanned<SymbolU32>]>,
 	type_lists: Box<[TypeId]>,
 	bound_lists: Box<[BoundId]>,
 	function_type_params: Box<[FunctionTypeParam]>,
@@ -1603,7 +1674,6 @@ pub struct AST {
 	pattern_fields: Box<[PatternFieldItem]>,
 	expr_lists: Box<[ExprId]>,
 	stmt_lists: Box<[StmtId]>,
-	named_arguments: Box<[NamedArgument]>,
 	arms: Box<[MatchArm]>,
 	items: ItemColumn,
 	use_trees: Column<UseTree>,
@@ -1631,8 +1701,10 @@ struct AstBuilder {
 	qualified_roots: Vec<QualifiedPathRoot>,
 	loop_headers: Vec<LoopHeader>,
 	generics: Vec<Generics>,
+	type_arg_lists: Vec<TypeArgs>,
 	segments: Vec<PathSegment>,
 	type_args: Vec<GenericArgument>,
+	labels: Vec<Spanned<SymbolU32>>,
 	type_lists: Vec<TypeId>,
 	bound_lists: Vec<BoundId>,
 	function_type_params: Vec<FunctionTypeParam>,
@@ -1641,7 +1713,6 @@ struct AstBuilder {
 	pattern_fields: Vec<PatternFieldItem>,
 	expr_lists: Vec<ExprId>,
 	stmt_lists: Vec<StmtId>,
-	named_arguments: Vec<NamedArgument>,
 	arms: Vec<MatchArm>,
 	items: ItemColumnBuilder,
 	use_trees: ColumnBuilder<UseTree>,
@@ -1675,8 +1746,10 @@ impl AstBuilder {
 			qualified_roots: self.qualified_roots.into_boxed_slice(),
 			loop_headers: self.loop_headers.into_boxed_slice(),
 			generics: self.generics.into_boxed_slice(),
+			type_arg_lists: self.type_arg_lists.into_boxed_slice(),
 			segments: self.segments.into_boxed_slice(),
 			type_args: self.type_args.into_boxed_slice(),
+			labels: self.labels.into_boxed_slice(),
 			type_lists: self.type_lists.into_boxed_slice(),
 			bound_lists: self.bound_lists.into_boxed_slice(),
 			function_type_params: self.function_type_params.into_boxed_slice(),
@@ -1685,7 +1758,6 @@ impl AstBuilder {
 			pattern_fields: self.pattern_fields.into_boxed_slice(),
 			expr_lists: self.expr_lists.into_boxed_slice(),
 			stmt_lists: self.stmt_lists.into_boxed_slice(),
-			named_arguments: self.named_arguments.into_boxed_slice(),
 			arms: self.arms.into_boxed_slice(),
 			items: self.items.finish(),
 			use_trees: self.use_trees.finish(),
@@ -1757,6 +1829,13 @@ impl AstBuilder {
 	fn push_generics(&mut self, generics: Generics) -> GenericsId {
 		let id = GenericsId::new(u32::try_from(self.generics.len()).unwrap());
 		self.generics.push(generics);
+		id
+	}
+
+	fn push_type_args(&mut self, args: TypeArgs) -> TypeArgsId {
+		let id =
+			TypeArgsId::new(u32::try_from(self.type_arg_lists.len()).unwrap());
+		self.type_arg_lists.push(args);
 		id
 	}
 
@@ -1929,8 +2008,8 @@ impl AST {
 			Expression::Tuple { elements } => {
 				ArgumentList::Positional(self.list(elements))
 			}
-			Expression::NamedList { arguments, .. } => {
-				ArgumentList::Named(self.list(arguments))
+			Expression::NamedList { arguments } => {
+				ArgumentList::Named(arguments)
 			}
 			_ => unreachable!("an argument list is a tuple or a named list"),
 		}
@@ -2027,17 +2106,63 @@ impl AST {
 		}
 	}
 
+	pub fn type_args(&self, id: TypeArgsId) -> TypeArgs {
+		self.type_arg_lists[usize::from(id)]
+	}
+
+	/// The type arguments written on `segment`, if it writes a list.
+	pub fn segment_type_args(&self, segment: &PathSegment) -> Option<TypeArgs> {
+		segment.type_args.map(|id| self.type_args(id))
+	}
+
+	/// The arguments `segment` writes, none when it writes no list.
+	pub fn type_arg_values(
+		&self,
+		segment: &PathSegment,
+	) -> List<GenericArgument> {
+		self.segment_type_args(segment)
+			.map_or(List::EMPTY, |args| args.values)
+	}
+
+	/// Where `segment` is written, from its name to the end of its type
+	/// argument list.
+	pub fn segment_span(&self, segment: &PathSegment) -> TextSpan {
+		let end = self
+			.segment_type_args(segment)
+			.map_or(segment.ident.span.end, |args| args.span.end);
+		TextSpan::new(segment.ident.span.start, end)
+	}
+
 	/// Where a segment's type arguments are written, from the first to the
-	/// last; empty, at the end of its name, when it has none.
+	/// last; the list itself when it writes none, and empty at the end of
+	/// the segment's name when it writes no list.
 	pub fn type_args_span(&self, segment: &PathSegment) -> TextSpan {
-		let args = self.list(segment.type_args);
-		match (args.first(), args.last()) {
-			(Some(&first), Some(&last)) => TextSpan::new(
-				self.generic_argument_span(first).start,
-				self.generic_argument_span(last).end,
-			),
-			_ => TextSpan::new(segment.ident.span.end, segment.ident.span.end),
-		}
+		let Some(args) = self.segment_type_args(segment) else {
+			return TextSpan::new(
+				segment.ident.span.end,
+				segment.ident.span.end,
+			);
+		};
+		let values = self.list(args.values);
+		let (Some(&first), Some(&last)) = (values.first(), values.last())
+		else {
+			return args.span;
+		};
+		let start = match args.labels {
+			Some(labels) => self.list(labels)[0].span.start,
+			None => self.generic_argument_span(first).start,
+		};
+		TextSpan::new(start, self.generic_argument_span(last).end)
+	}
+
+	/// Whether the named argument at `at` in `args` is a shorthand (`T` for
+	/// `T = T`, or `x` for `x: x`): its value is written over its label's
+	/// span, the one name standing for both. `false` for a positional
+	/// argument.
+	pub fn is_shorthand(&self, args: impl NamedArgs, at: usize) -> bool {
+		args.labels().is_some_and(|labels| {
+			self.list(labels)[at].span == args.value_span(self, at)
+		})
 	}
 
 	/// The span of a non-empty path, from its first segment's name to its

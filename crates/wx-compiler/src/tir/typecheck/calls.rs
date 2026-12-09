@@ -411,7 +411,7 @@ impl BodyBuilder<'_, '_> {
 		let args = self.use_args(
 			&target,
 			segment.ident.span,
-			segment.type_args,
+			Some(segment),
 			&type_args,
 			&[],
 		);
@@ -514,7 +514,7 @@ impl BodyBuilder<'_, '_> {
 		let use_args = self.use_args(
 			&target,
 			segment.ident.span,
-			segment.type_args,
+			Some(segment),
 			&type_args,
 			&given,
 		);
@@ -861,27 +861,30 @@ impl BodyBuilder<'_, '_> {
 		&mut self,
 		target: &CallTarget,
 		type_args: &mut [TypeIndex],
-		arguments: &[ast::NamedArgument],
+		arguments: ast::NamedList,
 		given: &mut Vec<GivenArgument>,
 		span: TextSpan,
 	) -> bool {
+		let ast = self.ast();
+		let labels = ast.list(arguments.labels);
+		let values = ast.list(arguments.values);
 		let skipped = given.len();
 		let names = target.param_names(&self.sema.decls)[skipped..].to_vec();
 		let owner = NamedOwner::Call(target.kind);
 		let matches = self.match_names(&names, arguments, owner, span);
 		for NamedMatch { argument, param } in &matches {
-			let argument = &arguments[*argument as usize];
+			let at = *argument as usize;
 			let param = ParamIdx::new(skipped as u32 + param);
 			self.sema.resolutions.record(
 				Site::Label(SourceSpan::new(
 					self.scope.file_id,
-					argument.name.span,
+					labels[at].span,
 				)),
 				target.reference(param),
 			);
 			let declared = target.param_type(&self.sema.types, param);
 			let hint = self.instantiate(declared, type_args);
-			let value = self.build_named_argument(argument, Some(hint));
+			let value = self.build(values[at], Some(hint));
 			self.learn_argument(type_args, declared, value);
 			given.push(GivenArgument {
 				param: Some(param),
@@ -902,13 +905,15 @@ impl BodyBuilder<'_, '_> {
 	pub(super) fn match_names(
 		&mut self,
 		names: &[Option<SymbolU32>],
-		arguments: &[ast::NamedArgument],
+		arguments: ast::NamedList,
 		owner: NamedOwner,
 		span: TextSpan,
 	) -> Vec<NamedMatch> {
-		let mut matches: Vec<NamedMatch> = Vec::with_capacity(arguments.len());
-		for (at, argument) in arguments.iter().enumerate() {
-			let name = argument.name;
+		let ast = self.ast();
+		let labels = ast.list(arguments.labels);
+		let values = ast.list(arguments.values);
+		let mut matches: Vec<NamedMatch> = Vec::with_capacity(labels.len());
+		for (at, &name) in labels.iter().enumerate() {
 			let param =
 				names.iter().position(|&named| named == Some(name.inner));
 			let first = param.and_then(|param| {
@@ -939,7 +944,7 @@ impl BodyBuilder<'_, '_> {
 					diagnostic
 				}
 				(Some(_), Some(first)) => {
-					let first = arguments[first.argument as usize].name.span;
+					let first = labels[first.argument as usize].span;
 					let text =
 						self.builder.strings.resolve(name.inner).unwrap();
 					Diagnostic::error()
@@ -960,7 +965,7 @@ impl BodyBuilder<'_, '_> {
 				}
 			};
 			self.sema.diagnostics.push(diagnostic);
-			self.build_named_argument(argument, None);
+			self.build(values[at], None);
 		}
 		let missing: Vec<String> = (names.iter().enumerate())
 			.filter(|&(at, name)| {
@@ -1021,21 +1026,6 @@ impl BodyBuilder<'_, '_> {
 			Label::secondary(self.scope.file_id, span)
 				.with_message("declared here"),
 		)
-	}
-
-	/// A named argument's value: written, or for `{ x }` the value `x` names.
-	pub(super) fn build_named_argument(
-		&mut self,
-		argument: &ast::NamedArgument,
-		hint: Option<TypeIndex>,
-	) -> ExprIdx {
-		match argument.value {
-			Some(value) => self.build(value, hint),
-			None => {
-				let path = [ast::PathSegment::new(argument.name)];
-				self.build_path(&path, hint, argument.name.span)
-			}
-		}
 	}
 
 	/// A function's parameter frames: its whole chain, which its type
@@ -1446,8 +1436,8 @@ impl BodyBuilder<'_, '_> {
 				}
 			}
 			ArgumentList::Named(arguments) => {
-				for argument in arguments {
-					self.build_named_argument(argument, Some(TypeIndex::ERROR));
+				for &value in self.ast().list(arguments.values) {
+					self.build(value, Some(TypeIndex::ERROR));
 				}
 			}
 		}

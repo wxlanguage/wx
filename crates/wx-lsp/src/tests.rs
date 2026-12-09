@@ -612,6 +612,27 @@ fn goto_definition_goes_to_the_declaring_name() {
 	);
 }
 
+/// A named type argument's label leads to the parameter it names; a
+/// shorthand's leads to the value it supplies, as a value shorthand does.
+#[test]
+fn a_named_type_arguments_label_goes_to_its_parameter() {
+	let root = PathBuf::from("/test/main.wx");
+	let source = "struct Pair<A, B>(a: A, b: B);\ntype Same<T> = Pair::<B = T, A = T>;\ntype Own<A> = Pair::<A, B = u8>;\n";
+	let (state, _) = analyzed(&root, source);
+	let uri = Uri::from_file_path(&root).unwrap();
+	let goto = |needle, occurrence| {
+		scalar(requests::goto_definition(
+			&state,
+			&definition_params(&uri, position_of(source, needle, occurrence)),
+		))
+		.range
+		.start
+	};
+	assert_eq!(goto("B = T", 0), position_of(source, "B>(", 0));
+	assert_eq!(goto("A = T", 0), position_of(source, "A, B>(", 0));
+	assert_eq!(goto("A, B = u8", 0), position_of(source, "A> =", 0));
+}
+
 #[test]
 fn a_jump_keyword_and_its_label_lead_to_different_declarations() {
 	let root = PathBuf::from("/test/main.wx");
@@ -1356,9 +1377,9 @@ fn hover_separates_inherent_impl_and_function_type_params() {
 		}
 		memory heap: u32;
 		func main() -> u32 {
-		    local layout = Layout::<heap>(4);
-		    _ = layout.with_extra::<u32>(0);
-		    _ = Layout::<heap>::make(4);
+		    local layout = Layout::<Mem = heap>(4);
+		    _ = layout.with_extra::<T = u32>(0);
+		    _ = Layout::<Mem = heap>::make(4);
 		    layout.size()
 		}
 		export { main }
@@ -1408,9 +1429,9 @@ fn hover_separates_trait_impl_and_function_type_params() {
 		    func identity(self: Self) -> Self { self }
 		}
 		func main() -> u32 {
-		    local wrapper = Wrapper::<u32>(0);
+		    local wrapper = Wrapper::<T = u32>(0);
 		    _ = wrapper.identity();
-		    wrapper.convert::<u32>(1)
+		    wrapper.convert::<U = u32>(1)
 		}
 		export { main }
 	"};
@@ -2293,6 +2314,39 @@ fn rename_expands_a_shorthand_to_keep_its_other_side() {
 	assert!(text.contains("+ rest"), "{text}");
 }
 
+/// A type argument's shorthand, `Pair::<A>`, is a label, the parameter of
+/// `Pair`, and a value, the caller's own `A`: renaming either expands it with
+/// `=`, so the other keeps its name.
+#[test]
+fn rename_expands_a_type_argument_shorthand() {
+	let root = PathBuf::from("/test/main.wx");
+	let source = indoc::indoc! {"
+		struct Pair<A, B>(a: A, b: B);
+		type Same<A> = Pair::<A, B = A>;
+	"};
+	let (state, dir) = analyzed(&root, source);
+	assert!(
+		!state.cached[&dir].sema.diagnostics().has_errors(),
+		"the fixture checks cleanly"
+	);
+	let uri = Uri::from_file_path(&root).unwrap();
+	let rename = |needle, occurrence, new| {
+		renamed(&state, &uri, source, needle, occurrence, new)
+	};
+
+	// `Pair`'s parameter is the label side.
+	let text = rename("A, B>(", 0, "First").unwrap();
+	assert!(text.contains("struct Pair<First, B>(a: First"), "{text}");
+	assert!(text.contains("Pair::<First = A, B = A>"), "{text}");
+
+	// The alias's own parameter is the value side, and the value of `B`.
+	let text = rename("A> =", 0, "T").unwrap();
+	assert!(
+		text.contains("type Same<T> = Pair::<A = T, B = T>;"),
+		"{text}"
+	);
+}
+
 #[test]
 fn rename_keeps_the_field_a_host_import_is_imported_as() {
 	let root = PathBuf::from("/test/main.wx");
@@ -2958,7 +3012,7 @@ fn hover_and_definition_work_on_alias_constructors_patterns_and_bare_const_args(
 		}
 		func take<const K: u32>() -> u32 { K }
 		func f() -> i32 {
-			_ = take::<S::N>();
+			_ = take::<K = S::N>();
 			local p = S::P(1);
 			local S::P(x) = p;
 			x
@@ -2981,7 +3035,7 @@ fn hover_and_definition_work_on_alias_constructors_patterns_and_bare_const_args(
 		assert_eq!(location.range.start, decl_p);
 	}
 
-	// Bare associated constant generic argument `take::<S::N>()`.
+	// Bare associated constant generic argument `take::<K = S::N>()`.
 	let decl_n = position_of(source, "N: u32", 0);
 	let hover_n = hover_text(&state, &uri, source, "N>()", 0)
 		.expect("hover on bare associated const arg");
@@ -3475,7 +3529,7 @@ fn pattern_variants_follow_nested_generic_and_positional_expectations() {
 		(
 			"struct Holder<T>(value: T);",
 			"Holder<Bool>",
-			"Holder::<Bool>{ value: ((Tr$0)) }",
+			"Holder::<T = Bool>{ value: ((Tr$0)) }",
 		),
 		("struct Pair(a: u32, b: Bool);", "Pair", "Pair(_, Tr$0)"),
 		(
@@ -3579,7 +3633,7 @@ fn ordinary_patterns_exclude_constants_and_incompatible_qualifiers() {
 		("u32", "Tr$0"),
 		("Point", "Unknown{ x: Tr$0 }"),
 		("Point", "Other{ x: Tr$0 }"),
-		("Holder<Bool>", "Holder::<u32>{ value: Tr$0 }"),
+		("Holder<Bool>", "Holder::<T = u32>{ value: Tr$0 }"),
 	] {
 		let source = format!(
 			"struct Point(x: u32); struct Other(x: Bool); struct Holder<T>(value: T);
@@ -4949,7 +5003,7 @@ fn signature_help_omits_only_an_implicit_method_receiver() {
 fn signature_help_instantiates_types_and_keeps_unknown_generic_names() {
 	let source = "func id<T: StackValue>(value: T) -> T { value } struct Point(x: u32, y: u32);";
 	for (call, expected) in [
-		("id::<u32>($0)", "func id(value: u32) -> u32"),
+		("id::<T = u32>($0)", "func id(value: u32) -> u32"),
 		("id($0)", "func id(value: ()) -> ()"),
 		("Point(1, $0)", "Point(x: u32, y: u32) -> Point"),
 	] {
@@ -5041,7 +5095,10 @@ fn signature_help_reads_custom_call_signatures_and_generic_constructors() {
 	func pick<T: StackValue>(a: T, b: T) -> T { a }";
 	for (call, label) in [
 		("c(1, $0)", "func c(args: (u32, u32)) -> u32"),
-		("Point::<u32>($0)", "Point(x: u32, y: u32) -> Point<u32>"),
+		(
+			"Point::<T = u32>($0)",
+			"Point(x: u32, y: u32) -> Point<u32>",
+		),
 		("Point($0)", "Point(x: T, y: T) -> Point<T>"),
 		("pick($0)", "func pick(a: T, b: T) -> T"),
 	] {
@@ -5430,6 +5487,59 @@ fn completion_displays_call_punctuation_for_functions_and_constructors() {
 	}
 }
 
+/// A label in a named type argument list, a shorthand's included, is one of
+/// the generic parameters of what the segment names, not written yet; after
+/// its `=` is a type.
+#[test]
+fn named_type_argument_completion_offers_the_parameters_not_written() {
+	let declarations = "struct Pair<A, B>(a: A, b: B);\nfunc pick<T: StackValue, U>(x: T) -> T { x }";
+	for (source, expected) in [
+		("type X = Pair::<A = u8, B$0>;", vec!["B"]),
+		("type X = Pair::<$0B = u8>;", vec!["A", "B"]),
+		("type X = Pair::<B = u8, A$0>;", vec!["A"]),
+		("func f() -> u32 { pick::<T = u32, U$0>(1) }", vec!["U"]),
+		("func f() -> u32 { pick::<T$0 = u32>(1) }", vec!["T", "U"]),
+		("func f() { pick::<T$0 = u32>; }", vec!["T", "U"]),
+		(
+			"func f() -> u32 { pick::<T = Pair::<A$0>, U = u8>(1) }",
+			vec!["A", "B"],
+		),
+		// Where nothing is written yet: an empty list, after a comma.
+		("func f() -> u32 { pick::<$0>(1) }", vec!["T", "U"]),
+		("func f() -> u32 { pick::<T = u32, $0>(1) }", vec!["U"]),
+		("type X = Pair::<$0>;", vec!["A", "B"]),
+		("type X = Pair::<A = u8, $0>;", vec!["B"]),
+		// A list still being typed, not closed yet.
+		("func f() -> u32 { pick::<$0 }", vec!["T", "U"]),
+		("func f() -> u32 { pick::<T$0 }", vec!["T", "U"]),
+		("func f() -> u32 { pick::<T = u32, U$0 }", vec!["U"]),
+		(
+			"func f() -> u32 {\n    local x = pick::<T$0\n    1\n}",
+			vec!["T", "U"],
+		),
+		("func f(p: Pair::<A$0) {}", vec!["A", "B"]),
+	] {
+		let items =
+			completion_items(&format!("{declarations}\n{source}"), false)
+				.unwrap();
+		assert_eq!(
+			items
+				.iter()
+				.map(|item| item.label.as_str())
+				.collect::<Vec<_>>(),
+			expected,
+			"{source}"
+		);
+	}
+	let items = completion_items(
+		&format!("{declarations}\ntype X = Pair::<A = u$0>;"),
+		false,
+	)
+	.unwrap();
+	assert!(items.iter().any(|item| item.label == "u8"));
+	assert!(!items.iter().any(|item| item.label == "B"));
+}
+
 #[test]
 fn named_argument_completion_instantiates_a_methods_self_type() {
 	for call in ["x.add{ $0 }", "x.add{ rh$0 }", "x.add{ rhs$0: 0.0 }"] {
@@ -5456,7 +5566,7 @@ fn named_argument_completion_uses_inferred_and_explicit_generic_arguments() {
 			vec![("second", "second: f64")],
 		),
 		(
-			"func f() { choose::<u32>{ $0 }; }",
+			"func f() { choose::<T = u32>{ $0 }; }",
 			vec![("first", "first: u32"), ("second", "second: u32")],
 		),
 		(

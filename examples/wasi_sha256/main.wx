@@ -46,24 +46,24 @@ func hash_stream(
     local mark = arena.mark();
 
     local chunk = ptr::slice_from_parts_mut(
-        arena.allocate(Layout::array::<u8>(CHUNK)),
+        arena.allocate(Layout::array::<T = u8>(CHUNK)),
         CHUNK,
     );
     // The hash stream owns its partial-chunk buffer; it is not hidden in a
     // global, so the caller decides where this state lives.
     local buffer =
-        sha256::buffer_from_ptr(arena.allocate(Layout::array::<u8>(64)));
-    local mut hasher = sha256::Sha256::<heap>::new(buffer);
+        sha256::buffer_from_ptr(arena.allocate(Layout::array::<T = u8>(64)));
+    local mut hasher = sha256::Sha256::<Buf = heap>::new(buffer);
     loop {
         local read = fd.read(scratch, chunk).or_exit();
         if (read.len() == 0) { break };
         hasher = hasher.update(read);
     }
 
-    local digest = arena.allocate_slice_uninit::<u8>(32);
+    local digest = arena.allocate_slice_uninit::<T = u8>(32);
     hasher.digest().write(digest);
 
-    local line = arena.allocate_slice_uninit::<u8>(64 + 2 + name.len() + 1);
+    local line = arena.allocate_slice_uninit::<T = u8>(64 + 2 + name.len() + 1);
     loop (i: u32 = 0) {
         if (i == 32) { break };
         local byte = digest[i];
@@ -87,7 +87,7 @@ func hash_path(
     path: heap::&[u8],
 ) {
     local mark = arena.mark();
-    local opened = arena.allocate_value::<u32>(0);
+    local opened = arena.allocate_value::<T = u32>(0);
     local error = wasi::raw::path_open(
         PREOPENED_DIR,
         0,
@@ -113,9 +113,9 @@ func main() {
     local scratch = wasi::IoScratch::new_in(arena);
     local args = wasi::ArgsScratch::new_in(arena);
     local sizes = args.sizes().or_exit();
-    local pointers = arena.allocate_slice_uninit::<u32>(sizes.count);
-    local text = arena.allocate_slice_uninit::<u8>(sizes.text_bytes);
-    local views = arena.allocate_slice_uninit::<heap::&[u8]>(sizes.count);
+    local pointers = arena.allocate_slice_uninit::<T = u32>(sizes.count);
+    local text = arena.allocate_slice_uninit::<T = u8>(sizes.text_bytes);
+    local views = arena.allocate_slice_uninit::<T = heap::&[u8]>(sizes.count);
     local arguments = args.read(pointers, text, views).or_exit();
     if (arguments.len() < 2) {
         hash_stream(arena, scratch, Fd::STDIN, "-");

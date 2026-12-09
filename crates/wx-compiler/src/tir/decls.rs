@@ -3875,8 +3875,12 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 			return limits;
 		};
 		let mut written = [None::<TextSpan>; 2];
-		for argument in ast.list(*arguments) {
-			let name = self.strings.resolve(argument.name.inner).unwrap();
+		for (&label, &value) in ast
+			.list(arguments.labels)
+			.iter()
+			.zip(ast.list(arguments.values))
+		{
+			let name = self.strings.resolve(label.inner).unwrap();
 			let (slot, bound) = match name {
 				"min_pages" => (0, &mut limits.min_pages),
 				"max_pages" => (1, &mut limits.max_pages),
@@ -3890,7 +3894,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 								"`#[memory_limits]` has no argument `{name}`"
 							))
 							.with_label(
-								SourceSpan::new(file_id, argument.name.span)
+								SourceSpan::new(file_id, label.span)
 									.primary_label(),
 							)
 							.with_note(
@@ -3906,7 +3910,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 						.with_code(DiagnosticCode::InvalidMemoryLimits.code())
 						.with_message(format!("`{name}` is written twice"))
 						.with_label(
-							SourceSpan::new(file_id, argument.name.span)
+							SourceSpan::new(file_id, label.span)
 								.primary_label(),
 						)
 						.with_label(
@@ -3917,21 +3921,18 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				);
 				continue;
 			}
-			written[slot] = Some(argument.name.span);
+			written[slot] = Some(label.span);
 			// A count of pages is an integer literal; the shorthand
-			// `{ min_pages }` names nothing an attribute can read.
-			let value = argument.value.map(|value| (ast.expr(value), value));
-			match value {
-				Some((ast::Expression::Int { value }, id)) => {
+			// `{ min_pages }` parses as a path over the label's span, so it
+			// falls through to the same diagnostic.
+			match ast.expr(value) {
+				ast::Expression::Int { value: pages } => {
 					*bound = Some(Spanned {
-						inner: value,
-						span: ast.expr_span(id),
+						inner: pages,
+						span: ast.expr_span(value),
 					})
 				}
-				value => {
-					let span = value.map_or(argument.name.span, |(_, id)| {
-						ast.expr_span(id)
-					});
+				_ => {
 					self.diagnostics.push(
 						Diagnostic::error()
 							.with_code(
@@ -3941,7 +3942,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 								"`{name}` must be a number of pages"
 							))
 							.with_label(
-								SourceSpan::new(file_id, span)
+								SourceSpan::new(file_id, ast.expr_span(value))
 									.primary_label()
 									.with_message(
 										"expected an integer literal",

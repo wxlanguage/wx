@@ -8,8 +8,9 @@
 //! resolves to the declaration keep their spelling. Three occurrences are
 //! rewritten as more than the new name:
 //! - a shorthand, one name for a label and a value (`f({ x })`, `P({ x })`
-//!   in a construction or a pattern), is expanded so the other side keeps
-//!   its name: `f({ new: x })` for the label, `f({ x: new })` for the value;
+//!   in a construction or a pattern, `Pair::<A>` in a type), is expanded so
+//!   the other side keeps its name: `f({ new: x })` for the label,
+//!   `f({ x: new })` for the value, `Pair::<New = A>` for a type argument's;
 //! - an export entry with no `as` keeps its Wasm name: `new as "old"`;
 //! - a host import with no field name keeps the field it is imported as:
 //!   `"old": func new(..)`.
@@ -26,7 +27,7 @@ use tower_lsp_server::ls_types::{
 };
 use wx_compiler::diagnostics::{SourceSpan, TextSpan};
 use wx_compiler::symbols::Keyword;
-use wx_compiler::tir::{DeclKind, Definition, Reference};
+use wx_compiler::tir::{DeclKind, Definition, Reference, Site};
 use wx_compiler::vfs::{FileId, FileOrigin};
 
 use crate::convert::{file_id_to_uri, position_to_offset, span_to_range};
@@ -112,8 +113,8 @@ pub(crate) fn rename(
 			continue;
 		}
 		let new_text = match shorthand_side(snapshot, span, target.definition) {
-			Some(Side::Label) => format!("{new}: {old}"),
-			Some(Side::Value) => format!("{old}: {new}"),
+			Some((Side::Label, separator)) => format!("{new}{separator}{old}"),
+			Some((Side::Value, separator)) => format!("{old}{separator}{new}"),
 			None if old_symbol.is_some_and(|symbol| {
 				query::exported_under_own_name(sema, symbol, span)
 			}) =>
@@ -210,21 +211,30 @@ enum Side {
 	Value,
 }
 
-/// The side of a shorthand `definition` is at `span`, or `None` when the
-/// name there means only `definition`. A shorthand is a name that also
-/// means something else, a field or a parameter on one side.
+/// The side of a shorthand `definition` is at `span`, and what separates
+/// a label from its value where it is written (`: ` for a value, ` = ` for
+/// a type argument), or `None` when the name there means only
+/// `definition`. A shorthand is a name that also means something else, a
+/// field or a parameter on one side.
 fn shorthand_side(
 	snapshot: &Snapshot,
 	span: SourceSpan,
 	definition: Definition,
-) -> Option<Side> {
+) -> Option<(Side, &'static str)> {
 	let sema = &snapshot.sema;
 	let (mut ours_label, mut other, mut other_label) = (false, false, false);
-	for reference in query::references_at(&snapshot.references, span) {
-		let label = matches!(
-			reference,
-			Reference::Field { .. } | Reference::Parameter { .. }
-		);
+	let mut separator = ": ";
+	for (site, reference) in query::references_at(&snapshot.references, span) {
+		// A label is recorded as one, or, in a pattern, names its field.
+		let label = matches!(site, Site::Label(_))
+			|| matches!(
+				reference,
+				Reference::Field { .. } | Reference::Parameter { .. }
+			);
+		// A type argument's label names a generic parameter.
+		if label && matches!(reference, Reference::GenericParam { .. }) {
+			separator = " = ";
+		}
 		if query::same_definition(sema, reference.definition(), definition) {
 			ours_label |= label;
 		} else {
@@ -239,8 +249,8 @@ fn shorthand_side(
 		other = true;
 	}
 	match (other, ours_label, other_label) {
-		(true, true, _) => Some(Side::Label),
-		(true, false, true) => Some(Side::Value),
+		(true, true, _) => Some((Side::Label, separator)),
+		(true, false, true) => Some((Side::Value, separator)),
 		_ => None,
 	}
 }

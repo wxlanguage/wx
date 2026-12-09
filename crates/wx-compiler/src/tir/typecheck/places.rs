@@ -81,6 +81,11 @@ impl BodyBuilder<'_, '_> {
 			ast::Expression::Index { object, index } => {
 				self.build_index(object, index, span)
 			}
+			ast::Expression::Ident(name) => {
+				let segment =
+					ast::PathSegment::new(Spanned { inner: name, span });
+				Operand::Value(self.build_path(&[segment], None, span))
+			}
 			ast::Expression::Path(segments) => {
 				Operand::Value(self.build_path(ast.list(segments), None, span))
 			}
@@ -156,7 +161,7 @@ impl BodyBuilder<'_, '_> {
 		span: TextSpan,
 	) -> Operand {
 		let member = segment.ident;
-		if !segment.type_args.is_empty() {
+		if segment.type_args.is_some() {
 			self.sema.diagnostics.push(
 				Diagnostic::error()
 					.with_code(DiagnosticCode::TypeArgumentsNotAllowed.code())

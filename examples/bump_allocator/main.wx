@@ -27,7 +27,8 @@ global mut bump: u32 = 4;
 pub func alloc<
     T: Sized::{ const SIZE: heap::Size, const ALIGN: heap::Size },
 >() -> heap::*T {
-    local ptr = RawPtr::<heap, T>::from_addr(bump.get()).align_up(T::ALIGN);
+    local ptr =
+        RawPtr::<Mem = heap, T>::from_addr(bump.get()).align_up(T::ALIGN);
     local new_end = ptr.addr() + T::SIZE;
     local cur_end = heap.size_bytes();
     if (new_end > cur_end) {
@@ -51,7 +52,7 @@ struct Node(value: i32, next: RawPtr<heap, Node>);
 
 impl Node {
     pub func new(value: i32, next: RawPtr<heap, Node>) -> RawPtr<heap, Node> {
-        local n = alloc::<Node>();
+        local n = alloc::<T = Node>();
         n.* = Node{ value, next };
         RawPtr::from_ptr(n)
     }

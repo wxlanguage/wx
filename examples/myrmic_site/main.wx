@@ -65,7 +65,7 @@ struct Scratch(
 func scratch() -> Scratch {
     local end = RawPtr::from_ptr(heap::DATA_END).addr();
     local start = if (end == 0) { 8 } else { end };
-    local base = RawPtr::<heap, u8>::from_addr(start).align_up(8);
+    local base = RawPtr::<Mem = heap, T = u8>::from_addr(start).align_up(8);
     Scratch{
         req_buf: ptr::slice_from_parts_mut(base.as_ptr(), 128),
         rsp_buf: ptr::slice_from_parts_mut(base.add(128).as_ptr(), 64),

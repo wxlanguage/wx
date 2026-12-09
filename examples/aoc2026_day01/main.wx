@@ -18,7 +18,7 @@ func hash_u64(mut x: u64) -> u32 {
     x = (x ^ (x >> 30)) * 0xbf58_476d_1ce4_e5b9;
     x = (x ^ (x >> 27)) * 0x94d0_49bb_1331_11eb;
     x ^= x >> 31;
-    transmute(i32_wrap_i64(transmute::<u64, i64>(x)))
+    transmute(i32_wrap_i64(transmute::<Into = i64>(x)))
 }
 
 // Iterator over unsigned decimal integers in an ASCII byte slice.
@@ -46,7 +46,8 @@ impl Numbers: Iterator {
         local mut value: u64 = 0;
         loop {
             if (pos == data.len() || !data[pos].is_ascii_digit()) { break };
-            local digit = u64_extend_u32(transmute::<u8, u32>(data[pos] - '0'));
+            local digit =
+                u64_extend_u32(transmute::<Into = u32>(data[pos] - '0'));
             value = value * 10 + digit;
             pos += 1;
         }
@@ -78,7 +79,7 @@ impl FreqTable {
     }
 
     func alloc_slots(alloc: scratch::*Bump, cap: u32) -> scratch::*[Entry] {
-        local slots = alloc.allocate_slice_uninit::<Entry>(cap);
+        local slots = alloc.allocate_slice_uninit::<T = Entry>(cap);
         loop (i: u32 = 0) {
             if (i == cap) { break slots };
             slots[i] = Entry::EMPTY;

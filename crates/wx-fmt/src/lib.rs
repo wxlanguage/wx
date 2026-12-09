@@ -2223,23 +2223,23 @@ impl<'a> Builder<'a> {
 	/// A named list's braces and entries, shared by calls and branch operands.
 	fn build_named_call_args(
 		&mut self,
-		arguments: ast::List<ast::NamedArgument>,
+		arguments: ast::NamedList,
 		braces: TextSpan,
 	) -> NodeId {
 		let ast = self.ast;
+		let labels = ast.list(arguments.labels);
+		let values = ast.list(arguments.values);
 		// A block value can't share a line, so it breaks the call.
-		let has_block_value = ast.list(arguments).iter().any(|argument| {
-			argument
-				.value
-				.is_some_and(|value| ast.expr(value).is_block_like())
-		});
-		let entries = ast
-			.list(arguments)
+		let has_block_value =
+			values.iter().any(|&value| ast.expr(value).is_block_like());
+		let entries = labels
 			.iter()
-			.map(|argument| {
-				let mut nodes = vec![self.symbol(argument.name.inner)];
-				let mut span = argument.name.span;
-				if let Some(value) = argument.value {
+			.zip(values)
+			.enumerate()
+			.map(|(at, (label, &value))| {
+				let mut nodes = vec![self.symbol(label.inner)];
+				let mut span = label.span;
+				if !ast.is_shorthand(arguments, at) {
 					nodes.push(self.text(Text::ColonSp));
 					nodes.push(self.build_expression(value));
 					span.end = ast.expr_span(value).end;
@@ -2369,7 +2369,8 @@ impl<'a> Builder<'a> {
 					| ExpressionPosition::PostfixReceiver => {
 						matches!(
 							kind,
-							ast::Expression::Path(_)
+							ast::Expression::Ident(_)
+								| ast::Expression::Path(_)
 								| ast::Expression::QualifiedPath { .. }
 								| ast::Expression::Grouped { .. }
 								| ast::Expression::Placeholder
@@ -2611,13 +2612,10 @@ impl<'a> Builder<'a> {
 			_ => {
 				methods.reverse();
 				// A plain name keeps its first method, like `ui.button(..)`.
-				let detached = match self.ast.expr(base) {
-					ast::Expression::Path(path) => match self.ast.list(path) {
-						[segment] if segment.type_args.is_empty() => 1,
-						_ => 0,
-					},
-					_ => 0,
-				};
+				let detached = usize::from(matches!(
+					self.ast.expr(base),
+					ast::Expression::Ident(_)
+				));
 				for method in &mut methods[detached..] {
 					let line = self.line();
 					let segment = self.arena.concat(&[line, *method]);
@@ -2741,6 +2739,7 @@ impl<'a> Builder<'a> {
 				let segments = self.build_value_path(ast.list(segments));
 				self.build_qualified_path(inner_node, None, segments)
 			}
+			ast::Expression::Ident(name) => self.symbol(name),
 			ast::Expression::Path(path) => {
 				self.build_value_path(ast.list(path))
 			}
@@ -3026,7 +3025,7 @@ impl<'a> Builder<'a> {
 				// A path of one segment can only be a constant the author
 				// marked with `const`; a longer one is a constant already.
 				if let [segment] = path
-					&& segment.type_args.is_empty()
+					&& segment.type_args.is_none()
 				{
 					out.push(self.text(Text::Const));
 				}
@@ -3183,15 +3182,37 @@ impl<'a> Builder<'a> {
 		open: Text,
 	) -> NodeId {
 		let name = self.symbol(segment.ident.inner);
-		if segment.type_args.is_empty() {
+		let Some(args) = self.ast.segment_type_args(&segment) else {
 			return name;
-		}
-		let mut items: SmallVec<[NodeId; 8]> = smallvec![name, self.text(open)];
-		for (i, &arg) in self.ast.list(segment.type_args).iter().enumerate() {
-			if i > 0 {
-				items.push(self.text(Text::CommaSp));
+		};
+		let mut items: SmallVec<[NodeId; 8]> = smallvec![name];
+		let values = self.ast.list(args.values);
+		match args.labels {
+			None => {
+				items.push(self.text(open));
+				for (i, &arg) in values.iter().enumerate() {
+					if i > 0 {
+						items.push(self.text(Text::CommaSp));
+					}
+					items.push(self.build_type_argument(arg));
+				}
 			}
-			items.push(self.build_type_argument(arg));
+			// Named arguments are opened by `::<` in a type too.
+			Some(labels) => {
+				items.push(self.text(Text::ColonColonLt));
+				let labels = self.ast.list(labels);
+				for (i, (label, &arg)) in labels.iter().zip(values).enumerate()
+				{
+					if i > 0 {
+						items.push(self.text(Text::CommaSp));
+					}
+					items.push(self.symbol(label.inner));
+					if !self.ast.is_shorthand(args, i) {
+						items.push(self.text(Text::EqSp));
+						items.push(self.build_type_argument(arg));
+					}
+				}
+			}
 		}
 		items.push(self.text(Text::Gt));
 		self.arena.concat(&items)
@@ -3411,6 +3432,7 @@ impl<'a> Builder<'a> {
 			ast::TypeExpression::Error => unreachable!(),
 			ast::TypeExpression::Infer => self.text(Text::Underscore),
 			ast::TypeExpression::Never => self.text(Text::Bang),
+			ast::TypeExpression::Ident(name) => self.symbol(name),
 			ast::TypeExpression::Path(path) => {
 				self.build_type_path(ast.list(path))
 			}

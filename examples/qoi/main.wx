@@ -66,7 +66,7 @@ impl Pixel {
 }
 
 func byte(bytes: host::encoded::&[u8], at: u32) -> u32 {
-    transmute::<u8, u32>(bytes[at])
+    transmute::<Into = u32>(bytes[at])
 }
 
 // Slices become (address, length) pairs; Decoded becomes four Wasm results.
@@ -103,8 +103,8 @@ func decode(src: host::encoded::&[u8], dst: host::pixels::*[u32]) -> Decoded {
         return Decoded{ status: Status::Invalid, width, height, written: 0 };
     }
 
-    local index = RawPtr::<scratch, u32>::from_addr(0);
-    memory_fill{ dst: index.cast::<u8>().as_ptr(), val: 0, len: 256 };
+    local index = RawPtr::<Mem = scratch, T = u32>::from_addr(0);
+    memory_fill{ dst: index.cast::<U = u8>().as_ptr(), val: 0, len: 256 };
     local table = ptr::slice_from_parts_mut(index.as_ptr(), 64);
 
     local (status, written) = loop (
@@ -127,7 +127,7 @@ func decode(src: host::encoded::&[u8], dst: host::pixels::*[u32]) -> Decoded {
             binary::Status::Insufficient => break (Status::Invalid, written),
             binary::Status::Ok => {},
         }
-        local op = transmute::<u8, u32>(code.value);
+        local op = transmute::<Into = u32>(code.value);
         // Check the entire chunk before decoding it. RGB/RGBA override RUN.
         local (extra, run): (u32, u32) = match (op, op >> 6) {
             (0xfe, _) => (3, 1),

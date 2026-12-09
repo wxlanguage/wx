@@ -106,15 +106,15 @@ pub(crate) fn resolutions_in(
 	})
 }
 
-/// Every resolved meaning of the name written at exactly `span`: one per
-/// role it plays there (a shorthand argument is a label and a value).
+/// Every resolved meaning of the name written at exactly `span`, with the
+/// role it plays there: a shorthand argument is a label and a value.
 pub(crate) fn references_at(
 	references: &References,
 	span: SourceSpan,
-) -> impl Iterator<Item = Reference> + '_ {
+) -> impl Iterator<Item = (Site, Reference)> + '_ {
 	references
 		.range(Site::Name(span)..=Site::Label(span))
-		.map(|(_, &reference)| reference)
+		.map(|(&site, &reference)| (site, reference))
 }
 
 /// Every resolved name referring to `definition`, in source order and
@@ -779,8 +779,9 @@ mod tests {
 				take{ x };
 			}
 		"});
-		let found: Vec<_> =
-			references_at(&a.references, a.span("{ x }", "x")).collect();
+		let found: Vec<_> = references_at(&a.references, a.span("{ x }", "x"))
+			.map(|(_, reference)| reference)
+			.collect();
 		// The parameter it labels, and the local it supplies.
 		assert_eq!(found.len(), 2, "{found:?}");
 		assert!(found.contains(&a.label("{ x }", "x")));

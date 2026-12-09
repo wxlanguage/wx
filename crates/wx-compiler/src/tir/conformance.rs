@@ -40,6 +40,7 @@ use super::impls::ImplTarget;
 use super::members::TraitMemberSelection;
 use super::obligations::BoundRequirements;
 use super::resolutions::{Reference, Site};
+use super::satisfaction::bound_type_args;
 use super::signatures::{Semantics, SemanticsBuilder};
 use super::solver::{
 	ImplMember, NormalizationDepth, RewriteMode, SolverError, Subjects,
@@ -765,23 +766,51 @@ impl Semantics {
 						.expect("a path is never empty");
 					let site =
 						Site::Name(SourceSpan::new(file_id, last.ident.span));
-					let spells_its_arguments = self
-						.resolutions
-						.get(site)
-						.and_then(|reference| match reference {
-							Reference::Item { item, .. } => Some(item),
-							_ => None,
-						})
-						.is_some_and(|key| {
-							matches!(
-								key.symbol_kind(&self.decls),
-								DeclKind::Struct(_) | DeclKind::Function(_)
-							)
-						});
-					match ast.list(last.type_args).get(index) {
-						Some(&ast::GenericArgument::Type(argument))
-							if spells_its_arguments =>
-						{
+					// Only a struct or a function spells its arguments where
+					// it is named, and only its own: `index` counts the
+					// frames around it too.
+					let own =
+						match self.resolutions.get(site).and_then(|reference| {
+							match reference {
+								Reference::Item { item, .. } => {
+									Some(item.symbol_kind(&self.decls))
+								}
+								_ => None,
+							}
+						}) {
+							Some(DeclKind::Struct(index)) => {
+								self.generic_frames.own_frame(
+									self.structs[usize::from(index)]
+										.generic_params,
+									GenericFrameOwner::Struct(index),
+								)
+							}
+							Some(DeclKind::Function(index)) => {
+								self.generic_frames.own_frame(
+									self.functions[usize::from(index)]
+										.generic_params,
+									GenericFrameOwner::Function(index),
+								)
+							}
+							_ => GenericFrameIdx::ROOT,
+						};
+					let written =
+						(own != GenericFrameIdx::ROOT)
+							.then(|| {
+								bound_type_args(
+									ast,
+									ast.segment_type_args(last),
+									self.generic_frames.params(own),
+								)
+							})
+							.flatten()
+							.zip(index.checked_sub(
+								self.generic_frames.parent_count(own),
+							))
+							.and_then(|(written, at)| written.get(at).copied())
+							.flatten();
+					match written {
+						Some(ast::GenericArgument::Type(argument)) => {
 							Some(argument)
 						}
 						_ => None,

@@ -26,7 +26,7 @@ use wx_compiler::ast::{
 	ConstArgument, ConstId, Destructure, EnumVariant, ExprId, Expression,
 	FunctionHeader, FunctionTypeParam, GenericArgument, GenericBinding,
 	GenericBindingKind, GenericParam, ImportDeclaration, ImportEntry, InColumn,
-	Item, ItemId, List, NamedArgument, PatId, Path, PathSegment, Pattern,
+	Item, ItemId, List, NamedList, PatId, Path, PathSegment, Pattern,
 	PatternElement, PatternFieldItem, QualifiedPathRoot, Spanned, Statement,
 	TypeExpression, TypeId, UseTree, rest_span,
 };
@@ -479,6 +479,13 @@ pub(crate) enum SlotSite {
 	PatternField {
 		pattern: PatId,
 		owner: TextSpan,
+		written: Vec<SymbolU32>,
+	},
+	/// The name of a named type argument: one of the generic parameters of
+	/// what the segment whose name is written at `target` names, not among
+	/// the `written` ones.
+	TypeArgument {
+		target: TextSpan,
 		written: Vec<SymbolU32>,
 	},
 	/// The name of an argument in a named list: one of the parameters of
@@ -1167,8 +1174,8 @@ impl Cursor<'_> {
 			return None;
 		}
 		match ast.expr(expression) {
-			// A value the parser expected and did not find.
-			Expression::Error => {
+			// A value the parser expected and did not find, or a bare name.
+			Expression::Error | Expression::Ident(_) => {
 				Some(Site::Reference(ReferenceSite::Name(NameUse::Value)))
 			}
 			Expression::Path(segments) => {
@@ -1202,6 +1209,7 @@ impl Cursor<'_> {
 				};
 				// A method's object gives its receiver, one argument given.
 				let (name, given) = match ast.expr(callee) {
+					Expression::Ident(_) => (Some(ast.expr_span(callee)), 0),
 					Expression::Path(segments)
 					| Expression::QualifiedPath { segments, .. } => (
 						ast.list(segments)
@@ -1220,15 +1228,15 @@ impl Cursor<'_> {
 						callee,
 						given,
 					});
-					self.named(target, ast.list(named), braces)
+					self.named(target, named, braces)
 				})
 			}
 			// Outside a call's or a `continue`'s arguments its names mean
 			// nothing; only the values are walked.
-			Expression::NamedList { arguments, .. } => ast
-				.list(arguments)
+			Expression::NamedList { arguments } => ast
+				.list(arguments.values)
 				.iter()
-				.find_map(|argument| self.expression(argument.value?)),
+				.find_map(|&value| self.expression(value)),
 			Expression::ObjectAccess { object, member } => self
 				.expression(object)
 				.or_else(|| self.type_args(&ast.segment(member)))
@@ -1253,7 +1261,7 @@ impl Cursor<'_> {
 						// checked to restart.
 						Expression::NamedList { arguments } => self.named(
 							Some(ArgumentTarget::Loop { jump: expression }),
-							ast.list(arguments),
+							arguments,
 							ast.expr_span(value),
 						),
 						_ => self.expression(value),
@@ -1354,28 +1362,29 @@ impl Cursor<'_> {
 	fn named(
 		&self,
 		target: Option<ArgumentTarget>,
-		arguments: &[NamedArgument],
+		arguments: NamedList,
 		braces: TextSpan,
 	) -> Option<Site> {
 		if !self.inside(braces) {
 			return None;
 		}
 		let ast = self.ast;
-		let at = self.child_index_by(arguments, |argument| {
-			let end = argument.value.map_or(argument.name.span.end, |value| {
-				ast.expr_span(value).end
-			});
-			TextSpan::new(argument.name.span.start, end)
+		let labels = ast.list(arguments.labels);
+		let values = ast.list(arguments.values);
+		let at = (0..arguments.len()).find(|&index| {
+			self.at(TextSpan::new(
+				labels[index].span.start,
+				ast.expr_span(values[index]).end,
+			))
 		});
-		if let Some(at) = at {
-			let argument = &arguments[at];
-			if !self.at(argument.name.span) {
-				return self.expression(argument.value?);
-			}
+		if let Some(at) = at
+			&& !self.at(labels[at].span)
+		{
+			return self.expression(values[at]);
 		}
-		let written = (arguments.iter().enumerate())
+		let written = (labels.iter().enumerate())
 			.filter(|&(index, _)| Some(index) != at)
-			.map(|(_, argument)| argument.name.inner)
+			.map(|(_, label)| label.inner)
 			.collect();
 		Some(Site::Slot(SlotSite::Argument {
 			target: target?,
@@ -1389,8 +1398,8 @@ impl Cursor<'_> {
 			return None;
 		}
 		match ast.ty(ty) {
-			// A type the parser expected and did not find.
-			TypeExpression::Error => {
+			// A type the parser expected and did not find, or a bare type name.
+			TypeExpression::Error | TypeExpression::Ident(_) => {
 				Some(Site::Reference(ReferenceSite::Name(NameUse::Type)))
 			}
 			TypeExpression::Path(segments) => {
@@ -1623,12 +1632,8 @@ impl Cursor<'_> {
 	/// written yet (`a::`) is the error symbol at the empty span after the
 	/// `::`. Type arguments on any segment are types of their own.
 	fn path(&self, segments: &[PathSegment], used_as: NameUse) -> Option<Site> {
-		let ast = self.ast;
 		let index = self.child_index_by(segments, |segment| {
-			TextSpan::new(
-				segment.ident.span.start,
-				ast.type_args_span(segment).end,
-			)
+			self.ast.segment_span(segment)
 		})?;
 		if !self.at(segments[index].ident.span) {
 			return self.type_args(&segments[index]);
@@ -1686,16 +1691,41 @@ impl Cursor<'_> {
 			.then_some(Site::Reference(ReferenceSite::Label(jump)))
 	}
 
+	/// A segment's type arguments: each is a type of its own. In a named
+	/// list, a label at the cursor, a shorthand's included, is one of the
+	/// segment's generic parameters not written yet, and so is the cursor
+	/// anywhere else inside the list, where a name can still be written
+	/// (`::<|>`, `::<T = u8, |>`).
 	fn type_args(&self, segment: &PathSegment) -> Option<Site> {
 		let ast = self.ast;
-		let argument = self
-			.child_by(ast.list(segment.type_args), |&argument| {
-				ast.generic_argument_span(argument)
-			})?;
-		match *argument {
-			GenericArgument::Type(ty) => self.ty(ty),
-			GenericArgument::Const(constant) => self.const_argument(constant),
+		let args = ast.segment_type_args(segment)?;
+		let labels = args.labels.map(|labels| ast.list(labels));
+		let label_at = labels
+			.and_then(|labels| self.child_index_by(labels, |label| label.span));
+		if label_at.is_none()
+			&& let Some(&argument) = self
+				.child_by(ast.list(args.values), |&argument| {
+					ast.generic_argument_span(argument)
+				}) {
+			return match argument {
+				GenericArgument::Type(ty) => self.ty(ty),
+				GenericArgument::Const(constant) => {
+					self.const_argument(constant)
+				}
+			};
 		}
+		let labels = labels?;
+		if label_at.is_none() && !self.inside(args.span) {
+			return None;
+		}
+		let written = (labels.iter().enumerate())
+			.filter(|&(index, _)| Some(index) != label_at)
+			.map(|(_, label)| label.inner)
+			.collect();
+		Some(Site::Slot(SlotSite::TypeArgument {
+			target: segment.ident.span,
+			written,
+		}))
 	}
 
 	fn const_argument(&self, constant: ConstId) -> Option<Site> {

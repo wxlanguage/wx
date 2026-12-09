@@ -436,7 +436,7 @@ impl PatternContext<'_> {
 		let path = self.ast.list(path);
 		// Written generic arguments have no source-to-checked-type query yet.
 		// Do not ignore a conflicting argument or recheck its syntax here.
-		if path.iter().any(|segment| !segment.type_args.is_empty()) {
+		if path.iter().any(|segment| segment.type_args.is_some()) {
 			return None;
 		}
 		let site =
@@ -871,7 +871,7 @@ mod tests {
 
 	#[test]
 	fn unresolved_and_incompatible_owners_are_not_guessed() {
-		for constructor in ["Unknown", "Other", "Holder::<u32>"] {
+		for constructor in ["Unknown", "Other", "Holder::<T = u32>"] {
 			let mut case = Case::new(&format!(
 				"struct Holder<T>(value: T);
 				 struct Other(value: u32);
@@ -892,7 +892,7 @@ mod tests {
 		let mut case = Case::new(
 			"struct Holder<T>(value: T);
 			 func f(value: Holder<Bool>) {
-				match (value) { Holder::<Bool>{ value: target } => {} }
+				match (value) { Holder::<T = Bool>{ value: target } => {} }
 			 }",
 		);
 		case.expect_pattern("target", "Bool");

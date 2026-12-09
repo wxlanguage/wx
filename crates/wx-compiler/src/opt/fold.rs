@@ -914,7 +914,7 @@ mod tests {
 				local a: i32 = (10 + 32) * 2 - 4;
 				local b: i32 = a / 4;
 				local u: u32 = 0x8000_0000;
-				local c: i32 = (1 << 33) + transmute::<u32, i32>(u >> 31);
+				local c: i32 = (1 << 33) + transmute::<From = u32, Into = i32>(u >> 31);
 				b + c
 			}
 			func rem_min_neg1() -> i32 {

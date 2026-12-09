@@ -69,21 +69,21 @@ import "wasi_snapshot_preview1" as wasi {
 /// The shared bump allocator for `heap`. `bootstrap` places it right after
 /// static data on first use and returns the same allocator afterwards.
 func allocator() -> heap::*alloc::BumpAllocator<heap> {
-    alloc::BumpAllocator::<heap>::bootstrap(heap)
+    alloc::BumpAllocator::<Mem = heap>::bootstrap(heap)
 }
 
 func write_all(fd: FileDescriptor, bytes: heap::&[u8]) {
     local alloc = allocator();
-    local io_vecs = alloc.allocate_slice_uninit::<heap::&[u8]>(1);
+    local io_vecs = alloc.allocate_slice_uninit::<T = heap::&[u8]>(1);
     io_vecs[0] = bytes;
-    local nwritten = alloc.allocate_value::<u32>(0);
+    local nwritten = alloc.allocate_value::<T = u32>(0);
     if (wasi::fd_write(fd, io_vecs, nwritten) != Errno::Success) { trap() };
 }
 
 func main() {
     local alloc = allocator();
 
-    local created_fd_ptr = alloc.allocate_value::<u32>(0);
+    local created_fd_ptr = alloc.allocate_value::<T = u32>(0);
     local create_result = wasi::path_open{
         dir_fd: FileDescriptor::PreopenedDir,
         dir_flags: 0,
@@ -100,7 +100,7 @@ func main() {
     write_all(created_fd, "Hello from wx, written straight to disk!\n");
     if (wasi::fd_close(created_fd) != Errno::Success) { trap() };
 
-    local read_fd_ptr = alloc.allocate_value::<u32>(0);
+    local read_fd_ptr = alloc.allocate_value::<T = u32>(0);
     local open_result = wasi::path_open{
         dir_fd: FileDescriptor::PreopenedDir,
         dir_flags: 0,
@@ -114,10 +114,10 @@ func main() {
     if (open_result != Errno::Success) { trap() };
 
     local read_fd: FileDescriptor = transmute(read_fd_ptr.*);
-    local buf = alloc.allocate_slice_uninit::<u8>(256);
-    local io_vecs = alloc.allocate_slice_uninit::<heap::*[u8]>(1);
+    local buf = alloc.allocate_slice_uninit::<T = u8>(256);
+    local io_vecs = alloc.allocate_slice_uninit::<T = heap::*[u8]>(1);
     io_vecs[0] = buf;
-    local nread = alloc.allocate_value::<u32>(0);
+    local nread = alloc.allocate_value::<T = u32>(0);
     if (wasi::fd_read(read_fd, io_vecs, nread) != Errno::Success) { trap() };
     if (wasi::fd_close(read_fd) != Errno::Success) { trap() };
 

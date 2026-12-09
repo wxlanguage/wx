@@ -815,7 +815,7 @@ fn an_enum_repr_is_formatted_as_a_struct_field() {
 #[test]
 fn a_constant_parameter_and_arguments_format_without_const_on_arguments() {
 	let case = TestCase::new(
-		"func f<T: Add, const N: u32>(b: Buffer<u8, N>) { g::<5, SIZE, _>(); }\n",
+		"func f<T: Add, const N: u32>(b: Buffer<u8, N>) { g::<N = 5, S = SIZE, T = _>(); }\n",
 	);
 	let output = format(
 		&case.ast,
@@ -832,7 +832,7 @@ fn a_constant_parameter_and_arguments_format_without_const_on_arguments() {
 		output,
 		indoc! {"
             func f<T: Add, const N: u32>(b: Buffer<u8, N>) {
-                g::<5, SIZE, _>();
+                g::<N = 5, S = SIZE, T = _>();
             }
         "}
 	);
@@ -1499,13 +1499,13 @@ fn short_method_chains_stay_inline_and_long_chains_break_before_each_method() {
 	);
 	assert_eq!(
 		checked_format(
-			"func f() { local value = source.decode::<Packet>().validate().finish(); }",
+			"func f() { local value = source.decode::<M = Packet>().validate().finish(); }",
 			48,
 			4,
 		),
 		indoc! {"
 			func f() {
-			    local value = source.decode::<Packet>()
+			    local value = source.decode::<M = Packet>()
 			        .validate()
 			        .finish();
 			}
@@ -1593,7 +1593,7 @@ fn allocator_assignments_keep_their_call_and_receiver_chain_attached() {
 		checked_format(
 			indoc! {"
 				func alloc<T: StackValue>() -> heap::*T {
-				    local ptr = RawPtr::<heap, T>::from_addr(bump.get()).align_up(align_of::<T, heap>());
+				    local ptr = RawPtr::<Mem = heap, T>::from_addr(bump.get()).align_up(align_of::<T, heap>());
 				    if (new_end > cur_end) {
 				        _ = heap.grow((new_end - cur_end + heap::PAGE_SIZE - 1) / heap::PAGE_SIZE);
 				    }
@@ -1605,7 +1605,7 @@ fn allocator_assignments_keep_their_call_and_receiver_chain_attached() {
 		),
 		indoc! {"
 			func alloc<T: StackValue>() -> heap::*T {
-			    local ptr = RawPtr::<heap, T>::from_addr(bump.get())
+			    local ptr = RawPtr::<Mem = heap, T>::from_addr(bump.get())
 			        .align_up(align_of::<T, heap>());
 			    if (new_end > cur_end) {
 			        _ = heap.grow(
@@ -1673,10 +1673,10 @@ fn assignment_values_move_below_equals_only_when_they_fit_there_whole() {
 		checked_format(
 			indoc! {"
 				func f() {
-				    local (address, _) = transmute::<P, (P::Memory::Size, P::Metadata)>(pointer);
+				    local (address, _) = transmute::<Into = (P::Size, P::Metadata)>(pointer);
 				    local result = transform(first_long_argument, second_long_argument, third);
 				    total = first_value + second_value + third_value + fourth_value;
-				    local ptr = RawPtr::<heap, T>::from_addr(bump.get()).align_up(align_of::<T, heap>());
+				    local ptr = RawPtr::<Mem = heap>::from_addr(bump.get()).align_up(align_of::<T>());
 				}
 			"},
 			64,
@@ -1685,7 +1685,7 @@ fn assignment_values_move_below_equals_only_when_they_fit_there_whole() {
 		indoc! {"
 			func f() {
 			    local (address, _) =
-			        transmute::<P, (P::Memory::Size, P::Metadata)>(pointer);
+			        transmute::<Into = (P::Size, P::Metadata)>(pointer);
 			    local result = transform(
 			        first_long_argument,
 			        second_long_argument,
@@ -1693,8 +1693,8 @@ fn assignment_values_move_below_equals_only_when_they_fit_there_whole() {
 			    );
 			    total =
 			        first_value + second_value + third_value + fourth_value;
-			    local ptr = RawPtr::<heap, T>::from_addr(bump.get())
-			        .align_up(align_of::<T, heap>());
+			    local ptr = RawPtr::<Mem = heap>::from_addr(bump.get())
+			        .align_up(align_of::<T>());
 			}
 		"},
 	);
@@ -3467,12 +3467,17 @@ impl Roles<'_> {
 				E::NamedList { arguments: a, .. },
 				E::NamedList { arguments: b, .. },
 			) => {
-				let (a, b) = (self.a.list(a), self.b.list(b));
-				assert_eq!(a.len(), b.len());
-				for (a, b) in a.iter().zip(b) {
-					if let (Some(a), Some(b)) = (a.value, b.value) {
-						self.expr(a, b);
-					}
+				let (a_values, b_values) =
+					(self.a.list(a.values), self.b.list(b.values));
+				assert_eq!(a_values.len(), b_values.len());
+				for (at, (&va, &vb)) in
+					a_values.iter().zip(b_values).enumerate()
+				{
+					assert_eq!(
+						self.a.is_shorthand(a, at),
+						self.b.is_shorthand(b, at)
+					);
+					self.expr(va, vb);
 				}
 			}
 			(

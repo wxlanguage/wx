@@ -30,7 +30,7 @@ pub func from_raw_parts<P: Pointer>(
 }
 
 /// `from_raw_parts` with the metadata in its flat form (`flat_metadata`):
-/// `from_flat_parts::<heap::&Message>(at, (3, 4))` carries
+/// `from_flat_parts::<P = heap::&Message>(at, (3, 4))` carries
 /// `((), (3, ()), (4, ()))`.
 #[inline]
 pub func from_flat_parts<P: Pointer>(
@@ -53,7 +53,7 @@ pub func into_raw_parts<P: Pointer>(pointer: P) -> (
 #[inline]
 pub func metadata<P: Pointer>(pointer: P) -> P::Metadata {
     local (_, metadata) =
-        transmute::<P, (P::Memory::Size, P::Metadata)>(pointer);
+        transmute::<Into = (P::Memory::Size, P::Metadata)>(pointer);
     metadata
 }
 
@@ -70,7 +70,7 @@ pub func flat_metadata<P: Pointer>(pointer: P) -> P::Metadata::Flat {
 #[inline]
 pub func address<P: Pointer>(pointer: P) -> P::Memory::Size {
     local (address, _) =
-        transmute::<P, (P::Memory::Size, P::Metadata)>(pointer);
+        transmute::<Into = (P::Memory::Size, P::Metadata)>(pointer);
     address
 }
 

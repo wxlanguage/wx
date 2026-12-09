@@ -65,7 +65,7 @@ impl<
             local new_buf = self.alloc.allocate(Layout::array::<T>(new_cap));
             memory_copy(
                 new_buf,
-                self.buf.cast::<u8>().as_ref(),
+                self.buf.cast::<U = u8>().as_ref(),
                 self.len * T::SIZE,
             );
             self.buf = RawPtr::from_ptr(transmute(new_buf));
@@ -102,7 +102,8 @@ impl<
 func bootstrap_allocator() -> heap::*BumpAllocator {
     local self_ptr: heap::*BumpAllocator = transmute(heap::DATA_END);
     self_ptr.* = BumpAllocator::from_addr(
-        transmute::<_, u32>(heap::DATA_END) + <BumpAllocator as Sized>::SIZE,
+        transmute::<Into = u32>(heap::DATA_END)
+            + <BumpAllocator as Sized>::SIZE,
     );
     self_ptr
 }
@@ -110,7 +111,7 @@ func bootstrap_allocator() -> heap::*BumpAllocator {
 // Pushes 1..=10 through three reallocations and returns their sum (55).
 pub func demo() -> i32 {
     local alloc = bootstrap_allocator();
-    local v = Vec::<i32>::new_in(alloc);
+    local v = Vec::new_in(alloc);
 
     loop (n: i32 = 1) {
         if (n > 10) { break };

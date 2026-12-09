@@ -60,14 +60,14 @@ func format<M: Memory>(address: u32, output: M::*[u8; 15]) -> M::&[u8] {
             count = count + 1;
         }
         if (octet >= 100) {
-            output[count] = transmute::<u32, u8>(octet / 100 + '0');
+            output[count] = transmute::<Into = u8>(octet / 100 + '0');
             count = count + 1;
         }
         if (octet >= 10) {
-            output[count] = transmute::<u32, u8>((octet / 10) % 10 + '0');
+            output[count] = transmute::<Into = u8>((octet / 10) % 10 + '0');
             count = count + 1;
         }
-        output[count] = transmute::<u32, u8>(octet % 10 + '0');
+        output[count] = transmute::<Into = u8>(octet % 10 + '0');
         (part + 1, count + 1)
     };
     ptr::slice_from_parts(output.as_ref(), count)

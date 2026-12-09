@@ -781,6 +781,7 @@ impl<'a> Printer<'a> {
 				header,
 				block,
 			} => self.headed_block("loop", label, header, block),
+			Expression::Ident(name) => Sexp::atom(self.name(name)),
 			Expression::Path(segments) => {
 				Sexp::Atom(self.path(self.ast.list(segments), "::"))
 			}
@@ -839,15 +840,21 @@ impl<'a> Printer<'a> {
 
 	fn named(
 		&self,
-		arguments: List<NamedArgument>,
+		arguments: NamedList,
 	) -> impl Iterator<Item = Sexp> + use<'_, 'a> {
-		self.ast.list(arguments).iter().map(|argument| {
-			let name = Sexp::atom(self.name(argument.name.inner));
-			match argument.value {
-				None => name,
-				Some(value) => Sexp::List(vec![name, self.expr(value)]),
-			}
-		})
+		self.ast
+			.list(arguments.labels)
+			.iter()
+			.zip(self.ast.list(arguments.values))
+			.enumerate()
+			.map(move |(at, (label, &value))| {
+				let name = Sexp::atom(self.name(label.inner));
+				if self.ast.is_shorthand(arguments, at) {
+					name
+				} else {
+					Sexp::List(vec![name, self.expr(value)])
+				}
+			})
 	}
 
 	// ── Patterns ────────────────────────────────────────────────────────────
@@ -949,6 +956,7 @@ impl<'a> Printer<'a> {
 			TypeExpression::Error => "<error>".to_string(),
 			TypeExpression::Infer => "_".to_string(),
 			TypeExpression::Never => "!".to_string(),
+			TypeExpression::Ident(name) => self.name(name).to_string(),
 			TypeExpression::Path(segments) => self.type_path(segments),
 			TypeExpression::Tuple { elements } => {
 				match self.ast.list(elements) {
@@ -1136,17 +1144,43 @@ impl<'a> Printer<'a> {
 			.join("::")
 	}
 
+	/// A segment and its arguments: positional ones after `turbofish`,
+	/// named ones always after `::`.
 	fn segment(&self, segment: &PathSegment, turbofish: &str) -> String {
 		let name = self.name(segment.ident.inner);
-		let arguments = self.ast.list(segment.type_args);
-		if arguments.is_empty() {
+		let Some(args) = self.ast.segment_type_args(segment) else {
 			return name.to_string();
-		}
-		let arguments = arguments
-			.iter()
-			.map(|&argument| self.type_argument(argument))
-			.collect::<Vec<_>>()
-			.join(", ");
-		format!("{name}{turbofish}<{arguments}>")
+		};
+		let values = self.ast.list(args.values);
+		let (open, arguments): (_, Vec<String>) = match args.labels {
+			None => (
+				turbofish,
+				values
+					.iter()
+					.map(|&argument| self.type_argument(argument))
+					.collect(),
+			),
+			Some(labels) => (
+				"::",
+				self.ast
+					.list(labels)
+					.iter()
+					.zip(values)
+					.enumerate()
+					.map(|(at, (label, &argument))| {
+						let label = self.name(label.inner);
+						if self.ast.is_shorthand(args, at) {
+							label.to_string()
+						} else {
+							format!(
+								"{label} = {}",
+								self.type_argument(argument)
+							)
+						}
+					})
+					.collect(),
+			),
+		};
+		format!("{name}{open}<{}>", arguments.join(", "))
 	}
 }

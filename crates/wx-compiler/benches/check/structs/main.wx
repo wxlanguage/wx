@@ -44,7 +44,7 @@ impl u8: Element {
     type Wide = u32;
 
     func widen(self: Self) -> u32 {
-        transmute::<u8, u32>(self)
+        transmute::<Into = u32>(self)
     }
 }
 
@@ -177,7 +177,7 @@ pub func scene(n: u32) -> u32 {
         + classify(cells.b)
         + classify(cells.c)
         + classify(Cell{ kind: Kind::Water, level: Level::Low, color: b.color })
-        + transmute::<u8, u32>(b.color.r)
+        + transmute::<Into = u32>(b.color.r)
         + (if (r.max.x > 1.0) { 1 } else { 0 })
 }
 
@@ -274,8 +274,8 @@ func world(t: f32, steps: u32) -> World {
 }
 
 func brightness(f: Frame) -> u32 {
-    transmute::<u8, u32>(f.light.color.r)
-        + transmute::<u8, u32>(f.surface.material.albedo.g)
+    transmute::<Into = u32>(f.light.color.r)
+        + transmute::<Into = u32>(f.surface.material.albedo.g)
         + classify(f.hit.cell)
 }
 
@@ -296,8 +296,8 @@ pub func render(steps: u32) -> u32 {
         + brightness(swapped.second.a.value.frames.second)
         + brightness(swapped.first.first.second)
         + classify(nested.a.value.frames.first.hit.cell)
-        + transmute::<u8, u32>(ps.c.second.last.color.b)
-        + transmute::<u8, u32>(lights.second.value.a.color.g)
+        + transmute::<Into = u32>(ps.c.second.last.color.b)
+        + transmute::<Into = u32>(lights.second.value.a.color.g)
 }
 
 pub func widened_worlds(v: u8, f: f32) -> u32 {

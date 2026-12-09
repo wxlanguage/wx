@@ -102,8 +102,8 @@ impl Response {
         if (value == 0) { return self.push('0') };
         local start = self.len;
         local res = loop (res = self, rest = value) {
-            local digit = transmute::<i32, u32>(
-                i32_wrap_i64(transmute::<u64, i64>(rest % 10)),
+            local digit = transmute::<Into = u32>(
+                i32_wrap_i64(transmute::<Into = i64>(rest % 10)),
             );
             local next = res.push(transmute('0' + digit));
             local more = rest / 10;
@@ -117,9 +117,9 @@ impl Response {
     /// fits in a `u64`.
     pub func signed64(self: Self, value: i64) -> Self {
         local (negative, magnitude) = if (value < 0) {
-            (True, 0 - transmute::<i64, u64>(value))
+            (True, 0 - transmute::<Into = u64>(value))
         } else {
-            (False, transmute::<i64, u64>(value))
+            (False, transmute::<Into = u64>(value))
         };
         local res = if (negative) { self.push('-') } else { self };
         res.decimal64(magnitude)
@@ -267,7 +267,7 @@ pub func parse_u32(text: Input) -> Option<u32> {
         if (i == text.len()) { break Some(value) };
         local byte = text[i];
         if (!byte.is_ascii_digit()) { break None() };
-        local digit = transmute::<u8, u32>(byte - '0');
+        local digit = transmute::<Into = u32>(byte - '0');
         if (value > (0xFFFFFFFF - digit) / 10) { break None() };
         continue (i + 1, value * 10 + digit);
     }
@@ -411,11 +411,11 @@ pub func serve_raw<B: Bot>(
     output_cap: u32,
 ) -> u32 {
     local input = ptr::slice_from_parts(
-        RawPtr::<host::io, u8>::from_addr(input_ptr).as_ref(),
+        RawPtr::<Mem = host::io, T = u8>::from_addr(input_ptr).as_ref(),
         input_len,
     );
     local output = ptr::slice_from_parts_mut(
-        RawPtr::<host::io, u8>::from_addr(output_ptr).as_ptr(),
+        RawPtr::<Mem = host::io, T = u8>::from_addr(output_ptr).as_ptr(),
         output_cap,
     );
     serve(bot, commands, chat_id, input, output)

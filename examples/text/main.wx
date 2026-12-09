@@ -45,7 +45,7 @@ func stats(input: heap::&[u8]) -> (u32, u32, u32) {
         }
         continue (it, if (in_word) { words } else { words + 1 }, True);
     };
-    (text.char_count(), words, count_where::<_, is_vowel>(text.chars()))
+    (text.char_count(), words, count_where::<P = is_vowel>(text.chars()))
 }
 
 /// `input` as a URL slug: ASCII letters lowercased, other letters kept,
@@ -103,9 +103,9 @@ func describe(input: heap::&[u8], out: Buffer) -> u32 {
     local (chars, words, _) = stats(input);
     string::Builder::new(out)
         .write(chars)
-        .write_str::<heap>(" characters, ")
+        .write_str::<N = heap>(" characters, ")
         .write(words)
-        .write_str::<heap>(" words")
+        .write_str::<N = heap>(" words")
         .len()
 }
 

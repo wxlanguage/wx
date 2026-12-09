@@ -1,8 +1,7 @@
 # Named type application and packages as types
 
-Status as of 2026-12-09: **planned**. Step 0 is implemented (uncommitted at
-the time of writing); everything after it is open. Each step below can be
-done and committed on its own.
+Status as of 2026-12-09: steps 0 to 2 are implemented; steps 3 to 5 are
+open. Each step below can be done and committed on its own.
 
 ## The design
 
@@ -93,34 +92,27 @@ takes only the named form.
 Bounds write `Memory::{ Size = u32 }` instead of `Memory where { … }`.
 `where` is left for the item-level `where (…)` clause.
 
-### Step 1: named application, beside the positional turbofish
+### Step 1: named application (done)
 
-Parse `::<Name = Type>` in types and expressions, and resolve each entry
-by the parameter's name. Report:
-- an unknown name;
-- a name given twice;
-- a list mixing named and positional entries;
-- in an expression, a member group or a member's name written where a
-  parameter is meant, saying which syntax that kind of name takes.
+`::<Name = Type>` in types and expressions, bound to parameters by name,
+with a shorthand: `::<T>` names `T` by the type `T`. The AST keeps a
+list's values and labels in two lists at the same index
+(`ast::TypeArgs`); a shorthand's value is an identifier over its label's
+span. Value-side named lists (`f{ x: 1, y }`) use the same layout.
+Reported: an unknown name, a name given twice, and in a type, a
+parameter left out.
 
-In a type, every parameter must be given, as with the positional form
-today.
+### Step 2: expressions write only named lists (done)
 
-Positional `::<A, B>` keeps working in expressions, so nothing has to
-move yet.
-
-### Step 2: migrate expressions to the named form, then remove positional `::<…>`
-
-About 311 turbofish uses in `.wx` sources (171 of them `transmute`, then
-allocator calls such as `allocate_slice_uninit::<u8>`), plus test
-strings. The parameter names come from the callee's signature, so the
-rewrite needs checking: a code action or a one-off tool built on the
-checker, not a regex. Then positional `::<…>` in an expression becomes a
-syntax error that points to the named form.
-
-Worth weighing first: single-parameter calls get longer
-(`size_of::<T = u32>()`). Look at how `size_of`, `align_of` and `cast`
-read across core before committing to it.
+Positional `::<…>` is gone from expressions; `::<` there reads a named
+list, like `::<` in a type. In an expression every parameter left out is
+inferred, including those of a type segment
+(`RawPtr::<T = u8>::from_addr`) and of a generic alias named without
+arguments. Core, the examples, the benches and the test sources were
+migrated once by a throwaway checker-driven rewrite (dropping `_`
+entries), and arguments the call's values would give were then dropped,
+so `transmute` calls name only `Into` unless `From` is needed.
+`transmute`'s parameters are `From` and `Into`, to read at the call.
 
 ### Step 3: `package("name")` as a type
 

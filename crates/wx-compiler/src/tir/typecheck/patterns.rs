@@ -42,6 +42,7 @@ use crate::tir::literals::{
 };
 use crate::tir::paths::PathTarget;
 use crate::tir::resolutions::{Definition, Reference, Site};
+use crate::tir::satisfaction::OmittedTypeArgs;
 use crate::tir::signatures::{InferPolicy, Semantics};
 use crate::tir::solver::SolverError;
 use crate::tir::types::{
@@ -1110,9 +1111,9 @@ impl BodyBuilder<'_, '_> {
 			return self.pattern_type_owner(target, segment, span, expected);
 		}
 		let (struct_index, written) = {
-			let walk = match self.resolve_value_path(path, span) {
-				Ok(ValuePath::Item(walk)) => walk,
-				Ok(ValuePath::Member(member_path)) => {
+			let walk = match self.resolve_value_path(path) {
+				ValuePath::Item(walk) => walk,
+				ValuePath::Member(member_path) => {
 					return match self.select_member(&member_path) {
 						Some(Member::Type { ty, .. }) => {
 							self.pattern_type_owner(ty, segment, span, expected)
@@ -1127,7 +1128,6 @@ impl BodyBuilder<'_, '_> {
 						None => None,
 					};
 				}
-				Err(_) => return None,
 			};
 			let key = walk.target.loc()?;
 			let kind = key.symbol_kind(&self.sema.decls);
@@ -1168,6 +1168,7 @@ impl BodyBuilder<'_, '_> {
 					&instances,
 					segment,
 					&mut InferPolicy::Allow(&mut self.infer),
+					OmittedTypeArgs::Inferred,
 				);
 				return self.pattern_type_owner(ty, segment, span, expected);
 			}
@@ -1336,7 +1337,7 @@ impl BodyBuilder<'_, '_> {
 		span: TextSpan,
 		expected: TypeIndex,
 	) -> Option<(FieldOwner, TypeIndex, Vec<TypeIndex>)> {
-		if !segment.type_args.is_empty() {
+		if segment.type_args.is_some() {
 			self.sema.diagnostics.push(
 				Diagnostic::error()
 					.with_code(DiagnosticCode::TypeArgumentsNotAllowed.code())
@@ -1595,8 +1596,8 @@ impl BodyBuilder<'_, '_> {
 		span: TextSpan,
 		expected: TypeIndex,
 	) -> Option<(PatternKind, TypeIndex)> {
-		match self.resolve_value_path(segments, span) {
-			Ok(ValuePath::Item(walk)) => {
+		match self.resolve_value_path(segments) {
+			ValuePath::Item(walk) => {
 				let Some(key) = walk.target.loc() else {
 					self.note_local_not_constant(segments);
 					return None;
@@ -1675,7 +1676,7 @@ impl BodyBuilder<'_, '_> {
 					}
 				}
 			}
-			Ok(ValuePath::Member(path)) => {
+			ValuePath::Member(path) => {
 				match self.select_constant(path, Some(expected)) {
 					Some((
 						ExprKind::Const {
@@ -1706,7 +1707,6 @@ impl BodyBuilder<'_, '_> {
 					_ => None,
 				}
 			}
-			Err(_) => None,
 		}
 	}
 

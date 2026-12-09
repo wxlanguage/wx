@@ -55,7 +55,7 @@ impl u32: SizeExt {
 
     #[inline]
     func from_u64(value: u64) -> Self {
-        transmute::<i32, u32>(i32_wrap_i64(transmute::<u64, i64>(value)))
+        transmute::<Into = u32>(i32_wrap_i64(transmute::<Into = i64>(value)))
     }
 
     #[inline]
@@ -82,7 +82,7 @@ impl u64: SizeExt {
 
     #[inline]
     func as_u32(self: Self) -> u32 {
-        transmute::<i32, u32>(i32_wrap_i64(transmute::<u64, i64>(self)))
+        transmute::<Into = u32>(i32_wrap_i64(transmute::<Into = i64>(self)))
     }
 }
 
@@ -99,8 +99,8 @@ const DATA_ALIGN: u32 = 4;
 
 #[inline]
 func base() -> u32 {
-    transmute::<scratch::*u8, u32>(
-        RawPtr::<scratch, u8>::from_ptr(scratch::DATA_END)
+    transmute::<Into = u32>(
+        RawPtr::<Mem = scratch, T = u8>::from_ptr(scratch::DATA_END)
             .align_up(DATA_ALIGN)
             .as_ptr(),
     )
@@ -108,13 +108,13 @@ func base() -> u32 {
 
 #[inline]
 func at_u8(offset: u32, len: u32) -> scratch::*[u8] {
-    local ptr = RawPtr::<scratch, u8>::from_addr(base() + offset);
+    local ptr = RawPtr::<Mem = scratch, T = u8>::from_addr(base() + offset);
     ptr::slice_from_parts_mut(ptr.as_ptr(), len)
 }
 
 #[inline]
 func at_u32(offset: u32, len: u32) -> scratch::*[u32] {
-    local ptr = RawPtr::<scratch, u32>::from_addr(base() + offset);
+    local ptr = RawPtr::<Mem = scratch, T = u32>::from_addr(base() + offset);
     ptr::slice_from_parts_mut(ptr.as_ptr(), len)
 }
 
@@ -131,17 +131,18 @@ pub func buffer_from_ptr<Buf: Memory>(ptr: Buf::*u8) -> Buf::*[u8; 64] {
 #[inline]
 func scratch_buffer() -> scratch::*[u8; 64] {
     buffer_from_ptr(
-        RawPtr::<scratch, u8>::from_addr(base() + BUFFER_OFFSET).as_ptr(),
+        RawPtr::<Mem = scratch, T = u8>::from_addr(base() + BUFFER_OFFSET)
+            .as_ptr(),
     )
 }
 
 // ── byte order ────────────────────────────────────────────────────────────────
 #[inline]
 func be32<M: Memory::{ Size: SizeExt }>(bytes: M::&[u8], at: M::Size) -> u32 {
-    (transmute::<u8, u32>(bytes[at]) << 24)
-        | (transmute::<u8, u32>(bytes[at + 1]) << 16)
-        | (transmute::<u8, u32>(bytes[at + 2]) << 8)
-        | transmute::<u8, u32>(bytes[at + 3])
+    (transmute::<Into = u32>(bytes[at]) << 24)
+        | (transmute::<Into = u32>(bytes[at + 1]) << 16)
+        | (transmute::<Into = u32>(bytes[at + 2]) << 8)
+        | transmute::<Into = u32>(bytes[at + 3])
 }
 
 #[inline]
@@ -150,10 +151,10 @@ func store32<M: Memory::{ Size: SizeExt }>(
     at: u32,
     value: u32,
 ) {
-    bytes[M::Size::from_u32(at)] = transmute::<u32, u8>(value >> 24);
-    bytes[M::Size::from_u32(at + 1)] = transmute::<u32, u8>(value >> 16);
-    bytes[M::Size::from_u32(at + 2)] = transmute::<u32, u8>(value >> 8);
-    bytes[M::Size::from_u32(at + 3)] = transmute::<u32, u8>(value);
+    bytes[M::Size::from_u32(at)] = transmute::<Into = u8>(value >> 24);
+    bytes[M::Size::from_u32(at + 1)] = transmute::<Into = u8>(value >> 16);
+    bytes[M::Size::from_u32(at + 2)] = transmute::<Into = u8>(value >> 8);
+    bytes[M::Size::from_u32(at + 3)] = transmute::<Into = u8>(value);
 }
 
 #[inline]
@@ -162,10 +163,10 @@ func store32_in_chunk<Buf: Memory::{ Size: SizeExt }>(
     at: u32,
     value: u32,
 ) {
-    chunk[Buf::Size::from_u32(at)] = transmute::<u32, u8>(value >> 24);
-    chunk[Buf::Size::from_u32(at + 1)] = transmute::<u32, u8>(value >> 16);
-    chunk[Buf::Size::from_u32(at + 2)] = transmute::<u32, u8>(value >> 8);
-    chunk[Buf::Size::from_u32(at + 3)] = transmute::<u32, u8>(value);
+    chunk[Buf::Size::from_u32(at)] = transmute::<Into = u8>(value >> 24);
+    chunk[Buf::Size::from_u32(at + 1)] = transmute::<Into = u8>(value >> 16);
+    chunk[Buf::Size::from_u32(at + 2)] = transmute::<Into = u8>(value >> 8);
+    chunk[Buf::Size::from_u32(at + 3)] = transmute::<Into = u8>(value);
 }
 
 #[inline]
@@ -177,12 +178,14 @@ func store64_in_chunk<Buf: Memory::{ Size: SizeExt }>(
     store32_in_chunk(
         chunk,
         at,
-        transmute::<i32, u32>(i32_wrap_i64(transmute::<u64, i64>(value >> 32))),
+        transmute::<Into = u32>(
+            i32_wrap_i64(transmute::<Into = i64>(value >> 32)),
+        ),
     );
     store32_in_chunk(
         chunk,
         at + 4,
-        transmute::<i32, u32>(i32_wrap_i64(transmute::<u64, i64>(value))),
+        transmute::<Into = u32>(i32_wrap_i64(transmute::<Into = i64>(value))),
     );
 }
 
@@ -434,12 +437,12 @@ pub func sha256<M: Memory::{ Size: SizeExt }, Out: Memory::{ Size: SizeExt }>(
     data: M::&[u8],
     out: Out::*[u8],
 ) {
-    Sha256::<scratch>::new(scratch_buffer()).update(data).finish(out)
+    Sha256::<Buf = scratch>::new(scratch_buffer()).update(data).finish(out)
 }
 
 /// SHA-256 of `data` as a value, without a destination buffer.
 pub func sha256_digest<M: Memory::{ Size: SizeExt }>(data: M::&[u8]) -> Digest {
-    Sha256::<scratch>::new(scratch_buffer()).update(data).digest()
+    Sha256::<Buf = scratch>::new(scratch_buffer()).update(data).digest()
 }
 
 #[inline]
@@ -498,7 +501,7 @@ pub func hmac_parts<
     // A key longer than the chunk size is replaced by its digest.
     if (key.len() > Key::Size::from_u32(64)) {
         local long = at_u8(DIGEST_OFFSET, 32);
-        Sha256::<scratch>::new(scratch_buffer()).update(key).finish(long);
+        Sha256::<Buf = scratch>::new(scratch_buffer()).update(key).finish(long);
         copy(ptr::slice_from_parts(long[0].&, 32), chunk);
     } else {
         copy(key, chunk);
@@ -509,7 +512,7 @@ pub func hmac_parts<
         chunk[i] = chunk[i] ^ 0x36;
         continue i + 1;
     }
-    local inner = Sha256::<scratch>::new(scratch_buffer())
+    local inner = Sha256::<Buf = scratch>::new(scratch_buffer())
         .update(ptr::slice_from_parts(chunk[0].&, 64))
         .update(first)
         .update(second);
@@ -524,7 +527,7 @@ pub func hmac_parts<
         chunk[i] = chunk[i] ^ 0x6a;
         continue i + 1;
     }
-    Sha256::<scratch>::new(scratch_buffer())
+    Sha256::<Buf = scratch>::new(scratch_buffer())
         .update(ptr::slice_from_parts(chunk[0].&, 64))
         .update(ptr::slice_from_parts(digest_bytes[0].&, 32))
         .finish(out)
@@ -612,8 +615,8 @@ memory wide: u64;
 /// Writes the 32-byte SHA-256 of `heap[addr .. addr + len]` at `heap[out]`.
 func hash(addr: u32, len: u32, out: u32) {
     sha256(
-        ptr::slice_from_parts(transmute::<u32, heap::&u8>(addr), len),
-        ptr::slice_from_parts_mut(transmute::<u32, heap::*u8>(out), 32),
+        ptr::slice_from_parts(transmute::<Into = heap::&u8>(addr), len),
+        ptr::slice_from_parts_mut(transmute::<Into = heap::*u8>(out), 32),
     )
 }
 
@@ -621,11 +624,11 @@ func hash(addr: u32, len: u32, out: u32) {
 func hash_wide(addr: u64, len: u64, out: u64) {
     sha256(
         ptr::slice_from_parts(
-            RawPtr::<wide, u8>::from_addr(addr).as_ref(),
+            RawPtr::<Mem = wide, T = u8>::from_addr(addr).as_ref(),
             len,
         ),
         ptr::slice_from_parts_mut(
-            RawPtr::<wide, u8>::from_addr(out).as_ptr(),
+            RawPtr::<Mem = wide, T = u8>::from_addr(out).as_ptr(),
             32,
         ),
     )
@@ -636,19 +639,19 @@ func hash_wide(addr: u64, len: u64, out: u64) {
 func hash_cross(addr: u64, len: u64, out: u32) {
     sha256(
         ptr::slice_from_parts(
-            RawPtr::<wide, u8>::from_addr(addr).as_ref(),
+            RawPtr::<Mem = wide, T = u8>::from_addr(addr).as_ref(),
             len,
         ),
-        ptr::slice_from_parts_mut(transmute::<u32, heap::*u8>(out), 32),
+        ptr::slice_from_parts_mut(transmute::<Into = heap::*u8>(out), 32),
     )
 }
 
 /// Writes the 32-byte HMAC-SHA-256 of a key and message in `heap` at `out`.
 func hmac(key_addr: u32, key_len: u32, msg_addr: u32, msg_len: u32, out: u32) {
     hmac_sha256(
-        ptr::slice_from_parts(transmute::<u32, heap::&u8>(key_addr), key_len),
-        ptr::slice_from_parts(transmute::<u32, heap::&u8>(msg_addr), msg_len),
-        ptr::slice_from_parts_mut(transmute::<u32, heap::*u8>(out), 32),
+        ptr::slice_from_parts(transmute::<Into = heap::&u8>(key_addr), key_len),
+        ptr::slice_from_parts(transmute::<Into = heap::&u8>(msg_addr), msg_len),
+        ptr::slice_from_parts_mut(transmute::<Into = heap::*u8>(out), 32),
     )
 }
 
@@ -663,18 +666,24 @@ func pbkdf2(
     out_len: u32,
 ) {
     pbkdf2_sha256(
-        ptr::slice_from_parts(transmute::<u32, heap::&u8>(pass_addr), pass_len),
-        ptr::slice_from_parts(transmute::<u32, heap::&u8>(salt_addr), salt_len),
+        ptr::slice_from_parts(
+            transmute::<Into = heap::&u8>(pass_addr),
+            pass_len,
+        ),
+        ptr::slice_from_parts(
+            transmute::<Into = heap::&u8>(salt_addr),
+            salt_len,
+        ),
         iterations,
-        ptr::slice_from_parts_mut(transmute::<u32, heap::*u8>(out), out_len),
+        ptr::slice_from_parts_mut(transmute::<Into = heap::*u8>(out), out_len),
     )
 }
 
 /// Compares two byte runs in `heap` without an early exit on contents.
 func bytes_eq(a: u32, a_len: u32, b: u32, b_len: u32) -> Bool {
     constant_time_eq(
-        ptr::slice_from_parts(transmute::<u32, heap::&u8>(a), a_len),
-        ptr::slice_from_parts(transmute::<u32, heap::&u8>(b), b_len),
+        ptr::slice_from_parts(transmute::<Into = heap::&u8>(a), a_len),
+        ptr::slice_from_parts(transmute::<Into = heap::&u8>(b), b_len),
     )
 }
 

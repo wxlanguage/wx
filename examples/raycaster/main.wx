@@ -44,7 +44,7 @@ pub func map_at(x: i32, y: i32) -> u8 {
         1
     } else {
         RawPtr::from_ptr(map_data.get())
-            .add(transmute::<_, u32>(y) * map_w.get() + transmute(x))
+            .add(transmute::<Into = u32>(y) * map_w.get() + transmute(x))
             .as_ref().*
     }
 }
@@ -77,8 +77,8 @@ func find_spawn() {
 // buffer's capacity so a bad `w`/`h` from the host can never make `map_at`
 // read past `map_data`.
 pub func load_map(w: i32, h: i32) {
-    map_w.set(transmute::<_, u32>(w.max(0)).min(MAP_MAX_W));
-    map_h.set(transmute::<_, u32>(h.max(0)).min(MAP_MAX_H));
+    map_w.set(transmute::<Into = u32>(w.max(0)).min(MAP_MAX_W));
+    map_h.set(transmute::<Into = u32>(h.max(0)).min(MAP_MAX_H));
     find_spawn();
 }
 
@@ -109,13 +109,13 @@ func put_pixel(x: i32, y: i32, r: u8, g: u8, b: u8) {
     if (x < 0 || y < 0 || x >= SCREEN_W || y >= SCREEN_H) {
         return;
     }
-    local idx =
-        transmute::<_, u32>(y) * transmute::<_, u32>(SCREEN_W) + transmute(x);
-    local rgba = transmute::<_, u32>(r)
-        | (transmute::<_, u32>(g) << 8)
-        | (transmute::<_, u32>(b) << 16)
+    local idx = transmute::<Into = u32>(y) * transmute::<Into = u32>(SCREEN_W)
+        + transmute(x);
+    local rgba = transmute::<Into = u32>(r)
+        | (transmute::<Into = u32>(g) << 8)
+        | (transmute::<Into = u32>(b) << 16)
         | ((255: u32) << 24);
-    RawPtr::from_ptr(fb_ptr.get()).cast::<u32>().add(idx).as_ptr().* = rgba;
+    RawPtr::from_ptr(fb_ptr.get()).cast::<U = u32>().add(idx).as_ptr().* = rgba;
 }
 
 global mut player_x: f64 = 3.5;
@@ -265,7 +265,9 @@ pub func frame(dt_ms: i64) {
 pub func init() {
     fb_ptr.set(
         alloc_bytes(
-            transmute::<_, u32>(SCREEN_W) * transmute::<_, u32>(SCREEN_H) * 4,
+            transmute::<Into = u32>(SCREEN_W)
+                * transmute::<Into = u32>(SCREEN_H)
+                * 4,
             4,
         ),
     );

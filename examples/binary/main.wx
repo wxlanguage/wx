@@ -78,7 +78,7 @@ impl<M: Memory> Reader<M> {
         Read{
             status: Status::Ok,
             next: Self{ bytes: self.bytes, at: self.at + 2 },
-            value: transmute::<u32, u16>(
+            value: transmute::<Into = u16>(
                 byte(self.bytes, self.at)
                     | (byte(self.bytes, self.at + 1) << 8),
             ),
@@ -93,7 +93,7 @@ impl<M: Memory> Reader<M> {
         Read{
             status: Status::Ok,
             next: Self{ bytes: self.bytes, at: self.at + 2 },
-            value: transmute::<u32, u16>(
+            value: transmute::<Into = u16>(
                 (byte(self.bytes, self.at) << 8)
                     | byte(self.bytes, self.at + 1),
             ),
@@ -153,7 +153,7 @@ impl<M: Memory> Reader<M> {
 
 #[inline]
 func byte<M: Memory>(bytes: M::&[u8], at: M::Size) -> u32 {
-    transmute::<u8, u32>(bytes[at])
+    transmute::<Into = u32>(bytes[at])
 }
 
 #[inline]
@@ -179,7 +179,7 @@ enum Endian(value: u32) {
 
 #[inline]
 func low_byte(value: u64) -> u8 {
-    transmute::<i32, u8>(i32_wrap_i64(transmute::<u64, i64>(value & 255)))
+    transmute::<Into = u8>(i32_wrap_i64(transmute::<Into = i64>(value & 255)))
 }
 
 impl<M: Memory> Writer<M> {
@@ -245,7 +245,7 @@ impl<M: Memory> Writer<M> {
     #[inline]
     pub func write_u8(self: Self, value: u8) -> Write<M> {
         self.word(
-            u64_extend_u32(transmute::<u8, u32>(value)),
+            u64_extend_u32(transmute::<Into = u32>(value)),
             1,
             Endian::Little,
         )
@@ -254,7 +254,7 @@ impl<M: Memory> Writer<M> {
     #[inline]
     pub func write_u16_le(self: Self, value: u16) -> Write<M> {
         self.word(
-            u64_extend_u32(transmute::<u16, u32>(value)),
+            u64_extend_u32(transmute::<Into = u32>(value)),
             2,
             Endian::Little,
         )
@@ -262,7 +262,11 @@ impl<M: Memory> Writer<M> {
 
     #[inline]
     pub func write_u16_be(self: Self, value: u16) -> Write<M> {
-        self.word(u64_extend_u32(transmute::<u16, u32>(value)), 2, Endian::Big)
+        self.word(
+            u64_extend_u32(transmute::<Into = u32>(value)),
+            2,
+            Endian::Big,
+        )
     }
 
     #[inline]

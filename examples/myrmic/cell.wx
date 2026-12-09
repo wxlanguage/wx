@@ -281,7 +281,7 @@ impl CellLost {
                 if (c.is_err()) { return Result::err(c.status, empty) };
                 Option::some(c.value)
             } else {
-                Option::<u32>::none(0)
+                Option::<T = u32>::none(0)
             };
             return Result::ok(Self{
                 cell: sri.value,

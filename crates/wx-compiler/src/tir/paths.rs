@@ -298,7 +298,7 @@ impl<'r> PathResolver<'r> {
 						};
 					};
 					if first_namespace_with_type_args.is_none()
-						&& !segment.type_args.is_empty()
+						&& segment.type_args.is_some()
 					{
 						first_namespace_with_type_args =
 							Some((index as u32, loc));

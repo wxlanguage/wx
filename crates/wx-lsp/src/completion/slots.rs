@@ -65,6 +65,13 @@ pub(super) fn complete(
 				.map(|(owner, _)| SlotTypes::new(snapshot, owner, &types));
 			Some(slot_items(snapshot, fields, &written, types, label_details))
 		}
+		SlotSite::TypeArgument { target, written } => {
+			let (_, reference) =
+				query::symbol_at(references, file, target.start)?;
+			let names =
+				snapshot.sema.type_argument_names(reference.definition());
+			Some(slot_items(snapshot, names, &written, None, label_details))
+		}
 		SlotSite::Argument {
 			target: ArgumentTarget::Loop { jump },
 			written,

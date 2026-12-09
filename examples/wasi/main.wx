@@ -85,7 +85,7 @@ impl IoScratch {
     pub func new_in<A: Allocator::{ Mem = M }>(allocator: M::*A) -> Self {
         Self::new(
             allocator.allocate_value(raw::Iovec{ address: 0, length: 0 }),
-            allocator.allocate_value::<u32>(0),
+            allocator.allocate_value::<T = u32>(0),
         )
     }
 
@@ -207,8 +207,8 @@ impl ArgsScratch {
 
     pub func new_in<A: Allocator::{ Mem = M }>(allocator: M::*A) -> Self {
         Self::new(
-            allocator.allocate_value::<u32>(0),
-            allocator.allocate_value::<u32>(0),
+            allocator.allocate_value::<T = u32>(0),
+            allocator.allocate_value::<T = u32>(0),
         )
     }
 

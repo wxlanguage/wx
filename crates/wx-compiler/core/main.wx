@@ -155,8 +155,8 @@ pub enum Ordering(pub value: i8) {
 impl Ordering {
     #[inline]
     pub func of<T: PartialOrd>(a: T, b: T) -> Ordering {
-        transmute::<i8, Ordering>(
-            transmute::<Bool, i8>(a > b) - transmute::<Bool, i8>(a < b),
+        transmute::<Into = Ordering>(
+            transmute::<Into = i8>(a > b) - transmute::<Into = i8>(a < b),
         )
     }
 
@@ -455,8 +455,8 @@ pub trait Slice {
     >(self: M::*Self, src: Src::&[Self::Value]) {
         if (self.len() != src.len()) { trap() };
         memory_copy(
-            RawPtr::<M, u8>::from_addr(address(self)).as_ptr(),
-            RawPtr::<Src, u8>::from_addr(address(src)).as_ref(),
+            RawPtr::<Mem = M, T = u8>::from_addr(address(self)).as_ptr(),
+            RawPtr::<Mem = Src, T = u8>::from_addr(address(src)).as_ref(),
             self.len() * <Self::Value as Sized>::SIZE,
         );
     }
@@ -475,7 +475,10 @@ pub trait Slice {
         local count = self.len() / len;
         local chunked = count * len;
         (
-            from_flat_parts::<M::&[[Self::Value]]>(address(self), (count, len)),
+            from_flat_parts::<P = M::&[[Self::Value]]>(
+                address(self),
+                (count, len),
+            ),
             self.subslice(chunked, self.len() - chunked),
         )
     }
@@ -493,7 +496,10 @@ pub trait Slice {
         local count = self.len() / len;
         local chunked = count * len;
         (
-            from_flat_parts::<M::*[[Self::Value]]>(address(self), (count, len)),
+            from_flat_parts::<P = M::*[[Self::Value]]>(
+                address(self),
+                (count, len),
+            ),
             self.subslice_mut(chunked, self.len() - chunked),
         )
     }
@@ -2205,7 +2211,7 @@ pub trait Allocator {
         T: Sized::{ const SIZE: Self::Mem::Size, const ALIGN: Self::Mem::Size },
     >(self: Self::Mem::*Self, len: Self::Mem::Size) -> Self::Mem::*[T] {
         slice_from_parts_mut(
-            transmute::<_, Self::Mem::*T>(
+            transmute::<Into = Self::Mem::*T>(
                 self.allocate(Layout::array::<T>(len)),
             ),
             len,

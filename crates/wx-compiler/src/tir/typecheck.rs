@@ -70,7 +70,10 @@ use super::operators::{
 };
 use super::paths::{PathResolver, PathTarget, PathWalk};
 use super::resolutions::{Reference, Site};
-use super::satisfaction::{TypeArgsNotAllowedOn, report_type_args_not_allowed};
+use super::satisfaction::{
+	OmittedTypeArgs, TypeArgsNotAllowedOn, bound_type_args,
+	report_type_args_not_allowed,
+};
 use super::signatures::{
 	InferPolicy, LexicalScope, Semantics, SemanticsBuilder,
 };
@@ -948,6 +951,11 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 				};
 				self.build_binary(operator, left, right, expected, span)
 			}
+			ast::Expression::Ident(name) => {
+				let segment =
+					ast::PathSegment::new(Spanned { inner: name, span });
+				self.build_path(&[segment], expected, span)
+			}
 			ast::Expression::Path(segments) => {
 				self.build_path(ast.list(segments), expected, span)
 			}
@@ -1005,7 +1013,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 							 a `continue`, by the names they declare",
 						),
 				);
-				self.build_named_values(ast.list(arguments), span)
+				self.build_named_values(arguments, span)
 			}
 			ast::Expression::Return { value } => self.build_return(value, span),
 			ast::Expression::Deref { .. }
@@ -1377,7 +1385,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 					local,
 				},
 			);
-			if !segment.type_args.is_empty() {
+			if segment.type_args.is_some() {
 				let declared = SourceSpan::new(
 					self.scope.file_id,
 					self.body.local(local).name.span,
@@ -1421,7 +1429,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			let kind = self.sema.generic_frames.param_kind(frame, index);
 			return match kind {
 				ParamKind::Const { ty } => {
-					if !segment.type_args.is_empty() {
+					if segment.type_args.is_some() {
 						self.builder.resolve_rejected_type_args(
 							self.sema,
 							&mut self.obligations.types,
@@ -1515,12 +1523,11 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			}
 			return self.body.push(ExprKind::Error, TypeIndex::ERROR, span);
 		}
-		let walk = match self.resolve_value_path(segments, span) {
-			Ok(ValuePath::Item(walk)) => walk,
-			Ok(ValuePath::Member(path)) => {
+		let walk = match self.resolve_value_path(segments) {
+			ValuePath::Item(walk) => walk,
+			ValuePath::Member(path) => {
 				return self.build_member_value(path, expected, span);
 			}
-			Err(error) => return error,
 		};
 		let Some(key) = walk.target.loc() else {
 			return self.body.push(ExprKind::Error, TypeIndex::ERROR, span);
@@ -1715,7 +1722,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 
 	/// Resolves a value path: an item the namespace walk reaches, or a member
 	/// of the type the segments before the last name (`Ordering::of`,
-	/// `Self::f`, `T::f`, `W::<u8>::new`). Multi-segment paths never look up
+	/// `Self::f`, `T::f`, `W::<T = u8>::new`). Multi-segment paths never look up
 	/// local variables: `::` distinguishes path access from member access, and
 	/// a local can never be a module or type. A path starting at a type
 	/// parameter or `Self` names a type from its first segment; any other walks
@@ -1724,8 +1731,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 	fn resolve_value_path<'s>(
 		&mut self,
 		segments: &'s [ast::PathSegment],
-		span: TextSpan,
-	) -> Result<ValuePath<'s>, ExprIdx> {
+	) -> ValuePath<'s> {
 		let (member, prefix) = segments.split_last().unwrap();
 		let first = segments[0].ident.inner;
 		if !prefix.is_empty()
@@ -1743,7 +1749,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 				prefix,
 				&mut InferPolicy::Allow(&mut self.infer),
 			);
-			return Ok(ValuePath::Member(MemberPath::new(receiver, member)));
+			return ValuePath::Member(MemberPath::new(receiver, member));
 		}
 		let walk = PathResolver::new(
 			&mut self.sema.diagnostics,
@@ -1754,10 +1760,10 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		)
 		.walk_path(self.scope.file_id, self.scope.namespace, segments);
 		let Some(key) = walk.target.loc() else {
-			return Ok(ValuePath::Item(walk));
+			return ValuePath::Item(walk);
 		};
 		if walk.is_complete(segments) {
-			return Ok(ValuePath::Item(walk));
+			return ValuePath::Item(walk);
 		}
 		let stop = walk.stopped_at as usize;
 		let stopped = &segments[stop];
@@ -1766,44 +1772,6 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			self.scope.namespace,
 			&segments[..=stop],
 		);
-		// A generic struct named without its arguments leaves them to the
-		// call to learn, as its construction does (`Layout::of::<T>()`).
-		if stopped.type_args.is_empty()
-			&& let DeclKind::Struct(struct_index) =
-				key.symbol_kind(&self.sema.decls)
-		{
-			let params =
-				self.sema.structs[usize::from(struct_index)].generic_params;
-			let own = self
-				.sema
-				.generic_frames
-				.own_frame(params, GenericFrameOwner::Struct(struct_index));
-			let count = self.sema.generic_frames.params(own).len();
-			if count > 0 {
-				if stop + 1 != prefix.len() {
-					return Err(self.unsupported(
-						span,
-						"a path past a generic type without its type arguments",
-					));
-				}
-				let pkg_args = self.sema.compose_package_args(
-					&instances,
-					self.sema.decls.package_id(key),
-				);
-				let slots: SmallVec<[Option<TypeIndex>; INLINE_GENERIC_ARGS]> =
-					(pkg_args.iter())
-						.map(|&arg| Some(arg))
-						.chain(std::iter::repeat_n(None, count))
-						.collect();
-				let args: Vec<TypeIndex> =
-					self.fill_infer_vars(params, stopped.ident.span, &slots);
-				let receiver =
-					self.sema.types.intern_struct(struct_index, &args);
-				return Ok(ValuePath::Member(MemberPath::new(
-					receiver, member,
-				)));
-			}
-		}
 		let head = self.builder.resolve_named_type(
 			self.sema,
 			&mut self.obligations.types,
@@ -1812,6 +1780,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			&instances,
 			stopped,
 			&mut InferPolicy::Allow(&mut self.infer),
+			OmittedTypeArgs::Inferred,
 		);
 		let receiver = self.builder.resolve_type_member_path(
 			self.sema,
@@ -1821,7 +1790,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			&prefix[stop + 1..],
 			&mut InferPolicy::Allow(&mut self.infer),
 		);
-		Ok(ValuePath::Member(MemberPath::new(receiver, member)))
+		ValuePath::Member(MemberPath::new(receiver, member))
 	}
 
 	/// The local `name` refers to from the current scope: declared in it or in
@@ -1880,7 +1849,15 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 	) -> ExprIdx {
 		let ast = self.ast();
 		let callee_span = ast.expr_span(callee);
+		let single;
 		let segments = match ast.expr(callee) {
+			ast::Expression::Ident(name) => {
+				single = [ast::PathSegment::new(Spanned {
+					inner: name,
+					span: callee_span,
+				})];
+				&single[..]
+			}
 			ast::Expression::Path(segments) => ast.list(segments),
 			kind @ (ast::Expression::QualifiedPath { .. }
 			| ast::Expression::Grouped { .. }) => {
@@ -1935,9 +1912,9 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			self.build_unchecked_arguments(arguments);
 			return self.body.push(ExprKind::Error, TypeIndex::ERROR, span);
 		}
-		let walk = match self.resolve_value_path(segments, span) {
-			Ok(ValuePath::Item(walk)) => walk,
-			Ok(ValuePath::Member(path)) => {
+		let walk = match self.resolve_value_path(segments) {
+			ValuePath::Item(walk) => walk,
+			ValuePath::Member(path) => {
 				return self.build_member_call(
 					path,
 					callee_span,
@@ -1945,10 +1922,6 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 					expected,
 					span,
 				);
-			}
-			Err(error) => {
-				self.build_unchecked_arguments(arguments);
-				return error;
 			}
 		};
 		let Some(key) = walk.target.loc() else {
@@ -1987,6 +1960,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 				&instances,
 				segment,
 				&mut InferPolicy::Allow(&mut self.infer),
+				OmittedTypeArgs::Inferred,
 			);
 			if let Some(expr) = self.try_build_type_construction(
 				ty, segment, arguments, expected, span,
@@ -2059,7 +2033,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			struct_index,
 			type_args,
 			segment.ident.span,
-			segment.type_args,
+			Some(segment),
 			arguments,
 			expected,
 			span,
@@ -2107,7 +2081,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 					struct_index,
 					type_args,
 					segment.ident.span,
-					ast::List::EMPTY,
+					None,
 					arguments,
 					expected,
 					span,
@@ -2158,7 +2132,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		struct_index: StructIdx,
 		type_args: SmallVec<[Option<TypeIndex>; INLINE_GENERIC_ARGS]>,
 		name_span: TextSpan,
-		written_type_args: ast::List<ast::GenericArgument>,
+		segment: Option<&ast::PathSegment>,
 		arguments: Arguments<'_>,
 		expected: Option<TypeIndex>,
 		span: TextSpan,
@@ -2206,13 +2180,8 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			*arg = self.infer.resolve(&mut self.sema.types, *arg);
 		}
 		self.expect_arguments(&type_args, &mut given);
-		let args = self.use_args(
-			&target,
-			name_span,
-			written_type_args,
-			&type_args,
-			&given,
-		);
+		let args =
+			self.use_args(&target, name_span, segment, &type_args, &given);
 		let pkg_frame = self.sema.generic_frames.package_frame(
 			self.sema.structs[usize::from(struct_index)].generic_params,
 		);
@@ -2300,8 +2269,10 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 
 	/// Writes the type arguments written on `segment` for the parameters of
 	/// `params_frame` into their slots of `type_args`, the flat list of its
-	/// chain. A written `_` is an `InferVar`; a wrong count makes every slot
-	/// of the frame `ERROR`.
+	/// chain, checked against their parameters' kinds; their bounds are the
+	/// call's to prove. A written `_` is an `InferVar`, and a parameter left
+	/// out keeps its empty slot, for the call to infer. Arguments that bind
+	/// no parameters make every slot of the frame `ERROR`.
 	fn write_type_args(
 		&mut self,
 		segment: &ast::PathSegment,
@@ -2309,72 +2280,100 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		owner: GenericFrameOwner,
 		type_args: &mut [Option<TypeIndex>],
 	) {
-		if segment.type_args.is_empty() {
+		if segment.type_args.is_none() {
 			return;
 		}
 		let start = self.sema.generic_frames.parent_count(params_frame);
 		let len = self.sema.generic_frames.params(params_frame).len();
 		let slots = &mut type_args[start..start + len];
-		// Every written argument is resolved, extra ones too, for their own
-		// diagnostics.
-		let mut written = SmallVec::<[TypeIndex; 4]>::new();
-		for &arg in self.ast().list(segment.type_args) {
-			written.push(self.builder.resolve_type_argument(
-				self.sema,
-				&mut self.obligations.types,
-				self.scope,
-				arg,
-				&mut InferPolicy::Allow(&mut self.infer),
-			));
-		}
-		if !self.sema.check_type_arg_count(
-			self.builder.strings,
+		let Some(bound) = self.builder.bind_written_type_args(
+			self.sema,
+			&mut self.obligations.types,
 			self.scope,
-			self.builder.asts,
 			segment,
 			params_frame,
 			owner,
-		) {
+			&mut InferPolicy::Allow(&mut self.infer),
+			OmittedTypeArgs::Inferred,
+		) else {
 			slots.fill(Some(TypeIndex::ERROR));
 			return;
+		};
+		// Each argument is a type written in its own right, as a local's
+		// is, not part of one that is checked whole.
+		for (&written, &ty) in bound.written.iter().zip(&bound.types) {
+			if let (Some(written), Some(ty)) = (written, ty)
+				&& ty != TypeIndex::ERROR
+			{
+				let site = SourceSpan::new(
+					self.scope.file_id,
+					self.ast().generic_argument_span(written),
+				);
+				self.obligations.types.push(TypeObligation::WellFormed {
+					frame: self.scope.generic_frame,
+					ty,
+					reference: site,
+				});
+			}
 		}
+		let mut args: SmallVec<[TypeIndex; 4]> = (bound.types.iter())
+			.map(|ty| ty.unwrap_or(TypeIndex::ERROR))
+			.collect();
 		self.sema.check_argument_kinds(
 			self.builder.strings,
 			&mut self.obligations.types,
 			self.scope,
 			self.builder.asts,
-			segment,
 			params_frame,
-			&mut written,
+			&bound.written,
+			&mut args,
 		);
-		for (slot, ty) in slots.iter_mut().zip(written) {
-			*slot = Some(ty);
+		for ((slot, ty), written) in
+			slots.iter_mut().zip(args).zip(&bound.types)
+		{
+			if written.is_some() {
+				*slot = Some(ty);
+			}
 		}
 	}
 
 	/// The flat `type_args` of a use of `target` through `segment`, each
-	/// with where it is given: the argument written on `segment`, else the
+	/// with where it is given: the argument written on `segment` for it, as
+	/// `bind_type_args` pairs them, else the
 	/// value given for a parameter declared as that type parameter (a
 	/// receiver for `Self`), else the name.
 	fn use_args(
 		&mut self,
 		target: &CallTarget,
 		name_span: TextSpan,
-		written_type_args: ast::List<ast::GenericArgument>,
+		segment: Option<&ast::PathSegment>,
 		type_args: &[TypeIndex],
 		given: &[GivenArgument],
 	) -> GenericArgs {
 		let frame = target.generic_frame();
-		let written_from = (frame != GenericFrameIdx::ROOT
-			&& self.sema.generic_frames.owner(frame) == target.kind.owner())
-		.then(|| self.sema.generic_frames.parent_count(frame));
+		let ast = self.ast();
+		// Only the target's own parameters are written on its name.
+		let written = segment
+			.filter(|_| {
+				frame != GenericFrameIdx::ROOT
+					&& self.sema.generic_frames.owner(frame)
+						== target.kind.owner()
+			})
+			.and_then(|segment| {
+				bound_type_args(
+					ast,
+					ast.segment_type_args(segment),
+					self.sema.generic_frames.params(frame),
+				)
+			})
+			.unwrap_or_default();
+		let written_from = self.sema.generic_frames.parent_count(frame);
 		let identity = self.sema.generic_frames.identity_args(frame);
 		let body = &self.body;
-		let ast = self.ast();
 		let span_of = |slot: usize| {
-			if let Some(&written) = written_from
-				.and_then(|start| slot.checked_sub(start))
-				.and_then(|at| ast.list(written_type_args).get(at))
+			if let Some(&Some(written)) = slot
+				.checked_sub(written_from)
+				.and_then(|at| written.get(at))
 			{
 				return ast.generic_argument_span(written);
 			}
@@ -2456,7 +2455,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 				ImplKind::Trait(index) => Reference::TraitImplSelf(index),
 			},
 		);
-		if !segment.type_args.is_empty() {
+		if segment.type_args.is_some() {
 			self.builder.resolve_rejected_type_args(
 				self.sema,
 				&mut self.obligations.types,
@@ -4917,7 +4916,7 @@ mod tests {
 			r"func f() -> u32 { '\q' }",
 			r"const C: Char = '\q';",
 			r"func f(c: Char) { match (c) { '\q' => (), _ => () } }",
-			r"func letter<const C: Char>() {} func f() { letter::<'\q'>(); }",
+			r"func letter<const C: Char>() {} func f() { letter::<C = '\q'>(); }",
 		] {
 			let case = TestCase::new(source);
 			case.diagnostics()
@@ -6064,10 +6063,10 @@ mod tests {
 				func zero<T: StackValue + Number>() -> T { loop {} }
 				func from_argument(a: u16) -> u16 { id(a) }
 				func from_expected() -> u8 { id(1) }
-				func from_turbofish() { local x = zero::<i64>(); }
+				func from_turbofish() { local x = zero::<T = i64>(); }
 				func from_result() -> u32 { zero() }
 				func nothing() { _ = zero(); }
-				func unsatisfied() { local x = zero::<Bool>(); }
+				func unsatisfied() { local x = zero::<T = Bool>(); }
 			"});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::TypeAnnotationRequired,
@@ -6083,7 +6082,7 @@ mod tests {
 	fn a_function_is_a_value_of_its_own_type() {
 		let case = TestCase::new(indoc! {"
 				func id<T: StackValue>(x: T) -> T { x }
-				func f() { local g = id::<u8>; local h = id; }
+				func f() { local g = id::<T = u8>; local h = id; }
 			"});
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::TypeAnnotationRequired]);
@@ -6095,7 +6094,7 @@ mod tests {
 		let case = TestCase::new(indoc! {"
 				func id<T: StackValue>(x: T) -> T { x }
 				func pair(a: u8, b: u16) {}
-				func positional() -> u8 { local g = id::<u8>; g(1) }
+				func positional() -> u8 { local g = id::<T = u8>; g(1) }
 				func named() { local g = pair; g{ b: 2, a: 1 }; }
 				func shadowed(id: pair) { id(1, 2); }
 				func counted() { local g = pair; g(1); }
@@ -6718,10 +6717,10 @@ mod tests {
 				func length<const N: u32>(b: Buffer<N>) -> u32 { N }
 				const BIG: u32 = 300;
 				func calls() {
-					_ = scaled::<4>(1);
-					_ = scaled::<BIG>(1);
-					_ = flag::<True>();
-					_ = letter::<'a'>();
+					_ = scaled::<N = 4>(1);
+					_ = scaled::<N = BIG>(1);
+					_ = flag::<F = True>();
+					_ = letter::<C = 'a'>();
 				}
 			"#});
 		case.diagnostics().assert_none();
@@ -6759,8 +6758,8 @@ mod tests {
 		let case = TestCase::new(indoc! {r#"
 				func constant<const N: u32>() {}
 				func ty<T>() {}
-				func bare<const N: u32>() { ty::<N>(); }
-				func calls() { constant::<u32>(); ty::<4>(); }
+				func bare<const N: u32>() { ty::<T = N>(); }
+				func calls() { constant::<N = u32>(); ty::<T = 4>(); }
 			"#});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::GenericArgumentKind,
@@ -6777,31 +6776,31 @@ mod tests {
 	fn a_constant_argument_is_representable_as_its_parameter() {
 		for (source, code) in [
 			(
-				"func f<const N: u8>() {} func g() { f::<256>(); }",
+				"func f<const N: u8>() {} func g() { f::<N = 256>(); }",
 				DiagnosticCode::ConstantOutOfRange,
 			),
 			(
-				"func f<const N: u8>() {} func g() { f::<-1>(); }",
+				"func f<const N: u8>() {} func g() { f::<N = -1>(); }",
 				DiagnosticCode::ConstantOutOfRange,
 			),
 			(
-				"func f<const N: i8>() {} func g() { f::<-129>(); }",
+				"func f<const N: i8>() {} func g() { f::<N = -129>(); }",
 				DiagnosticCode::ConstantOutOfRange,
 			),
 			(
-				"func f<const N: u8>() {} func g() { f::<1.5>(); }",
+				"func f<const N: u8>() {} func g() { f::<N = 1.5>(); }",
 				DiagnosticCode::TypeMistmatch,
 			),
 			(
-				"func f<const N: Bool>() {} func g() { f::<1>(); }",
+				"func f<const N: Bool>() {} func g() { f::<N = 1>(); }",
 				DiagnosticCode::TypeMistmatch,
 			),
 			(
-				"const W: u32 = 1; func f<const N: u8>() {} func g() { f::<W>(); }",
+				"const W: u32 = 1; func f<const N: u8>() {} func g() { f::<N = W>(); }",
 				DiagnosticCode::TypeMistmatch,
 			),
 			(
-				"const W: const_int = 300; func f<const N: u8>() {} func g() { f::<W>(); }",
+				"const W: const_int = 300; func f<const N: u8>() {} func g() { f::<N = W>(); }",
 				DiagnosticCode::ConstantOutOfRange,
 			),
 		] {
@@ -6810,9 +6809,9 @@ mod tests {
 		let case = TestCase::new(indoc! {r#"
 				const W: const_int = 200;
 				func f<const N: u8>() {}
-				func g() { f::<255>(); f::<'a'>(); f::<W>(); }
+				func g() { f::<N = 255>(); f::<N = 'a'>(); f::<N = W>(); }
 				func h<const N: i8>() {}
-				func k() { h::<-128>(); }
+				func k() { h::<N = -128>(); }
 			"#});
 		case.diagnostics().assert_none();
 	}
@@ -6876,11 +6875,11 @@ mod tests {
 	fn representability_is_proved_at_a_call() {
 		let case = TestCase::new(indoc! {r#"
 				func f<A: Array::{ const LEN: u8 }>() {}
-				func representable() { f::<[u16; 255]>() }
-				func overflows() { f::<[u16; 256]>() }
-				func implied<B: Array::{ const LEN: u8 }>() { f::<B>() }
-				func wider<B: Array::{ const LEN: u16 }>() { f::<B>() }
-				func unstated<B: Array>() { f::<B>() }
+				func representable() { f::<A = [u16; 255]>() }
+				func overflows() { f::<A = [u16; 256]>() }
+				func implied<B: Array::{ const LEN: u8 }>() { f::<A = B>() }
+				func wider<B: Array::{ const LEN: u16 }>() { f::<A = B>() }
+				func unstated<B: Array>() { f::<A = B>() }
 			"#});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::UnrepresentableConstant,
@@ -7004,8 +7003,8 @@ mod tests {
 				) {}
 				#[memory_limits{ min_pages: 1 }]
 				memory heap: u32;
-				func small() -> u8 { narrow::<u8>() }
-				func too_wide() -> u8 { narrow::<Block>() }
+				func small() -> u8 { narrow::<T = u8>() }
+				func too_wide() -> u8 { narrow::<T = Block>() }
 			"#});
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::UnrepresentableConstant]);
@@ -7065,7 +7064,7 @@ mod tests {
 				func empty_literal<T: Empty>() -> T { 1.5 }
 				func empty_size<T: Empty>() -> u8 { T::SIZE }
 				func open<T: StackValue>() -> T { 0 }
-				func call() -> u8 { disjoint_size::<u8>() }
+				func call() -> u8 { disjoint_size::<T = u8>() }
 			"#});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::TypeMistmatch,
@@ -7111,7 +7110,7 @@ mod tests {
 					func f<Self: Show, T: StackValue>(self: Self, t: T) { self.show() }
 					func g<Self: Show>(self: Self) { self.show() }
 				}
-				func call<X: StackValue + Tr + Show>(x: X) { x.f::<u8>(1); x.g() }
+				func call<X: StackValue + Tr + Show>(x: X) { x.f::<T = u8>(1); x.g() }
 			"#});
 		case.diagnostics().assert_none();
 	}
@@ -7152,7 +7151,7 @@ mod tests {
 			func h<T: Show>() {}
 			func calls(first: A, second: A, third: A) {
 				g(first, second);
-				h::<A>();
+				h::<T = A>();
 				third.f()
 			}
 		"#};
@@ -7555,11 +7554,11 @@ mod tests {
 				func length(p: heap::&[u8; 5000000000]) {}
 				func named_length(p: heap::&[u8; HUGE]) {}
 				func param<const N: u8>() {}
-				func argument() { param::<300>(); }
-				func named_argument() { param::<BIG>(); }
+				func argument() { param::<N = 300>(); }
+				func named_argument() { param::<N = BIG>(); }
 				func pattern(x: u8) { match (x) { 300 => {}, _ => {} } }
 				func flag<const F: Bool>() {}
-				func no_literal() { flag::<1>(); }
+				func no_literal() { flag::<F = 1>(); }
 			"#});
 		let codes = case.diagnostics().codes();
 		let out_of_range = DiagnosticCode::ConstantOutOfRange.code();
@@ -7609,11 +7608,11 @@ mod tests {
 				func flag<const B: Bool>() {}
 				func byte<const N: u8>() {}
 				func arguments() {
-					flag::<1>();
-					flag::<'a'>();
-					byte::<1.5>();
-					byte::<W>();
-					byte::<"hi">();
+					flag::<B = 1>();
+					flag::<B = 'a'>();
+					byte::<N = 1.5>();
+					byte::<N = W>();
+					byte::<N = "hi">();
 				}
 			"#});
 		let labels: Vec<_> = case
@@ -7879,9 +7878,9 @@ mod tests {
 				func of_impl(a: heap::&[u8; P::SIZE]) { local b: heap::&[u8; 3] = a; }
 				func inherent(a: heap::&[u8; P::OWN]) { local b: heap::&[u8; 2] = a; }
 				func of_array(a: heap::&[u8; A::LEN]) { local b: heap::&[u8; 4] = a; }
-				func caller(a: heap::&[u8; 3]) { of_param::<P>(a); }
+				func caller(a: heap::&[u8; 3]) { of_param::<T = P>(a); }
 				func of_array_len<T: Array::{ const LEN: u32 }>(a: heap::&[u8; T::LEN]) {}
-				func call(x: heap::&[u8; 3]) { of_array_len::<[u16; 3]>(x); }
+				func call(x: heap::&[u8; 3]) { of_array_len::<T = [u16; 3]>(x); }
 				func abstract<M: Memory, T: Array::{ const LEN: u32 }>(a: M::&[u8; T::LEN]) {}
 				trait Takes: StackValue { const K: u32; func f(self: Self, a: heap::&[u8; Self::K]); }
 				impl P: Takes { const K: u32 = 1; func f(self: Self, a: heap::&[u8; 1]) {} }
@@ -7909,7 +7908,7 @@ mod tests {
 				func unbound<T>(a: heap::&[u8; T::SIZE]) {}
 				func no_such(a: heap::&[u8; P::NOPE]) {}
 				func wide<T: Wide>(a: heap::&[u8; T::N]) {}
-				func wrong(a: heap::&[u8; 2]) { of_param::<P>(a); }
+				func wrong(a: heap::&[u8; 2]) { of_param::<T = P>(a); }
 			"#});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::NotATraitMember,
@@ -8330,10 +8329,10 @@ mod tests {
 				struct P();
 				impl P: Make { func make() -> Self { P() } }
 				func inherent() -> E { E::pick(True) }
-				func generic_impl(w: W<u8>) -> u8 { W::<u8>::get(w) }
-				func constructed() -> W<u16> { W::<u16>::new(1) }
+				func generic_impl(w: W<u8>) -> u8 { W::<T = u8>::get(w) }
+				func constructed() -> W<u16> { W::<T = u16>::new(1) }
 				func trait_impl() -> P { P::make() }
-				func value() { local f = W::<u8>::new; }
+				func value() { local f = W::<T = u8>::new; }
 			"});
 		case.diagnostics().assert_none();
 		assert_eq!(case.shape("inherent"), "(block => (call pick<Bool> True))");
@@ -8695,9 +8694,9 @@ mod tests {
 					func send(self: Self) -> i32 { 1 }
 					const LIMIT: i32 = 4;
 				}
-				func open(c: Conn<Open>) -> i32 { c.send() + Conn::<Open>::LIMIT }
+				func open(c: Conn<Open>) -> i32 { c.send() + Conn::<S = Open>::LIMIT }
 				func method(c: Conn<Closed>) -> i32 { c.send() }
-				func constant() -> i32 { Conn::<Closed>::LIMIT }
+				func constant() -> i32 { Conn::<S = Closed>::LIMIT }
 			"});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::TraitBoundViolation,
@@ -8722,7 +8721,7 @@ mod tests {
 				impl M<u32> { pub func only() -> M<u32> { loop {} } }
 				func from_argument(a: u8) -> W<u8> { W::new(a) }
 				func from_expected() -> W<u16> { W::empty() }
-				func with_own(a: u8) -> W<Bool> { W::of::<u8>() }
+				func with_own(a: u8) -> W<Bool> { W::of::<U = u8>() }
 				func picked() -> M<u32> { M::only() }
 				func uninferred() { W::empty(); }
 				func other_impl() -> M<u8> { M::only() }
@@ -8759,7 +8758,7 @@ mod tests {
 				func by_pointer(n: u32) -> heap::&u8 { make(n).peek() }
 				func nothing_expected(n: u32) { P::at(n).get(); }
 				func written_wins(n: u32) -> heap::*u8 {
-					P::<heap, u16>::at(n).get()
+					P::<M = heap, T = u16>::at(n).get()
 				}
 			"});
 		case.diagnostics().assert_codes(&[
@@ -8791,35 +8790,59 @@ mod tests {
 			.assert_codes(&[DiagnosticCode::TraitBoundViolation]);
 	}
 
+	/// A call's type arguments are types written in their own right, not
+	/// part of one checked whole, so each is normalized on its own: one
+	/// deeper than the solver's budget is reported where it is written, and
+	/// a constant's cycle once, as anywhere else.
 	#[test]
-	fn a_wrong_type_argument_count_makes_that_frame_an_error() {
+	fn a_call_checks_each_type_argument_it_writes() {
+		let deep = format!("{}Leaf{}", "Wrap<".repeat(140), ">".repeat(140));
+		let case = TestCase::new(&format!(
+			"trait Project {{ type Out; }}
+			struct Wrap<T>();
+			impl<T: Project> Wrap<T>: Project {{ type Out = T::Out; }}
+			struct Leaf();
+			impl Leaf: Project {{ type Out = i32; }}
+			func g<T>() {{}}
+			func f() {{ g::<T = <{deep} as Project>::Out>(); }}"
+		));
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::TypeNormalizationOverflow]);
+
+		// A constant is checked as one in a type is: its value's verdict is
+		// its own, reported once, at the constant.
+		let case = TestCase::new(indoc! {"
+				const A: u32 = B;
+				const B: u32 = A;
+				func g<const N: u32>() {}
+				func f() { g::<N = A>(); }
+			"});
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::CyclicConstant]);
+	}
+
+	/// An expression names the type arguments it writes, so none can be
+	/// too many or too few: a name no parameter has is reported, and what
+	/// is left out is inferred, as everywhere else in an expression.
+	#[test]
+	fn an_unknown_type_argument_name_leaves_the_frame_to_inference() {
 		let case = TestCase::new(indoc! {"
 				func id<T: StackValue>(x: T) -> T { x }
-				func pair<A: StackValue, B: StackValue>(a: A, b: B) {}
 				func plain() {}
 				struct W<T>(x: T);
 				impl<T: StackValue> W<T> { func get(self: Self) -> T { local W(x) = self; x } }
-				func too_many() { _ = id::<u8, u16>(1); }
-				func too_few() { pair::<u8>(1, 2); }
-				func own_none() { plain::<u8>(); }
-				func method(w: W<u8>) -> u8 { w.get::<u8>() }
-				func construction() { _ = W::<u8, u16>(1); }
+				func unknown(a: u8) { _ = id::<U = u16>(a); }
+				func own_none() { plain::<T = u8>(); }
+				func method(w: W<u8>) -> u8 { w.get::<T = u8>() }
+				func construction(a: u8) { _ = W::<U = u16>(a); }
 			"});
 		case.diagnostics().assert_codes(&[
-			DiagnosticCode::TypeArgumentCountMismatch,
-			DiagnosticCode::TypeArgumentCountMismatch,
-			DiagnosticCode::TypeArgumentCountMismatch,
-			DiagnosticCode::TypeArgumentCountMismatch,
-			DiagnosticCode::TypeArgumentCountMismatch,
+			DiagnosticCode::UnknownParameterName,
+			DiagnosticCode::UnknownParameterName,
+			DiagnosticCode::UnknownParameterName,
+			DiagnosticCode::UnknownParameterName,
 		]);
-		assert_eq!(
-			case.shape("too_many"),
-			"(block (drop (call id<{unknown}> 1)))"
-		);
-		assert_eq!(
-			case.shape("too_few"),
-			"(block (call pair<{unknown}, {unknown}> 1 2))"
-		);
+		assert_eq!(case.shape("unknown"), "(block (drop (call id<u8> a#0)))");
 		assert_eq!(case.shape("own_none"), "(block (call plain))");
 		// The impl's argument, known from the receiver, is kept.
 		assert_eq!(case.shape("method"), "(block => (call get<u8> w#0))");
@@ -8831,8 +8854,8 @@ mod tests {
 				trait Small {}
 				impl u8: Small {}
 				func take<T: StackValue + Small>(x: T) {}
-				func holds(a: u8) { local g = take::<u8>; g(a); }
-				func violated() { local g = take::<Bool>; g(True); }
+				func holds(a: u8) { local g = take::<T = u8>; g(a); }
+				func violated() { local g = take::<T = Bool>; g(True); }
 			"});
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::TraitBoundViolation]);
@@ -8904,6 +8927,51 @@ mod tests {
 			.assert_error_saying("`Self` names no struct here");
 	}
 
+	/// Named type arguments bind by name, in any order. In a type every
+	/// parameter is written, `A` alone standing for `A = A`; in an
+	/// expression one left out is inferred.
+	#[test]
+	fn named_type_arguments_bind_by_name() {
+		let case = TestCase::new(indoc! {"
+				struct Pair<A, B>(a: A, b: B);
+				type Same<A> = Pair::<B = A, A>;
+				func first(p: Pair::<B = u8, A = u32>) -> u32 { p.a }
+				func same(p: Same<u32>) -> u32 { p.b }
+				func pick<T: StackValue, U>(x: T) -> T { x }
+				func inferred() -> u32 { pick::<U = u8>(1: u32) }
+				func written() -> u32 { pick::<U = u8, T = u32>(1) }
+			"});
+		case.diagnostics().assert_none();
+	}
+
+	/// A named list's names are checked against the parameters: one no
+	/// parameter has, one given twice, and, in a type, one left out. In an
+	/// expression one left out is inferred, and here cannot be.
+	#[test]
+	fn named_type_arguments_are_checked_against_the_parameters() {
+		let case = TestCase::new(indoc! {"
+				struct Pair<A, B>(a: A, b: B);
+				type Unknown = Pair::<A = u8, B = u8, C = u8>;
+				type Twice = Pair::<A = u8, B = u8, A = u16>;
+				type Missing = Pair::<A = u8>;
+				func pick<T: StackValue, U>(x: T) -> T { x }
+				func left_out() -> u32 { pick::<T = u32>(1) }
+			"});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::UnknownParameterName,
+			DiagnosticCode::DuplicateNamedArgument,
+			DiagnosticCode::MissingArguments,
+			DiagnosticCode::TypeAnnotationRequired,
+		]);
+		case.diagnostics().assert_error_saying(
+			"struct `Pair` has no generic parameter named `C`",
+		);
+		case.diagnostics()
+			.assert_error_saying("type argument `A` given more than once");
+		case.diagnostics()
+			.assert_error_saying("missing type argument `B` for struct `Pair`");
+	}
+
 	/// Type arguments on a name that takes none are still resolved, wherever
 	/// the name is read, so what is wrong inside them is reported before
 	/// they are.
@@ -8933,7 +9001,7 @@ mod tests {
 				struct W<T>(x: T);
 				impl<T> W<T> { const ID: u32 = 1; }
 				func inherent() -> u8 { P::ORIGIN }
-				func generic_inherent() -> u32 { W::<u8>::ID }
+				func generic_inherent() -> u32 { W::<T = u8>::ID }
 				func trait_impl() -> u32 { P::SIZE }
 				func inherited() -> u32 { P::ALIGN }
 				func abstract_receiver<T: Sized>() -> u32 { T::SIZE }
@@ -8975,7 +9043,7 @@ mod tests {
 				impl u8: Twice { func twice(self: Self) -> Self { self } }
 				func inherent(w: W<u8>) -> u8 { w.get() }
 				func own_args(w: W<u8>) -> W<Bool> { w.map(True) }
-				func turbofish(w: W<u8>) -> W<u16> { w.map::<u16>(1) }
+				func turbofish(w: W<u8>) -> W<u16> { w.map::<U = u16>(1) }
 				func trait_impl(a: u8) -> u8 { a.twice() }
 				func abstract_receiver<T: StackValue + Twice>(t: T) -> T { t.twice() }
 				func pointer(p: heap::*W<u8>) -> u8 { p.by_pointer() }
@@ -10620,7 +10688,7 @@ mod tests {
 				struct Bytes(); impl Bytes: Container { type Item = u8; }
 				struct Words(); impl Words: Container { type Item = u16; }
 				func same<A: Container, B: Container::{ Item = A::Item }>() {}
-				func pair() { same::<Bytes, Words>(); }
+				func pair() { same::<A = Bytes, B = Words>(); }
 				func widen(x: u32) -> u64 { transmute(x) }
 			"});
 		let diagnostics = case.diagnostics();
@@ -10735,10 +10803,10 @@ mod tests {
 					local p = id(s);
 					local n = len(s);
 					local b: Box<[u8]> = Box(b.p);
-					of_array::<[u8; 2]>();
-					of_array::<[u8]>();
-					value::<[u8]>();
-					local z = Layout::<heap>::of::<[u8]>();
+					of_array::<A = [u8; 2]>();
+					of_array::<A = [u8]>();
+					value::<T = [u8]>();
+					local z = Layout::<Mem = heap>::of::<T = [u8]>();
 				}
 			"});
 		case.diagnostics().assert_codes(&[
@@ -11402,22 +11470,22 @@ mod tests {
 			struct WithRef(f: funcref);
 			func need<T: Sized>() {}
 			func ok<M: Memory, T, S: Sized>() {
-				need::<u32>();
-				need::<()>();
-				need::<Color>();
-				need::<Pair>();
-				need::<(u8, u64)>();
-				need::<[u16; 4]>();
-				need::<heap::&[u8]>();
-				need::<M::*T>();
-				need::<S>();
+				need::<T = u32>();
+				need::<T = ()>();
+				need::<T = Color>();
+				need::<T = Pair>();
+				need::<T = (u8, u64)>();
+				need::<T = [u16; 4]>();
+				need::<T = heap::&[u8]>();
+				need::<T = M::*T>();
+				need::<T = S>();
 			}
 			func bad<T>() {
-				need::<[u8]>();
-				need::<funcref>();
-				need::<func(u32) -> u32>();
-				need::<UnsizedSlice>();
-				need::<WithRef>();
+				need::<T = [u8]>();
+				need::<T = funcref>();
+				need::<T = func(u32) -> u32>();
+				need::<T = UnsizedSlice>();
+				need::<T = WithRef>();
 				need::<T>();
 			}
 		"});
@@ -11438,10 +11506,10 @@ mod tests {
 			memory heap64: u64;
 			const BIG: const_int = 1 << 33;
 			func ok() -> Layout<heap64> {
-				Layout::<heap64>::of::<[u8; BIG]>()
+				Layout::<Mem = heap64>::of::<T = [u8; BIG]>()
 			}
 			func too_big() -> Layout<heap32> {
-				Layout::<heap32>::of::<[u8; BIG]>()
+				Layout::<Mem = heap32>::of::<T = [u8; BIG]>()
 			}
 		"});
 		case.diagnostics()
@@ -11634,17 +11702,17 @@ mod tests {
 			impl S {
 				pub const LEN: u32 = 8;
 				pub type FlagTy = Bool;
-				pub func self_len() -> u32 { take::<Self::LEN>() }
+				pub func self_len() -> u32 { take::<N = Self::LEN>() }
 			}
 			impl S: HasLen { const LEN: u32 = 16; }
 			struct Buf<const N: u32>(data: heap::&[u8; N]);
 			func take<const N: u32>() -> u32 { N }
 			func flag<const F: Bool>() -> Bool { F }
 			func from_trait<T: HasLen>() -> u32 {
-				take::<T::LEN>() + take::<<T as HasLen>::LEN>()
+				take::<N = T::LEN>() + take::<N = <T as HasLen>::LEN>()
 			}
 			func sized_len<T: Sized::{ const SIZE: u32 }>() -> u32 {
-				take::<<T as Sized>::SIZE>()
+				take::<N = <T as Sized>::SIZE>()
 			}
 			func arrays(
 				c: Buf<SIZE>,
@@ -11653,14 +11721,14 @@ mod tests {
 				f: Buf<<S>::LEN>,
 			) -> u32 {
 				let_use(c, d, e, f);
-				_ = flag::<True>();
-				_ = flag::<Bool::True>();
-				_ = flag::<Flag::True>();
-				_ = flag::<S::FlagTy::False>();
-				from_trait::<S>()
+				_ = flag::<F = True>();
+				_ = flag::<F = Bool::True>();
+				_ = flag::<F = Flag::True>();
+				_ = flag::<F = S::FlagTy::False>();
+				from_trait::<T = S>()
 					+ S::self_len()
-					+ sized_len::<u32>()
-					+ take::<<u32 as Sized>::SIZE>()
+					+ sized_len::<T = u32>()
+					+ take::<N = <u32 as Sized>::SIZE>()
 			}
 			func let_use(
 				c: Buf<4>,
@@ -11675,7 +11743,7 @@ mod tests {
 		// passed to a `u32` constant parameter.
 		let bad = TestCase::new(indoc! {"
 			func take<const N: u32>() -> u32 { N }
-			func unguarded<T: Sized>() -> u32 { take::<<T as Sized>::SIZE>() }
+			func unguarded<T: Sized>() -> u32 { take::<N = <T as Sized>::SIZE>() }
 		"});
 		bad.diagnostics()
 			.assert_codes(&[DiagnosticCode::UnrepresentableConstant]);
@@ -11732,9 +11800,9 @@ mod tests {
 				local FP(a, b) = p;
 				local q = FP{ x: a, y: b };
 				local FP{ x, y } = q;
-				local r: Pair<i32, u8> = IntPair::<_>(x, 3);
-				local IntPair::<_>(m, n) = r;
-				local s = IntPair::<u8>(m, n);
+				local r: Pair<i32, u8> = IntPair(x, 3);
+				local IntPair(m, n) = r;
+				local s = IntPair::<T = u8>(m, n);
 				s.first + y
 			}
 
@@ -11743,8 +11811,8 @@ mod tests {
 				local Holder::P(a, b) = p;
 				local q = Outer::Next::Leaf(a, b);
 				local Outer::Next::Leaf(x, y) = q;
-				local d = Wrap::<i32>::Doubled(x, y);
-				local Wrap::<i32>::Doubled(u, v) = d;
+				local d = Wrap::<T = i32>::Doubled(x, y);
+				local Wrap::<T = i32>::Doubled(u, v) = d;
 				local FC(code1) = c;
 				local Holder::C(code2) = c;
 				u + v + code1 + code2
@@ -11814,7 +11882,7 @@ mod tests {
 
 			func inferred_receiver(p: Point) {
 				_ = Wrap::P(1);
-				_ = Wrap::<_>::P(1);
+				_ = Wrap::P(1);
 				local Wrap::P(_) = p;
 			}
 		"});
@@ -12059,7 +12127,7 @@ mod tests {
 			impl S: HasLen { const LEN: u32 = 4; }
 			impl S: Outer { type Inner = S; }
 			func take<T: Outer>(x: heap::&[u8; <T as Outer>::Inner::LEN]) {}
-			func call(x: heap::&[u8; 4]) { take::<S>(x); }
+			func call(x: heap::&[u8; 4]) { take::<T = S>(x); }
 		"});
 		chained.diagnostics().assert_none();
 
@@ -12111,8 +12179,8 @@ mod tests {
 
 			func demo<Box, const N: u32>() {
 				local f = plain;
-				_ = f::<i32>(1);
-				_ = Box::<i32>(2);
+				_ = f::<T = i32>(1);
+				_ = Box::<T = i32>(2);
 				local x: i32 = 5;
 				_ = x::<u32>;
 				_ = N::<u32>;
@@ -12190,7 +12258,7 @@ mod tests {
 			}
 
 			func projection_does_not_infer_base(n: u32) {
-				_ = RawPtr::<_, u8>::from_addr(n);
+				_ = RawPtr::<T = u8>::from_addr(n);
 			}
 		"});
 		case.diagnostics().assert_codes(&[
@@ -12245,20 +12313,20 @@ mod tests {
 			type Bounded<T: Marker> = Pair<T, T>;
 
 			func ok(p: Pair<i32, i32>) -> Pair<i32, i32> {
-				local Same::<_>(a, b) = p;
-				Same::<_>(a, b)
+				local Same(a, b) = p;
+				Same(a, b)
 			}
 
 			func bad_ctor() {
-				_ = Same::<_>(1: i32, 2: u32);
+				_ = Same(1: i32, 2: u32);
 			}
 
 			func bad_pat(p: Pair<i32, u32>) {
-				local Same::<_>(_, _) = p;
+				local Same(_, _) = p;
 			}
 
 			func bad_bound() {
-				_ = Bounded::<_>(Unit(), Unit());
+				_ = Bounded(Unit(), Unit());
 			}
 		"});
 		case.diagnostics().assert_codes(&[

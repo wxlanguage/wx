@@ -25,8 +25,8 @@ package "alloc" as alloc;
 memory heap: u32;
 
 func scratch(len: u32) -> heap::*[u8] {
-    local arena = alloc::BumpAllocator::<heap>::bootstrap(heap);
-    arena.allocate_slice_uninit::<u8>(len)
+    local arena = alloc::BumpAllocator::<Mem = heap>::bootstrap(heap);
+    arena.allocate_slice_uninit::<T = u8>(len)
 }
 
 func init(meta: myrmic::Metadata, arg_size: u32) -> myrmic::HandlerResult {

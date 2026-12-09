@@ -383,7 +383,7 @@ impl BodyBuilder<'_, '_> {
 		expected: Option<TypeIndex>,
 		member: &ast::PathSegment,
 	) -> (ExprKind, TypeIndex) {
-		if !member.type_args.is_empty() {
+		if member.type_args.is_some() {
 			self.builder.resolve_rejected_type_args(
 				self.sema,
 				&mut self.obligations.types,
@@ -931,7 +931,7 @@ impl BodyBuilder<'_, '_> {
 					self.infer.bind_to_error(&self.sema.types, receiver);
 					return None;
 				}
-				if !member.type_args.is_empty() {
+				if member.type_args.is_some() {
 					self.builder.resolve_rejected_type_args(
 						self.sema,
 						&mut self.obligations.types,

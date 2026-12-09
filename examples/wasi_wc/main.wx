@@ -22,16 +22,16 @@ func print(
     separator: heap::&[u8],
 ) {
     Fd::STDOUT
-        .write_all(scratch, fmt::decimal::<heap>(digits, value))
+        .write_all(scratch, fmt::decimal::<M = heap>(digits, value))
         .or_exit();
     Fd::STDOUT.write_all(scratch, separator).or_exit();
 }
 
 func main() {
-    local arena = alloc::BumpAllocator::<heap>::bootstrap(heap);
+    local arena = alloc::BumpAllocator::<Mem = heap>::bootstrap(heap);
     local scratch = wasi::IoScratch::new_in(arena);
-    local buffer = arena.allocate_slice_uninit::<u8>(4096);
-    local digits = arena.allocate_slice_uninit::<u8>(fmt::DECIMAL_LEN);
+    local buffer = arena.allocate_slice_uninit::<T = u8>(4096);
+    local digits = arena.allocate_slice_uninit::<T = u8>(fmt::DECIMAL_LEN);
     // `in_word`: whether the previous byte, in this chunk or an earlier one,
     // was in a word.
     local (lines, words, bytes) = loop (

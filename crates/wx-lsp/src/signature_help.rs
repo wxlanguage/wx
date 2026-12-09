@@ -60,11 +60,9 @@ pub(crate) fn signature_help(
 				}
 				ArgumentList::Named(named) => (
 					'}',
-					named.last().map(|arg| {
-						arg.value.map_or(arg.name.span.end, |value| {
-							ast.expr_span(value).end
-						})
-					}),
+					ast.list(named.values)
+						.last()
+						.map(|&value| ast.expr_span(value).end),
 				),
 			};
 			let closed = source[..usize::from(span.end)].ends_with(close)
@@ -91,6 +89,7 @@ pub(crate) fn signature_help(
 		unreachable!()
 	};
 	let name = match ast.expr(callee) {
+		Expression::Ident(name) => snapshot.strings.resolve(name)?.to_owned(),
 		Expression::Path(segments)
 		| Expression::QualifiedPath { segments, .. } => {
 			let name = ast.list(segments).last()?.ident.inner;
@@ -103,20 +102,18 @@ pub(crate) fn signature_help(
 		_ => ast.expr_span(callee).extract_str(source).trim().to_owned(),
 	};
 	let active = match ast.argument_list(arguments) {
-		ArgumentList::Named(arguments) => arguments
+		ArgumentList::Named(arguments) => ast
+			.list(arguments.labels)
 			.iter()
-			.find(|arg| {
-				arg.name.span.start <= offset
-					&& offset
-						<= arg.value.map_or(arg.name.span.end, |value| {
-							ast.expr_span(value).end
-						})
+			.zip(ast.list(arguments.values))
+			.find(|&(label, &value)| {
+				label.span.start <= offset && offset <= ast.expr_span(value).end
 			})
-			.and_then(|arg| {
+			.and_then(|(label, _)| {
 				signature
 					.parameters
 					.iter()
-					.position(|(name, _)| *name == Some(arg.name.inner))
+					.position(|(name, _)| *name == Some(label.inner))
 			}),
 		ArgumentList::Positional(arguments) => {
 			if signature.parameters.len() > 1 && signature.whole_argument {

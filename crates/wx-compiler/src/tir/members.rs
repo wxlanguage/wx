@@ -2096,7 +2096,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					);
 					return TypeIndex::ERROR;
 				}
-				if !segment.type_args.is_empty() {
+				if segment.type_args.is_some() {
 					self.resolve_rejected_type_args(
 						sema,
 						obligations,
@@ -2233,7 +2233,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				MemberKind::Constant(constant),
 				MemberMode::TypeOrConst | MemberMode::ConstOnly,
 			) => {
-				if !segment.type_args.is_empty() {
+				if segment.type_args.is_some() {
 					self.resolve_rejected_type_args(
 						sema,
 						obligations,
@@ -2287,7 +2287,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				TypeIndex::ERROR
 			}
 			(MemberKind::AssociatedType(assoc_type_index), _) => {
-				if !segment.type_args.is_empty() {
+				if segment.type_args.is_some() {
 					self.resolve_rejected_type_args(
 						sema,
 						obligations,
@@ -2369,7 +2369,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				MemberKind::Constant(constant),
 				MemberMode::TypeOrConst | MemberMode::ConstOnly,
 			) => {
-				if !segment.type_args.is_empty() {
+				if segment.type_args.is_some() {
 					self.resolve_rejected_type_args(
 						sema,
 						obligations,
@@ -2464,7 +2464,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		segment: &ast::PathSegment,
 		infer_policy: &mut InferPolicy<'_>,
 	) -> TypeIndex {
-		if !segment.type_args.is_empty() {
+		if segment.type_args.is_some() {
 			self.resolve_rejected_type_args(
 				sema,
 				obligations,

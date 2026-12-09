@@ -13,7 +13,7 @@ generic functions; WX callers should use the generic API directly.
 package "sha256" as sha256;
 
 // One shot: hash a view of any memory into a view of any other.
-local digest = arena.allocate_slice_uninit::<u8>(32);
+local digest = arena.allocate_slice_uninit::<T = u8>(32);
 sha256::sha256(data, digest);
 
 // Streaming: the caller owns the 64-byte partial-block buffer.

@@ -64,7 +64,8 @@ use super::operators::OperatorTraits;
 use super::paths::{PathResolver, PathTarget, collect_package_instances};
 use super::resolutions::{NameResolutions, Reference, Route, Site};
 use super::satisfaction::{
-	TypeArgsNotAllowedOn, report_argument_kind, report_type_args_not_allowed,
+	OmittedTypeArgs, TypeArgsNotAllowedOn, bind_type_args,
+	report_argument_kind, report_type_args_not_allowed,
 };
 use super::solver::{ImplMember, RewriteMode, Solver, SolverError};
 use super::trait_scopes::TraitScopes;
@@ -320,6 +321,13 @@ impl InferSignatureKind {
 			Self::PackageInstanceArg => "package instance arguments",
 		}
 	}
+}
+
+/// A segment's type arguments bound to its parameters, by slot: what each
+/// was written as and the type it resolved to, `None` for one left out.
+pub(super) struct BoundTypeArgs {
+	pub(super) written: SmallVec<[Option<ast::GenericArgument>; 4]>,
+	pub(super) types: SmallVec<[Option<TypeIndex>; 4]>,
 }
 
 pub(super) enum InferPolicy<'a> {
@@ -1127,7 +1135,7 @@ impl Semantics {
 					.primary_label()
 					.with_message(format!(
 						"type argument{} not allowed",
-						if segment.type_args.len() == 1 {
+						if ast.type_arg_values(segment).len() == 1 {
 							""
 						} else {
 							"s"
@@ -1611,20 +1619,20 @@ impl Semantics {
 	}
 }
 
-/// A type to infer, at `span`: a written `_`, or a slot's type left out, at
-/// its name. A signature has nothing to infer it from, so its policy
-/// rejects it.
+/// A type to infer, at `span`: a written `_`, a slot's type left out, at
+/// its name, or a type argument an expression leaves out, at the name it is
+/// for (`origin` says which). A signature has nothing to infer it from, so
+/// its policy rejects it.
 fn resolve_infer(
 	sema: &mut Semantics,
 	file_id: FileId,
 	span: TextSpan,
+	origin: InferVarOrigin,
 	infer_policy: &mut InferPolicy<'_>,
 ) -> TypeIndex {
 	match infer_policy {
 		InferPolicy::Allow(infer) => {
-			infer
-				.fresh(&mut sema.types, InferVarOrigin::Placeholder, span)
-				.1
+			infer.fresh(&mut sema.types, origin, span).1
 		}
 		InferPolicy::Reject(kind) => {
 			sema.diagnostics
@@ -3186,7 +3194,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			unreachable!("dispatch keeps only targets with a bucket")
 		};
 		let ImplTarget::Struct(struct_index) = head else {
-			if !segment.type_args.is_empty() {
+			if segment.type_args.is_some() {
 				sema.diagnostics.push(
 					Diagnostic::error()
 						.with_code(
@@ -3240,9 +3248,26 @@ impl<'ast> SemanticsBuilder<'ast> {
 			&pkg_args,
 			GenericFrameOwner::Struct(struct_index),
 			&mut InferPolicy::Reject(InferSignatureKind::AssocBinding),
-			true,
+			OmittedTypeArgs::Missing,
 		);
-		sema.types.intern_struct(struct_index, &args)
+		let ty = sema.types.intern_struct(struct_index, &args);
+		// The target is a written type, checked whole as `resolve_type`
+		// checks one.
+		if ty != TypeIndex::ERROR {
+			let ast = self.ast(scope.file_id);
+			obligations.push(TypeObligation::WellFormed {
+				frame: scope.generic_frame,
+				ty,
+				reference: SourceSpan::new(
+					scope.file_id,
+					TextSpan::new(
+						path.span(ast).start,
+						ast.type_args_span(segment).end,
+					),
+				),
+			});
+		}
+		ty
 	}
 
 	/// `query`'s own entry, its file and node — `decls.rs`'s output, so this is pure
@@ -3407,6 +3432,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 						sema,
 						file_id,
 						param.binding.name.span,
+						InferVarOrigin::Placeholder,
 						policy,
 					);
 				};
@@ -3499,6 +3525,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 						sema,
 						file_id,
 						param.binding.name.span,
+						InferVarOrigin::Placeholder,
 						policy,
 					);
 				};
@@ -4480,6 +4507,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 								sema,
 								file_id,
 								f.binding.name.span,
+								InferVarOrigin::Placeholder,
 								policy,
 							)
 						};
@@ -4908,6 +4936,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 								sema,
 								file_id,
 								field.binding.name.span,
+								InferVarOrigin::Placeholder,
 								policy,
 							);
 						};
@@ -5182,53 +5211,11 @@ impl<'ast> SemanticsBuilder<'ast> {
 		}
 	}
 
-	/// Resolve a written signature type. `_` follows the caller's inference
-	/// policy; nominal types retain their structure. The type is stored as
-	/// written, with projections unreduced; the declaration check normalizes it once
-	/// to find cycles, and readers normalize under their own assumptions.
-	/// A written type argument as `resolve_type` lowers a type, and a
-	/// constant one as `constant_argument` does.
+	/// A written type argument as `resolve_type_expression` lowers a type,
+	/// and a constant one as `constant_argument` does. It is part of the
+	/// type or path it is written in, which whoever wrote that checks as a
+	/// whole (`TypeObligation::WellFormed`).
 	pub(super) fn resolve_type_argument(
-		&mut self,
-		sema: &mut Semantics,
-		obligations: &mut Vec<TypeObligation>,
-		scope: LexicalScope,
-		arg: ast::GenericArgument,
-		infer_policy: &mut InferPolicy<'_>,
-	) -> TypeIndex {
-		match arg {
-			ast::GenericArgument::Type(ty) => {
-				let resolved = self.resolve_type_expression_in(
-					sema,
-					obligations,
-					scope,
-					ty,
-					infer_policy,
-					MemberMode::TypeOrConst,
-				);
-				if resolved != TypeIndex::ERROR
-					&& !sema.is_constant_type(resolved)
-				{
-					obligations.push(TypeObligation::WellFormed {
-						frame: scope.generic_frame,
-						ty: resolved,
-						reference: self.type_site(scope.file_id, ty),
-					});
-				}
-				resolved
-			}
-			ast::GenericArgument::Const(constant) => self.constant_argument(
-				sema,
-				obligations,
-				scope,
-				constant,
-				infer_policy,
-			),
-		}
-	}
-
-	/// A written type argument as `resolve_type_expression` lowers a type.
-	pub(super) fn resolve_type_argument_expression(
 		&mut self,
 		sema: &mut Semantics,
 		obligations: &mut Vec<TypeObligation>,
@@ -5441,6 +5428,11 @@ impl<'ast> SemanticsBuilder<'ast> {
 		TypeIndex::ERROR
 	}
 
+	/// Resolve a written type. `_` follows the caller's inference policy;
+	/// nominal types retain their structure. The type is stored as written,
+	/// with projections unreduced; it is normalized once as a whole to find
+	/// cycles (`TypeObligation::WellFormed`), and readers normalize under
+	/// their own assumptions.
 	pub(super) fn resolve_type(
 		&mut self,
 		sema: &mut Semantics,
@@ -5662,7 +5654,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				}
 				_ => {}
 			}
-			if !first.type_args.is_empty() {
+			if first.type_args.is_some() {
 				self.resolve_rejected_type_args(
 					sema,
 					obligations,
@@ -5699,7 +5691,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					ImplKind::Trait(index) => Reference::TraitImplSelf(index),
 				},
 			);
-			if !first.type_args.is_empty() {
+			if first.type_args.is_some() {
 				self.resolve_rejected_type_args(
 					sema,
 					obligations,
@@ -5763,7 +5755,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			if mode.allows_const() && walk.is_complete(segments) {
 				match loc.symbol_kind(&sema.decls) {
 					kind @ DeclKind::PackageConst(param_index) => {
-						if !stopped.type_args.is_empty() {
+						if stopped.type_args.is_some() {
 							self.resolve_rejected_type_args(
 								sema,
 								obligations,
@@ -5792,7 +5784,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					}
 					kind @ (DeclKind::Const(constant)
 					| DeclKind::EnumVariant(constant)) => {
-						if !stopped.type_args.is_empty() {
+						if stopped.type_args.is_some() {
 							self.resolve_rejected_type_args(
 								sema,
 								obligations,
@@ -5844,6 +5836,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				&instances,
 				stopped,
 				infer_policy,
+				OmittedTypeArgs::Missing,
 			);
 
 			(resolved, walk.stopped_at as usize + 1)
@@ -5955,46 +5948,24 @@ impl<'ast> SemanticsBuilder<'ast> {
 		pkg_args: &[TypeIndex],
 		owner: GenericFrameOwner,
 		infer_policy: &mut InferPolicy<'_>,
-		check_well_formed: bool,
+		omitted: OmittedTypeArgs,
 	) -> SmallVec<[TypeIndex; 4]> {
 		let own = sema.generic_frames.own_frame(params_frame, owner);
-		let mut args =
-			SmallVec::with_capacity(pkg_args.len() + stopped.type_args.len());
-		for &arg in self.ast(scope.file_id).list(stopped.type_args) {
-			let resolved = if check_well_formed {
-				self.resolve_type_argument(
-					sema,
-					obligations,
-					scope,
-					arg,
-					infer_policy,
-				)
-			} else {
-				self.resolve_type_argument_expression(
-					sema,
-					obligations,
-					scope,
-					arg,
-					infer_policy,
-				)
-			};
-			args.push(resolved);
-		}
 		let own_parent = if own == GenericFrameIdx::ROOT {
 			&[][..]
 		} else {
 			pkg_args
 		};
-		sema.check_type_args(
-			self.strings,
+		let mut args = self.resolve_own_type_args(
+			sema,
 			obligations,
 			scope,
-			self.asts,
 			stopped,
 			own,
 			own_parent,
-			&mut args,
 			owner,
+			infer_policy,
+			omitted,
 		);
 		args.insert_from_slice(0, pkg_args);
 		args
@@ -6013,6 +5984,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		instances: &[PackageInstanceIdx],
 		stopped: &ast::PathSegment,
 		infer_policy: &mut InferPolicy<'_>,
+		omitted: OmittedTypeArgs,
 	) -> TypeIndex {
 		match loc.symbol_kind(&sema.decls) {
 			kind @ DeclKind::PackageType(param_index) => {
@@ -6020,7 +5992,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				let (package, index) = (decl.package, decl.index);
 				let pkg_args = sema.compose_package_args(instances, package);
 				let ty = pkg_args[index as usize];
-				if !stopped.type_args.is_empty() {
+				if stopped.type_args.is_some() {
 					self.resolve_rejected_type_args(
 						sema,
 						obligations,
@@ -6043,7 +6015,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			// An intrinsic alias takes no arguments: it is a primitive,
 			// not an alias with an empty parameter list.
 			kind @ DeclKind::TypeAlias(type_alias_index)
-				if !stopped.type_args.is_empty()
+				if stopped.type_args.is_some()
 					&& sema
 						.decls
 						.intrinsics
@@ -6111,7 +6083,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 							&pkg_args,
 							GenericFrameOwner::TypeAlias(index),
 							infer_policy,
-							false,
+							omitted,
 						);
 						sema.types.substitute(
 							target,
@@ -6160,12 +6132,12 @@ impl<'ast> SemanticsBuilder<'ast> {
 					&pkg_args,
 					GenericFrameOwner::Struct(struct_index),
 					infer_policy,
-					false,
+					omitted,
 				);
 				sema.types.intern_struct(struct_index, &type_args)
 			}
 			DeclKind::Enum(enum_index) => {
-				if !stopped.type_args.is_empty() {
+				if stopped.type_args.is_some() {
 					self.resolve_rejected_type_args(
 						sema,
 						obligations,
@@ -6197,7 +6169,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			// Every memory declaration is its own nominal type,
 			// including when referenced as a memory tag.
 			kind @ DeclKind::Memory(memory_index) => {
-				if stopped.type_args.is_empty() {
+				if stopped.type_args.is_none() {
 					let pkg_args = sema.compose_package_args(
 						instances,
 						sema.decls.package_id(loc),
@@ -6274,14 +6246,14 @@ impl<'ast> SemanticsBuilder<'ast> {
 					&pkg_args,
 					GenericFrameOwner::Function(func_index),
 					infer_policy,
-					false,
+					omitted,
 				);
 				sema.types.intern_function(func_index, &type_args)
 			}
 			// Every global is its own nominal type, the one its
 			// `Global` impl targets; it takes no arguments.
 			kind @ DeclKind::Global(global_index) => {
-				if stopped.type_args.is_empty() {
+				if stopped.type_args.is_none() {
 					let pkg_args = sema.compose_package_args(
 						instances,
 						sema.decls.package_id(loc),
@@ -6352,12 +6324,51 @@ impl<'ast> SemanticsBuilder<'ast> {
 		} else {
 			GenericFrameIdx::ROOT
 		};
-		let mut args: SmallVec<[TypeIndex; 4]> = self
-			.ast(scope.file_id)
-			.list(segment.type_args)
+		self.resolve_own_type_args(
+			sema,
+			obligations,
+			scope,
+			segment,
+			own,
+			parent_args,
+			GenericFrameOwner::Function(function),
+			infer_policy,
+			OmittedTypeArgs::Missing,
+		)
+	}
+
+	/// The type arguments written on `segment` for `own`, `owner`'s own
+	/// frame, by slot: each written one resolved and bound to its parameter,
+	/// with the argument it was written as; `None` for a parameter left out,
+	/// which is `omitted`. Every written argument is resolved, one no
+	/// parameter takes too, for what is wrong inside it. `None` overall, once
+	/// reported, when the arguments bind no parameters. In an expression a
+	/// segment may write none at all, leaving every parameter out.
+	#[allow(clippy::too_many_arguments)]
+	pub(super) fn bind_written_type_args(
+		&mut self,
+		sema: &mut Semantics,
+		obligations: &mut Vec<TypeObligation>,
+		scope: LexicalScope,
+		segment: &ast::PathSegment,
+		own: GenericFrameIdx,
+		owner: GenericFrameOwner,
+		infer_policy: &mut InferPolicy<'_>,
+		omitted: OmittedTypeArgs,
+	) -> Option<BoundTypeArgs> {
+		let ast = self.ast(scope.file_id);
+		let written = ast.list(ast.type_arg_values(segment));
+		let params = sema.generic_frames.params(own);
+		let binding = match omitted {
+			OmittedTypeArgs::Inferred if segment.type_args.is_none() => {
+				Some(SmallVec::from_elem(None, params.len()))
+			}
+			_ => bind_type_args(ast, ast.segment_type_args(segment), params),
+		};
+		let resolved: SmallVec<[TypeIndex; 4]> = written
 			.iter()
 			.map(|&arg| {
-				self.resolve_type_argument_expression(
+				self.resolve_type_argument(
 					sema,
 					obligations,
 					scope,
@@ -6366,6 +6377,86 @@ impl<'ast> SemanticsBuilder<'ast> {
 				)
 			})
 			.collect();
+		let Some(binding) = binding else {
+			sema.report_unbound_type_args(
+				self.strings,
+				scope,
+				self.asts,
+				segment,
+				own,
+				owner,
+			);
+			return None;
+		};
+		sema.check_type_arg_names(
+			self.strings,
+			scope,
+			self.asts,
+			segment,
+			own,
+			owner,
+			omitted,
+		);
+		Some(BoundTypeArgs {
+			written: binding
+				.iter()
+				.map(|at| at.map(|at| written[at]))
+				.collect(),
+			types: binding.iter().map(|at| at.map(|at| resolved[at])).collect(),
+		})
+	}
+
+	/// The arguments written on `segment` for `own`, `owner`'s own frame,
+	/// each checked against its parameter; one left out is missing in a
+	/// type and inferred in an expression. `parent_args` are the arguments
+	/// of the frames around `own`, which its bounds may name. Arguments that
+	/// bind no parameters make every one `ERROR`.
+	#[allow(clippy::too_many_arguments)]
+	fn resolve_own_type_args(
+		&mut self,
+		sema: &mut Semantics,
+		obligations: &mut Vec<TypeObligation>,
+		scope: LexicalScope,
+		segment: &ast::PathSegment,
+		own: GenericFrameIdx,
+		parent_args: &[TypeIndex],
+		owner: GenericFrameOwner,
+		infer_policy: &mut InferPolicy<'_>,
+		omitted: OmittedTypeArgs,
+	) -> SmallVec<[TypeIndex; 4]> {
+		let Some(bound) = self.bind_written_type_args(
+			sema,
+			obligations,
+			scope,
+			segment,
+			own,
+			owner,
+			infer_policy,
+			omitted,
+		) else {
+			return SmallVec::from_elem(
+				TypeIndex::ERROR,
+				sema.generic_frames.params(own).len(),
+			);
+		};
+		let mut args: SmallVec<[TypeIndex; 4]> = SmallVec::new();
+		for (index, ty) in bound.types.iter().enumerate() {
+			args.push(match (*ty, omitted) {
+				(Some(ty), _) => ty,
+				(None, OmittedTypeArgs::Missing) => TypeIndex::ERROR,
+				(None, OmittedTypeArgs::Inferred) => {
+					let name =
+						sema.generic_frames.params(own)[index].name.inner;
+					resolve_infer(
+						sema,
+						scope.file_id,
+						segment.ident.span,
+						InferVarOrigin::TypeParam { name },
+						infer_policy,
+					)
+				}
+			});
+		}
 		sema.check_type_args(
 			self.strings,
 			obligations,
@@ -6374,8 +6465,9 @@ impl<'ast> SemanticsBuilder<'ast> {
 			segment,
 			own,
 			parent_args,
+			&bound.written,
 			&mut args,
-			GenericFrameOwner::Function(function),
+			owner,
 		);
 		args
 	}
@@ -6391,8 +6483,11 @@ impl<'ast> SemanticsBuilder<'ast> {
 		segment: &ast::PathSegment,
 		infer_policy: &mut InferPolicy<'_>,
 	) {
-		for &arg in self.ast(scope.file_id).list(segment.type_args) {
-			self.resolve_type_argument_expression(
+		let ast = self.ast(scope.file_id);
+		let written: SmallVec<[ast::GenericArgument; 4]> =
+			ast.list(ast.type_arg_values(segment)).into();
+		for arg in written {
+			self.resolve_type_argument(
 				sema,
 				obligations,
 				scope,
@@ -6440,15 +6535,28 @@ impl<'ast> SemanticsBuilder<'ast> {
 				sema,
 				scope.file_id,
 				ast.type_span(type_expr),
+				InferVarOrigin::Placeholder,
 				infer_policy,
 			),
 			ast::TypeExpression::Never => TypeIndex::NEVER,
-			ast::TypeExpression::Path(segments) => {
+			ast::TypeExpression::Ident(_) | ast::TypeExpression::Path(_) => {
+				let single;
+				let segments = match ast.ty(type_expr) {
+					ast::TypeExpression::Ident(name) => {
+						single = [ast::PathSegment::new(Spanned {
+							inner: name,
+							span: ast.type_span(type_expr),
+						})];
+						&single[..]
+					}
+					ast::TypeExpression::Path(segments) => ast.list(segments),
+					_ => unreachable!(),
+				};
 				let ty = self.resolve_type_path_in(
 					sema,
 					obligations,
 					scope,
-					ast.list(segments),
+					segments,
 					infer_policy,
 					mode,
 				);
@@ -6683,23 +6791,29 @@ impl<'ast> SemanticsBuilder<'ast> {
 	) -> TypeIndex {
 		let policy = &mut InferPolicy::Reject(InferSignatureKind::Const);
 		let ast = self.ast(scope.file_id);
-		let ast::TypeExpression::Path(segments) = ast.ty(type_expr) else {
-			return self.resolve_type(
-				sema,
-				obligations,
-				scope,
-				type_expr,
-				policy,
-			);
+		let single;
+		let segments = match ast.ty(type_expr) {
+			ast::TypeExpression::Ident(name) => {
+				single = [ast::PathSegment::new(Spanned {
+					inner: name,
+					span: ast.type_span(type_expr),
+				})];
+				&single[..]
+			}
+			ast::TypeExpression::Path(segments) => ast.list(segments),
+			_ => {
+				return self.resolve_type(
+					sema,
+					obligations,
+					scope,
+					type_expr,
+					policy,
+				);
+			}
 		};
-		let ty = self.resolve_type_path(
-			sema,
-			obligations,
-			scope,
-			ast.list(segments),
-			policy,
-		);
-		if ty != TypeIndex::ERROR && !ty.is_const_kind() {
+		let ty =
+			self.resolve_type_path(sema, obligations, scope, segments, policy);
+		if ty != TypeIndex::ERROR {
 			obligations.push(TypeObligation::WellFormed {
 				frame: scope.generic_frame,
 				ty,
@@ -8338,8 +8452,8 @@ pub(super) mod tests {
 					DuplicateNamedArgument,
 				),
 				(
-					"const P: Point = Point::<u8>(1, 2);",
-					TypeArgumentCountMismatch,
+					"const P: Point = Point::<T = u8>(1, 2);",
+					UnknownParameterName,
 				),
 				("const P: Point = Point;", StructUsedAsValue),
 			] {
@@ -8389,11 +8503,11 @@ pub(super) mod tests {
 			let case = TestCase::new(
 				"struct Wrapper<T>(a: T);
 					struct Pair<A, B>(first: A, second: B);
-					const W: Wrapper<u32> = Wrapper::<u32>(5);
-					const P: Pair<u8, u16> = Pair::<_, u16>(1, 2);
-					const N: Wrapper<Pair<u16, u8>> = Wrapper::<Pair<_, u8>>(Pair(1, 2));
+					const W: Wrapper<u32> = Wrapper::<T = u32>(5);
+					const P: Pair<u8, u16> = Pair::<B = u16>(1, 2);
+					const N: Wrapper<Pair<u16, u8>> = Wrapper::<T = Pair<_, u8>>(Pair(1, 2));
 					const M: u8 = 7;
-					const L: Pair<u8, u8> = Pair::<_, _>(M, 1);",
+					const L: Pair<u8, u8> = Pair(M, 1);",
 			);
 			case.diagnostics().assert_none();
 			assert_eq!(shape(&case, "W"), "(Wrapper 5:u32):Wrapper<u32>");
@@ -8421,7 +8535,7 @@ pub(super) mod tests {
 				),
 				// Written arguments make the type, which must be the expected.
 				(
-					"const W: Wrapper<u64> = Wrapper::<u32>(5);",
+					"const W: Wrapper<u64> = Wrapper::<T = u32>(5);",
 					&[TypeMistmatch],
 				),
 				// Nothing gives `T`: one report, not a mismatch as well.
@@ -8444,19 +8558,15 @@ pub(super) mod tests {
 					"const M: u8 = 1; const C: Bool = Wrapper(M) == Wrapper(M);",
 					&[TraitBoundViolation],
 				),
-				(
-					"const P: Pair<u8, u8> = Pair::<u8>(1, 2);",
-					&[TypeArgumentCountMismatch],
-				),
 				// A written argument is held to its parameter's bounds.
 				(
-					"const B: u32 = Bounded::<Unit>(Unit());",
+					"const B: u32 = Bounded::<T = Unit>(Unit());",
 					&[TypeMistmatch, TraitBoundViolation],
 				),
 				// So is one taken from the expected type: the construction
 				// proves its own instantiation, as the annotation does.
 				(
-					"const B: Bounded<Unit> = Bounded::<_>(Unit());",
+					"const B: Bounded<Unit> = Bounded::<T = _>(Unit());",
 					&[TraitBoundViolation, TraitBoundViolation],
 				),
 			] {
@@ -10324,7 +10434,7 @@ pub(super) mod tests {
 			impl package {}
 			impl u32: core {}
 			type A = s;
-			func f() -> u32 { package::<u8>::f() }
+			func f() -> u32 { package::<T = u8>::f() }
 			func k() -> s::u32 { 0 }
 		"});
 		let diagnostics = case.diagnostics();
@@ -11168,20 +11278,13 @@ pub(super) mod tests {
 		let case = TestCase::new(indoc! {"
 			struct Wide<A, B, C, D, E, F>();
 			type Alias<A, B, C, D, E, F> = (A, B, C, D, E, F);
-			struct Host();
-			impl Host {
-				func make<A, B, C, D, E, F>() {}
-			}
 			func bad(
 				short: Wide<u32>,
 				long: Wide<u8, u16, u32, u64, i8, i16, i32>,
 				alias: Alias<u32>,
-			) {
-				local _ = Host::make::<u32>;
-			}
+			) {}
 		"});
 		case.diagnostics().assert_codes(&[
-			DiagnosticCode::TypeArgumentCountMismatch,
 			DiagnosticCode::TypeArgumentCountMismatch,
 			DiagnosticCode::TypeArgumentCountMismatch,
 			DiagnosticCode::TypeArgumentCountMismatch,
@@ -11735,7 +11838,7 @@ pub(super) mod tests {
 				local _ = Buf::cap();
 				local _ = Flag::on();
 				local _ = w.ptr;
-				(shadow::<u32>(0), Flag::On)
+				(shadow::<M = u32>(0), Flag::On)
 			}
 		"});
 		case.diagnostics().assert_no_errors();
@@ -12328,12 +12431,12 @@ pub(super) mod tests {
 						local a::Buf(inner_ptr) = buf_me;
 						local _: a::Ptr = p2;
 						local _: heap1::&[u8; a::CAP] = inner_ptr;
-						local w: a::Wrap<u32> = a::Wrap::<u32>(a::CAP, p2);
+						local w: a::Wrap<u32> = a::Wrap::<T = u32>(a::CAP, p2);
 						local a::Flag(raw) = flag;
 						local _ = a::G;
 						local _ = a::scratch;
 						local _ = b::scratch;
-						(accept_a(buf_me), a::id::<u32>(w.val) + a::LEN, raw)
+						(accept_a(buf_me), a::id::<T = u32>(w.val) + a::LEN, raw)
 					}
 				"},
 			),
@@ -12596,7 +12699,7 @@ pub(super) mod tests {
 
 					func run(p: heap1::&u8) -> heap1::&u8 {
 						local buf: a::Buf = a::Buf(p);
-						use_a::<a::Buf>(buf)
+						use_a::<T = a::Buf>(buf)
 					}
 				"},
 			),
@@ -12629,7 +12732,7 @@ pub(super) mod tests {
 
 					func bad(p: heap2::&u8) -> heap1::&u8 {
 						local buf: b::Buf = b::Buf(p);
-						use_a::<b::Buf>(buf)
+						use_a::<T = b::Buf>(buf)
 					}
 				"},
 			),
@@ -12682,8 +12785,8 @@ pub(super) mod tests {
 					func run() -> (u32, i64, u32, i64) {
 						local r1: u32 = <i32 as a::Pass>::pass(0, 10);
 						local r2: i64 = <i32 as b::Pass>::pass(0, 20);
-						local r3: u32 = call_a::<Local>(Local());
-						local r4: i64 = call_b::<i32>(0);
+						local r3: u32 = call_a::<X = Local>(Local());
+						local r4: i64 = call_b::<X = i32>(0);
 						(r1, r2, r3, r4)
 					}
 				"},
@@ -12724,7 +12827,7 @@ pub(super) mod tests {
 					}
 
 					func wrong() -> i64 {
-						call_b::<Local>(Local())
+						call_b::<X = Local>(Local())
 					}
 				"},
 			),
@@ -14721,7 +14824,7 @@ pub(super) mod tests {
 	fn memory_tag_accepts_struct_impls_and_concrete_associated_types() {
 		let mut case = TestCase::new(indoc! {"
             struct Heap();
-            impl Heap: Memory { type Size = u32; const SELF: Self = Heap(); const DATA_END: Self::*u8 = transmute::<u32, Self::*u8>(0); }
+            impl Heap: Memory { type Size = u32; const SELF: Self = Heap(); const DATA_END: Self::*u8 = transmute::<From = u32, Into = Self::*u8>(0); }
 
             trait Container {
                 type Mem: Memory;
@@ -14759,7 +14862,7 @@ pub(super) mod tests {
 	fn memory_tag_resolves_generic_arguments_and_checks_impl_requirements() {
 		let case = TestCase::new(indoc! {"
             struct Heap<M>();
-            impl<M: Memory> Heap<M>: Memory { type Size = u32; const SELF: Self = Heap(); const DATA_END: Self::*u8 = transmute::<u32, Self::*u8>(0); }
+            impl<M: Memory> Heap<M>: Memory { type Size = u32; const SELF: Self = Heap(); const DATA_END: Self::*u8 = transmute::<From = u32, Into = Self::*u8>(0); }
 
             func bounded<M: Memory>(value: Heap<M>, ptr: Heap<M>::*u8) {}
 
@@ -15849,7 +15952,7 @@ pub(super) mod tests {
 			trait Base { type Item; }
 			trait Derived: Base {}
 			func f<T: Derived::{ Item: Small }, U: Small>() {}
-			func g<T: Derived::{ Item: Small }>() { f::<T, T::Item>(); }
+			func g<T: Derived::{ Item: Small }>() { f::<T, U = T::Item>(); }
 		"});
 		case.diagnostics().assert_none();
 	}
@@ -16776,6 +16879,24 @@ pub(super) mod tests {
 				);
 			}
 		}
+	}
+
+	/// An impl target is a written type, checked whole as a parameter's is:
+	/// an argument deeper than the solver's budget is reported once.
+	#[test]
+	fn an_impl_target_is_checked_as_a_written_type() {
+		let deep = format!("{}Leaf{}", "Wrap<".repeat(140), ">".repeat(140));
+		let case = TestCase::new(&format!(
+			"trait Project {{ type Out; }}
+			struct Wrap<T>();
+			impl<T: Project> Wrap<T>: Project {{ type Out = T::Out; }}
+			struct Leaf();
+			impl Leaf: Project {{ type Out = i32; }}
+			struct H<T>();
+			impl H<<{deep} as Project>::Out> {{}}"
+		));
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::TypeNormalizationOverflow]);
 	}
 
 	#[test]
@@ -20163,9 +20284,9 @@ pub(super) mod tests {
 				trait Global { type Value: StackValue::{ Repr: StackScalar }; }
 				memory heap: u32;
 				func transmute<
-					T: StackValue,
-					U: StackValue::{ Repr = T::Repr },
-				>(value: T) -> U;
+					From: StackValue,
+					Into: StackValue::{ Repr = From::Repr },
+				>(value: From) -> Into;
 				struct Is<X: StackValue::{ Repr = R }, R>();
 				struct IsFlat<X: StackValue::{ Flat = F }, F>();
 				struct Needs<X: StackValue>();
@@ -20438,7 +20559,7 @@ pub(super) mod tests {
 		#[test]
 		fn a_transmuted_literal_needs_its_type_named() {
 			let source = with_stack_value(indoc! {"
-				func named() -> u32 { transmute::<i32, _>(5) }
+				func named() -> u32 { transmute::<From = i32>(5) }
 				func unnamed() -> u32 { transmute(5) }
 			"});
 			let case = TestCase::checked_core(&source);
