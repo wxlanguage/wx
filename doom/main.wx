@@ -21,7 +21,7 @@ impl<M: Memory> BumpAllocator<M> {
     func new() {}
 }
 
-impl Allocator for BumpAllocator<heap> {
+impl BumpAllocator<heap>: Allocator {
     type M = heap;
 
     func alloc(self: Self::M::*Self, layout: Layout<Self::M>) -> *u8 {

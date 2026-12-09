@@ -1326,7 +1326,7 @@ fn hover_on_a_trait_method_shows_its_signature() {
 		trait Shl {
 		    func shl(self: Self, rhs: Self) -> Self;
 		}
-		impl Shl for i32 {
+		impl i32: Shl {
 		    func shl(self: Self, rhs: Self) -> Self { self }
 		}
 		func main() -> u32 { 0 }
@@ -1340,7 +1340,7 @@ fn hover_on_a_trait_method_shows_its_signature() {
 	);
 	assert_eq!(
 		hover_text(&state, &uri, source, "shl", 1).unwrap(),
-		"```wx\nimpl Shl for i32\nfunc shl(self: i32, rhs: i32) -> i32\n```"
+		"```wx\nimpl i32: Shl\nfunc shl(self: i32, rhs: i32) -> i32\n```"
 	);
 }
 
@@ -1403,7 +1403,7 @@ fn hover_separates_trait_impl_and_function_type_params() {
 		    func convert<Self: StackValue, U: StackValue>(self: Self, value: U) -> U;
 		    func identity(self: Self) -> Self;
 		}
-		impl<T: StackValue> Convert for Wrapper<T> {
+		impl<T: StackValue> Wrapper<T>: Convert {
 		    func convert<Self: StackValue, U: StackValue>(self: Self, value: U) -> U { value }
 		    func identity(self: Self) -> Self { self }
 		}
@@ -1432,11 +1432,11 @@ fn hover_separates_trait_impl_and_function_type_params() {
 	for (needle, expected) in [
 		(
 			"convert",
-			"impl<T: StackValue> Convert for Wrapper<T>\nfunc convert<U: StackValue>(self: Wrapper<T>, value: U) -> U",
+			"impl<T: StackValue> Wrapper<T>: Convert\nfunc convert<U: StackValue>(self: Wrapper<T>, value: U) -> U",
 		),
 		(
 			"identity",
-			"impl<T: StackValue> Convert for Wrapper<T>\nfunc identity(self: Wrapper<T>) -> Wrapper<T>",
+			"impl<T: StackValue> Wrapper<T>: Convert\nfunc identity(self: Wrapper<T>) -> Wrapper<T>",
 		),
 	] {
 		for occurrence in 1..3 {
@@ -2767,7 +2767,7 @@ mod shapes {
         func hidden() {}
     }
 }
-impl Show for shapes::Point {
+impl shapes::Point: Show {
     func show(self: Self) -> u32 { 1 }
     func make() -> Self { shapes::Point(0) }
 }
@@ -2817,7 +2817,7 @@ fn completion_of_trait_members_requires_the_trait_in_scope() {
 				type Out;
 				func extension(self: Self) -> u32 { 7 }
 			}
-			impl Extension for S { type Out = u32; }
+			impl S: Extension { type Out = u32; }
 		}
 		use extensions::S;
 	";
@@ -2884,7 +2884,7 @@ fn completion_after_a_type_inserts_a_methods_self() {
 #[test]
 fn completion_after_a_generic_type_without_arguments_offers_inherent_members() {
 	let labels = completions(&format!(
-		"{TYPE_MEMBER_ITEMS}struct Wrap<T>(value: T);\nimpl<T: StackValue> Wrap<T> {{\n    pub func new(value: T) -> Self {{ Self(value) }}\n}}\nimpl<T: StackValue> Show for Wrap<T> {{\n    func show(self: Self) -> u32 {{ 1 }}\n    func make() -> Self {{ Wrap::make() }}\n}}\nfunc f() {{\n    Wrap::$0\n}}\n"
+		"{TYPE_MEMBER_ITEMS}struct Wrap<T>(value: T);\nimpl<T: StackValue> Wrap<T> {{\n    pub func new(value: T) -> Self {{ Self(value) }}\n}}\nimpl<T: StackValue> Wrap<T>: Show {{\n    func show(self: Self) -> u32 {{ 1 }}\n    func make() -> Self {{ Wrap::make() }}\n}}\nfunc f() {{\n    Wrap::$0\n}}\n"
 	))
 	.expect("a segment after a generic type");
 	assert_eq!(labels, ["new"]);
@@ -3878,12 +3878,12 @@ fn completion_in_a_signature_offers_its_parameters_and_types() {
 		// An impl: its header, its members' signatures and associated types,
 		// with the impl's parameters.
 		(
-			"struct W<T>(v: T);\ntrait Tr { type Item; }\nimpl<T> Tr for W<T$0> {\n    type Item = T;\n}\n",
+			"struct W<T>(v: T);\ntrait Tr { type Item; }\nimpl<T> W<T$0>: Tr {\n    type Item = T;\n}\n",
 			&["T", "W"],
 			&[],
 		),
 		(
-			"struct W<T>(v: T);\ntrait Tr { type Item; }\nimpl<T> Tr for W<T> {\n    type Item = T$0;\n}\n",
+			"struct W<T>(v: T);\ntrait Tr { type Item; }\nimpl<T> W<T>: Tr {\n    type Item = T$0;\n}\n",
 			&["T"],
 			&[],
 		),
@@ -3925,7 +3925,7 @@ fn completion_in_a_missing_function_result_offers_types() {
 			&["Self", "T"][..],
 		),
 		(
-			"trait Tr: StackValue { func f(self: Self) -> f64; } impl Tr for Point { func f(self: Self) -> $0 { 1 } }",
+			"trait Tr: StackValue { func f(self: Self) -> f64; } impl Point: Tr { func f(self: Self) -> $0 { 1 } }",
 			&["Self"][..],
 		),
 		("trait Tr { func f(self: Self) -> $0; }", &["Self"][..]),
@@ -4145,19 +4145,21 @@ fn completion_distinguishes_bounds_from_impl_traits() {
 			&["Self", "T", "Point", "u32", "helper"],
 		);
 	}
-	let labels = completions(&format!("{ITEMS}impl Sh$0 for Point {{}}\n"))
-		.expect("an impl names a declared trait");
-	assert_offers(
-		&labels,
-		&["Show", "Add", "core"],
-		&["Small", "PointerSize", "Self", "Point", "u32", "helper"],
-	);
+	for source in ["impl Point: Sh$0 {}"] {
+		let labels = completions(&format!("{ITEMS}{source}\n"))
+			.unwrap_or_else(|| panic!("nothing offered in {source:?}"));
+		assert_offers(
+			&labels,
+			&["Show", "Add", "core"],
+			&["Small", "PointerSize", "Self", "Point", "u32", "helper"],
+		);
+	}
 	// The same distinction applies to the final segment after a namespace.
 	const MODULE: &str = "mod names { pub trait Show {} pub typeset Small { u8 } pub struct Other(); pub func helper() {} }\nstruct Point();\n";
 	for (source, bound) in [
 		("func f<T: names::Sh$0>() {}", true),
 		("trait X: names::Sh$0 {}", true),
-		("impl names::Sh$0 for Point {}", false),
+		("impl Point: names::Sh$0 {}", false),
 	] {
 		let labels = completions(&format!("{MODULE}{source}\n"))
 			.unwrap_or_else(|| panic!("nothing offered in {source:?}"));
@@ -4174,7 +4176,7 @@ const NAMED_CALLS: &str = "\
 func g(alpha: u32, beta: u32) {}
 struct W();
 trait Tr { func m(self: Self, a: u32); }
-impl Tr for W { func m(self: Self, count: u32) {} }
+impl W: Tr { func m(self: Self, count: u32) {} }
 impl W { func own(self: Self, first: u32) {} }
 func h(a: u32) {}
 ";
@@ -4211,7 +4213,7 @@ fn completion_of_a_named_argument_through_self_offers_the_structs_fields() {
 		"impl Pair { func make() -> Self { Self{ $0 } } }",
 		"impl Pair { func make() -> Self { Pair{ $0 } } }",
 		"impl Pair { func make() -> Self { Self{ first: 1, $0 } } }",
-		"trait Make { func make() -> Self; }\nimpl Make for Pair { func make() -> Self { Self{ $0 } } }",
+		"trait Make { func make() -> Self; }\nimpl Pair: Make { func make() -> Self { Self{ $0 } } }",
 	] {
 		let labels = completions(&format!("{PAIR}{source}\n"))
 			.unwrap_or_else(|| panic!("nothing offered in {source:?}"));
@@ -4677,7 +4679,7 @@ fn completion_of_a_member_excludes_methods_whose_impl_bounds_fail() {
 			struct Closed();
 			pub struct Conn<S>(pub fd: i32);
 			trait CanSend {{}}
-			impl CanSend for Open {{}}
+			impl Open: CanSend {{}}
 			impl<S: CanSend> Conn<S> {{ pub func send(self: Self) -> i32 {{ 1 }} }}
 			func f(c: Conn<{state}>) {{ local a = c.$0 }}"
 		)
@@ -4722,7 +4724,7 @@ fn completion_after_a_call_of_a_value_uses_its_result() {
 	for object in ["g()", "g{}", "cb()", "c()", "consume_unit()"] {
 		let labels = completions(&format!(
 			"struct Caller();
-			impl Call for Caller {{
+			impl Caller: Call {{
 			    type Args = ();
 			    type Result = f32;
 			    func call(self: Self, args: ()) -> f32 {{ 1.0 }}
@@ -5003,7 +5005,7 @@ fn signature_help_offers_nothing_outside_arguments_or_for_unresolved_calls() {
 fn signature_help_names_parameters_through_impls_and_bounds() {
 	let source =
 		"trait Get: StackValue { func get(self: Self, count: u32) -> u32; }
-	struct S(); impl Get for S { func get(self: Self, count: u32) -> u32 { 0 } }";
+	struct S(); impl S: Get { func get(self: Self, count: u32) -> u32 { 0 } }";
 	for function in [
 		"func f(s: S) { s.get{ count: $0 }; }",
 		"func f<T: Get>(s: T) { s.get($0); }",
@@ -5017,7 +5019,7 @@ fn signature_help_names_parameters_through_impls_and_bounds() {
 
 #[test]
 fn signature_help_reads_custom_call_signatures_and_generic_constructors() {
-	let source = "struct C(); impl Call for C {
+	let source = "struct C(); impl C: Call {
 	    type Args = (u32, u32); type Result = u32;
 	    func call(self: Self, args: (u32, u32)) -> u32 { 0 }
 	}
@@ -5082,8 +5084,8 @@ fn completion_labels_name_the_trait_that_supplies_a_method() {
 	trait Defaulted: StackValue { func defaulted(self: Self) -> u32 { 0 } }
 	struct S(pub field: u32);
 	impl S { pub func inherent(self: Self) -> u32 { self.field } }
-	impl Named for S { func named(self: Self) -> u32 { self.field } }
-	impl Defaulted for S {}
+	impl S: Named { func named(self: Self) -> u32 { self.field } }
+	impl S: Defaulted {}
 	func f(s: S) { s.$0 }";
 	let items = completion_items(source, true).unwrap();
 	assert_eq!(
@@ -5239,7 +5241,7 @@ fn completion_documentation_uses_the_selected_methods_declaration() {
 		/// Documentation for the struct.
 		struct S(pub field: u32);
 		impl S { pub func plain(self: Self) {} }
-		impl Tr for S {
+		impl S: Tr {
 		    /// Reads **this** value.
 		    ///
 		    /// Returned in `u32`.
@@ -5479,7 +5481,7 @@ fn named_argument_completion_normalizes_associated_types_when_known() {
 	    type Item: StackValue;
 	    func put(self: Self, value: Self::Item) {}
 	}
-	struct S(); impl Has for S { type Item = u32; }";
+	struct S(); impl S: Has { type Item = u32; }";
 	for (function, expected) in [
 		("func f(s: S) { s.put{ $0 }; }", "value: u32"),
 		("func f<T: Has>(s: T) { s.put{ $0 }; }", "value: T::Item"),
@@ -5520,7 +5522,7 @@ fn signature_help_names_a_member_as_the_calling_body_resolves_it() {
 fn named_argument_completion_uses_the_impls_parameter_names() {
 	let declarations =
 		"trait Tr: StackValue { func take(self: Self, a: Self); }
-	struct S(); impl Tr for S { func take(self: Self, rhs: Self) {} }";
+	struct S(); impl S: Tr { func take(self: Self, rhs: Self) {} }";
 	for (call, expected) in [
 		("s.take{ $0 }", vec![("rhs", "rhs: S")]),
 		(
@@ -5573,7 +5575,7 @@ fn hover_shows_the_bounds_written_on_a_type() {
 		    func get(self: Self) -> Self;
 		}
 		struct Box(value: u32);
-		impl Container for Box {
+		impl Box: Container {
 		    type Item = Box;
 		    type Value = u32;
 		    func get(self: Self) -> Self { self }
@@ -5597,7 +5599,7 @@ fn hover_shows_the_bounds_written_on_a_type() {
 			0,
 			"trait Container\ntype Value: StackValue where { Repr: StackScalar }",
 		),
-		("Item", 1, "impl Container for Box\ntype Item = Box"),
+		("Item", 1, "impl Box: Container\ntype Item = Box"),
 		// What a trait or typeset writes, not what it implies; a trait's
 		// own `Self` is the trait.
 		("Container", 0, "trait Container: StackValue"),

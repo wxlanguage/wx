@@ -74,7 +74,7 @@ pub trait Ascii: AsciiScalar + PartialOrd {
     }
 }
 
-impl Ascii for Char {
+impl Char: Ascii {
     #[inline]
     func to_ascii_uppercase(self: Self) -> Self {
         if (self.is_ascii_lowercase()) { Char(self.value ^ 0x20) } else { self }
@@ -86,7 +86,7 @@ impl Ascii for Char {
     }
 }
 
-impl Ascii for u8 {
+impl u8: Ascii {
     #[inline]
     func to_ascii_uppercase(self: Self) -> Self {
         if (self.is_ascii_lowercase()) { self ^ 0x20 } else { self }

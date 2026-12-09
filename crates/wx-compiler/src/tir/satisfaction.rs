@@ -1309,7 +1309,7 @@ mod tests {
 		let mut case = TestCase::new(indoc! {"
 			trait Foo {}
 			struct S();
-			impl Foo for S {}
+			impl S: Foo {}
 		"});
 		let foo = case.trait_index("Foo");
 		let s = case.struct_type("S");
@@ -1322,7 +1322,7 @@ mod tests {
 			trait Foo {}
 			trait Bar {}
 			struct S();
-			impl Foo for S {}
+			impl S: Foo {}
 		"});
 		let bar = case.trait_index("Bar");
 		let s = case.struct_type("S");

@@ -174,7 +174,7 @@ trait Describe: StackValue {
     func describe(self: Self) -> u32;
 }
 struct Point(x: i32);
-impl Describe for Point {
+impl Point: Describe {
     func describe(self: Self) -> u32 { 1 }
 }
 func generic<T: Describe>(value: T) -> u32 { value.describe() }

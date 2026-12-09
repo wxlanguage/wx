@@ -77,7 +77,7 @@ func show_repeat(res: Response, args: Input) -> Response {
     }
 }
 
-impl telegram::Bot for Duck {
+impl Duck: telegram::Bot {
     type Action = Action;
 
     func command(

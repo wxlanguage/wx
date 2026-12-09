@@ -1,4 +1,4 @@
-//! Trait-impl conformance: whether `impl Tr for X` keeps the contract `Tr`
+//! Trait-impl conformance: whether `impl X: Tr` keeps the contract `Tr`
 //! states for `X`. It is one check per impl, run after the impl's other
 //! declaration checks once every signature exists (`check_declarations`), so everything an impl owes its trait is decided and
 //! reported in one place:
@@ -1832,9 +1832,9 @@ mod tests {
 		let case = TestCase::new(indoc! {"
 			enum Color(value: u8) { Red = 0 }
 			struct Errno(code: u16, color: Color, at: (u32, Char));
-			impl Eq for Errno {}
+			impl Errno: Eq {}
 			struct Pair<T>(a: T, b: T);
-			impl<T: Eq> Eq for Pair<T>;
+			impl<T: Eq> Pair<T>: Eq;
 			func same(a: Pair<Errno>, b: Pair<Errno>) -> Bool { a == b }
 		"});
 		case.diagnostics().assert_none();
@@ -1844,9 +1844,9 @@ mod tests {
 	fn an_eq_impl_needs_every_field_eq() {
 		let case = TestCase::new(indoc! {"
 			struct Reading(at: u32, value: f32);
-			impl Eq for Reading {}
+			impl Reading: Eq {}
 			struct Pair<T>(a: T, b: T);
-			impl<T: StackValue> Eq for Pair<T> {}
+			impl<T: StackValue> Pair<T>: Eq {}
 		"});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::TraitBoundViolation,
@@ -1866,10 +1866,10 @@ mod tests {
 	fn an_eq_impl_has_no_members_and_no_written_partial_eq() {
 		let case = TestCase::new(indoc! {"
 			struct Errno(code: u16);
-			impl PartialEq for Errno {
+			impl Errno: PartialEq {
 				func eq(self: Self, other: Self) -> Bool { self.code == other.code }
 			}
-			impl Eq for Errno {
+			impl Errno: Eq {
 				func eq(self: Self, other: Self) -> Bool { Bool::True }
 			}
 		"});
@@ -1886,10 +1886,10 @@ mod tests {
 	fn an_associated_type_value_satisfies_its_declared_bound() {
 		let case = TestCase::new(indoc! {"
 			trait Size {}
-			impl Size for u32 {}
+			impl u32: Size {}
 			trait Container { type Item: Size; }
 			struct Bag();
-			impl Container for Bag { type Item = u32; }
+			impl Bag: Container { type Item = u32; }
 		"});
 		case.diagnostics().assert_none();
 	}
@@ -1900,7 +1900,7 @@ mod tests {
 			trait Size {}
 			trait Container { type Item: Size; }
 			struct Bag();
-			impl Container for Bag { type Item = u8; }
+			impl Bag: Container { type Item = u8; }
 		"});
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::TraitBoundViolation]);
@@ -1914,7 +1914,7 @@ mod tests {
 			trait Size {}
 			trait Container { type Item: Size = u8; }
 			struct Bag();
-			impl Container for Bag {}
+			impl Bag: Container {}
 		"});
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::TraitBoundViolation]);
@@ -1927,7 +1927,7 @@ mod tests {
 		let case = TestCase::new(indoc! {"
 			trait Size {}
 			trait Container: Size + StackValue { type Item: Size; func f(self: Self); }
-			impl Container for Missing { type Item = u8; func f(self: Self) {} }
+			impl Missing: Container { type Item = u8; func f(self: Self) {} }
 		"});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::UndeclaredIdentifier,
@@ -1944,8 +1944,8 @@ mod tests {
 			trait Container { type Item: Size; }
 			struct Bounded<T>();
 			struct Unbounded<T>();
-			impl<T: Size> Container for Bounded<T> { type Item = T; }
-			impl<T> Container for Unbounded<T> { type Item = T; }
+			impl<T: Size> Bounded<T>: Container { type Item = T; }
+			impl<T> Unbounded<T>: Container { type Item = T; }
 		"});
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::TraitBoundViolation]);
@@ -1959,13 +1959,13 @@ mod tests {
 			trait Inner { type Value; }
 			struct Good();
 			struct Bad();
-			impl Inner for Good { type Value = u32; }
-			impl Inner for Bad { type Value = u8; }
+			impl Good: Inner { type Value = u32; }
+			impl Bad: Inner { type Value = u8; }
 			trait Outer { type Item: Inner where { Value = u32 }; }
 			struct A();
 			struct B();
-			impl Outer for A { type Item = Good; }
-			impl Outer for B { type Item = Bad; }
+			impl A: Outer { type Item = Good; }
+			impl B: Outer { type Item = Bad; }
 		"});
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::AssocTypeEqualityMismatch]);
@@ -1978,9 +1978,9 @@ mod tests {
 			trait Derived: Base {}
 			struct Both();
 			struct Only();
-			impl Base for Both {}
-			impl Derived for Both {}
-			impl Derived for Only {}
+			impl Both: Base {}
+			impl Both: Derived {}
+			impl Only: Derived {}
 		"});
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::TraitBoundViolation]);
@@ -1997,10 +1997,10 @@ mod tests {
 			trait Derived: Base {}
 			struct W<T>();
 			struct V<T>();
-			impl<T: Marker> Base for W<T> {}
-			impl<T: Marker> Derived for W<T> {}
-			impl<T: Marker> Base for V<T> {}
-			impl<T> Derived for V<T> {}
+			impl<T: Marker> W<T>: Base {}
+			impl<T: Marker> W<T>: Derived {}
+			impl<T: Marker> V<T>: Base {}
+			impl<T> V<T>: Derived {}
 		"});
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::TraitBoundViolation]);
@@ -2016,10 +2016,10 @@ mod tests {
 			trait Derived: Base where { Out = u32 } {}
 			struct Good();
 			struct Bad();
-			impl Base for Good { type Out = u32; }
-			impl Derived for Good {}
-			impl Base for Bad { type Out = u8; }
-			impl Derived for Bad {}
+			impl Good: Base { type Out = u32; }
+			impl Good: Derived {}
+			impl Bad: Base { type Out = u8; }
+			impl Bad: Derived {}
 		"});
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::AssocTypeEqualityMismatch]);
@@ -2052,7 +2052,7 @@ mod tests {
 				const ZERO: Self;
 			}
 			struct Bag<T>();
-			impl<T: StackValue> Store for Bag<T> {
+			impl<T: StackValue> Bag<T>: Store {
 				type Item = T;
 				func get(self: Self) -> Box<T> { Box() }
 				func put(self: Self, mut item: T, at: u32) {}
@@ -2079,7 +2079,7 @@ mod tests {
 					const K: u32 = 0;
 				}
 				struct Bag();
-				impl Store for Bag {}
+				impl Bag: Store {}
 			"}
 		));
 		case.diagnostics()
@@ -2097,7 +2097,7 @@ mod tests {
 			indoc! {"
 				trait Store { func size() -> u32; type Item; }
 				struct Bag();
-				impl Store for Bag { const size: u32 = 0; func Item() {} }
+				impl Bag: Store { const size: u32 = 0; func Item() {} }
 			"}
 		));
 		case.diagnostics().assert_codes(&[
@@ -2124,7 +2124,7 @@ mod tests {
 			indoc! {"
 				trait Store { func size() -> u32 { 0 } }
 				struct Bag();
-				impl Store for Bag { type size = u32; }
+				impl Bag: Store { type size = u32; }
 			"}
 		));
 		case.diagnostics()
@@ -2138,7 +2138,7 @@ mod tests {
 			indoc! {"
 				trait Store {}
 				struct Bag();
-				impl Store for Bag { func extra() {} type Extra = u8; }
+				impl Bag: Store { func extra() {} type Extra = u8; }
 			"}
 		));
 		case.diagnostics().assert_codes(&[
@@ -2161,7 +2161,7 @@ mod tests {
 				func receiver(self: Self);
 			}
 			struct Bag();
-			impl Store for Bag {
+			impl Bag: Store {
 				func renamed(self: Self, other: u32) {}
 				func kept(self: Self, at: u32) {}
 				func receiver(this: Self) {}
@@ -2194,7 +2194,7 @@ mod tests {
 				func b(self: Self, at: u32);
 			}
 			struct Bag();
-			impl Store for Bag {
+			impl Bag: Store {
 				func a(self: Self, at: u32) {}
 				func b(self: Self, _: u32) {}
 			}
@@ -2217,7 +2217,7 @@ mod tests {
 					func arity(self: Self, a: u32);
 				}
 				struct Bag();
-				impl Store for Bag {
+				impl Bag: Store {
 					func generic<T: StackValue, U>(x: T) {}
 					func arity(self: Self) {}
 				}
@@ -2244,7 +2244,7 @@ mod tests {
 			indoc! {"
 				trait Store { func pair<A: StackValue, B: StackValue>(a: A, b: B); }
 				struct Bag();
-				impl Store for Bag { func pair<A: StackValue, B: StackValue>(a: B, b: A) {} }
+				impl Bag: Store { func pair<A: StackValue, B: StackValue>(a: B, b: A) {} }
 			"}
 		));
 		case.diagnostics()
@@ -2262,7 +2262,7 @@ mod tests {
 			indoc! {"
 			trait Store: StackValue { func put(self: Self, slot: Box<(u8, u32)>); }
 			struct Bag();
-			impl Store for Bag { func put(self: Self, slot: Box<(u8, u64)>) {} }
+			impl Bag: Store { func put(self: Self, slot: Box<(u8, u64)>) {} }
 		"}
 		);
 		let case = TestCase::new(&source);
@@ -2283,7 +2283,7 @@ mod tests {
 			indoc! {"
 			trait Store: StackValue { type Item; func get(self: Self) -> Box<Self::Item>; }
 			struct Bag();
-			impl Store for Bag { type Item = u8; func get(self: Self) -> Box<u16> { Box() } }
+			impl Bag: Store { type Item = u8; func get(self: Self) -> Box<u16> { Box() } }
 		"}
 		);
 		let case = TestCase::new(&source);
@@ -2303,7 +2303,7 @@ mod tests {
 			type Alias = Box<(u8, u64)>;
 			trait Store: StackValue { func put(self: Self, slot: Box<(u8, u32)>); }
 			struct Bag();
-			impl Store for Bag { func put(self: Self, slot: Alias) {} }
+			impl Bag: Store { func put(self: Self, slot: Alias) {} }
 		"}
 		);
 		let case = TestCase::new(&source);
@@ -2327,7 +2327,7 @@ mod tests {
 			indoc! {"
 			trait Store: StackValue { func count(self: Self) -> u32; }
 			struct Bag();
-			impl Store for Bag { func count(self: Self) {} }
+			impl Bag: Store { func count(self: Self) {} }
 		"}
 		);
 		let case = TestCase::new(&source);
@@ -2345,7 +2345,7 @@ mod tests {
 			indoc! {"
 			trait Store { const SELF: Self; const N: u32; }
 			struct Bag();
-			impl Store for Bag { const SELF: Bag = Bag(); const N: u64 = 0; }
+			impl Bag: Store { const SELF: Bag = Bag(); const N: u64 = 0; }
 		"}
 		);
 		let case = TestCase::new(&source);
@@ -2376,7 +2376,7 @@ mod tests {
 					func same<T: StackValue + PartialOrd>(x: T);
 					func implied<T: StackValue + Ord>(x: T);
 				}
-				impl Sorter for Bag {
+				impl Bag: Sorter {
 					func fewer<T: StackValue>(x: T) {}
 					func same<T: StackValue + PartialOrd>(x: T) {}
 					func implied<T: StackValue + PartialEq>(x: T) {}
@@ -2392,7 +2392,7 @@ mod tests {
 			"{PRELUDE}{ORDERING}{}",
 			indoc! {"
 			trait Sorter { func sort<T: StackValue + PartialEq>(x: T); }
-			impl Sorter for Bag { func sort<T: StackValue + Ord>(x: T) {} }
+			impl Bag: Sorter { func sort<T: StackValue + Ord>(x: T) {} }
 		"}
 		);
 		let case = TestCase::new(&source);
@@ -2418,7 +2418,7 @@ mod tests {
 			"{PRELUDE}{ORDERING}{}",
 			indoc! {"
 				trait Store { func take<U: StackValue + Container>(x: U); }
-				impl Store for Bag {
+				impl Bag: Store {
 					func take<U: StackValue + Container where { Item = u32 }>(x: U) {}
 				}
 			"}
@@ -2437,7 +2437,7 @@ mod tests {
 			"{PRELUDE}{ORDERING}{}",
 			indoc! {"
 				trait Store { func take<U: StackValue + Container where { Item = u8 }>(x: U); }
-				impl Store for Bag {
+				impl Bag: Store {
 					func take<U: StackValue + Container where { Item = u16 }>(x: U) {}
 				}
 			"}
@@ -2460,7 +2460,7 @@ mod tests {
 				trait Store {
 					func take<U: StackValue + Container where { Item = V } + Container where { Item: PartialEq }, V>(x: U);
 				}
-				impl Store for Bag {
+				impl Bag: Store {
 					func take<U: StackValue + Container where { Item = V }, V: PartialEq>(x: U) {}
 				}
 			"}
@@ -2478,7 +2478,7 @@ mod tests {
 				trait Store {
 					func take<U: StackValue + Container where { Item = V }, V: PartialEq>(x: U);
 				}
-				impl Store for Bag {
+				impl Bag: Store {
 					func take<U: StackValue + Container where { Item = V } + Container where { Item: PartialEq }, V>(x: U) {}
 				}
 			"}
@@ -2498,7 +2498,7 @@ mod tests {
 					func strict<U: StackValue + Container>(x: U);
 					func loose<U: StackValue + Container where { Item: Ord }>(x: U);
 				}
-				impl Store for Bag {
+				impl Bag: Store {
 					func strict<U: StackValue + Container where { Item: Ord }>(x: U) {}
 					func loose<U: StackValue + Container where { Item: PartialEq }>(x: U) {}
 				}
@@ -2519,7 +2519,7 @@ mod tests {
 			indoc! {"
 				trait Into { type Out; }
 				trait Convert { func from<T: StackValue + Into where { Out = Self }>(x: T); }
-				impl Convert for Bag {
+				impl Bag: Convert {
 					func from<T: StackValue + Into where { Out = Bag }>(x: T) {}
 				}
 			"}
@@ -2536,7 +2536,7 @@ mod tests {
 					func read<U: Container where { Item = u32 }>(x: U::Item);
 					func write<U: Container where { Item = u32 }>(x: u32);
 				}
-				impl Store for Bag {
+				impl Bag: Store {
 					func read<U: Container>(x: u32) {}
 					func write<U: Container>(x: U::Item) {}
 				}

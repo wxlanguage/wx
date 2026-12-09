@@ -3417,10 +3417,10 @@ mod tests {
 				trait Tr { const X: u32 = Self::Y + 1; const Y: u32; }
 				struct P();
 				struct Q();
-				impl Tr for P { const Y: u32 = 7; }
-				impl Tr for Q { const X: u32 = 2; const Y: u32 = 3; }
+				impl P: Tr { const Y: u32 = 7; }
+				impl Q: Tr { const X: u32 = 2; const Y: u32 = 3; }
 				struct W<T>(a: T);
-				impl<T: Tr> Tr for W<T> { const Y: u32 = T::X * 10; }
+				impl<T: Tr> W<T>: Tr { const Y: u32 = T::X * 10; }
 				const INHERITED: u32 = P::X;
 				const OVERRIDDEN: u32 = <Q as Tr>::X;
 				const OF_GENERIC_IMPL: u32 = <W<P> as Tr>::Y;
@@ -3441,7 +3441,7 @@ mod tests {
 		let case = TestCase::new(indoc! {r#"
 				trait Loop { const A: u32 = Self::A + 1; }
 				struct P();
-				impl Loop for P {}
+				impl P: Loop {}
 				const FIRST: u32 = P::A;
 				const SECOND: u32 = P::A;
 			"#});
@@ -3458,8 +3458,8 @@ mod tests {
 				trait Fail { const F: u8 = Self::G + 200; const G: u8; }
 				struct P();
 				struct Q();
-				impl Fail for P { const G: u8 = 100; }
-				impl Fail for Q { const G: u8 = 1; }
+				impl P: Fail { const G: u8 = 100; }
+				impl Q: Fail { const G: u8 = 1; }
 				const FIRST: u8 = P::F;
 				const SECOND: u8 = P::F;
 				const FITS: u8 = Q::F;

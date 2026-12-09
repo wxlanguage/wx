@@ -27,7 +27,7 @@
 //     func receive(self: Self) -> Self::Target;
 // }
 
-// impl Receiver for i32 {
+// impl i32: Receiver {
 //     type Target = i32;
 
 //     func receive(self: Self) -> i32 {
@@ -35,7 +35,7 @@
 //     }
 // }
 
-// impl<Idx> IntoIterator for Range<Idx> {
+// impl<Idx> Range<Idx>: IntoIterator {
 //     type Item = Idx;
 
 //     type IntoIter = RangeIter<Self::Item>;
@@ -54,7 +54,7 @@
 //     );
 // }
 
-// impl<Idx> Iterator for RangeIter<Idx> {
+// impl<Idx> RangeIter<Idx>: Iterator {
 //     type Item = Idx;
 
 //     func next<R: Receiver where { Target = RangeIter<Idx> }>(receiver: R) -> (
@@ -82,7 +82,7 @@
 //     }
 // }
 
-// impl Allocator for BumpAllocator {
+// impl BumpAllocator: Allocator {
 //     type Mem = heap;
 
 //     func allocate(self: heap::*Self, layout: Layout<heap>) -> heap::*u8 {

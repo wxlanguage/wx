@@ -286,9 +286,9 @@ impl<'a> Printer<'a> {
 			} => Sexp::head(
 				"impl",
 				[
-					Sexp::atom(self.type_path(trait_name.segments)),
-					Sexp::atom("for"),
 					Sexp::atom(self.type_path(target.segments)),
+					Sexp::atom(":"),
+					Sexp::atom(self.type_path(trait_name.segments)),
 				]
 				.into_iter()
 				.chain(self.generic_params(generic_params))

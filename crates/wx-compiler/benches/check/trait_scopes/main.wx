@@ -8,10 +8,10 @@ mod extensions {
     pub trait Twice: Read {
         func twice(self: Self) -> u32 { self.read() + self.read() }
     }
-    impl Read for Value {
+    impl Value: Read {
         func read(self: Self) -> u32 { self.value }
     }
-    impl Twice for Value {}
+    impl Value: Twice {}
 }
 mod left { pub use super::extensions::*; }
 mod right { pub use super::extensions::*; }

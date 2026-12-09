@@ -1183,9 +1183,9 @@ mod tests {
 			mod inner {
 				pub struct Token(pub id: u32);
 				pub struct Local(pub id: u32);
-				impl Eq for Local {}
+				impl Local: Eq {}
 			}
-			impl Eq for inner::Token {}
+			impl inner::Token: Eq {}
 		"};
 		let case = TestCase::new(source);
 		case.diagnostics()
@@ -1203,15 +1203,15 @@ mod tests {
 			pub enum Kind(value: u8) { A = 0 }
 		"};
 		for implementation in [
-			"impl dep::Foreign for i32 {}",
-			"impl dep::Foreign for dep::Kind {}",
-			"impl dep::Foreign for dep::Wrap<Local> {}",
+			"impl i32: dep::Foreign {}",
+			"impl dep::Kind: dep::Foreign {}",
+			"impl dep::Wrap<Local>: dep::Foreign {}",
 			"use dep::Foreign as ImportedTrait; use dep::Kind as ImportedType;
-			 impl ImportedTrait for ImportedType {}",
+			 impl ImportedType: ImportedTrait {}",
 			"pub use dep::Foreign as ReexportedTrait;
 			 pub use dep::Kind as ReexportedType;
-			 impl ReexportedTrait for ReexportedType {}",
-			"mod nested { impl super::dep::Foreign for super::dep::Kind {} }",
+			 impl ReexportedType: ReexportedTrait {}",
+			"mod nested { impl super::dep::Kind: super::dep::Foreign {} }",
 		] {
 			let source = format!(
 				"package \"dep\" as dep; struct Local(); {implementation}"
@@ -1230,18 +1230,18 @@ mod tests {
 			pub enum Kind(value: u8) { A = 0 }
 		"};
 		for implementation in [
-			"impl Ours for i32 {}",
-			"impl Ours for dep::Kind {}",
-			"impl Ours for dep::Wrap<Local<()>> {}",
-			"impl dep::Foreign for Local<dep::Kind> {}",
-			"impl dep::Foreign for Kind {}",
-			"impl<T> dep::Foreign for Local<T> {}",
-			"impl<T> Ours for Local<T> {}",
+			"impl i32: Ours {}",
+			"impl dep::Kind: Ours {}",
+			"impl dep::Wrap<Local<()>>: Ours {}",
+			"impl Local<dep::Kind>: dep::Foreign {}",
+			"impl Kind: dep::Foreign {}",
+			"impl<T> Local<T>: dep::Foreign {}",
+			"impl<T> Local<T>: Ours {}",
 			"mod nested {
 				use super::Ours as ImportedTrait;
-				impl ImportedTrait for i32 {}
+				impl i32: ImportedTrait {}
 			}",
-			"mod nested { impl super::dep::Foreign for super::Kind {} }",
+			"mod nested { impl super::Kind: super::dep::Foreign {} }",
 		] {
 			let source = format!(
 				"package \"dep\" as dep;
@@ -1256,7 +1256,7 @@ mod tests {
 
 	#[test]
 	fn trait_impl_locality_diagnostic_labels_both_foreign_declarations() {
-		let source = r#"package "dep" as dep; impl dep::Foreign for i32 {}"#;
+		let source = r#"package "dep" as dep; impl i32: dep::Foreign {}"#;
 		let case = TestCase::with_dependency(source, "pub trait Foreign {}");
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::ForeignTraitImpl]);
@@ -1288,8 +1288,8 @@ mod tests {
 	fn trait_impl_locality_preserves_shallow_duplicate_checking() {
 		let case = TestCase::new(
 			"trait Ours {} struct Wrap<T>(value: T);
-			 impl Ours for Wrap<u8> {}
-			 impl Ours for Wrap<u16> {}",
+			 impl Wrap<u8>: Ours {}
+			 impl Wrap<u16>: Ours {}",
 		);
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::DuplicateTraitImpl]);
@@ -1304,7 +1304,7 @@ mod tests {
 			let source = format!(
 				"package \"dep\" as dep;
 				 use core::{target} as Imported;
-				 impl dep::Foreign for Imported {{}}"
+				 impl Imported: dep::Foreign {{}}"
 			);
 			let case =
 				TestCase::with_dependency(&source, "pub trait Foreign {}");
@@ -1323,8 +1323,8 @@ mod tests {
 				"main.wx".to_string(),
 				"mod definitions;
 					 use definitions::LocalTrait as Imported;
-					 impl Imported for i32 {}
-					 impl core::PartialEq for definitions::LocalType {
+					 impl i32: Imported {}
+					 impl definitions::LocalType: core::PartialEq {
 						 func eq(self: Self, other: Self) -> Bool { Bool::True }
 					 }"
 				.to_string(),
@@ -1344,8 +1344,8 @@ mod tests {
 	#[test]
 	fn trait_impl_locality_does_not_add_errors_for_invalid_targets() {
 		for implementation in [
-			"impl<T> dep::Foreign for T {}",
-			"type Alias = i32; impl dep::Foreign for Alias {}",
+			"impl<T> T: dep::Foreign {}",
+			"type Alias = i32; impl Alias: dep::Foreign {}",
 		] {
 			let source = format!("package \"dep\" as dep; {implementation}");
 			let case =
@@ -1365,8 +1365,8 @@ mod tests {
 				impl super::dep::Kind {}
 			}
 			trait Extension {}
-			impl Extension for Imported {}
-			impl Extension for dep::Kind {}
+			impl Imported: Extension {}
+			impl dep::Kind: Extension {}
 		"#};
 		let mut strings = Keyword::create_interner();
 		let name = strings.get_or_intern("dep");
@@ -1471,7 +1471,7 @@ mod tests {
 		] {
 			let case = TestCase::new(&format!(
 				"use core::{target} as Imported; impl Imported {{}} \
-				 trait Extension {{}} impl Extension for Imported {{}}"
+				 trait Extension {{}} impl Imported: Extension {{}}"
 			));
 			case.diagnostics()
 				.assert_codes(&[DiagnosticCode::ForeignImplTarget]);

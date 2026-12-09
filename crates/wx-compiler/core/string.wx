@@ -238,7 +238,7 @@ impl<M: Memory> Chars<M> {
     }
 }
 
-impl<M: Memory> Iterator for Chars<M> {
+impl<M: Memory> Chars<M>: Iterator {
     type Item = Char;
 
     #[inline]
@@ -250,7 +250,7 @@ impl<M: Memory> Iterator for Chars<M> {
     }
 }
 
-impl<M: Memory> DoubleEndedIterator for Chars<M> {
+impl<M: Memory> Chars<M>: DoubleEndedIterator {
     #[inline]
     func next_back(self: Self) -> (Self, Option<Char>) {
         local len = self.rest.len();
@@ -339,7 +339,7 @@ impl<M: Memory> Builder<M> {
     }
 }
 
-impl<M: Memory> fmt::WriteStr for Builder<M> {
+impl<M: Memory> Builder<M>: fmt::WriteStr {
     /// Byte by byte, counting in each memory's own size: `text` may be in a
     /// memory whose addresses are another width than `M`'s.
     // NOTE: `memory_copy` needs both memories' sizes to be one type, which a

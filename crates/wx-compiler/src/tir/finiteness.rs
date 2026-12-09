@@ -1029,11 +1029,11 @@ mod tests {
 	fn a_projection_resolved_in_the_definition_is_followed() {
 		let id = "trait Id { type This; }\n";
 		assert_infinite(&format!(
-			"{id}impl Id for u32 {{ type This = A; }}\n\
+			"{id}impl u32: Id {{ type This = A; }}\n\
 			 struct A(x: <u32 as Id>::This);"
 		));
 		assert_finite(&format!(
-			"{id}impl Id for u32 {{ type This = u8; }}\n\
+			"{id}impl u32: Id {{ type This = u8; }}\n\
 			 struct A(x: <u32 as Id>::This);\nfunc f(a: A) {{}}"
 		));
 	}
@@ -1209,26 +1209,24 @@ mod tests {
 	const ID: &str = "trait Id { type This; }\nstruct S<T: Id>(x: T::This);\n";
 	const LEVEL: &str = "trait Level { type Child; }\n\
 		struct Table<L: Level>(entries: [L::Child; 4]);\n\
-		impl Level for u16 { type Child = u32; }\n";
+		impl u16: Level { type Child = u32; }\n";
 
 	#[test]
 	fn a_projection_cycle_through_an_impl_is_infinite_at_its_instance() {
 		assert_infinite(&format!(
-			"{ID}impl Id for u32 {{ type This = S<u32>; }}\nfunc f(s: S<u32>) {{}}"
+			"{ID}impl u32: Id {{ type This = S<u32>; }}\nfunc f(s: S<u32>) {{}}"
 		));
 	}
 
 	#[test]
 	fn an_unused_projection_cycle_is_reported_at_the_impl() {
-		assert_infinite(&format!(
-			"{ID}impl Id for u32 {{ type This = S<u32>; }}"
-		));
+		assert_infinite(&format!("{ID}impl u32: Id {{ type This = S<u32>; }}"));
 	}
 
 	#[test]
 	fn a_generic_impl_repeating_its_instance_is_infinite() {
 		assert_infinite(&format!(
-			"{ID}struct W<T>(v: T);\nimpl<T> Id for W<T> {{ type This = S<W<T>>; }}"
+			"{ID}struct W<T>(v: T);\nimpl<T> W<T>: Id {{ type This = S<W<T>>; }}"
 		));
 	}
 
@@ -1236,8 +1234,8 @@ mod tests {
 	fn a_generic_impl_growing_its_instance_exceeds_the_limit() {
 		check(
 			&format!(
-				"{ID}struct W<T>(v: T);\nimpl Id for u8 {{ type This = u8; }}\n\
-				 impl<T: Id> Id for W<T> {{ type This = S<W<W<T>>>; }}\n\
+				"{ID}struct W<T>(v: T);\nimpl u8: Id {{ type This = u8; }}\n\
+				 impl<T: Id> W<T>: Id {{ type This = S<W<W<T>>>; }}\n\
 				 func f(s: S<W<u8>>) {{}}"
 			),
 			|_, diagnostics| {
@@ -1255,9 +1253,9 @@ mod tests {
 	fn an_instance_derived_from_an_infinite_impl_value_is_not_reported_again() {
 		for value in ["S<W<T>>", "S<W<W<T>>>"] {
 			assert_infinite(&format!(
-				"{ID}struct W<T>(v: T);\nimpl Id for u32 {{ type This = u32; }}\n\
+				"{ID}struct W<T>(v: T);\nimpl u32: Id {{ type This = u32; }}\n\
 				 func f(s: S<W<u32>>) {{}}\n\
-				 impl<T: Id> Id for W<T> {{ type This = {value}; }}"
+				 impl<T: Id> W<T>: Id {{ type This = {value}; }}"
 			));
 		}
 	}
@@ -1265,8 +1263,8 @@ mod tests {
 	#[test]
 	fn instances_of_one_struct_at_different_arguments_are_finite() {
 		assert_finite(&format!(
-			"{ID}impl Id for u32 {{ type This = S<u8>; }}\n\
-			 impl Id for u8 {{ type This = u32; }}\n\
+			"{ID}impl u32: Id {{ type This = S<u8>; }}\n\
+			 impl u8: Id {{ type This = u32; }}\n\
 			 func f(s: S<u32>) -> u32 {{ s.x.x }}"
 		));
 	}
@@ -1274,7 +1272,7 @@ mod tests {
 	#[test]
 	fn recursion_through_different_impl_members_is_finite() {
 		assert_finite(&format!(
-			"{LEVEL}impl Level for u32 {{ type Child = Table<u16>; }}\n\
+			"{LEVEL}impl u32: Level {{ type Child = Table<u16>; }}\n\
 			 func f(p: heap::*Table<u32>) -> u32 {{ p.entries[0].entries[1] }}"
 		));
 	}
@@ -1283,7 +1281,7 @@ mod tests {
 	fn recursion_that_shrinks_is_finite() {
 		assert_finite(&format!(
 			"{LEVEL}struct W<T>(v: T);\n\
-			 impl<T: Level> Level for W<T> {{ type Child = Table<T>; }}\n\
+			 impl<T: Level> W<T>: Level {{ type Child = Table<T>; }}\n\
 			 func f(p: heap::*Table<W<W<u16>>>) -> u32 {{\n\
 			 	p.entries[0].entries[1].entries[2]\n\
 			 }}"
@@ -1297,9 +1295,9 @@ mod tests {
 	fn a_finite_instance_reached_through_a_larger_argument_is_finite() {
 		assert_finite(&format!(
 			"{ID}struct W<T>(v: T);\n\
-			 impl<T: Id> Id for W<T> {{ type This = S<T>; }}\n\
-			 impl Id for u8 {{ type This = S<W<W<u16>>>; }}\n\
-			 impl Id for u16 {{ type This = u32; }}\n\
+			 impl<T: Id> W<T>: Id {{ type This = S<T>; }}\n\
+			 impl u8: Id {{ type This = S<W<W<u16>>>; }}\n\
+			 impl u16: Id {{ type This = u32; }}\n\
 			 func f(s: S<W<u8>>) {{}}"
 		));
 	}
@@ -1308,9 +1306,9 @@ mod tests {
 	fn finite_projection_instances_build_and_run() {
 		let source = format!(
 			"#[memory_limits{{ min_pages: 1 }}]\nmemory heap: u32;\n\
-			 {ID}{LEVEL}impl Id for u32 {{ type This = S<u8>; }}\n\
-			 impl Id for u8 {{ type This = u32; }}\n\
-			 impl Level for u32 {{ type Child = Table<u16>; }}\n\
+			 {ID}{LEVEL}impl u32: Id {{ type This = S<u8>; }}\n\
+			 impl u8: Id {{ type This = u32; }}\n\
+			 impl u32: Level {{ type Child = Table<u16>; }}\n\
 			 func instance(value: u32) -> u32 {{\n\
 			 	local s: S<u32> = S(S(value));\n\
 			 	s.x.x\n\

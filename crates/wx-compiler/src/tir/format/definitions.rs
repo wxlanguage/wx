@@ -777,9 +777,9 @@ impl<'a> DefinitionFormatter<'a> {
 					),
 				);
 				f.push(' ');
-				f.push_str(self.name(sema.decls.item(decl.loc).name));
-				f.push_str(" for ");
 				this.write_type(f, header.target().inner.as_written());
+				f.push_str(": ");
+				f.push_str(self.name(sema.decls.item(decl.loc).name));
 			}
 		}
 		Some(())
@@ -1139,7 +1139,7 @@ mod tests {
 			     const WIDTH: u32;\n\
 			 }\n\
 			 struct Meter(value: u32);\n\
-			 impl Sized2 for Meter {\n\
+			 impl Meter: Sized2 {\n\
 			     type Unit = u32;\n\
 			     const WIDTH: u32 = 4;\n\
 			 }",
@@ -1154,8 +1154,8 @@ mod tests {
 			owners.sort();
 			owners
 		};
-		assert_eq!(owners("Unit"), ["impl Sized2 for Meter", "trait Sized2"]);
-		assert_eq!(owners("WIDTH"), ["impl Sized2 for Meter", "trait Sized2"]);
+		assert_eq!(owners("Unit"), ["impl Meter: Sized2", "trait Sized2"]);
+		assert_eq!(owners("WIDTH"), ["impl Meter: Sized2", "trait Sized2"]);
 	}
 
 	#[test]

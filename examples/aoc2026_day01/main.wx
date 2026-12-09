@@ -30,7 +30,7 @@ impl Numbers {
     }
 }
 
-impl Iterator for Numbers {
+impl Numbers: Iterator {
     type Item = u64;
 
     func next(self: Self) -> (Self, Option<u64>) {

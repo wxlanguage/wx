@@ -1620,7 +1620,7 @@ mod tests {
 		    struct Empty();
 		    impl Empty { pub func id(self: Self) -> Self { self } }
 		    struct Caller();
-		    impl Call for Caller {
+		    impl Caller: Call {
 		        type Args = ();
 		        type Result = f32;
 		        func call(self: Self, args: ()) -> f32 { 1.0 }

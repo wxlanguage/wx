@@ -34,7 +34,7 @@ impl Errno {
 }
 
 // A constant is a pattern through the type's `Eq`.
-impl Eq for Errno;
+impl Errno: Eq;
 
 import "wasi_snapshot_preview1" as wasi {
     use super::*;

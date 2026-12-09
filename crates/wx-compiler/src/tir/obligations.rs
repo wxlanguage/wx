@@ -1278,7 +1278,7 @@ mod tests {
 		let case = TestCase::new(indoc! {"
 			trait Tr: StackValue { func bad(self: u32); }
 			struct S();
-			impl Tr for S { func bad(self: u32) {} }
+			impl S: Tr { func bad(self: u32) {} }
 		"});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::InvalidSelfType,
@@ -1322,7 +1322,7 @@ mod tests {
 			type Alias = S;
 			type Ref = heap::&S;
 			trait Identity { type This: StackValue; }
-			impl Identity for S { type This = S; }
+			impl S: Identity { type This = S; }
 		"});
 		case.diagnostics().assert_none();
 	}

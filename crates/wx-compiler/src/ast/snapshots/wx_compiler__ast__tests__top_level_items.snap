@@ -92,7 +92,7 @@ expression: case.tree()
     (result T)
     (block (local (Pair a _) self) a)))
 
-(impl Shape for Point
+(impl Point : Shape
   (type Size u32)
   (const SIDES (type u32) 4)
   (func area (params (self Self)) (result f32) (block 1.0)))

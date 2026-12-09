@@ -131,7 +131,7 @@ pub trait PartialEq: StackValue {
 /// Equality of a type's structure: two values are equal exactly when their
 /// fields are, down to integers compared bit for bit, so equal values are
 /// indistinguishable. The compiler implements it: an impl with no members
-/// (`impl Eq for S;`) asks for it, and every field must be `Eq`; an enum is
+/// (`impl S: Eq;`) asks for it, and every field must be `Eq`; an enum is
 /// `Eq` by rule when its repr is, and a tuple when its elements are. For an
 /// `Eq` type the compiler also supplies `PartialEq`, so `==` is this
 /// comparison.
@@ -217,73 +217,73 @@ pub trait Default: StackValue {
     func default() -> Self;
 }
 
-impl Default for i8 {
+impl i8: Default {
     func default() -> Self {
         0
     }
 }
 
-impl Default for u8 {
+impl u8: Default {
     func default() -> Self {
         0
     }
 }
 
-impl Default for i16 {
+impl i16: Default {
     func default() -> Self {
         0
     }
 }
 
-impl Default for u16 {
+impl u16: Default {
     func default() -> Self {
         0
     }
 }
 
-impl Default for i32 {
+impl i32: Default {
     func default() -> Self {
         0
     }
 }
 
-impl Default for u32 {
+impl u32: Default {
     func default() -> Self {
         0
     }
 }
 
-impl Default for i64 {
+impl i64: Default {
     func default() -> Self {
         0
     }
 }
 
-impl Default for u64 {
+impl u64: Default {
     func default() -> Self {
         0
     }
 }
 
-impl Default for f32 {
+impl f32: Default {
     func default() -> Self {
         0.0
     }
 }
 
-impl Default for f64 {
+impl f64: Default {
     func default() -> Self {
         0.0
     }
 }
 
-impl Default for Bool {
+impl Bool: Default {
     func default() -> Self {
         False
     }
 }
 
-impl Default for Char {
+impl Char: Default {
     func default() -> Self {
         '\0'
     }
@@ -738,84 +738,84 @@ impl i32 {
     }
 }
 
-impl Add for i32 {
+impl i32: Add {
     #[inline]
     func add(self: Self, rhs: Self) -> Self {
         i32_add(self, rhs)
     }
 }
 
-impl Sub for i32 {
+impl i32: Sub {
     #[inline]
     func sub(self: Self, rhs: Self) -> Self {
         i32_sub(self, rhs)
     }
 }
 
-impl Mul for i32 {
+impl i32: Mul {
     #[inline]
     func mul(self: Self, rhs: Self) -> Self {
         i32_mul(self, rhs)
     }
 }
 
-impl Div for i32 {
+impl i32: Div {
     #[inline]
     func div(self: Self, rhs: Self) -> Self {
         i32_div(self, rhs)
     }
 }
 
-impl Rem for i32 {
+impl i32: Rem {
     #[inline]
     func rem(self: Self, rhs: Self) -> Self {
         i32_rem(self, rhs)
     }
 }
 
-impl Neg for i32 {
+impl i32: Neg {
     #[inline]
     func neg(self: Self) -> Self {
         i32_sub(0, self)
     }
 }
 
-impl BitAnd for i32 {
+impl i32: BitAnd {
     #[inline]
     func bitand(self: Self, rhs: Self) -> Self {
         i32_bitand(self, rhs)
     }
 }
 
-impl BitOr for i32 {
+impl i32: BitOr {
     #[inline]
     func bitor(self: Self, rhs: Self) -> Self {
         i32_bitor(self, rhs)
     }
 }
 
-impl BitXor for i32 {
+impl i32: BitXor {
     #[inline]
     func bitxor(self: Self, rhs: Self) -> Self {
         i32_bitxor(self, rhs)
     }
 }
 
-impl Shl for i32 {
+impl i32: Shl {
     #[inline]
     func shl(self: Self, rhs: Self) -> Self {
         i32_shl(self, rhs)
     }
 }
 
-impl Shr for i32 {
+impl i32: Shr {
     #[inline]
     func shr(self: Self, rhs: Self) -> Self {
         i32_shr(self, rhs)
     }
 }
 
-impl BitNot for i32 {
+impl i32: BitNot {
     #[inline]
     func bitnot(self: Self) -> Self {
         i32_bitxor(self, -1)
@@ -834,77 +834,77 @@ impl u32 {
     }
 }
 
-impl Add for u32 {
+impl u32: Add {
     #[inline]
     func add(self: Self, rhs: Self) -> Self {
         transmute(i32_add(transmute(self), transmute(rhs)))
     }
 }
 
-impl Sub for u32 {
+impl u32: Sub {
     #[inline]
     func sub(self: Self, rhs: Self) -> Self {
         transmute(i32_sub(transmute(self), transmute(rhs)))
     }
 }
 
-impl Mul for u32 {
+impl u32: Mul {
     #[inline]
     func mul(self: Self, rhs: Self) -> Self {
         transmute(i32_mul(transmute(self), transmute(rhs)))
     }
 }
 
-impl Div for u32 {
+impl u32: Div {
     #[inline]
     func div(self: Self, rhs: Self) -> Self {
         u32_div(self, rhs)
     }
 }
 
-impl Rem for u32 {
+impl u32: Rem {
     #[inline]
     func rem(self: Self, rhs: Self) -> Self {
         u32_rem(self, rhs)
     }
 }
 
-impl BitAnd for u32 {
+impl u32: BitAnd {
     #[inline]
     func bitand(self: Self, rhs: Self) -> Self {
         transmute(i32_bitand(transmute(self), transmute(rhs)))
     }
 }
 
-impl BitOr for u32 {
+impl u32: BitOr {
     #[inline]
     func bitor(self: Self, rhs: Self) -> Self {
         transmute(i32_bitor(transmute(self), transmute(rhs)))
     }
 }
 
-impl BitXor for u32 {
+impl u32: BitXor {
     #[inline]
     func bitxor(self: Self, rhs: Self) -> Self {
         transmute(i32_bitxor(transmute(self), transmute(rhs)))
     }
 }
 
-impl Shl for u32 {
+impl u32: Shl {
     #[inline]
     func shl(self: Self, rhs: Self) -> Self {
         transmute(i32_shl(transmute(self), transmute(rhs)))
     }
 }
 
-impl Shr for u32 {
+impl u32: Shr {
     #[inline]
     func shr(self: Self, rhs: Self) -> Self {
         u32_shr(self, rhs)
     }
 }
 
-impl BitNot for u32 {
+impl u32: BitNot {
     #[inline]
     func bitnot(self: Self) -> Self {
         transmute(i32_bitxor(transmute(self), -1))
@@ -923,84 +923,84 @@ impl i64 {
     }
 }
 
-impl Add for i64 {
+impl i64: Add {
     #[inline]
     func add(self: Self, rhs: Self) -> Self {
         i64_add(self, rhs)
     }
 }
 
-impl Sub for i64 {
+impl i64: Sub {
     #[inline]
     func sub(self: Self, rhs: Self) -> Self {
         i64_sub(self, rhs)
     }
 }
 
-impl Mul for i64 {
+impl i64: Mul {
     #[inline]
     func mul(self: Self, rhs: Self) -> Self {
         i64_mul(self, rhs)
     }
 }
 
-impl Div for i64 {
+impl i64: Div {
     #[inline]
     func div(self: Self, rhs: Self) -> Self {
         i64_div(self, rhs)
     }
 }
 
-impl Rem for i64 {
+impl i64: Rem {
     #[inline]
     func rem(self: Self, rhs: Self) -> Self {
         i64_rem(self, rhs)
     }
 }
 
-impl Neg for i64 {
+impl i64: Neg {
     #[inline]
     func neg(self: Self) -> Self {
         i64_sub(0, self)
     }
 }
 
-impl BitAnd for i64 {
+impl i64: BitAnd {
     #[inline]
     func bitand(self: Self, rhs: Self) -> Self {
         i64_bitand(self, rhs)
     }
 }
 
-impl BitOr for i64 {
+impl i64: BitOr {
     #[inline]
     func bitor(self: Self, rhs: Self) -> Self {
         i64_bitor(self, rhs)
     }
 }
 
-impl BitXor for i64 {
+impl i64: BitXor {
     #[inline]
     func bitxor(self: Self, rhs: Self) -> Self {
         i64_bitxor(self, rhs)
     }
 }
 
-impl Shl for i64 {
+impl i64: Shl {
     #[inline]
     func shl(self: Self, rhs: Self) -> Self {
         i64_shl(self, rhs)
     }
 }
 
-impl Shr for i64 {
+impl i64: Shr {
     #[inline]
     func shr(self: Self, rhs: Self) -> Self {
         i64_shr(self, rhs)
     }
 }
 
-impl BitNot for i64 {
+impl i64: BitNot {
     #[inline]
     func bitnot(self: Self) -> Self {
         i64_bitxor(self, -1)
@@ -1019,154 +1019,154 @@ impl u64 {
     }
 }
 
-impl Add for u64 {
+impl u64: Add {
     #[inline]
     func add(self: Self, rhs: Self) -> Self {
         transmute(i64_add(transmute(self), transmute(rhs)))
     }
 }
 
-impl Sub for u64 {
+impl u64: Sub {
     #[inline]
     func sub(self: Self, rhs: Self) -> Self {
         transmute(i64_sub(transmute(self), transmute(rhs)))
     }
 }
 
-impl Mul for u64 {
+impl u64: Mul {
     #[inline]
     func mul(self: Self, rhs: Self) -> Self {
         transmute(i64_mul(transmute(self), transmute(rhs)))
     }
 }
 
-impl Div for u64 {
+impl u64: Div {
     #[inline]
     func div(self: Self, rhs: Self) -> Self {
         u64_div(self, rhs)
     }
 }
 
-impl Rem for u64 {
+impl u64: Rem {
     #[inline]
     func rem(self: Self, rhs: Self) -> Self {
         u64_rem(self, rhs)
     }
 }
 
-impl BitAnd for u64 {
+impl u64: BitAnd {
     #[inline]
     func bitand(self: Self, rhs: Self) -> Self {
         transmute(i64_bitand(transmute(self), transmute(rhs)))
     }
 }
 
-impl BitOr for u64 {
+impl u64: BitOr {
     #[inline]
     func bitor(self: Self, rhs: Self) -> Self {
         transmute(i64_bitor(transmute(self), transmute(rhs)))
     }
 }
 
-impl BitXor for u64 {
+impl u64: BitXor {
     #[inline]
     func bitxor(self: Self, rhs: Self) -> Self {
         transmute(i64_bitxor(transmute(self), transmute(rhs)))
     }
 }
 
-impl Shl for u64 {
+impl u64: Shl {
     #[inline]
     func shl(self: Self, rhs: Self) -> Self {
         transmute(i64_shl(transmute(self), transmute(rhs)))
     }
 }
 
-impl Shr for u64 {
+impl u64: Shr {
     #[inline]
     func shr(self: Self, rhs: Self) -> Self {
         u64_shr(self, rhs)
     }
 }
 
-impl BitNot for u64 {
+impl u64: BitNot {
     #[inline]
     func bitnot(self: Self) -> Self {
         transmute(i64_bitxor(transmute(self), -1))
     }
 }
 
-impl Add for f32 {
+impl f32: Add {
     #[inline]
     func add(self: Self, rhs: Self) -> Self {
         f32_add(self, rhs)
     }
 }
 
-impl Sub for f32 {
+impl f32: Sub {
     #[inline]
     func sub(self: Self, rhs: Self) -> Self {
         f32_sub(self, rhs)
     }
 }
 
-impl Mul for f32 {
+impl f32: Mul {
     #[inline]
     func mul(self: Self, rhs: Self) -> Self {
         f32_mul(self, rhs)
     }
 }
 
-impl Div for f32 {
+impl f32: Div {
     #[inline]
     func div(self: Self, rhs: Self) -> Self {
         f32_div(self, rhs)
     }
 }
 
-impl Neg for f32 {
+impl f32: Neg {
     #[inline]
     func neg(self: Self) -> Self {
         f32_neg(self)
     }
 }
 
-impl Add for f64 {
+impl f64: Add {
     #[inline]
     func add(self: Self, rhs: Self) -> Self {
         f64_add(self, rhs)
     }
 }
 
-impl Sub for f64 {
+impl f64: Sub {
     #[inline]
     func sub(self: Self, rhs: Self) -> Self {
         f64_sub(self, rhs)
     }
 }
 
-impl Mul for f64 {
+impl f64: Mul {
     #[inline]
     func mul(self: Self, rhs: Self) -> Self {
         f64_mul(self, rhs)
     }
 }
 
-impl Div for f64 {
+impl f64: Div {
     #[inline]
     func div(self: Self, rhs: Self) -> Self {
         f64_div(self, rhs)
     }
 }
 
-impl Neg for f64 {
+impl f64: Neg {
     #[inline]
     func neg(self: Self) -> Self {
         f64_neg(self)
     }
 }
 
-impl Add for i8 {
+impl i8: Add {
     #[inline]
     func add(self: Self, rhs: Self) -> Self {
         transmute(
@@ -1175,7 +1175,7 @@ impl Add for i8 {
     }
 }
 
-impl Sub for i8 {
+impl i8: Sub {
     #[inline]
     func sub(self: Self, rhs: Self) -> Self {
         transmute(
@@ -1184,7 +1184,7 @@ impl Sub for i8 {
     }
 }
 
-impl Mul for i8 {
+impl i8: Mul {
     #[inline]
     func mul(self: Self, rhs: Self) -> Self {
         transmute(
@@ -1193,7 +1193,7 @@ impl Mul for i8 {
     }
 }
 
-impl Div for i8 {
+impl i8: Div {
     #[inline]
     func div(self: Self, rhs: Self) -> Self {
         transmute(
@@ -1202,7 +1202,7 @@ impl Div for i8 {
     }
 }
 
-impl Rem for i8 {
+impl i8: Rem {
     #[inline]
     func rem(self: Self, rhs: Self) -> Self {
         transmute(
@@ -1211,14 +1211,14 @@ impl Rem for i8 {
     }
 }
 
-impl Neg for i8 {
+impl i8: Neg {
     #[inline]
     func neg(self: Self) -> Self {
         transmute(i32_shr(i32_shl(i32_sub(0, transmute(self)), 24), 24))
     }
 }
 
-impl BitAnd for i8 {
+impl i8: BitAnd {
     #[inline]
     func bitand(self: Self, rhs: Self) -> Self {
         transmute(
@@ -1230,7 +1230,7 @@ impl BitAnd for i8 {
     }
 }
 
-impl BitOr for i8 {
+impl i8: BitOr {
     #[inline]
     func bitor(self: Self, rhs: Self) -> Self {
         transmute(
@@ -1242,7 +1242,7 @@ impl BitOr for i8 {
     }
 }
 
-impl BitXor for i8 {
+impl i8: BitXor {
     #[inline]
     func bitxor(self: Self, rhs: Self) -> Self {
         transmute(
@@ -1254,7 +1254,7 @@ impl BitXor for i8 {
     }
 }
 
-impl Shl for i8 {
+impl i8: Shl {
     #[inline]
     func shl(self: Self, rhs: Self) -> Self {
         transmute(
@@ -1263,7 +1263,7 @@ impl Shl for i8 {
     }
 }
 
-impl Shr for i8 {
+impl i8: Shr {
     #[inline]
     func shr(self: Self, rhs: Self) -> Self {
         transmute(
@@ -1272,35 +1272,35 @@ impl Shr for i8 {
     }
 }
 
-impl BitNot for i8 {
+impl i8: BitNot {
     #[inline]
     func bitnot(self: Self) -> Self {
         transmute(i32_shr(i32_shl(i32_bitxor(transmute(self), -1), 24), 24))
     }
 }
 
-impl Add for u8 {
+impl u8: Add {
     #[inline]
     func add(self: Self, rhs: Self) -> Self {
         transmute(i32_bitand(i32_add(transmute(self), transmute(rhs)), 0xFF))
     }
 }
 
-impl Sub for u8 {
+impl u8: Sub {
     #[inline]
     func sub(self: Self, rhs: Self) -> Self {
         transmute(i32_bitand(i32_sub(transmute(self), transmute(rhs)), 0xFF))
     }
 }
 
-impl Mul for u8 {
+impl u8: Mul {
     #[inline]
     func mul(self: Self, rhs: Self) -> Self {
         transmute(i32_bitand(i32_mul(transmute(self), transmute(rhs)), 0xFF))
     }
 }
 
-impl Div for u8 {
+impl u8: Div {
     #[inline]
     func div(self: Self, rhs: Self) -> Self {
         transmute(
@@ -1312,7 +1312,7 @@ impl Div for u8 {
     }
 }
 
-impl Rem for u8 {
+impl u8: Rem {
     #[inline]
     func rem(self: Self, rhs: Self) -> Self {
         transmute(
@@ -1324,35 +1324,35 @@ impl Rem for u8 {
     }
 }
 
-impl BitAnd for u8 {
+impl u8: BitAnd {
     #[inline]
     func bitand(self: Self, rhs: Self) -> Self {
         transmute(i32_bitand(i32_bitand(transmute(self), transmute(rhs)), 0xFF))
     }
 }
 
-impl BitOr for u8 {
+impl u8: BitOr {
     #[inline]
     func bitor(self: Self, rhs: Self) -> Self {
         transmute(i32_bitand(i32_bitor(transmute(self), transmute(rhs)), 0xFF))
     }
 }
 
-impl BitXor for u8 {
+impl u8: BitXor {
     #[inline]
     func bitxor(self: Self, rhs: Self) -> Self {
         transmute(i32_bitand(i32_bitxor(transmute(self), transmute(rhs)), 0xFF))
     }
 }
 
-impl Shl for u8 {
+impl u8: Shl {
     #[inline]
     func shl(self: Self, rhs: Self) -> Self {
         transmute(i32_bitand(i32_shl(transmute(self), transmute(rhs)), 0xFF))
     }
 }
 
-impl Shr for u8 {
+impl u8: Shr {
     #[inline]
     func shr(self: Self, rhs: Self) -> Self {
         transmute(
@@ -1364,14 +1364,14 @@ impl Shr for u8 {
     }
 }
 
-impl BitNot for u8 {
+impl u8: BitNot {
     #[inline]
     func bitnot(self: Self) -> Self {
         transmute(i32_bitand(i32_bitxor(transmute(self), -1), 0xFF))
     }
 }
 
-impl Add for i16 {
+impl i16: Add {
     #[inline]
     func add(self: Self, rhs: Self) -> Self {
         transmute(
@@ -1380,7 +1380,7 @@ impl Add for i16 {
     }
 }
 
-impl Sub for i16 {
+impl i16: Sub {
     #[inline]
     func sub(self: Self, rhs: Self) -> Self {
         transmute(
@@ -1389,7 +1389,7 @@ impl Sub for i16 {
     }
 }
 
-impl Mul for i16 {
+impl i16: Mul {
     #[inline]
     func mul(self: Self, rhs: Self) -> Self {
         transmute(
@@ -1398,7 +1398,7 @@ impl Mul for i16 {
     }
 }
 
-impl Div for i16 {
+impl i16: Div {
     #[inline]
     func div(self: Self, rhs: Self) -> Self {
         transmute(
@@ -1407,7 +1407,7 @@ impl Div for i16 {
     }
 }
 
-impl Rem for i16 {
+impl i16: Rem {
     #[inline]
     func rem(self: Self, rhs: Self) -> Self {
         transmute(
@@ -1416,14 +1416,14 @@ impl Rem for i16 {
     }
 }
 
-impl Neg for i16 {
+impl i16: Neg {
     #[inline]
     func neg(self: Self) -> Self {
         transmute(i32_shr(i32_shl(i32_sub(0, transmute(self)), 16), 16))
     }
 }
 
-impl BitAnd for i16 {
+impl i16: BitAnd {
     #[inline]
     func bitand(self: Self, rhs: Self) -> Self {
         transmute(
@@ -1435,7 +1435,7 @@ impl BitAnd for i16 {
     }
 }
 
-impl BitOr for i16 {
+impl i16: BitOr {
     #[inline]
     func bitor(self: Self, rhs: Self) -> Self {
         transmute(
@@ -1447,7 +1447,7 @@ impl BitOr for i16 {
     }
 }
 
-impl BitXor for i16 {
+impl i16: BitXor {
     #[inline]
     func bitxor(self: Self, rhs: Self) -> Self {
         transmute(
@@ -1459,7 +1459,7 @@ impl BitXor for i16 {
     }
 }
 
-impl Shl for i16 {
+impl i16: Shl {
     #[inline]
     func shl(self: Self, rhs: Self) -> Self {
         transmute(
@@ -1468,7 +1468,7 @@ impl Shl for i16 {
     }
 }
 
-impl Shr for i16 {
+impl i16: Shr {
     #[inline]
     func shr(self: Self, rhs: Self) -> Self {
         transmute(
@@ -1477,35 +1477,35 @@ impl Shr for i16 {
     }
 }
 
-impl BitNot for i16 {
+impl i16: BitNot {
     #[inline]
     func bitnot(self: Self) -> Self {
         transmute(i32_shr(i32_shl(i32_bitxor(transmute(self), -1), 16), 16))
     }
 }
 
-impl Add for u16 {
+impl u16: Add {
     #[inline]
     func add(self: Self, rhs: Self) -> Self {
         transmute(i32_bitand(i32_add(transmute(self), transmute(rhs)), 0xFFFF))
     }
 }
 
-impl Sub for u16 {
+impl u16: Sub {
     #[inline]
     func sub(self: Self, rhs: Self) -> Self {
         transmute(i32_bitand(i32_sub(transmute(self), transmute(rhs)), 0xFFFF))
     }
 }
 
-impl Mul for u16 {
+impl u16: Mul {
     #[inline]
     func mul(self: Self, rhs: Self) -> Self {
         transmute(i32_bitand(i32_mul(transmute(self), transmute(rhs)), 0xFFFF))
     }
 }
 
-impl Div for u16 {
+impl u16: Div {
     #[inline]
     func div(self: Self, rhs: Self) -> Self {
         transmute(
@@ -1517,7 +1517,7 @@ impl Div for u16 {
     }
 }
 
-impl Rem for u16 {
+impl u16: Rem {
     #[inline]
     func rem(self: Self, rhs: Self) -> Self {
         transmute(
@@ -1529,7 +1529,7 @@ impl Rem for u16 {
     }
 }
 
-impl BitAnd for u16 {
+impl u16: BitAnd {
     #[inline]
     func bitand(self: Self, rhs: Self) -> Self {
         transmute(
@@ -1538,7 +1538,7 @@ impl BitAnd for u16 {
     }
 }
 
-impl BitOr for u16 {
+impl u16: BitOr {
     #[inline]
     func bitor(self: Self, rhs: Self) -> Self {
         transmute(
@@ -1547,7 +1547,7 @@ impl BitOr for u16 {
     }
 }
 
-impl BitXor for u16 {
+impl u16: BitXor {
     #[inline]
     func bitxor(self: Self, rhs: Self) -> Self {
         transmute(
@@ -1556,14 +1556,14 @@ impl BitXor for u16 {
     }
 }
 
-impl Shl for u16 {
+impl u16: Shl {
     #[inline]
     func shl(self: Self, rhs: Self) -> Self {
         transmute(i32_bitand(i32_shl(transmute(self), transmute(rhs)), 0xFFFF))
     }
 }
 
-impl Shr for u16 {
+impl u16: Shr {
     #[inline]
     func shr(self: Self, rhs: Self) -> Self {
         transmute(
@@ -1575,42 +1575,42 @@ impl Shr for u16 {
     }
 }
 
-impl BitNot for u16 {
+impl u16: BitNot {
     #[inline]
     func bitnot(self: Self) -> Self {
         transmute(i32_bitand(i32_bitxor(transmute(self), -1), 0xFFFF))
     }
 }
 
-impl BitAnd for Bool {
+impl Bool: BitAnd {
     #[inline]
     func bitand(self: Self, rhs: Self) -> Self {
         transmute(i32_bitand(transmute(self), transmute(rhs)))
     }
 }
 
-impl BitOr for Bool {
+impl Bool: BitOr {
     #[inline]
     func bitor(self: Self, rhs: Self) -> Self {
         transmute(i32_bitor(transmute(self), transmute(rhs)))
     }
 }
 
-impl BitXor for Bool {
+impl Bool: BitXor {
     #[inline]
     func bitxor(self: Self, rhs: Self) -> Self {
         transmute(i32_bitxor(transmute(self), transmute(rhs)))
     }
 }
 
-impl Not for Bool {
+impl Bool: Not {
     #[inline]
     func not(self: Self) -> Self {
         i32_eqz(transmute(self))
     }
 }
 
-impl PartialEq for f32 {
+impl f32: PartialEq {
     #[inline]
     func eq(self: Self, other: Self) -> Bool {
         f32_eq(self, other)
@@ -1622,7 +1622,7 @@ impl PartialEq for f32 {
     }
 }
 
-impl PartialEq for f64 {
+impl f64: PartialEq {
     #[inline]
     func eq(self: Self, other: Self) -> Bool {
         f64_eq(self, other)
@@ -1634,7 +1634,7 @@ impl PartialEq for f64 {
     }
 }
 
-impl PartialOrd for i32 {
+impl i32: PartialOrd {
     #[inline]
     func lt(self: Self, other: Self) -> Bool {
         i32_lt(self, other)
@@ -1656,7 +1656,7 @@ impl PartialOrd for i32 {
     }
 }
 
-impl PartialOrd for u32 {
+impl u32: PartialOrd {
     #[inline]
     func lt(self: Self, other: Self) -> Bool {
         u32_lt(self, other)
@@ -1678,7 +1678,7 @@ impl PartialOrd for u32 {
     }
 }
 
-impl PartialOrd for i64 {
+impl i64: PartialOrd {
     #[inline]
     func lt(self: Self, other: Self) -> Bool {
         i64_lt(self, other)
@@ -1700,7 +1700,7 @@ impl PartialOrd for i64 {
     }
 }
 
-impl PartialOrd for u64 {
+impl u64: PartialOrd {
     #[inline]
     func lt(self: Self, other: Self) -> Bool {
         u64_lt(self, other)
@@ -1722,7 +1722,7 @@ impl PartialOrd for u64 {
     }
 }
 
-impl PartialOrd for i8 {
+impl i8: PartialOrd {
     #[inline]
     func lt(self: Self, other: Self) -> Bool {
         i32_lt(transmute(self), transmute(other))
@@ -1744,7 +1744,7 @@ impl PartialOrd for i8 {
     }
 }
 
-impl PartialOrd for u8 {
+impl u8: PartialOrd {
     #[inline]
     func lt(self: Self, other: Self) -> Bool {
         u32_lt(transmute(self), transmute(other))
@@ -1766,7 +1766,7 @@ impl PartialOrd for u8 {
     }
 }
 
-impl PartialOrd for i16 {
+impl i16: PartialOrd {
     #[inline]
     func lt(self: Self, other: Self) -> Bool {
         i32_lt(transmute(self), transmute(other))
@@ -1788,7 +1788,7 @@ impl PartialOrd for i16 {
     }
 }
 
-impl PartialOrd for u16 {
+impl u16: PartialOrd {
     #[inline]
     func lt(self: Self, other: Self) -> Bool {
         u32_lt(transmute(self), transmute(other))
@@ -1810,7 +1810,7 @@ impl PartialOrd for u16 {
     }
 }
 
-impl PartialOrd for f32 {
+impl f32: PartialOrd {
     #[inline]
     func lt(self: Self, other: Self) -> Bool {
         f32_lt(self, other)
@@ -1832,7 +1832,7 @@ impl PartialOrd for f32 {
     }
 }
 
-impl PartialOrd for f64 {
+impl f64: PartialOrd {
     #[inline]
     func lt(self: Self, other: Self) -> Bool {
         f64_lt(self, other)
@@ -1854,7 +1854,7 @@ impl PartialOrd for f64 {
     }
 }
 
-impl PartialOrd for Bool {
+impl Bool: PartialOrd {
     #[inline]
     func lt(self: Self, other: Self) -> Bool {
         u32_lt(transmute(self), transmute(other))
@@ -1876,7 +1876,7 @@ impl PartialOrd for Bool {
     }
 }
 
-impl PartialOrd for Char {
+impl Char: PartialOrd {
     #[inline]
     func lt(self: Self, other: Self) -> Bool {
         self.value < other.value
@@ -1898,88 +1898,88 @@ impl PartialOrd for Char {
     }
 }
 
-impl Eq for u8;
+impl u8: Eq;
 
-impl Eq for u16;
+impl u16: Eq;
 
-impl Eq for u32;
+impl u32: Eq;
 
-impl Eq for u64;
+impl u64: Eq;
 
-impl Eq for i8;
+impl i8: Eq;
 
-impl Eq for i16;
+impl i16: Eq;
 
-impl Eq for i32;
+impl i32: Eq;
 
-impl Eq for i64;
+impl i64: Eq;
 
-impl Eq for Char;
+impl Char: Eq;
 
-impl Ord for u8 {
+impl u8: Ord {
     #[inline]
     func cmp(self: Self, other: Self) -> Ordering {
         Ordering::of(self, other)
     }
 }
 
-impl Ord for u16 {
+impl u16: Ord {
     #[inline]
     func cmp(self: Self, other: Self) -> Ordering {
         Ordering::of(self, other)
     }
 }
 
-impl Ord for u32 {
+impl u32: Ord {
     #[inline]
     func cmp(self: Self, other: Self) -> Ordering {
         Ordering::of(self, other)
     }
 }
 
-impl Ord for u64 {
+impl u64: Ord {
     #[inline]
     func cmp(self: Self, other: Self) -> Ordering {
         Ordering::of(self, other)
     }
 }
 
-impl Ord for i8 {
+impl i8: Ord {
     #[inline]
     func cmp(self: Self, other: Self) -> Ordering {
         Ordering::of(self, other)
     }
 }
 
-impl Ord for i16 {
+impl i16: Ord {
     #[inline]
     func cmp(self: Self, other: Self) -> Ordering {
         Ordering::of(self, other)
     }
 }
 
-impl Ord for i32 {
+impl i32: Ord {
     #[inline]
     func cmp(self: Self, other: Self) -> Ordering {
         Ordering::of(self, other)
     }
 }
 
-impl Ord for i64 {
+impl i64: Ord {
     #[inline]
     func cmp(self: Self, other: Self) -> Ordering {
         Ordering::of(self, other)
     }
 }
 
-impl Ord for Bool {
+impl Bool: Ord {
     #[inline]
     func cmp(self: Self, other: Self) -> Ordering {
         Ordering::of(self, other)
     }
 }
 
-impl Ord for Char {
+impl Char: Ord {
     #[inline]
     func cmp(self: Self, other: Self) -> Ordering {
         Ordering::of(self, other)
@@ -2012,35 +2012,35 @@ pub trait SignedInt: StackValue {
     type Unsigned: UnsignedInt where { Signed = Self };
 }
 
-impl UnsignedInt for u8 {
+impl u8: UnsignedInt {
     type Signed = i8;
 }
 
-impl UnsignedInt for u16 {
+impl u16: UnsignedInt {
     type Signed = i16;
 }
 
-impl UnsignedInt for u32 {
+impl u32: UnsignedInt {
     type Signed = i32;
 }
 
-impl UnsignedInt for u64 {
+impl u64: UnsignedInt {
     type Signed = i64;
 }
 
-impl SignedInt for i8 {
+impl i8: SignedInt {
     type Unsigned = u8;
 }
 
-impl SignedInt for i16 {
+impl i16: SignedInt {
     type Unsigned = u16;
 }
 
-impl SignedInt for i32 {
+impl i32: SignedInt {
     type Unsigned = u32;
 }
 
-impl SignedInt for i64 {
+impl i64: SignedInt {
     type Unsigned = u64;
 }
 

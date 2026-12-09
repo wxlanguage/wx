@@ -20,7 +20,7 @@ pub trait Float: StackValue {
     const FRAC_PI_2: Self;
 }
 
-impl Float for f32 {
+impl f32: Float {
     func sin(self: Self) -> Self {
         sinf::sinf(self)
     }
@@ -36,7 +36,7 @@ impl Float for f32 {
     const FRAC_PI_2: Self = 1.0;
 }
 
-impl Float for f64 {
+impl f64: Float {
     func sin(self: Self) -> Self {
         sin::sin(self)
     }

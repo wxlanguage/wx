@@ -513,7 +513,7 @@ pub(super) enum Assumption {
 /// func f<T: Tr where { A = U::A }, U: Tr where { A = T::A }>() {}
 /// // T::A -> U::A -> T::A through equalities: a tautology, T::A stays abstract
 ///
-/// impl Tr for W { type A = <W as Tr>::A; }
+/// impl W: Tr { type A = <W as Tr>::A; }
 /// // W::A -> W::A through a definition only: a cycle, reported by its member
 /// ```
 pub(super) enum SolverFrame {
@@ -526,7 +526,7 @@ pub(super) enum SolverFrame {
 	/// caller may assume, not what a type is, so a loop through one is a
 	/// tautology.
 	Equality,
-	/// A definition: an impl member's value being judged (`impl Tr for W
+	/// A definition: an impl member's value being judged (`impl W: Tr
 	/// { type A = u32; }` rewrites `W::A` to `u32`). Selected by
 	/// `requested_by` (`None` when its own check asked). The member's verdict is
 	/// `InProgress` while this frame is on the stack, as a signature's query state
@@ -542,7 +542,7 @@ pub(super) enum SolverFrame {
 	/// parameters in its own scope (`impl<T: Tr where { A = W<T> }> ..`
 	/// proves `T: Tr` and `T::A = W<T>`). Selecting the impl for those same
 	/// parameters there again closes a loop; for other arguments it is
-	/// ordinary recursion (`impl<T: Tr> Tr for Box<T>`). `bound` is the bound
+	/// ordinary recursion (`impl<T: Tr> Box<T>: Tr`). `bound` is the bound
 	/// being proved, where a loop it owns is reported; the budget is the
 	/// judgement's own, as for a member.
 	Requirements {
@@ -2124,8 +2124,8 @@ impl Semantics {
 	/// Whether `ty`, normalized, has `required_trait` by the rule of
 	/// structural equality: an enum is `Eq` and `PartialEq` when its repr is
 	/// `Eq`, a tuple when every element is, and any other type is
-	/// `PartialEq` when its `Eq` impl applies (`impl Eq for u8 {}`, `impl Eq
-	/// for S {}`), since the compiler then supplies its `==`. `None` when the
+	/// `PartialEq` when its `Eq` impl applies (`impl u8: Eq {}`, `impl S:
+	/// Eq {}`), since the compiler then supplies its `==`. `None` when the
 	/// rule says nothing: any other trait, `Eq` of a type that is neither an
 	/// enum nor a tuple (its impl decides), and `PartialEq` of a type with no
 	/// `Eq`, such as a float with its written impl.
@@ -3059,7 +3059,7 @@ impl Semantics {
 		// this builder's normalization machinery) — so a receiver whose
 		// *nested* type argument is still an unreduced projection (e.g.
 		// `Wrap<S::Item>`) would otherwise fail to match a concrete impl
-		// (`impl Result for Wrap<i32>`) even when that projection reduces to
+		// (`impl Wrap<i32>: Result`) even when that projection reduces to
 		// exactly what the impl requires. Every caller of this function
 		// (`find_trait_impl`, `type_satisfies_trait`, generic-impl matching)
 		// converges here, so normalizing once, here, closes the gap for all

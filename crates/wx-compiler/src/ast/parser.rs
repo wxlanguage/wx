@@ -362,6 +362,33 @@ fn report_unknown_token(file_id: FileId, span: TextSpan) -> Diagnostic<FileId> {
 		)
 }
 
+/// A token in an impl header that the bound syntax `Target: Trait` invites
+/// but an impl does not take: Rust's `impl Trait for Target`, a second trait
+/// (`+`), or associated items set in a `where` clause.
+fn report_impl_header_token(
+	file_id: FileId,
+	token: Spanned<Token>,
+) -> Diagnostic<FileId> {
+	let (message, note) = match token.inner {
+		Token::Keyword(Keyword::For) => {
+			("an impl names its type first", "write `impl Target: Trait`")
+		}
+		Token::Keyword(Keyword::Where) => (
+			"an impl defines its associated items in its block",
+			"write `type Name = Type;` inside the impl's block",
+		),
+		_ => (
+			"an impl implements one trait",
+			"write a separate impl for each trait",
+		),
+	};
+	Diagnostic::error()
+		.with_code(DiagnosticCode::UnexpectedToken.code())
+		.with_message(message)
+		.with_label(Label::primary(file_id, token.span))
+		.with_note(note)
+}
+
 fn report_invalid_item(file_id: FileId, span: TextSpan) -> Diagnostic<FileId> {
 	Diagnostic::error()
 		.with_code(DiagnosticCode::InvalidItem.code())
@@ -4099,23 +4126,29 @@ impl<'ctx> Parser<'ctx> {
 		}
 	}
 
-	/// `impl Target { ... }` or `impl Trait for Target { ... }`. The block
-	/// may be left out (`impl Eq for Errno;`), which means the same as an
-	/// empty one; the item then ends at its target, and a `;` follows it.
+	/// `impl Target { ... }` or `impl Target: Trait { ... }`, the trait
+	/// written as in a bound on `Target`. The block may be left out
+	/// (`impl Errno: Eq;`), which means the same as an empty one; the item
+	/// then ends at its header, and a `;` follows it.
 	fn parse_impl_item(parser: &mut Parser) -> Result<Spanned<Item>, ()> {
 		let impl_span = parser.lexer.next().span;
 
 		let generic_params = parser.parse_optional_generic_params()?;
 
-		let (first_path, first_end) = parser.parse_type_path_ending()?;
-		let (trait_name, target, target_end) =
-			if let Some(Keyword::For) = parser.peek_keyword() {
-				parser.lexer.next(); // consume `for`
-				let (target, end) = parser.parse_type_path_ending()?;
-				(Some(first_path), target, end)
-			} else {
-				(None, first_path, first_end)
-			};
+		let (target, target_end) = parser.parse_type_path_ending()?;
+		parser.reject_in_impl_header(&[Token::Keyword(Keyword::For)])?;
+		let (trait_name, header_end) = match parser.lexer.next_if(Token::Colon)
+		{
+			Some(_) => {
+				let (trait_name, end) = parser.parse_type_path_ending()?;
+				parser.reject_in_impl_header(&[
+					Token::Plus,
+					Token::Keyword(Keyword::Where),
+				])?;
+				(Some(trait_name), end)
+			}
+			None => (None, target_end),
+		};
 
 		let (open_brace, items, end) = if parser.lexer.peek().inner
 			== Token::OpenBrace
@@ -4124,7 +4157,7 @@ impl<'ctx> Parser<'ctx> {
 			let items = parser.push_delimited_nodes(items);
 			(Some(items.span.start), items.inner, items.span.end)
 		} else {
-			(None, List::EMPTY, target_end)
+			(None, List::EMPTY, header_end)
 		};
 
 		let span = TextSpan::new(impl_span.start, end);
@@ -4146,6 +4179,18 @@ impl<'ctx> Parser<'ctx> {
 			},
 		};
 		Ok(Spanned { inner, span })
+	}
+
+	/// Reports the next token if it is one of `rejected`, the tokens a bound
+	/// takes there and an impl header does not ([`report_impl_header_token`]).
+	fn reject_in_impl_header(&mut self, rejected: &[Token]) -> Result<(), ()> {
+		if !rejected.contains(&self.lexer.peek().inner) {
+			return Ok(());
+		}
+		let token = self.lexer.next();
+		self.diagnostics
+			.push(report_impl_header_token(self.file_id, token));
+		Err(())
 	}
 
 	fn parse_trait_item(parser: &mut Parser) -> Result<Spanned<Item>, ()> {

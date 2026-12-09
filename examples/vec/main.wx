@@ -26,7 +26,7 @@ impl BumpAllocator {
     }
 }
 
-impl Allocator for BumpAllocator {
+impl BumpAllocator: Allocator {
     type Mem = heap;
 
     func allocate(self: heap::*Self, layout: Layout<heap>) -> heap::*u8 {

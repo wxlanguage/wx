@@ -1441,7 +1441,7 @@ mod tests {
 				func make(value: u32) -> Self;
 			}
 			struct S(value: u32);
-			impl Make for S {
+			impl S: Make {
 				func make(value: u32) -> Self { S(0) }
 			}
 			func concrete(value: u32) -> S {
@@ -1692,7 +1692,7 @@ mod tests {
 			impl S {
 				func make() -> Self { Self() }
 			}
-			impl Tr for S {
+			impl S: Tr {
 				func id(self: Self) -> Self { self }
 			}
 		"});
@@ -1726,7 +1726,7 @@ mod tests {
 		};
 		assert_eq!(actual_trait, trait_index);
 		assert_eq!(
-			a.at("impl Tr for S {\n\tfunc id(self: Self)", "Self"),
+			a.at("impl S: Tr {\n\tfunc id(self: Self)", "Self"),
 			Some(Reference::TraitImplSelf(implementation))
 		);
 		let MemberKind::Method(function) = a.trait_member("Tr", "id") else {
@@ -2202,7 +2202,7 @@ mod tests {
 				),
 				(
 					NameUse::Trait,
-					format!("impl {name} for S {{}}"),
+					format!("impl S: {name} {{}}"),
 					DiagnosticCode::NotATraitBound,
 				),
 			] {
@@ -2425,7 +2425,7 @@ mod tests {
 		let analysis = Analysis::new(indoc! {"
 			struct Wrap<T>(value: T);
 			trait Show { func show<U>(self: Self, u: U) -> u32; }
-			impl<T> Show for Wrap<T> {
+			impl<T> Wrap<T>: Show {
 			    func show<U>(self: Self, u: U) -> u32 { 0 }
 			}
 			func free<A>(a: A) {}
@@ -2452,7 +2452,7 @@ mod tests {
 		// The impl's header, by its target as written.
 		let target = SourceSpan::new(
 			analysis.file,
-			analysis.span("for Wrap<T>", "Wrap"),
+			analysis.span("> Wrap<T>: Show", "Wrap"),
 		);
 		let header = (0..analysis.sema.trait_impls.len())
 			.map(|index| {

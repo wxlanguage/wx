@@ -383,7 +383,7 @@ fn test_top_level_items() {
             pub const ZERO: u8 = 0;
             pub func first(self: Self) -> T { local Pair(a, _) = self; a }
         }
-        impl Shape for Point {
+        impl Point: Shape {
             type Size = u32;
             const SIDES: u32 = 4;
             func area(self: Self) -> f32 { 1.0 }
@@ -593,9 +593,9 @@ fn test_impl() {
 
 #[test]
 fn test_impl_trait_for_type() {
-	// impl Trait for Type — trait implementation block
+	// impl Type: Trait — trait implementation block
 	let case = TestCase::new(indoc! {"
-        impl Drawable for Point {
+        impl Point: Drawable {
             func draw(self: Self) {
                 draw_point(self.x, self.y)
             }
@@ -626,12 +626,12 @@ fn test_impl_trait_for_type() {
 
 #[test]
 fn an_impl_may_leave_out_its_block() {
-	// `impl Eq for Errno;` is an impl without members, as `{}` is; it ends at
-	// its target, type arguments included, and a `;` follows it.
+	// `impl Errno: Eq;` is an impl without members, as `{}` is; it ends at
+	// its header, type arguments included, and a `;` follows it.
 	let case = TestCase::new(indoc! {"
-        impl<T: Eq> Eq for Pair<T>;
+        impl<T: Eq> Pair<T>: Eq;
         impl Errno;
-        impl Eq for Errno {}
+        impl Errno: Eq {}
     "});
 	case.diagnostics().assert_none();
 	let Item::TraitImpl {
@@ -643,8 +643,8 @@ fn an_impl_may_leave_out_its_block() {
 	assert_eq!((*open_brace, items.len()), (None, 0));
 	assert_eq!(
 		case.item_source(0),
-		"impl<T: Eq> Eq for Pair<T>",
-		"the item ends at its target's type arguments"
+		"impl<T: Eq> Pair<T>: Eq",
+		"the item ends at its trait's type arguments"
 	);
 	let Item::InherentImpl { open_brace, .. } = case.item(1) else {
 		panic!("item 1 is {}, not an impl", item_kind(case.item(1)))
@@ -657,14 +657,44 @@ fn an_impl_may_leave_out_its_block() {
 }
 
 #[test]
+fn an_impl_header_takes_its_type_then_one_trait() {
+	// `Target: Trait` is spelled like a bound, but an impl proves one trait
+	// and defines its members in its block: what a bound takes beyond that is
+	// reported at the token, as is Rust's trait-first order.
+	for (source, token, saying) in [
+		("impl Tr for X {}", "for", "an impl names its type first"),
+		("impl X: A + B {}", "+", "an impl implements one trait"),
+		(
+			"impl X: Tr where { Item = u8 } {}",
+			"where",
+			"an impl defines its associated items in its block",
+		),
+	] {
+		let case = TestCase::new(source);
+		case.diagnostics().assert_error_with(
+			DiagnosticCode::UnexpectedToken,
+			|diagnostic| {
+				assert_eq!(diagnostic.message, saying, "{source}");
+				let at = source.find(token).unwrap();
+				assert_eq!(
+					diagnostic.labels[0].range,
+					at..at + token.len(),
+					"{source}"
+				);
+			},
+		);
+	}
+}
+
+#[test]
 fn an_impl_without_a_block_wants_a_semicolon() {
 	// Like any item that does not end in `}`: the next item still starts
 	// without its `;`, which a module's block warns about.
-	let case = TestCase::new("impl Eq for Errno\nstruct Errno(code: u16);");
+	let case = TestCase::new("impl Errno: Eq\nstruct Errno(code: u16);");
 	case.diagnostics().assert_none();
 	assert!(matches!(case.item(1), Item::Struct { .. }));
 	let case =
-		TestCase::new("mod m { impl Eq for Errno\nstruct Errno(code: u16); }");
+		TestCase::new("mod m { impl Errno: Eq\nstruct Errno(code: u16); }");
 	case.diagnostics()
 		.assert_codes(&[DiagnosticCode::MissingSemicolon]);
 }
@@ -782,7 +812,7 @@ fn test_trait_items() {
 #[test]
 fn test_pub_on_impl_assoc_type_is_recorded() {
 	let case = TestCase::new(indoc! {"
-        impl Widget for Button {
+        impl Button: Widget {
             pub type Assoc = u32;
         }
     "});
@@ -2861,7 +2891,7 @@ fn test_module_pub_items_and_associated_types() {
             func next(self: Self) -> Self::Item;
         }
 
-        impl Iterator for Range {
+        impl Range: Iterator {
             type Item = i32;
 
             func next(self: Self) -> Self::Item {
@@ -3940,7 +3970,7 @@ fn self_is_a_type_parameter_name() {
 fn test_impl_trait_multi_segment_trait_name() {
 	// `impl gfx::Drawable for Point` — trait_name must be two path segments.
 	let case = TestCase::new(indoc! {"
-        impl gfx::Drawable for Point {
+        impl Point: gfx::Drawable {
             func draw(self: Self) {}
         }
     "});
@@ -4695,7 +4725,7 @@ fn test_declared_types_parse_their_bounds() {
         type B<T: Ord>: Ord + Eq = T;
         package type P: Memory where { Size = u32 };
         type Plain = u32;
-        impl Tr for S { type Item: Ord = u32; }
+        impl S: Tr { type Item: Ord = u32; }
     "});
 	case.diagnostics().assert_none();
 	let bounds = |at| match case.item(at) {
@@ -5393,7 +5423,7 @@ fn self_path_root_is_rejected_and_recovered_as_mod() {
 		("func f(x: self::P) {}", None),
 		("func f(p: P) { local self::P(x) = p; }", None),
 		("func f() { self::a::b(); }", None),
-		("impl self::Tr for self::S {}", None),
+		("impl self::S: self::Tr {}", None),
 	] {
 		let case = TestCase::new(source);
 		let expected_count = source.matches("self::").count();

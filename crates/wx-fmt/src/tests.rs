@@ -141,7 +141,7 @@ fn test_format_declared_type_bounds() {
 
         pub package type P: Memory where { Size = u32 };
 
-        impl Tr for S {
+        impl S: Tr {
             type Item: Ord = u32;
         }
     "};
@@ -492,8 +492,8 @@ fn a_pub_checking_rejects_is_kept() {
         trait Widget {
             pub func render(self: Self);
         }
-        pub impl Widget for Button {}
-        pub impl Eq for Button;
+        pub impl Button: Widget {}
+        pub impl Button: Eq;
         import "host" as host {
             pub func send();
         }
@@ -506,8 +506,8 @@ fn a_pub_checking_rejects_is_kept() {
                 pub func render(self: Self);
             }
 
-            pub impl Widget for Button;
-            pub impl Eq for Button;
+            pub impl Button: Widget;
+            pub impl Button: Eq;
 
             import "host" as host {
                 pub func send();
@@ -520,27 +520,27 @@ fn a_pub_checking_rejects_is_kept() {
 
 #[test]
 fn an_impl_with_no_members_is_written_without_a_block() {
-	// `impl Eq for T;` and `impl Eq for T {}` mean the same, and the first is
+	// `impl T: Eq;` and `impl T: Eq {}` mean the same, and the first is
 	// how an impl with no members is written. Without a block, the impl ends
 	// in `;` and keeps the author's grouping, as a `struct` does.
 	let source = indoc! {"
         struct Errno(code: u16);
-        impl Eq for Errno
+        impl Errno: Eq
         struct Pair<T>(a: T, b: T);
-        impl<T: Eq>  Eq for Pair<T>;
-        impl Eq for Char {}
-        impl Eq for Bool {
+        impl<T: Eq>  Pair<T>: Eq;
+        impl Char: Eq {}
+        impl Bool: Eq {
         }
     "};
 	assert_eq!(
 		checked_format(source, 80, 4),
 		indoc! {"
             struct Errno(code: u16);
-            impl Eq for Errno;
+            impl Errno: Eq;
             struct Pair<T>(a: T, b: T);
-            impl<T: Eq> Eq for Pair<T>;
-            impl Eq for Char;
-            impl Eq for Bool;
+            impl<T: Eq> Pair<T>: Eq;
+            impl Char: Eq;
+            impl Bool: Eq;
         "}
 	);
 }
@@ -554,7 +554,7 @@ fn an_empty_impl_holding_a_comment_keeps_its_block() {
         impl Errno {
             // Constants come with the errno table.
         }
-        impl Eq for Errno {} // structural
+        impl Errno: Eq {} // structural
     "};
 	assert_eq!(
 		checked_format(source, 80, 4),
@@ -565,7 +565,7 @@ fn an_empty_impl_holding_a_comment_keeps_its_block() {
                 // Constants come with the errno table.
             }
 
-            impl Eq for Errno; // structural
+            impl Errno: Eq; // structural
         "}
 	);
 }
@@ -1303,7 +1303,7 @@ fn test_format_pattern_constants() {
 #[test]
 fn test_format_impl_trait_items() {
 	let case = TestCase::new(indoc! {"
-        impl Iterator for Range {
+        impl Range: Iterator {
             type Item = i32;
 
             func next(self: Self) -> Self::Item {
@@ -1325,7 +1325,7 @@ fn test_format_impl_trait_items() {
 	assert_eq!(
 		output,
 		indoc! {"
-            impl Iterator for Range {
+            impl Range: Iterator {
                 type Item = i32;
 
                 func next(self: Self) -> Self::Item {
@@ -2380,7 +2380,7 @@ fn test_format_comments_preserved() {
 		fmt(indoc! {"
             trait T {}
             struct Foo();
-            impl T for Foo {
+            impl Foo: T {
                 // methods tbd
             }
         "}),
@@ -2389,7 +2389,7 @@ fn test_format_comments_preserved() {
 
             struct Foo();
 
-            impl T for Foo {
+            impl Foo: T {
                 // methods tbd
             }
         "},
@@ -2503,7 +2503,7 @@ fn test_format_impl_trait_multi_segment() {
 	// rendered with `::` separators (exercises build_path_segments for
 	// the ImplTrait trait_name field).
 	let case = TestCase::new(indoc! {"
-        impl module::Drawable for Point {
+        impl Point: module::Drawable {
             func draw(self: Self) {}
         }
     "});
@@ -2521,7 +2521,7 @@ fn test_format_impl_trait_multi_segment() {
 	assert_eq!(
 		output,
 		indoc! {"
-            impl module::Drawable for Point {
+            impl Point: module::Drawable {
                 func draw(self: Self) {}
             }
         "}
@@ -2531,10 +2531,10 @@ fn test_format_impl_trait_multi_segment() {
 #[test]
 fn test_format_impl_trait_generic_type_params() {
 	// Regression test: build_impl_trait_definition previously dropped the
-	// impl's own generic_params (e.g. `impl<T> Trait for Type<T>` lost `<T>`),
+	// impl's own generic_params (e.g. `impl<T> Type<T>: Trait` lost `<T>`),
 	// silently changing the code's meaning.
 	let case = TestCase::new(indoc! {"
-        impl<T> Trait for Wrapper<T> {
+        impl<T> Wrapper<T>: Trait {
             func get(self: Self) -> T {
                 self.value
             }
@@ -2554,7 +2554,7 @@ fn test_format_impl_trait_generic_type_params() {
 	assert_eq!(
 		output,
 		indoc! {"
-            impl<T> Trait for Wrapper<T> {
+            impl<T> Wrapper<T>: Trait {
                 func get(self: Self) -> T {
                     self.value
                 }
@@ -3605,7 +3605,7 @@ fn function_bodies_always_break() {
 		for source in [
 			"impl Point { func f(self: Self) -> i32 { 1 } }",
 			"trait T { func f(self: Self) -> i32 { 1 } }",
-			"impl T for Point { func f(self: Self) -> i32 { 1 } }",
+			"impl Point: T { func f(self: Self) -> i32 { 1 } }",
 		] {
 			let output = checked_format(source, 80, 4);
 			assert!(

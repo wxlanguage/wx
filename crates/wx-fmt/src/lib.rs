@@ -119,7 +119,6 @@ define_text! {
 		EqSp             => " = ",
 		EqBare           => " =",
 		Else             => " else ",
-		ForKw            => " for ",
 		LabelColon       => " :",
 		Space            => " ",
 		SpaceLBrace      => " {",
@@ -1261,7 +1260,7 @@ impl<'a> Builder<'a> {
 		}
 	}
 
-	/// `impl Target { ... }` or `impl Trait for Target { ... }`, or, with no
+	/// `impl Target { ... }` or `impl Target: Trait { ... }`, or, with no
 	/// block written, the same header and `;`.
 	/// Whether an impl written with a block keeps it: an empty one is
 	/// written `impl X;`, the same impl, unless it holds a comment, which
@@ -1305,12 +1304,12 @@ impl<'a> Builder<'a> {
 		let mut nodes: Vec<NodeId> = vec![self.text(Text::Impl)];
 		nodes.extend(generic_params);
 		nodes.push(self.text(Text::Space));
+		nodes.push(self.build_type_path(self.ast.list(target.segments)));
 		if let Some(trait_name) = trait_name {
+			nodes.push(self.text(Text::ColonSp));
 			nodes
 				.push(self.build_type_path(self.ast.list(trait_name.segments)));
-			nodes.push(self.text(Text::ForKw));
 		}
-		nodes.push(self.build_type_path(self.ast.list(target.segments)));
 		if !has_block {
 			nodes.push(self.text(Text::Semi));
 			return self.arena.concat(&nodes);

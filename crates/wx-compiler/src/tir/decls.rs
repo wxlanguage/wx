@@ -165,7 +165,7 @@ pub enum NameUse {
 	Type,
 	/// A bound (`T: X`, `trait Y: X`) or `<T as X>`: a trait or typeset.
 	Bound,
-	/// The trait in `impl X for T`: a declared trait, never a typeset.
+	/// The trait in `impl T: X`: a declared trait, never a typeset.
 	Trait,
 	/// A `use` path's segment with more after it, or its first: a namespace
 	/// the path continues into.
@@ -818,8 +818,8 @@ pub enum MemberOwner {
 	TraitImpl(TraitImplIdx),
 }
 
-/// A function's synthetic `impl Call for <function>`, which holds `Args` and
-/// `Result`, and its `impl Function for <function>`, which declares nothing
+/// A function's synthetic `impl <function>: Call`, which holds `Args` and
+/// `Result`, and its `impl <function>: Function`, which declares nothing
 /// (like a `global mut`'s `GlobalMut` impl). Pre-allocated for the same
 /// reason as `MemoryDecl`'s own fields.
 #[derive(Clone, Copy)]
@@ -835,7 +835,7 @@ pub struct FunctionImpls {
 /// expression remains in the AST for later resolution.
 ///
 /// `trait_impl_index`/`size_assoc_type_index` are this memory's synthetic
-/// `impl Memory for <memory>` — pre-allocated unconditionally, here. Like a
+/// `impl <memory>: Memory` — pre-allocated unconditionally, here. Like a
 /// typeset's generated impls (see `TypesetDecl`), nothing forces these
 /// through a query of their own: they're populated as a side effect of
 /// resolving this memory's own signature. Allocating the slot never depends
@@ -873,9 +873,9 @@ pub struct MemoryLimits {
 /// this architecture doesn't have yet).
 ///
 /// `trait_impl_index`/`value_assoc_type_index` are this global's synthetic
-/// `impl Global for <global>`, unconditionally pre-allocated for the same
+/// `impl <global>: Global`, unconditionally pre-allocated for the same
 /// reason as `MemoryDecl`'s own fields. `mut_trait_impl_index` is the
-/// additional `impl GlobalMut for <global>` a `global mut` declaration also
+/// additional `impl <global>: GlobalMut` a `global mut` declaration also
 /// gets (`GlobalMut` declares no members of its own — an empty impl is
 /// enough to make it a dispatch candidate) — genuinely absent for a
 /// non-`mut` global, unlike the other two fields.
@@ -3730,8 +3730,8 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 		)
 	}
 
-	/// Pre-allocates a function's synthetic `impl Call for <function>` and
-	/// `impl Function for <function>` — see `FunctionImpls`.
+	/// Pre-allocates a function's synthetic `impl <function>: Call` and
+	/// `impl <function>: Function` — see `FunctionImpls`.
 	fn synthesize_function_impls(
 		&mut self,
 		file_id: FileId,
@@ -6335,7 +6335,7 @@ mod tests {
 				pub func render(self: Self);
 			}
 			struct Button();
-			pub impl Widget for Button {
+			pub impl Button: Widget {
 				pub const SIZE: u32 = 1;
 				pub type Assoc = u32;
 				pub func render(self: Self) {}
@@ -7117,7 +7117,7 @@ mod tests {
 				const SIDES: u32;
 				func area(self: Self) -> u32;
 			}
-			impl Shape for Point {
+			impl Point: Shape {
 				type Unit = u32;
 				const SIDES: u32 = 0;
 				func area(self: Self) -> u32 { 0 }
@@ -7332,7 +7332,7 @@ mod tests {
 				func get(self: Self, value: Unknown) -> Unknown { missing }
 				const VALUE: Unknown = missing;
 			}
-			impl Api for Host {
+			impl Host: Api {
 				func make() -> Unknown { missing }
 				func get(self: Self, value: Unknown) -> Unknown { missing }
 				const VALUE: Unknown = missing;
@@ -7449,8 +7449,8 @@ mod tests {
 		for source in [
 			"trait T { type X; func X(); }",
 			"trait T { type X; const X: i32; }",
-			"trait T {} struct S(); impl T for S { type X = (); func X() {} }",
-			"trait T {} struct S(); impl T for S { type X = (); const X: i32 = 1; }",
+			"trait T {} struct S(); impl S: T { type X = (); func X() {} }",
+			"trait T {} struct S(); impl S: T { type X = (); const X: i32 = 1; }",
 			"struct S(); impl S { type X = (); const X: i32 = 1; }",
 		] {
 			TestCase::new_core(source)
@@ -7606,7 +7606,7 @@ mod tests {
 		for source in [
 			"trait T { func f(original: i32); func f(replacement: i32); func after(); }",
 			"struct S(); impl S { func f(original: i32) {} func f(replacement: i32) {} func after() {} }",
-			"trait T {} struct S(); impl T for S { func f(original: i32) {} func f(replacement: i32) {} func after() {} }",
+			"trait T {} struct S(); impl S: T { func f(original: i32) {} func f(replacement: i32) {} func after() {} }",
 		] {
 			let case = TestCase::new_core(source);
 			case.diagnostics()
@@ -7773,7 +7773,7 @@ mod tests {
 		for source in [
 			"trait T { func f(x: i32, x: i32, tail: i32); }",
 			"struct S(); impl S { func f(x: i32, x: i32, tail: i32) {} }",
-			"trait T {} struct S(); impl T for S { func f(x: i32, x: i32, tail: i32) {} }",
+			"trait T {} struct S(); impl S: T { func f(x: i32, x: i32, tail: i32) {} }",
 		] {
 			let case = TestCase::new_core(source);
 			case.diagnostics()
@@ -7804,7 +7804,7 @@ mod tests {
 		for source in [
 			"trait T { func f(x: i32, self: Self); }",
 			"struct S(); impl S { func f(x: i32, self: Self) {} }",
-			"trait T {} struct S(); impl T for S { func f(x: i32, self: Self) {} }",
+			"trait T {} struct S(); impl S: T { func f(x: i32, self: Self) {} }",
 		] {
 			let case = TestCase::new_core(source);
 			case.diagnostics()
@@ -7858,7 +7858,7 @@ mod tests {
 				func method(self: Self, x: i32) {}
 				func associated(x: i32) {}
 			}
-			impl T for S {
+			impl S: T {
 				func method(self: Self, x: i32) {}
 				func associated(x: i32) {}
 			}
@@ -9046,7 +9046,7 @@ mod inner {
 				#[inline]
 				func inherent(self: Self) {}
 			}
-			impl T for S {
+			impl S: T {
 				#[inline]
 				func required(self: Self) {}
 			}

@@ -70,7 +70,7 @@ impl<Mem: Memory> BumpAllocator<Mem> {
     }
 }
 
-impl<Mem: Memory> Allocator for BumpAllocator<Mem> {
+impl<Mem: Memory> BumpAllocator<Mem>: Allocator {
     type Mem = Mem;
 
     func allocate(self: Mem::*Self, layout: Layout<Mem>) -> Mem::*u8 {

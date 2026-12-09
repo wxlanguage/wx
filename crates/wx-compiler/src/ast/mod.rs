@@ -1214,8 +1214,8 @@ pub enum Item {
 		open_brace: Option<TextOffset>,
 		items: List<ImplItem>,
 	},
-	/// `impl Trait for Type { ... }` / `impl<T> Trait for Type<T> { ... }`,
-	/// or `impl Eq for Type;`
+	/// `impl Type: Trait { ... }` / `impl<T> Type<T>: Trait { ... }`,
+	/// or `impl Type: Eq;`
 	TraitImpl {
 		generic_params: List<GenericParam>,
 		/// `<` through `>`, when written.

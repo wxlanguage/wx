@@ -40,14 +40,14 @@ pub trait Format: StackValue {
     func format<W: WriteStr>(self: Self, w: W) -> W;
 }
 
-impl Format for Char {
+impl Char: Format {
     #[inline]
     func format<W: WriteStr>(self: Self, w: W) -> W {
         w.write_char(self)
     }
 }
 
-impl Format for u64 {
+impl u64: Format {
     /// In decimal, without leading zeros.
     func format<W: WriteStr>(self: Self, w: W) -> W {
         // The largest power of ten not above `self`, then each digit from it.
@@ -66,28 +66,28 @@ impl Format for u64 {
     }
 }
 
-impl Format for u32 {
+impl u32: Format {
     #[inline]
     func format<W: WriteStr>(self: Self, w: W) -> W {
         u64_extend_u32(self).format(w)
     }
 }
 
-impl Format for u16 {
+impl u16: Format {
     #[inline]
     func format<W: WriteStr>(self: Self, w: W) -> W {
         transmute::<u16, u32>(self).format(w)
     }
 }
 
-impl Format for u8 {
+impl u8: Format {
     #[inline]
     func format<W: WriteStr>(self: Self, w: W) -> W {
         transmute::<u8, u32>(self).format(w)
     }
 }
 
-impl Format for i64 {
+impl i64: Format {
     /// In decimal, with `-` before a negative value.
     func format<W: WriteStr>(self: Self, w: W) -> W {
         if (self >= 0) { return transmute::<i64, u64>(self).format(w) };
@@ -96,7 +96,7 @@ impl Format for i64 {
     }
 }
 
-impl Format for i32 {
+impl i32: Format {
     #[inline]
     func format<W: WriteStr>(self: Self, w: W) -> W {
         i64_extend_i32(self).format(w)

@@ -35,7 +35,7 @@ struct ChatSlot(
 
 struct Roll(count: u32, sides: u32);
 
-impl Default for Roll {
+impl Roll: Default {
     func default() -> Self {
         Roll{ count: 0, sides: 0 }
     }
@@ -503,7 +503,7 @@ func show_score(res: Response, chat_id: i64) -> Response {
 }
 
 // ── application ──────────────────────────────────────────────────────────────
-impl telegram::Bot for App {
+impl App: telegram::Bot {
     type Action = Action;
 
     func command(

@@ -16,7 +16,7 @@ memory heap: u32;
 // dropped with the allocator when the query returns.
 struct Bump(mut next: RawPtr<heap, u8>);
 
-impl Allocator for Bump {
+impl Bump: Allocator {
     type Mem = heap;
 
     func allocate(self: heap::*Self, layout: Layout<heap>) -> heap::*u8 {

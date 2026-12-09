@@ -40,7 +40,7 @@ trait Element: StackValue {
     func widen(self: Self) -> Self::Wide;
 }
 
-impl Element for u8 {
+impl u8: Element {
     type Wide = u32;
 
     func widen(self: Self) -> u32 {
@@ -48,7 +48,7 @@ impl Element for u8 {
     }
 }
 
-impl Element for f32 {
+impl f32: Element {
     type Wide = Vec2;
 
     func widen(self: Self) -> Vec2 {
@@ -56,7 +56,7 @@ impl Element for f32 {
     }
 }
 
-impl Element for Rgba {
+impl Rgba: Element {
     type Wide = Pair<u32, u32>;
 
     func widen(self: Self) -> Pair<u32, u32> {

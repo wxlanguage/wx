@@ -2779,10 +2779,10 @@ mod tests {
 		    pub func double(self: Self) -> u32 { self.v + self.v }
 		    pub func make() -> Inner { Inner(0) }
 		}
-		impl Show for Inner {
+		impl Inner: Show {
 		    func show(self: Self) -> u32 { self.v }
 		}
-		impl Peek for Inner {
+		impl Inner: Peek {
 		    func peek(self: heap::&Self) -> u32 { self.v }
 		}
 		struct Outer(inner: Inner, n: u32);
@@ -2912,7 +2912,7 @@ mod tests {
 		    pub func new() -> Self { Self(0) }
 		    pub func get(self: Self) -> u32 { Self::ZERO }
 		}
-		impl Show for P {
+		impl P: Show {
 		    func show(self: Self) -> u32 { P::get(self) }
 		    func make() -> Self { P::new() }
 		}

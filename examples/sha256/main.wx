@@ -42,7 +42,7 @@ pub trait SizeExt: PointerSize {
     func as_u32(self: Self) -> u32;
 }
 
-impl SizeExt for u32 {
+impl u32: SizeExt {
     #[inline]
     func as_u64(self: Self) -> u64 {
         u64_extend_u32(self)
@@ -64,7 +64,7 @@ impl SizeExt for u32 {
     }
 }
 
-impl SizeExt for u64 {
+impl u64: SizeExt {
     #[inline]
     func as_u64(self: Self) -> u64 {
         self

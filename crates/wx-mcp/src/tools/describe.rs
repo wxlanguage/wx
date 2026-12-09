@@ -197,7 +197,7 @@ impl Point {
 trait Describe {
     func describe() -> u32;
 }
-impl Describe for Point {
+impl Point: Describe {
     func describe() -> u32 { 1 }
 }
 func main() {}
@@ -218,10 +218,10 @@ struct Point(x: i32)
 A point on the plane.
 
 members:
-  impl Describe for Point
-    func describe() -> u32
   impl Point
     func origin() -> Point
+  impl Point: Describe
+    func describe() -> u32
 
 implements: Describe"
 		);
@@ -251,8 +251,8 @@ implements: Describe"
 			"\
 trait Marker {}
 struct Point(x: i32);
-impl Marker for Point {}
-impl Marker for u8 {}
+impl Point: Marker {}
+impl u8: Marker {}
 ",
 		)]);
 		let analysis = fixture.analysis();
@@ -263,7 +263,7 @@ impl Marker for u8 {}
 		.unwrap();
 		assert!(
 			text.ends_with(
-				"implemented for:\n  Point  [main.wx:3:17]\n  u8  [main.wx:4:17]"
+				"implemented for:\n  Point  [main.wx:3:6]\n  u8  [main.wx:4:6]"
 			),
 			"{text}"
 		);

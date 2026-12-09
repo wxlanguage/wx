@@ -127,7 +127,7 @@ impl Sri {
     }
 }
 
-impl Eq for Sri;
+impl Sri: Eq;
 
 /// Per-invocation context passed to every Myrmic cell handler.
 ///

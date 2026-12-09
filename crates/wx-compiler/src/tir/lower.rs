@@ -2655,7 +2655,7 @@ mod tests {
 		let source = r#"
 			trait Scale { const VALUE: const_float = 1.25; }
 			struct S();
-			impl Scale for S {}
+			impl S: Scale {}
 			func value<T: Scale where { const VALUE: f32 }>() -> f64 { T::VALUE }
 			func run() -> f64 { value::<S>() }
 			export run as "run";
@@ -2924,7 +2924,7 @@ mod tests {
 				pub const SUCCESS: Self = Self(0);
 				pub const BADF: Self = Self(8);
 			}
-			impl Eq for Errno {}
+			impl Errno: Eq {}
 			func f(x: u16) -> u32 {
 				match (Errno(x)) {
 					Errno::SUCCESS => 10,
@@ -5737,13 +5737,13 @@ mod tests {
 				pub trait A: StackValue {
 					func extension(self: Self) -> u32 { 1 }
 				}
-				impl A for super::S {}
+				impl super::S: A {}
 			}
 			mod b {
 				pub trait B: StackValue {
 					func extension(self: Self) -> u32 { 2 }
 				}
-				impl B for super::S {}
+				impl super::S: B {}
 			}
 			use a::A as Imported;
 			func bounded<T: b::B>(x: T) -> u32 { x.extension() }
@@ -5767,13 +5767,13 @@ mod tests {
 			trait Shape: StackValue { func area(self: Self) -> u32; }
 			struct Square(side: u32);
 			struct Rect(w: u32, h: u32);
-			impl Shape for Square {
+			impl Square: Shape {
 				func area(self: Self) -> u32 {
 					local Square(s) = self;
 					s * s
 				}
 			}
-			impl Shape for Rect {
+			impl Rect: Shape {
 				func area(self: Self) -> u32 {
 					local Rect(w, h) = self;
 					w * h
@@ -5801,10 +5801,10 @@ mod tests {
 			}
 			struct A(v: u32);
 			struct B(v: u32);
-			impl Counter for A {
+			impl A: Counter {
 				func base(self: Self) -> u32 { local A(v) = self; v }
 			}
-			impl Counter for B {
+			impl B: Counter {
 				func base(self: Self) -> u32 { local B(v) = self; v }
 				func next(self: Self) -> u32 { self.base() + 100 }
 			}
@@ -5847,8 +5847,8 @@ mod tests {
 			trait Sized { const SIZE: u32; }
 			struct Small();
 			struct Big();
-			impl Sized for Small { const SIZE: u32 = 4; }
-			impl Sized for Big { const SIZE: u32 = 64; }
+			impl Small: Sized { const SIZE: u32 = 4; }
+			impl Big: Sized { const SIZE: u32 = 64; }
 			func size<T: Sized>() -> u32 { T::SIZE }
 			func run() -> u32 { size::<Small>() + size::<Big>() * 100 + Big::SIZE }
 			export { run as "run" }
@@ -6245,7 +6245,7 @@ mod tests {
 	fn compound_assignment_through_a_concrete_operator_impl() {
 		let source = r#"
             struct Total(value: i32);
-            impl Add for Total {
+            impl Total: Add {
                 func add(self: Self, rhs: Self) -> Self {
                     Total(self.value + rhs.value)
                 }
@@ -6270,7 +6270,7 @@ mod tests {
 	fn a_concrete_compound_operand_runs_before_the_target_read() {
 		let source = r#"
             struct Total(value: i32);
-            impl Add for Total {
+            impl Total: Add {
                 func add(self: Self, rhs: Self) -> Self {
                     Total(self.value + rhs.value)
                 }
@@ -7224,9 +7224,9 @@ mod tests {
             struct Open();
             struct Conn<S>(fd: i32);
             trait CanSend {}
-            impl CanSend for Open {}
+            impl Open: CanSend {}
             trait Fallback: StackValue { func send(self: Self) -> i32; }
-            impl<S> Fallback for Conn<S> { func send(self: Self) -> i32 { 99 } }
+            impl<S> Conn<S>: Fallback { func send(self: Self) -> i32 { 99 } }
             impl<S: CanSend> Conn<S> { func send(self: Self) -> i32 { self.fd + 1 } }
             func run() -> i32 { Conn::<Open>{ fd: 41 }.send() }
             export { run as "run" }
@@ -7322,7 +7322,7 @@ mod tests {
 	fn a_trait_impl_method_is_a_direct_call() {
 		let source = r#"
             struct P(value: i32);
-            impl Add for P {
+            impl P: Add {
                 func add(self: Self, rhs: Self) -> P {
                     P(self.value + rhs.value)
                 }
@@ -7386,11 +7386,11 @@ mod tests {
 		let source = r#"
             enum Color(value: u8) { Red = 0, Green = 1 }
             struct P(x: i32, y: u64);
-            impl Eq for P {}
+            impl P: Eq {}
             struct Pair<T>(a: T, b: T);
-            impl<T: Eq> Eq for Pair<T> {}
+            impl<T: Eq> Pair<T>: Eq {}
             struct Unit();
-            impl Eq for Unit {}
+            impl Unit: Eq {}
             func same<T: PartialEq>(a: T, b: T) -> Bool { a == b }
             func structs(x: i32) -> Bool { P(1, 2) == P(x, 2) && P(1, 2) != P(1, 3) }
             func tuples(x: i32) -> Bool { (x, x) == (1, 1) }
@@ -7967,7 +7967,7 @@ mod tests {
 	fn a_struct_constant_pattern_compares_its_fields() {
 		let source = r#"
             struct P(x: i32, y: u64);
-            impl Eq for P {}
+            impl P: Eq {}
             const TEN: P = P(10, 1);
             func run(x: i32) -> i32 {
                 match (P(x, 1)) {
@@ -7991,7 +7991,7 @@ mod tests {
 	fn a_multi_field_aggregate_constant_matches_through_eq() {
 		let source = r#"
             struct Pair(a: i32, b: i32);
-            impl Eq for Pair {}
+            impl Pair: Eq {}
             const ORIGIN: Pair = Pair(0, 0);
             func run(p: Pair) -> i32 {
                 match (p) {
@@ -9791,7 +9791,7 @@ mod tests {
 			memory heap: u32;
 			struct Buf<const N: u32>(data: heap::&[u8; N]);
 			trait Count: StackValue { func count(self: Self) -> u32; }
-			impl<const N: u32> Count for Buf<N> {
+			impl<const N: u32> Buf<N>: Count {
 				func count(self: Self) -> u32 { N * 2 }
 			}
 			impl<const N: u32> Buf<N> {
@@ -11328,7 +11328,7 @@ mod tests {
 
 			struct Bag();
 
-			impl Container for Bag {
+			impl Bag: Container {
 				type Item = u32;
 			}
 
@@ -11705,11 +11705,11 @@ mod tests {
 
 				pub struct Val(pub v: i32);
 
-				impl Scale for Val {
+				impl Val: Scale {
 					func scale(self: Self) -> i32 { self.v * FACTOR }
 				}
 
-				impl Scale for i32 {
+				impl i32: Scale {
 					func scale(self: Self) -> i32 { self + FACTOR }
 				}
 
@@ -11725,7 +11725,7 @@ mod tests {
 				package "ops" as b { const FACTOR = 10 }
 
 				struct Local(v: i32);
-				impl a::Scale for Local {
+				impl Local: a::Scale {
 					func scale(self: Self) -> i32 { self.v + 1 }
 				}
 

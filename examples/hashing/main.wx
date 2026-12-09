@@ -89,7 +89,7 @@ impl Fnv {
 // `write_bytes` and `hash` are derived in the trait; a hasher may override the
 // word/byte-run methods as fast paths, as long as it computes the same hash the
 // default would.
-impl Hasher for Fnv {
+impl Fnv: Hasher {
     #[inline]
     func write_byte(self: Self, byte: u8) -> Self {
         Self{
@@ -105,21 +105,21 @@ impl Hasher for Fnv {
     }
 }
 
-impl Hash for i32 {
+impl i32: Hash {
     #[inline]
     func hash<H: Hasher>(self: Self, state: H) -> H {
         state.write_u32(transmute::<i32, u32>(self))
     }
 }
 
-impl Hash for u32 {
+impl u32: Hash {
     #[inline]
     func hash<H: Hasher>(self: Self, state: H) -> H {
         state.write_u32(self)
     }
 }
 
-impl Hash for u64 {
+impl u64: Hash {
     #[inline]
     func hash<H: Hasher>(self: Self, state: H) -> H {
         state.write_u64(self)
@@ -130,7 +130,7 @@ impl Hash for u64 {
 /// is not part of the value and may be uninitialized.
 struct Point(x: i32, y: i32);
 
-impl Hash for Point {
+impl Point: Hash {
     #[inline]
     func hash<H: Hasher>(self: Self, state: H) -> H {
         local s = state.write_u32(transmute::<i32, u32>(self.x));
@@ -145,7 +145,7 @@ memory heap: u32;
 /// `Str` is a `StackValue` and hashing one allocates nothing.
 struct Str(bytes: heap::&[u8]);
 
-impl Hash for Str {
+impl Str: Hash {
     func hash<H: Hasher>(self: Self, state: H) -> H {
         // Length-prefix variable-length data, so nested values stay distinct.
         local s = state.write_u32(self.bytes.len());

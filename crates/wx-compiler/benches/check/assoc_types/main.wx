@@ -27,7 +27,7 @@ struct Mapped<C, M>(source: C, mapper: M);
 struct Zipped<A, B>(left: A, right: B);
 struct Both<A, B>(a: A, b: B);
 
-impl<T: StackValue> Container for Repeat<T> {
+impl<T: StackValue> Repeat<T>: Container {
     type Item = T;
 
     func get(self: Self, index: u32) -> T {
@@ -40,7 +40,7 @@ impl<T: StackValue> Container for Repeat<T> {
     }
 }
 
-impl Container for Range {
+impl Range: Container {
     type Item = u32;
 
     func get(self: Self, index: u32) -> u32 {
@@ -52,10 +52,7 @@ impl Container for Range {
     }
 }
 
-impl<
-    C: Container,
-    M: Mapper where { In = C::Item },
-> Container for Mapped<C, M> {
+impl<C: Container, M: Mapper where { In = C::Item }> Mapped<C, M>: Container {
     type Item = M::Out;
 
     func get(self: Self, index: u32) -> M::Out {
@@ -67,7 +64,7 @@ impl<
     }
 }
 
-impl<A: Container, B: Container> Container for Zipped<A, B> {
+impl<A: Container, B: Container> Zipped<A, B>: Container {
     type Item = Both<A::Item, B::Item>;
 
     func get(self: Self, index: u32) -> Both<A::Item, B::Item> {
@@ -85,7 +82,7 @@ struct Half();
 struct Sum2();
 struct Compose<F, G>(f: F, g: G);
 
-impl Mapper for Double {
+impl Double: Mapper {
     type In = u32;
     type Out = u32;
 
@@ -94,7 +91,7 @@ impl Mapper for Double {
     }
 }
 
-impl Mapper for Widen {
+impl Widen: Mapper {
     type In = u32;
     type Out = u64;
 
@@ -103,7 +100,7 @@ impl Mapper for Widen {
     }
 }
 
-impl Mapper for Half {
+impl Half: Mapper {
     type In = u64;
     type Out = u64;
 
@@ -112,7 +109,7 @@ impl Mapper for Half {
     }
 }
 
-impl Mapper for Sum2 {
+impl Sum2: Mapper {
     type In = Both<u64, u64>;
     type Out = u64;
 
@@ -121,7 +118,7 @@ impl Mapper for Sum2 {
     }
 }
 
-impl<F: Mapper, G: Mapper where { In = F::Out }> Mapper for Compose<F, G> {
+impl<F: Mapper, G: Mapper where { In = F::Out }> Compose<F, G>: Mapper {
     type In = F::In;
     type Out = G::Out;
 
@@ -133,7 +130,7 @@ impl<F: Mapper, G: Mapper where { In = F::Out }> Mapper for Compose<F, G> {
 struct Add64();
 struct Count<T>(unused: T);
 
-impl Reducer for Add64 {
+impl Add64: Reducer {
     type Acc = u64;
     type Value = u64;
 
@@ -146,7 +143,7 @@ impl Reducer for Add64 {
     }
 }
 
-impl<T: StackValue> Reducer for Count<T> {
+impl<T: StackValue> Count<T>: Reducer {
     type Acc = u32;
     type Value = T;
 

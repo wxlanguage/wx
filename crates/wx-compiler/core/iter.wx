@@ -38,7 +38,7 @@ pub trait DoubleEndedIterator: Iterator {
 /// inner iterator's `next_back`, and the other way around.
 pub struct Rev<I: DoubleEndedIterator>(inner: I);
 
-impl<I: DoubleEndedIterator> Iterator for Rev<I> {
+impl<I: DoubleEndedIterator> Rev<I>: Iterator {
     type Item = I::Item;
 
     #[inline]
@@ -48,7 +48,7 @@ impl<I: DoubleEndedIterator> Iterator for Rev<I> {
     }
 }
 
-impl<I: DoubleEndedIterator> DoubleEndedIterator for Rev<I> {
+impl<I: DoubleEndedIterator> Rev<I>: DoubleEndedIterator {
     #[inline]
     func next_back(self: Self) -> (Self, Option<I::Item>) {
         local (inner, step) = self.inner.next();
