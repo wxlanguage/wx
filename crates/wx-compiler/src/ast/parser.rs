@@ -132,25 +132,20 @@ fn report_missing_separator(
 		)
 }
 
-pub struct UnclosedDelimiterDiagnostic {
-	pub file_id: FileId,
-	pub open_span: TextSpan,
-	pub close_token: Token,
-	pub expected_close_span: TextSpan,
-}
-
-/// Whether `token` ends what encloses a list delimited by `delimiters`, so
-/// the list, left unclosed, stops before it: the end of the file, or a
-/// closing delimiter or `;` that is not the list's own separator.
-fn ends_enclosing(token: Token, delimiters: Delimiters) -> bool {
-	token == Token::Eof
-		|| (matches!(
-			token,
-			Token::CloseParen
-				| Token::CloseBrace
-				| Token::CloseBracket
-				| Token::SemiColon
-		) && token != delimiters.separator.token())
+fn report_unexpected_closer(
+	file_id: FileId,
+	closer: Spanned<Token>,
+) -> Diagnostic<FileId> {
+	Diagnostic::error()
+		.with_code(DiagnosticCode::UnexpectedToken.code())
+		.with_message(format!(
+			"unexpected closing delimiter `{}`",
+			closer.inner
+		))
+		.with_label(
+			Label::primary(file_id, closer.span)
+				.with_message("no matching opening delimiter"),
+		)
 }
 
 /// Whether `token` closes a list with `close`: a `>>` closes an angle list,
@@ -158,25 +153,6 @@ fn ends_enclosing(token: Token, delimiters: Delimiters) -> bool {
 fn closes(token: Token, close: Token) -> bool {
 	token == close
 		|| (close == Token::RightArrow && token == Token::DoubleRightArrow)
-}
-
-fn report_unclosed_delimiter(
-	details: UnclosedDelimiterDiagnostic,
-) -> Diagnostic<FileId> {
-	Diagnostic::error()
-		.with_code(DiagnosticCode::UnclosedDelimiter.code())
-		.with_message("unclosed delimiter")
-		.with_label(
-			Label::primary(details.file_id, details.expected_close_span)
-				.with_message(format!(
-					"consider adding `{}` here",
-					details.close_token
-				)),
-		)
-		.with_label(
-			Label::secondary(details.file_id, details.open_span)
-				.with_message("unclosed delimiter"),
-		)
 }
 
 fn report_invalid_integer_literal(
@@ -610,13 +586,84 @@ pub struct Parser<'input> {
 	file_id: FileId,
 	ast: AstBuilder,
 	diagnostics: Vec<Diagnostic<FileId>>,
+	open_delimiters: OpenDelimiters,
 }
 
-/// The tokens that open, separate and close a delimited list.
+/// Counts of currently open `(`, `{`, `[` delimiters, used to tell whether a
+/// closing delimiter belongs to an enclosing construct or is stray.
+#[derive(Default)]
+struct OpenDelimiters([u32; 3]);
+
+impl OpenDelimiters {
+	fn open(&mut self, delimiter: Delimiter) {
+		if let Some(slot) = delimiter.slot() {
+			self.0[slot] += 1;
+		}
+	}
+
+	fn close(&mut self, delimiter: Delimiter) {
+		if let Some(slot) = delimiter.slot() {
+			debug_assert!(self.0[slot] > 0);
+			self.0[slot] -= 1;
+		}
+	}
+
+	fn is_open(&self, delimiter: Delimiter) -> bool {
+		delimiter.slot().is_some_and(|slot| self.0[slot] > 0)
+	}
+}
+
+/// A paired single-character delimiter.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Delimiter {
+	Paren,
+	Brace,
+	Bracket,
+	Angle,
+}
+
+impl Delimiter {
+	fn open(self) -> Token {
+		match self {
+			Delimiter::Paren => Token::OpenParen,
+			Delimiter::Brace => Token::OpenBrace,
+			Delimiter::Bracket => Token::OpenBracket,
+			Delimiter::Angle => Token::LeftArrow,
+		}
+	}
+
+	fn close(self) -> Token {
+		match self {
+			Delimiter::Paren => Token::CloseParen,
+			Delimiter::Brace => Token::CloseBrace,
+			Delimiter::Bracket => Token::CloseBracket,
+			Delimiter::Angle => Token::RightArrow,
+		}
+	}
+
+	fn slot(self) -> Option<usize> {
+		match self {
+			Delimiter::Paren => Some(0),
+			Delimiter::Brace => Some(1),
+			Delimiter::Bracket => Some(2),
+			Delimiter::Angle => None,
+		}
+	}
+
+	fn from_close(token: Token) -> Option<Self> {
+		match token {
+			Token::CloseParen => Some(Delimiter::Paren),
+			Token::CloseBrace => Some(Delimiter::Brace),
+			Token::CloseBracket => Some(Delimiter::Bracket),
+			_ => None,
+		}
+	}
+}
+
+/// The delimiter pair and item separator of a delimited list.
 #[derive(Clone, Copy)]
 struct Delimiters {
-	open: Token,
-	close: Token,
+	pair: Delimiter,
 	separator: Separator,
 }
 
@@ -636,33 +683,31 @@ impl Separator {
 	}
 }
 
-/// `( a, b )`
-/// An angle-bracketed list: type arguments or generic parameters.
-const ANGLES: Delimiters = Delimiters {
-	open: Token::LeftArrow,
-	close: Token::RightArrow,
-	separator: Separator::Comma,
-};
+impl Delimiters {
+	/// An angle-bracketed list: type arguments or generic parameters.
+	const ANGLES: Self = Self {
+		pair: Delimiter::Angle,
+		separator: Separator::Comma,
+	};
 
-const PARENS: Delimiters = Delimiters {
-	open: Token::OpenParen,
-	close: Token::CloseParen,
-	separator: Separator::Comma,
-};
+	/// `( a, b )`
+	const PARENS: Self = Self {
+		pair: Delimiter::Paren,
+		separator: Separator::Comma,
+	};
 
-/// `{ a, b }`
-const BRACES: Delimiters = Delimiters {
-	open: Token::OpenBrace,
-	close: Token::CloseBrace,
-	separator: Separator::Comma,
-};
+	/// `{ a, b }`
+	const BRACES: Self = Self {
+		pair: Delimiter::Brace,
+		separator: Separator::Comma,
+	};
 
-/// `{ a; b }`
-const BLOCK: Delimiters = Delimiters {
-	open: Token::OpenBrace,
-	close: Token::CloseBrace,
-	separator: Separator::Semicolon,
-};
+	/// `{ a; b }`
+	const BLOCK: Self = Self {
+		pair: Delimiter::Brace,
+		separator: Separator::Semicolon,
+	};
+}
 
 /// A delimited list as parsed: its items, its span, delimiters included,
 /// and whether a separator follows the last item. Nearly every list has a
@@ -804,6 +849,7 @@ impl<'ctx> Parser<'ctx> {
 			file_id,
 			ast: AstBuilder::default(),
 			diagnostics: Vec::new(),
+			open_delimiters: OpenDelimiters::default(),
 		};
 
 		let mut items: Vec<Spanned<ItemNode>> = Vec::new();
@@ -972,8 +1018,35 @@ impl<'ctx> Parser<'ctx> {
 		delimiters: Delimiters,
 		item: ItemParser<T>,
 	) -> Result<Delimited<T>, ()> {
-		let open = self.next_expect(delimiters.open)?.span;
+		let open = self.next_expect(delimiters.pair.open())?.span;
 		Ok(self.separated_after(delimiters, open, item))
+	}
+
+	/// Whether `token` ends what encloses a list delimited by `delimiters`, so
+	/// the list, left unclosed, stops before it: the end of the file, `;` (when
+	/// not the list's own separator), or a closing delimiter whose opener is
+	/// active outside this list.
+	fn ends_enclosing(&self, token: Token, delimiters: Delimiters) -> bool {
+		token == Token::Eof
+			|| (token == Token::SemiColon
+				&& delimiters.separator != Separator::Semicolon)
+			|| Delimiter::from_close(token)
+				.is_some_and(|d| self.open_delimiters.is_open(d))
+	}
+
+	/// Consumes and reports any closing delimiters that have no matching
+	/// opener around the current position. Returns whether any were consumed.
+	fn consume_stray_closers(&mut self) -> bool {
+		let mut consumed = false;
+		while Delimiter::from_close(self.lexer.peek().inner)
+			.is_some_and(|d| !self.open_delimiters.is_open(d))
+		{
+			let stray = self.lexer.next();
+			self.diagnostics
+				.push(report_unexpected_closer(self.file_id, stray));
+			consumed = true;
+		}
+		consumed
 	}
 
 	/// [`Parser::separated`], with the opening token at `open` consumed
@@ -990,13 +1063,16 @@ impl<'ctx> Parser<'ctx> {
 	) -> Delimited<T> {
 		let mut items: SmallVec<[Spanned<T>; 4]> = SmallVec::new();
 		let mut trailing = false;
+		let close_token = delimiters.pair.close();
+		self.open_delimiters.open(delimiters.pair);
 		let close = loop {
-			let token = self.lexer.peek();
-			if let Some(close) = self.next_if_close(delimiters.close) {
+			self.consume_stray_closers();
+			if let Some(close) = self.next_if_close(close_token) {
 				break close;
 			}
-			if ends_enclosing(token.inner, delimiters) {
-				break self.report_unclosed(delimiters, open, token.span.start);
+			let token = self.lexer.peek();
+			if self.ends_enclosing(token.inner, delimiters) {
+				break self.report_unclosed(delimiters, open);
 			}
 			let parsed = match item(self) {
 				Ok(parsed) => parsed,
@@ -1006,30 +1082,27 @@ impl<'ctx> Parser<'ctx> {
 					if matches!(token.inner, Token::Keyword(_))
 						&& self.lexer.peek().span.start == token.span.start
 					{
-						break self.report_unclosed(
-							delimiters,
-							open,
-							token.span.start,
-						);
+						break self.report_unclosed(delimiters, open);
 					}
 					self.skip_to_separator(delimiters);
 					continue;
 				}
 			};
 			let end = parsed.span.end;
-			let next = self.lexer.peek().inner;
 			let needs = !parsed.inner.ends_in_block(&self.ast);
 			items.push(parsed);
 			trailing = false;
+
+			let had_stray = self.consume_stray_closers();
+			let next = self.lexer.peek().inner;
 			if next == delimiters.separator.token() {
 				self.lexer.next();
 				trailing = true;
-			} else if let Some(close) = self.next_if_close(delimiters.close) {
+			} else if let Some(close) = self.next_if_close(close_token) {
 				break close;
-			} else if ends_enclosing(next, delimiters) {
-				let at = self.lexer.peek().span.start;
-				break self.report_unclosed(delimiters, open, at);
-			} else if needs {
+			} else if self.ends_enclosing(next, delimiters) {
+				break self.report_unclosed(delimiters, open);
+			} else if needs && !had_stray {
 				self.diagnostics.push(report_missing_separator(
 					self.file_id,
 					TextSpan::new(end, end),
@@ -1037,6 +1110,7 @@ impl<'ctx> Parser<'ctx> {
 				));
 			}
 		};
+		self.open_delimiters.close(delimiters.pair);
 		Delimited {
 			items,
 			span: TextSpan::new(open.start, close.end),
@@ -1100,31 +1174,61 @@ impl<'ctx> Parser<'ctx> {
 				| Token::CloseBrace
 				| Token::CloseBracket
 				| Token::SemiColon => return,
-				_ if closes(token, delimiters.close) => return,
+				_ if closes(token, delimiters.pair.close()) => return,
 				_ => {}
 			}
 			self.lexer.next();
 		}
 	}
 
-	/// A list missing its closing delimiter: reported and closed at `at`,
-	/// without consuming the token that belongs to its enclosing parser.
+	fn push_unclosed_delimiter(
+		&mut self,
+		delimiter: Delimiter,
+		open: TextOffset,
+		next: Spanned<Token>,
+	) {
+		let open_span = TextSpan::new(open, open + 1);
+		let diagnostic = Diagnostic::error()
+			.with_code(DiagnosticCode::UnclosedDelimiter.code())
+			.with_message(format!("unclosed delimiter `{}`", delimiter.open()));
+		let diagnostic = if next.inner == Token::Eof {
+			diagnostic.with_label(
+				Label::primary(self.file_id, open_span).with_message(format!(
+					"expected matching `{}`",
+					delimiter.close()
+				)),
+			)
+		} else {
+			diagnostic
+				.with_label(
+					Label::primary(self.file_id, open_span)
+						.with_message("opened here"),
+				)
+				.with_label(
+					Label::secondary(self.file_id, next.span).with_message(
+						format!(
+							"expected `{}` before `{}`",
+							delimiter.close(),
+							next.inner
+						),
+					),
+				)
+		};
+		self.diagnostics.push(diagnostic);
+	}
+
+	/// A list missing its closing delimiter: reported against its opener (and
+	/// any mismatched closing delimiter), while the recovered AST span extends
+	/// to the next token without consuming it so an editor cursor in trailing
+	/// whitespace remains inside the list.
 	fn report_unclosed(
 		&mut self,
 		delimiters: Delimiters,
 		open: TextSpan,
-		at: TextOffset,
 	) -> TextSpan {
-		let expected_close_span = TextSpan::new(at, at);
-		self.diagnostics.push(report_unclosed_delimiter(
-			UnclosedDelimiterDiagnostic {
-				file_id: self.file_id,
-				close_token: delimiters.close,
-				open_span: open,
-				expected_close_span,
-			},
-		));
-		expected_close_span
+		let next = self.lexer.peek();
+		self.push_unclosed_delimiter(delimiters.pair, open.start, next);
+		TextSpan::empty_at(next.span.start)
 	}
 
 	/// A delimited list's items, written whole into the tree, spanned by
@@ -1309,21 +1413,21 @@ impl<'ctx> Parser<'ctx> {
 				.get_or_intern(name_span.extract_str(parser.source));
 
 			let value = if parser.lexer.peek().inner == Token::OpenBrace {
-				AttributeValue::Named(parser.parse_named_arguments()?.inner)
+				parser.open_delimiters.open(Delimiter::Bracket);
+				let named = parser.parse_named_arguments();
+				parser.open_delimiters.close(Delimiter::Bracket);
+				AttributeValue::Named(named?.inner)
 			} else {
 				AttributeValue::Word
 			};
 
 			let close_token = parser.lexer.peek();
 			if close_token.inner != Token::CloseBracket {
-				parser.diagnostics.push(report_unclosed_delimiter(
-					UnclosedDelimiterDiagnostic {
-						file_id: parser.file_id,
-						open_span: open_bracket.span,
-						close_token: Token::CloseBracket,
-						expected_close_span: close_token.span,
-					},
-				));
+				parser.push_unclosed_delimiter(
+					Delimiter::Bracket,
+					open_bracket.span.start,
+					close_token,
+				);
 				return Err(());
 			}
 			let close = parser.lexer.next().span;
@@ -1470,8 +1574,8 @@ impl<'ctx> Parser<'ctx> {
 
 		let generics = self.parse_optional_generics()?;
 
-		let params =
-			self.separated(PARENS, Parser::parse_function_param_item)?;
+		let params = self
+			.separated(Delimiters::PARENS, Parser::parse_function_param_item)?;
 		let params = self.push_delimited_nodes(params);
 
 		let result = self.parse_function_result()?;
@@ -1572,8 +1676,9 @@ impl<'ctx> Parser<'ctx> {
 	fn parse_generic_params(
 		&mut self,
 	) -> Result<Spanned<List<GenericParam>>, ()> {
-		let list =
-			self.separated(ANGLES, |parser| parser.parse_generic_param())?;
+		let list = self.separated(Delimiters::ANGLES, |parser| {
+			parser.parse_generic_param()
+		})?;
 		Ok(self.push_delimited_nodes(list))
 	}
 
@@ -1632,7 +1737,7 @@ impl<'ctx> Parser<'ctx> {
 	/// `open_span`, splitting a `>>` token when the construct closes at the
 	/// same position as an outer one (e.g. nested generics). Reports an
 	/// unclosed-delimiter diagnostic and returns the current token's span
-	/// without consuming it if EOF is hit first.
+	/// without consuming it if `>` is missing.
 	fn expect_close_angle(&mut self, open_span: TextSpan) -> TextSpan {
 		let peeked = self.lexer.peek();
 		if peeked.inner == Token::RightArrow {
@@ -1641,21 +1746,14 @@ impl<'ctx> Parser<'ctx> {
 		if peeked.inner == Token::DoubleRightArrow {
 			return self.lexer.split_double_right_arrow();
 		}
-		self.diagnostics.push(report_unclosed_delimiter(
-			UnclosedDelimiterDiagnostic {
-				file_id: self.file_id,
-				open_span,
-				close_token: Token::RightArrow,
-				expected_close_span: peeked.span,
-			},
-		));
+		self.push_unclosed_delimiter(Delimiter::Angle, open_span.start, peeked);
 		peeked.span
 	}
 
 	/// `<Type1, 5, const SIZE>`, positional arguments after a type's name.
 	fn parse_type_args(&mut self) -> Result<TypeArgs, ()> {
 		let open = self.expect_open_angle()?;
-		let list = self.separated_after(ANGLES, open, |parser| {
+		let list = self.separated_after(Delimiters::ANGLES, open, |parser| {
 			parser.parse_type_argument()
 		});
 		Ok(TypeArgs {
@@ -1671,7 +1769,7 @@ impl<'ctx> Parser<'ctx> {
 	/// they are for, as an expression always writes them.
 	fn parse_named_type_args(&mut self) -> Result<TypeArgs, ()> {
 		let open = self.expect_open_angle()?;
-		let list = self.separated_after(ANGLES, open, |parser| {
+		let list = self.separated_after(Delimiters::ANGLES, open, |parser| {
 			parser.parse_named_type_argument()
 		});
 		Ok(TypeArgs {
@@ -1807,7 +1905,8 @@ impl<'ctx> Parser<'ctx> {
 	fn parse_generic_bindings(
 		&mut self,
 	) -> Result<Spanned<List<GenericBinding>>, ()> {
-		let bindings = self.separated(BRACES, Parser::parse_generic_binding)?;
+		let bindings =
+			self.separated(Delimiters::BRACES, Parser::parse_generic_binding)?;
 		Ok(self.push_delimited_nodes(bindings))
 	}
 
@@ -2444,7 +2543,10 @@ impl<'ctx> Parser<'ctx> {
 	/// consumed).
 	fn parse_slice_type_expression(&mut self) -> Result<TypeId, ()> {
 		let open = self.lexer.next().span; // consume `[`
-		let inner = self.parse_type_expression()?;
+		self.open_delimiters.open(Delimiter::Bracket);
+		let inner = self.parse_type_expression();
+		self.open_delimiters.close(Delimiter::Bracket);
+		let inner = inner?;
 		let next = self.lexer.next();
 		match next.inner {
 			Token::CloseBracket => Ok(self.ast.push_type(
@@ -2480,7 +2582,8 @@ impl<'ctx> Parser<'ctx> {
 	}
 
 	fn parse_tuple_or_paren_type_expression(&mut self) -> Result<TypeId, ()> {
-		let elements = self.separated(PARENS, Parser::parse_type_item)?;
+		let elements =
+			self.separated(Delimiters::PARENS, Parser::parse_type_item)?;
 		let elements = self.push_delimited(elements);
 		Ok(self.ast.push_type(
 			TypeExpression::Tuple {
@@ -2520,8 +2623,8 @@ impl<'ctx> Parser<'ctx> {
 
 	fn parse_function_type_expression(&mut self) -> Result<TypeId, ()> {
 		let func_keyword = self.lexer.next();
-		let params =
-			self.separated(PARENS, Parser::parse_function_type_param)?;
+		let params = self
+			.separated(Delimiters::PARENS, Parser::parse_function_type_param)?;
 		let params = self.push_delimited(params);
 		let list = params.inner;
 
@@ -2840,7 +2943,8 @@ impl<'ctx> Parser<'ctx> {
 
 	/// `{ name: expr, name, .. }`, braces included.
 	fn parse_named_arguments(&mut self) -> Result<Spanned<NamedList>, ()> {
-		let named = self.separated(BRACES, Parser::parse_named_argument)?;
+		let named =
+			self.separated(Delimiters::BRACES, Parser::parse_named_argument)?;
 		let labels = self
 			.ast
 			.push_list(named.items.iter().map(|entry| entry.inner.name));
@@ -3156,7 +3260,8 @@ impl<'ctx> Parser<'ctx> {
 	/// An ordinary parenthesized expression list, including element
 	/// ascriptions. Calls and control-flow subjects share this representation.
 	fn parse_tuple_expression(&mut self) -> Result<ExprId, ()> {
-		let elements = self.separated(PARENS, Parser::parse_element)?;
+		let elements =
+			self.separated(Delimiters::PARENS, Parser::parse_element)?;
 		let elements = self.push_delimited(elements);
 		Ok(self.ast.push_expr(
 			Expression::Tuple {
@@ -3259,8 +3364,11 @@ impl<'ctx> Parser<'ctx> {
 	/// statement needs no `;` before the next one.
 	fn parse_block(&mut self) -> Result<BlockId, ()> {
 		let open = self.next_expect(Token::OpenBrace)?.span;
-		let mut list =
-			self.separated_after(BLOCK, open, Parser::parse_statement);
+		let mut list = self.separated_after(
+			Delimiters::BLOCK,
+			open,
+			Parser::parse_statement,
+		);
 		let tail = match list.items.last() {
 			Some(&Spanned {
 				inner: Statement::Expression(expr),
@@ -3321,7 +3429,8 @@ impl<'ctx> Parser<'ctx> {
 	/// function's is, with its type optional, and then its initial value.
 	/// `()` is no parameters at all, as no list is.
 	fn parse_loop_header(&mut self) -> Result<Option<LoopHeaderId>, ()> {
-		let list = self.separated(PARENS, Parser::parse_loop_param_item)?;
+		let list =
+			self.separated(Delimiters::PARENS, Parser::parse_loop_param_item)?;
 		if list.items.is_empty() {
 			return Ok(None);
 		}
@@ -3439,7 +3548,11 @@ impl<'ctx> Parser<'ctx> {
 		// A block body is self-delimiting, so its trailing comma stays
 		// optional, exactly as a block-like statement's separator does. Any
 		// other body needs a comma before the next arm.
-		let arms = self.separated_after(BRACES, open, Parser::parse_match_arm);
+		let arms = self.separated_after(
+			Delimiters::BRACES,
+			open,
+			Parser::parse_match_arm,
+		);
 		let arms = self.push_delimited(arms);
 		let span = TextSpan::new(match_keyword.span.start, arms.span.end);
 		Ok(self.ast.push_expr(
@@ -3564,7 +3677,13 @@ impl<'ctx> Parser<'ctx> {
 
 	fn parse_array_expression(&mut self) -> Result<ExprId, ()> {
 		let open_span = self.next_expect(Token::OpenBracket)?.span;
+		self.open_delimiters.open(Delimiter::Bracket);
+		let result = self.parse_array_body(open_span);
+		self.open_delimiters.close(Delimiter::Bracket);
+		result
+	}
 
+	fn parse_array_body(&mut self, open_span: TextSpan) -> Result<ExprId, ()> {
 		if let Some(close) = self.lexer.next_if(Token::CloseBracket) {
 			let span = TextSpan::new(open_span.start, close.span.end);
 			return Ok(self.ast.push_expr(
@@ -3607,16 +3726,13 @@ impl<'ctx> Parser<'ctx> {
 		let close_span = match self.lexer.next_if(Token::CloseBracket) {
 			Some(close) => close.span,
 			None => {
-				let at = self.lexer.peek().span.start;
-				self.report_unclosed(
-					Delimiters {
-						open: Token::OpenBracket,
-						close: Token::CloseBracket,
-						separator: Separator::Comma,
-					},
-					open_span,
-					at,
-				)
+				let next = self.lexer.peek();
+				self.push_unclosed_delimiter(
+					Delimiter::Bracket,
+					open_span.start,
+					next,
+				);
+				TextSpan::empty_at(next.span.start)
 			}
 		};
 		let span = TextSpan::new(open_span.start, close_span.end);
@@ -3626,7 +3742,10 @@ impl<'ctx> Parser<'ctx> {
 
 	fn parse_index_expression(&mut self, object: ExprId) -> Result<ExprId, ()> {
 		_ = self.lexer.next(); // consume `[`
-		let index = self.parse_expression(BindingPower::Default)?;
+		self.open_delimiters.open(Delimiter::Bracket);
+		let index = self.parse_expression(BindingPower::Default);
+		self.open_delimiters.close(Delimiter::Bracket);
+		let index = index?;
 		let close_span = self.next_expect(Token::CloseBracket)?.span;
 		let span = TextSpan::new(
 			self.ast.exprs.spans[usize::from(object)].start,
@@ -3683,8 +3802,8 @@ impl<'ctx> Parser<'ctx> {
 	fn parse_pattern_fields(
 		parser: &mut Parser,
 	) -> Result<Spanned<List<PatternFieldItem>>, ()> {
-		let fields =
-			parser.separated(BRACES, Parser::parse_pattern_field_item)?;
+		let fields = parser
+			.separated(Delimiters::BRACES, Parser::parse_pattern_field_item)?;
 		Ok(parser.push_delimited(fields))
 	}
 
@@ -3695,7 +3814,7 @@ impl<'ctx> Parser<'ctx> {
 		open_span: TextSpan,
 	) -> Result<Spanned<List<PatternElement>>, ()> {
 		let elements = parser.separated_after(
-			PARENS,
+			Delimiters::PARENS,
 			open_span,
 			Parser::parse_pattern_element,
 		);
@@ -4072,7 +4191,8 @@ impl<'ctx> Parser<'ctx> {
 			});
 		}
 
-		let entries = parser.separated(BRACES, Parser::parse_export_entry)?;
+		let entries =
+			parser.separated(Delimiters::BRACES, Parser::parse_export_entry)?;
 		let entries = parser.push_delimited(entries);
 
 		let span = TextSpan::new(export_keyword.span.start, entries.span.end);
@@ -4121,8 +4241,8 @@ impl<'ctx> Parser<'ctx> {
 		// The repr is written as a struct's fields, `enum Ordering(pub i8)`.
 		// What each part may be on an enum is the checker's to say.
 		let repr = if parser.lexer.peek().inner == Token::OpenParen {
-			let fields =
-				parser.separated(PARENS, Parser::parse_struct_field)?;
+			let fields = parser
+				.separated(Delimiters::PARENS, Parser::parse_struct_field)?;
 			parser.push_delimited_nodes(fields).inner
 		} else {
 			List::EMPTY
@@ -4132,7 +4252,7 @@ impl<'ctx> Parser<'ctx> {
 		// it open; it is reported and skipped, pointing at the form that
 		// replaced it.
 		let variants = parser.separated(
-			BRACES,
+			Delimiters::BRACES,
 			|parser: &mut Parser| -> Result<Spanned<EnumVariant>, ()> {
 				if let Some(dots) = parser.lexer.next_if(Token::DotDot) {
 					parser.diagnostics.push(
@@ -4344,11 +4464,12 @@ impl<'ctx> Parser<'ctx> {
 			None => None,
 		};
 
-		let members = parser.separated(BRACES, |parser: &mut Parser| {
-			let path = parser.parse_type_path()?;
-			let span = parser.ast.path_span(path);
-			Ok(Spanned { inner: path, span })
-		})?;
+		let members =
+			parser.separated(Delimiters::BRACES, |parser: &mut Parser| {
+				let path = parser.parse_type_path()?;
+				let span = parser.ast.path_span(path);
+				Ok(Spanned { inner: path, span })
+			})?;
 		let members = parser.push_delimited(members);
 
 		let span = TextSpan::new(typeset_span.start, members.span.end);
@@ -4382,7 +4503,7 @@ impl<'ctx> Parser<'ctx> {
 
 		// Fields are written in parentheses. A braced list is the old record
 		// form: reported, and read the same way so the rest still parses.
-		let open_token = if parser.lexer.peek().inner == Token::OpenBrace {
+		let delimiters = if parser.lexer.peek().inner == Token::OpenBrace {
 			let brace = parser.lexer.peek();
 			parser.diagnostics.push(
 				Diagnostic::error()
@@ -4396,23 +4517,12 @@ impl<'ctx> Parser<'ctx> {
 					)
 					.with_note("write `struct Name(field: Type, ...);`"),
 			);
-			Token::OpenBrace
+			Delimiters::BRACES
 		} else {
-			Token::OpenParen
+			Delimiters::PARENS
 		};
-		let close_token = if open_token == Token::OpenBrace {
-			Token::CloseBrace
-		} else {
-			Token::CloseParen
-		};
-		let fields = parser.separated(
-			Delimiters {
-				open: open_token,
-				close: close_token,
-				separator: Separator::Comma,
-			},
-			Parser::parse_struct_field,
-		)?;
+		let fields =
+			parser.separated(delimiters, Parser::parse_struct_field)?;
 		let fields = parser.push_delimited_nodes(fields);
 
 		let span = TextSpan::new(struct_span.start, fields.span.end);
@@ -4655,7 +4765,7 @@ impl<'ctx> Parser<'ctx> {
 	/// A braced body of items: a module's, an impl's or a trait's.
 	fn parse_body(&mut self) -> Result<Spanned<List<Item>>, ()> {
 		let Delimited { items, span, .. } =
-			self.separated(BLOCK, Parser::parse_module_body_item)?;
+			self.separated(Delimiters::BLOCK, Parser::parse_module_body_item)?;
 		Ok(Spanned {
 			inner: self.ast.push_items(items),
 			span,
@@ -4818,8 +4928,8 @@ impl<'ctx> Parser<'ctx> {
 					(UsePackageRest::Glob, parser.lexer.next().span.end)
 				}
 				Token::OpenBrace => {
-					let branches =
-						parser.separated(BRACES, Self::parse_use_tree)?;
+					let branches = parser
+						.separated(Delimiters::BRACES, Self::parse_use_tree)?;
 					let branches = parser.push_delimited_nodes(branches);
 					(
 						UsePackageRest::Group {
@@ -4952,8 +5062,8 @@ impl<'ctx> Parser<'ctx> {
 					});
 				}
 				Token::OpenBrace => {
-					let branches =
-						parser.separated(BRACES, Self::parse_use_tree)?;
+					let branches = parser
+						.separated(Delimiters::BRACES, Self::parse_use_tree)?;
 					let branches = parser.push_delimited_nodes(branches);
 					let span =
 						TextSpan::new(segment.span.start, branches.span.end);
@@ -5130,7 +5240,8 @@ impl<'ctx> Parser<'ctx> {
 			}
 		};
 
-		let items = parser.separated(BLOCK, Parser::parse_import_entry)?;
+		let items =
+			parser.separated(Delimiters::BLOCK, Parser::parse_import_entry)?;
 		let items = parser.push_delimited_nodes(items);
 
 		let span = TextSpan::new(import_keyword.span.start, items.span.end);

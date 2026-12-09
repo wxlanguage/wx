@@ -2785,6 +2785,79 @@ fn test_unclosed_delimiter() {
 }
 
 #[test]
+fn unclosed_delimiter_points_at_opener_and_stopping_token() {
+	let source = indoc! {"
+        func cos(self: f64) -> f64 {
+            cos::cos((self)
+        }
+    "};
+	let case = TestCase::new(source);
+
+	case.diagnostics()
+		.assert_codes(&[DiagnosticCode::UnclosedDelimiter]);
+	let diag = &case.diagnostics[0];
+	assert_eq!(diag.message, "unclosed delimiter `(`");
+
+	let open_paren = source.find("cos::cos(").unwrap() + "cos::cos".len();
+	let close_brace = source.rfind('}').unwrap();
+
+	assert_eq!(diag.labels.len(), 2);
+	assert_eq!(diag.labels[0].range, open_paren..open_paren + 1);
+	assert_eq!(diag.labels[0].message, "opened here");
+	assert_eq!(diag.labels[1].range, close_brace..close_brace + 1);
+	assert_eq!(diag.labels[1].message, "expected `)` before `}`");
+}
+
+#[test]
+fn unclosed_delimiter_at_eof_anchors_on_opener() {
+	let source = indoc! {"
+        func f() {
+            local x: i32 = 1;
+    "};
+	let case = TestCase::new(source);
+
+	case.diagnostics()
+		.assert_codes(&[DiagnosticCode::UnclosedDelimiter]);
+	let diag = &case.diagnostics[0];
+	assert_eq!(diag.message, "unclosed delimiter `{`");
+
+	let open_brace = source.find('{').unwrap();
+	assert_eq!(diag.labels.len(), 1);
+	assert_eq!(diag.labels[0].range, open_brace..open_brace + 1);
+	assert_eq!(diag.labels[0].message, "expected matching `}`");
+}
+
+#[test]
+fn stray_closing_delimiter_recovers_without_closing_enclosing_block() {
+	let source = indoc! {"
+        func sin(self: f32) -> f32 {
+            sinf::sinf(self))
+        }
+        func after() -> i32 { 1 }
+    "};
+	let case = TestCase::new(source);
+
+	case.diagnostics()
+		.assert_codes(&[DiagnosticCode::UnexpectedToken]);
+	let diag = &case.diagnostics[0];
+	assert_eq!(diag.message, "unexpected closing delimiter `)`");
+	let stray = source.find("))").unwrap() + 1;
+	assert_eq!(diag.labels[0].range, stray..stray + 1);
+	assert_eq!(case.function_block(0).len(), 1);
+	assert_eq!(case.name(case.function_header(1).name.inner), "after");
+
+	let case = TestCase::new(indoc! {"
+        func sin(self: f32) -> f32 {
+            local x = sinf::sinf(self));
+            x
+        }
+    "});
+	case.diagnostics()
+		.assert_codes(&[DiagnosticCode::UnexpectedToken]);
+	assert_eq!(case.function_block(0).len(), 2);
+}
+
+#[test]
 fn test_invalid_function_param_type_reports_parse_error() {
 	// `=` may end a slot (before a loop parameter's initial value), so `x` is
 	// kept with an error type, and
