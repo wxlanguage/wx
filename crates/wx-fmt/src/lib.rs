@@ -793,13 +793,9 @@ impl<'a> Builder<'a> {
 	) -> NodeId {
 		let generic_params = self.build_generic_params(generics);
 		match item {
-			ast::Item::Function { signature, body } => {
+			ast::Item::Function { header, body } => {
 				let mut items: Vec<NodeId> = Vec::new();
-				self.build_function_signature(
-					&mut items,
-					*signature,
-					generic_params,
-				);
+				self.build_function_header(&mut items, header, generic_params);
 				match body {
 					Some(body) => {
 						items.push(self.text(Text::Space));
@@ -1090,9 +1086,8 @@ impl<'a> Builder<'a> {
 						// (`"log": func log(..)`), so it is dropped.
 						let name = match declaration {
 							ast::ImportDeclaration::Function {
-								signature,
-								..
-							} => self.ast.signature(*signature).name.inner,
+								header, ..
+							} => header.name.inner,
 							ast::ImportDeclaration::Global { name, .. }
 							| ast::ImportDeclaration::Memory { name, .. } => name.inner,
 						};
@@ -1111,12 +1106,11 @@ impl<'a> Builder<'a> {
 						}
 						match declaration {
 							ast::ImportDeclaration::Function {
-								signature,
-								..
+								header, ..
 							} => {
-								self.build_function_signature(
+								self.build_function_header(
 									&mut entry_nodes,
-									*signature,
+									header,
 									None,
 								);
 								let concat = self.arena.concat(&entry_nodes);
@@ -1918,19 +1912,18 @@ impl<'a> Builder<'a> {
 		))
 	}
 
-	fn build_function_signature(
+	fn build_function_header(
 		&mut self,
 		out: &mut Vec<NodeId>,
-		signature: ast::SignatureId,
+		header: &ast::FunctionHeader,
 		generic_params: Option<NodeId>,
 	) {
-		let signature = self.ast.signature(signature);
 		out.push(self.text(Text::Func));
-		out.push(self.symbol(signature.name.inner));
+		out.push(self.symbol(header.name.inner));
 		out.extend(generic_params);
 		let entries = self
 			.ast
-			.spanned(signature.params)
+			.spanned(header.params)
 			.map(|param| {
 				let node = self.build_binding_and_type(
 					param.inner.binding,
@@ -1940,13 +1933,13 @@ impl<'a> Builder<'a> {
 			})
 			.collect();
 		out.push(self.build_delimited_list(
-			signature.params_span,
+			header.params_span,
 			Text::LParen,
 			Text::RParen,
 			ListLayout::Tight,
 			entries,
 		));
-		if let Some(result) = &signature.result {
+		if let Some(result) = &header.result {
 			out.push(self.text(Text::Arrow));
 			out.push(self.build_type_expression(*result));
 		}

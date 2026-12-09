@@ -1597,7 +1597,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					.file_id(sema.decls.functions[usize::from(function)].loc),
 			);
 			// A left-out result is `()`; its function's name stands for it.
-			let written = |file_id, syntax: &ast::FunctionSignature| {
+			let written = |file_id, syntax: &ast::FunctionHeader| {
 				if position < params {
 					// A parameter with no type written has the error type,
 					// which matches anything; its name stands for it.
@@ -1720,23 +1720,21 @@ impl<'ast> SemanticsBuilder<'ast> {
 
 	/// The written signature of a trait's or a trait impl's function, for
 	/// its spans.
-	fn function_syntax(&self, function: FunctionIdx) -> ast::FunctionSignature {
+	fn function_syntax(&self, function: FunctionIdx) -> ast::FunctionHeader {
 		let entry = self.ast_entry(SignatureQuery::Function(function));
 		let ast = self.ast(entry.file_id);
 		match entry.node {
 			AstNodeRef::TraitFunction { item, .. } => {
-				let ast::Item::Function { signature, .. } = ast.item(item)
-				else {
+				let ast::Item::Function { header, .. } = ast.item(item) else {
 					unreachable!("a trait's function")
 				};
-				*ast.signature(signature)
+				header
 			}
 			AstNodeRef::TraitImplFunction { item, .. } => {
-				let ast::Item::Function { signature, .. } = ast.item(item)
-				else {
+				let ast::Item::Function { header, .. } = ast.item(item) else {
 					unreachable!("a trait impl's function")
 				};
-				*ast.signature(signature)
+				header
 			}
 			_ => unreachable!("a trait's or a trait impl's function"),
 		}

@@ -34,7 +34,7 @@ impl BodyBuilder<'_, '_> {
 	pub(in crate::tir) fn check_function(
 		mut self,
 		function_index: FunctionIdx,
-		signature: &ast::FunctionSignature,
+		header: &ast::FunctionHeader,
 		block: ast::BlockId,
 	) -> (Body, Obligations) {
 		let function = &self.sema.functions[usize::from(function_index)];
@@ -49,8 +49,7 @@ impl BodyBuilder<'_, '_> {
 		let return_type = self.sema.types.collapse_error(return_type);
 		let span = self.ast().block_span(block);
 		self.enter_root(span, return_type);
-		for (at, param) in self.ast().list(signature.params).iter().enumerate()
-		{
+		for (at, param) in self.ast().list(header.params).iter().enumerate() {
 			let ty = self.sema.types.list(param_types)[at];
 			let ty = self.context().normalized(ty);
 			let ty = self.sema.types.collapse_error(ty);

@@ -4468,8 +4468,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 			None => Attributes::empty(),
 		};
 		match item {
-			ast::Item::Function { signature, .. } => {
-				let signature = ast.signature(*signature);
+			ast::Item::Function { header, .. } => {
 				let func_index = FunctionIdx::new(
 					u32::try_from(self.functions.len()).unwrap(),
 				);
@@ -4477,7 +4476,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					Namespace::from(namespace),
 					ItemDecl::new(
 						DeclKind::Function(func_index),
-						signature.name,
+						header.name,
 						Visibility::from(pub_at),
 					),
 				);
@@ -4487,21 +4486,21 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					Binding::definition(loc, Visibility::from(pub_at));
 				self.insert_binding(
 					Namespace::from(namespace),
-					signature.name.inner,
+					header.name.inner,
 					binding,
-					signature.name.span,
+					header.name.span,
 				);
 
 				let params =
-					self.scan_free_function_params(file_id, signature.params);
+					self.scan_free_function_params(file_id, header.params);
 				let function_impls = self.synthesize_function_impls(
 					file_id,
 					namespace,
-					signature.name.span,
+					header.name.span,
 				);
 				self.functions.push(FunctionDecl {
 					loc,
-					func_at: signature.func_at,
+					func_at: ast.item_span(id).start,
 					owner: MemberOwner::Free,
 					params,
 					function_impls,
@@ -4952,11 +4951,10 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					let attributes =
 						self.scan_attributes(file_id, target, attributes);
 					let (member, key) = match item {
-						ast::Item::Function { signature, .. } => {
-							let signature = ast.signature(*signature);
+						ast::Item::Function { header, .. } => {
 							let params = self.scan_impl_function_params(
 								file_id,
-								signature.params,
+								header.params,
 							);
 							let is_method = self.params.names(params).first()
 								== Some(&Some(Keyword::SelfLower.symbol()));
@@ -4964,7 +4962,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 								.synthesize_function_impls(
 									file_id,
 									namespace,
-									signature.name.span,
+									header.name.span,
 								);
 							let function_index = FunctionIdx::new(
 								u32::try_from(self.functions.len()).unwrap(),
@@ -4973,13 +4971,13 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 								Namespace::from(namespace),
 								ItemDecl::new(
 									DeclKind::Function(function_index),
-									signature.name,
+									header.name,
 									Visibility::Private,
 								),
 							);
 							self.functions.push(FunctionDecl {
 								loc,
-								func_at: signature.func_at,
+								func_at: ast.item_span(member_id).start,
 								owner: MemberOwner::Trait(trait_index),
 								params,
 								function_impls,
@@ -5001,9 +4999,9 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 									} else {
 										MemberKind::Function(function_index)
 									},
-									span: signature.name.span,
+									span: header.name.span,
 								},
-								signature.name.inner,
+								header.name.inner,
 							)
 						}
 						ast::Item::Const { name, .. } => {
@@ -5197,11 +5195,10 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					let attributes =
 						self.scan_attributes(file_id, target, attributes);
 					let (member, key, binding) = match impl_item {
-						ast::Item::Function { signature, .. } => {
-							let signature = ast.signature(*signature);
+						ast::Item::Function { header, .. } => {
 							let params = self.scan_impl_function_params(
 								file_id,
-								signature.params,
+								header.params,
 							);
 							let is_method = self.params.names(params).first()
 								== Some(&Some(Keyword::SelfLower.symbol()));
@@ -5209,7 +5206,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 								.synthesize_function_impls(
 									file_id,
 									namespace,
-									signature.name.span,
+									header.name.span,
 								);
 							let function_index = FunctionIdx::new(
 								u32::try_from(self.functions.len()).unwrap(),
@@ -5218,13 +5215,13 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 								Namespace::from(namespace),
 								ItemDecl::new(
 									DeclKind::Function(function_index),
-									signature.name,
+									header.name,
 									Visibility::from(pub_at),
 								),
 							);
 							self.functions.push(FunctionDecl {
 								loc,
-								func_at: signature.func_at,
+								func_at: ast.item_span(member_id).start,
 								owner: MemberOwner::InherentImpl(block_index),
 								params,
 								function_impls,
@@ -5246,9 +5243,9 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 									} else {
 										MemberKind::Function(function_index)
 									},
-									span: signature.name.span,
+									span: header.name.span,
 								},
-								signature.name.inner,
+								header.name.inner,
 								member_index,
 							)
 						}
@@ -5479,18 +5476,18 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 							});
 						}
 						ast::ImportDeclaration::Function {
-							signature, ..
+							func_at,
+							header,
 						} => {
-							let signature = ast.signature(*signature);
 							let params = self.scan_free_function_params(
 								file_id,
-								signature.params,
+								header.params,
 							);
 							let function_impls = self
 								.synthesize_function_impls(
 									file_id,
 									namespace,
-									signature.name.span,
+									header.name.span,
 								);
 							let function_index = FunctionIdx::new(
 								u32::try_from(self.functions.len()).unwrap(),
@@ -5499,13 +5496,13 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 								Namespace::from(namespace),
 								ItemDecl::new(
 									DeclKind::Function(function_index),
-									signature.name,
+									header.name,
 									Visibility::Private,
 								),
 							);
 							self.functions.push(FunctionDecl {
 								loc,
-								func_at: signature.func_at,
+								func_at: *func_at,
 								owner: MemberOwner::Free,
 								params,
 								function_impls,
@@ -5515,16 +5512,16 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 								file_id,
 								loc,
 								external_name,
-								signature.name,
+								header.name,
 								item_span,
 							);
 							let binding =
 								Binding::definition(loc, Visibility::Public);
 							self.insert_binding(
 								own_namespace,
-								signature.name.inner,
+								header.name.inner,
 								binding,
-								signature.name.span,
+								header.name.span,
 							);
 							self.ast_nodes.push(AstEntry {
 								file_id,
@@ -5745,11 +5742,10 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 						ast.item_prefix(member_id).attributes,
 					);
 					let (member, key) = match item {
-						ast::Item::Function { signature, .. } => {
-							let signature = ast.signature(*signature);
+						ast::Item::Function { header, .. } => {
 							let params = self.scan_impl_function_params(
 								file_id,
-								signature.params,
+								header.params,
 							);
 							let is_method = self.params.names(params).first()
 								== Some(&Some(Keyword::SelfLower.symbol()));
@@ -5757,7 +5753,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 								.synthesize_function_impls(
 									file_id,
 									namespace,
-									signature.name.span,
+									header.name.span,
 								);
 							let function_index = FunctionIdx::new(
 								u32::try_from(self.functions.len()).unwrap(),
@@ -5766,13 +5762,13 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 								Namespace::from(namespace),
 								ItemDecl::new(
 									DeclKind::Function(function_index),
-									signature.name,
+									header.name,
 									Visibility::Private,
 								),
 							);
 							self.functions.push(FunctionDecl {
 								loc,
-								func_at: signature.func_at,
+								func_at: ast.item_span(member_id).start,
 								owner: MemberOwner::TraitImpl(block_index),
 								params,
 								function_impls,
@@ -5794,9 +5790,9 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 									} else {
 										MemberKind::Function(function_index)
 									},
-									span: signature.name.span,
+									span: header.name.span,
 								},
-								signature.name.inner,
+								header.name.inner,
 							)
 						}
 						ast::Item::Const { name, .. } => {

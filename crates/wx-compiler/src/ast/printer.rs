@@ -146,12 +146,12 @@ impl<'a> Printer<'a> {
 		} = self.ast.item_prefix(id);
 		let generic_params = self.ast.generic_params(id);
 		match self.ast.item(id) {
-			Item::Function { signature, body } => self.function(
+			Item::Function { header, body } => self.function(
 				"func",
 				pub_at,
 				attributes,
 				generic_params,
-				self.ast.signature(signature),
+				&header,
 				body,
 			),
 			Item::PackageConst { name, ty, .. } => Sexp::head(
@@ -413,35 +413,35 @@ impl<'a> Printer<'a> {
 		pub_at: Option<TextOffset>,
 		attributes: List<Attribute>,
 		generic_params: List<GenericParam>,
-		signature: &FunctionSignature,
+		header: &FunctionHeader,
 		block: Option<BlockId>,
 	) -> Sexp {
 		Sexp::head(
 			head,
 			self.visibility(pub_at)
 				.into_iter()
-				.chain(self.signature(signature, attributes, generic_params))
+				.chain(self.header(header, attributes, generic_params))
 				.chain(block.map(|block| self.block("block", None, block))),
 		)
 	}
 
-	/// A signature's name and parts, with the attributes after the name.
-	fn signature(
+	/// A header's name and parts, with the attributes after the name.
+	fn header(
 		&self,
-		signature: &FunctionSignature,
+		header: &FunctionHeader,
 		attributes: List<Attribute>,
 		generic_params: List<GenericParam>,
 	) -> impl Iterator<Item = Sexp> + use<'_, 'a> {
 		let params =
-			self.ast.list(signature.params).iter().map(|param| {
+			self.ast.list(header.params).iter().map(|param| {
 				Sexp::List(self.bound_to(param.binding, param.ty))
 			});
-		[Sexp::atom(self.name(signature.name.inner))]
+		[Sexp::atom(self.name(header.name.inner))]
 			.into_iter()
 			.chain(self.attributes(attributes))
 			.chain(self.generic_params(generic_params))
 			.chain([Sexp::head("params", params)])
-			.chain(signature.result.map(|result| {
+			.chain(header.result.map(|result| {
 				Sexp::head("result", [Sexp::atom(self.ty(result))])
 			}))
 	}
@@ -526,10 +526,10 @@ impl<'a> Printer<'a> {
 				let external =
 					external_name.map(|name| Sexp::atom(self.text(name)));
 				match declaration {
-					ImportDeclaration::Function { signature } => Sexp::head(
+					ImportDeclaration::Function { header, .. } => Sexp::head(
 						"func",
-						external.into_iter().chain(self.signature(
-							self.ast.signature(signature),
+						external.into_iter().chain(self.header(
+							&header,
 							List::EMPTY,
 							List::EMPTY,
 						)),

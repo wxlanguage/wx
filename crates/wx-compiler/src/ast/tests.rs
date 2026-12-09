@@ -57,22 +57,22 @@ impl TestCase {
 			.expect("symbol was interned by this parse")
 	}
 
-	/// The signature of the function item at `index`.
+	/// The header of the function item at `index`.
 	/// The generic parameters item `index` declares.
 	fn generic_params(&self, index: usize) -> List<GenericParam> {
 		self.ast
 			.generic_params(self.ast.ids(self.ast.root).nth(index).unwrap())
 	}
 
-	fn function_signature(&self, index: usize) -> &FunctionSignature {
-		let Item::Function { signature, .. } = self.item(index) else {
+	fn function_header(&self, index: usize) -> &FunctionHeader {
+		let Item::Function { header, .. } = self.item(index) else {
 			panic!(
 				"item {index} is {}, not a function",
 				item_kind(self.item(index))
 			)
 		};
 
-		self.ast.signature(*signature)
+		header
 	}
 
 	/// The printer over this file's tree.
@@ -451,7 +451,7 @@ fn test_function_mut_param() {
 	let case = TestCase::new(source);
 	case.diagnostics().assert_none();
 
-	let param = &case.ast.list(case.function_signature(0).params)[0];
+	let param = &case.ast.list(case.function_header(0).params)[0];
 	let Binding { mut_at, name } = param.binding;
 	assert_eq!(case.name(name.inner), "n");
 	assert!(mut_at.is_some(), "`mut n` should record a mut span");
@@ -482,7 +482,7 @@ fn test_fn_pointer_param() {
     "});
 	case.diagnostics().assert_none();
 
-	let param = &case.ast.list(case.function_signature(0).params)[0];
+	let param = &case.ast.list(case.function_header(0).params)[0];
 	let ty = case.ast.ty(param.ty.unwrap());
 	let TypeExpression::Function { params, result, .. } = ty else {
 		panic!("expected a function type, got {ty:?}")
@@ -582,14 +582,13 @@ fn test_impl() {
 	};
 	assert_eq!(items.len(), 1);
 	let member = case.ast.ids(*items).next().unwrap();
-	let Item::Function { signature, .. } = case.ast.item(member) else {
+	let Item::Function { header, .. } = case.ast.item(member) else {
 		panic!("expected a method")
 	};
 	let ItemPrefix {
 		pub_at, attributes, ..
 	} = case.ast.item_prefix(member);
-	let signature = case.ast.signature(signature);
-	assert_eq!(case.name(signature.name.inner), "double");
+	assert_eq!(case.name(header.name.inner), "double");
 	assert!(pub_at.is_some(), "`pub func` should record a pub span");
 	assert_eq!(attributes.len(), 1);
 	assert_eq!(case.name(case.ast.list(attributes)[0].name.inner), "inline");
@@ -712,14 +711,10 @@ fn members_parse_as_any_item() {
 			}
 			_ => case.ast.list(case.ast.root),
 		};
-		let Item::Function { signature, .. } = items.last().unwrap() else {
+		let Item::Function { header, .. } = items.last().unwrap() else {
 			panic!("{source}: expected `g` last")
 		};
-		assert_eq!(
-			case.name(case.ast.signature(*signature).name.inner),
-			"g",
-			"{source}"
-		);
+		assert_eq!(case.name(header.name.inner), "g", "{source}");
 	}
 }
 
@@ -841,26 +836,21 @@ fn test_trait_items() {
 
 	// `render` is abstract, `grow` carries a default body
 	// `render` is a declaration, which impls provide
-	let Item::Function {
-		signature,
-		body: None,
-	} = &case.ast.list(*items)[1]
+	let Item::Function { header, body: None } = &case.ast.list(*items)[1]
 	else {
 		panic!("`func render(self: Self);` has no default body")
 	};
-	let signature = case.ast.signature(*signature);
-	assert_eq!(case.name(signature.name.inner), "render");
+	assert_eq!(case.name(header.name.inner), "render");
 
 	let grow = case.ast.ids(*items).nth(2).unwrap();
 	let Item::Function {
-		signature,
+		header,
 		body: Some(_),
 	} = case.ast.item(grow)
 	else {
 		panic!("`grow` has a default body")
 	};
-	let signature = case.ast.signature(signature);
-	assert_eq!(case.name(signature.name.inner), "grow");
+	assert_eq!(case.name(header.name.inner), "grow");
 	assert_eq!(case.ast.item_prefix(grow).attributes.len(), 1);
 }
 
@@ -1946,7 +1936,7 @@ fn parameters_and_fields_share_the_slot_grammar() {
 	};
 	let params: Vec<_> = case
 		.ast
-		.list(case.function_signature(0).params)
+		.list(case.function_header(0).params)
 		.iter()
 		.map(|param| describe(param.binding))
 		.collect();
@@ -1972,7 +1962,7 @@ fn the_receiver_is_written_with_its_type() {
     "});
 	case.diagnostics().assert_none();
 	for index in 0..2 {
-		let param = &case.ast.list(case.function_signature(index).params)[0];
+		let param = &case.ast.list(case.function_header(index).params)[0];
 		let Binding { mut_at, name } = param.binding;
 		assert_eq!(case.name(name.inner), "self");
 		assert_eq!(mut_at.is_some(), index == 1);
@@ -2020,7 +2010,7 @@ fn a_slot_missing_its_name_is_kept() {
 		DiagnosticCode::UnexpectedToken,
 		DiagnosticCode::UnexpectedToken,
 	]);
-	let params = case.ast.list(case.function_signature(0).params);
+	let params = case.ast.list(case.function_header(0).params);
 	assert_eq!(params.len(), 3);
 	assert!(params[0].binding.is_missing() && params[1].binding.is_missing());
 	assert!(matches!(
@@ -2039,7 +2029,7 @@ fn a_failed_list_item_is_skipped_up_to_the_next_item() {
         func g(= (a, b
         struct S(x: u32);
     "});
-	let params = case.ast.list(case.function_signature(0).params);
+	let params = case.ast.list(case.function_header(0).params);
 	assert_eq!(params.len(), 1);
 	assert_eq!(case.name(params[0].binding.name.inner), "c");
 	assert_eq!(case.struct_fields(2).len(), 1);
@@ -2051,7 +2041,7 @@ fn a_failed_list_item_is_skipped_up_to_the_next_item() {
 fn a_binding_without_a_type_is_kept_without_one() {
 	let case = TestCase::new("func f(self, mut x, y: i32, z: _) {}");
 	case.diagnostics().assert_none();
-	let params = case.ast.list(case.function_signature(0).params);
+	let params = case.ast.list(case.function_header(0).params);
 	let names: Vec<_> = params
 		.iter()
 		.map(|param| case.name(param.binding.name.inner))
@@ -2790,7 +2780,7 @@ fn test_invalid_function_param_type_reports_parse_error() {
 		DiagnosticCode::MissingComma,
 		DiagnosticCode::UnexpectedToken,
 	]);
-	let params = case.ast.list(case.function_signature(0).params);
+	let params = case.ast.list(case.function_header(0).params);
 	assert_eq!(params.len(), 1);
 	assert!(matches!(
 		case.ast.ty(params[0].ty.unwrap()),
@@ -3375,7 +3365,7 @@ fn test_generic_signatures() {
     "});
 	case.diagnostics().assert_none();
 
-	let signature = case.function_signature(0);
+	let header = case.function_header(0);
 	let params: Vec<&str> = case
 		.ast
 		.list(case.generic_params(0))
@@ -3391,8 +3381,8 @@ fn test_generic_signatures() {
 		.map(|param| bounds(param).is_some())
 		.collect();
 	assert_eq!(bounded, [false, true, true]);
-	assert_eq!(signature.params.len(), 3);
-	assert!(signature.result.is_some());
+	assert_eq!(header.params.len(), 3);
+	assert!(header.result.is_some());
 }
 
 #[test]
@@ -3468,11 +3458,9 @@ fn a_const_marker_on_a_type_argument_is_rejected() {
 fn a_type_path_takes_constant_arguments() {
 	let case = TestCase::new("func f<const N: u32>(b: Buffer<u8, N, 4>) {}");
 	case.diagnostics().assert_none();
-	let TypeExpression::Path(segments) = case.ast.ty(case
-		.ast
-		.list(case.function_signature(0).params)[0]
-		.ty
-		.unwrap())
+	let TypeExpression::Path(segments) =
+		case.ast
+			.ty(case.ast.list(case.function_header(0).params)[0].ty.unwrap())
 	else {
 		panic!("expected a path")
 	};
@@ -3499,7 +3487,7 @@ fn an_array_length_is_a_literal_or_a_path() {
         }
     "});
 	case.diagnostics().assert_none();
-	let params = case.ast.list(case.function_signature(0).params);
+	let params = case.ast.list(case.function_header(0).params);
 	for (param, length) in params.iter().zip([1, 2]) {
 		let TypeExpression::Array {
 			length: written, ..
@@ -3541,7 +3529,7 @@ fn a_constant_path_may_start_from_a_bracketed_type() {
         }
     "});
 	case.diagnostics().assert_none();
-	let params = case.ast.list(case.function_signature(0).params);
+	let params = case.ast.list(case.function_header(0).params);
 	let length = |at: usize| {
 		let TypeExpression::Array { length, .. } =
 			pointee(&case.ast, case.ast.ty(params[at].ty.unwrap()))
@@ -3909,11 +3897,10 @@ fn test_generic_application_type_args() {
         func make(x: Pair<i32, f64>) {}
     "});
 	case.diagnostics().assert_none();
-	let Item::Function { signature, .. } = case.item(1) else {
+	let Item::Function { header, .. } = case.item(1) else {
 		panic!("expected function")
 	};
-	let signature = case.ast.signature(*signature);
-	let param_ty = case.ast.ty(case.ast.list(signature.params)[0].ty.unwrap());
+	let param_ty = case.ast.ty(case.ast.list(header.params)[0].ty.unwrap());
 	let TypeExpression::Path(segments) = param_ty else {
 		panic!("expected a path")
 	};
@@ -3936,8 +3923,8 @@ fn test_path_continues_after_a_segment_with_type_args() {
         func make(x: Vec<i32>::Item) {}
     "});
 	case.diagnostics().assert_none();
-	let signature = case.function_signature(0);
-	let param_ty = case.ast.ty(case.ast.list(signature.params)[0].ty.unwrap());
+	let header = case.function_header(0);
+	let param_ty = case.ast.ty(case.ast.list(header.params)[0].ty.unwrap());
 	let TypeExpression::Path(segments) = param_ty else {
 		panic!("expected a path")
 	};
@@ -4201,7 +4188,7 @@ fn a_missing_bound_keeps_its_owner_and_spans_the_gap() {
 		let span = case.ast.bound_span(bound);
 		assert_eq!(span.extract_str(source), "  ");
 		assert_eq!(source.as_bytes()[usize::from(span.start) - 1], b':');
-		assert_eq!(case.name(case.function_signature(1).name.inner), "after");
+		assert_eq!(case.name(case.function_header(1).name.inner), "after");
 	}
 }
 
@@ -4451,7 +4438,7 @@ fn test_qualified_and_grouped_paths_in_type_position() {
     "});
 	case.diagnostics().assert_none();
 
-	let params = case.ast.list(case.function_signature(0).params);
+	let params = case.ast.list(case.function_header(0).params);
 	let ty = |index: usize| case.ast.ty(params[index].ty.unwrap());
 	let TypeExpression::QualifiedPath { root, segments } = ty(0) else {
 		panic!("expected a qualified path type")
@@ -4478,7 +4465,7 @@ fn test_a_qualified_type_may_open_another_without_a_space() {
     "});
 	case.diagnostics().assert_none();
 
-	let params = case.ast.list(case.function_signature(0).params);
+	let params = case.ast.list(case.function_header(0).params);
 	for param in &params[..2] {
 		let TypeExpression::QualifiedPath { root, segments } =
 			case.ast.ty(param.ty.unwrap())
@@ -4604,20 +4591,18 @@ fn a_missing_function_result_keeps_the_body_and_spans_the_gap() {
 		let case = TestCase::new(source);
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::UnexpectedToken]);
-		let (signature, body) = match case.item(0) {
-			Item::Function { signature, body } => (signature, *body),
+		let (header, body) = match case.item(0) {
+			Item::Function { header, body } => (header, *body),
 			Item::InherentImpl { items, .. } | Item::Trait { items, .. } => {
-				let Item::Function { signature, body } =
-					&case.ast.list(*items)[0]
+				let Item::Function { header, body } = &case.ast.list(*items)[0]
 				else {
 					panic!("expected a method")
 				};
-				(signature, *body)
+				(header, *body)
 			}
 			_ => panic!("expected a function in {source:?}"),
 		};
-		let signature = case.ast.signature(*signature);
-		let result = signature.result.expect("the result annotation survives");
+		let result = header.result.expect("the result annotation survives");
 		assert!(matches!(case.ast.ty(result), TypeExpression::Error));
 		let result = case.ast.type_span(result);
 		assert_eq!(result.extract_str(source), "  ");
@@ -4628,7 +4613,7 @@ fn a_missing_function_result_keeps_the_body_and_spans_the_gap() {
 		if let Some(body) = body {
 			assert_eq!(case.ast.block_span(body).start, result.end);
 		}
-		assert_eq!(case.name(case.function_signature(1).name.inner), "after");
+		assert_eq!(case.name(case.function_header(1).name.inner), "after");
 	}
 }
 
@@ -4643,10 +4628,10 @@ fn braces_do_not_start_a_type() {
 fn test_never_type() {
 	let case = TestCase::new("func f(a: !) -> ! {}");
 	case.diagnostics().assert_none();
-	let signature = case.function_signature(0);
-	let param = case.ast.list(signature.params)[0].ty.unwrap();
+	let header = case.function_header(0);
+	let param = case.ast.list(header.params)[0].ty.unwrap();
 	assert!(matches!(case.ast.ty(param), TypeExpression::Never));
-	let result = signature.result.expect("a result type");
+	let result = header.result.expect("a result type");
 	assert!(matches!(case.ast.ty(result), TypeExpression::Never));
 }
 
@@ -4661,7 +4646,7 @@ fn test_infer_and_memory_tagged_types() {
 
 	// a memory-tagged type names the memory its pointer belongs to, a
 	// pointer to a slice included
-	let params = case.ast.list(case.function_signature(0).params);
+	let params = case.ast.list(case.function_header(0).params);
 	for index in [0, 1] {
 		let ty = case.ast.ty(params[index].ty.unwrap());
 		let TypeExpression::Pointer { memory, .. } = ty else {
@@ -4724,20 +4709,19 @@ fn test_imported_function_is_a_declaration_without_a_body() {
 	};
 	assert_eq!(entries.len(), 1);
 	let ImportEntry::Declaration {
-		declaration: ImportDeclaration::Function { signature, .. },
+		declaration: ImportDeclaration::Function { header, .. },
 		..
 	} = &case.ast.list(*entries)[0]
 	else {
 		panic!("expected an imported function")
 	};
-	let signature = case.ast.signature(*signature);
-	assert_eq!(case.name(signature.name.inner), "log");
+	assert_eq!(case.name(header.name.inner), "log");
 }
 
 #[test]
 fn test_bodyless_function_is_a_declaration() {
 	// A `func` with no block keeps no body rather than an empty one, which
-	// is what lets `#[intrinsic]` functions carry a signature and nothing
+	// is what lets `#[intrinsic]` functions carry a header and nothing
 	// else.
 	let case = TestCase::new(indoc! {"
         #[intrinsic]
@@ -4747,18 +4731,13 @@ fn test_bodyless_function_is_a_declaration() {
     "});
 	case.diagnostics().assert_none();
 
-	let Item::Function {
-		signature,
-		body: None,
-	} = case.item(0)
-	else {
+	let Item::Function { header, body: None } = case.item(0) else {
 		panic!(
 			"item 0 is {}, not a function declaration",
 			item_kind(case.item(0))
 		)
 	};
-	let signature = case.ast.signature(*signature);
-	assert_eq!(case.name(signature.name.inner), "raw_load");
+	assert_eq!(case.name(header.name.inner), "raw_load");
 	assert_eq!(
 		case.name(case.item_attributes(0)[0].name.inner),
 		"intrinsic"
@@ -5140,7 +5119,7 @@ fn a_type_argument_list_may_open_with_a_qualified_type() {
 	let case = TestCase::new("func f(x: Is<<A as B>::C, D>) {}");
 	case.diagnostics().assert_none();
 
-	let param = &case.ast.list(case.function_signature(0).params)[0];
+	let param = &case.ast.list(case.function_header(0).params)[0];
 	let TypeExpression::Path(segments) = case.ast.ty(param.ty.unwrap()) else {
 		panic!(
 			"expected a path type, got {:?}",
@@ -5587,7 +5566,7 @@ fn a_type_path_with_no_last_segment_keeps_its_prefix() {
 	let case = TestCase::new("func f(a: core::) {}\nfunc g() {}");
 	case.diagnostics()
 		.assert_codes(&[DiagnosticCode::UnexpectedToken]);
-	let param = &case.ast.list(case.function_signature(0).params)[0];
+	let param = &case.ast.list(case.function_header(0).params)[0];
 	assert_eq!(case.printer().ty(param.ty.unwrap()), "core::<error>");
 	assert_eq!(case.ast.root.len(), 2);
 }
@@ -5615,7 +5594,7 @@ fn a_qualified_path_with_no_segment_keeps_its_root() {
 		DiagnosticCode::InvalidNamespace,
 		DiagnosticCode::InvalidNamespace,
 	]);
-	let params = case.ast.list(case.function_signature(0).params);
+	let params = case.ast.list(case.function_header(0).params);
 	assert_eq!(
 		case.printer().ty(params[0].ty.unwrap()),
 		"<T as Tr>::<error>"
@@ -5636,7 +5615,7 @@ fn an_array_with_no_length_keeps_the_array() {
 		DiagnosticCode::UnexpectedToken,
 		DiagnosticCode::UnexpectedToken,
 	]);
-	let param = &case.ast.list(case.function_signature(0).params)[0];
+	let param = &case.ast.list(case.function_header(0).params)[0];
 	assert_eq!(case.printer().ty(param.ty.unwrap()), "heap::&[u8; <error>]");
 	assert_eq!(
 		case.shape(case.local_value(&case.function_block(0), 0)),
@@ -5752,7 +5731,7 @@ fn a_parameter_or_a_field_with_no_type_keeps_its_name() {
 	let case = TestCase::new(source);
 	case.diagnostics()
 		.assert_codes(&[DiagnosticCode::UnexpectedToken]);
-	let params = case.ast.list(case.function_signature(0).params);
+	let params = case.ast.list(case.function_header(0).params);
 	assert_eq!(params.len(), 2);
 	let param = &params[1];
 	assert!(matches!(
@@ -5825,7 +5804,7 @@ fn unfinished_calls_keep_the_cursor_and_the_following_statement() {
 		));
 		assert_eq!(case.local_patterns(0), ["after"], "{call}");
 		assert_eq!(
-			case.name(case.function_signature(1).name.inner),
+			case.name(case.function_header(1).name.inner),
 			"next",
 			"{call}"
 		);
@@ -5840,7 +5819,7 @@ fn unfinished_groups_preserve_the_next_statement() {
 		));
 		assert_eq!(case.local_patterns(0), ["x", "next"], "{value}");
 		assert_eq!(
-			case.name(case.function_signature(1).name.inner),
+			case.name(case.function_header(1).name.inner),
 			"after",
 			"{value}"
 		);

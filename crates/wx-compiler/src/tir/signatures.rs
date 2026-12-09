@@ -2729,53 +2729,38 @@ impl<'ast> SemanticsBuilder<'ast> {
 			match entry.node {
 				AstNodeRef::Function { item, .. } => {
 					if let ast::Item::Function {
-						signature,
+						header,
 						body: Some(block),
 					} = ast.item(item)
 					{
-						self.check_function_body(
-							sema,
-							entry,
-							ast.signature(signature),
-							block,
-						);
+						self.check_function_body(sema, entry, &header, block);
 					}
 				}
 				AstNodeRef::TraitFunction { item, .. } => {
 					// A required trait method has no block.
 					if let ast::Item::Function {
-						signature,
+						header,
 						body: Some(block),
 					} = ast.item(item)
 					{
-						self.check_function_body(
-							sema,
-							entry,
-							ast.signature(signature),
-							block,
-						);
+						self.check_function_body(sema, entry, &header, block);
 					}
 				}
 				AstNodeRef::TraitImplFunction { item, .. }
 				| AstNodeRef::InherentImplFunction { item, .. } => {
-					let ast::Item::Function { signature, body } =
-						ast.item(item)
+					let ast::Item::Function { header, body } = ast.item(item)
 					else {
 						unreachable!("an impl's function")
 					};
 					// An impl provides its functions: each has its body.
 					match body {
-						Some(block) => self.check_function_body(
-							sema,
-							entry,
-							ast.signature(signature),
-							block,
-						),
+						Some(block) => self
+							.check_function_body(sema, entry, &header, block),
 						None => {
 							sema.diagnostics.push(
 								report_missing_function_body(
 									entry.file_id,
-									ast.signature(signature).name.span,
+									header.name.span,
 								),
 							);
 						}
@@ -2827,7 +2812,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		&mut self,
 		sema: &mut Semantics,
 		entry: &AstEntry,
-		signature: &ast::FunctionSignature,
+		header: &ast::FunctionHeader,
 		block: ast::BlockId,
 	) {
 		let SignatureQuery::Function(function_index) = entry.node.query()
@@ -2841,7 +2826,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		let (mut body, obligations) = BodyBuilder::new(
 			sema, self, scope, env, owner,
 		)
-		.check_function(function_index, signature, block);
+		.check_function(function_index, header, block);
 		BodyContext::new(sema, self.strings, &mut body, scope, env)
 			.decide(obligations);
 		let statics = body.statics().to_vec();
@@ -3294,14 +3279,14 @@ impl<'ast> SemanticsBuilder<'ast> {
 	fn function_type_spans(
 		&self,
 		file_id: FileId,
-		signature: &ast::FunctionSignature,
+		header: &ast::FunctionHeader,
 	) -> (Option<TextSpan>, Option<TextSpan>) {
 		let ast = self.ast(file_id);
-		let args = match ast.list(signature.params) {
+		let args = match ast.list(header.params) {
 			[param] => param.ty.map(|ty| ast.type_span(ty)),
 			_ => None,
 		};
-		(args, signature.result.map(|result| ast.type_span(result)))
+		(args, header.result.map(|result| ast.type_span(result)))
 	}
 
 	/// Where the type `ty`, written in the file `file_id`, is.
@@ -3374,7 +3359,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 	/// Resolves a `func`'s generic params, parameter types and return type.
 	/// Shared by `AstNodeRef::Function` and `AstNodeRef::ImportedFunction` —
 	/// both a plain/declared free function and an imported one carry the
-	/// exact same `ast::FunctionSignature` shape, so there's nothing about
+	/// exact same `ast::FunctionHeader` shape, so there's nothing about
 	/// resolution itself that differs once that signature is in hand.
 	fn resolve_function_signature(
 		&mut self,
@@ -3384,7 +3369,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		namespace: Scope,
 		function_index: FunctionIdx,
 		generic_params: ast::List<ast::GenericParam>,
-		signature: &ast::FunctionSignature,
+		header: &ast::FunctionHeader,
 	) -> SignatureLocation {
 		let pkg_frame = sema
 			.package_frame(sema.decls.namespaces.scope(namespace).package_id);
@@ -3400,7 +3385,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 
 		let param_types: Vec<TypeIndex> = self
 			.ast(file_id)
-			.list(signature.params)
+			.list(header.params)
 			.iter()
 			.map(|param| {
 				// A free function has no `Self`: its `self` was reported
@@ -3439,7 +3424,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			})
 			.collect();
 
-		let return_type = match &signature.result {
+		let return_type = match &header.result {
 			Some(result) => self.resolve_value_type(
 				sema,
 				obligations,
@@ -3462,7 +3447,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			generic_frame,
 			param_types,
 			return_type,
-			self.function_type_spans(file_id, signature),
+			self.function_type_spans(file_id, header),
 		);
 		sema.functions[usize::from(function_index)] = FunctionSignature {
 			generic_params: generic_frame,
@@ -3484,7 +3469,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		function_index: FunctionIdx,
 		parent: GenericFrameIdx,
 		generic_params: ast::List<ast::GenericParam>,
-		signature: &ast::FunctionSignature,
+		header: &ast::FunctionHeader,
 	) -> SignatureLocation {
 		let frame = self.resolve_generic_params(
 			sema,
@@ -3499,7 +3484,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		// Definition collection diagnoses misplaced receivers.
 		let param_types: Vec<TypeIndex> = self
 			.ast(file_id)
-			.list(signature.params)
+			.list(header.params)
 			.iter()
 			.map(|param| {
 				let policy =
@@ -3531,7 +3516,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			})
 			.collect();
 
-		if let Some(param) = self.ast(file_id).list(signature.params).first()
+		if let Some(param) = self.ast(file_id).list(header.params).first()
 			&& param.binding.name.inner == Keyword::SelfLower.symbol()
 			&& let Some(written) = param.ty
 		{
@@ -3555,7 +3540,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			});
 		}
 
-		let return_type = match &signature.result {
+		let return_type = match &header.result {
 			Some(result) => self.resolve_value_type(
 				sema,
 				obligations,
@@ -3578,7 +3563,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			frame,
 			param_types,
 			return_type,
-			self.function_type_spans(file_id, signature),
+			self.function_type_spans(file_id, header),
 		);
 		sema.functions[usize::from(function_index)] = FunctionSignature {
 			generic_params: frame,
@@ -4031,7 +4016,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				function_index,
 			} => {
 				let node = &ast.item(item);
-				let ast::Item::Function { signature, .. } = node else {
+				let ast::Item::Function { header, .. } = node else {
 					unreachable!()
 				};
 
@@ -4061,7 +4046,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					function_index,
 					self_frame,
 					ast.generic_params(item),
-					ast.signature(*signature),
+					header,
 				)
 			}
 			AstNodeRef::TraitConst {
@@ -4195,7 +4180,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				function_index,
 			} => {
 				let node = &ast.item(item);
-				let ast::Item::Function { signature, .. } = node else {
+				let ast::Item::Function { header, .. } = node else {
 					unreachable!()
 				};
 				let impl_decl_id = SignatureQuery::TraitImpl(block_index);
@@ -4206,10 +4191,10 @@ impl<'ast> SemanticsBuilder<'ast> {
 						requested_at: None,
 					},
 				);
-				let header = sema.trait_impls[usize::from(block_index)]
+				let impl_signature = sema.trait_impls[usize::from(block_index)]
 					.as_ref()
 					.expect("trait impl header is resolved");
-				let frame = header.generic_params;
+				let frame = impl_signature.generic_params;
 				self.resolve_member_function_signature(
 					sema,
 					obligations,
@@ -4218,7 +4203,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					function_index,
 					frame,
 					ast.generic_params(item),
-					ast.signature(*signature),
+					header,
 				)
 			}
 			AstNodeRef::TraitImplConstant {
@@ -4524,7 +4509,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				func_index: function_index,
 			} => {
 				let node = &ast.item(item);
-				let ast::Item::Function { signature, .. } = node else {
+				let ast::Item::Function { header, .. } = node else {
 					unreachable!()
 				};
 				if sema.decls.is_intrinsic(function_index) {
@@ -4549,7 +4534,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					namespace,
 					function_index,
 					ast.generic_params(item),
-					ast.signature(*signature),
+					header,
 				)
 			}
 			AstNodeRef::ImportedFunction {
@@ -4564,7 +4549,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				else {
 					unreachable!("an imported declaration's entry")
 				};
-				let ast::ImportDeclaration::Function { signature, .. } =
+				let ast::ImportDeclaration::Function { header, .. } =
 					import_block
 				else {
 					unreachable!()
@@ -4578,7 +4563,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					namespace,
 					function_index,
 					ast::List::EMPTY,
-					ast.signature(*signature),
+					header,
 				)
 			}
 			AstNodeRef::InherentImplBlock { item, block_index } => {
@@ -4632,7 +4617,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				function_index,
 			} => {
 				let node = &ast.item(item);
-				let ast::Item::Function { signature, .. } = node else {
+				let ast::Item::Function { header, .. } = node else {
 					unreachable!()
 				};
 
@@ -4649,10 +4634,11 @@ impl<'ast> SemanticsBuilder<'ast> {
 						requested_at: None,
 					},
 				);
-				let header = sema.inherent_impls[usize::from(block_index)]
-					.as_ref()
-					.expect("inherent impl header is resolved");
-				let frame = header.generic_params;
+				let impl_signature = sema.inherent_impls
+					[usize::from(block_index)]
+				.as_ref()
+				.expect("inherent impl header is resolved");
+				let frame = impl_signature.generic_params;
 				self.resolve_member_function_signature(
 					sema,
 					obligations,
@@ -4661,7 +4647,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					function_index,
 					frame,
 					ast.generic_params(item),
-					ast.signature(*signature),
+					header,
 				)
 			}
 			AstNodeRef::InherentImplConst {

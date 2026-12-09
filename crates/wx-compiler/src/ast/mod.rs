@@ -941,8 +941,9 @@ pub struct Attribute {
 
 #[derive(Clone, Copy)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
-pub struct FunctionSignature {
-	pub func_at: TextOffset,
+/// A function's header after `func`: an item function's `func` starts its
+/// item's span, and an imported one's is written beside it.
+pub struct FunctionHeader {
 	pub name: Spanned<SymbolU32>,
 	pub params: List<FunctionParam>,
 	/// The parentheses, `(` through `)`.
@@ -1005,7 +1006,8 @@ impl ExportEntry {
 #[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
 pub enum ImportDeclaration {
 	Function {
-		signature: SignatureId,
+		func_at: TextOffset,
+		header: FunctionHeader,
 	},
 	Global {
 		mut_at: Option<TextOffset>,
@@ -1051,7 +1053,7 @@ pub enum Item {
 	/// that impls provide, or one provided by the host or as an intrinsic.
 	/// Checking reports a missing body where one is needed.
 	Function {
-		signature: SignatureId,
+		header: FunctionHeader,
 		body: Option<BlockId>,
 	},
 	PackageConst {
@@ -1273,10 +1275,6 @@ index_newtype!(
 index_newtype!(
 	/// A loop's state, in its file's [`AST`].
 	LoopHeaderId
-);
-index_newtype!(
-	/// A function's signature, in its file's [`AST`].
-	SignatureId
 );
 index_newtype!(
 	/// An item's generics, in its file's [`AST`].
@@ -1594,7 +1592,6 @@ pub struct AST {
 	blocks: Column<Block>,
 	qualified_roots: Box<[QualifiedPathRoot]>,
 	loop_headers: Box<[LoopHeader]>,
-	signatures: Box<[FunctionSignature]>,
 	generics: Box<[Generics]>,
 	segments: Box<[PathSegment]>,
 	type_args: Box<[GenericArgument]>,
@@ -1633,7 +1630,6 @@ struct AstBuilder {
 	blocks: ColumnBuilder<Block>,
 	qualified_roots: Vec<QualifiedPathRoot>,
 	loop_headers: Vec<LoopHeader>,
-	signatures: Vec<FunctionSignature>,
 	generics: Vec<Generics>,
 	segments: Vec<PathSegment>,
 	type_args: Vec<GenericArgument>,
@@ -1678,7 +1674,6 @@ impl AstBuilder {
 			blocks: self.blocks.finish(),
 			qualified_roots: self.qualified_roots.into_boxed_slice(),
 			loop_headers: self.loop_headers.into_boxed_slice(),
-			signatures: self.signatures.into_boxed_slice(),
 			generics: self.generics.into_boxed_slice(),
 			segments: self.segments.into_boxed_slice(),
 			type_args: self.type_args.into_boxed_slice(),
@@ -1762,13 +1757,6 @@ impl AstBuilder {
 	fn push_generics(&mut self, generics: Generics) -> GenericsId {
 		let id = GenericsId::new(u32::try_from(self.generics.len()).unwrap());
 		self.generics.push(generics);
-		id
-	}
-
-	fn push_signature(&mut self, signature: FunctionSignature) -> SignatureId {
-		let id =
-			SignatureId::new(u32::try_from(self.signatures.len()).unwrap());
-		self.signatures.push(signature);
 		id
 	}
 
@@ -1959,10 +1947,6 @@ impl AST {
 
 	pub fn loop_header(&self, id: LoopHeaderId) -> LoopHeader {
 		self.loop_headers[usize::from(id)]
-	}
-
-	pub fn signature(&self, id: SignatureId) -> &FunctionSignature {
-		&self.signatures[usize::from(id)]
 	}
 
 	pub fn list<T: Listed>(&self, list: List<T>) -> &[T] {

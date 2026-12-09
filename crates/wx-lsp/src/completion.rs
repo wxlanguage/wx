@@ -24,10 +24,10 @@ use tower_lsp_server::ls_types::{
 use wx_compiler::ast::{
 	AST, Block, BlockId, BoundExpression, BoundId, Branch, Comment, CommentMap,
 	ConstArgument, ConstId, Destructure, EnumVariant, ExprId, Expression,
-	FunctionTypeParam, GenericArgument, GenericBinding, GenericBindingKind,
-	GenericParam, ImportDeclaration, ImportEntry, InColumn, Item, ItemId, List,
-	NamedArgument, PatId, Path, PathSegment, Pattern, PatternElement,
-	PatternFieldItem, QualifiedPathRoot, SignatureId, Spanned, Statement,
+	FunctionHeader, FunctionTypeParam, GenericArgument, GenericBinding,
+	GenericBindingKind, GenericParam, ImportDeclaration, ImportEntry, InColumn,
+	Item, ItemId, List, NamedArgument, PatId, Path, PathSegment, Pattern,
+	PatternElement, PatternFieldItem, QualifiedPathRoot, Spanned, Statement,
 	TypeExpression, TypeId, UseTree, rest_span,
 };
 use wx_compiler::diagnostics::{SourceSpan, TextOffset, TextSpan};
@@ -651,8 +651,8 @@ impl Cursor<'_> {
 	fn item(&self, id: ItemId, scope: Enclosing) -> Option<Position> {
 		let generic_params = self.ast.generic_params(id);
 		match &self.ast.item(id) {
-			Item::Function { signature, body } => {
-				self.function(*signature, generic_params, *body)
+			Item::Function { header, body } => {
+				self.function(header, generic_params, *body)
 			}
 			Item::PackageConst { name, ty, .. }
 			| Item::Memory { name, size: ty, .. } => {
@@ -761,8 +761,8 @@ impl Cursor<'_> {
 					}
 				};
 				match declaration {
-					ImportDeclaration::Function { signature } => {
-						self.function(*signature, List::EMPTY, None)
+					ImportDeclaration::Function { header, .. } => {
+						self.function(header, List::EMPTY, None)
 					}
 					ImportDeclaration::Global { name, ty, .. }
 					| ImportDeclaration::Memory { name, size: ty } => {
@@ -893,19 +893,18 @@ impl Cursor<'_> {
 		Within::Use(scope).position(site)
 	}
 
-	/// A function, by its name: its signature, then its body if it has one.
+	/// A function, by its name: its header, then its body if it has one.
 	fn function(
 		&self,
-		signature: SignatureId,
+		header: &FunctionHeader,
 		generic_params: List<GenericParam>,
 		body: Option<BlockId>,
 	) -> Option<Position> {
-		let signature = self.ast.signature(signature);
-		let name = signature.name.span;
+		let name = header.name.span;
 		let site = self
 			.generic_params(generic_params)
-			.or_else(|| self.ty(self.node(signature.params)?.ty?))
-			.or_else(|| self.ty(signature.result?));
+			.or_else(|| self.ty(self.node(header.params)?.ty?))
+			.or_else(|| self.ty(header.result?));
 		Within::Signature(Anchor::Name(name))
 			.position(site)
 			.or_else(|| Within::Body(name).position(self.block(body?)))
@@ -952,8 +951,8 @@ impl Cursor<'_> {
 	fn member(&self, id: ItemId, header: Within) -> Option<Position> {
 		let generic_params = self.ast.generic_params(id);
 		match &self.ast.item(id) {
-			Item::Function { signature, body } => {
-				self.function(*signature, generic_params, *body)
+			Item::Function { header, body } => {
+				self.function(header, generic_params, *body)
 			}
 			Item::Const {
 				name, ty, value, ..

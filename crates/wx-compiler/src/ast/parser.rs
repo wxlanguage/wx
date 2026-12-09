@@ -1387,9 +1387,9 @@ impl<'ctx> Parser<'ctx> {
 
 	/// `func name<...>(params) -> Result`, and its generics, which the
 	/// function's item keeps.
-	fn parse_function_signature(
+	fn parse_function_header(
 		&mut self,
-	) -> Result<(Spanned<FunctionSignature>, Option<Generics>), ()> {
+	) -> Result<(Spanned<FunctionHeader>, Option<Generics>), ()> {
 		let fn_span = self.lexer.next();
 		let name = self.expect_identifier()?;
 
@@ -1411,8 +1411,7 @@ impl<'ctx> Parser<'ctx> {
 
 		Ok((
 			Spanned {
-				inner: FunctionSignature {
-					func_at: fn_span.span.start,
+				inner: FunctionHeader {
 					name,
 					params: params.inner,
 					params_span: params.span,
@@ -1898,21 +1897,23 @@ impl<'ctx> Parser<'ctx> {
 	fn parse_function_definition_item(
 		parser: &mut Parser,
 	) -> Result<Spanned<ParsedItem>, ()> {
-		let (signature, generics) = Parser::parse_function_signature(parser)?;
+		let (header, generics) = Parser::parse_function_header(parser)?;
 		let body = if parser.lexer.peek().inner == Token::OpenBrace {
 			Some(parser.parse_block()?)
 		} else {
 			None
 		};
 		let span = TextSpan::new(
-			signature.span.start,
+			header.span.start,
 			match body {
 				Some(body) => parser.ast.blocks.spans[usize::from(body)].end,
-				None => signature.span.end,
+				None => header.span.end,
 			},
 		);
-		let signature = parser.ast.push_signature(signature.inner);
-		let item = Item::Function { signature, body };
+		let item = Item::Function {
+			header: header.inner,
+			body,
+		};
 		Ok(Spanned {
 			inner: ParsedItem { item, generics },
 			span,
@@ -4441,8 +4442,7 @@ impl<'ctx> Parser<'ctx> {
 				})
 			}
 			Some(Keyword::Func) => {
-				let (signature, generics) =
-					parser.parse_function_signature()?;
+				let (header, generics) = parser.parse_function_header()?;
 				if let Some(generics) = generics {
 					parser.diagnostics.push(report_imported_generics(
 						parser.file_id,
@@ -4454,12 +4454,11 @@ impl<'ctx> Parser<'ctx> {
 						pub_at,
 						external_name,
 						declaration: ImportDeclaration::Function {
-							signature: parser
-								.ast
-								.push_signature(signature.inner),
+							func_at: header.span.start,
+							header: header.inner,
 						},
 					},
-					span: entry_span(signature.span),
+					span: entry_span(header.span),
 				})
 			}
 			Some(Keyword::Global) => parser
