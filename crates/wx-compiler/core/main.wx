@@ -504,13 +504,18 @@ pub trait Slice {
     ) {
         local lanes: M::Size = 16 / <Self::Value as Sized>::SIZE;
         local count = self.len() / lanes;
-        local vectorized = count * lanes;
+        // Both parts lie inside `self` by construction (`count * lanes` is
+        // at most its length), so neither is checked: the tail starts past
+        // the vectors' `count * 16` bytes.
         (
             from_flat_parts::<P = M::&[Self::Value::Vector]>(
                 address(self),
                 count,
             ),
-            self.subslice(vectorized, self.len() - vectorized),
+            from_flat_parts::<P = M::&[Self::Value]>(
+                address(self) + count * 16,
+                self.len() - count * lanes,
+            ),
         )
     }
 
@@ -525,13 +530,18 @@ pub trait Slice {
     ) {
         local lanes: M::Size = 16 / <Self::Value as Sized>::SIZE;
         local count = self.len() / lanes;
-        local vectorized = count * lanes;
+        // Both parts lie inside `self` by construction (`count * lanes` is
+        // at most its length), so neither is checked: the tail starts past
+        // the vectors' `count * 16` bytes.
         (
             from_flat_parts::<P = M::*[Self::Value::Vector]>(
                 address(self),
                 count,
             ),
-            self.subslice_mut(vectorized, self.len() - vectorized),
+            from_flat_parts::<P = M::*[Self::Value]>(
+                address(self) + count * 16,
+                self.len() - count * lanes,
+            ),
         )
     }
 

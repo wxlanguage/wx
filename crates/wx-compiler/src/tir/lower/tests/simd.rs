@@ -324,3 +324,63 @@ fn a_program_without_vectors_has_no_simd_encoding() {
 	wasmtime::Module::new(&engine, &bytes)
 		.expect("a module without vectors validates without SIMD");
 }
+
+/// `as_vectors` splits a slice in place without a bounds check: both parts
+/// lie inside it by construction, so the optimized body cannot trap, and
+/// the parts have the lengths a split at a multiple of the lanes gives.
+#[test]
+fn as_vectors_splits_without_a_bounds_check() {
+	let source = r#"
+		#[memory_limits{ min_pages: 1 }]
+		memory heap: u32;
+		func split(at: u32, len: u32) -> (u32, u32) {
+			local values = ptr::slice_from_parts(
+				transmute::<From = u32, Into = heap::&u16>(at),
+				len,
+			);
+			local (vectors, tail) = values.as_vectors();
+			(vectors.len(), tail.len())
+		}
+		export { split as "split" }
+	"#;
+	let mut strings = crate::symbols::Keyword::create_interner();
+	let graph =
+		crate::tir::signatures::tests::source_graph(source, &mut strings);
+	let mut sema = crate::tir::check(&graph, &mut strings);
+	let mut mir = crate::tir::lower(&mut sema, &strings).unwrap();
+	let bytes = crate::backend::emit(
+		&mut mir,
+		&strings,
+		Some(opt::inline::Policy::DEFAULT),
+	)
+	.unwrap()
+	.encode();
+	let export = mir
+		.exports
+		.iter()
+		.find_map(|export| match export.item {
+			crate::mir::Item::Function(id) => Some(id),
+			_ => None,
+		})
+		.unwrap();
+	let code = mir.functions[usize::from(export)].code().unwrap();
+	assert!(
+		!code
+			.body
+			.kinds()
+			.iter()
+			.any(|kind| matches!(kind, crate::mir::ExprKind::Unreachable)),
+		"`as_vectors` checks bounds it cannot break"
+	);
+
+	let engine = wasmtime::Engine::default();
+	let module = wasmtime::Module::new(&engine, &bytes).unwrap();
+	let mut store = wasmtime::Store::new(&engine, ());
+	let instance = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
+	let split = instance
+		.get_typed_func::<(u32, u32), (u32, u32)>(&mut store, "split")
+		.unwrap();
+	for (len, parts) in [(0, (0, 0)), (7, (0, 7)), (8, (1, 0)), (19, (2, 3))] {
+		assert_eq!(split.call(&mut store, (64, len)).unwrap(), parts);
+	}
+}
