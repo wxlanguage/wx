@@ -177,6 +177,21 @@ impl<'a> Linearizer<'a> {
 		self.depth - 1 - frame
 	}
 
+	/// The frame `branch`, a `Break` or `Continue` to `label`, jumps to: a
+	/// block's own, a loop's for a continue, and for a break out of a loop
+	/// the block around it, one frame earlier.
+	fn branch_frame(&self, branch: ExprId, label: mir::LabelId) -> u32 {
+		match (self.body.kind(branch), self.labels[usize::from(label)]) {
+			(ExprKind::Break { .. }, Label::Block(frame)) => frame,
+			(ExprKind::Break { .. }, Label::Loop(frame)) => frame - 1,
+			(ExprKind::Continue { .. }, Label::Loop(frame)) => frame,
+			(ExprKind::Continue { .. }, Label::Block(_)) => {
+				unreachable!("a Continue of a Block's label")
+			}
+			_ => unreachable!("a branch is a Break or a Continue"),
+		}
+	}
+
 	fn run(&mut self, root: ExprId) {
 		self.tasks.push(Task::Expr(root));
 		while let Some(task) = self.tasks.pop() {
@@ -559,38 +574,44 @@ impl<'a> Linearizer<'a> {
 					to: scalar(ty),
 				})
 			}
-			ExprKind::Break { label, .. } => {
-				let frame = match self.labels[usize::from(label)] {
-					Label::Block(frame) => frame,
-					Label::Loop(frame) => frame - 1,
-				};
-				self.push(Instruction::Br(self.branch_depth(frame)));
-			}
-			ExprKind::Continue { label, .. } => {
-				let Label::Loop(frame) = self.labels[usize::from(label)] else {
-					unreachable!("a Continue of a Block's label")
-				};
+			ExprKind::Break { label, .. }
+			| ExprKind::Continue { label, .. } => {
+				let frame = self.branch_frame(expr, label);
 				self.push(Instruction::Br(self.branch_depth(frame)));
 			}
 			ExprKind::Return { .. } => self.push(Instruction::Return),
 			ExprKind::IfElse {
 				then, otherwise, ..
 			} => {
-				self.open(Instruction::If {
-					ty: self.block_type(ty),
-				});
-				self.tasks.push(Task::Close {
-					expression: expr,
-					count: 1,
-				});
-				if let Some(otherwise) = otherwise
-					&& !(ty == ValueType::Unit
-						&& matches!(self.body.kind(otherwise), ExprKind::Noop))
-				{
-					self.tasks.push(Task::Expr(otherwise));
-					self.tasks.push(Task::Else);
+				// `if (c) { break }` is a conditional branch: `br_if`, with
+				// no `if` frame around it.
+				if let ExprKind::Break { label, value: None }
+				| ExprKind::Continue { label, value: None } =
+					self.body.kind(then)
+					&& otherwise.is_none_or(|otherwise| {
+						matches!(self.body.kind(otherwise), ExprKind::Noop)
+					}) {
+					let frame = self.branch_frame(then, label);
+					self.push(Instruction::BrIf(self.branch_depth(frame)));
+				} else {
+					self.open(Instruction::If {
+						ty: self.block_type(ty),
+					});
+					self.tasks.push(Task::Close {
+						expression: expr,
+						count: 1,
+					});
+					if let Some(otherwise) = otherwise
+						&& !(ty == ValueType::Unit
+							&& matches!(
+								self.body.kind(otherwise),
+								ExprKind::Noop
+							)) {
+						self.tasks.push(Task::Expr(otherwise));
+						self.tasks.push(Task::Else);
+					}
+					self.tasks.push(Task::Expr(then));
 				}
-				self.tasks.push(Task::Expr(then));
 			}
 			ExprKind::Switch {
 				selector, cases, ..
@@ -873,5 +894,114 @@ mod tests {
 				.any(|ins| matches!(ins, Instruction::Else)),
 			"empty else branch should not emit an `else` instruction"
 		);
+	}
+
+	/// `if (c) { break }` is one `br_if`, with no `if` frame. A branch that
+	/// carries a value keeps its `if`: `br_if` would leave the value on the
+	/// stack when not taken. In `count` the optimizer makes `i` the loop's
+	/// parameter, so its `continue` carries `i`; `find`'s `break i` reaches
+	/// codegen without a value, `i` read from its local after the loop. All
+	/// run as written.
+	#[test]
+	fn a_conditional_branch_without_a_value_is_br_if() {
+		let source = r#"
+			func count(n: u32) -> u32 {
+				local mut i: u32 = 0;
+				loop {
+					if (i >= n) { break };
+					i = i + 1;
+					if (i % 2 == 0) { continue };
+					i = i + 1;
+				};
+				i
+			}
+			func find(n: u32) -> u32 {
+				loop (i: u32 = 0) {
+					if (i * i >= n) { break i };
+					continue i + 1;
+				}
+			}
+			export { count as "count", find as "find" }
+		"#;
+		let mut strings = crate::symbols::Keyword::create_interner();
+		let mut builder = vfs::CompilationUnitBuilder::new(&mut strings);
+		builder.load_core();
+		let root = builder
+			.load_package(
+				vfs::AbsolutePath::new("/main.wx"),
+				&vfs::VirtualFileSource::from_relative(
+					std::collections::HashMap::from([(
+						"main.wx".to_string(),
+						source.to_string(),
+					)]),
+				),
+			)
+			.unwrap();
+		let graph = builder.build(root);
+		let mut sema = crate::tir::check(&graph, &mut strings);
+		DiagnosticView::new("check", sema.diagnostics(), &graph.files)
+			.assert_no_errors();
+		let mut mir = crate::tir::lower(&mut sema, &strings).expect("lowers");
+		let module = crate::backend::emit(
+			&mut mir,
+			&strings,
+			Some(crate::opt::inline::Policy::DEFAULT),
+		)
+		.expect("emits");
+		let function = |name: &str| {
+			let id = mir
+				.exports
+				.iter()
+				.find_map(|export| match export.item {
+					mir::Item::Function(id)
+						if strings.resolve(export.name) == Some(name) =>
+					{
+						Some(id)
+					}
+					_ => None,
+				})
+				.unwrap();
+			linearize(&mir, mir.code(id))
+		};
+		let count = function("count");
+		let branches = |function: &wasm::Function| {
+			function
+				.body
+				.iter()
+				.filter(|ins| matches!(ins, Instruction::BrIf(_)))
+				.count()
+		};
+		let ifs = |function: &wasm::Function| {
+			function
+				.body
+				.iter()
+				.filter(|ins| matches!(ins, Instruction::If { .. }))
+				.count()
+		};
+		assert_eq!(branches(&count), 1, "the break");
+		assert_eq!(ifs(&count), 1, "the continue, which carries `i`");
+		let find = function("find");
+		assert_eq!(branches(&find), 1, "the break, its `i` left in a local");
+		assert_eq!(ifs(&find), 0);
+
+		let engine = wasmtime::Engine::default();
+		let module = wasmtime::Module::new(&engine, module.encode()).unwrap();
+		let mut store = wasmtime::Store::new(&engine, ());
+		let instance =
+			wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
+		let call = |store: &mut wasmtime::Store<()>, name, n| {
+			instance
+				.get_typed_func::<u32, u32>(&mut *store, name)
+				.unwrap()
+				.call(&mut *store, n)
+				.unwrap()
+		};
+		// `count` stops at the first even `i` at least `n`.
+		for (n, expected) in [(0, 0), (1, 2), (2, 2), (5, 6), (6, 6)] {
+			assert_eq!(call(&mut store, "count", n), expected, "count({n})");
+		}
+		for (n, expected) in [(0, 0), (1, 1), (10, 4), (16, 4), (17, 5)] {
+			assert_eq!(call(&mut store, "find", n), expected, "find({n})");
+		}
 	}
 }
