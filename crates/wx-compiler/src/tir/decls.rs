@@ -4757,7 +4757,9 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					namespace,
 					pub_at,
 					*name,
-					ast.item_generics(id).map(|generics| generics.span),
+					ast.item_scope(id)
+						.and_then(|scope| scope.params)
+						.map(|params| params.span),
 					PackageParamKind::Type,
 				);
 			}
@@ -5501,6 +5503,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 						ast::ImportDeclaration::Function {
 							func_at,
 							header,
+							..
 						} => {
 							let params = self.scan_free_function_params(
 								file_id,

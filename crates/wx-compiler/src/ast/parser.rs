@@ -718,19 +718,16 @@ struct Delimited<T> {
 	trailing: bool,
 }
 
-/// An item as its keyword's parser reads it: the item, and the generics its
-/// header declares, which the tree keeps beside it ([`AST::item_generics`]).
+/// An item as its keyword's parser reads it: the item, and the scope its
+/// header declares, which the tree keeps beside it ([`AST::item_scope`]).
 struct ParsedItem {
 	item: Item,
-	generics: Option<Generics>,
+	scope: Option<ItemScope>,
 }
 
 impl From<Item> for ParsedItem {
 	fn from(item: Item) -> Self {
-		Self {
-			item,
-			generics: None,
-		}
+		Self { item, scope: None }
 	}
 }
 
@@ -821,6 +818,7 @@ impl ListItem for Path {}
 impl ListItem for GenericArgument {}
 impl ListItem for NamedTypeArgument {}
 impl ListItem for GenericParam {}
+impl ListItem for WherePredicate {}
 
 /// An entry of a named value list, `x: 1`: the label and its value expression.
 struct NamedArgument {
@@ -971,10 +969,10 @@ impl<'ctx> Parser<'ctx> {
 				prefix: ItemPrefix {
 					attributes,
 					pub_at,
-					generics: item
+					scope: item
 						.inner
-						.generics
-						.map(|generics| self.ast.push_generics(generics)),
+						.scope
+						.map(|scope| self.ast.push_scope(scope)),
 				},
 			},
 			span: item.span,
@@ -1564,28 +1562,30 @@ impl<'ctx> Parser<'ctx> {
 		Ok((binding, Some(ty), end))
 	}
 
-	/// `func name<...>(params) -> Result`, and its generics, which the
+	/// `func name<...>(params) -> Result`, and its scope, which the
 	/// function's item keeps.
 	fn parse_function_header(
 		&mut self,
-	) -> Result<(Spanned<FunctionHeader>, Option<Generics>), ()> {
+	) -> Result<(Spanned<FunctionHeader>, Option<ItemScope>), ()> {
 		let fn_span = self.lexer.next();
 		let name = self.expect_identifier()?;
 
-		let generics = self.parse_optional_generics()?;
+		let scope = self.parse_optional_generics()?;
 
 		let params = self
 			.separated(Delimiters::PARENS, Parser::parse_function_param_item)?;
 		let params = self.push_delimited_nodes(params);
 
 		let result = self.parse_function_result()?;
+		let mut scope = scope;
+		let where_end = self.parse_optional_where(&mut scope)?;
 
 		let span = TextSpan::new(
 			fn_span.span.start,
-			match result {
+			where_end.unwrap_or(match result {
 				Some(result) => self.ast.types.spans[usize::from(result)].end,
 				None => params.span.end,
-			},
+			}),
 		);
 
 		Ok((
@@ -1598,7 +1598,7 @@ impl<'ctx> Parser<'ctx> {
 				},
 				span,
 			},
-			generics,
+			scope,
 		))
 	}
 
@@ -1661,16 +1661,58 @@ impl<'ctx> Parser<'ctx> {
 	/// Parse `<T, U: Bound1 + Bound2, const N: u32>` — generic parameter
 	/// declarations.
 	/// Generic parameters, `<T, U: Bound>`, when the next token opens them.
-	/// An item's `<...>`, when written, kept in the tree's generics.
-	fn parse_optional_generics(&mut self) -> Result<Option<Generics>, ()> {
+	/// An item's `<...>`, when written, the start of its scope.
+	fn parse_optional_generics(&mut self) -> Result<Option<ItemScope>, ()> {
 		if self.lexer.peek().inner != Token::LeftArrow {
 			return Ok(None);
 		}
 		let Spanned { inner, span } = self.parse_generic_params()?;
-		Ok(Some(Generics {
-			params: inner,
-			span,
+		Ok(Some(ItemScope {
+			params: Some(GenericParams { list: inner, span }),
+			predicates: None,
 		}))
+	}
+
+	/// An item's `where (Subject: Bound, ...)` at the end of its header,
+	/// when written, added to its `scope`. Returns where it ends.
+	fn parse_optional_where(
+		&mut self,
+		scope: &mut Option<ItemScope>,
+	) -> Result<Option<TextOffset>, ()> {
+		if self.peek_keyword() != Some(Keyword::Where) {
+			return Ok(None);
+		}
+		let where_at = self.lexer.next().span.start;
+		let predicates =
+			self.separated(Delimiters::PARENS, Parser::parse_where_predicate)?;
+		let Spanned { inner, span } = self.push_delimited_nodes(predicates);
+		let predicates = Predicates {
+			list: inner,
+			span: TextSpan::new(where_at, span.end),
+		};
+		scope
+			.get_or_insert(ItemScope {
+				params: None,
+				predicates: None,
+			})
+			.predicates = Some(predicates);
+		Ok(Some(predicates.span.end))
+	}
+
+	/// `Subject: Bound`, the bound read as after a generic parameter.
+	fn parse_where_predicate(
+		parser: &mut Parser,
+	) -> Result<Spanned<WherePredicate>, ()> {
+		let subject = parser.parse_type_expression()?;
+		let colon = parser.next_expect(Token::Colon)?;
+		let bound = parser.parse_bounds_expression(colon.span.end)?;
+		Ok(Spanned {
+			inner: WherePredicate::Bound { subject, bound },
+			span: TextSpan::new(
+				parser.ast.types.spans[usize::from(subject)].start,
+				parser.ast.bounds.spans[usize::from(bound)].end,
+			),
+		})
 	}
 
 	fn parse_generic_params(
@@ -2075,7 +2117,7 @@ impl<'ctx> Parser<'ctx> {
 	fn parse_function_definition_item(
 		parser: &mut Parser,
 	) -> Result<Spanned<ParsedItem>, ()> {
-		let (header, generics) = Parser::parse_function_header(parser)?;
+		let (header, scope) = Parser::parse_function_header(parser)?;
 		let body = if parser.lexer.peek().inner == Token::OpenBrace {
 			Some(parser.parse_block()?)
 		} else {
@@ -2093,7 +2135,7 @@ impl<'ctx> Parser<'ctx> {
 			body,
 		};
 		Ok(Spanned {
-			inner: ParsedItem { item, generics },
+			inner: ParsedItem { item, scope },
 			span,
 		})
 	}
@@ -4329,10 +4371,13 @@ impl<'ctx> Parser<'ctx> {
 	fn parse_impl_item(parser: &mut Parser) -> Result<Spanned<ParsedItem>, ()> {
 		let impl_span = parser.lexer.next().span;
 
-		let generics = parser.parse_optional_generics()?;
+		let scope = parser.parse_optional_generics()?;
 
 		let (target, target_end) = parser.parse_impl_header_path(
-			generics.map_or(impl_span, |generics| generics.span).end,
+			scope
+				.and_then(|scope| scope.params)
+				.map_or(impl_span, |params| params.span)
+				.end,
 		)?;
 		parser.reject_in_impl_header(&[Token::Keyword(Keyword::For)])?;
 		let (trait_name, header_end) = match parser.lexer.next_if(Token::Colon)
@@ -4345,6 +4390,10 @@ impl<'ctx> Parser<'ctx> {
 			}
 			None => (None, target_end),
 		};
+		let mut scope = scope;
+		let header_end = parser
+			.parse_optional_where(&mut scope)?
+			.unwrap_or(header_end);
 
 		let (open_brace, items, end) =
 			if parser.lexer.peek().inner == Token::OpenBrace {
@@ -4369,7 +4418,7 @@ impl<'ctx> Parser<'ctx> {
 			},
 		};
 		Ok(Spanned {
-			inner: ParsedItem { item, generics },
+			inner: ParsedItem { item, scope },
 			span,
 		})
 	}
@@ -4430,17 +4479,21 @@ impl<'ctx> Parser<'ctx> {
 				}
 				None => None,
 			};
+		let mut scope = None;
+		parser.parse_optional_where(&mut scope)?;
 
 		let items = parser.parse_body()?;
 
 		let span = TextSpan::new(trait_span.start, items.span.end);
 		Ok(Spanned {
-			inner: Item::Trait {
-				name,
-				supertraits,
-				items: items.inner,
-			}
-			.into(),
+			inner: ParsedItem {
+				item: Item::Trait {
+					name,
+					supertraits,
+					items: items.inner,
+				},
+				scope,
+			},
 			span,
 		})
 	}
@@ -4494,7 +4547,7 @@ impl<'ctx> Parser<'ctx> {
 			span: name_span,
 		} = parser.expect_identifier()?;
 
-		let generics = parser.parse_optional_generics()?;
+		let scope = parser.parse_optional_generics()?;
 
 		let name = Spanned {
 			inner: name_symbol,
@@ -4524,15 +4577,19 @@ impl<'ctx> Parser<'ctx> {
 		let fields =
 			parser.separated(delimiters, Parser::parse_struct_field)?;
 		let fields = parser.push_delimited_nodes(fields);
+		let mut scope = scope;
+		let end = parser
+			.parse_optional_where(&mut scope)?
+			.unwrap_or(fields.span.end);
 
-		let span = TextSpan::new(struct_span.start, fields.span.end);
+		let span = TextSpan::new(struct_span.start, end);
 		Ok(Spanned {
 			inner: ParsedItem {
 				item: Item::Struct {
 					name,
 					fields: fields.inner,
 				},
-				generics,
+				scope,
 			},
 			span,
 		})
@@ -4567,7 +4624,7 @@ impl<'ctx> Parser<'ctx> {
 			span: name_span,
 		} = parser.expect_identifier()?;
 
-		let generics = parser.parse_optional_generics()?;
+		let scope = parser.parse_optional_generics()?;
 		let bounds = parser.parse_optional_bounds()?;
 		// Without a body it is a trait's associated type, left to its impls,
 		// or a bodiless `#[intrinsic] type Name;`; checking reports any other.
@@ -4584,6 +4641,8 @@ impl<'ctx> Parser<'ctx> {
 			}
 			(None, None) => name_span.end,
 		};
+		let mut scope = scope;
+		let end = parser.parse_optional_where(&mut scope)?.unwrap_or(end);
 		let span = TextSpan::new(type_span.start, end);
 		Ok(Spanned {
 			inner: ParsedItem {
@@ -4595,7 +4654,7 @@ impl<'ctx> Parser<'ctx> {
 					bounds,
 					body,
 				},
-				generics,
+				scope,
 			},
 			span,
 		})
@@ -4714,11 +4773,11 @@ impl<'ctx> Parser<'ctx> {
 				})
 			}
 			Some(Keyword::Func) => {
-				let (header, generics) = parser.parse_function_header()?;
-				if let Some(generics) = generics {
+				let (header, scope) = parser.parse_function_header()?;
+				if let Some(params) = scope.and_then(|scope| scope.params) {
 					parser.diagnostics.push(report_imported_generics(
 						parser.file_id,
-						generics.span,
+						params.span,
 					));
 				}
 				Ok(Spanned {
@@ -4728,6 +4787,8 @@ impl<'ctx> Parser<'ctx> {
 						declaration: ImportDeclaration::Function {
 							func_at: header.span.start,
 							header: header.inner,
+							scope: scope
+								.map(|scope| parser.ast.push_scope(scope)),
 						},
 					},
 					span: entry_span(header.span),
@@ -5136,7 +5197,7 @@ impl<'ctx> Parser<'ctx> {
 		parser: &mut Parser,
 	) -> Result<Spanned<ParsedItem>, ()> {
 		let package_span = parser.lexer.next().span;
-		let (item, generics, end) = match parser.peek_keyword() {
+		let (item, scope, end) = match parser.peek_keyword() {
 			Some(Keyword::Const) => {
 				parser.lexer.next();
 				let name = parser.expect_identifier()?;
@@ -5166,7 +5227,7 @@ impl<'ctx> Parser<'ctx> {
 				parser.lexer.next();
 				let name = parser.expect_identifier()?;
 				let name_span = name.span;
-				let generics = parser.parse_optional_generics()?;
+				let scope = parser.parse_optional_generics()?;
 				let bounds = parser.parse_optional_bounds()?;
 				let (default, end) =
 					if parser.lexer.next_if(Token::Eq).is_some() {
@@ -5182,6 +5243,9 @@ impl<'ctx> Parser<'ctx> {
 						};
 						(None, end)
 					};
+				let mut scope = scope;
+				let end =
+					parser.parse_optional_where(&mut scope)?.unwrap_or(end);
 				(
 					Item::PackageType {
 						package_at: package_span.start,
@@ -5189,7 +5253,7 @@ impl<'ctx> Parser<'ctx> {
 						bounds,
 						default,
 					},
-					generics,
+					scope,
 					end,
 				)
 			}
@@ -5202,7 +5266,7 @@ impl<'ctx> Parser<'ctx> {
 			}
 		};
 		Ok(Spanned {
-			inner: ParsedItem { item, generics },
+			inner: ParsedItem { item, scope },
 			span: TextSpan::new(package_span.start, end),
 		})
 	}

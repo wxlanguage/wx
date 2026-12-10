@@ -11,6 +11,10 @@
 //   - Swarm event publishing (`thermostat_mode_changed`, `overheat_alert`) and
 //     event handling (`event_window_opened`, `event_window_closed`)
 
+/// Single 64 KiB page — fixed scratch workspace after static data, no allocator.
+#[memory_limits{ min_pages: 1, max_pages: 1 }]
+memory heap: u32;
+
 use package("myrmic")::<M = heap> as myrmic;
 
 mod config;
@@ -25,10 +29,6 @@ use myrmic::{
     Tap, TimerHandle,
 };
 use myrmic::postcard::{Decoder, Encoder};
-
-/// Single 64 KiB page — fixed scratch workspace after static data, no allocator.
-#[memory_limits{ min_pages: 1, max_pages: 1 }]
-memory heap: u32;
 
 const KEY_CONFIG: heap::&[u8] = "config";
 const KEY_STATE: heap::&[u8] = "state";

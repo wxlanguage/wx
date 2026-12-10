@@ -3187,6 +3187,70 @@ fn raw_ast_strings_preserve_original_spelling_when_formatted() {
 // role of its statements (see `preserve_roles`). The tests below go through
 // `checked_format` so each case gets all three checks.
 
+/// A `where (...)` ends its item's header, written as a list; it breaks
+/// like one, a predicate per line.
+#[test]
+fn where_clauses_end_item_headers() {
+	for (source, expected) in [
+		(
+			"func f<T>(x:T)->T where(T:Eq+Hash,){x}",
+			"func f<T>(x: T) -> T where (T: Eq + Hash) {\n    x\n}\n",
+		),
+		("func g() where (Self: Eq);", "func g() where (Self: Eq);\n"),
+		(
+			"struct Pair<T>(a: T, b: T) where (T: Eq);",
+			"struct Pair<T>(a: T, b: T) where (T: Eq);\n",
+		),
+		(
+			"trait Show: Format where (Self: StackValue) {}",
+			"trait Show: Format where (Self: StackValue) {}\n",
+		),
+		// An empty block is dropped, as for any impl.
+		(
+			"impl<T> Pair<T>: Show where (T: Show) {}",
+			"impl<T> Pair<T>: Show where (T: Show);\n",
+		),
+		(
+			"impl<T> Pair<T> where (T: Eq);",
+			"impl<T> Pair<T> where (T: Eq);\n",
+		),
+		(
+			"type Same<T> = Pair<T> where (T: Eq);",
+			"type Same<T> = Pair<T> where (T: Eq);\n",
+		),
+		(
+			"package type Item where (Item: Eq);",
+			"package type Item where (Item: Eq);\n",
+		),
+		(
+			"import \"env\" as env { func log(x: i32) where (Self: Eq); }",
+			"import \"env\" as env {\n    func log(x: i32) where (Self: Eq);\n}\n",
+		),
+		(
+			"func as_ref<M: Memory>(self: M::&Self) -> M::&Self::Value where (Self: Slice::{ Value: Sized }, M: Eq) {}",
+			"func as_ref<M: Memory>(self: M::&Self) -> M::&Self::Value where (\n    Self: Slice::{ Value: Sized },\n    M: Eq,\n) {}\n",
+		),
+	] {
+		assert_eq!(checked_format(source, 80, 4), expected, "{source}");
+	}
+}
+
+/// A comment inside a clause stays with its predicate, and is not taken
+/// for one of a struct's fields or an impl's or trait's members.
+#[test]
+fn comments_in_a_where_clause_are_kept() {
+	for source in [
+		"func f<T>() where (\n    // ordered\n    T: Ord,\n) {}\n",
+		"struct Pair<T>(a: T, b: T) where (\n    // equal\n    T: Eq,\n);\n",
+		"trait Show where (\n    // stack\n    Self: StackValue,\n) {\n    func show(self: Self);\n}\n",
+		"trait Show where (\n    // stack\n    Self: StackValue,\n) {}\n",
+		"impl<T> Pair<T>: Show where (\n    // shown\n    T: Show,\n) {\n    func show(self: Self) {}\n}\n",
+		"impl<T> Pair<T>: Show where (\n    // shown\n    T: Show,\n) {\n    // inside\n}\n",
+	] {
+		assert_eq!(checked_format(source, 80, 4), source);
+	}
+}
+
 fn checked_format(source: &str, width: u32, indent: u8) -> String {
 	let case = TestCase::new(source);
 	assert!(

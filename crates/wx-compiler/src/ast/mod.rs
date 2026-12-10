@@ -1073,6 +1073,9 @@ pub enum ImportDeclaration {
 	Function {
 		func_at: TextOffset,
 		header: FunctionHeader,
+		/// Its `<...>` and `where (...)`, when either is written; an
+		/// import's parameters are reported.
+		scope: Option<ItemScopeId>,
 	},
 	Global {
 		mut_at: Option<TextOffset>,
@@ -1332,8 +1335,8 @@ index_newtype!(
 	LoopHeaderId
 );
 index_newtype!(
-	/// An item's generics, in its file's [`AST`].
-	GenericsId
+	/// An item's scope, in its file's [`AST`].
+	ItemScopeId
 );
 index_newtype!(
 	/// A path segment's type arguments, in its file's [`AST`].
@@ -1521,6 +1524,7 @@ listed! {
 columns! {
 	UseTree => use_trees,
 	GenericParam => generic_params,
+	WherePredicate => where_predicates,
 	GenericBinding => generic_bindings,
 	FunctionParam => function_params,
 	StructField => struct_fields,
@@ -1549,27 +1553,57 @@ identified! {
 }
 
 /// What every kind of item may have, so no kind carries its own: the
-/// attributes and the `pub` written before it, and the generics its header
-/// declares. Whether each is allowed on the item is checking's question.
+/// attributes and the `pub` written before it, and the scope its header
+/// opens. Whether each is allowed on the item is checking's question.
 #[derive(Clone, Copy)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
 pub struct ItemPrefix {
 	pub attributes: List<Attribute>,
 	/// Where the `pub` starts, if one is written.
 	pub pub_at: Option<TextOffset>,
-	/// Its `<...>`, when written, read with [`AST::item_generics`].
-	pub generics: Option<GenericsId>,
+	/// Its `<...>` and `where (...)`, when either is written, read with
+	/// [`AST::item_scope`].
+	pub scope: Option<ItemScopeId>,
 }
 
-/// The generics an item's header declares: its parameters, `<T: Bound,
-/// const N: u32>`. Kept apart from the item, its prefix pointing to them,
-/// so only an item that writes them pays for them.
+/// The scope an item's header opens for its signature and body: the
+/// parameters it declares, `<T: Bound, const N: u32>`, and what its
+/// `where (T: Bound, ...)` assumes, about them or about names already in
+/// scope. Kept apart from the item, its prefix pointing to it, so only an
+/// item that writes either pays for it.
 #[derive(Clone, Copy)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
-pub struct Generics {
-	pub params: List<GenericParam>,
+pub struct ItemScope {
+	/// Its `<...>`, when written.
+	pub params: Option<GenericParams>,
+	/// Its `where (...)`, when written.
+	pub predicates: Option<Predicates>,
+}
+
+/// An item's `<T: Bound, const N: u32>`.
+#[derive(Clone, Copy)]
+#[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
+pub struct GenericParams {
+	pub list: List<GenericParam>,
 	/// `<` through `>`.
 	pub span: TextSpan,
+}
+
+/// An item's `where (T: Bound, ...)`.
+#[derive(Clone, Copy)]
+#[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
+pub struct Predicates {
+	pub list: List<WherePredicate>,
+	/// `where` through `)`.
+	pub span: TextSpan,
+}
+
+/// One assumption of a `where (...)` clause.
+#[derive(Clone, Copy)]
+#[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
+pub enum WherePredicate {
+	/// `Subject: Bound`, the bound written as after a parameter.
+	Bound { subject: TypeId, bound: BoundId },
 }
 
 /// An item as the parser reads it, with its prefix.
@@ -1679,7 +1713,7 @@ pub struct AST {
 	blocks: Column<Block>,
 	qualified_roots: Box<[QualifiedPathRoot]>,
 	loop_headers: Box<[LoopHeader]>,
-	generics: Box<[Generics]>,
+	scopes: Box<[ItemScope]>,
 	type_arg_lists: Box<[TypeArgs]>,
 	segments: Box<[PathSegment]>,
 	type_args: Box<[GenericArgument]>,
@@ -1697,6 +1731,7 @@ pub struct AST {
 	items: ItemColumn,
 	use_trees: Column<UseTree>,
 	generic_params: Column<GenericParam>,
+	where_predicates: Column<WherePredicate>,
 	generic_bindings: Column<GenericBinding>,
 	function_params: Column<FunctionParam>,
 	struct_fields: Column<StructField>,
@@ -1719,7 +1754,7 @@ struct AstBuilder {
 	blocks: ColumnBuilder<Block>,
 	qualified_roots: Vec<QualifiedPathRoot>,
 	loop_headers: Vec<LoopHeader>,
-	generics: Vec<Generics>,
+	scopes: Vec<ItemScope>,
 	type_arg_lists: Vec<TypeArgs>,
 	segments: Vec<PathSegment>,
 	type_args: Vec<GenericArgument>,
@@ -1736,6 +1771,7 @@ struct AstBuilder {
 	items: ItemColumnBuilder,
 	use_trees: ColumnBuilder<UseTree>,
 	generic_params: ColumnBuilder<GenericParam>,
+	where_predicates: ColumnBuilder<WherePredicate>,
 	generic_bindings: ColumnBuilder<GenericBinding>,
 	function_params: ColumnBuilder<FunctionParam>,
 	struct_fields: ColumnBuilder<StructField>,
@@ -1764,7 +1800,7 @@ impl AstBuilder {
 			blocks: self.blocks.finish(),
 			qualified_roots: self.qualified_roots.into_boxed_slice(),
 			loop_headers: self.loop_headers.into_boxed_slice(),
-			generics: self.generics.into_boxed_slice(),
+			scopes: self.scopes.into_boxed_slice(),
 			type_arg_lists: self.type_arg_lists.into_boxed_slice(),
 			segments: self.segments.into_boxed_slice(),
 			type_args: self.type_args.into_boxed_slice(),
@@ -1781,6 +1817,7 @@ impl AstBuilder {
 			items: self.items.finish(),
 			use_trees: self.use_trees.finish(),
 			generic_params: self.generic_params.finish(),
+			where_predicates: self.where_predicates.finish(),
 			generic_bindings: self.generic_bindings.finish(),
 			function_params: self.function_params.finish(),
 			struct_fields: self.struct_fields.finish(),
@@ -1845,9 +1882,9 @@ impl AstBuilder {
 		id
 	}
 
-	fn push_generics(&mut self, generics: Generics) -> GenericsId {
-		let id = GenericsId::new(u32::try_from(self.generics.len()).unwrap());
-		self.generics.push(generics);
+	fn push_scope(&mut self, scope: ItemScope) -> ItemScopeId {
+		let id = ItemScopeId::new(u32::try_from(self.scopes.len()).unwrap());
+		self.scopes.push(scope);
 		id
 	}
 
@@ -2089,17 +2126,24 @@ impl AST {
 		self.items.prefixes[usize::from(id)]
 	}
 
-	/// The generics the item's header declares, if it writes `<...>`.
-	pub fn item_generics(&self, id: ItemId) -> Option<Generics> {
+	/// The scope the item's header opens, if it writes `<...>` or
+	/// `where (...)`.
+	pub fn item_scope(&self, id: ItemId) -> Option<ItemScope> {
 		self.item_prefix(id)
-			.generics
-			.map(|generics| self.generics[usize::from(generics)])
+			.scope
+			.map(|scope| self.scopes[usize::from(scope)])
+	}
+
+	/// What `id` names.
+	pub fn scope(&self, id: ItemScopeId) -> ItemScope {
+		self.scopes[usize::from(id)]
 	}
 
 	/// The item's generic parameters: none if it writes no `<...>`.
 	pub fn generic_params(&self, id: ItemId) -> List<GenericParam> {
-		self.item_generics(id)
-			.map_or(List::EMPTY, |generics| generics.params)
+		self.item_scope(id)
+			.and_then(|scope| scope.params)
+			.map_or(List::EMPTY, |params| params.list)
 	}
 
 	pub fn enum_variant(&self, id: EnumVariantId) -> EnumVariant {

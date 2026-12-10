@@ -3572,6 +3572,106 @@ fn test_generic_signatures() {
 	assert!(header.result.is_some());
 }
 
+/// Every item's header may end in `where (...)`, before its body or `;`,
+/// with or without generic parameters.
+#[test]
+fn a_where_clause_ends_every_items_header() {
+	let case = TestCase::new(indoc! {"
+        func f<T>(x: T) -> T where (T: Eq + Hash) { x }
+        func g() where (Self: Eq);
+        struct Pair<T>(a: T, b: T) where (T: Eq);
+        trait Show: Format where (Self: StackValue) {
+            func shown<M: Memory>(self: M::&Self) where (Self: Slice::{ Value: Sized });
+        }
+        impl<T> Pair<T>: Show where (T: Show) {}
+        impl<T> Pair<T> where (T: Eq);
+        type Same<T> = Pair<T> where (T: Eq);
+        package type Item where (Item: Eq);
+        import \"env\" as env {
+            func log(x: i32) where (Self: Eq);
+        }
+    "});
+	case.diagnostics().assert_none();
+	insta::assert_snapshot!(case.tree());
+}
+
+/// A clause is kept apart from the parameters, each with its own span, and
+/// an item writing only the clause has a scope without parameters.
+#[test]
+fn a_where_clause_and_parameters_are_each_spanned() {
+	let source = indoc! {"
+        func f<M: Memory>() where (Self: Slice::{ Value: Sized }, M: Eq) {}
+        func g() where (Self: Eq) {}
+        func h<T>() {}
+        func k() {}
+    "};
+	let case = TestCase::new(source);
+	case.diagnostics().assert_none();
+	let text = |span: TextSpan| span.extract_str(source);
+	let scope = |index: usize| {
+		let id = case.ast.ids(case.ast.root).nth(index).unwrap();
+		case.ast.item_scope(id)
+	};
+
+	let both = scope(0).unwrap();
+	assert_eq!(text(both.params.unwrap().span), "<M: Memory>");
+	let predicates = both.predicates.unwrap();
+	assert_eq!(
+		text(predicates.span),
+		"where (Self: Slice::{ Value: Sized }, M: Eq)"
+	);
+	let spans: Vec<&str> = case
+		.ast
+		.spans(predicates.list)
+		.iter()
+		.map(|&s| text(s))
+		.collect();
+	assert_eq!(spans, ["Self: Slice::{ Value: Sized }", "M: Eq"]);
+	let WherePredicate::Bound { subject, bound } =
+		case.ast.list(predicates.list)[0];
+	assert_eq!(text(case.ast.types.spans[usize::from(subject)]), "Self");
+	assert_eq!(
+		text(case.ast.bounds.spans[usize::from(bound)]),
+		"Slice::{ Value: Sized }"
+	);
+
+	let only_clause = scope(1).unwrap();
+	assert!(only_clause.params.is_none());
+	assert_eq!(
+		text(only_clause.predicates.unwrap().span),
+		"where (Self: Eq)"
+	);
+
+	let only_params = scope(2).unwrap();
+	assert!(only_params.predicates.is_none());
+
+	assert!(scope(3).is_none());
+}
+
+/// A clause is parenthesized, and each predicate has its `:`; a malformed
+/// one is reported first at the token, the item's recovery following.
+#[test]
+fn a_malformed_where_clause_is_reported_at_its_token() {
+	for (source, expected) in [
+		("func f<T>() where T: Eq {}", "T"),
+		("func f<T>() where (T Eq) {}", "Eq"),
+	] {
+		let case = TestCase::new(source);
+		let error = case
+			.diagnostics()
+			.errors()
+			.next()
+			.unwrap_or_else(|| panic!("{source}: expected an error"));
+		assert_eq!(
+			error.code.as_deref(),
+			Some(DiagnosticCode::UnexpectedToken.code()),
+			"{source}"
+		);
+		let label = &error.labels[0];
+		assert_eq!(&source[label.range.clone()], expected, "{source}");
+	}
+}
+
 #[test]
 fn a_type_parameter_and_a_binding_span_what_is_written() {
 	let source = "func f<T: Memory::{ Size = u32 }, const N: u8>() {}";

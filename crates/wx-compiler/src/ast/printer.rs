@@ -141,6 +141,34 @@ impl<'a> Printer<'a> {
 	// ── Items ───────────────────────────────────────────────────────────────
 
 	fn item(&self, id: ItemId) -> Sexp {
+		let mut item = self.item_without_where(id);
+		if let (Sexp::List(items), Some(clause)) =
+			(&mut item, self.where_clause(self.ast.item_scope(id)))
+		{
+			items.push(clause);
+		}
+		item
+	}
+
+	/// `(where (T Bound) ...)`, when a `where (...)` is written.
+	fn where_clause(&self, scope: Option<ItemScope>) -> Option<Sexp> {
+		let predicates = scope?.predicates?;
+		Some(Sexp::head(
+			"where",
+			self.ast.list(predicates.list).iter().map(|predicate| {
+				match *predicate {
+					WherePredicate::Bound { subject, bound } => {
+						Sexp::List(vec![
+							Sexp::atom(self.ty(subject)),
+							Sexp::atom(self.bound(bound)),
+						])
+					}
+				}
+			}),
+		))
+	}
+
+	fn item_without_where(&self, id: ItemId) -> Sexp {
 		let ItemPrefix {
 			attributes, pub_at, ..
 		} = self.ast.item_prefix(id);
@@ -520,14 +548,26 @@ impl<'a> Printer<'a> {
 				let external =
 					external_name.map(|name| Sexp::atom(self.text(name)));
 				match declaration {
-					ImportDeclaration::Function { header, .. } => Sexp::head(
-						"func",
-						external.into_iter().chain(self.header(
-							&header,
-							List::EMPTY,
-							List::EMPTY,
-						)),
-					),
+					ImportDeclaration::Function { header, scope, .. } => {
+						let scope = scope.map(|scope| self.ast.scope(scope));
+						Sexp::head(
+							"func",
+							external
+								.into_iter()
+								.chain(
+									self.header(
+										&header,
+										List::EMPTY,
+										scope
+											.and_then(|scope| scope.params)
+											.map_or(List::EMPTY, |params| {
+												params.list
+											}),
+									),
+								)
+								.chain(self.where_clause(scope)),
+						)
+					}
 					ImportDeclaration::Global { mut_at, name, ty } => {
 						Sexp::head(
 							"global",

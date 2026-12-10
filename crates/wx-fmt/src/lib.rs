@@ -74,6 +74,7 @@ define_text! {
 		Mut     => "mut ",
 		Const   => "const ",
 		TypeKw  => "type ",
+		Where   => "where ",
 		Typeset => "typeset ",
 		Local   => "local ",
 		Loop    => "loop ",
@@ -769,7 +770,7 @@ impl<'a> Builder<'a> {
 			// A `pub` checking rejects is kept too: the formatter never drops
 			// what was written.
 			let node =
-				self.build_item(&item.inner, item.span, ast.item_generics(id));
+				self.build_item(&item.inner, item.span, ast.item_scope(id));
 			nodes.push(self.with_pub(prefix.pub_at, node));
 			previous = Some((item.span.end, ends_in_brace));
 		}
@@ -789,13 +790,28 @@ impl<'a> Builder<'a> {
 		&mut self,
 		item: &ast::Item,
 		span: TextSpan,
-		generics: Option<ast::Generics>,
+		scope: Option<ast::ItemScope>,
 	) -> NodeId {
-		let generic_params = self.build_generic_params(generics);
+		let generic_params = self.build_generic_params(scope);
+		let where_clause = self.build_where_clause(scope);
+		// A `where (...)` holds comments of its own: a struct's fields end
+		// before it, and an impl's or trait's members start after it.
+		let predicates = scope.and_then(|scope| scope.predicates);
+		let before_where = predicates.map_or(span, |predicates| {
+			TextSpan::new(span.start, predicates.span.start)
+		});
+		let after_where = predicates.map_or(span, |predicates| {
+			TextSpan::new(predicates.span.end, span.end)
+		});
 		match item {
 			ast::Item::Function { header, body } => {
 				let mut items: Vec<NodeId> = Vec::new();
-				self.build_function_header(&mut items, header, generic_params);
+				self.build_function_header(
+					&mut items,
+					header,
+					generic_params,
+					where_clause,
+				);
 				match body {
 					Some(body) => {
 						items.push(self.text(Text::Space));
@@ -842,6 +858,7 @@ impl<'a> Builder<'a> {
 					items.push(self.text(Text::EqSp));
 					items.push(self.build_type_expression(*default));
 				}
+				items.extend(where_clause);
 				items.push(self.text(Text::Semi));
 				self.arena.concat(&items)
 			}
@@ -900,8 +917,9 @@ impl<'a> Builder<'a> {
 				open_brace,
 				items,
 			} => self.build_impl_definition(
-				span,
+				after_where,
 				generic_params,
+				where_clause,
 				None,
 				target,
 				self.impl_keeps_block(*open_brace, *items, span),
@@ -913,8 +931,9 @@ impl<'a> Builder<'a> {
 				open_brace,
 				items,
 			} => self.build_impl_definition(
-				span,
+				after_where,
 				generic_params,
+				where_clause,
 				Some(trait_name),
 				target,
 				self.impl_keeps_block(*open_brace, *items, span),
@@ -934,9 +953,21 @@ impl<'a> Builder<'a> {
 				supertraits,
 				items,
 				..
-			} => self.build_trait_definition(span, name, *supertraits, *items),
+			} => self.build_trait_definition(
+				after_where,
+				name,
+				*supertraits,
+				where_clause,
+				*items,
+			),
 			ast::Item::Struct { name, fields, .. } => self
-				.build_struct_declaration(span, name, generic_params, *fields),
+				.build_struct_declaration(
+					before_where,
+					name,
+					generic_params,
+					*fields,
+					where_clause,
+				),
 			ast::Item::TypeSet {
 				name,
 				bounds,
@@ -950,6 +981,7 @@ impl<'a> Builder<'a> {
 				generic_params,
 				*bounds,
 				*body,
+				where_clause,
 			),
 			ast::Item::Use { tree } => {
 				let mut items: Vec<NodeId> = Vec::new();
@@ -1148,12 +1180,21 @@ impl<'a> Builder<'a> {
 						}
 						match declaration {
 							ast::ImportDeclaration::Function {
-								header, ..
+								header,
+								scope,
+								..
 							} => {
+								let scope =
+									scope.map(|scope| self.ast.scope(scope));
+								let generic_params =
+									self.build_generic_params(scope);
+								let where_clause =
+									self.build_where_clause(scope);
 								self.build_function_header(
 									&mut entry_nodes,
 									header,
-									None,
+									generic_params,
+									where_clause,
 								);
 								let concat = self.arena.concat(&entry_nodes);
 								let group = self.arena.group(concat);
@@ -1291,6 +1332,7 @@ impl<'a> Builder<'a> {
 		&mut self,
 		span: TextSpan,
 		generic_params: Option<NodeId>,
+		where_clause: Option<NodeId>,
 		trait_name: Option<&ast::Path>,
 		target: &ast::Path,
 		has_block: bool,
@@ -1305,6 +1347,7 @@ impl<'a> Builder<'a> {
 			nodes
 				.push(self.build_type_path(self.ast.list(trait_name.segments)));
 		}
+		nodes.extend(where_clause);
 		if !has_block {
 			nodes.push(self.text(Text::Semi));
 			return self.arena.concat(&nodes);
@@ -1329,6 +1372,7 @@ impl<'a> Builder<'a> {
 		span: TextSpan,
 		name: &ast::Spanned<SymbolU32>,
 		supertraits: Option<ast::BoundId>,
+		where_clause: Option<NodeId>,
 		items: ast::List<ast::Item>,
 	) -> NodeId {
 		let mut nodes: Vec<NodeId> = Vec::new();
@@ -1339,6 +1383,7 @@ impl<'a> Builder<'a> {
 			nodes.push(self.text(Text::ColonSp));
 			nodes.push(self.build_bound_expression(spanned));
 		}
+		nodes.extend(where_clause);
 
 		nodes.push(self.text(Text::SpaceLBrace));
 
@@ -1394,6 +1439,7 @@ impl<'a> Builder<'a> {
 		generic_params: Option<NodeId>,
 		bounds: Option<ast::BoundId>,
 		body: Option<ast::TypeId>,
+		where_clause: Option<NodeId>,
 	) -> NodeId {
 		let mut nodes: Vec<NodeId> = Vec::new();
 		nodes.push(self.text(Text::TypeKw));
@@ -1404,6 +1450,7 @@ impl<'a> Builder<'a> {
 			nodes.push(self.text(Text::EqSp));
 			nodes.push(self.build_type_expression(body));
 		}
+		nodes.extend(where_clause);
 		nodes.push(self.text(Text::Semi));
 		self.arena.concat(&nodes)
 	}
@@ -1621,6 +1668,7 @@ impl<'a> Builder<'a> {
 		name: &ast::Spanned<SymbolU32>,
 		generic_params: Option<NodeId>,
 		fields: ast::List<ast::StructField>,
+		where_clause: Option<NodeId>,
 	) -> NodeId {
 		let mut items: Vec<NodeId> = Vec::new();
 		items.push(self.text(Text::Struct));
@@ -1635,6 +1683,7 @@ impl<'a> Builder<'a> {
 			ListLayout::Tight,
 			entries,
 		));
+		items.extend(where_clause);
 		items.push(self.text(Text::Semi));
 		self.arena.concat(&items)
 	}
@@ -1911,12 +1960,12 @@ impl<'a> Builder<'a> {
 	/// one.
 	fn build_generic_params(
 		&mut self,
-		generics: Option<ast::Generics>,
+		scope: Option<ast::ItemScope>,
 	) -> Option<NodeId> {
-		let ast::Generics {
-			params: generic_params,
+		let ast::GenericParams {
+			list: generic_params,
 			span,
-		} = generics.filter(|generics| !generics.params.is_empty())?;
+		} = scope?.params.filter(|params| !params.list.is_empty())?;
 		let entries = self
 			.ast
 			.spanned(generic_params)
@@ -1954,11 +2003,48 @@ impl<'a> Builder<'a> {
 		))
 	}
 
+	/// ` where (...)` as written, with its leading space, or nothing when
+	/// no clause is written.
+	fn build_where_clause(
+		&mut self,
+		scope: Option<ast::ItemScope>,
+	) -> Option<NodeId> {
+		let ast::Predicates {
+			list: predicates,
+			span,
+		} = scope?.predicates?;
+		let entries = self
+			.ast
+			.spanned(predicates)
+			.map(|predicate| {
+				let node = match predicate.inner {
+					ast::WherePredicate::Bound { subject, bound } => {
+						let subject = self.build_type_expression(subject);
+						let colon = self.text(Text::ColonSp);
+						let bound = self.build_bound_expression(bound);
+						self.arena.concat(&[subject, colon, bound])
+					}
+				};
+				(predicate.span, node)
+			})
+			.collect();
+		let list = self.build_delimited_list(
+			span,
+			Text::LParen,
+			Text::RParen,
+			ListLayout::Tight,
+			entries,
+		);
+		let parts = [self.text(Text::Space), self.text(Text::Where), list];
+		Some(self.arena.concat(&parts))
+	}
+
 	fn build_function_header(
 		&mut self,
 		out: &mut Vec<NodeId>,
 		header: &ast::FunctionHeader,
 		generic_params: Option<NodeId>,
+		where_clause: Option<NodeId>,
 	) {
 		out.push(self.text(Text::Func));
 		out.push(self.symbol(header.name.inner));
@@ -1985,6 +2071,7 @@ impl<'a> Builder<'a> {
 			out.push(self.text(Text::Arrow));
 			out.push(self.build_type_expression(*result));
 		}
+		out.extend(where_clause);
 	}
 
 	/// A parameter or a field without its separator, as written.

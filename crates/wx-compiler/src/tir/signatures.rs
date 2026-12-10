@@ -4254,11 +4254,11 @@ impl<'ast> SemanticsBuilder<'ast> {
 				item,
 			} => {
 				// Its own parameters would be resolved here, not supported yet.
-				if let Some(generics) = ast.item_generics(item) {
-					sema.diagnostics.push(report_generic_assoc_type(
-						file_id,
-						generics.span,
-					));
+				if let Some(params) =
+					ast.item_scope(item).and_then(|scope| scope.params)
+				{
+					sema.diagnostics
+						.push(report_generic_assoc_type(file_id, params.span));
 				}
 				let item = &ast.item(item);
 				let ast::Item::TypeAlias {
@@ -4396,11 +4396,11 @@ impl<'ast> SemanticsBuilder<'ast> {
 				block_index,
 			} => {
 				// Its own parameters would be resolved here, not supported yet.
-				if let Some(generics) = ast.item_generics(item) {
-					sema.diagnostics.push(report_generic_assoc_type(
-						file_id,
-						generics.span,
-					));
+				if let Some(params) =
+					ast.item_scope(item).and_then(|scope| scope.params)
+				{
+					sema.diagnostics
+						.push(report_generic_assoc_type(file_id, params.span));
 				}
 				let item = &ast.item(item);
 				let ast::Item::TypeAlias { name, body, .. } = item else {
@@ -4844,11 +4844,11 @@ impl<'ast> SemanticsBuilder<'ast> {
 				block_index,
 			} => {
 				// Its own parameters would be resolved here, not supported yet.
-				if let Some(generics) = ast.item_generics(item) {
-					sema.diagnostics.push(report_generic_assoc_type(
-						file_id,
-						generics.span,
-					));
+				if let Some(params) =
+					ast.item_scope(item).and_then(|scope| scope.params)
+				{
+					sema.diagnostics
+						.push(report_generic_assoc_type(file_id, params.span));
 				}
 				let ast::Item::TypeAlias {
 					name, bounds, body, ..
