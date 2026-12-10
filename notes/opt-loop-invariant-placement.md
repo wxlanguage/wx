@@ -1,7 +1,7 @@
 # Loop-invariant placement
 
 Status: implemented 2026-12-10 (`Locations::loop_depth`, `shallowest` in
-`opt/placement.rs`); the division change ("Follow-up") still waits.
+`opt/placement.rs`), and the division change ("Follow-up") on top of it.
 Changes one rule of
 [placement](opt-placement.md) ("Availability and read sites"):
 
@@ -231,9 +231,10 @@ iteration or read a hoisted value only in a rare arm.
 The division change waits on this: a division or remainder whose divisor is
 a constant that cannot trap (not 0, and for `div_s` not -1; `rem_s` by -1
 folds to 0) becomes a pure `NodeKind::Binary`, so equal divisions are
-shared and placement schedules them. It is written with its tests and kept
-aside as a patch; it lands after this, with `simd_dot`'s `len / 4` before
-the vector loop as its check. Only the operands' own values may make a
+shared and placement schedules them. It landed after this: `simd_dot`'s
+`len / 4` is computed once, before the vector loop, and the two equal
+divisions are one. 19 examples shrink (up to 36 bytes, `ipv4` and
+`snake`), none grows. Only the operands' own values may make a
 division pure, never facts of the path that reaches it
 (`if d != 0 { x / d }`): a pure node is shared and placed freely, so it
 could be moved before the check.

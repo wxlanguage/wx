@@ -7,6 +7,8 @@
 //! - Integer shifts mask their shift count modulo bit width.
 //! - Trapping ops (`DivS`/`DivU`/`RemS`/`RemU`, `TruncS`/`TruncU`) only fold
 //!   when guaranteed not to trap; trapping cases stay as `Effect::Trapping`.
+//!   A division by a constant that rules out a trap is a pure node, so it
+//!   is shared and placed like any other computation.
 //! - Floating-point folds respect `-0.0` and Wasm `min`/`max`/`nearest` rules
 //!   and avoid fabricating or altering NaN payloads.
 
@@ -68,7 +70,8 @@ impl Function {
 		self.node(NodeKind::Unary(op, value), ty)
 	}
 
-	/// Build and simplify a pure (non-trapping) binary node.
+	/// Build and simplify a binary node of an op that cannot trap. A
+	/// division becomes pure only through `fold_trapping_binary`.
 	pub(super) fn fold_binary(
 		&mut self,
 		op: BinaryOp,
@@ -107,9 +110,14 @@ impl Function {
 		self.node(NodeKind::Binary(op, lhs, rhs), ty)
 	}
 
-	/// Try to fold a trapping integer binary op (`DivS`/`DivU`/`RemS`/`RemU`)
-	/// into a pure value when guaranteed not to trap. Returns `None` if the
-	/// trapping effect must be kept.
+	/// Build a trapping integer binary op (`DivS`/`DivU`/`RemS`/`RemU`) as a
+	/// pure value when its operands rule out a trap, simplified where
+	/// possible. Returns `None` if the trapping effect must be kept.
+	///
+	/// Only the operands' own values count, never facts of the path that
+	/// reaches the op (`if d != 0 { x / d }`): a pure node is interned and
+	/// placed freely, so it could be shared with, or moved before, a
+	/// division the path does not guard.
 	pub(super) fn fold_trapping_binary(
 		&mut self,
 		op: BinaryOp,
@@ -132,6 +140,18 @@ impl Function {
 				}
 				_ => None,
 			},
+			// `rem_s` by -1 is 0 for every dividend, `MIN` included: unlike
+			// `div_s`, Wasm defines it without a trap.
+			(_, NodeKind::Int(-1)) if op == BinaryOp::RemS => {
+				Some(self.node(NodeKind::Int(0), ty))
+			}
+			// Any other constant divisor traps only at 0, and `div_s` also
+			// at -1 (`MIN / -1` overflows).
+			(_, NodeKind::Int(divisor))
+				if divisor != 0 && !(op == BinaryOp::DivS && divisor == -1) =>
+			{
+				Some(self.node(NodeKind::Binary(op, lhs, rhs), ty))
+			}
 			_ => None,
 		}
 	}
@@ -1006,7 +1026,7 @@ mod tests {
 	use super::super::{Effect, NodeKind, RegionKind, build};
 	use crate::ast::StringInterner;
 	use crate::backend;
-	use crate::mir::{CompareOp, MIR, Shape};
+	use crate::mir::{BinaryOp, CompareOp, MIR, Shape};
 	use crate::opt::inline::Policy;
 	use crate::testing::DiagnosticView;
 	use crate::vfs;
@@ -1475,5 +1495,90 @@ mod tests {
 			.get_typed_func::<u32, u32>(&mut store, "byte")
 			.unwrap();
 		assert_eq!(byte.call(&mut store, 0x0403_0201).unwrap(), 2);
+	}
+
+	/// A division by a constant that cannot trap is a pure computation: two
+	/// equal ones are one node, and no trapping effect is left. A divisor
+	/// of 0, and `div_s` by -1, keep the trap.
+	#[test]
+	fn division_by_a_safe_constant_is_pure() {
+		let source = r#"
+			func quarters(x: u32) -> (u32, u32) {
+				local a = x / 4;
+				local b = x / 4;
+				(a, b)
+			}
+			func by_zero(x: u32) -> u32 { x / 0 }
+			func by_minus_one(x: i32) -> i32 { x / -1 }
+			export {
+				quarters as "quarters",
+				by_zero as "by_zero",
+				by_minus_one as "by_minus_one",
+			}
+		"#;
+		let traps = |g: &super::super::Function| {
+			g.effects.iter().any(|e| matches!(e, Effect::Trapping(_)))
+		};
+		let quarters = graph_of(source, "quarters");
+		assert!(!traps(&quarters));
+		let uses = crate::opt::Uses::collect(&quarters);
+		let divisions = uses
+			.used_nodes()
+			.iter()
+			.filter(|&&node| {
+				matches!(
+					quarters.kind(node),
+					NodeKind::Binary(BinaryOp::DivU, ..)
+				)
+			})
+			.count();
+		assert_eq!(divisions, 1);
+		assert!(traps(&graph_of(source, "by_zero")));
+		assert!(traps(&graph_of(source, "by_minus_one")));
+	}
+
+	/// Pure divisions keep Wasm's results at the edges: a negative dividend
+	/// rounds toward zero, `rem_s` by -1 is 0 even for `MIN`, an unsigned
+	/// divisor with its top bit set is not -1, and a divisor of -1 still
+	/// traps on `MIN`.
+	#[test]
+	fn division_by_a_constant_keeps_wasm_results() {
+		let source = r#"
+			func halves(x: i32) -> (i32, i32) { (x / 2, x % 2) }
+			func rem_minus_one(x: i64) -> i64 { x % -1 }
+			func by_max(x: u32) -> (u32, u32) {
+				(x / 0xFFFF_FFFF, x % 0xFFFF_FFFF)
+			}
+			func by_minus_one(x: i32) -> i32 { x / -1 }
+			export {
+				halves as "halves",
+				rem_minus_one as "rem_minus_one",
+				by_max as "by_max",
+				by_minus_one as "by_minus_one",
+			}
+		"#;
+		let (_, mut store, instance) = emit_and_instantiate(source);
+		let halves = instance
+			.get_typed_func::<i32, (i32, i32)>(&mut store, "halves")
+			.unwrap();
+		assert_eq!(halves.call(&mut store, -7).unwrap(), (-3, -1));
+		assert_eq!(
+			halves.call(&mut store, i32::MIN).unwrap(),
+			(i32::MIN / 2, 0)
+		);
+		let rem = instance
+			.get_typed_func::<i64, i64>(&mut store, "rem_minus_one")
+			.unwrap();
+		assert_eq!(rem.call(&mut store, i64::MIN).unwrap(), 0);
+		let by_max = instance
+			.get_typed_func::<u32, (u32, u32)>(&mut store, "by_max")
+			.unwrap();
+		assert_eq!(by_max.call(&mut store, u32::MAX).unwrap(), (1, 0));
+		assert_eq!(by_max.call(&mut store, 7).unwrap(), (0, 7));
+		let by_minus_one = instance
+			.get_typed_func::<i32, i32>(&mut store, "by_minus_one")
+			.unwrap();
+		assert_eq!(by_minus_one.call(&mut store, 5).unwrap(), -5);
+		assert!(by_minus_one.call(&mut store, i32::MIN).is_err());
 	}
 }

@@ -100,6 +100,9 @@ pub enum NodeKind {
 	Float(u64),
 	Param(u32),
 	Unary(UnaryOp, NodeId),
+	/// A pure binary op. A division or remainder is one only when its
+	/// divisor rules out a trap (`fold_trapping_binary`); otherwise it is
+	/// an `Effect::Trapping`.
 	Binary(BinaryOp, NodeId, NodeId),
 	Compare(CompareOp, NodeId, NodeId),
 	Convert(ConvertOp, NodeId),
