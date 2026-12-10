@@ -1,5 +1,36 @@
 # Separating Requirements from Interned Assumptions
 
+Status, 2026-12-10: the split of roles is implemented; the split of types
+and interning are not. Each list of bounds publishes one run
+`[brought | required | written | inherited]` (`PublishedRuns` in
+`tir/clauses/mod.rs`), and each reader takes the view it means:
+
+- `requirements()`, `[required | written]`: the bounds as written, which
+  a use proves. Nothing a trait brings in.
+- `assumed()`, `[written | inherited]`: what an env holding the bounds
+  assumes, elaborated.
+- `final_parts()`, the whole run: normalizing rewrites a required bound
+  (one on a subject that is not abstract, such as `Self` in a trait
+  impl's function) into a fact, with what its trait brings in.
+
+Which part a bound lands in follows from its subject
+(`TypeInterner::is_abstract`), not from where it is written; the
+"deferred" entries below are these required bounds. Two rules came with
+the split, each with a test in `tir/typecheck.rs`:
+
+- Normalizing proves a clause at its bound only if it is written
+  (`Provenance::Own`). What a bound brings in from its trait, its parent
+  or an associated type's declared bounds follows from that bound.
+- A use proves only the requirements whose subject names a parameter
+  (`Subjects::Parametric`). Any other is the same at every use, and
+  normalizing proves it once where it is written.
+
+`PartitionedClauses` stays as construction's scratch, written and
+inherited apart until the run is laid out; the merging it used to need
+is gone. Separate `Requirement` and `Fact` types, span-free facts and
+interned envs, below, are still the plan. They pay off with interning,
+so they come with it.
+
 ## Problem
 
 A single `Clause` representation currently serves two distinct roles in TIR:

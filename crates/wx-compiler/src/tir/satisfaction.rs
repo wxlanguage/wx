@@ -833,7 +833,7 @@ impl Semantics {
 			match requirements {
 				BoundRequirements::Frame { frame, args } => (
 					self.assumption_envs.requirements(frame),
-					Subjects::All,
+					Subjects::Parametric,
 					frame,
 					self.generic_args.types(args).into(),
 				),
@@ -851,7 +851,7 @@ impl Semantics {
 				} => {
 					let Some(clauses) = self
 						.alias(declaration)
-						.map(|declared| declared.clauses)
+						.map(|declared| declared.clauses.requirements())
 					else {
 						return Err(SolverError::Pending);
 					};

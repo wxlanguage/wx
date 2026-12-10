@@ -7316,21 +7316,77 @@ mod tests {
 
 	#[test]
 	fn a_where_subject_the_item_cannot_bound_is_reported_once() {
+		// An enclosing item's parameter, a header's subject other than
+		// `Self`, and an associated type's clause. A projection's base has
+		// no published memberships while the subject is resolved, so it is
+		// reported as depending on unfinished bounds.
 		let case = TestCase::new(indoc! {r#"
 				trait Show: StackValue { func show(self: Self) -> i32; }
-				func concrete<T: StackValue>(x: T) -> T where (i32: Show) { x }
-				struct Holder<T>(x: T) where (u32: Eq);
+				trait Container: StackValue { type Item; }
+				func items<C: Container>(c: C) -> C where (C::Item: Show) { c }
+				struct Holder<T>(x: T);
+				impl<T: StackValue> Holder<T> {
+					func held(self: Self) where (T: Show) {}
+				}
 				trait Tr where (u32: Eq) {}
 				trait Assoc { type Item where (Self: Eq); }
 			"#});
 		case.diagnostics().assert_codes(&[
-			DiagnosticCode::Unsupported,
+			DiagnosticCode::TypeMemberNeedsQualification,
 			DiagnosticCode::Unsupported,
 			DiagnosticCode::Unsupported,
 			DiagnosticCode::Unsupported,
 		]);
 		case.diagnostics()
 			.assert_error_saying("this `where` subject is not supported yet");
+	}
+
+	#[test]
+	fn a_where_bound_on_a_concrete_subject_is_required_not_assumed() {
+		// One that holds says nothing; one on an inherent impl's `Self` is
+		// proved for its type; a partly concrete one is proved through its
+		// impl's requirement on `T`.
+		let case = TestCase::new(indoc! {r#"
+				struct S(a: u32);
+				impl S: Eq {}
+				impl S {
+					func same(self: Self) -> Bool where (Self: Eq) { self == self }
+				}
+				struct Wrap<T>(inner: T);
+				impl<T: StackValue> Wrap<T> {
+					func get(self: Self) -> T where (Wrap<T>: StackValue) {
+						self.inner
+					}
+				}
+				func holds() -> u32 where (u32: Eq) { 1 }
+				func main() -> u32 {
+					local s = S { a: 1 };
+					_ = s.same();
+					holds() + Wrap { inner: 2 }.get()
+				}
+			"#});
+		case.diagnostics().assert_none();
+	}
+
+	#[test]
+	fn a_false_concrete_where_bound_is_reported_once_where_written() {
+		// Not again for the supertrait it brings in (`Eq: PartialEq`), nor
+		// at each use: a clause without a parameter is the same everywhere.
+		let source = indoc! {r#"
+			struct Opaque();
+			func fails() -> u32 where (Opaque: Eq) { 1 }
+			func main() -> u32 { fails() + fails() }
+		"#};
+		let case = TestCase::new(source);
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::TraitBoundViolation]);
+		case.diagnostics().assert_error_with(
+			DiagnosticCode::TraitBoundViolation,
+			|diagnostic| {
+				let at = source.find("Opaque: Eq").unwrap() + "Opaque: ".len();
+				assert_eq!(diagnostic.labels[0].range, at..at + "Eq".len());
+			},
+		);
 	}
 
 	#[test]

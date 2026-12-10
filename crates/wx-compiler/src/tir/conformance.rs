@@ -28,7 +28,7 @@
 //! compared there.
 
 use super::clauses::{
-	AssumptionEnvIdx, Clause, EqualityClause, PublishedClauses,
+	AssumptionEnvIdx, Clause, EqualityClause, PublishedClauses, PublishedRuns,
 	RepresentableClause, RewriteScope, RewrittenClauses, SourceClauseId,
 	TraitClause,
 };
@@ -105,8 +105,8 @@ impl Semantics {
 		let impl_env = self.impl_env(strings, function);
 		let declaration_frame =
 			self.functions[usize::from(declaration)].generic_params;
-		let requirements = self.own_requirements(declaration_frame);
-		if requirements.is_empty() {
+		let assumed = self.own_bounds(declaration_frame).assumed();
+		if assumed.is_empty() {
 			return impl_env;
 		}
 		let arguments = self.trait_member_substitution_args(
@@ -114,11 +114,8 @@ impl Semantics {
 			target,
 			self.own_params(frame),
 		);
-		let clauses = self.instantiate_clauses(
-			requirements,
-			declaration_frame,
-			&arguments,
-		);
+		let clauses =
+			self.instantiate_clauses(assumed, declaration_frame, &arguments);
 		let own = clauses
 			.final_range()
 			.expect("instantiated clauses are final");
@@ -151,10 +148,6 @@ impl Semantics {
 		let Some(range) = clauses.final_range() else {
 			unreachable!("every signature exists when declarations are checked")
 		};
-		let written = clauses
-			.written_range()
-			.expect("final clauses have a written prefix")
-			.len() as u32;
 		let substitution = Substitution {
 			frames: &self.generic_frames,
 			frame,
@@ -192,10 +185,7 @@ impl Semantics {
 				}
 			})
 			.collect();
-		PublishedClauses::Final {
-			all: self.clauses.push(&instantiated),
-			written,
-		}
+		PublishedClauses::Final(self.clauses.push(&instantiated))
 	}
 
 	/// Proves the clauses `function`'s own env states in `contract`, where
@@ -212,7 +202,7 @@ impl Semantics {
 		contract: AssumptionEnvIdx,
 	) -> Result<bool, SolverError> {
 		let frame = self.functions[usize::from(function)].generic_params;
-		let requirements = self.own_requirements(frame);
+		let requirements = self.own_bounds(frame).requirements();
 		if requirements.is_empty() {
 			return Ok(true);
 		}
@@ -227,14 +217,13 @@ impl Semantics {
 			rewriting_env: env,
 			parent_env: self.impl_env(strings, function),
 		};
-		let Some(own) = requirements.written_range() else {
+		let Some(own) = requirements.final_range() else {
 			unreachable!("every signature exists when declarations are checked")
 		};
 		let mut rewritten = RewrittenClauses::default();
 		self.rewrite_own_clauses(strings, scope, own, &mut rewritten);
-		let clauses = PublishedClauses::all_written(
-			self.clauses.push(&rewritten.assumed),
-		);
+		let clauses =
+			PublishedClauses::Final(self.clauses.push(&rewritten.assumed));
 		let arguments: Box<[TypeIndex]> =
 			self.generic_frames.identity_args(frame).into();
 		let mut failures = Vec::new();
@@ -283,14 +272,14 @@ impl Semantics {
 		self.normalize_env(strings, impl_frame)
 	}
 
-	/// What `frame`'s function itself states: nothing when it has no frame
+	/// What `frame`'s function itself writes: nothing when it has no frame
 	/// of its own and `frame` is its impl's or its trait's.
-	fn own_requirements(&self, frame: GenericFrameIdx) -> PublishedClauses {
+	fn own_bounds(&self, frame: GenericFrameIdx) -> PublishedRuns {
 		match self.generic_frames.owner(frame) {
 			GenericFrameOwner::Function(_) => {
-				self.assumption_envs.requirements(frame)
+				self.assumption_envs.bounds(frame)
 			}
-			_ => PublishedClauses::NONE,
+			_ => PublishedRuns::NONE,
 		}
 	}
 

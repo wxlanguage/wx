@@ -44,7 +44,10 @@ pub(in crate::tir) struct RewrittenClauses {
 	/// What is assumed, each statement once; the first source of a statement
 	/// is the one diagnostics name.
 	pub(in crate::tir) assumed: Vec<Clause>,
-	/// The clauses found to be proved, as written.
+	/// The written clauses found to be proved, as written. What a bound
+	/// brings in from its trait, from a parent or through an associated
+	/// type's declared bounds follows from that bound, so it is never
+	/// proved here.
 	pub(in crate::tir) proved: Vec<Clause>,
 	/// Whether the clauses say anything other than as written: one reads
 	/// differently, is proved instead, or was lent.
@@ -61,7 +64,9 @@ impl RewrittenClauses {
 		match rewritten {
 			Rewritten::Proved => {
 				self.changed = true;
-				self.proved.push(written);
+				if provenance == Provenance::Own {
+					self.proved.push(written);
+				}
 			}
 			Rewritten::Assumed(clause) => {
 				self.changed |=
@@ -138,14 +143,14 @@ impl Semantics {
 		parent_env: AssumptionEnvIdx,
 	) -> AssumptionEnvIdx {
 		let written = self.assumption_envs.written(frame);
-		let requirements = self.assumption_envs.requirements(frame);
-		let Some(own) = requirements.final_range() else {
-			unreachable!("requirements are final once every signature exists")
+		// Every bound the frame writes, as written, then what their traits
+		// bring in: a bound on a subject its env does not assume is still
+		// rewritten, and proved at its bound once it is not abstract.
+		let Some(parts) = self.assumption_envs.bounds(frame).final_parts()
+		else {
+			unreachable!("bounds are final once every signature exists")
 		};
-		let written_len = requirements
-			.written_range()
-			.expect("final requirements have a written prefix")
-			.len();
+		let own = parts.all;
 		let parent_written = self.assumption_envs.written(parent);
 		// A trait's own `Self: Trait` is in its env even when it states no
 		// clause.
@@ -203,15 +208,16 @@ impl Semantics {
 				&mut rewritten,
 			);
 		}
-		let (own_written, own_inherited) = own.split_at(written_len);
-		self.rewrite_own_clauses(strings, scope, own_written, &mut rewritten);
-		self.rewrite_run(
-			strings,
-			scope,
-			own_inherited,
-			Provenance::Inherited,
-			&mut rewritten,
-		);
+		self.rewrite_own_clauses(strings, scope, parts.written, &mut rewritten);
+		for brought in parts.brought {
+			self.rewrite_run(
+				strings,
+				scope,
+				brought,
+				Provenance::Inherited,
+				&mut rewritten,
+			);
+		}
 		self.lend_declared_bounds(strings, scope, own, &mut rewritten);
 		self.prove_at_their_bounds(
 			strings,
@@ -293,7 +299,7 @@ impl Semantics {
 		let Some(&first) = proved.first() else {
 			return;
 		};
-		let proved = PublishedClauses::all_written(self.clauses.push(proved));
+		let proved = PublishedClauses::Final(self.clauses.push(proved));
 		if let Err(error) =
 			self.prove_clauses_at_their_bounds(strings, frame, env, proved)
 		{
@@ -458,7 +464,8 @@ impl Semantics {
 			let declared = self
 				.alias(assoc_type_index)
 				.expect("every signature exists")
-				.clauses;
+				.clauses
+				.assumed();
 			if declared.is_empty() {
 				continue;
 			}

@@ -187,13 +187,29 @@ As implemented:
 
 ### 4. Later
 
+Order, settled 2026-12-10: concrete subjects, then the requirement/fact
+split (`notes/requirements-and-assumptions.md`), then projection
+subjects, then interning, then constant predicates.
+
+- Concrete subjects (`where (u32: Eq)`, `where (Self: Eq)` in an
+  inherent impl's function): implemented 2026-12-10, as requirements. A
+  bound whose subject is not abstract is never assumed as written. One
+  without a parameter is proved once, where the item is declared; a
+  false one is reported there and nowhere else, neither again for the
+  supertraits it brings in nor at each use. One with a parameter
+  (`where (Wrap<T>: StackValue)`) is proved where it is written and at
+  each use. Tests: `a_where_bound_on_a_concrete_subject_is_required_not_assumed`,
+  `a_false_concrete_where_bound_is_reported_once_where_written`.
 - Subjects that are projections: `where (Self::Value: Sized)`,
   `where (M::Size: …)`. A projection subject is resolved only after its
   base's memberships are published; the checker already orders equality
-  values that way, but not subjects.
-- Concrete subjects (`where (u32: Eq)`): what they mean (a requirement
-  checked where the item is declared, or an assumption) is open.
+  values that way, but not subjects. Today one is reported as depending
+  on unfinished bounds (E2075): the frame is bound before predicates are
+  resolved, so resolving reads the env instead of panicking, but the
+  base's memberships are not published yet.
 - Constant predicates (`notes/constant-clauses.md`).
+- The conflict report for values names the subject type itself, so a
+  trait header's reads `` `Self` requires conflicting bindings ``.
 
 ## Validation
 

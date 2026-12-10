@@ -1,6 +1,4 @@
-use core::simd::{
-    f32x4, f64x2, i16x8, i32x4, i64x2, i8x16, v128, Vector,
-};
+use core::simd::{f32x4, f64x2, i16x8, i32x4, i64x2, i8x16, v128, Vector};
 
 /// Aborts execution by trapping: normal control flow never continues past a
 /// call to `trap`, so it has the bottom type `!`. \

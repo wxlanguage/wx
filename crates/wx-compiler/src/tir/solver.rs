@@ -65,9 +65,14 @@ pub(super) enum SolverError {
 /// use.
 #[derive(Clone, Copy)]
 pub(super) enum Subjects {
-	/// Every clause, its subject substituted like its other types: an env's
-	/// clauses proved for a use's arguments.
+	/// Every clause, its subject substituted like its other types: clauses
+	/// proved where they are written.
 	All,
+	/// The clauses whose subject names a parameter, read as `All` reads
+	/// them: an item's requirements proved for a use's arguments. A clause
+	/// about a type without one is the same at every use; normalizing the
+	/// item's env proves it once, where it is written.
+	Parametric,
 	/// The clauses about paths over `root`, each read over `subject`: one
 	/// argument's share of an env, or an associated declaration's clauses,
 	/// whose root is a projection.
@@ -79,6 +84,7 @@ impl Subjects {
 	fn reads(self, types: &TypeInterner, ty: TypeIndex) -> bool {
 		match self {
 			Subjects::All => true,
+			Subjects::Parametric => types.has_param(ty),
 			Subjects::Rooted { root, .. } => is_path_over(types, ty, root),
 		}
 	}
@@ -95,7 +101,7 @@ impl Subjects {
 		ty: TypeIndex,
 	) -> TypeIndex {
 		match self {
-			Subjects::All => types.substitute(
+			Subjects::All | Subjects::Parametric => types.substitute(
 				ty,
 				Substitution {
 					frames: envs,
@@ -881,7 +887,7 @@ impl Semantics {
 	) -> Result<TypeIndex, SolverError> {
 		let Some(clauses) = self
 			.alias(member.declaration)
-			.map(|declared| declared.clauses)
+			.map(|declared| declared.clauses.requirements())
 		else {
 			self.solver.drop_verdict(Definition::Member(member));
 			return Err(SolverError::Pending);
@@ -3417,7 +3423,7 @@ impl Semantics {
 				strings,
 				assumption_context,
 				self.assumption_envs.requirements(current),
-				Subjects::All,
+				Subjects::Parametric,
 				(impl_frame, args),
 				None,
 				judgement,
@@ -3453,7 +3459,7 @@ impl Semantics {
 		mut failures: Option<&mut Vec<UnsatisfiedClause>>,
 		judgement: Option<usize>,
 	) -> Result<bool, SolverError> {
-		let Some(range) = clauses.written_range() else {
+		let Some(range) = clauses.final_range() else {
 			return Err(SolverError::Pending);
 		};
 		// A clause that reads a membership already failed derives from that
@@ -3463,9 +3469,9 @@ impl Semantics {
 		let mut satisfied = true;
 		// Read one clause at a time: proving one normalizes through `self`
 		// again, and the arena only grows, so the range stays valid. Every
-		// membership is proved first. `written_range()` holds only the
-		// directly written bounds/bindings; proving them already guarantees
-		// their traits'/typesets' inherited supertraits and bindings.
+		// membership is proved first. `clauses` are bounds as written
+		// (`PublishedRuns::requirements`); proving them already guarantees
+		// what their traits and typesets bring in.
 		for at in 0..range.len() {
 			let Clause::Trait(clause) = self.clauses.get(range)[at] else {
 				continue;

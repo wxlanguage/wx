@@ -38,9 +38,9 @@ use super::body::{
 	Body, BodyIdx, BodyOwner, ConstBody, FunctionImplementation, Obligations,
 };
 use super::clauses::{
-	AssumptionEnvArena, AssumptionEnvIdx, BindingRequirement, Clause,
-	ClauseArena, PartitionedClauses, PublishedClauses, SourceBinding,
-	SourceClause, SourceClauseArena, SourceClauseId, TraitClause,
+	AssumptionEnvArena, AssumptionEnvIdx, BindingRequirement, ClauseArena,
+	PartitionedClauses, PublishedRuns, SourceBinding, SourceClause,
+	SourceClauseArena, SourceClauseId, TraitClause,
 	report_duplicate_assoc_type_binding, report_not_a_binding_member,
 	report_not_a_trait_bound,
 };
@@ -141,10 +141,11 @@ pub struct AliasSignature {
 	/// proven where it is declared (`type X: Ord = u32;`); an impl's value
 	/// has none (E2120).
 	pub bounds: Box<[SourceClauseId]>,
-	/// A trait declaration's bounds, published for whoever assumes them; its
-	/// memberships can be read while equality values are still being
-	/// resolved. `NONE` for any other alias.
-	pub(super) clauses: PublishedClauses,
+	/// A trait declaration's bounds, published for whoever assumes them
+	/// and for an impl, which proves them as written; its memberships can
+	/// be read while equality values are still being resolved. `NONE` for
+	/// any other alias.
+	pub(super) clauses: PublishedRuns,
 	/// What it stands for: a trait declaration's default, which it may
 	/// lack; always present for any other alias.
 	pub value: Option<TypeIndex>,
@@ -159,7 +160,7 @@ impl AliasSignature {
 		Self {
 			generic_params,
 			bounds: Box::new([]),
-			clauses: PublishedClauses::NONE,
+			clauses: PublishedRuns::NONE,
 			value: Some(value),
 		}
 	}
@@ -758,8 +759,6 @@ fn param_bound(param: &ast::GenericParam) -> Option<ast::BoundId> {
 /// and the `where` predicates' on it, merged.
 struct WrittenBound {
 	subject: TypeIndex,
-	/// What the subject is written as, for reports about its values.
-	name: SymbolU32,
 	bounds: SmallVec<[ast::BoundId; 1]>,
 }
 
@@ -1662,17 +1661,17 @@ fn report_generic_assoc_type(
 		.with_label(SourceSpan::new(file_id, params).primary_label())
 }
 
-/// A `where` predicate on what the clause cannot bound yet: only an item's
-/// own parameters, and `Self` in a trait's header or in a trait's or trait
-/// impl's function, can be bounded.
+/// A `where` predicate on what the clause cannot bound yet: a projection
+/// or an enclosing item's parameter, or anything but `Self` in a trait's
+/// header.
 fn report_unsupported_where_subject(subject: SourceSpan) -> Diagnostic<FileId> {
 	Diagnostic::error()
 		.with_code(DiagnosticCode::Unsupported.code())
 		.with_message("this `where` subject is not supported yet")
 		.with_label(subject.primary_label().with_message("bounded here"))
 		.with_note(
-			"a `where` predicate bounds the item's own parameters, or \
-			 `Self` in a trait or in a trait impl's function",
+			"a `where` predicate bounds a concrete type, the item's own \
+			 parameters, or `Self`",
 		)
 }
 
@@ -2009,9 +2008,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 		// 2. Resolve `package const` types and collect provisional trait bounds
 		// on each `package type`, so sibling bounds and aliases can refer to
 		// their memberships.
-		let mut all_occurrences: Vec<
-			Vec<(TypeIndex, SymbolU32, Vec<BoundOccurrence>)>,
-		> = (0..pkg_count).map(|_| Vec::new()).collect();
+		let mut all_occurrences: Vec<Vec<(TypeIndex, Vec<BoundOccurrence>)>> =
+			(0..pkg_count).map(|_| Vec::new()).collect();
 		let mut pkg_obligations: Vec<Vec<TypeObligation>> =
 			(0..pkg_count).map(|_| Vec::new()).collect();
 		for pkg_idx in 0..pkg_count {
@@ -2051,7 +2049,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 							resolved,
 						);
 					}
-					ast::Item::PackageType { name, bounds, .. } => {
+					ast::Item::PackageType { bounds, .. } => {
 						report_where_on_unscoped_item(
 							sema,
 							self.ast(file_id),
@@ -2076,28 +2074,16 @@ impl<'ast> SemanticsBuilder<'ast> {
 							subject,
 							&occurrences,
 						);
-						all_occurrences[pkg_idx].push((
-							subject,
-							name.inner,
-							occurrences,
-						));
+						all_occurrences[pkg_idx].push((subject, occurrences));
 					}
 					_ => unreachable!(),
 				}
 			}
-			let provisional =
-				sema.clauses.push_traits(&traits.written, &traits.inherited);
 			if pkg_envs[pkg_idx].is_some() {
-				sema.assumption_envs.set_requirements(
-					frame,
-					PublishedClauses::Provisional(provisional),
-				);
-			}
-			if let Some(env) = pkg_envs[pkg_idx] {
-				sema.assumption_envs.publish_env(
-					env,
-					PublishedClauses::Provisional(provisional),
-				);
+				let provisional = sema
+					.clauses
+					.push_traits(&PartitionedClauses::default(), &traits);
+				sema.assumption_envs.publish(frame, provisional);
 			}
 		}
 
@@ -2127,7 +2113,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				) {
 					continue;
 				}
-				let (subject, name, occurrences) = type_entries.next().unwrap();
+				let (subject, occurrences) = type_entries.next().unwrap();
 				let scope = LexicalScope {
 					file_id: entry.file_id,
 					namespace: entry.namespace,
@@ -2153,20 +2139,17 @@ impl<'ast> SemanticsBuilder<'ast> {
 					&mut equalities,
 					*subject,
 					&ids,
-					*name,
 				);
 			}
-			let run = sema.clauses.push_final(
-				&traits.written,
-				&equalities.written,
-				&traits.inherited,
-				&equalities.inherited,
-			);
 			if pkg_envs[pkg_idx].is_some() {
-				sema.assumption_envs.set_requirements(frame, run);
-			}
-			if let Some(env) = pkg_envs[pkg_idx] {
-				sema.assumption_envs.publish_env(env, run);
+				let bounds = sema.clauses.push_final(
+					(
+						&PartitionedClauses::default(),
+						&PartitionedClauses::default(),
+					),
+					(&traits, &equalities),
+				);
+				sema.assumption_envs.publish(frame, bounds);
 			}
 			let start = u32::try_from(self.obligations.len()).unwrap();
 			self.obligations.append(&mut pkg_obligations[pkg_idx]);
@@ -2940,10 +2923,11 @@ impl<'ast> SemanticsBuilder<'ast> {
 		location
 	}
 
-	/// The subject a `where` predicate written in an item bounds: one of
-	/// the item's own parameters, or `Self` in a trait's function (the
-	/// trait's `Self`) or in a trait impl's (the impl's target). Any other
-	/// subject is reported, and `None`.
+	/// The subject a `where` predicate written in an item bounds. A type
+	/// that is not abstract takes any bound: it is a requirement, proved
+	/// where the type is known. An abstract one must be one of the item's
+	/// own parameters, or `Self` in a trait's function; any other (a
+	/// projection, an enclosing item's parameter) is reported, and `None`.
 	fn where_subject(
 		&mut self,
 		sema: &mut Semantics,
@@ -2963,30 +2947,19 @@ impl<'ast> SemanticsBuilder<'ast> {
 		if ty == TypeIndex::ERROR {
 			return None;
 		}
-		if sema
+		let own = sema
 			.generic_frames
 			.param_types(scope.generic_frame)
-			.contains(&ty)
-		{
+			.contains(&ty);
+		let trait_self = matches!(owner, GenericFrameOwner::Function(_))
+			&& parent != GenericFrameIdx::ROOT
+			&& matches!(
+				sema.generic_frames.owner(parent),
+				GenericFrameOwner::Trait(_)
+			)
+			&& sema.generic_frames.param_types(parent)[0] == ty;
+		if !sema.types.is_abstract(ty) || own || trait_self {
 			return Some(ty);
-		}
-		let enclosing = (matches!(owner, GenericFrameOwner::Function(_))
-			&& parent != GenericFrameIdx::ROOT)
-			.then(|| sema.generic_frames.owner(parent));
-		match enclosing {
-			Some(GenericFrameOwner::Trait(_))
-				if sema.generic_frames.param_types(parent)[0] == ty =>
-			{
-				return Some(ty);
-			}
-			Some(GenericFrameOwner::TraitImpl(_))
-				if sema
-					.resolve_impl_self(parent)
-					.is_some_and(|(_, target)| target == ty) =>
-			{
-				return Some(ty);
-			}
-			_ => {}
 		}
 		sema.diagnostics.push(report_unsupported_where_subject(
 			self.type_site(scope.file_id, subject),
@@ -3132,6 +3105,20 @@ impl<'ast> SemanticsBuilder<'ast> {
 				);
 			}
 		}
+		// Only an item that writes a bound states clauses, in an env of its
+		// own; any other shares its parent's. The frame is bound before a
+		// predicate's subject is resolved, which reads its env.
+		let states_clauses = !predicates.is_empty()
+			|| params.iter().any(|param| param_bound(param).is_some());
+		let parent_env = sema.assumption_envs.written(parent);
+		let own_env = states_clauses
+			.then(|| sema.assumption_envs.push_pending(parent_env, None));
+		sema.assumption_envs.bind_frame(
+			generic_frame,
+			own_env.unwrap_or(parent_env),
+			states_clauses,
+		);
+
 		// What the bounds are written on: each parameter's, then each
 		// `where` predicate's, a bound on one subject written twice being
 		// merged. Every bound is a requirement; one is assumed as written
@@ -3139,7 +3126,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		// since any other type takes traits from impls alone. A bound on
 		// another subject (`Self` in a trait impl's function, the impl's
 		// target) is assumed once normalized (`Semantics::normalize_env`),
-		// which construction cannot do. Such bounds come first.
+		// which construction cannot do.
 		let scope = LexicalScope {
 			file_id,
 			namespace,
@@ -3150,7 +3137,6 @@ impl<'ast> SemanticsBuilder<'ast> {
 		for (param, &subject) in params.iter().zip(&own) {
 			written.push(WrittenBound {
 				subject,
-				name: param.name().inner,
 				bounds: param_bound(param).into_iter().collect(),
 			});
 		}
@@ -3166,39 +3152,14 @@ impl<'ast> SemanticsBuilder<'ast> {
 			) else {
 				continue;
 			};
-			let name = match own.iter().position(|&ty| ty == subject) {
-				Some(slot) => params[slot].name().inner,
-				None => ast::Keyword::SelfPascal.symbol(),
-			};
 			match written.iter_mut().find(|entry| entry.subject == subject) {
 				Some(entry) => entry.bounds.push(bound),
 				None => written.push(WrittenBound {
 					subject,
-					name,
 					bounds: smallvec::smallvec![bound],
 				}),
 			}
 		}
-		written.sort_by_key(|entry| sema.types.is_abstract(entry.subject));
-		let unassumed = written
-			.iter()
-			.take_while(|entry| !sema.types.is_abstract(entry.subject))
-			.count();
-		let is_bounded = |entry: &WrittenBound| !entry.bounds.is_empty();
-		let unassumed_bounded = written[..unassumed].iter().any(is_bounded);
-		// Only an item that writes a bound states clauses; any other shares
-		// its parent's env.
-		let parent_env = sema.assumption_envs.written(parent);
-		let own_env = written[unassumed..]
-			.iter()
-			.any(is_bounded)
-			.then(|| sema.assumption_envs.push_pending(parent_env, None));
-		let states_clauses = own_env.is_some() || unassumed_bounded;
-		sema.assumption_envs.bind_frame(
-			generic_frame,
-			own_env.unwrap_or(parent_env),
-			states_clauses,
-		);
 		match owner {
 			GenericFrameOwner::Struct(index) => {
 				sema.structs[usize::from(index)].generic_params = generic_frame
@@ -3226,62 +3187,34 @@ impl<'ast> SemanticsBuilder<'ast> {
 					&mut occurrences,
 				);
 			}
-			bounded.push((entry.subject, entry.name, occurrences));
+			bounded.push((entry.subject, occurrences));
 		}
 
 		// Publish every sibling's memberships first: an equality's value,
 		// resolved next, can name the members they supply. No value is
-		// resolved here. Unassumed entries (`at < unassumed`) belong to
-		// `requirements` only; the frame's own env gets `at >= unassumed`.
-		let mut unassumed_traits = PartitionedClauses::default();
+		// resolved here. A bound on a subject that is not abstract is
+		// required as written and assumed by no env; the frame's own env
+		// gets the rest, with what their traits bring in (`PublishedRuns`).
+		let mut required_traits = PartitionedClauses::default();
 		let mut own_traits = PartitionedClauses::default();
-		for (at, (subject, _, occurrences)) in bounded.iter().enumerate() {
-			let dst = if at < unassumed {
-				&mut unassumed_traits
-			} else {
+		for (subject, occurrences) in &bounded {
+			let dst = if sema.types.is_abstract(*subject) {
 				&mut own_traits
+			} else {
+				&mut required_traits
 			};
 			self.collect_occurrence_clauses(sema, dst, *subject, occurrences);
 		}
-		let own_provisional = sema
-			.clauses
-			.push_traits(&own_traits.written, &own_traits.inherited);
-		let req_provisional = if unassumed_traits.written.is_empty()
-			&& unassumed_traits.inherited.is_empty()
-		{
-			own_provisional
-		} else {
-			let written: Vec<TraitClause> = unassumed_traits
-				.written
-				.iter()
-				.chain(&own_traits.written)
-				.copied()
-				.collect();
-			let inherited: Vec<TraitClause> = unassumed_traits
-				.inherited
-				.iter()
-				.chain(&own_traits.inherited)
-				.copied()
-				.collect();
-			sema.clauses.push_traits(&written, &inherited)
-		};
 		if states_clauses {
-			sema.assumption_envs.set_requirements(
-				generic_frame,
-				PublishedClauses::Provisional(req_provisional),
-			);
-		}
-		if let Some(env) = own_env {
-			sema.assumption_envs.publish_env(
-				env,
-				PublishedClauses::Provisional(own_provisional),
-			);
+			let provisional =
+				sema.clauses.push_traits(&required_traits, &own_traits);
+			sema.assumption_envs.publish(generic_frame, provisional);
 		}
 
 		// Resolve source bounds now that every sibling has provisional
 		// memberships published, so an equality RHS can reference them.
 		// Bound IDs were published above; filling their sources preserves them.
-		for (subject, _, occurrences) in &bounded {
+		for (subject, occurrences) in &bounded {
 			self.fill_source_bounds(
 				sema,
 				obligations,
@@ -3291,74 +3224,24 @@ impl<'ast> SemanticsBuilder<'ast> {
 			);
 		}
 
-		let mut unassumed_values = PartitionedClauses::default();
+		let mut required_values = PartitionedClauses::default();
 		let mut own_values = PartitionedClauses::default();
-		for (at, (subject, name, occurrences)) in bounded.iter().enumerate() {
+		for (subject, occurrences) in &bounded {
 			let ids: Box<[SourceClauseId]> =
 				occurrences.iter().map(|o| o.id).collect();
-			let dst = if at < unassumed {
-				&mut unassumed_values
-			} else {
+			let dst = if sema.types.is_abstract(*subject) {
 				&mut own_values
+			} else {
+				&mut required_values
 			};
-			sema.collect_value_clauses(
-				self.strings,
-				dst,
-				*subject,
-				&ids,
-				*name,
-			);
+			sema.collect_value_clauses(self.strings, dst, *subject, &ids);
 		}
-		let own_final = sema.clauses.push_final(
-			&own_traits.written,
-			&own_values.written,
-			&own_traits.inherited,
-			&own_values.inherited,
-		);
-		let req_final = if unassumed_traits.written.is_empty()
-			&& unassumed_values.written.is_empty()
-			&& unassumed_traits.inherited.is_empty()
-			&& unassumed_values.inherited.is_empty()
-		{
-			own_final
-		} else {
-			let written_traits: Vec<TraitClause> = unassumed_traits
-				.written
-				.iter()
-				.chain(&own_traits.written)
-				.copied()
-				.collect();
-			let written_values: Vec<Clause> = unassumed_values
-				.written
-				.iter()
-				.chain(&own_values.written)
-				.copied()
-				.collect();
-			let inherited_traits: Vec<TraitClause> = unassumed_traits
-				.inherited
-				.iter()
-				.chain(&own_traits.inherited)
-				.copied()
-				.collect();
-			let inherited_values: Vec<Clause> = unassumed_values
-				.inherited
-				.iter()
-				.chain(&own_values.inherited)
-				.copied()
-				.collect();
-			sema.clauses.push_final(
-				&written_traits,
-				&written_values,
-				&inherited_traits,
-				&inherited_values,
-			)
-		};
 		if states_clauses {
-			sema.assumption_envs
-				.set_requirements(generic_frame, req_final);
-		}
-		if let Some(env) = own_env {
-			sema.assumption_envs.publish_env(env, own_final);
+			let bounds = sema.clauses.push_final(
+				(&required_traits, &required_values),
+				(&own_traits, &own_values),
+			);
+			sema.assumption_envs.publish(generic_frame, bounds);
 		}
 		generic_frame
 	}
@@ -4156,7 +4039,6 @@ impl<'ast> SemanticsBuilder<'ast> {
 							generic_frame: frame,
 						},
 						type_alias_index,
-						*name,
 						*bounds,
 						target,
 					));
@@ -4260,7 +4142,6 @@ impl<'ast> SemanticsBuilder<'ast> {
 					&bounds,
 					BoundSubject::Scope(self_frame),
 					subject,
-					name.inner,
 				);
 				sema.assumption_envs.publish(self_frame, clauses);
 				sema.traits[usize::from(trait_index)] = TraitSignature {
@@ -4370,7 +4251,6 @@ impl<'ast> SemanticsBuilder<'ast> {
 				report_where_on_unscoped_item(sema, ast, file_id, item);
 				let item = &ast.item(item);
 				let ast::Item::TypeAlias {
-					name,
 					bounds,
 					body: value,
 					..
@@ -4408,7 +4288,6 @@ impl<'ast> SemanticsBuilder<'ast> {
 					bounds.as_slice(),
 					BoundSubject::Assoc(assoc_type_index),
 					subject,
-					name.inner,
 				);
 				let resolved_value = value.as_ref().map(|value| {
 					self.resolve_type(
@@ -5009,7 +4888,6 @@ impl<'ast> SemanticsBuilder<'ast> {
 						obligations,
 						scope,
 						alias_index,
-						name,
 						bounds,
 						target,
 					));
@@ -5323,7 +5201,6 @@ impl<'ast> SemanticsBuilder<'ast> {
 					bounds.as_slice(),
 					BoundSubject::Scope(self_frame),
 					subject,
-					name.inner,
 				);
 				sema.assumption_envs.publish(self_frame, clauses);
 				sema.traits[usize::from(trait_index)] = TraitSignature {
@@ -5728,7 +5605,6 @@ impl<'ast> SemanticsBuilder<'ast> {
 		obligations: &mut Vec<TypeObligation>,
 		scope: LexicalScope,
 		alias: AliasIdx,
-		name: Spanned<SymbolU32>,
 		bounds: Option<ast::BoundId>,
 		target: TypeIndex,
 	) -> AliasSignature {
@@ -5745,12 +5621,14 @@ impl<'ast> SemanticsBuilder<'ast> {
 				&[bound],
 				BoundSubject::Claim,
 				target,
-				name.inner,
 			);
 			sema.record_bounds_check(
 				obligations,
 				frame,
-				BoundRequirements::Claimed { frame, clauses },
+				BoundRequirements::Claimed {
+					frame,
+					clauses: clauses.requirements(),
+				},
 				SourceSpan::new(
 					scope.file_id,
 					self.ast(scope.file_id).bound_span(bound),
@@ -5761,7 +5639,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		AliasSignature {
 			generic_params: frame,
 			bounds: claimed,
-			clauses: PublishedClauses::NONE,
+			clauses: PublishedRuns::NONE,
 			value: Some(target),
 		}
 	}
@@ -7264,8 +7142,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		bounds: &[ast::BoundId],
 		location: BoundSubject,
 		subject: TypeIndex,
-		name: SymbolU32,
-	) -> (Box<[SourceClauseId]>, PublishedClauses) {
+	) -> (Box<[SourceClauseId]>, PublishedRuns) {
 		let mut occurrences = Vec::new();
 		for &bound in bounds {
 			self.collect_bound_occurrences(
@@ -7304,9 +7181,9 @@ impl<'ast> SemanticsBuilder<'ast> {
 			subject,
 			&occurrences,
 		);
-		let provisional = PublishedClauses::Provisional(
-			sema.clauses.push_traits(&traits.written, &traits.inherited),
-		);
+		let provisional = sema
+			.clauses
+			.push_traits(&PartitionedClauses::default(), &traits);
 		match location {
 			BoundSubject::Scope(env) => {
 				sema.assumption_envs.publish(env, provisional);
@@ -7336,15 +7213,15 @@ impl<'ast> SemanticsBuilder<'ast> {
 			&mut equalities,
 			subject,
 			&ids,
-			name,
 		);
 		(
 			ids,
 			sema.clauses.push_final(
-				&traits.written,
-				&equalities.written,
-				&traits.inherited,
-				&equalities.inherited,
+				(
+					&PartitionedClauses::default(),
+					&PartitionedClauses::default(),
+				),
+				(&traits, &equalities),
 			),
 		)
 	}
@@ -7820,7 +7697,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			return MemberLookup::Error;
 		};
 		let own_self = sema.generic_frames.param_types(frame)[0];
-		let range = sema.assumption_envs.requirements(frame).range();
+		let range = sema.assumption_envs.assumed(frame).range();
 		let supertraits = sema
 			.clauses
 			.traits(range)
@@ -7839,6 +7716,7 @@ pub(super) mod tests {
 
 	use super::*;
 	use crate::testing::DiagnosticView;
+	use crate::tir::clauses::PublishedClauses;
 	use crate::tir::decls::{Declarations, MemberOwner, UseItemKind};
 	use crate::tir::impls::ImplTarget;
 	use crate::tir::resolutions::{Reference, Route, Site};
@@ -9268,7 +9146,7 @@ pub(super) mod tests {
 			for membership in &expected {
 				assert!(traits.contains(membership));
 			}
-			let clauses = case.sema.assumption_envs.requirements(frame);
+			let clauses = case.sema.assumption_envs.assumed(frame);
 			// Each clause names the written bound that states it, whether
 			// written here or inherited from a supertrait's declaration.
 			for clause in case
@@ -9538,8 +9416,7 @@ pub(super) mod tests {
 					let declared = sema.aliases[usize::from(declaration)]
 						.as_mut()
 						.expect("published");
-					declared.clauses =
-						PublishedClauses::Provisional(declared.clauses.range());
+					declared.clauses = declared.clauses.provisional();
 					let tables = sema.clause_tables();
 					let traits = tables.declared_traits(
 						&sema.types,
@@ -18713,7 +18590,7 @@ pub(super) mod tests {
 		);
 		assert_eq!(
 			case.sema.diagnostics[0].message,
-			"`D` requires conflicting bindings for `Inner::X`"
+			"`Self` requires conflicting bindings for `Inner::X`"
 		);
 		let labels = &case.sema.diagnostics[0].labels;
 		assert_eq!(&source[labels[0].range.clone()], "u64");
@@ -18733,7 +18610,7 @@ pub(super) mod tests {
 		case: &TestCase,
 		frame: GenericFrameIdx,
 	) -> Vec<Vec<TypeIndex>> {
-		let clauses = case.sema.assumption_envs.requirements(frame);
+		let clauses = case.sema.assumption_envs.assumed(frame);
 		let mut groups: Vec<(TypeIndex, Vec<TypeIndex>)> = Vec::new();
 		for clause in case
 			.sema

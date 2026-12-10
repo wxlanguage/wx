@@ -204,8 +204,24 @@ pub(super) struct ClauseRange {
 impl ClauseRange {
 	pub(super) const EMPTY: Self = Self { start: 0, len: 0 };
 
+	fn new(start: u32, len: usize) -> Self {
+		Self {
+			start,
+			len: u32::try_from(len).unwrap(),
+		}
+	}
+
 	pub(super) fn len(self) -> usize {
 		self.len as usize
+	}
+
+	/// The `len` clauses from `from`.
+	fn slice(self, from: u32, len: u32) -> Self {
+		debug_assert!(from + len <= self.len);
+		Self {
+			start: self.start + from,
+			len,
+		}
 	}
 
 	/// The first `mid` clauses, then the rest.
@@ -236,32 +252,28 @@ pub(super) enum PublishedClauses {
 	/// failure from what the values will decide. Not an answer
 	/// (`SolverError::Pending`); ask again once construction has advanced.
 	Provisional(ClauseRange),
-	/// Every clause, laid out as `[written .. | inherited ..]`. Assumptions
-	/// read `all`; requirement proofs read only the `written` prefix.
-	Final { all: ClauseRange, written: u32 },
+	/// Every clause.
+	Final(ClauseRange),
 }
 
 impl PublishedClauses {
 	/// A subject whose bounds are not published yet.
 	pub(super) const PENDING: Self = Self::Provisional(ClauseRange::EMPTY);
 	/// A subject that assumes nothing.
-	pub(super) const NONE: Self = Self::Final {
-		all: ClauseRange::EMPTY,
-		written: 0,
-	};
-
-	/// A final run whose clauses are all directly written (none inherited).
-	pub(super) fn all_written(all: ClauseRange) -> Self {
-		Self::Final {
-			all,
-			written: all.len,
-		}
-	}
+	pub(super) const NONE: Self = Self::Final(ClauseRange::EMPTY);
 
 	/// What is published: the memberships, or the whole run.
 	pub(super) fn range(self) -> ClauseRange {
 		match self {
-			Self::Provisional(range) | Self::Final { all: range, .. } => range,
+			Self::Provisional(range) | Self::Final(range) => range,
+		}
+	}
+
+	/// The same stage over `f(range)`.
+	fn map(self, f: impl FnOnce(ClauseRange) -> ClauseRange) -> Self {
+		match self {
+			Self::Provisional(range) => Self::Provisional(f(range)),
+			Self::Final(range) => Self::Final(f(range)),
 		}
 	}
 
@@ -269,21 +281,7 @@ impl PublishedClauses {
 	pub(super) fn final_range(self) -> Option<ClauseRange> {
 		match self {
 			Self::Provisional(_) => None,
-			Self::Final { all, .. } => Some(all),
-		}
-	}
-
-	/// The directly written prefix once published; `None` while provisional.
-	/// Requirement proofs (`satisfies_clauses`) read only this prefix, since
-	/// proving a written bound already guarantees its trait's/typeset's
-	/// inherited clauses.
-	pub(super) fn written_range(self) -> Option<ClauseRange> {
-		match self {
-			Self::Provisional(_) => None,
-			Self::Final { all, written } => Some(ClauseRange {
-				start: all.start,
-				len: written,
-			}),
+			Self::Final(range) => Some(range),
 		}
 	}
 
@@ -296,6 +294,84 @@ impl PublishedClauses {
 	/// Whether the clauses are final and state nothing.
 	pub(super) fn is_empty(self) -> bool {
 		self.final_range().is_some_and(|range| range.len() == 0)
+	}
+}
+
+/// What one list of bounds publishes, one run `[brought | required |
+/// written | inherited]`: `written` are bounds on subjects an env assumes
+/// as written, `required` bounds on any other subject
+/// (`TypeInterner::is_abstract`), `brought` and `inherited` what their
+/// traits bring in. A use proves the bounds as written, `[required |
+/// written]`: proving a bound proves what its trait brings in. An env
+/// holding the bounds assumes `[written | inherited]`. Normalizing reads
+/// the whole run: a required bound reads as a fact once rewritten, with
+/// what its trait brings in.
+#[derive(Clone, Copy)]
+pub(super) struct PublishedRuns {
+	all: PublishedClauses,
+	brought: u32,
+	required: u32,
+	written: u32,
+}
+
+/// A published run's parts, for normalizing: the bounds as written, and
+/// what their traits bring in.
+pub(super) struct RunParts {
+	pub(super) all: ClauseRange,
+	pub(super) written: ClauseRange,
+	pub(super) brought: [ClauseRange; 2],
+}
+
+impl PublishedRuns {
+	/// A list of bounds that states nothing.
+	pub(super) const NONE: Self = Self {
+		all: PublishedClauses::NONE,
+		brought: 0,
+		required: 0,
+		written: 0,
+	};
+	/// Bounds not published yet.
+	pub(super) const PENDING: Self = Self {
+		all: PublishedClauses::PENDING,
+		brought: 0,
+		required: 0,
+		written: 0,
+	};
+
+	/// The same run with only its memberships readable, for tests that
+	/// move a declaration back to an earlier stage of construction.
+	#[cfg(test)]
+	pub(super) fn provisional(self) -> Self {
+		Self {
+			all: PublishedClauses::Provisional(self.all.range()),
+			..self
+		}
+	}
+
+	/// What a use proves: the bounds as written.
+	pub(super) fn requirements(self) -> PublishedClauses {
+		self.all.map(|range| {
+			range.slice(self.brought, self.required + self.written)
+		})
+	}
+
+	/// What an env holding the bounds assumes.
+	pub(super) fn assumed(self) -> PublishedClauses {
+		let start = self.brought + self.required;
+		self.all.map(|range| range.slice(start, range.len - start))
+	}
+
+	/// The whole run's parts once final.
+	pub(super) fn final_parts(self) -> Option<RunParts> {
+		let all = self.all.final_range()?;
+		let (brought, rest) = all.split_at(self.brought as usize);
+		let (written, inherited) =
+			rest.split_at((self.required + self.written) as usize);
+		Some(RunParts {
+			all,
+			written,
+			brought: [brought, inherited],
+		})
 	}
 }
 
@@ -361,56 +437,88 @@ impl ClauseArena {
 	}
 
 	pub(super) fn push(&mut self, clauses: &[Clause]) -> ClauseRange {
-		let start = u32::try_from(self.clauses.len())
-			.expect("clause arena exceeded u32 index capacity");
+		let start = self.start();
 		self.clauses.extend_from_slice(clauses);
-		ClauseRange {
-			start,
-			len: u32::try_from(clauses.len()).unwrap(),
-		}
+		ClauseRange::new(start, clauses.len())
 	}
 
-	/// The provisional run of `written` then `inherited` memberships.
+	fn start(&self) -> u32 {
+		u32::try_from(self.clauses.len())
+			.expect("clause arena exceeded u32 index capacity")
+	}
+
+	/// The provisional run of memberships (`PublishedRuns`): `required`
+	/// are bounds on subjects no env assumes as written, `traits` the rest.
 	pub(super) fn push_traits(
 		&mut self,
-		written: &[TraitClause],
-		inherited: &[TraitClause],
-	) -> ClauseRange {
-		let start = u32::try_from(self.clauses.len())
-			.expect("clause arena exceeded u32 index capacity");
-		self.clauses.extend(
-			written.iter().chain(inherited).copied().map(Clause::Trait),
-		);
-		ClauseRange {
-			start,
-			len: u32::try_from(written.len() + inherited.len()).unwrap(),
+		required: &PartitionedClauses<TraitClause>,
+		traits: &PartitionedClauses<TraitClause>,
+	) -> PublishedRuns {
+		let start = self.start();
+		let parts = [
+			&required.inherited,
+			&required.written,
+			&traits.written,
+			&traits.inherited,
+		];
+		for part in parts {
+			self.clauses.extend(part.iter().copied().map(Clause::Trait));
+		}
+		PublishedRuns {
+			all: PublishedClauses::Provisional(ClauseRange::new(
+				start,
+				(self.start() - start) as usize,
+			)),
+			brought: count(required.inherited.len()),
+			required: count(required.written.len()),
+			written: count(traits.written.len()),
 		}
 	}
 
-	/// The final run laid out as `[written traits, written values | inherited
-	/// traits, inherited values]`.
+	/// The final run, laid out as `push_traits` lays it out, each part its
+	/// memberships, then the clauses the values decide.
 	pub(super) fn push_final(
 		&mut self,
-		written_traits: &[TraitClause],
-		written_values: &[Clause],
-		inherited_traits: &[TraitClause],
-		inherited_values: &[Clause],
-	) -> PublishedClauses {
-		let start = u32::try_from(self.clauses.len())
-			.expect("clause arena exceeded u32 index capacity");
-		self.clauses
-			.extend(written_traits.iter().copied().map(Clause::Trait));
-		self.clauses.extend_from_slice(written_values);
-		let written = u32::try_from(self.clauses.len()).unwrap() - start;
-		self.clauses
-			.extend(inherited_traits.iter().copied().map(Clause::Trait));
-		self.clauses.extend_from_slice(inherited_values);
-		let len = u32::try_from(self.clauses.len()).unwrap() - start;
-		PublishedClauses::Final {
-			all: ClauseRange { start, len },
-			written,
+		(required_traits, required_values): (
+			&PartitionedClauses<TraitClause>,
+			&PartitionedClauses<Clause>,
+		),
+		(traits, values): (
+			&PartitionedClauses<TraitClause>,
+			&PartitionedClauses<Clause>,
+		),
+	) -> PublishedRuns {
+		let start = self.start();
+		let parts = [
+			(&required_traits.inherited, &required_values.inherited),
+			(&required_traits.written, &required_values.written),
+			(&traits.written, &values.written),
+			(&traits.inherited, &values.inherited),
+		];
+		for (traits, values) in parts {
+			self.clauses
+				.extend(traits.iter().copied().map(Clause::Trait));
+			self.clauses.extend_from_slice(values);
+		}
+		PublishedRuns {
+			all: PublishedClauses::Final(ClauseRange::new(
+				start,
+				(self.start() - start) as usize,
+			)),
+			brought: count(
+				required_traits.inherited.len()
+					+ required_values.inherited.len(),
+			),
+			required: count(
+				required_traits.written.len() + required_values.written.len(),
+			),
+			written: count(traits.written.len() + values.written.len()),
 		}
 	}
+}
+
+fn count(len: usize) -> u32 {
+	u32::try_from(len).expect("clause arena exceeded u32 index capacity")
 }
 
 /// The clauses in force in a scope (rustc's `ParamEnv`): its own, about any
@@ -435,7 +543,7 @@ pub(super) struct AssumptionEnv {
 struct FrameClauses {
 	written: AssumptionEnvIdx,
 	normalization: EnvNormalization,
-	requirements: PublishedClauses,
+	bounds: PublishedRuns,
 }
 
 /// How far a frame's normalized env is (`Semantics::normalize_env`).
@@ -478,7 +586,7 @@ impl AssumptionEnvArena {
 				normalization: EnvNormalization::Normalized(
 					AssumptionEnvIdx::ROOT,
 				),
-				requirements: PublishedClauses::NONE,
+				bounds: PublishedRuns::NONE,
 			}],
 		}
 	}
@@ -502,7 +610,7 @@ impl AssumptionEnvArena {
 	}
 
 	/// A new env inside `parent` for construction, its clauses published
-	/// later (`publish_env`).
+	/// later (`AssumptionEnvArena::publish`).
 	pub(super) fn push_pending(
 		&mut self,
 		parent: AssumptionEnvIdx,
@@ -518,7 +626,7 @@ impl AssumptionEnvArena {
 		reflexive: Option<(TypeIndex, TraitIdx)>,
 		clauses: ClauseRange,
 	) -> AssumptionEnvIdx {
-		self.push(parent, reflexive, PublishedClauses::all_written(clauses))
+		self.push(parent, reflexive, PublishedClauses::Final(clauses))
 	}
 
 	/// Records that `frame`, just pushed, is read in `env`: its own, whose
@@ -534,10 +642,10 @@ impl AssumptionEnvArena {
 		self.frames.push(FrameClauses {
 			written: env,
 			normalization: EnvNormalization::Unasked,
-			requirements: if own {
-				PublishedClauses::PENDING
+			bounds: if own {
+				PublishedRuns::PENDING
 			} else {
-				PublishedClauses::NONE
+				PublishedRuns::NONE
 			},
 		});
 	}
@@ -586,55 +694,47 @@ impl AssumptionEnvArena {
 		self.frames.len()
 	}
 
-	/// The clauses `frame`'s item states, as written: what a use of it
-	/// proves. `PublishedClauses::NONE` for an item that writes no bound.
+	/// The bounds `frame`'s item writes, as written, none of what their
+	/// traits bring in: what a use of it proves. `PublishedClauses::NONE`
+	/// for an item that writes no bound.
 	pub(super) fn requirements(
 		&self,
 		frame: GenericFrameIdx,
 	) -> PublishedClauses {
-		self.frames[usize::from(frame)].requirements
+		self.frames[usize::from(frame)].bounds.requirements()
 	}
 
-	/// Publishes `clauses` as what `frame`'s item states and what its own
-	/// env assumes.
+	/// What `frame`'s item writes, as published (`PublishedRuns`).
+	pub(super) fn bounds(&self, frame: GenericFrameIdx) -> PublishedRuns {
+		self.frames[usize::from(frame)].bounds
+	}
+
+	/// What an env holding `frame`'s bounds assumes, a trait's supertraits
+	/// included: what a bound naming the trait brings in.
+	pub(super) fn assumed(&self, frame: GenericFrameIdx) -> PublishedClauses {
+		self.frames[usize::from(frame)].bounds.assumed()
+	}
+
+	/// Publishes `bounds` as what `frame`'s item writes, and what its own
+	/// env assumes when it has one: its memberships, then the whole run.
 	pub(super) fn publish(
 		&mut self,
 		frame: GenericFrameIdx,
-		clauses: PublishedClauses,
-	) {
-		self.set_requirements(frame, clauses);
-		let env = self.written(frame);
-		self.publish_env(env, clauses);
-	}
-
-	/// Publishes `clauses` as what `frame`'s item states, apart from what
-	/// its env assumes.
-	pub(super) fn set_requirements(
-		&mut self,
-		frame: GenericFrameIdx,
-		clauses: PublishedClauses,
+		bounds: PublishedRuns,
 	) {
 		let entry = &mut self.frames[usize::from(frame)];
 		debug_assert!(
-			matches!(entry.requirements, PublishedClauses::Provisional(_)),
-			"only an item with clauses of its own publishes them"
+			matches!(entry.bounds.all, PublishedClauses::Provisional(_)),
+			"only an item with bounds of its own publishes them"
 		);
-		entry.requirements = clauses;
-	}
-
-	/// Publishes `clauses` as what `env`, made by construction, assumes:
-	/// its memberships, then the whole run.
-	pub(super) fn publish_env(
-		&mut self,
-		env: AssumptionEnvIdx,
-		clauses: PublishedClauses,
-	) {
+		entry.bounds = bounds;
+		let env = entry.written;
 		let published = &mut self.envs[usize::from(env)].clauses;
 		debug_assert!(
 			matches!(published, PublishedClauses::Provisional(_)),
 			"an env's final clauses never change"
 		);
-		*published = clauses;
+		*published = bounds.assumed();
 	}
 
 	pub(super) fn get(&self, env: AssumptionEnvIdx) -> &AssumptionEnv {
@@ -779,7 +879,7 @@ impl Semantics {
 	}
 
 	/// The clauses the values in the written bounds `ids` decide about
-	/// `subject` (named `name`), equalities then representability, each trait's
+	/// `subject`, equalities then representability, each trait's
 	/// own included, appended to `out`, which may hold other subjects'. Two
 	/// values an outer constructor tells apart are a conflict, reported here.
 	pub(super) fn collect_value_clauses(
@@ -788,7 +888,6 @@ impl Semantics {
 		out: &mut PartitionedClauses<Clause>,
 		subject: TypeIndex,
 		ids: &[SourceClauseId],
-		name: SymbolU32,
 	) {
 		let mut builder = ValueClauseBuilder {
 			source_clauses: &self.source_clauses,
@@ -815,14 +914,17 @@ impl Semantics {
 			conflicts,
 			..
 		} = builder;
-		for conflict in conflicts {
-			self.diagnostics.push(report_conflicting_assoc_type_binding(
-				strings,
-				&self.decls,
-				&self.source_clauses,
-				name,
-				conflict,
-			));
+		if !conflicts.is_empty() {
+			let subject = self.type_formatter(strings).display_type(subject);
+			for conflict in conflicts {
+				self.diagnostics.push(report_conflicting_assoc_type_binding(
+					strings,
+					&self.decls,
+					&self.source_clauses,
+					&subject,
+					conflict,
+				));
+			}
 		}
 		out.written.extend(
 			equalities[..written_eq_len]
@@ -945,8 +1047,7 @@ impl ValueClauseBuilder<'_> {
 			}
 		}
 		let frame = self.traits[usize::from(bound.trait_index)].generic_params;
-		let Some(range) =
-			self.assumption_envs.requirements(frame).final_range()
+		let Some(range) = self.assumption_envs.assumed(frame).final_range()
 		else {
 			return;
 		};
@@ -1302,7 +1403,7 @@ impl Iterator for DeclarationSources<'_, '_> {
 					clauses: self.tables.aliases[usize::from(assoc_type_index)]
 						.as_ref()
 						.map_or(PublishedClauses::PENDING, |signature| {
-							signature.clauses
+							signature.clauses.assumed()
 						}),
 					context: Some(SelfSubstitution {
 						frame: self.tables.traits[usize::from(trait_index)]
@@ -1541,7 +1642,7 @@ fn report_conflicting_assoc_type_binding(
 	strings: &StringInterner,
 	decls: &Declarations,
 	arena: &SourceClauseArena,
-	subject: SymbolU32,
+	subject: &str,
 	conflict: AssocBindingConflict,
 ) -> Diagnostic<FileId> {
 	let first = arena.binding(conflict.first);
@@ -1552,30 +1653,29 @@ fn report_conflicting_assoc_type_binding(
 	let BindingRequirement::Equals(_, second_value) = &second.kind else {
 		unreachable!("conflict points to a source equality")
 	};
-	let subject_str = strings.resolve(subject).unwrap();
 	let trait_name = decls.name(target.trait_index).inner;
 	let trait_str = strings.resolve(trait_name).unwrap();
 	let assoc_str = strings.resolve(first.name.inner).unwrap();
 	Diagnostic::error()
 		.with_code(DiagnosticCode::DuplicateAssocTypeBinding.code())
 		.with_message(format!(
-			"`{subject_str}` requires conflicting bindings for `{trait_str}::{assoc_str}`"
+			"`{subject}` requires conflicting bindings for `{trait_str}::{assoc_str}`"
 		))
 		.with_label(
 			SourceSpan::new(
 				arena.get(conflict.second.bound).span.file_id,
 				second_value.span,
 			)
-				.primary_label()
-				.with_message("conflicting value bound here"),
+			.primary_label()
+			.with_message("conflicting value bound here"),
 		)
 		.with_label(
 			SourceSpan::new(
 				arena.get(conflict.first.bound).span.file_id,
 				first_value.span,
 			)
-				.secondary_label()
-				.with_message("first bound to this value here"),
+			.secondary_label()
+			.with_message("first bound to this value here"),
 		)
 		.with_label(
 			arena
@@ -1665,7 +1765,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		let mut flat_args: SmallVec<[TypeIndex; 4]> =
 			sema.types.list(bound_trait_args).into();
 		flat_args.push(subject);
-		let range = sema.assumption_envs.requirements(frame).range();
+		let range = sema.assumption_envs.assumed(frame).range();
 		for clause in sema.clauses.traits(range) {
 			let substitution = Substitution {
 				frames: &sema.generic_frames,
