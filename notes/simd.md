@@ -1,7 +1,8 @@
 # SIMD: `v128` and lane types
 
-Status: designed 2026-12-10, not implemented. Covers Wasm's fixed-width SIMD
-(`simd128`, Wasm 2.0); relaxed SIMD is listed under "Later".
+Status: designed 2026-12-10; a prototype of the first step is implemented
+(see "Prototype"). Covers Wasm's fixed-width SIMD (`simd128`, Wasm 2.0);
+relaxed SIMD is listed under "Later".
 
 ## The idea
 
@@ -12,9 +13,12 @@ value at 128 bits: untyped bits that each instruction reads as `f32x4`,
 `i8x16`, and so on. SIMD in wx makes the same move one size up:
 
 - `v128` is a primitive, and joins `StackScalar { i32, i64, f32, f64, v128, funcref }`.
-- The lane types are primitives with `Repr = v128`, as `u32` is a primitive
+- The lane types are built-in types with `Repr = v128`, as `u32` is one
   with `Repr = i32`:
   `i8x16 u8x16 i16x8 u16x8 i32x4 u32x4 i64x2 u64x2 f32x4 f64x2`.
+  In the compiler they are `Type::Vector { lane: Primitive }`, beside
+  `Type::V128`, not `Primitive` variants: `Primitive` is what scalar
+  operators and the constant evaluator work on, which a vector is not.
 
 What follows from existing rules, with nothing new:
 
@@ -55,7 +59,7 @@ pub trait Vector: StackValue::{ Repr = v128 } + Sized {
     #[inline]
     func new(lanes: Self::Lanes) -> Self { vector_new(lanes) }
     #[inline]
-    func lanes(self: Self) -> Self::Lanes { vector_lanes(self) }
+    func extract_lanes(self: Self) -> Self::Lanes { vector_extract_lanes(self) }
     #[inline]
     func splat(lane: Self::Lane) -> Self { vector_splat(lane) }
 }
@@ -129,12 +133,12 @@ So construction is three generic intrinsics, not one per type:
 
 ```wx
 pub func vector_new<V: Vector>(lanes: V::Lanes) -> V;
-pub func vector_lanes<V: Vector>(vector: V) -> V::Lanes;
+pub func vector_extract_lanes<V: Vector>(vector: V) -> V::Lanes;
 pub func vector_splat<V: Vector>(lane: V::Lane) -> V;
 ```
 
 `vector_splat` is the `splat` instruction (`i32x4.splat` and `u32x4.splat` are
-one instruction). `vector_new` and `vector_lanes` are the only intrinsics that
+one instruction). `vector_new` and `vector_extract_lanes` are the only intrinsics that
 are not one instruction. `new` is an operation with a meaning, lane `i` is
 argument `i`; which instructions build it is the compiler's choice. Lowering
 always sees a concrete `V`, and the lane shape comes from the node's type, as
@@ -144,11 +148,11 @@ MIR keeps construction one node until codegen, since the best encoding depends
 on which lanes are constant, often known only after optimization:
 
 - The optimizer folds a construction with all-constant lanes into a `V128`
-  constant, and cancels `new(a, b, c, d).lanes()` to `(a, b, c, d)`.
+  constant, and cancels `new(a, b, c, d).extract_lanes()` to `(a, b, c, d)`.
 - Codegen encodes what is left: all lanes constant is `v128.const`; one
   runtime value in every lane is `splat`; otherwise a constant or `splat`
   base, then `replace_lane` for each lane that differs.
-- `lanes()` is one `extract_lane` per lane that is read.
+- `extract_lanes()` is one `extract_lane` per lane that is read.
 
 The constant evaluator holds a vector as one `Val::V128(u128)`, whatever its
 shape (already a comment in `tir/eval.rs`'s `Val`): the type reads the bits,
@@ -161,7 +165,12 @@ body's constants instead; measure before choosing.
 ## Memory
 
 A vector type is `Sized` with `SIZE = 16` and its lane's alignment, `ALIGN = 4`
-for `f32x4`, not 16. Wasm never traps on a misaligned access and its alignment
+for `f32x4`, not 16. `v128` itself is `Sized` with `SIZE = ALIGN = 16`, the
+scalar rule (alignment equals size): it has no lane array to match, and
+unsized would mean "cannot be in memory", which is `funcref`'s case, not its.
+A `u128` would not wrap `v128`: Wasm has no carry across lanes, so its
+arithmetic would go through lane extraction. It would be `Repr = (i64, i64)`,
+the shape of the wide-arithmetic proposal's instructions. Wasm never traps on a misaligned access and its alignment
 immediate is a hint; wx has no native ABI that requires 16, as Rust does. So
 `[f32; 4]` and `f32x4` have one layout.
 
@@ -230,7 +239,7 @@ func dot<M: Memory>(a: M::&[f32], b: M::&[f32]) -> f32 {
         if (i == va.len()) { break acc };
         (acc + va[i] * vb[i], i + 1)
     };
-    local (x, y, z, w) = acc.lanes();
+    local (x, y, z, w) = acc.extract_lanes();
     loop (sum: f32 = x + y + z + w, i: M::Size = 0) {
         if (i == ta.len()) { break sum };
         (sum + ta[i] * tb[i], i + 1)
@@ -240,9 +249,10 @@ func dot<M: Memory>(a: M::&[f32], b: M::&[f32]) -> f32 {
 
 ## Placement
 
-A `core/simd.wx` module (`pub mod simd;`), outside the prelude, so
-`use simd::…` shows the opt-in at the top of a file. The intrinsics go in
-`intrinsics.wx`, `v128` into `StackScalar`.
+A `core/simd.wx` module, its types and `Vector`/`Lane` re-exported in the
+prelude as the scalar types are: a program opts in by using a vector type,
+which is also what the extension allowlist checks, not by importing one.
+The intrinsics go in `intrinsics.wx`, `v128` into `StackScalar`.
 
 ## First step
 
@@ -270,21 +280,71 @@ Wasmtime execution tests for loads and stores in a non-default memory,
 arithmetic, `new` and `lanes`; no snapshot churn for programs without
 vectors; an example package.
 
-Settle before writing code, since changing these later breaks programs:
+Settled 2026-12-10, since changing these later breaks programs:
 
-1. Lane types are primitives with `Repr = v128`, not structs over `v128`.
-2. `ALIGN` is the lane's alignment.
-3. Comparisons wait for masks. Comparisons returning `i32x4` now and `m32x4`
-   later would be the one breaking change on this list.
-4. Lanes are reached through `new` and `lanes()`; `lane::<L>` comes with
-   bounded constant parameters.
+1. Lane types are built-in types with `Repr = v128`, not structs over
+   `v128` (a struct would take `v128`'s 16-byte alignment).
+2. `ALIGN` is the lane's alignment; `v128`'s is 16.
+3. No comparison returns an integer vector: comparisons come with the mask
+   types. Masks block on nothing; they are left out of the first step only
+   to keep it small.
+4. Lanes are reached through `new` and `extract_lanes()`;
+   `extract_lane::<L>` and `replace_lane::<L>` come with bounded constant
+   parameters. Methods take their instruction's name where there is one
+   (`splat`, `extract_lane`), signedness from the lane type; `new` has no
+   instruction to be named after. `extract_lanes()` is one extraction per lane, each
+   its own MIR node, so unused ones are dropped.
+
+## Prototype
+
+Implemented 2026-12-10, `examples/simd_dot` and
+`src/tir/lower/tests/simd.rs`:
+
+- Types: `Type::V128`, `Type::Vector { lane }`, pre-interned after
+  `CONST_CHAR`; `v128` in `StackScalar`; prelude names.
+- Layout: `MemoryValue` (`tir/layout.rs`) is what memory holds of one Wasm
+  value, `Scalar(Primitive)`, `Vector { lane }` (lane-aligned) or `V128`
+  (16-aligned), since a vector breaks the scalar rule that alignment equals
+  size. Loads and stores are `LoadAccess::V128 { align_log2 }`.
+- MIR: `ValueType::V128`; `SimdUnary`/`SimdBinary` whose ops each name one
+  instruction (`Add(Shape::F32x4)`), `Splat`, `ExtractLane { read, lane }`,
+  and one `VectorNew { shape, lanes }`. The optimizer holds them as pure
+  nodes, so unused lanes of `extract_lanes()` are dropped and equal operations
+  shared. Codegen builds `VectorNew` as one `v128.const` when every lane is
+  constant, else a constant base or a splat of lane 0, and `replace_lane`
+  for each other runtime lane.
+- Lane folds (`opt/fold.rs`), exact for every input, as the instructions
+  would compute it: a lane read of a vector built from lanes (`VectorNew`,
+  `Splat`) is the lane, kept to its low bits and extended as the read says
+  (a narrow scalar need not be canonical: `transmute` does not normalize),
+  or reinterpreted between an integer and a float lane of one width;
+  all-constant lanes are read as bytes in any shape; a runtime lane read in
+  another width stays a vector read. A vector of lanes all read in place
+  from one vector is that vector; one value in every lane is a `Splat`. Not
+  done: lane-wise arithmetic on constants, and scalarizing a lane read of
+  an operation, which costs more than it saves unless the operands fold.
+- Core: `Vector` (`Lane`, `Lanes`, `new`/`lanes`/`splat`) and `Lane`,
+  answered by core's impls; operators per the table; `abs`, `sqrt`, `min`,
+  `max` methods; `as_vectors`/`as_vectors_mut` on `Slice`.
+- Checked: all 45 other examples build byte-identically.
+
+Not yet, against the decisions above:
+
+- The compiler should answer `Vector`, as it does `StackValue`; core's
+  impls state it for now, and lowering reads the shape from the type.
+- `LANES` is left out: the checker does not support an untyped constant in
+  an impl yet. `as_vectors` computes `16 / SIZE`.
+- No `V128` constant in the optimizer or the constant evaluator: constant
+  lanes are found by codegen, and a vector `const` or global initializer is
+  not supported.
+- Masks, comparisons, shifts, the other loads, conversions.
 
 ## Later
 
 | Feature | Waits for |
 |---|---|
 | comparisons, masks, `select`, `any`/`all`, `bitmask` | the mask types |
-| `lane::<L>`, `replace_lane`, `load_lane`/`store_lane` | a range-bounded constant parameter, `const L: u8 is 0..4` (`notes/pattern-types.md`). A check of `L < 4` at instantiation would be per-expansion checking. |
+| `extract_lane::<L>`, `replace_lane::<L>`, `load_lane`/`store_lane` | constant clauses, `const L: const_int` with `where (const L >= 0, const L < Self::LANES)` (`notes/constant-clauses.md`). A check of `L < 4` at instantiation would be per-expansion checking. |
 | `shuffle`, `swizzle`, faster reductions | array constant parameters (`notes/constant-parameters.md`), for `a.shuffle::<[0, 4, 1, 5]>(b)` in lane units |
 | shifts | the methods above |
 | extending, splat, zero and lane loads | nothing; ordinary methods |
@@ -295,7 +355,7 @@ Settle before writing code, since changing these later breaks programs:
 ## Open questions
 
 - **Who answers `Vector`.** As written, core's impls state `Lane`, `Lanes`
-  and `LANES`, and the compiler trusts them in `vector_new`/`vector_lanes`,
+  and `LANES`, and the compiler trusts them in `vector_new`/`vector_extract_lanes`,
   as it trusts core's intrinsic signatures. Since the lane types are compiler
   primitives, the compiler could answer `Vector` itself, as it does
   `StackValue` and `Sized`.

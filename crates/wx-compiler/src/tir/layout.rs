@@ -167,7 +167,7 @@ pub(super) struct Layouts {
 	/// declaration order: its primitive and its byte offset from the
 	/// aggregate's start. An array field holds none: an aggregate holding
 	/// one is no `StackValue`, so it is never one value.
-	scalars: Vec<(Primitive, u64)>,
+	scalars: Vec<(MemoryValue, u64)>,
 	/// The index of every aggregate layout, found by its contents.
 	lookup: HashTable<AggregateIdx>,
 	hasher: FxBuildHasher,
@@ -179,6 +179,38 @@ pub(super) struct Layouts {
 	size_keys: FxHashMap<Size, SizeIdx>,
 }
 
+/// One Wasm value as linear memory holds it, which picks the load or the
+/// store that reads or writes it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(any(debug_assertions, test), derive(Debug))]
+pub(super) enum MemoryValue {
+	/// A primitive, as many bytes as its alignment.
+	Scalar(Primitive),
+	/// A `v128` holding `lane`s: 16 bytes aligned as one lane, so it has
+	/// the layout of its lanes' array (`[f32; 4]` for `f32x4`).
+	Vector { lane: Primitive },
+	/// A `v128` as bits: 16 bytes aligned as their size, as a primitive is.
+	V128,
+}
+
+impl MemoryValue {
+	pub(super) fn size(self) -> u32 {
+		match self {
+			Self::Scalar(primitive) => primitive.size(),
+			Self::Vector { .. } | Self::V128 => 16,
+		}
+	}
+
+	pub(super) fn align(self) -> u32 {
+		match self {
+			Self::Scalar(primitive) | Self::Vector { lane: primitive } => {
+				primitive.size()
+			}
+			Self::V128 => 16,
+		}
+	}
+}
+
 /// The form a value takes in linear memory: its layout and where its scalars
 /// are. What a field contributes to its aggregate, and what a load or a store
 /// reads its scalars' offsets from (`Layouts::scalar`).
@@ -186,10 +218,11 @@ pub(super) struct Layouts {
 pub(super) enum MemoryForm {
 	/// No bytes and no values.
 	Empty,
-	/// `count` values of `primitive`, one after another: one for a primitive
-	/// type or an address, two for a slice (its address and its length).
+	/// `count` values of `value`, one after another: one for a primitive
+	/// or a vector type or an address, two for a slice (its address and its
+	/// length).
 	Scalars {
-		primitive: Primitive,
+		value: MemoryValue,
 		count: u32,
 	},
 	Aggregate(AggregateIdx),
@@ -365,7 +398,7 @@ impl Layouts {
 	}
 
 	/// Each Wasm value's primitive and byte offset, in declaration order.
-	pub(super) fn scalars(&self, index: AggregateIdx) -> &[(Primitive, u64)] {
+	pub(super) fn scalars(&self, index: AggregateIdx) -> &[(MemoryValue, u64)] {
 		let scalars = self.aggregates[usize::from(index)].scalars;
 		rows(&self.scalars, scalars.start, scalars.len)
 	}
@@ -387,14 +420,11 @@ impl Layouts {
 		&self,
 		form: MemoryForm,
 		at: usize,
-	) -> (Primitive, u64) {
+	) -> (MemoryValue, u64) {
 		match form {
-			MemoryForm::Scalars { primitive, count } => {
+			MemoryForm::Scalars { value, count } => {
 				assert!(at < count as usize, "a scalar of the value");
-				(
-					primitive,
-					u64::try_from(at).unwrap() * u64::from(primitive.size()),
-				)
+				(value, u64::try_from(at).unwrap() * u64::from(value.size()))
 			}
 			MemoryForm::Aggregate(index) => self.scalars(index)[at],
 			MemoryForm::Empty | MemoryForm::Array(_) => {
@@ -406,9 +436,9 @@ impl Layouts {
 	pub(super) fn layout(&self, form: MemoryForm) -> Layout {
 		match form {
 			MemoryForm::Empty => Layout { size: 0, align: 1 },
-			MemoryForm::Scalars { primitive, count } => Layout {
-				size: u64::from(primitive.size()) * u64::from(count),
-				align: primitive.size(),
+			MemoryForm::Scalars { value, count } => Layout {
+				size: u64::from(value.size()) * u64::from(count),
+				align: value.align(),
 			},
 			MemoryForm::Aggregate(index) => {
 				self.aggregates[usize::from(index)].layout
@@ -448,12 +478,9 @@ impl Layouts {
 		for (&field, &base) in fields.iter().zip(&offsets) {
 			match field {
 				MemoryForm::Empty | MemoryForm::Array(_) => {}
-				MemoryForm::Scalars { primitive, count } => {
+				MemoryForm::Scalars { value, count } => {
 					scalars.extend((0..count).map(|at| {
-						(
-							primitive,
-							base + u64::from(at) * u64::from(primitive.size()),
-						)
+						(value, base + u64::from(at) * u64::from(value.size()))
 					}))
 				}
 				MemoryForm::Aggregate(index) => scalars.extend(
@@ -474,7 +501,7 @@ impl Layouts {
 		&mut self,
 		layout: Layout,
 		field_offsets: &[u64],
-		scalars: &[(Primitive, u64)],
+		scalars: &[(MemoryValue, u64)],
 	) -> AggregateIdx {
 		let hash = self.hasher.hash_one((layout, field_offsets, scalars));
 		let Self {
@@ -538,8 +565,8 @@ fn placement(
 fn contents<'a>(
 	aggregate: &AggregateLayout,
 	field_offsets: &'a [u64],
-	scalars: &'a [(Primitive, u64)],
-) -> (Layout, &'a [u64], &'a [(Primitive, u64)]) {
+	scalars: &'a [(MemoryValue, u64)],
+) -> (Layout, &'a [u64], &'a [(MemoryValue, u64)]) {
 	(
 		aggregate.layout,
 		rows(field_offsets, aggregate.fields.start, aggregate.fields.len),
@@ -573,17 +600,15 @@ impl Semantics {
 		strings: &StringInterner,
 		assumption_context: AssumptionEnvIdx,
 		ty: TypeIndex,
-	) -> Result<Option<(Layout, Box<[(Primitive, u64)]>)>, SolverError> {
+	) -> Result<Option<(Layout, Box<[(MemoryValue, u64)]>)>, SolverError> {
 		let Some(form) = self.memory_form(strings, assumption_context, ty)?
 		else {
 			return Ok(None);
 		};
 		let values = match form {
 			MemoryForm::Empty => Box::default(),
-			MemoryForm::Scalars { primitive, count } => (0..count)
-				.map(|at| {
-					(primitive, u64::from(at) * u64::from(primitive.size()))
-				})
+			MemoryForm::Scalars { value, count } => (0..count)
+				.map(|at| (value, u64::from(at) * u64::from(value.size())))
 				.collect(),
 			MemoryForm::Aggregate(index) => {
 				self.solver.layouts.scalars(index).into()
@@ -870,7 +895,17 @@ impl Semantics {
 			| Type::I64
 			| Type::F32
 			| Type::F64 => MemoryForm::Scalars {
-				primitive: Primitive::of(ty.ty()).expect("a primitive type"),
+				value: MemoryValue::Scalar(
+					Primitive::of(ty.ty()).expect("a primitive type"),
+				),
+				count: 1,
+			},
+			Type::Vector { lane } => MemoryForm::Scalars {
+				value: MemoryValue::Vector { lane },
+				count: 1,
+			},
+			Type::V128 => MemoryForm::Scalars {
+				value: MemoryValue::V128,
 				count: 1,
 			},
 			Type::Funcref | Type::TypedFuncref { .. } => return Ok(None),
@@ -921,7 +956,7 @@ impl Semantics {
 					return Ok(None);
 				};
 				MemoryForm::Scalars {
-					primitive,
+					value: MemoryValue::Scalar(primitive),
 					count: 1 + metadata_len(&self.types, metadata) as u32,
 				}
 			}
@@ -1174,7 +1209,7 @@ mod tests {
 	struct Contents {
 		layout: Layout,
 		field_offsets: Vec<u64>,
-		scalars: Vec<(Primitive, u64)>,
+		scalars: Vec<(MemoryValue, u64)>,
 	}
 
 	fn contents(case: &TestCase, index: AggregateIdx) -> Contents {
@@ -1420,7 +1455,7 @@ mod tests {
 			align: 1,
 		});
 		let byte = MemoryForm::Scalars {
-			primitive: Primitive::U8,
+			value: MemoryValue::Scalar(Primitive::U8),
 			count: 1,
 		};
 		let aligned = MemoryForm::Array(Layout { size: 0, align: 8 });
@@ -1471,7 +1506,7 @@ mod tests {
 	fn aggregate(
 		(size, align): (u64, u32),
 		field_offsets: &[u64],
-		scalars: &[(Primitive, u64)],
+		scalars: &[(MemoryValue, u64)],
 	) -> Contents {
 		Contents {
 			layout: Layout { size, align },
@@ -1537,10 +1572,10 @@ mod tests {
 				(16, 8),
 				&[10, 0, 8, 11],
 				&[
-					(Primitive::U8, 10),
-					(Primitive::U64, 0),
-					(Primitive::U16, 8),
-					(Primitive::U8, 11)
+					(MemoryValue::Scalar(Primitive::U8), 10),
+					(MemoryValue::Scalar(Primitive::U64), 0),
+					(MemoryValue::Scalar(Primitive::U16), 8),
+					(MemoryValue::Scalar(Primitive::U8), 11)
 				],
 			)
 		);
@@ -1550,10 +1585,10 @@ mod tests {
 				(24, 8),
 				&[0, 8, 16, 18],
 				&[
-					(Primitive::U8, 0),
-					(Primitive::U64, 8),
-					(Primitive::U16, 16),
-					(Primitive::U8, 18)
+					(MemoryValue::Scalar(Primitive::U8), 0),
+					(MemoryValue::Scalar(Primitive::U64), 8),
+					(MemoryValue::Scalar(Primitive::U16), 16),
+					(MemoryValue::Scalar(Primitive::U8), 18)
 				],
 			)
 		);
@@ -1563,9 +1598,9 @@ mod tests {
 				(16, 8),
 				&[10, 0, 8],
 				&[
-					(Primitive::U8, 10),
-					(Primitive::U64, 0),
-					(Primitive::U16, 8)
+					(MemoryValue::Scalar(Primitive::U8), 10),
+					(MemoryValue::Scalar(Primitive::U64), 0),
+					(MemoryValue::Scalar(Primitive::U16), 8)
 				],
 			)
 		);
@@ -1597,7 +1632,11 @@ mod tests {
 			aggregate(
 				(12, 4),
 				&[8, 0],
-				&[(Primitive::U8, 8), (Primitive::U32, 0), (Primitive::U32, 4)],
+				&[
+					(MemoryValue::Scalar(Primitive::U8), 8),
+					(MemoryValue::Scalar(Primitive::U32), 0),
+					(MemoryValue::Scalar(Primitive::U32), 4)
+				],
 			)
 		);
 		assert_eq!(
@@ -1606,10 +1645,10 @@ mod tests {
 				(16, 4),
 				&[12, 0],
 				&[
-					(Primitive::U8, 12),
-					(Primitive::U8, 8),
-					(Primitive::U32, 0),
-					(Primitive::U32, 4)
+					(MemoryValue::Scalar(Primitive::U8), 12),
+					(MemoryValue::Scalar(Primitive::U8), 8),
+					(MemoryValue::Scalar(Primitive::U32), 0),
+					(MemoryValue::Scalar(Primitive::U32), 4)
 				],
 			)
 		);
@@ -1619,9 +1658,9 @@ mod tests {
 				(24, 8),
 				&[16, 0],
 				&[
-					(Primitive::U8, 16),
-					(Primitive::U64, 0),
-					(Primitive::U64, 8)
+					(MemoryValue::Scalar(Primitive::U8), 16),
+					(MemoryValue::Scalar(Primitive::U64), 0),
+					(MemoryValue::Scalar(Primitive::U64), 8)
 				],
 			)
 		);
@@ -1631,7 +1670,10 @@ mod tests {
 			aggregate(
 				(8, 4),
 				&[4, 0],
-				&[(Primitive::U16, 4), (Primitive::U32, 0)],
+				&[
+					(MemoryValue::Scalar(Primitive::U16), 4),
+					(MemoryValue::Scalar(Primitive::U32), 0)
+				],
 			)
 		);
 		// A struct nested in itself with other arguments is no loop.
@@ -1641,10 +1683,10 @@ mod tests {
 				(4, 1),
 				&[0, 2],
 				&[
-					(Primitive::U8, 0),
-					(Primitive::U8, 1),
-					(Primitive::U8, 2),
-					(Primitive::U8, 3)
+					(MemoryValue::Scalar(Primitive::U8), 0),
+					(MemoryValue::Scalar(Primitive::U8), 1),
+					(MemoryValue::Scalar(Primitive::U8), 2),
+					(MemoryValue::Scalar(Primitive::U8), 3)
 				],
 			)
 		);
@@ -1663,7 +1705,10 @@ mod tests {
 			aggregate(
 				(8, 4),
 				&[4, 0],
-				&[(Primitive::U8, 4), (Primitive::U32, 0)],
+				&[
+					(MemoryValue::Scalar(Primitive::U8), 4),
+					(MemoryValue::Scalar(Primitive::U32), 0)
+				],
 			)
 		);
 	}
@@ -1772,7 +1817,10 @@ mod tests {
 			aggregate(
 				(12, 4),
 				&[0, 2, 8],
-				&[(Primitive::U8, 0), (Primitive::U32, 8)],
+				&[
+					(MemoryValue::Scalar(Primitive::U8), 0),
+					(MemoryValue::Scalar(Primitive::U32), 8)
+				],
 			)
 		);
 		// An array's values are its element's, once per element.
@@ -1784,7 +1832,9 @@ mod tests {
 		assert_eq!(layout, Layout { size: 6, align: 1 });
 		assert_eq!(
 			&*values,
-			(0..6).map(|at| (Primitive::U8, at)).collect::<Vec<_>>()
+			(0..6)
+				.map(|at| (MemoryValue::Scalar(Primitive::U8), at))
+				.collect::<Vec<_>>()
 		);
 		let mut layout = |ty| {
 			case.sema

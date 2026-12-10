@@ -43,6 +43,7 @@ use super::decls::{
 	MemoryIdx, TraitIdx,
 };
 use super::finiteness::FiniteType;
+use super::layout::MemoryValue;
 use super::members::{TraitImplLookup, TraitMemberSelection};
 use super::numbers::DecimalFloat;
 use super::signatures::Semantics;
@@ -2823,10 +2824,10 @@ fn write_value(
 	relocations: &mut Vec<(u32, AddressTarget)>,
 	base: u32,
 	value: &[ConstScalar],
-	places: &[(Primitive, u64)],
+	places: &[(MemoryValue, u64)],
 ) {
 	debug_assert_eq!(value.len(), places.len());
-	for (number, &(primitive, offset)) in value.iter().zip(places) {
+	for (number, &(place, offset)) in value.iter().zip(places) {
 		let at = base + u32::try_from(offset).unwrap();
 		let bits = match number.val {
 			Val::I32(bits) | Val::F32(bits) => u128::from(bits),
@@ -2840,7 +2841,7 @@ fn write_value(
 				0
 			}
 		};
-		let size = primitive.size() as usize;
+		let size = place.size() as usize;
 		bytes[at as usize..][..size]
 			.copy_from_slice(&bits.to_le_bytes()[..size]);
 	}

@@ -8,6 +8,8 @@
 //! Scalar variants identify individual supplied operations, including width
 //! and signedness; they are not type-erased arithmetic categories.
 
+use crate::mir;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Intrinsic {
 	Trap,
@@ -130,6 +132,15 @@ pub(super) enum Intrinsic {
 	GlobalGet,
 	GlobalSet,
 	Transmute,
+	/// A SIMD instruction, named in core after it (`f32x4_add`); its
+	/// signedness, where it has one, is the name's.
+	SimdUnary(mir::SimdUnaryOp),
+	SimdBinary(mir::SimdBinaryOp),
+	/// `vector_new<V>(lanes)`, `vector_extract_lanes<V>(vector)` and
+	/// `vector_splat<V>(lane)`: their shape is `V`'s lanes.
+	VectorNew,
+	VectorExtractLanes,
+	VectorSplat,
 }
 
 impl Intrinsic {
@@ -257,8 +268,54 @@ impl Intrinsic {
 			"global_get" => Self::GlobalGet,
 			"global_set" => Self::GlobalSet,
 			"transmute" => Self::Transmute,
-			_ => return None,
+			"vector_new" => Self::VectorNew,
+			"vector_extract_lanes" => Self::VectorExtractLanes,
+			"vector_splat" => Self::VectorSplat,
+			_ => return Self::simd(name),
 		})
+	}
+
+	/// A SIMD instruction's intrinsic: `v128_` and its bitwise operation,
+	/// or a shape (`f32x4_`) and its operation.
+	fn simd(name: &str) -> Option<Self> {
+		use mir::{Shape, SimdBinaryOp as B, SimdUnaryOp as U};
+		let (prefix, operation) = name.split_once('_')?;
+		if prefix == "v128" {
+			return Some(match operation {
+				"not" => Self::SimdUnary(U::Not),
+				"and" => Self::SimdBinary(B::And),
+				"or" => Self::SimdBinary(B::Or),
+				"xor" => Self::SimdBinary(B::Xor),
+				_ => return None,
+			});
+		}
+		let shape = match prefix {
+			"i8x16" => Shape::I8x16,
+			"i16x8" => Shape::I16x8,
+			"i32x4" => Shape::I32x4,
+			"i64x2" => Shape::I64x2,
+			"f32x4" => Shape::F32x4,
+			"f64x2" => Shape::F64x2,
+			_ => return None,
+		};
+		let intrinsic = match operation {
+			"neg" => Self::SimdUnary(U::Neg(shape)),
+			"abs" => Self::SimdUnary(U::Abs(shape)),
+			"sqrt" => Self::SimdUnary(U::Sqrt(shape)),
+			"add" => Self::SimdBinary(B::Add(shape)),
+			"sub" => Self::SimdBinary(B::Sub(shape)),
+			"mul" => Self::SimdBinary(B::Mul(shape)),
+			"div" => Self::SimdBinary(B::Div(shape)),
+			"min" => Self::SimdBinary(B::Min(shape)),
+			"max" => Self::SimdBinary(B::Max(shape)),
+			_ => return None,
+		};
+		let exists = match intrinsic {
+			Self::SimdUnary(op) => op.is_instruction(),
+			Self::SimdBinary(op) => op.is_instruction(),
+			_ => unreachable!("a SIMD intrinsic is an operation"),
+		};
+		exists.then_some(intrinsic)
 	}
 }
 

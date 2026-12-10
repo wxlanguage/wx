@@ -12,8 +12,9 @@ use rustc_hash::FxBuildHasher;
 
 use crate::index::index_newtype;
 use crate::mir::{
-	BinaryOp, CompareOp, ConvertOp, FunctionId, GlobalId, LoadAccess,
-	LocalIndex, MemoryId, StaticEntryId, StoreAccess, UnaryOp,
+	BinaryOp, CompareOp, ConvertOp, FunctionId, GlobalId, LaneRead, LoadAccess,
+	LocalIndex, MemoryId, Shape, SimdBinaryOp, SimdUnaryOp, StaticEntryId,
+	StoreAccess, UnaryOp,
 };
 use crate::wasm::ScalarType;
 
@@ -60,7 +61,7 @@ index_newtype!(
 );
 
 /// `len` entries of a column from `start`.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(test, derive(Debug))]
 pub struct Run {
 	start: u32,
@@ -102,6 +103,14 @@ pub enum NodeKind {
 	Binary(BinaryOp, NodeId, NodeId),
 	Compare(CompareOp, NodeId, NodeId),
 	Convert(ConvertOp, NodeId),
+	SimdUnary(SimdUnaryOp, NodeId),
+	SimdBinary(SimdBinaryOp, NodeId, NodeId),
+	Splat(Shape, NodeId),
+	ExtractLane(LaneRead, u8, NodeId),
+	/// A vector of the lanes in its run of `Function::operands`. Equal
+	/// lanes in another run make another node: a construction is not
+	/// shared.
+	VectorNew(Shape, Run),
 	DataEnd(MemoryId),
 	MemoryIndex(MemoryId),
 	StaticPointer {
@@ -379,12 +388,21 @@ impl Function {
 			| NodeKind::MemoryIndex(_)
 			| NodeKind::StaticPointer { .. }
 			| NodeKind::Result { .. } => {}
-			NodeKind::Unary(_, value) | NodeKind::Convert(_, value) => {
-				input(value)
-			}
-			NodeKind::Binary(_, lhs, rhs) | NodeKind::Compare(_, lhs, rhs) => {
+			NodeKind::Unary(_, value)
+			| NodeKind::Convert(_, value)
+			| NodeKind::SimdUnary(_, value)
+			| NodeKind::Splat(_, value)
+			| NodeKind::ExtractLane(_, _, value) => input(value),
+			NodeKind::Binary(_, lhs, rhs)
+			| NodeKind::Compare(_, lhs, rhs)
+			| NodeKind::SimdBinary(_, lhs, rhs) => {
 				input(lhs);
 				input(rhs);
+			}
+			NodeKind::VectorNew(_, lanes) => {
+				for &lane in &self.operands[lanes.range()] {
+					input(lane);
+				}
 			}
 			NodeKind::Phi { join, column } => {
 				for row in 0..self.edges(join) {

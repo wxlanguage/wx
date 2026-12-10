@@ -763,6 +763,24 @@ impl Builder {
 			SI::Convert { op, from, to } => {
 				sink.push(convert_opcode(op, from, to) as u8)
 			}
+			SI::Load(mir::LoadAccess::V128 { .. }, m) => {
+				encode_simd(simd::V128_LOAD, sink);
+				encode_memarg(
+					m.align,
+					m.offset,
+					self.memories[&m.memory].wasm_index,
+					sink,
+				);
+			}
+			SI::Store(mir::StoreAccess::V128 { .. }, m) => {
+				encode_simd(simd::V128_STORE, sink);
+				encode_memarg(
+					m.align,
+					m.offset,
+					self.memories[&m.memory].wasm_index,
+					sink,
+				);
+			}
 			SI::Load(access, m) => encode_memory_access(
 				load_opcode(access),
 				m.align,
@@ -777,6 +795,21 @@ impl Builder {
 				self.memories[&m.memory].wasm_index,
 				sink,
 			),
+			SI::V128Const(bytes) => {
+				encode_simd(simd::V128_CONST, sink);
+				sink.extend_from_slice(&bytes);
+			}
+			SI::SimdUnary(op) => encode_simd(simd::unary(op), sink),
+			SI::SimdBinary(op) => encode_simd(simd::binary(op), sink),
+			SI::Splat(shape) => encode_simd(simd::splat(shape), sink),
+			SI::ExtractLane(read, lane) => {
+				encode_simd(simd::extract_lane(read), sink);
+				sink.push(lane);
+			}
+			SI::ReplaceLane(shape, lane) => {
+				encode_simd(simd::replace_lane(shape), sink);
+				sink.push(lane);
+			}
 			SI::Block { ty } => {
 				sink.push(Opcode::Block as u8);
 				self.encode_block_type(ty, mir, sink);
@@ -1145,6 +1178,7 @@ enum Opcode {
 	// Bulk memory extension prefix (memory.copy, memory.fill, etc.).
 	// Secondary opcode is a separate LEB128 u32 immediately following.
 	BulkMemoryPrefix = 0xFC,
+	SimdPrefix = 0xFD,
 }
 
 trait Encode {
@@ -1167,6 +1201,151 @@ fn encode_memarg(
 		memory_index.encode(sink);
 	}
 	offset.encode(sink);
+}
+
+/// A SIMD instruction's opcode: the `0xFD` prefix, then its number.
+fn encode_simd(opcode: u32, sink: &mut Vec<u8>) {
+	sink.push(Opcode::SimdPrefix as u8);
+	opcode.encode(sink);
+}
+
+/// The numbers of the `0xFD`-prefixed instructions, one per MIR operation.
+mod simd {
+	use crate::mir::{LaneRead, Shape, SimdBinaryOp, SimdUnaryOp};
+
+	pub(super) const V128_LOAD: u32 = 0x00;
+	pub(super) const V128_STORE: u32 = 0x0B;
+	pub(super) const V128_CONST: u32 = 0x0C;
+
+	/// A row's entry for `shape`, in `Shape` order.
+	fn column(shape: Shape) -> usize {
+		match shape {
+			Shape::I8x16 => 0,
+			Shape::I16x8 => 1,
+			Shape::I32x4 => 2,
+			Shape::I64x2 => 3,
+			Shape::F32x4 => 4,
+			Shape::F64x2 => 5,
+		}
+	}
+
+	/// `None` where the shape has no such instruction, which lowering never
+	/// asks for (`SimdUnaryOp::is_instruction`).
+	fn of(row: [Option<u32>; 6], shape: Shape) -> u32 {
+		row[column(shape)].expect("a SIMD instruction of a shape it has")
+	}
+
+	pub(super) fn splat(shape: Shape) -> u32 {
+		0x0F + column(shape) as u32
+	}
+
+	pub(super) fn extract_lane(read: LaneRead) -> u32 {
+		match read {
+			LaneRead::I8x16S => 0x15,
+			LaneRead::I8x16U => 0x16,
+			LaneRead::I16x8S => 0x18,
+			LaneRead::I16x8U => 0x19,
+			LaneRead::I32x4 => 0x1B,
+			LaneRead::I64x2 => 0x1D,
+			LaneRead::F32x4 => 0x1F,
+			LaneRead::F64x2 => 0x21,
+		}
+	}
+
+	pub(super) fn replace_lane(shape: Shape) -> u32 {
+		of(
+			[
+				Some(0x17),
+				Some(0x1A),
+				Some(0x1C),
+				Some(0x1E),
+				Some(0x20),
+				Some(0x22),
+			],
+			shape,
+		)
+	}
+
+	pub(super) fn unary(op: SimdUnaryOp) -> u32 {
+		match op {
+			SimdUnaryOp::Not => 0x4D,
+			SimdUnaryOp::Abs(shape) => of(
+				[
+					Some(0x60),
+					Some(0x80),
+					Some(0xA0),
+					Some(0xC0),
+					Some(0xE0),
+					Some(0xEC),
+				],
+				shape,
+			),
+			SimdUnaryOp::Neg(shape) => of(
+				[
+					Some(0x61),
+					Some(0x81),
+					Some(0xA1),
+					Some(0xC1),
+					Some(0xE1),
+					Some(0xED),
+				],
+				shape,
+			),
+			SimdUnaryOp::Sqrt(shape) => {
+				of([None, None, None, None, Some(0xE3), Some(0xEF)], shape)
+			}
+		}
+	}
+
+	pub(super) fn binary(op: SimdBinaryOp) -> u32 {
+		match op {
+			SimdBinaryOp::And => 0x4E,
+			SimdBinaryOp::Or => 0x50,
+			SimdBinaryOp::Xor => 0x51,
+			SimdBinaryOp::Add(shape) => of(
+				[
+					Some(0x6E),
+					Some(0x8E),
+					Some(0xAE),
+					Some(0xCE),
+					Some(0xE4),
+					Some(0xF0),
+				],
+				shape,
+			),
+			SimdBinaryOp::Sub(shape) => of(
+				[
+					Some(0x71),
+					Some(0x91),
+					Some(0xB1),
+					Some(0xD1),
+					Some(0xE5),
+					Some(0xF1),
+				],
+				shape,
+			),
+			SimdBinaryOp::Mul(shape) => of(
+				[
+					None,
+					Some(0x95),
+					Some(0xB5),
+					Some(0xD5),
+					Some(0xE6),
+					Some(0xF2),
+				],
+				shape,
+			),
+			SimdBinaryOp::Div(shape) => {
+				of([None, None, None, None, Some(0xE7), Some(0xF3)], shape)
+			}
+			SimdBinaryOp::Min(shape) => {
+				of([None, None, None, None, Some(0xE8), Some(0xF4)], shape)
+			}
+			SimdBinaryOp::Max(shape) => {
+				of([None, None, None, None, Some(0xE9), Some(0xF5)], shape)
+			}
+		}
+	}
 }
 
 /// A memory instruction: its opcode, then its `memarg`.
@@ -1309,6 +1488,7 @@ fn load_opcode(access: mir::LoadAccess) -> Opcode {
 		L::I64 => Opcode::I64Load,
 		L::F32 => Opcode::F32Load,
 		L::F64 => Opcode::F64Load,
+		L::V128 { .. } => unreachable!("a `v128.load` has a prefixed opcode"),
 	}
 }
 
@@ -1321,6 +1501,9 @@ fn store_opcode(access: mir::StoreAccess) -> Opcode {
 		S::I64 => Opcode::I64Store,
 		S::F32 => Opcode::F32Store,
 		S::F64 => Opcode::F64Store,
+		S::V128 { .. } => {
+			unreachable!("a `v128.store` has a prefixed opcode")
+		}
 	}
 }
 
@@ -1371,6 +1554,7 @@ impl Encode for ScalarType {
 			ScalarType::I64 => 0x7E,
 			ScalarType::F32 => 0x7D,
 			ScalarType::F64 => 0x7C,
+			ScalarType::V128 => 0x7B,
 		};
 
 		sink.push(opcode);

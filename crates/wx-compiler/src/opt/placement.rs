@@ -126,7 +126,12 @@ impl<'a> Placement<'a> {
 				NodeKind::Unary(..)
 				| NodeKind::Binary(..)
 				| NodeKind::Compare(..)
-				| NodeKind::Convert(..) => continue,
+				| NodeKind::Convert(..)
+				| NodeKind::SimdUnary(..)
+				| NodeKind::SimdBinary(..)
+				| NodeKind::Splat(..)
+				| NodeKind::ExtractLane(..)
+				| NodeKind::VectorNew(..) => continue,
 				NodeKind::Int(_)
 				| NodeKind::Float(_)
 				| NodeKind::Param(_)
@@ -553,6 +558,11 @@ fn is_computation(kind: NodeKind) -> bool {
 			| NodeKind::Binary(..)
 			| NodeKind::Compare(..)
 			| NodeKind::Convert(..)
+			| NodeKind::SimdUnary(..)
+			| NodeKind::SimdBinary(..)
+			| NodeKind::Splat(..)
+			| NodeKind::ExtractLane(..)
+			| NodeKind::VectorNew(..)
 	)
 }
 

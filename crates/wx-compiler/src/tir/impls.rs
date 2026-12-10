@@ -25,7 +25,7 @@ use super::{
 	paths::{PathResolver, PathTarget},
 	resolutions::NameResolutions,
 	signatures::Semantics,
-	types::{Type, TypeIndex},
+	types::{Primitive, Type, TypeIndex},
 };
 
 /// The outer, injective part of a resolved type. Type arguments and array
@@ -45,6 +45,8 @@ pub(super) enum ImplTarget {
 	F64,
 	Funcref,
 	TypedFuncref,
+	V128,
+	Vector(Primitive),
 	Array,
 	Slice,
 	Struct(StructIdx),
@@ -94,8 +96,12 @@ impl ImplTarget {
 			(intrinsics.f32, Self::F32),
 			(intrinsics.f64, Self::F64),
 			(intrinsics.funcref, Self::Funcref),
+			(intrinsics.v128, Self::V128),
 		]
 		.into_iter()
+		.chain(Primitive::ALL.into_iter().map(|lane| {
+			(intrinsics.vectors[lane as usize], Self::Vector(lane))
+		}))
 		.find_map(|(slot, target)| (slot == Some(alias)).then_some(target))
 	}
 
@@ -113,6 +119,8 @@ impl ImplTarget {
 			Type::F64 => Self::F64,
 			Type::Funcref => Self::Funcref,
 			Type::TypedFuncref { .. } => Self::TypedFuncref,
+			Type::V128 => Self::V128,
+			Type::Vector { lane } => Self::Vector(*lane),
 			Type::Array { .. } => Self::Array,
 			Type::Slice { .. } => Self::Slice,
 			Type::Struct { struct_index, .. } => Self::Struct(*struct_index),
@@ -1042,6 +1050,8 @@ impl Semantics {
 			ImplTarget::F32 => TypeIndex::F32,
 			ImplTarget::F64 => TypeIndex::F64,
 			ImplTarget::Funcref => TypeIndex::FUNCREF,
+			ImplTarget::V128 => TypeIndex::V128,
+			ImplTarget::Vector(lane) => TypeIndex::vector(lane),
 			ImplTarget::Struct(struct_index) => {
 				let pkg_frame = self.package_frame(self.decls.package_id(
 					self.decls.structs[usize::from(struct_index)].loc,

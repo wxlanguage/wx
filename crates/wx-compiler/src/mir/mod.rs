@@ -12,7 +12,8 @@ mod signatures;
 
 pub use body::{
 	BinaryOp, Body, Case, CaseList, CompareOp, ConvertOp, ExprId, ExprKind,
-	ExprList, LabelId, LoadAccess, Operands, StoreAccess, TargetList, UnaryOp,
+	ExprList, LabelId, LaneRead, LoadAccess, Operands, Shape, SimdBinaryOp,
+	SimdUnaryOp, StoreAccess, TargetList, UnaryOp,
 };
 pub use signatures::Signatures;
 
@@ -76,6 +77,8 @@ pub enum ValueType {
 	I64,
 	F32,
 	F64,
+	/// 128 bits, which each SIMD operation reads in its own `Shape`.
+	V128,
 	Unit,
 	Never,
 	/// Several scalars as one value: the results of a signature with no
@@ -88,7 +91,10 @@ pub enum ValueType {
 impl ValueType {
 	/// One Wasm value.
 	pub fn is_scalar(self) -> bool {
-		matches!(self, Self::I32 | Self::I64 | Self::F32 | Self::F64)
+		matches!(
+			self,
+			Self::I32 | Self::I64 | Self::F32 | Self::F64 | Self::V128
+		)
 	}
 
 	pub fn is_integer(self) -> bool {

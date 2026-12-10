@@ -777,7 +777,10 @@ fn rewrite_function(
 						substituted = true;
 						constant.kind
 					}
-					SlotPlan::Dead => dead_placeholder(graph.types[node_idx]),
+					SlotPlan::Dead => {
+						let ty = graph.types[node_idx];
+						dead_placeholder(graph, ty)
+					}
 				};
 			}
 			NodeKind::Result {
@@ -811,7 +814,8 @@ fn rewrite_function(
 							constant.kind
 						}
 						SlotPlan::Dead => {
-							dead_placeholder(graph.types[node_idx])
+							let ty = graph.types[node_idx];
+							dead_placeholder(graph, ty)
 						}
 					};
 				}
@@ -857,10 +861,15 @@ fn as_constant(graph: &Function, node: NodeId) -> Option<Constant> {
 	Some(Constant { kind, ty })
 }
 
-fn dead_placeholder(ty: ScalarType) -> NodeKind {
+fn dead_placeholder(graph: &mut Function, ty: ScalarType) -> NodeKind {
 	match ty {
 		ScalarType::I32 | ScalarType::I64 => NodeKind::Int(0),
 		ScalarType::F32 | ScalarType::F64 => NodeKind::Float(0),
+		// No leaf is a vector: zero splatted.
+		ScalarType::V128 => {
+			let zero = graph.node(NodeKind::Int(0), ScalarType::I32);
+			NodeKind::Splat(crate::mir::Shape::I32x4, zero)
+		}
 	}
 }
 

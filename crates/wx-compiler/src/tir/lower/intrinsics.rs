@@ -5,7 +5,7 @@ use super::{
 	mir,
 };
 use crate::tir::intrinsics::Intrinsic;
-use crate::tir::types::Type;
+use crate::tir::types::{Primitive, Type};
 
 impl Lowerer<'_> {
 	pub(super) fn lower_intrinsic(
@@ -206,6 +206,60 @@ impl Lowerer<'_> {
 				);
 				return Ok(self.sequence(state, prefix, value));
 			}
+			Intrinsic::SimdUnary(op) => mir::ExprKind::SimdUnary {
+				op,
+				value: operand!(),
+			},
+			Intrinsic::SimdBinary(op) => mir::ExprKind::SimdBinary {
+				op,
+				lhs: operand!(),
+				rhs: operand!(),
+			},
+			// `vector_splat<V>(lane)`: `V`'s splat.
+			Intrinsic::VectorSplat => mir::ExprKind::Splat {
+				shape: shape(self.vector_lane(callee)),
+				value: operand!(),
+			},
+			// `vector_new<V>(lanes)`: its one operand is the tuple of lanes,
+			// kept in temporaries and read one by one.
+			Intrinsic::VectorNew => {
+				let shape = shape(self.vector_lane(callee));
+				let (set, lanes) = self.temporary(state, operand!());
+				prefix.push(set);
+				let lanes: Vec<_> = lanes
+					.locals()
+					.map(|local| {
+						let ty = state.locals[usize::from(local)].ty;
+						state.push(mir::ExprKind::LocalGet { local }, ty)
+					})
+					.collect();
+				debug_assert_eq!(lanes.len(), usize::from(shape.lanes()));
+				let lanes = state.list(lanes);
+				mir::ExprKind::VectorNew { shape, lanes }
+			}
+			// `vector_extract_lanes<V>(vector)`: the vector kept in a
+			// temporary, and one extraction of it per lane.
+			Intrinsic::VectorExtractLanes => {
+				let read = lane_read(self.vector_lane(callee));
+				let (set, vector) = self.temporary(state, operand!());
+				prefix.push(set);
+				let local = vector.locals().next().expect("a vector's local");
+				let lane_ty = read.shape().lane_type();
+				let lanes: Vec<_> = (0..read.shape().lanes())
+					.map(|lane| {
+						let vector = state.push(
+							mir::ExprKind::LocalGet { local },
+							mir::ValueType::V128,
+						);
+						state.push(
+							mir::ExprKind::ExtractLane { read, lane, vector },
+							lane_ty,
+						)
+					})
+					.collect();
+				let values = state.list(lanes);
+				mir::ExprKind::Values { values }
+			}
 			// `global_get<G>(g)`/`global_set<G>(g, value)`: the handle `g` is
 			// zero-sized and runs for its effects; `G` names the global, whose
 			// value is one scalar (`Meters(u32)` is its `I32`).
@@ -262,6 +316,16 @@ impl Lowerer<'_> {
 		Ok(self.sequence(state, prefix, value))
 	}
 
+	/// The lane of the vector type an instance of a vector intrinsic names
+	/// as its first type argument, `V`.
+	fn vector_lane(&self, callee: FunctionInstance) -> Primitive {
+		let vector = self.sema.types.list(callee.args)[0];
+		let Type::Vector { lane } = *self.sema.types.resolve(vector) else {
+			unreachable!("a vector intrinsic's `V: Vector` is a vector type")
+		};
+		lane
+	}
+
 	/// The memory an instance of a memory intrinsic names as its type
 	/// argument at `position`.
 	fn memory_argument(
@@ -293,5 +357,32 @@ impl Lowerer<'_> {
 			global: global_index,
 			args: type_args,
 		})
+	}
+}
+
+/// The shape an instruction reads a vector of `lane`s in.
+fn shape(lane: Primitive) -> mir::Shape {
+	match lane {
+		Primitive::U8 | Primitive::I8 => mir::Shape::I8x16,
+		Primitive::U16 | Primitive::I16 => mir::Shape::I16x8,
+		Primitive::U32 | Primitive::I32 => mir::Shape::I32x4,
+		Primitive::U64 | Primitive::I64 => mir::Shape::I64x2,
+		Primitive::F32 => mir::Shape::F32x4,
+		Primitive::F64 => mir::Shape::F64x2,
+	}
+}
+
+/// How a lane of `lane` is extracted: a narrow one extended as its
+/// signedness says, so it is held as its scalar type is.
+fn lane_read(lane: Primitive) -> mir::LaneRead {
+	match lane {
+		Primitive::U8 => mir::LaneRead::I8x16U,
+		Primitive::I8 => mir::LaneRead::I8x16S,
+		Primitive::U16 => mir::LaneRead::I16x8U,
+		Primitive::I16 => mir::LaneRead::I16x8S,
+		Primitive::U32 | Primitive::I32 => mir::LaneRead::I32x4,
+		Primitive::U64 | Primitive::I64 => mir::LaneRead::I64x2,
+		Primitive::F32 => mir::LaneRead::F32x4,
+		Primitive::F64 => mir::LaneRead::F64x2,
 	}
 }

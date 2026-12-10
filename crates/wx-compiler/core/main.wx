@@ -30,6 +30,14 @@ pub mod fmt;
 
 /// Iteration.
 pub mod iter;
+
+/// Wasm's 128-bit SIMD: `v128` and the vector types, in the prelude as the
+/// scalar types are. A program opts in by using one, not by importing it.
+pub mod simd;
+pub use simd::{
+    Lane, Vector, f32x4, f64x2, i16x8, i32x4, i64x2, i8x16, u16x8, u32x4,
+    u64x2, u8x16, v128,
+};
 pub use iter::{DoubleEndedIterator, Iterator};
 
 pub type i8;
@@ -480,6 +488,50 @@ pub trait Slice {
                 (count, len),
             ),
             self.subslice(chunked, self.len() - chunked),
+        )
+    }
+
+    /// `self` read as vectors of its values, and the values left over at
+    /// its end, fewer than a vector's lanes. A vector is laid out as its
+    /// lanes' array, so this is `self` in place, wherever it starts.
+    #[inline]
+    func as_vectors<
+        Self: Slice::{ Value: Lane + Sized::{ const SIZE: M::Size } },
+        M: Memory,
+    >(self: M::&Self) -> (
+        M::&[Self::Value::Vector],
+        M::&[Self::Value],
+    ) {
+        local lanes: M::Size = 16 / <Self::Value as Sized>::SIZE;
+        local count = self.len() / lanes;
+        local vectorized = count * lanes;
+        (
+            from_flat_parts::<P = M::&[Self::Value::Vector]>(
+                address(self),
+                count,
+            ),
+            self.subslice(vectorized, self.len() - vectorized),
+        )
+    }
+
+    /// The exclusive `as_vectors`.
+    #[inline]
+    func as_vectors_mut<
+        Self: Slice::{ Value: Lane + Sized::{ const SIZE: M::Size } },
+        M: Memory,
+    >(self: M::*Self) -> (
+        M::*[Self::Value::Vector],
+        M::*[Self::Value],
+    ) {
+        local lanes: M::Size = 16 / <Self::Value as Sized>::SIZE;
+        local count = self.len() / lanes;
+        local vectorized = count * lanes;
+        (
+            from_flat_parts::<P = M::*[Self::Value::Vector]>(
+                address(self),
+                count,
+            ),
+            self.subslice_mut(vectorized, self.len() - vectorized),
         )
     }
 
@@ -2089,7 +2141,7 @@ pub trait Sized {
 }
 
 /// The types of a single Wasm value.
-pub typeset StackScalar { i32, i64, f32, f64, funcref }
+pub typeset StackScalar { i32, i64, f32, f64, v128, funcref }
 
 pub trait Global: StackValue + Sized {
     type Value: StackValue::{ Repr: StackScalar };

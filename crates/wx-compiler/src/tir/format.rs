@@ -330,6 +330,12 @@ impl<'a> TypeFormatter<'a> {
 			Type::F32 => f.push_str("f32"),
 			Type::F64 => f.push_str("f64"),
 			Type::Funcref => f.push_str("funcref"),
+			Type::V128 => f.push_str("v128"),
+			Type::Vector { lane } => {
+				f.push_str(lane.name());
+				f.push('x');
+				f.push_str(&lane.lanes().to_string());
+			}
 			Type::Tuple { elements } => {
 				f.push('(');
 				self.write_list(f, limit, self.sema.types.list(*elements));

@@ -526,6 +526,8 @@ impl Semantics {
 			| Type::F32
 			| Type::F64
 			| Type::Funcref
+			| Type::V128
+			| Type::Vector { .. }
 			| Type::TypedFuncref { .. }
 			| Type::Function { .. }
 			| Type::Pointer { .. }

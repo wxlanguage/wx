@@ -299,6 +299,7 @@ fn is_stack_scalar(ty: TypeIndex) -> bool {
 			| TypeIndex::I64
 			| TypeIndex::F32
 			| TypeIndex::F64
+			| TypeIndex::V128
 			| TypeIndex::FUNCREF
 	)
 }
@@ -1978,6 +1979,8 @@ impl Semantics {
 			| Type::F32
 			| Type::F64
 			| Type::Funcref
+			| Type::V128
+			| Type::Vector { .. }
 			| Type::GenericParam { .. }
 			| Type::Value { .. } => return Ok(ty),
 		};
@@ -2553,7 +2556,8 @@ impl Semantics {
 			| Type::U32
 			| Type::I32 => TypeIndex::I32,
 			Type::U64 | Type::I64 => TypeIndex::I64,
-			Type::F32 | Type::F64 | Type::Funcref => ty.ty(),
+			Type::F32 | Type::F64 | Type::Funcref | Type::V128 => ty.ty(),
+			Type::Vector { .. } => TypeIndex::V128,
 			Type::TypedFuncref { .. } => TypeIndex::FUNCREF,
 			// A slice or an array is never a value: only a pointer holds one.
 			Type::Slice { .. } | Type::Array { .. } => return Ok(false),
@@ -2752,6 +2756,8 @@ impl Semantics {
 			| Type::I64
 			| Type::F32
 			| Type::F64
+			| Type::V128
+			| Type::Vector { .. }
 			| Type::Enum { .. }
 			| Type::Pointer { .. } => Ok(true),
 			Type::Funcref | Type::TypedFuncref { .. } | Type::Slice { .. } => {

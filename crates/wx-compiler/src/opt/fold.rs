@@ -10,8 +10,10 @@
 //! - Floating-point folds respect `-0.0` and Wasm `min`/`max`/`nearest` rules
 //!   and avoid fabricating or altering NaN payloads.
 
+use smallvec::SmallVec;
+
 use super::{Function, NodeId, NodeKind};
-use crate::mir::{BinaryOp, CompareOp, ConvertOp, UnaryOp};
+use crate::mir::{BinaryOp, CompareOp, ConvertOp, LaneRead, Shape, UnaryOp};
 use crate::wasm::ScalarType;
 
 impl Function {
@@ -241,6 +243,151 @@ impl Function {
 		Some(self.node(NodeKind::Int(folded), ty))
 	}
 
+	/// Build and simplify a lane read. A vector built from lanes
+	/// (`VectorNew`, `Splat`) is read without building it, exactly as the
+	/// instructions would: a lane keeps its low bits and is extended as the
+	/// read says, whatever the value put in (a narrow scalar need not be
+	/// canonical: `transmute` does not normalize). Constant lanes are read
+	/// as bytes, in any shape; a runtime lane only in its own width.
+	pub(super) fn fold_extract_lane(
+		&mut self,
+		read: LaneRead,
+		lane: u8,
+		vector: NodeId,
+		ty: ScalarType,
+	) -> NodeId {
+		let vector = self.resolve(vector);
+		if let Some((shape, lanes)) = self.built_lanes(vector) {
+			if let Some(bytes) = self.constant_bytes(shape, &lanes) {
+				return self.node(read_constant(read, lane, &bytes), ty);
+			}
+			// A read of another width spans parts of several lanes.
+			if read.shape().lane_size() == shape.lane_size() {
+				let source = lanes[usize::from(lane)];
+				return self.reread(shape, source, read, ty);
+			}
+		}
+		self.node(NodeKind::ExtractLane(read, lane, vector), ty)
+	}
+
+	/// Build and simplify a vector of `lanes`: the vector they were all read
+	/// from, in place and in its shape, is that vector; one value in every
+	/// lane is its splat.
+	pub(super) fn fold_vector_new(
+		&mut self,
+		shape: Shape,
+		lanes: &[NodeId],
+		ty: ScalarType,
+	) -> NodeId {
+		let lanes: SmallVec<[NodeId; 16]> =
+			lanes.iter().map(|&lane| self.resolve(lane)).collect();
+		if let NodeKind::ExtractLane(_, 0, source) = self.kind(lanes[0]) {
+			let source = self.resolve(source);
+			let in_place = lanes.iter().enumerate().all(|(at, &lane)| {
+				matches!(
+					self.kind(lane),
+					NodeKind::ExtractLane(read, index, vector)
+						if read.shape() == shape
+							&& usize::from(index) == at
+							&& self.resolve(vector) == source
+				)
+			});
+			if in_place {
+				return source;
+			}
+		}
+		if lanes.iter().all(|&lane| lane == lanes[0]) {
+			return self.node(NodeKind::Splat(shape, lanes[0]), ty);
+		}
+		let run = self.push_operands(&lanes);
+		self.node(NodeKind::VectorNew(shape, run), ty)
+	}
+
+	/// The shape and the lanes `vector` was built from, if it was.
+	fn built_lanes(
+		&self,
+		vector: NodeId,
+	) -> Option<(Shape, SmallVec<[NodeId; 16]>)> {
+		match self.kind(vector) {
+			NodeKind::VectorNew(shape, lanes) => Some((
+				shape,
+				self.operands[lanes.range()]
+					.iter()
+					.map(|&lane| self.resolve(lane))
+					.collect(),
+			)),
+			NodeKind::Splat(shape, value) => Some((
+				shape,
+				std::iter::repeat_n(
+					self.resolve(value),
+					usize::from(shape.lanes()),
+				)
+				.collect(),
+			)),
+			_ => None,
+		}
+	}
+
+	/// The 16 bytes of a vector of `shape` built from `lanes`, if every lane
+	/// is a constant: each lane's low bytes, lane 0 first.
+	fn constant_bytes(
+		&self,
+		shape: Shape,
+		lanes: &[NodeId],
+	) -> Option<[u8; 16]> {
+		let width = usize::from(shape.lane_size());
+		let mut bytes = [0; 16];
+		for (at, &lane) in lanes.iter().enumerate() {
+			// An `I32` is sign-extended and an `F32` zero-extended into
+			// their 64 bits; either way its low bytes are its own.
+			let bits = match self.kind(lane) {
+				NodeKind::Int(value) => value as u64,
+				NodeKind::Float(bits) => bits,
+				_ => return None,
+			};
+			bytes[at * width..][..width]
+				.copy_from_slice(&bits.to_le_bytes()[..width]);
+		}
+		Some(bytes)
+	}
+
+	/// `source`, lane value of a vector of `shape`, as `read` reads it back
+	/// at the lane's own width: a narrow lane extended as the read says, a
+	/// lane of the other type of its width reinterpreted.
+	fn reread(
+		&mut self,
+		shape: Shape,
+		source: NodeId,
+		read: LaneRead,
+		ty: ScalarType,
+	) -> NodeId {
+		debug_assert_eq!(read.shape().lane_size(), shape.lane_size());
+		let i32 = ScalarType::I32;
+		let mask = |graph: &mut Self, mask| {
+			let mask = graph.node(NodeKind::Int(mask), i32);
+			graph.fold_binary(BinaryOp::And, source, mask, i32)
+		};
+		let sign_extend = |graph: &mut Self, shift| {
+			let shift = graph.node(NodeKind::Int(shift), i32);
+			let high = graph.fold_binary(BinaryOp::Shl, source, shift, i32);
+			graph.fold_binary(BinaryOp::ShrS, high, shift, i32)
+		};
+		match (shape, read) {
+			(Shape::I8x16, LaneRead::I8x16U) => mask(self, 0xFF),
+			(Shape::I16x8, LaneRead::I16x8U) => mask(self, 0xFFFF),
+			(Shape::I8x16, LaneRead::I8x16S) => sign_extend(self, 24),
+			(Shape::I16x8, LaneRead::I16x8S) => sign_extend(self, 16),
+			_ if read.shape() == shape => source,
+			(Shape::I32x4, LaneRead::F32x4)
+			| (Shape::F32x4, LaneRead::I32x4)
+			| (Shape::I64x2, LaneRead::F64x2)
+			| (Shape::F64x2, LaneRead::I64x2) => {
+				self.fold_convert(ConvertOp::Reinterpret, source, ty)
+			}
+			_ => unreachable!("lanes of one width are one of these pairs"),
+		}
+	}
+
 	/// Whether `node` is statically guaranteed to produce `0` or `1` (`I32`).
 	pub(super) fn is_bool(&self, node: NodeId) -> bool {
 		let node = self.resolve(node);
@@ -346,6 +493,25 @@ impl Function {
 			_ => {}
 		}
 		None
+	}
+}
+
+/// Lane `lane` of the vector `bytes`, as `read` reads it: an `I32` lane
+/// sign-extended into the node's `i64`, a narrow one extended as the read
+/// says, a float lane as its bits.
+fn read_constant(read: LaneRead, lane: u8, bytes: &[u8; 16]) -> NodeKind {
+	let width = usize::from(read.shape().lane_size());
+	let mut raw = [0; 8];
+	raw[..width].copy_from_slice(&bytes[usize::from(lane) * width..][..width]);
+	let raw = u64::from_le_bytes(raw);
+	match read {
+		LaneRead::I8x16S => NodeKind::Int(i64::from(raw as u8 as i8)),
+		LaneRead::I16x8S => NodeKind::Int(i64::from(raw as u16 as i16)),
+		LaneRead::I32x4 => NodeKind::Int(i64::from(raw as u32 as i32)),
+		LaneRead::I8x16U | LaneRead::I16x8U | LaneRead::I64x2 => {
+			NodeKind::Int(raw as i64)
+		}
+		LaneRead::F32x4 | LaneRead::F64x2 => NodeKind::Float(raw),
 	}
 }
 
@@ -840,7 +1006,7 @@ mod tests {
 	use super::super::{Effect, NodeKind, RegionKind, build};
 	use crate::ast::StringInterner;
 	use crate::backend;
-	use crate::mir::{CompareOp, MIR};
+	use crate::mir::{CompareOp, MIR, Shape};
 	use crate::opt::inline::Policy;
 	use crate::testing::DiagnosticView;
 	use crate::vfs;
@@ -1160,5 +1326,154 @@ mod tests {
 			.get_typed_func::<i32, i32>(&mut store, "folded_switch")
 			.unwrap();
 		assert_eq!(fs.call(&mut store, 5).unwrap(), 7);
+	}
+
+	/// The vector operations `graph` still computes.
+	fn vector_nodes(graph: &super::super::Function) -> Vec<NodeKind> {
+		let uses = crate::opt::Uses::collect(graph);
+		uses.used_nodes()
+			.iter()
+			.map(|&node| graph.kind(node))
+			.filter(|kind| {
+				matches!(
+					kind,
+					NodeKind::SimdUnary(..)
+						| NodeKind::SimdBinary(..)
+						| NodeKind::Splat(..)
+						| NodeKind::ExtractLane(..)
+						| NodeKind::VectorNew(..)
+				)
+			})
+			.collect()
+	}
+
+	/// Lanes read from a vector built from lanes are those lanes, as the
+	/// instructions would give them back: a narrow lane keeps its low bits,
+	/// extended as the read says, however it was put in; a lane of the same
+	/// width in another type is reinterpreted; constant lanes are read as
+	/// bytes in any shape. The module needs no SIMD at all.
+	#[test]
+	fn lane_reads_of_a_built_vector_are_its_lanes() {
+		let source = r#"
+			func constant() -> (i32, i32, i32, i32) {
+				i32x4::new(1, -2, 3, -4).extract_lanes()
+			}
+			func runtime(a: f32, b: f32) -> (f32, f32, f32, f32) {
+				f32x4::new(a, b, b, a).extract_lanes()
+			}
+			// `transmute` leaves a `u8` as it is: 300 is put in, 44 is in
+			// the lane.
+			func narrow(x: i32) -> (u8, i8) {
+				local byte = transmute::<From = i32, Into = u8>(x);
+				local (u, ..) = u8x16::splat(byte).extract_lanes();
+				local signed: i8x16 = transmute(u8x16::splat(byte));
+				local (i, ..) = signed.extract_lanes();
+				(u, i)
+			}
+			func bits(a: f32) -> (i32, u8) {
+				local (x, ..) =
+					transmute::<Into = i32x4>(f32x4::new(a, 1.0, 2.0, 3.0))
+						.extract_lanes();
+				local (_, b, ..) =
+					transmute::<Into = u8x16>(u32x4::new(0x04030201, 0, 0, 0))
+						.extract_lanes();
+				(x, b)
+			}
+			export {
+				constant as "constant",
+				runtime as "runtime",
+				narrow as "narrow",
+				bits as "bits",
+			}
+		"#;
+		let (mut mir, strings) = lower_source(source);
+		let bytes = backend::emit(&mut mir, &strings, Some(Policy::DEFAULT))
+			.expect("emits")
+			.encode();
+		let mut config = wasmtime::Config::new();
+		config.wasm_relaxed_simd(false).wasm_simd(false);
+		let engine = wasmtime::Engine::new(&config).unwrap();
+		let module = wasmtime::Module::new(&engine, &bytes)
+			.expect("every lane read folds to scalar code");
+		let mut store = wasmtime::Store::new(&engine, ());
+		let instance =
+			wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
+
+		let constant = instance
+			.get_typed_func::<(), (i32, i32, i32, i32)>(&mut store, "constant")
+			.unwrap();
+		assert_eq!(constant.call(&mut store, ()).unwrap(), (1, -2, 3, -4));
+		let runtime = instance
+			.get_typed_func::<(f32, f32), (f32, f32, f32, f32)>(
+				&mut store, "runtime",
+			)
+			.unwrap();
+		assert_eq!(
+			runtime.call(&mut store, (1.5, -0.0)).unwrap(),
+			(1.5, -0.0, -0.0, 1.5)
+		);
+		let narrow = instance
+			.get_typed_func::<i32, (u32, i32)>(&mut store, "narrow")
+			.unwrap();
+		assert_eq!(narrow.call(&mut store, 300).unwrap(), (44, 44));
+		assert_eq!(narrow.call(&mut store, 200).unwrap(), (200, -56));
+		assert_eq!(narrow.call(&mut store, -1).unwrap(), (255, -1));
+		let bits = instance
+			.get_typed_func::<f32, (i32, u32)>(&mut store, "bits")
+			.unwrap();
+		assert_eq!(
+			bits.call(&mut store, -2.5).unwrap(),
+			((-2.5f32).to_bits() as i32, 2)
+		);
+	}
+
+	/// A vector whose lanes are all read from one vector, each in its own
+	/// place and shape, is that vector; one value in every lane is a splat.
+	#[test]
+	fn a_vector_of_its_own_lanes_is_itself_and_of_one_value_a_splat() {
+		let source = r#"
+			#[memory_limits{ min_pages: 1 }]
+			memory heap: u32;
+			func copy(vectors: heap::*[f32x4]) {
+				local (a, b, c, d) = vectors[0].extract_lanes();
+				vectors[1] = f32x4::new(a, b, c, d);
+			}
+			func fill(vectors: heap::*[f32x4], x: f32) {
+				vectors[0] = f32x4::new(x, x, x, x);
+			}
+			export { copy as "copy", fill as "fill" }
+		"#;
+		assert_eq!(vector_nodes(&graph_of(source, "copy")), []);
+		let fill = vector_nodes(&graph_of(source, "fill"));
+		assert!(
+			matches!(fill[..], [NodeKind::Splat(Shape::F32x4, _)]),
+			"{fill:?}"
+		);
+	}
+
+	/// A runtime lane read in another width mixes lanes: it stays a vector
+	/// read, and still reads the right bytes.
+	#[test]
+	fn a_read_of_another_width_from_runtime_lanes_stays_a_vector() {
+		let source = r#"
+			func byte(a: u32) -> u8 {
+				local (_, b, ..) =
+					transmute::<Into = u8x16>(u32x4::new(a, 0, 0, 0)).extract_lanes();
+				b
+			}
+			export { byte as "byte" }
+		"#;
+		let reads = vector_nodes(&graph_of(source, "byte"));
+		assert!(
+			reads
+				.iter()
+				.any(|kind| matches!(kind, NodeKind::ExtractLane(..))),
+			"{reads:?}"
+		);
+		let (_, mut store, instance) = emit_and_instantiate(source);
+		let byte = instance
+			.get_typed_func::<u32, u32>(&mut store, "byte")
+			.unwrap();
+		assert_eq!(byte.call(&mut store, 0x0403_0201).unwrap(), 2);
 	}
 }

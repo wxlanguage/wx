@@ -28,7 +28,7 @@ use crate::tir::clauses::AssumptionEnvIdx;
 use crate::tir::decls::FieldIdx;
 use crate::tir::decls::FunctionIdx;
 use crate::tir::layout::{
-	MemoryForm, Size, SizeIdx, UnsizedField, UnsizedLayout,
+	MemoryForm, MemoryValue, Size, SizeIdx, UnsizedField, UnsizedLayout,
 };
 use crate::tir::types::Primitive;
 use crate::tir::types::{GenericArgs, Type, TypeIndex};
@@ -843,7 +843,10 @@ impl Lowerer<'_> {
 		let read = self.load(state, address, address_read, place_value);
 		let result = match operation {
 			Operation::Primitive(op) => {
-				let MemoryForm::Scalars { primitive, .. } = place_value.form
+				let MemoryForm::Scalars {
+					value: MemoryValue::Scalar(primitive),
+					..
+				} = place_value.form
 				else {
 					unreachable!("a primitive operator's place is a primitive")
 				};
@@ -886,9 +889,17 @@ impl Lowerer<'_> {
 	}
 }
 
-/// How a load reads a scalar laid out as `primitive`: a narrow one extended
-/// as its signedness says.
-fn load_access(primitive: Primitive) -> mir::LoadAccess {
+/// How a load reads a scalar laid out as `value`: a narrow one extended
+/// as its signedness says, a vector as aligned as its lane.
+fn load_access(value: MemoryValue) -> mir::LoadAccess {
+	let primitive = match value {
+		MemoryValue::Scalar(primitive) => primitive,
+		MemoryValue::Vector { .. } | MemoryValue::V128 => {
+			return mir::LoadAccess::V128 {
+				align_log2: value.align().trailing_zeros() as u8,
+			};
+		}
+	};
 	match primitive {
 		Primitive::U8 => mir::LoadAccess::I8U,
 		Primitive::I8 => mir::LoadAccess::I8S,
@@ -901,8 +912,16 @@ fn load_access(primitive: Primitive) -> mir::LoadAccess {
 	}
 }
 
-/// How a store writes a scalar laid out as `primitive`.
-fn store_access(primitive: Primitive) -> mir::StoreAccess {
+/// How a store writes a scalar laid out as `value`.
+fn store_access(value: MemoryValue) -> mir::StoreAccess {
+	let primitive = match value {
+		MemoryValue::Scalar(primitive) => primitive,
+		MemoryValue::Vector { .. } | MemoryValue::V128 => {
+			return mir::StoreAccess::V128 {
+				align_log2: value.align().trailing_zeros() as u8,
+			};
+		}
+	};
 	match primitive {
 		Primitive::U8 | Primitive::I8 => mir::StoreAccess::I8,
 		Primitive::U16 | Primitive::I16 => mir::StoreAccess::I16,

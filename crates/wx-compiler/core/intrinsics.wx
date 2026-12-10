@@ -1,3 +1,7 @@
+use core::simd::{
+    f32x4, f64x2, i16x8, i32x4, i64x2, i8x16, v128, Vector,
+};
+
 /// Aborts execution by trapping: normal control flow never continues past a
 /// call to `trap`, so it has the bottom type `!`. \
 /// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Control_flow/unreachable
@@ -609,3 +613,221 @@ pub func global_set<G: GlobalMut>(g: G, value: G::Value);
 pub func transmute<From: StackValue, Into: StackValue::{ Repr = From::Repr }>(
     value: From,
 ) -> Into;
+
+/// Clears every bit of `a` not set in `b`, whatever the lanes. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/and
+#[intrinsic]
+pub func v128_and<V: StackValue::{ Repr = v128 }>(a: V, b: V) -> V;
+
+/// Sets every bit set in `a` or `b`, whatever the lanes. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/or
+#[intrinsic]
+pub func v128_or<V: StackValue::{ Repr = v128 }>(a: V, b: V) -> V;
+
+/// Sets every bit set in exactly one of `a` and `b`, whatever the lanes. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/xor
+#[intrinsic]
+pub func v128_xor<V: StackValue::{ Repr = v128 }>(a: V, b: V) -> V;
+
+/// Flips every bit of `v`, whatever the lanes. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/not
+#[intrinsic]
+pub func v128_not<V: StackValue::{ Repr = v128 }>(v: V) -> V;
+
+/// The vector whose lane `i` is `lanes`' element `i`. Built as a constant,
+/// a splat, or lanes replaced in a base, whichever the lanes allow.
+#[intrinsic]
+pub func vector_new<V: Vector>(lanes: V::Lanes) -> V;
+
+/// The lanes of `vector`, lane 0 first: one `extract_lane` each.
+#[intrinsic]
+pub func vector_extract_lanes<V: Vector>(vector: V) -> V::Lanes;
+
+/// `lane` in every lane of a vector: its shape's `splat`.
+#[intrinsic]
+pub func vector_splat<V: Vector>(lane: V::Lane) -> V;
+
+/// Adds each lane of `a` and `b`, wrapping. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/add
+#[intrinsic]
+pub func i8x16_add(a: i8x16, b: i8x16) -> i8x16;
+
+/// Subtracts each lane of `b` from `a`'s, wrapping. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/sub
+#[intrinsic]
+pub func i8x16_sub(a: i8x16, b: i8x16) -> i8x16;
+
+/// Negates each lane of `v`, wrapping. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/neg
+#[intrinsic]
+pub func i8x16_neg(v: i8x16) -> i8x16;
+
+/// Each lane's absolute value, wrapping. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/abs
+#[intrinsic]
+pub func i8x16_abs(v: i8x16) -> i8x16;
+
+/// Adds each lane of `a` and `b`, wrapping. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/add
+#[intrinsic]
+pub func i16x8_add(a: i16x8, b: i16x8) -> i16x8;
+
+/// Subtracts each lane of `b` from `a`'s, wrapping. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/sub
+#[intrinsic]
+pub func i16x8_sub(a: i16x8, b: i16x8) -> i16x8;
+
+/// Multiplies each lane of `a` and `b`, wrapping. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/mul
+#[intrinsic]
+pub func i16x8_mul(a: i16x8, b: i16x8) -> i16x8;
+
+/// Negates each lane of `v`, wrapping. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/neg
+#[intrinsic]
+pub func i16x8_neg(v: i16x8) -> i16x8;
+
+/// Each lane's absolute value, wrapping. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/abs
+#[intrinsic]
+pub func i16x8_abs(v: i16x8) -> i16x8;
+
+/// Adds each lane of `a` and `b`, wrapping. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/add
+#[intrinsic]
+pub func i32x4_add(a: i32x4, b: i32x4) -> i32x4;
+
+/// Subtracts each lane of `b` from `a`'s, wrapping. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/sub
+#[intrinsic]
+pub func i32x4_sub(a: i32x4, b: i32x4) -> i32x4;
+
+/// Multiplies each lane of `a` and `b`, wrapping. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/mul
+#[intrinsic]
+pub func i32x4_mul(a: i32x4, b: i32x4) -> i32x4;
+
+/// Negates each lane of `v`, wrapping. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/neg
+#[intrinsic]
+pub func i32x4_neg(v: i32x4) -> i32x4;
+
+/// Each lane's absolute value, wrapping. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/abs
+#[intrinsic]
+pub func i32x4_abs(v: i32x4) -> i32x4;
+
+/// Adds each lane of `a` and `b`, wrapping. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/add
+#[intrinsic]
+pub func i64x2_add(a: i64x2, b: i64x2) -> i64x2;
+
+/// Subtracts each lane of `b` from `a`'s, wrapping. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/sub
+#[intrinsic]
+pub func i64x2_sub(a: i64x2, b: i64x2) -> i64x2;
+
+/// Multiplies each lane of `a` and `b`, wrapping. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/mul
+#[intrinsic]
+pub func i64x2_mul(a: i64x2, b: i64x2) -> i64x2;
+
+/// Negates each lane of `v`, wrapping. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/neg
+#[intrinsic]
+pub func i64x2_neg(v: i64x2) -> i64x2;
+
+/// Each lane's absolute value, wrapping. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/abs
+#[intrinsic]
+pub func i64x2_abs(v: i64x2) -> i64x2;
+
+/// Adds each lane of `a` and `b`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/add
+#[intrinsic]
+pub func f32x4_add(a: f32x4, b: f32x4) -> f32x4;
+
+/// Subtracts each lane of `b` from `a`'s. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/sub
+#[intrinsic]
+pub func f32x4_sub(a: f32x4, b: f32x4) -> f32x4;
+
+/// Multiplies each lane of `a` and `b`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/mul
+#[intrinsic]
+pub func f32x4_mul(a: f32x4, b: f32x4) -> f32x4;
+
+/// Divides each lane of `a` by `b`'s. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/div
+#[intrinsic]
+pub func f32x4_div(a: f32x4, b: f32x4) -> f32x4;
+
+/// Negates each lane of `v`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/neg
+#[intrinsic]
+pub func f32x4_neg(v: f32x4) -> f32x4;
+
+/// Each lane's absolute value. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/abs
+#[intrinsic]
+pub func f32x4_abs(v: f32x4) -> f32x4;
+
+/// Each lane's square root. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/sqrt
+#[intrinsic]
+pub func f32x4_sqrt(v: f32x4) -> f32x4;
+
+/// Each lane's smaller of `a` and `b`, as `f32_min` takes it. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/min
+#[intrinsic]
+pub func f32x4_min(a: f32x4, b: f32x4) -> f32x4;
+
+/// Each lane's larger of `a` and `b`, as `f32_max` takes it. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/max
+#[intrinsic]
+pub func f32x4_max(a: f32x4, b: f32x4) -> f32x4;
+
+/// Adds each lane of `a` and `b`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/add
+#[intrinsic]
+pub func f64x2_add(a: f64x2, b: f64x2) -> f64x2;
+
+/// Subtracts each lane of `b` from `a`'s. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/sub
+#[intrinsic]
+pub func f64x2_sub(a: f64x2, b: f64x2) -> f64x2;
+
+/// Multiplies each lane of `a` and `b`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/mul
+#[intrinsic]
+pub func f64x2_mul(a: f64x2, b: f64x2) -> f64x2;
+
+/// Divides each lane of `a` by `b`'s. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/div
+#[intrinsic]
+pub func f64x2_div(a: f64x2, b: f64x2) -> f64x2;
+
+/// Negates each lane of `v`. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/neg
+#[intrinsic]
+pub func f64x2_neg(v: f64x2) -> f64x2;
+
+/// Each lane's absolute value. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/abs
+#[intrinsic]
+pub func f64x2_abs(v: f64x2) -> f64x2;
+
+/// Each lane's square root. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/sqrt
+#[intrinsic]
+pub func f64x2_sqrt(v: f64x2) -> f64x2;
+
+/// Each lane's smaller of `a` and `b`, as `f64_min` takes it. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/min
+#[intrinsic]
+pub func f64x2_min(a: f64x2, b: f64x2) -> f64x2;
+
+/// Each lane's larger of `a` and `b`, as `f64_max` takes it. \
+/// https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/Vector/max
+#[intrinsic]
+pub func f64x2_max(a: f64x2, b: f64x2) -> f64x2;

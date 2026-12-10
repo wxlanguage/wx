@@ -2625,6 +2625,7 @@ fn completion_of_a_use_path_starts_in_its_scope_and_the_prelude() {
 		"package",
 		"ptr",
 		"shapes",
+		"simd",
 		"string",
 	];
 	for source in [
@@ -2649,6 +2650,7 @@ fn completion_of_a_use_path_starts_in_its_scope_and_the_prelude() {
 			"mod",
 			"package",
 			"ptr",
+			"simd",
 			"string",
 			"super"
 		]
@@ -2666,6 +2668,7 @@ fn completion_of_a_use_path_starts_in_its_scope_and_the_prelude() {
 			"mod",
 			"package",
 			"ptr",
+			"simd",
 			"string",
 			"super"
 		]

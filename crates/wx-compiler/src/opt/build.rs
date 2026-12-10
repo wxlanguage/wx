@@ -4,6 +4,8 @@
 //! construct writes, known before the construct is built, so every edge
 //! gives a row of fixed width and nothing is pruned afterwards.
 
+use smallvec::SmallVec;
+
 use super::fold::invert_compare;
 use super::{
 	Case, Column, Effect, Function, JoinId, NodeId, NodeKind, Region, RegionId,
@@ -44,10 +46,18 @@ pub fn build(mir: &MIR, id: FunctionId) -> Function {
 		let ty = scalar(local.ty);
 		let kind = if index < params {
 			NodeKind::Param(index as u32)
-		} else if ty.is_float() {
-			NodeKind::Float(0)
 		} else {
-			NodeKind::Int(0)
+			match ty {
+				ScalarType::I32 | ScalarType::I64 => NodeKind::Int(0),
+				ScalarType::F32 | ScalarType::F64 => NodeKind::Float(0),
+				// No leaf is a vector: zero splatted.
+				ScalarType::V128 => {
+					let zero = builder
+						.function
+						.node(NodeKind::Int(0), ScalarType::I32);
+					NodeKind::Splat(crate::mir::Shape::I32x4, zero)
+				}
+			}
 		};
 		let node = builder.function.node(kind, ty);
 		builder.bindings.push(node);
@@ -301,6 +311,57 @@ impl Builder<'_> {
 					let node = self.function.fold_compare(op, lhs, rhs);
 					self.push_refined(node);
 				}
+				true
+			}
+			ExprKind::SimdUnary { op, value } => {
+				if !self.expr(value) {
+					return false;
+				}
+				let value = self.pop();
+				self.value(NodeKind::SimdUnary(op, value), ty);
+				true
+			}
+			ExprKind::SimdBinary { op, lhs, rhs } => {
+				if !self.exprs(&[lhs, rhs]) {
+					return false;
+				}
+				let rhs = self.pop();
+				let lhs = self.pop();
+				self.value(NodeKind::SimdBinary(op, lhs, rhs), ty);
+				true
+			}
+			ExprKind::Splat { shape, value } => {
+				if !self.expr(value) {
+					return false;
+				}
+				let value = self.pop();
+				self.value(NodeKind::Splat(shape, value), ty);
+				true
+			}
+			ExprKind::ExtractLane { read, lane, vector } => {
+				if !self.expr(vector) {
+					return false;
+				}
+				let vector = self.pop();
+				let node = self.function.fold_extract_lane(
+					read,
+					lane,
+					vector,
+					scalar(ty),
+				);
+				self.push_refined(node);
+				true
+			}
+			ExprKind::VectorNew { shape, lanes } => {
+				let base = self.built.len();
+				if !self.list(lanes) {
+					return false;
+				}
+				let lanes: SmallVec<[NodeId; 16]> =
+					self.built.drain(base..).collect();
+				let node =
+					self.function.fold_vector_new(shape, &lanes, scalar(ty));
+				self.built.push(node);
 				true
 			}
 			ExprKind::Convert { op, value } => {
@@ -1131,6 +1192,7 @@ fn scalars(mir: &MIR, ty: ValueType) -> &[ValueType] {
 		ValueType::I64 => &[ValueType::I64],
 		ValueType::F32 => &[ValueType::F32],
 		ValueType::F64 => &[ValueType::F64],
+		ValueType::V128 => &[ValueType::V128],
 		ValueType::Aggregate { signature } => mir.signatures.results(signature),
 	}
 }
@@ -1209,7 +1271,7 @@ impl IntRange {
 				u_lo: 0,
 				u_hi: u64::MAX,
 			},
-			ScalarType::F32 | ScalarType::F64 => {
+			ScalarType::F32 | ScalarType::F64 | ScalarType::V128 => {
 				unreachable!("IntRange requires an integer scalar type")
 			}
 		}
@@ -1394,7 +1456,7 @@ impl Facts {
 			return;
 		}
 		let ty = graph.ty(node);
-		if ty.is_float() {
+		if !ty.is_integer() {
 			return;
 		}
 		let value = canon_int(value, ty);
@@ -1412,7 +1474,7 @@ impl Facts {
 			return;
 		}
 		let ty = graph.ty(node);
-		if ty.is_float() {
+		if !ty.is_integer() {
 			return;
 		}
 		let value = canon_int(value, ty);
@@ -1444,7 +1506,7 @@ impl Facts {
 			return;
 		}
 		let ty = graph.ty(node);
-		if ty.is_float() {
+		if !ty.is_integer() {
 			return;
 		}
 		let value = canon_int(value, ty);
@@ -1519,7 +1581,7 @@ impl Facts {
 		}
 		let node = graph.resolve(node);
 		let ty = graph.ty(node);
-		if ty.is_float() {
+		if !ty.is_integer() {
 			return None;
 		}
 		let mut range = IntRange::full(ty);
@@ -1545,7 +1607,7 @@ impl Facts {
 		c: i64,
 	) -> Option<bool> {
 		let ty = graph.ty(var);
-		if ty.is_float() {
+		if !ty.is_integer() {
 			return None;
 		}
 		let c = canon_int(c, ty);
@@ -1629,7 +1691,7 @@ impl Facts {
 		}
 		let node = graph.resolve(node);
 		let ty = graph.ty(node);
-		if ty.is_float() {
+		if !ty.is_integer() {
 			return true;
 		}
 		let value = canon_int(value, ty);

@@ -1292,6 +1292,10 @@ pub struct IntrinsicDefs {
 	/// core's `String`, which a string literal can become a pointer to.
 	pub string: Option<StructIdx>,
 	pub funcref: Option<AliasIdx>,
+	/// core's `v128`, and its vector types (`f32x4`, ...), one per lane in
+	/// `Primitive::ALL`'s order.
+	pub v128: Option<AliasIdx>,
+	pub vectors: [Option<AliasIdx>; 10],
 	/// core's `Integer` typeset, whose members are the integer primitives.
 	/// Enum representations are checked against it.
 	pub integer: Option<TypesetIdx>,
@@ -1398,11 +1402,13 @@ impl IntrinsicDefs {
 			self.f32,
 			self.f64,
 			self.funcref,
+			self.v128,
 			self.integer_kind,
 			self.float_kind,
 			self.char_kind,
 		]
 		.contains(&Some(alias))
+			|| self.vectors.contains(&Some(alias))
 	}
 
 	/// The mutable slot for `name` if it's one of the recognized primitive
@@ -1420,6 +1426,17 @@ impl IntrinsicDefs {
 			"f32" => &mut self.f32,
 			"f64" => &mut self.f64,
 			"funcref" => &mut self.funcref,
+			"v128" => &mut self.v128,
+			"u8x16" => &mut self.vectors[0],
+			"i8x16" => &mut self.vectors[1],
+			"u16x8" => &mut self.vectors[2],
+			"i16x8" => &mut self.vectors[3],
+			"u32x4" => &mut self.vectors[4],
+			"i32x4" => &mut self.vectors[5],
+			"u64x2" => &mut self.vectors[6],
+			"i64x2" => &mut self.vectors[7],
+			"f32x4" => &mut self.vectors[8],
+			"f64x2" => &mut self.vectors[9],
 			"const_int" => &mut self.integer_kind,
 			"const_float" => &mut self.float_kind,
 			"const_char" => &mut self.char_kind,

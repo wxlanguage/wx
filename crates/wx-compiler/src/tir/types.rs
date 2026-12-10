@@ -102,13 +102,24 @@ impl TypeIndex {
 	pub const CHAR: TypeIndex = TypeIndex::new(16);
 	pub const FUNCREF: TypeIndex = TypeIndex::new(17);
 	pub const CONST_CHAR: TypeIndex = TypeIndex::new(18);
+	pub const V128: TypeIndex = TypeIndex::new(19);
+	/// The vector types, in `Primitive::ALL`'s order of their lanes, so
+	/// `vector(lane)` finds one without a pool lookup.
+	pub const U8X16: TypeIndex = TypeIndex::new(20);
+	pub const F64X2: TypeIndex = TypeIndex::new(29);
+
+	/// The vector type of `lane`s: `f32x4` for `F32`.
+	pub fn vector(lane: Primitive) -> TypeIndex {
+		TypeIndex::new(20 + lane as u32)
+	}
 }
 
 /// A primitive numeric type: what the builtin operators are defined on, what
 /// constant evaluation holds a number as, and how linear memory holds one
 /// value (an address as its memory's `Size`).
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(any(debug_assertions, test), derive(Debug))]
+// `Debug` in every build: `ImplTarget`, which has it, holds a vector's lane.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
 pub enum Primitive {
 	U8,
 	I8,
@@ -123,6 +134,42 @@ pub enum Primitive {
 }
 
 impl Primitive {
+	/// Every primitive, in declaration order: the order of the vector types'
+	/// `TypeIndex` slots (`TypeIndex::vector`).
+	pub const ALL: [Self; 10] = [
+		Self::U8,
+		Self::I8,
+		Self::U16,
+		Self::I16,
+		Self::U32,
+		Self::I32,
+		Self::U64,
+		Self::I64,
+		Self::F32,
+		Self::F64,
+	];
+
+	/// Its name in wx: `u8`, `f32`, ...
+	pub fn name(self) -> &'static str {
+		match self {
+			Self::U8 => "u8",
+			Self::I8 => "i8",
+			Self::U16 => "u16",
+			Self::I16 => "i16",
+			Self::U32 => "u32",
+			Self::I32 => "i32",
+			Self::U64 => "u64",
+			Self::I64 => "i64",
+			Self::F32 => "f32",
+			Self::F64 => "f64",
+		}
+	}
+
+	/// How many of it a `v128` holds: 16 for `U8`, 4 for `F32`.
+	pub fn lanes(self) -> u32 {
+		16 / self.size()
+	}
+
 	/// The primitive `ty` is, if it is one.
 	pub(super) fn of(ty: TypeIndex) -> Option<Self> {
 		Some(match ty {
@@ -318,6 +365,14 @@ pub enum Type {
 	/// A reference to a function of any signature, written `funcref`: the
 	/// untyped counterpart of `TypedFuncref`.
 	Funcref,
+	/// Wasm's `v128`: 128 bits with no lanes of their own, which each SIMD
+	/// instruction reads in its own shape, as `i32` serves `u32` and `i32`.
+	V128,
+	/// A `v128` read as `16 / lane.size()` lanes of `lane`, written `f32x4`,
+	/// `u8x16`, ...: its `Repr` is `v128`, its layout its lanes' array.
+	Vector {
+		lane: Primitive,
+	},
 	/// `()` is the empty tuple, pre-interned as `TypeIndex::UNIT`.
 	Tuple {
 		elements: TypeList,
@@ -874,8 +929,12 @@ impl TypeInterner {
 			},
 			Type::Funcref,
 			Type::ConstChar,
+			Type::V128,
 		] {
 			types.intern(ty);
+		}
+		for lane in Primitive::ALL {
+			types.intern(Type::Vector { lane });
 		}
 		types
 	}
@@ -1215,6 +1274,8 @@ impl TypeInterner {
 			| Type::F32
 			| Type::F64
 			| Type::Funcref
+			| Type::V128
+			| Type::Vector { .. }
 			| Type::Value { .. } => TypeFlags::default(),
 		}
 	}
@@ -1737,6 +1798,8 @@ impl TypeInterner {
 			| Type::F32
 			| Type::F64
 			| Type::Funcref
+			| Type::V128
+			| Type::Vector { .. }
 			| Type::Value { .. } => ty,
 		}
 	}
@@ -2422,8 +2485,14 @@ impl IntrinsicDefs {
 			(self.integer_kind, TypeIndex::CONST_INT),
 			(self.float_kind, TypeIndex::CONST_FLOAT),
 			(self.char_kind, TypeIndex::CONST_CHAR),
+			(self.v128, TypeIndex::V128),
 		]
 		.into_iter()
+		.chain(
+			Primitive::ALL.into_iter().map(|lane| {
+				(self.vectors[lane as usize], TypeIndex::vector(lane))
+			}),
+		)
 		.find_map(|(slot, ty)| (slot == Some(idx)).then_some(ty))
 	}
 }

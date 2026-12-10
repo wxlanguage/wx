@@ -238,6 +238,8 @@ impl InferenceTable {
 			| Type::F32
 			| Type::F64
 			| Type::Funcref
+			| Type::V128
+			| Type::Vector { .. }
 			| Type::GenericParam { .. }
 			| Type::Value { .. } => ty,
 		}
@@ -469,6 +471,8 @@ impl InferenceTable {
 			| Type::F32
 			| Type::F64
 			| Type::Funcref
+			| Type::V128
+			| Type::Vector { .. }
 			| Type::GenericParam { .. }
 			| Type::Value { .. } => ty,
 		}

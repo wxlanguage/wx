@@ -87,6 +87,10 @@ enum Task {
 		next: u32,
 	},
 	Drop(ValueType),
+	/// After a `VectorNew`'s first lane: broadcast it.
+	Splat(mir::Shape),
+	/// After a `VectorNew`'s lane `lane`: set it in the vector below it.
+	ReplaceLane(mir::Shape, u8),
 	Else,
 	Close {
 		expression: ExprId,
@@ -230,6 +234,10 @@ impl<'a> Linearizer<'a> {
 					}
 				}
 				Task::Drop(ty) => self.drop_values(ty),
+				Task::Splat(shape) => self.push(Instruction::Splat(shape)),
+				Task::ReplaceLane(shape, lane) => {
+					self.push(Instruction::ReplaceLane(shape, lane))
+				}
 				Task::Else => self.push(Instruction::Else),
 				Task::Close { expression, count } => {
 					for _ in 0..count {
@@ -379,9 +387,18 @@ impl<'a> Linearizer<'a> {
 			| ExprKind::PointerLoad { pointer: value, .. } => {
 				self.schedule_operands([value], expr)
 			}
+			ExprKind::SimdUnary { value, .. }
+			| ExprKind::Splat { value, .. }
+			| ExprKind::ExtractLane { vector: value, .. } => {
+				self.schedule_operands([value], expr)
+			}
 			ExprKind::Binary { lhs, rhs, .. }
-			| ExprKind::Compare { lhs, rhs, .. } => {
+			| ExprKind::Compare { lhs, rhs, .. }
+			| ExprKind::SimdBinary { lhs, rhs, .. } => {
 				self.schedule_operands([lhs, rhs], expr)
+			}
+			ExprKind::VectorNew { shape, lanes } => {
+				self.vector_new(shape, lanes)
 			}
 			ExprKind::PointerStore { pointer, value, .. } => {
 				self.schedule_operands([pointer, value], expr)
@@ -516,6 +533,18 @@ impl<'a> Linearizer<'a> {
 			}
 			ExprKind::Unary { op, value } => {
 				self.push(Instruction::Unary(op, scalar(self.ty(value))))
+			}
+			ExprKind::SimdUnary { op, .. } => {
+				self.push(Instruction::SimdUnary(op))
+			}
+			ExprKind::SimdBinary { op, .. } => {
+				self.push(Instruction::SimdBinary(op))
+			}
+			ExprKind::Splat { shape, .. } => {
+				self.push(Instruction::Splat(shape))
+			}
+			ExprKind::ExtractLane { read, lane, .. } => {
+				self.push(Instruction::ExtractLane(read, lane))
 			}
 			ExprKind::Binary { op, .. } => {
 				self.push(Instruction::Binary(op, scalar(ty)))
@@ -656,6 +685,53 @@ impl<'a> Linearizer<'a> {
 			| ExprKind::Loop { .. } => {
 				unreachable!("structured bodies have explicit closing tasks")
 			}
+			ExprKind::VectorNew { .. } => {
+				unreachable!("a vector's lanes schedule its instructions")
+			}
+		}
+	}
+
+	/// A vector of `lanes`: one `v128.const` when every lane is a constant;
+	/// else the constant lanes as a `v128.const` base, or the first lane
+	/// splatted when none is, with each other lane replaced in it.
+	fn vector_new(&mut self, shape: mir::Shape, lanes: mir::ExprList) {
+		let lanes = self.body.list(lanes);
+		debug_assert_eq!(lanes.len(), usize::from(shape.lanes()));
+		debug_assert!(
+			lanes.iter().all(|&lane| !self.diverges(lane)),
+			"lowering builds a vector only from lanes that have a value"
+		);
+		let width = usize::from(shape.lane_size());
+		let mut bytes = [0u8; 16];
+		let mut constant = [false; 16];
+		for (at, &lane) in lanes.iter().enumerate() {
+			let bits = match self.body.kind(lane) {
+				ExprKind::Int { value } => value as u64,
+				ExprKind::Float { value } => match shape {
+					mir::Shape::F32x4 => u64::from((value as f32).to_bits()),
+					_ => value.to_bits(),
+				},
+				_ => continue,
+			};
+			bytes[at * width..][..width]
+				.copy_from_slice(&bits.to_le_bytes()[..width]);
+			constant[at] = true;
+		}
+		let any_constant = constant.contains(&true);
+		if any_constant {
+			self.push(Instruction::V128Const(bytes));
+		}
+		// The work stack runs the last pushed first: the lanes in reverse.
+		for (at, &lane) in lanes.iter().enumerate().rev() {
+			if constant[at] {
+				continue;
+			}
+			if at == 0 && !any_constant {
+				self.tasks.push(Task::Splat(shape));
+			} else {
+				self.tasks.push(Task::ReplaceLane(shape, at as u8));
+			}
+			self.tasks.push(Task::Expr(lane));
 		}
 	}
 

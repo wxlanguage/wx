@@ -180,6 +180,10 @@ data store. An argument's identity is its canonical encoding, not its type's
 
 ## Open: constants whose type is not fixed by the declaration
 
+Settled by `notes/constant-clauses.md` (2026-12-10): a `:` clause,
+`where (const N: u64)`, states what an untyped parameter fits in. The
+discussion below is kept as its background.
+
 Deferred together, because both need one missing piece:
 
 - **Untyped parameters**, `const N: const_int`: `N`'s value is unknown in

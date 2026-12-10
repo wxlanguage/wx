@@ -12,11 +12,16 @@ pub enum ScalarType {
 	I64,
 	F32,
 	F64,
+	V128,
 }
 
 impl ScalarType {
 	pub fn is_float(self) -> bool {
 		matches!(self, Self::F32 | Self::F64)
+	}
+
+	pub fn is_integer(self) -> bool {
+		matches!(self, Self::I32 | Self::I64)
 	}
 }
 
@@ -28,6 +33,7 @@ impl TryFrom<mir::ValueType> for ScalarType {
 			mir::ValueType::I64 => ScalarType::I64,
 			mir::ValueType::F32 => ScalarType::F32,
 			mir::ValueType::F64 => ScalarType::F64,
+			mir::ValueType::V128 => ScalarType::V128,
 			_ => return Err(()),
 		})
 	}
@@ -97,6 +103,14 @@ pub enum Instruction {
 	},
 	Load(mir::LoadAccess, MemArg),
 	Store(mir::StoreAccess, MemArg),
+	// SIMD, each instruction its operation's
+	/// `v128.const`: its 16 bytes, lane 0 first.
+	V128Const([u8; 16]),
+	SimdUnary(mir::SimdUnaryOp),
+	SimdBinary(mir::SimdBinaryOp),
+	Splat(mir::Shape),
+	ExtractLane(mir::LaneRead, u8),
+	ReplaceLane(mir::Shape, u8),
 	// Control flow
 	Block {
 		ty: BlockType,
@@ -303,11 +317,11 @@ pub fn coalesce_locals(
 		ScalarType::I64 => 1,
 		ScalarType::F32 => 2,
 		ScalarType::F64 => 3,
+		ScalarType::V128 => 4,
 	};
 
 	// Per-type free lists of slot numbers available for reuse.
-	let mut free: [Vec<u32>; 4] =
-		[Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+	let mut free: [Vec<u32>; 5] = Default::default();
 	// Active intervals: (last_read, new_slot_number, type_index).
 	let mut active: Vec<(usize, u32, usize)> = Vec::new();
 	let mut next_slot = params_count as u32;

@@ -2337,6 +2337,8 @@ impl<'a> Lowerer<'a> {
 			Type::U64 | Type::I64 => mir::ValueType::I64,
 			Type::F32 => mir::ValueType::F32,
 			Type::F64 => mir::ValueType::F64,
+			// The lanes are each operation's, as signedness is.
+			Type::V128 | Type::Vector { .. } => mir::ValueType::V128,
 			Type::Never => mir::ValueType::Never,
 			// `Bool` among them: `enum Bool(u8)`.
 			Type::Enum { enum_index, .. } => {
@@ -2630,6 +2632,7 @@ fn binary_kind(
 
 #[cfg(test)]
 mod tests {
+	mod simd;
 	mod usage;
 
 	use super::*;

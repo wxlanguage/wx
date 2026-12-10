@@ -1,0 +1,45 @@
+// A dot product over `f32` slices, four lanes at a time.
+//
+// `as_vectors` reads a slice of `f32` as `f32x4`s in place, and leaves the
+// values that do not fill a vector as a scalar tail. The memory is a
+// parameter, so the one definition serves any memory, here a second one.
+
+#[memory_limits{ min_pages: 1 }]
+memory heap: u32;
+#[memory_limits{ min_pages: 1 }]
+memory data: u32;
+
+func dot<M: Memory>(a: M::&[f32], b: M::&[f32]) -> f32 {
+    if (a.len() != b.len()) { trap() };
+    local (va, ta) = a.as_vectors();
+    local (vb, tb) = b.as_vectors();
+    local acc = loop (acc = f32x4::splat(0.0), i: M::Size = 0) {
+        if (i == va.len()) { break acc };
+        (acc + va[i] * vb[i], i + 1)
+    };
+
+    local (x, y, z, w) = acc.extract_lanes();
+    loop (sum: f32 = x + y + z + w, i: M::Size = 0) {
+        if (i == ta.len()) { break sum };
+        (sum + ta[i] * tb[i], i + 1)
+    }
+}
+
+// The host writes `len` floats at `a` and at `b` in `data`.
+func dot_data(a: u32, b: u32, len: u32) -> f32 {
+    dot(
+        ptr::slice_from_parts(
+            transmute::<From = u32, Into = data::&f32>(a),
+            len,
+        ),
+        ptr::slice_from_parts(
+            transmute::<From = u32, Into = data::&f32>(b),
+            len,
+        ),
+    )
+}
+
+export {
+    dot_data as "dot",
+    data as "data",
+}

@@ -1,0 +1,728 @@
+//! Wasm's 128-bit SIMD: `v128`, and the vector types that read it as lanes
+//! (`f32x4`, `u8x16`, ...), as `u32` and `i32` read an `i32`. A vector type's
+//! `Repr` is `v128`, so `transmute` moves between them for free; it is laid
+//! out as its lanes' array (`f32x4` as `[f32; 4]`), so a slice of scalars is
+//! read as vectors in place (`as_vectors`).
+//!
+//! An operation exists where Wasm has its instruction: `u8x16` has no `*`,
+//! and nothing is emulated behind one. The prelude names them all; a
+//! program that uses no vector type emits no SIMD instruction.
+
+use core::intrinsics::*;
+
+/// 128 bits with no lanes of their own: each SIMD instruction reads them in
+/// its own shape. Aligned as its size, as a primitive is.
+pub type v128;
+
+/// 16 lanes of `u8` in a `v128`, lane 0 in its lowest bytes.
+pub type u8x16;
+
+/// 16 lanes of `i8` in a `v128`, lane 0 in its lowest bytes.
+pub type i8x16;
+
+/// 8 lanes of `u16` in a `v128`, lane 0 in its lowest bytes.
+pub type u16x8;
+
+/// 8 lanes of `i16` in a `v128`, lane 0 in its lowest bytes.
+pub type i16x8;
+
+/// 4 lanes of `u32` in a `v128`, lane 0 in its lowest bytes.
+pub type u32x4;
+
+/// 4 lanes of `i32` in a `v128`, lane 0 in its lowest bytes.
+pub type i32x4;
+
+/// 2 lanes of `u64` in a `v128`, lane 0 in its lowest bytes.
+pub type u64x2;
+
+/// 2 lanes of `i64` in a `v128`, lane 0 in its lowest bytes.
+pub type i64x2;
+
+/// 4 lanes of `f32` in a `v128`, lane 0 in its lowest bytes.
+pub type f32x4;
+
+/// 2 lanes of `f64` in a `v128`, lane 0 in its lowest bytes.
+pub type f64x2;
+
+/// A vector type: lanes of one primitive, `Lane`, in a `v128`. Generic code
+/// over vectors goes through it, as `T::Vector` for an element type `T`.
+pub trait Vector: StackValue::{ Repr = v128 } + Sized {
+    type Lane: Lane::{ Vector = Self };
+    /// One `Lane` per lane: `(f32, f32, f32, f32)` for `f32x4`.
+    type Lanes: StackValue;
+
+    /// The vector whose lane `i` is argument `i`:
+    /// `f32x4::new(1.0, 2.0, 3.0, 4.0)`.
+    #[inline]
+    func new(lanes: Self::Lanes) -> Self {
+        vector_new(lanes)
+    }
+
+    /// Its lanes, lane 0 first: an `extract_lane` for each lane read, a
+    /// narrow one extended as `Lane`'s signedness says.
+    #[inline]
+    func extract_lanes(self: Self) -> Self::Lanes {
+        vector_extract_lanes(self)
+    }
+
+    /// `lane` in every lane.
+    #[inline]
+    func splat(lane: Self::Lane) -> Self {
+        vector_splat(lane)
+    }
+}
+
+/// A primitive a vector type has lanes of.
+pub trait Lane: StackValue + Sized {
+    type Vector: Vector::{ Lane = Self };
+}
+
+impl u8: Lane {
+    type Vector = u8x16;
+}
+
+impl u8x16: Vector {
+    type Lane = u8;
+    type Lanes = (u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8);
+}
+
+impl i8: Lane {
+    type Vector = i8x16;
+}
+
+impl i8x16: Vector {
+    type Lane = i8;
+    type Lanes = (i8, i8, i8, i8, i8, i8, i8, i8, i8, i8, i8, i8, i8, i8, i8, i8);
+}
+
+impl u16: Lane {
+    type Vector = u16x8;
+}
+
+impl u16x8: Vector {
+    type Lane = u16;
+    type Lanes = (u16, u16, u16, u16, u16, u16, u16, u16);
+}
+
+impl i16: Lane {
+    type Vector = i16x8;
+}
+
+impl i16x8: Vector {
+    type Lane = i16;
+    type Lanes = (i16, i16, i16, i16, i16, i16, i16, i16);
+}
+
+impl u32: Lane {
+    type Vector = u32x4;
+}
+
+impl u32x4: Vector {
+    type Lane = u32;
+    type Lanes = (u32, u32, u32, u32);
+}
+
+impl i32: Lane {
+    type Vector = i32x4;
+}
+
+impl i32x4: Vector {
+    type Lane = i32;
+    type Lanes = (i32, i32, i32, i32);
+}
+
+impl u64: Lane {
+    type Vector = u64x2;
+}
+
+impl u64x2: Vector {
+    type Lane = u64;
+    type Lanes = (u64, u64);
+}
+
+impl i64: Lane {
+    type Vector = i64x2;
+}
+
+impl i64x2: Vector {
+    type Lane = i64;
+    type Lanes = (i64, i64);
+}
+
+impl f32: Lane {
+    type Vector = f32x4;
+}
+
+impl f32x4: Vector {
+    type Lane = f32;
+    type Lanes = (f32, f32, f32, f32);
+}
+
+impl f64: Lane {
+    type Vector = f64x2;
+}
+
+impl f64x2: Vector {
+    type Lane = f64;
+    type Lanes = (f64, f64);
+}
+
+impl u8x16: Add {
+    #[inline]
+    func add(self: Self, rhs: Self) -> Self {
+        transmute(i8x16_add(transmute(self), transmute(rhs)))
+    }
+}
+
+impl u8x16: Sub {
+    #[inline]
+    func sub(self: Self, rhs: Self) -> Self {
+        transmute(i8x16_sub(transmute(self), transmute(rhs)))
+    }
+}
+
+impl u8x16: BitAnd {
+    #[inline]
+    func bitand(self: Self, rhs: Self) -> Self {
+        v128_and(self, rhs)
+    }
+}
+
+impl u8x16: BitOr {
+    #[inline]
+    func bitor(self: Self, rhs: Self) -> Self {
+        v128_or(self, rhs)
+    }
+}
+
+impl u8x16: BitXor {
+    #[inline]
+    func bitxor(self: Self, rhs: Self) -> Self {
+        v128_xor(self, rhs)
+    }
+}
+
+impl u8x16: BitNot {
+    #[inline]
+    func bitnot(self: Self) -> Self {
+        v128_not(self)
+    }
+}
+
+impl i8x16: Add {
+    #[inline]
+    func add(self: Self, rhs: Self) -> Self {
+        i8x16_add(self, rhs)
+    }
+}
+
+impl i8x16: Sub {
+    #[inline]
+    func sub(self: Self, rhs: Self) -> Self {
+        i8x16_sub(self, rhs)
+    }
+}
+
+impl i8x16: Neg {
+    #[inline]
+    func neg(self: Self) -> Self {
+        i8x16_neg(self)
+    }
+}
+
+impl i8x16: BitAnd {
+    #[inline]
+    func bitand(self: Self, rhs: Self) -> Self {
+        v128_and(self, rhs)
+    }
+}
+
+impl i8x16: BitOr {
+    #[inline]
+    func bitor(self: Self, rhs: Self) -> Self {
+        v128_or(self, rhs)
+    }
+}
+
+impl i8x16: BitXor {
+    #[inline]
+    func bitxor(self: Self, rhs: Self) -> Self {
+        v128_xor(self, rhs)
+    }
+}
+
+impl i8x16: BitNot {
+    #[inline]
+    func bitnot(self: Self) -> Self {
+        v128_not(self)
+    }
+}
+
+impl i8x16 {
+    /// Each lane's absolute value, wrapping: `i8::MIN` stays itself.
+    #[inline]
+    pub func abs(self: Self) -> Self {
+        i8x16_abs(self)
+    }
+}
+
+impl u16x8: Add {
+    #[inline]
+    func add(self: Self, rhs: Self) -> Self {
+        transmute(i16x8_add(transmute(self), transmute(rhs)))
+    }
+}
+
+impl u16x8: Sub {
+    #[inline]
+    func sub(self: Self, rhs: Self) -> Self {
+        transmute(i16x8_sub(transmute(self), transmute(rhs)))
+    }
+}
+
+impl u16x8: Mul {
+    #[inline]
+    func mul(self: Self, rhs: Self) -> Self {
+        transmute(i16x8_mul(transmute(self), transmute(rhs)))
+    }
+}
+
+impl u16x8: BitAnd {
+    #[inline]
+    func bitand(self: Self, rhs: Self) -> Self {
+        v128_and(self, rhs)
+    }
+}
+
+impl u16x8: BitOr {
+    #[inline]
+    func bitor(self: Self, rhs: Self) -> Self {
+        v128_or(self, rhs)
+    }
+}
+
+impl u16x8: BitXor {
+    #[inline]
+    func bitxor(self: Self, rhs: Self) -> Self {
+        v128_xor(self, rhs)
+    }
+}
+
+impl u16x8: BitNot {
+    #[inline]
+    func bitnot(self: Self) -> Self {
+        v128_not(self)
+    }
+}
+
+impl i16x8: Add {
+    #[inline]
+    func add(self: Self, rhs: Self) -> Self {
+        i16x8_add(self, rhs)
+    }
+}
+
+impl i16x8: Sub {
+    #[inline]
+    func sub(self: Self, rhs: Self) -> Self {
+        i16x8_sub(self, rhs)
+    }
+}
+
+impl i16x8: Mul {
+    #[inline]
+    func mul(self: Self, rhs: Self) -> Self {
+        i16x8_mul(self, rhs)
+    }
+}
+
+impl i16x8: Neg {
+    #[inline]
+    func neg(self: Self) -> Self {
+        i16x8_neg(self)
+    }
+}
+
+impl i16x8: BitAnd {
+    #[inline]
+    func bitand(self: Self, rhs: Self) -> Self {
+        v128_and(self, rhs)
+    }
+}
+
+impl i16x8: BitOr {
+    #[inline]
+    func bitor(self: Self, rhs: Self) -> Self {
+        v128_or(self, rhs)
+    }
+}
+
+impl i16x8: BitXor {
+    #[inline]
+    func bitxor(self: Self, rhs: Self) -> Self {
+        v128_xor(self, rhs)
+    }
+}
+
+impl i16x8: BitNot {
+    #[inline]
+    func bitnot(self: Self) -> Self {
+        v128_not(self)
+    }
+}
+
+impl i16x8 {
+    /// Each lane's absolute value, wrapping: `i16::MIN` stays itself.
+    #[inline]
+    pub func abs(self: Self) -> Self {
+        i16x8_abs(self)
+    }
+}
+
+impl u32x4: Add {
+    #[inline]
+    func add(self: Self, rhs: Self) -> Self {
+        transmute(i32x4_add(transmute(self), transmute(rhs)))
+    }
+}
+
+impl u32x4: Sub {
+    #[inline]
+    func sub(self: Self, rhs: Self) -> Self {
+        transmute(i32x4_sub(transmute(self), transmute(rhs)))
+    }
+}
+
+impl u32x4: Mul {
+    #[inline]
+    func mul(self: Self, rhs: Self) -> Self {
+        transmute(i32x4_mul(transmute(self), transmute(rhs)))
+    }
+}
+
+impl u32x4: BitAnd {
+    #[inline]
+    func bitand(self: Self, rhs: Self) -> Self {
+        v128_and(self, rhs)
+    }
+}
+
+impl u32x4: BitOr {
+    #[inline]
+    func bitor(self: Self, rhs: Self) -> Self {
+        v128_or(self, rhs)
+    }
+}
+
+impl u32x4: BitXor {
+    #[inline]
+    func bitxor(self: Self, rhs: Self) -> Self {
+        v128_xor(self, rhs)
+    }
+}
+
+impl u32x4: BitNot {
+    #[inline]
+    func bitnot(self: Self) -> Self {
+        v128_not(self)
+    }
+}
+
+impl i32x4: Add {
+    #[inline]
+    func add(self: Self, rhs: Self) -> Self {
+        i32x4_add(self, rhs)
+    }
+}
+
+impl i32x4: Sub {
+    #[inline]
+    func sub(self: Self, rhs: Self) -> Self {
+        i32x4_sub(self, rhs)
+    }
+}
+
+impl i32x4: Mul {
+    #[inline]
+    func mul(self: Self, rhs: Self) -> Self {
+        i32x4_mul(self, rhs)
+    }
+}
+
+impl i32x4: Neg {
+    #[inline]
+    func neg(self: Self) -> Self {
+        i32x4_neg(self)
+    }
+}
+
+impl i32x4: BitAnd {
+    #[inline]
+    func bitand(self: Self, rhs: Self) -> Self {
+        v128_and(self, rhs)
+    }
+}
+
+impl i32x4: BitOr {
+    #[inline]
+    func bitor(self: Self, rhs: Self) -> Self {
+        v128_or(self, rhs)
+    }
+}
+
+impl i32x4: BitXor {
+    #[inline]
+    func bitxor(self: Self, rhs: Self) -> Self {
+        v128_xor(self, rhs)
+    }
+}
+
+impl i32x4: BitNot {
+    #[inline]
+    func bitnot(self: Self) -> Self {
+        v128_not(self)
+    }
+}
+
+impl i32x4 {
+    /// Each lane's absolute value, wrapping: `i32::MIN` stays itself.
+    #[inline]
+    pub func abs(self: Self) -> Self {
+        i32x4_abs(self)
+    }
+}
+
+impl u64x2: Add {
+    #[inline]
+    func add(self: Self, rhs: Self) -> Self {
+        transmute(i64x2_add(transmute(self), transmute(rhs)))
+    }
+}
+
+impl u64x2: Sub {
+    #[inline]
+    func sub(self: Self, rhs: Self) -> Self {
+        transmute(i64x2_sub(transmute(self), transmute(rhs)))
+    }
+}
+
+impl u64x2: Mul {
+    #[inline]
+    func mul(self: Self, rhs: Self) -> Self {
+        transmute(i64x2_mul(transmute(self), transmute(rhs)))
+    }
+}
+
+impl u64x2: BitAnd {
+    #[inline]
+    func bitand(self: Self, rhs: Self) -> Self {
+        v128_and(self, rhs)
+    }
+}
+
+impl u64x2: BitOr {
+    #[inline]
+    func bitor(self: Self, rhs: Self) -> Self {
+        v128_or(self, rhs)
+    }
+}
+
+impl u64x2: BitXor {
+    #[inline]
+    func bitxor(self: Self, rhs: Self) -> Self {
+        v128_xor(self, rhs)
+    }
+}
+
+impl u64x2: BitNot {
+    #[inline]
+    func bitnot(self: Self) -> Self {
+        v128_not(self)
+    }
+}
+
+impl i64x2: Add {
+    #[inline]
+    func add(self: Self, rhs: Self) -> Self {
+        i64x2_add(self, rhs)
+    }
+}
+
+impl i64x2: Sub {
+    #[inline]
+    func sub(self: Self, rhs: Self) -> Self {
+        i64x2_sub(self, rhs)
+    }
+}
+
+impl i64x2: Mul {
+    #[inline]
+    func mul(self: Self, rhs: Self) -> Self {
+        i64x2_mul(self, rhs)
+    }
+}
+
+impl i64x2: Neg {
+    #[inline]
+    func neg(self: Self) -> Self {
+        i64x2_neg(self)
+    }
+}
+
+impl i64x2: BitAnd {
+    #[inline]
+    func bitand(self: Self, rhs: Self) -> Self {
+        v128_and(self, rhs)
+    }
+}
+
+impl i64x2: BitOr {
+    #[inline]
+    func bitor(self: Self, rhs: Self) -> Self {
+        v128_or(self, rhs)
+    }
+}
+
+impl i64x2: BitXor {
+    #[inline]
+    func bitxor(self: Self, rhs: Self) -> Self {
+        v128_xor(self, rhs)
+    }
+}
+
+impl i64x2: BitNot {
+    #[inline]
+    func bitnot(self: Self) -> Self {
+        v128_not(self)
+    }
+}
+
+impl i64x2 {
+    /// Each lane's absolute value, wrapping: `i64::MIN` stays itself.
+    #[inline]
+    pub func abs(self: Self) -> Self {
+        i64x2_abs(self)
+    }
+}
+
+impl f32x4: Add {
+    #[inline]
+    func add(self: Self, rhs: Self) -> Self {
+        f32x4_add(self, rhs)
+    }
+}
+
+impl f32x4: Sub {
+    #[inline]
+    func sub(self: Self, rhs: Self) -> Self {
+        f32x4_sub(self, rhs)
+    }
+}
+
+impl f32x4: Mul {
+    #[inline]
+    func mul(self: Self, rhs: Self) -> Self {
+        f32x4_mul(self, rhs)
+    }
+}
+
+impl f32x4: Div {
+    #[inline]
+    func div(self: Self, rhs: Self) -> Self {
+        f32x4_div(self, rhs)
+    }
+}
+
+impl f32x4: Neg {
+    #[inline]
+    func neg(self: Self) -> Self {
+        f32x4_neg(self)
+    }
+}
+
+impl f32x4 {
+    /// Each lane's absolute value.
+    #[inline]
+    pub func abs(self: Self) -> Self {
+        f32x4_abs(self)
+    }
+
+    /// Each lane's square root.
+    #[inline]
+    pub func sqrt(self: Self) -> Self {
+        f32x4_sqrt(self)
+    }
+
+    /// Each lane's smaller, as `f32::min` takes it.
+    #[inline]
+    pub func min(self: Self, other: Self) -> Self {
+        f32x4_min(self, other)
+    }
+
+    /// Each lane's larger, as `f32::max` takes it.
+    #[inline]
+    pub func max(self: Self, other: Self) -> Self {
+        f32x4_max(self, other)
+    }
+}
+
+impl f64x2: Add {
+    #[inline]
+    func add(self: Self, rhs: Self) -> Self {
+        f64x2_add(self, rhs)
+    }
+}
+
+impl f64x2: Sub {
+    #[inline]
+    func sub(self: Self, rhs: Self) -> Self {
+        f64x2_sub(self, rhs)
+    }
+}
+
+impl f64x2: Mul {
+    #[inline]
+    func mul(self: Self, rhs: Self) -> Self {
+        f64x2_mul(self, rhs)
+    }
+}
+
+impl f64x2: Div {
+    #[inline]
+    func div(self: Self, rhs: Self) -> Self {
+        f64x2_div(self, rhs)
+    }
+}
+
+impl f64x2: Neg {
+    #[inline]
+    func neg(self: Self) -> Self {
+        f64x2_neg(self)
+    }
+}
+
+impl f64x2 {
+    /// Each lane's absolute value.
+    #[inline]
+    pub func abs(self: Self) -> Self {
+        f64x2_abs(self)
+    }
+
+    /// Each lane's square root.
+    #[inline]
+    pub func sqrt(self: Self) -> Self {
+        f64x2_sqrt(self)
+    }
+
+    /// Each lane's smaller, as `f64::min` takes it.
+    #[inline]
+    pub func min(self: Self, other: Self) -> Self {
+        f64x2_min(self, other)
+    }
+
+    /// Each lane's larger, as `f64::max` takes it.
+    #[inline]
+    pub func max(self: Self, other: Self) -> Self {
+        f64x2_max(self, other)
+    }
+}
