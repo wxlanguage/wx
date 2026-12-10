@@ -402,7 +402,7 @@ impl Semantics {
 								self.diagnostics.push(diagnostic);
 								Ok(())
 							}
-							Verdict::Poisoned => Ok(()),
+							Verdict::Poisoned | Verdict::Unsatisfied => Ok(()),
 							Verdict::Unchecked | Verdict::InProgress => {
 								unreachable!(
 									"a finished judgement has a verdict"
@@ -452,9 +452,9 @@ impl Semantics {
 								Ok(())
 							}
 							Verdict::Poisoned => Ok(()),
-							Verdict::Infinite => {
+							Verdict::Infinite | Verdict::Unsatisfied => {
 								unreachable!(
-									"only a member's value is judged finite"
+									"only a member's value is judged finite or bounded"
 								)
 							}
 							Verdict::Unchecked | Verdict::InProgress => {
@@ -1332,7 +1332,7 @@ mod tests {
 		let case = TestCase::new(indoc! {"
 			trait Tr: StackValue {
 				type This: StackValue;
-				func refined<Self: Tr::{ This = Self }>(self: Self::This);
+				func refined(self: Self::This) where (Self: Tr::{ This = Self });
 			}
 		"});
 		case.diagnostics().assert_none();
@@ -1347,7 +1347,7 @@ mod tests {
 			),
 			(
 				"struct S(); impl S { func f(self: _) {} }",
-				DiagnosticCode::InferInSignature,
+				DiagnosticCode::InferOutsideBody,
 			),
 			(
 				"struct S(); type Bad = Bad; impl S { func f(self: Bad) {} }",

@@ -392,16 +392,16 @@ pub trait Slice {
     /// The first value's address: a slice's pointer and an array's both
     /// start with it.
     #[inline]
-    func as_ref<Self: Slice::{ Value: Sized }, M: Memory>(
-        self: M::&Self,
-    ) -> M::&Self::Value {
+    func as_ref<M: Memory>(self: M::&Self) -> M::&Self::Value where (
+        Self: Slice::{ Value: Sized },
+    ) {
         transmute(address(self))
     }
 
     #[inline]
-    func as_mut<Self: Slice::{ Value: Sized }, M: Memory>(
-        self: M::*Self,
-    ) -> M::*Self::Value {
+    func as_mut<M: Memory>(self: M::*Self) -> M::*Self::Value where (
+        Self: Slice::{ Value: Sized },
+    ) {
         transmute(address(self))
     }
 
@@ -419,10 +419,13 @@ pub trait Slice {
 
     /// The `length` values of `self` starting at `start`. Traps if out of bounds.
     #[inline]
-    func subslice<
+    func subslice<M: Memory>(
+        self: M::&Self,
+        start: M::Size,
+        length: M::Size,
+    ) -> M::&[Self::Value] where (
         Self: Slice::{ Value: Sized::{ const SIZE: M::Size } },
-        M: Memory,
-    >(self: M::&Self, start: M::Size, length: M::Size) -> M::&[Self::Value] {
+    ) {
         if (start > self.len() || length > self.len() - start) { trap() };
         local ptr = RawPtr::from_ref(self.as_ref()).add(start);
         slice_from_parts(ptr.as_ref(), length)
@@ -430,10 +433,13 @@ pub trait Slice {
 
     /// The exclusive `length` values of `self` starting at `start`. Traps if out of bounds.
     #[inline]
-    func subslice_mut<
+    func subslice_mut<M: Memory>(
+        self: M::*Self,
+        start: M::Size,
+        length: M::Size,
+    ) -> M::*[Self::Value] where (
         Self: Slice::{ Value: Sized::{ const SIZE: M::Size } },
-        M: Memory,
-    >(self: M::*Self, start: M::Size, length: M::Size) -> M::*[Self::Value] {
+    ) {
         if (start > self.len() || length > self.len() - start) { trap() };
         local ptr = RawPtr::from_ptr(self.as_mut()).add(start);
         slice_from_parts_mut(ptr.as_ptr(), length)
@@ -441,9 +447,8 @@ pub trait Slice {
 
     /// Sets every value of `self` to `value`.
     #[inline]
-    func fill<Self: Slice::{ Value: StackValue + Sized }, M: Memory>(
-        self: M::*Self,
-        value: Self::Value,
+    func fill<M: Memory>(self: M::*Self, value: Self::Value) where (
+        Self: Slice::{ Value: StackValue + Sized },
     ) {
         loop (i: M::Size = 0) {
             if (i == self.len()) { break };
@@ -456,11 +461,10 @@ pub trait Slice {
     /// equally long. `src` may overlap `self`, or be in another memory with
     /// the same `Size`.
     #[inline]
-    func copy_from<
-        Self: Slice::{ Value: Sized::{ const SIZE: M::Size } },
-        M: Memory,
-        Src: Memory::{ Size = M::Size },
-    >(self: M::*Self, src: Src::&[Self::Value]) {
+    func copy_from<M: Memory, Src: Memory::{ Size = M::Size }>(
+        self: M::*Self,
+        src: Src::&[Self::Value],
+    ) where (Self: Slice::{ Value: Sized::{ const SIZE: M::Size } }) {
         if (self.len() != src.len()) { trap() };
         memory_copy(
             RawPtr::<Mem = M, T = u8>::from_addr(address(self)).as_ptr(),
@@ -472,13 +476,10 @@ pub trait Slice {
     /// `self` as consecutive chunks of `len` values, and the values left
     /// over at its end, fewer than `len`. Traps if `len` is zero.
     #[inline]
-    func as_chunks<
-        Self: Slice::{ Value: Sized::{ const SIZE: M::Size } },
-        M: Memory,
-    >(self: M::&Self, len: M::Size) -> (
+    func as_chunks<M: Memory>(self: M::&Self, len: M::Size) -> (
         M::&[[Self::Value]],
         M::&[Self::Value],
-    ) {
+    ) where (Self: Slice::{ Value: Sized::{ const SIZE: M::Size } }) {
         if (len == 0) { trap() };
         local count = self.len() / len;
         local chunked = count * len;
@@ -495,13 +496,10 @@ pub trait Slice {
     /// its end, fewer than a vector's lanes. A vector is laid out as its
     /// lanes' array, so this is `self` in place, wherever it starts.
     #[inline]
-    func as_vectors<
-        Self: Slice::{ Value: Lane + Sized::{ const SIZE: M::Size } },
-        M: Memory,
-    >(self: M::&Self) -> (
+    func as_vectors<M: Memory>(self: M::&Self) -> (
         M::&[Self::Value::Vector],
         M::&[Self::Value],
-    ) {
+    ) where (Self: Slice::{ Value: Lane + Sized::{ const SIZE: M::Size } }) {
         local lanes: M::Size = 16 / <Self::Value as Sized>::SIZE;
         local count = self.len() / lanes;
         // Both parts lie inside `self` by construction (`count * lanes` is
@@ -521,13 +519,10 @@ pub trait Slice {
 
     /// The exclusive `as_vectors`.
     #[inline]
-    func as_vectors_mut<
-        Self: Slice::{ Value: Lane + Sized::{ const SIZE: M::Size } },
-        M: Memory,
-    >(self: M::*Self) -> (
+    func as_vectors_mut<M: Memory>(self: M::*Self) -> (
         M::*[Self::Value::Vector],
         M::*[Self::Value],
-    ) {
+    ) where (Self: Slice::{ Value: Lane + Sized::{ const SIZE: M::Size } }) {
         local lanes: M::Size = 16 / <Self::Value as Sized>::SIZE;
         local count = self.len() / lanes;
         // Both parts lie inside `self` by construction (`count * lanes` is
@@ -547,13 +542,10 @@ pub trait Slice {
 
     /// The exclusive `as_chunks`.
     #[inline]
-    func as_chunks_mut<
-        Self: Slice::{ Value: Sized::{ const SIZE: M::Size } },
-        M: Memory,
-    >(self: M::*Self, len: M::Size) -> (
+    func as_chunks_mut<M: Memory>(self: M::*Self, len: M::Size) -> (
         M::*[[Self::Value]],
         M::*[Self::Value],
-    ) {
+    ) where (Self: Slice::{ Value: Sized::{ const SIZE: M::Size } }) {
         if (len == 0) { trap() };
         local count = self.len() / len;
         local chunked = count * len;
@@ -569,10 +561,11 @@ pub trait Slice {
     /// The rows of `self`, a slice of slices or of arrays, as one slice,
     /// row after row.
     #[inline]
-    func as_flattened<
+    func as_flattened<M: Memory>(
+        self: M::&Self,
+    ) -> M::&[<Self::Value as Slice>::Value] where (
         Self: Slice::{ Value: Slice::{ Value: Sized } },
-        M: Memory,
-    >(self: M::&Self) -> M::&[<Self::Value as Slice>::Value] {
+    ) {
         local cols = if (self.len() == 0) { 0 } else { self[0].&.len() };
         slice_from_parts(
             RawPtr::from_addr(address(self)).as_ref(),
@@ -582,10 +575,11 @@ pub trait Slice {
 
     /// The exclusive `as_flattened`.
     #[inline]
-    func as_flattened_mut<
+    func as_flattened_mut<M: Memory>(
+        self: M::*Self,
+    ) -> M::*[<Self::Value as Slice>::Value] where (
         Self: Slice::{ Value: Slice::{ Value: Sized } },
-        M: Memory,
-    >(self: M::*Self) -> M::*[<Self::Value as Slice>::Value] {
+    ) {
         local cols = if (self.len() == 0) { 0 } else { self[0].&.len() };
         slice_from_parts_mut(
             RawPtr::from_addr(address(self)).as_ptr(),
@@ -599,17 +593,17 @@ pub trait Slice {
 pub trait Array: Slice {
     const LEN: const_int;
 
-    func as_slice<
+    func as_slice<Mem: Memory>(self: Mem::&Self) -> Mem::&[Self::Value] where (
         Self: Sized + Array::{ const LEN: Mem::Size, Value: Sized },
-        Mem: Memory,
-    >(self: Mem::&Self) -> Mem::&[Self::Value] {
+    ) {
         slice_from_parts(transmute(self), Self::LEN)
     }
 
-    func as_slice_mut<
+    func as_slice_mut<Mem: Memory>(
+        self: Mem::*Self,
+    ) -> Mem::*[Self::Value] where (
         Self: Sized + Array::{ const LEN: Mem::Size, Value: Sized },
-        Mem: Memory,
-    >(self: Mem::*Self) -> Mem::*[Self::Value] {
+    ) {
         slice_from_parts_mut(transmute(self), Self::LEN)
     }
 }

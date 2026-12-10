@@ -346,7 +346,7 @@ impl BodyBuilder<'_, '_> {
 			&mut self.obligations.types,
 			self.scope,
 			ty,
-			&mut InferPolicy::Allow(&mut self.infer),
+			&mut InferPolicy::Infer(&mut self.infer),
 		);
 		let ty = self.context().normalized(ty);
 		self.check(value, ty)
@@ -391,7 +391,7 @@ impl BodyBuilder<'_, '_> {
 			&mut self.obligations.types,
 			self.scope,
 			ty,
-			&mut InferPolicy::Allow(&mut self.infer),
+			&mut InferPolicy::Infer(&mut self.infer),
 		);
 		self.context().normalized(ty)
 	}

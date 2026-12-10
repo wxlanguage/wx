@@ -658,10 +658,12 @@ fn test_format_where_clause_assoc_type_bound() {
 		"func f<Mem: Memory::{ Size = u32, Size: Unsigned }>(mem: Mem) -> Mem {}\n",
 	);
 
-	// A constant's entries keep their `const`; `Self` is printed as written.
+	// A constant's entries keep their `const`, in parameters and in `where`.
 	assert_eq!(
-		fmt("func f<Self: A::{ const N: u8 }, B: A::{ const N = 4 }>() {}"),
-		"func f<Self: A::{ const N: u8 }, B: A::{ const N = 4 }>() {}\n",
+		fmt(
+			"func f<B: A::{ const N = 4 }>() where (Self: A::{ const N: u8 }) {}"
+		),
+		"func f<B: A::{ const N = 4 }>() where (Self: A::{ const N: u8 }) {}\n",
 	);
 }
 

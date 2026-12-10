@@ -4,6 +4,11 @@ Status: implemented (6d-1, 6d-2); 6d-3 open. Step 6d of `tir-assumption-env-plan
 (a trait impl function's `Self` entry) needs it; type alias bounds
 (`type X: Debug = u32`) would go through the same mechanism later.
 
+> The `Self` entry (`func f<Self: …>`) is gone since 2026-12-10: it is
+> written `where (Self: …)` (`notes/where-clauses.md`), and a trait impl
+> function's bound on `Self` is deferred exactly as the entry was. "Entry"
+> below means that bound.
+>
 > Partly superseded by `member-selection-and-equalities.md` (decided
 > 2026-11-26, not implemented): every item's clauses are completed, the
 > `Self` entry becoming one case of a general `where`; an env's own
@@ -16,12 +21,12 @@ Status: implemented (6d-1, 6d-2); 6d-3 open. Step 6d of `tir-assumption-env-plan
 trait Show { func show(self: Self); }
 trait Container {
     type Item;
-    func show<Self: Container where { Item: Show }>(self: Self);
+    func show(self: Self) where (Self: Container::{ Item: Show });
 }
 struct Wrap<T>(inner: T);
 impl<T> Container for Wrap<T> {
     type Item = T;
-    func show<Self: Container where { Item: Show }>(self: Self) {
+    func show(self: Self) where (Self: Container::{ Item: Show }) {
         self.inner.show()        // asks: T: Show
     }
 }
@@ -82,7 +87,7 @@ this is the mechanism for it; alias bounds would reuse it.
 impl env              the impl's clauses
   └ signature env     the function's own parameters' clauses (the impl's
                       env when it writes none), final at construction
-      └ completed env the Self entry's clauses, normalized
+      └ completed env the clauses of its `where (Self: …)`, normalized
 ```
 
 - **Every env is complete when it is made and never changes.** The entry's
@@ -198,6 +203,8 @@ own (`own_requirements`), not whether it has parameters.
   there, projections are kept as written.
 - No separate pass after signatures, and no env rewritten by a phase that
   must run at the right moment.
-- A trait impl function's `Self` entry lowers about the impl's target
-  (`self_entry` in `signatures.rs`); its clauses are only usable once this
-  exists.
+- A trait impl function's `where (Self: …)` bound is about the impl's
+  target, which is not abstract, so it is a requirement only until this
+  rewrites it (`resolve_generic_params` in `signatures.rs`); its clauses
+  are only usable once this exists. (Written `<Self: …>` before the item-level
+  `where` clause, `notes/where-clauses.md`.)

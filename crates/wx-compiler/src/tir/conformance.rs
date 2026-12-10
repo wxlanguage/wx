@@ -43,8 +43,8 @@ use super::resolutions::{Reference, Site};
 use super::satisfaction::bound_type_args;
 use super::signatures::{Semantics, SemanticsBuilder};
 use super::solver::{
-	ImplMember, NormalizationDepth, RewriteMode, SolverError, Subjects,
-	UnsatisfiedClause,
+	Definition, ImplMember, NormalizationDepth, RewriteMode, SolverError,
+	Subjects, UnsatisfiedClause, Verdict,
 };
 use super::types::ImplArgs;
 use super::types::{
@@ -151,6 +151,10 @@ impl Semantics {
 		let Some(range) = clauses.final_range() else {
 			unreachable!("every signature exists when declarations are checked")
 		};
+		let written = clauses
+			.written_range()
+			.expect("final clauses have a written prefix")
+			.len() as u32;
 		let substitution = Substitution {
 			frames: &self.generic_frames,
 			frame,
@@ -188,7 +192,10 @@ impl Semantics {
 				}
 			})
 			.collect();
-		PublishedClauses::Final(self.clauses.push(&instantiated))
+		PublishedClauses::Final {
+			all: self.clauses.push(&instantiated),
+			written,
+		}
 	}
 
 	/// Proves the clauses `function`'s own env states in `contract`, where
@@ -220,13 +227,14 @@ impl Semantics {
 			rewriting_env: env,
 			parent_env: self.impl_env(strings, function),
 		};
-		let Some(own) = requirements.final_range() else {
+		let Some(own) = requirements.written_range() else {
 			unreachable!("every signature exists when declarations are checked")
 		};
 		let mut rewritten = RewrittenClauses::default();
 		self.rewrite_own_clauses(strings, scope, own, &mut rewritten);
-		let clauses =
-			PublishedClauses::Final(self.clauses.push(&rewritten.assumed));
+		let clauses = PublishedClauses::all_written(
+			self.clauses.push(&rewritten.assumed),
+		);
 		let arguments: Box<[TypeIndex]> =
 			self.generic_frames.identity_args(frame).into();
 		let mut failures = Vec::new();
@@ -240,44 +248,14 @@ impl Semantics {
 			None,
 		)?;
 		if !holds {
-			// The written bound each failure came from.
-			let mut reported = Vec::new();
+			// The solver reports at most one failure per written bound.
 			for failure in failures {
-				let origin = match failure {
-					UnsatisfiedClause::Trait {
-						trait_index,
-						source,
-						..
-					} => self
-						.clauses
-						.traits(clauses.range())
-						.find(|clause| {
-							clause.trait_index == trait_index
-								&& clause.source == source
-						})
-						.map(|clause| clause.origin),
-					UnsatisfiedClause::Equality { source, .. } => self
-						.clauses
-						.equalities(clauses.range())
-						.find(|clause| clause.source == source)
-						.map(|clause| clause.origin),
-					UnsatisfiedClause::Representable { source, .. } => self
-						.clauses
-						.representable(clauses.range())
-						.find(|clause| clause.source == source)
-						.map(|clause| clause.origin),
-				}
-				.expect("a failure is one of the proved clauses");
-				if reported.contains(&origin) {
-					continue;
-				}
-				reported.push(origin);
 				self.report_stricter_bound(
 					strings,
 					env,
 					trait_index,
 					(declaration, function),
-					origin,
+					failure.origin(),
 					&failure,
 				);
 			}
@@ -1116,20 +1094,32 @@ impl<'ast> SemanticsBuilder<'ast> {
 			else {
 				continue;
 			};
-			// The value's own judgement (`TypeObligation::AssocValue`) reports a value
-			// that has no meaning; one the impl omits with no default is
-			// reported missing above.
-			let value = match sema.assoc_value(
-				self.strings,
-				ImplMember {
-					impl_index,
-					declaration: declaration_index,
-				},
-				None,
-			) {
-				Ok(value) => value,
+			// `assoc_value` already checked the trait's bounds on this member:
+			// `Ok` means they hold, `Unsatisfied` means they failed and we
+			// report the diagnostic at the written value (or the impl target
+			// for an inherited default), and every other error was reported by
+			// its own owner.
+			let member = ImplMember {
+				impl_index,
+				declaration: declaration_index,
+			};
+			let value = match sema.assoc_value(self.strings, member, None) {
+				Ok(_) => continue,
 				Err(SolverError::Pending) => return Err(SolverError::Pending),
-				Err(_) => continue,
+				Err(_) => {
+					if *sema.solver.verdict(Definition::Member(member))
+						!= Verdict::Unsatisfied
+					{
+						continue;
+					}
+					match sema.impl_member_value(member) {
+						Ok(value) => value,
+						Err(SolverError::Pending) => {
+							return Err(SolverError::Pending);
+						}
+						Err(_) => continue,
+					}
+				}
 			};
 			// A written value is pointed at; an inherited default is written
 			// in the trait, so the impl's target stands for it.

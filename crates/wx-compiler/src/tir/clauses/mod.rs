@@ -236,21 +236,32 @@ pub(super) enum PublishedClauses {
 	/// failure from what the values will decide. Not an answer
 	/// (`SolverError::Pending`); ask again once construction has advanced.
 	Provisional(ClauseRange),
-	/// Every clause. A proof reads memberships before equalities whatever
-	/// their order in the run.
-	Final(ClauseRange),
+	/// Every clause, laid out as `[written .. | inherited ..]`. Assumptions
+	/// read `all`; requirement proofs read only the `written` prefix.
+	Final { all: ClauseRange, written: u32 },
 }
 
 impl PublishedClauses {
 	/// A subject whose bounds are not published yet.
 	pub(super) const PENDING: Self = Self::Provisional(ClauseRange::EMPTY);
 	/// A subject that assumes nothing.
-	pub(super) const NONE: Self = Self::Final(ClauseRange::EMPTY);
+	pub(super) const NONE: Self = Self::Final {
+		all: ClauseRange::EMPTY,
+		written: 0,
+	};
+
+	/// A final run whose clauses are all directly written (none inherited).
+	pub(super) fn all_written(all: ClauseRange) -> Self {
+		Self::Final {
+			all,
+			written: all.len,
+		}
+	}
 
 	/// What is published: the memberships, or the whole run.
 	pub(super) fn range(self) -> ClauseRange {
 		match self {
-			Self::Provisional(range) | Self::Final(range) => range,
+			Self::Provisional(range) | Self::Final { all: range, .. } => range,
 		}
 	}
 
@@ -258,7 +269,21 @@ impl PublishedClauses {
 	pub(super) fn final_range(self) -> Option<ClauseRange> {
 		match self {
 			Self::Provisional(_) => None,
-			Self::Final(range) => Some(range),
+			Self::Final { all, .. } => Some(all),
+		}
+	}
+
+	/// The directly written prefix once published; `None` while provisional.
+	/// Requirement proofs (`satisfies_clauses`) read only this prefix, since
+	/// proving a written bound already guarantees its trait's/typeset's
+	/// inherited clauses.
+	pub(super) fn written_range(self) -> Option<ClauseRange> {
+		match self {
+			Self::Provisional(_) => None,
+			Self::Final { all, written } => Some(ClauseRange {
+				start: all.start,
+				len: written,
+			}),
 		}
 	}
 
@@ -271,6 +296,23 @@ impl PublishedClauses {
 	/// Whether the clauses are final and state nothing.
 	pub(super) fn is_empty(self) -> bool {
 		self.final_range().is_some_and(|range| range.len() == 0)
+	}
+}
+
+/// Clauses collected in two buckets before publishing into `ClauseArena`:
+/// `written` (directly stated on a bound or its `{ ... }` bindings) and
+/// `inherited` (expanded from a trait's/typeset's own declaration).
+pub(super) struct PartitionedClauses<T> {
+	pub(super) written: Vec<T>,
+	pub(super) inherited: Vec<T>,
+}
+
+impl<T> Default for PartitionedClauses<T> {
+	fn default() -> Self {
+		Self {
+			written: Vec::new(),
+			inherited: Vec::new(),
+		}
 	}
 }
 
@@ -328,32 +370,45 @@ impl ClauseArena {
 		}
 	}
 
-	/// The provisional run of `traits`.
+	/// The provisional run of `written` then `inherited` memberships.
 	pub(super) fn push_traits(
 		&mut self,
-		traits: &[TraitClause],
+		written: &[TraitClause],
+		inherited: &[TraitClause],
 	) -> ClauseRange {
 		let start = u32::try_from(self.clauses.len())
 			.expect("clause arena exceeded u32 index capacity");
-		self.clauses
-			.extend(traits.iter().copied().map(Clause::Trait));
+		self.clauses.extend(
+			written.iter().chain(inherited).copied().map(Clause::Trait),
+		);
 		ClauseRange {
 			start,
-			len: u32::try_from(traits.len()).unwrap(),
+			len: u32::try_from(written.len() + inherited.len()).unwrap(),
 		}
 	}
 
-	/// The final run of `traits`, then the clauses the values decide.
+	/// The final run laid out as `[written traits, written values | inherited
+	/// traits, inherited values]`.
 	pub(super) fn push_final(
 		&mut self,
-		traits: &[TraitClause],
-		values: &[Clause],
-	) -> ClauseRange {
-		let range = self.push_traits(traits);
-		self.clauses.extend_from_slice(values);
-		ClauseRange {
-			len: range.len + u32::try_from(values.len()).unwrap(),
-			..range
+		written_traits: &[TraitClause],
+		written_values: &[Clause],
+		inherited_traits: &[TraitClause],
+		inherited_values: &[Clause],
+	) -> PublishedClauses {
+		let start = u32::try_from(self.clauses.len())
+			.expect("clause arena exceeded u32 index capacity");
+		self.clauses
+			.extend(written_traits.iter().copied().map(Clause::Trait));
+		self.clauses.extend_from_slice(written_values);
+		let written = u32::try_from(self.clauses.len()).unwrap() - start;
+		self.clauses
+			.extend(inherited_traits.iter().copied().map(Clause::Trait));
+		self.clauses.extend_from_slice(inherited_values);
+		let len = u32::try_from(self.clauses.len()).unwrap() - start;
+		PublishedClauses::Final {
+			all: ClauseRange { start, len },
+			written,
 		}
 	}
 }
@@ -374,7 +429,7 @@ pub(super) struct AssumptionEnv {
 /// it, its clauses as written, which path selection reads; `normalization`
 /// leads to its normalized env, which everything after construction reads,
 /// its clauses rewritten by the equalities in scope
-/// (`Semantics::normalize_env`). A trait impl function's `Self` entry is in
+/// (`Semantics::normalize_env`). A trait impl function's bound on `Self` is in
 /// `requirements` only, never in `written`.
 #[derive(Clone, Copy)]
 struct FrameClauses {
@@ -463,7 +518,7 @@ impl AssumptionEnvArena {
 		reflexive: Option<(TypeIndex, TraitIdx)>,
 		clauses: ClauseRange,
 	) -> AssumptionEnvIdx {
-		self.push(parent, reflexive, PublishedClauses::Final(clauses))
+		self.push(parent, reflexive, PublishedClauses::all_written(clauses))
 	}
 
 	/// Records that `frame`, just pushed, is read in `env`: its own, whose
@@ -730,7 +785,7 @@ impl Semantics {
 	pub(super) fn collect_value_clauses(
 		&mut self,
 		strings: &StringInterner,
-		out: &mut Vec<Clause>,
+		out: &mut PartitionedClauses<Clause>,
 		subject: TypeIndex,
 		ids: &[SourceClauseId],
 		name: SymbolU32,
@@ -747,7 +802,12 @@ impl Semantics {
 			conflicts: Vec::new(),
 		};
 		for &id in ids {
-			builder.collect(subject, id, id);
+			builder.collect_written(subject, id, id);
+		}
+		let written_eq_len = builder.equalities.len();
+		let written_rep_len = builder.representable.len();
+		for &id in ids {
+			builder.collect_inherited(subject, id, id);
 		}
 		let ValueClauseBuilder {
 			equalities,
@@ -764,8 +824,30 @@ impl Semantics {
 				conflict,
 			));
 		}
-		out.extend(equalities.into_iter().map(Clause::Equality));
-		out.extend(representable.into_iter().map(Clause::Representable));
+		out.written.extend(
+			equalities[..written_eq_len]
+				.iter()
+				.copied()
+				.map(Clause::Equality),
+		);
+		out.written.extend(
+			representable[..written_rep_len]
+				.iter()
+				.copied()
+				.map(Clause::Representable),
+		);
+		out.inherited.extend(
+			equalities[written_eq_len..]
+				.iter()
+				.copied()
+				.map(Clause::Equality),
+		);
+		out.inherited.extend(
+			representable[written_rep_len..]
+				.iter()
+				.copied()
+				.map(Clause::Representable),
+		);
 	}
 }
 
@@ -794,10 +876,9 @@ struct ValueClauseBuilder<'a> {
 }
 
 impl ValueClauseBuilder<'_> {
-	/// The equalities and representability clauses the written bound `id`
-	/// states about `subject`, its nested bounds' included, then its trait's
-	/// own, as brought in by `origin`.
-	fn collect(
+	/// The equalities and representability clauses written directly on `id`
+	/// and its nested `{ ... }` bindings, as brought in by `origin`.
+	fn collect_written(
 		&mut self,
 		subject: TypeIndex,
 		id: SourceClauseId,
@@ -830,7 +911,7 @@ impl ValueClauseBuilder<'_> {
 				BindingRequirement::Bound(target, nested) => {
 					let projection = target.project(self.types, subject);
 					for &nested in nested {
-						self.collect(projection, nested, origin);
+						self.collect_written(projection, nested, origin);
 					}
 				}
 				BindingRequirement::Representable(target, ty) => {
@@ -841,6 +922,25 @@ impl ValueClauseBuilder<'_> {
 						source,
 						origin,
 					});
+				}
+			}
+		}
+	}
+
+	/// The equalities and representability clauses inherited from `id`'s
+	/// trait (and its nested bounds' traits), as brought in by `origin`.
+	fn collect_inherited(
+		&mut self,
+		subject: TypeIndex,
+		id: SourceClauseId,
+		origin: SourceClauseId,
+	) {
+		let bound = self.source_clauses.get(id);
+		for binding in &bound.bindings {
+			if let BindingRequirement::Bound(target, nested) = &binding.kind {
+				let projection = target.project(self.types, subject);
+				for &nested in nested {
+					self.collect_inherited(projection, nested, origin);
 				}
 			}
 		}
@@ -893,17 +993,33 @@ impl ValueClauseBuilder<'_> {
 	}
 }
 
-/// Adds `clause` unless the same membership is already there; the first
-/// source of a membership is the one diagnostics name.
-pub(super) fn push_trait_clause(
-	out: &mut Vec<TraitClause>,
-	clause: TraitClause,
-) {
-	if !out.iter().any(|existing| {
-		existing.subject == clause.subject
-			&& existing.trait_index == clause.trait_index
-	}) {
-		out.push(clause);
+impl PartitionedClauses<TraitClause> {
+	/// Adds a directly written membership unless already written; removes any
+	/// earlier inherited copy of the same membership so it is not duplicated.
+	pub(super) fn push_written(&mut self, clause: TraitClause) {
+		if self.written.iter().any(|existing| {
+			existing.subject == clause.subject
+				&& existing.trait_index == clause.trait_index
+		}) {
+			return;
+		}
+		self.inherited.retain(|existing| {
+			!(existing.subject == clause.subject
+				&& existing.trait_index == clause.trait_index)
+		});
+		self.written.push(clause);
+	}
+
+	/// Adds an inherited membership unless already present (written or
+	/// inherited).
+	pub(super) fn push_inherited(&mut self, clause: TraitClause) {
+		if self.written.iter().chain(&self.inherited).any(|existing| {
+			existing.subject == clause.subject
+				&& existing.trait_index == clause.trait_index
+		}) {
+			return;
+		}
+		self.inherited.push(clause);
 	}
 }
 
@@ -1286,7 +1402,7 @@ impl From<PublishedClauses> for Readiness {
 	fn from(clauses: PublishedClauses) -> Self {
 		match clauses {
 			PublishedClauses::Provisional(_) => Readiness::Pending,
-			PublishedClauses::Final(_) => Readiness::Ready,
+			PublishedClauses::Final { .. } => Readiness::Ready,
 		}
 	}
 }
@@ -1537,7 +1653,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 	pub(super) fn inherit_trait_clauses(
 		&mut self,
 		sema: &mut Semantics,
-		out: &mut Vec<TraitClause>,
+		out: &mut PartitionedClauses<TraitClause>,
 		subject: TypeIndex,
 		bound: SourceClauseId,
 		origin: SourceClauseId,
@@ -1560,15 +1676,12 @@ impl<'ast> SemanticsBuilder<'ast> {
 			let trait_args = sema
 				.types
 				.substitute_type_list(clause.trait_args, substitution);
-			push_trait_clause(
-				out,
-				TraitClause {
-					subject,
-					trait_args,
-					origin,
-					..*clause
-				},
-			);
+			out.push_inherited(TraitClause {
+				subject,
+				trait_args,
+				origin,
+				..*clause
+			});
 		}
 	}
 

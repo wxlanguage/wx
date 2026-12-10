@@ -2132,7 +2132,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				segment_mode,
 			) {
 				if member == TypeIndex::ERROR {
-					if let InferPolicy::Allow(infer) = infer_policy {
+					if let InferPolicy::Infer(infer) = infer_policy {
 						infer.bind_to_error(&sema.types, current);
 					}
 					return member;
@@ -2166,7 +2166,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				noun,
 				lookup,
 			) else {
-				if let InferPolicy::Allow(infer) = infer_policy {
+				if let InferPolicy::Infer(infer) = infer_policy {
 					infer.bind_to_error(&sema.types, current);
 				}
 				return TypeIndex::ERROR;
@@ -2194,7 +2194,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				segment_mode,
 			);
 			if resolved == TypeIndex::ERROR {
-				if let InferPolicy::Allow(infer) = infer_policy {
+				if let InferPolicy::Infer(infer) = infer_policy {
 					infer.bind_to_error(&sema.types, current);
 				}
 				return TypeIndex::ERROR;

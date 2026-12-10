@@ -150,7 +150,8 @@ reference sibling package parameters; cyclic defaults are reported as
 
 - The item-level `where (…)` clause, after every item header (`func f<T>()
   where (T: Trait)`, `struct Pair<T>(a: T, b: T) where (T: Eq);`). It
-  replaces core's `<Self: …>` workaround in methods.
+  replaced core's `<Self: …>` workaround in methods; see
+  `notes/where-clauses.md`.
 - `notes/imports-and-exports-as-attributes.md`: import blocks and export
   items as `#[import]` / `#[export]` attributes. Deferred.
 - Generic traits (`notes/generic-traits.md`): their parameters take `<…>`

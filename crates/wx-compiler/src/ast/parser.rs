@@ -1325,19 +1325,20 @@ impl<'ctx> Parser<'ctx> {
 	}
 
 	/// An identifier. A keyword is reported as reserved and read as the
-	/// identifier it spells, so what follows it is still parsed. Where a
-	/// keyword is an identifier (`Self`, `self`, a path's `mod`), the caller
-	/// matches it and reads it as the symbol it spells.
+	/// error name, as a missing one is, so what follows it is still parsed
+	/// and nothing can refer to what it names. Where a keyword is an
+	/// identifier (`Self`, `self`, a path's `mod`), the caller matches it
+	/// and reads it as the symbol it spells.
 	fn expect_identifier(&mut self) -> Result<Spanned<SymbolU32>, ()> {
 		let token = self.lexer.next();
 		let inner = match token.inner {
 			Token::Identifier => self
 				.strings
 				.get_or_intern(token.span.extract_str(self.source)),
-			Token::Keyword(keyword) => {
+			Token::Keyword(_) => {
 				self.diagnostics
 					.push(report_reserved_identifier(self.file_id, token.span));
-				keyword.symbol()
+				Keyword::Error.symbol()
 			}
 			_ => {
 				self.diagnostics.push(report_unexpected_token(
@@ -1731,15 +1732,7 @@ impl<'ctx> Parser<'ctx> {
 			Some(Keyword::Const) => Some(self.lexer.next().span),
 			_ => None,
 		};
-		// `Self` is a name here, as `self` is among a function's
-		// parameters; where it may stand is the signature's to check.
-		let name = match self.peek_keyword() {
-			Some(Keyword::SelfPascal) => Spanned {
-				inner: Keyword::SelfPascal.symbol(),
-				span: self.lexer.next().span,
-			},
-			_ => self.expect_identifier()?,
-		};
+		let name = self.expect_identifier()?;
 		let (param, end) = match const_span {
 			// A constant's type is always written: nothing else says what
 			// its values are.

@@ -763,7 +763,8 @@ impl Semantics {
 		Ok(())
 	}
 
-	/// An equality a `Self` entry states that holds only for some of the
+	/// An equality a trait impl function's bound on `Self` states that holds
+	/// only for some of the
 	/// impl's arguments (`Item = u8` where `Item` is `T`): assuming it would
 	/// make a parameter equal a type, which no assumption can state.
 	fn report_unassumable_equality(
@@ -1371,7 +1372,7 @@ fn report_type_arg_count_mismatch(
 		.with_labels(labels)
 }
 
-/// A `Self` entry's clause that normalizes to a statement about a type with a
+/// A clause of a trait impl function's bound on `Self` that normalizes to a statement about a type with a
 /// parameter that is not abstract, which no lookup would read.
 fn report_unassumable_clause(
 	at: SourceSpan,

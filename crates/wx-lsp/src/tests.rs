@@ -1421,11 +1421,11 @@ fn hover_separates_trait_impl_and_function_type_params() {
 	let source = indoc::indoc! {"
 		struct Wrapper<T: StackValue>(value: T);
 		trait Convert: StackValue {
-		    func convert<Self: StackValue, U: StackValue>(self: Self, value: U) -> U;
+		    func convert<U: StackValue>(self: Self, value: U) -> U where (Self: StackValue);
 		    func identity(self: Self) -> Self;
 		}
 		impl<T: StackValue> Wrapper<T>: Convert {
-		    func convert<Self: StackValue, U: StackValue>(self: Self, value: U) -> U { value }
+		    func convert<U: StackValue>(self: Self, value: U) -> U where (Self: StackValue) { value }
 		    func identity(self: Self) -> Self { self }
 		}
 		func main() -> u32 {

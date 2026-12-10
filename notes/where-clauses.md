@@ -1,7 +1,8 @@
 # Item-level `where (…)` clauses
 
-Status: planned 2026-12-10, nothing implemented. Decisions below are
-settled with Artem; [Open](#open) lists what is not.
+Status: steps 1 (syntax, 9a4d448a), 2 (checking) and 3 (the workaround
+removed) implemented 2026-12-10; step 4 is later work. Decisions below are settled with Artem;
+[Open](#open) lists what is not.
 
 Related: `notes/type-application-and-packages.md` (the clause's syntax and
 why `where` was freed for it), `notes/constant-clauses.md` (constant
@@ -82,15 +83,10 @@ directly, so the special case goes away.
 
 ## Data
 
-- `ast::Generics` holds both parts of the header:
-  - `params: List<GenericParam>`, with `params_span: Option<TextSpan>`
-    (the `<…>`, when written; today's `span`);
-  - `predicates: List<WherePredicate>`, with `where_span:
-    Option<TextSpan>`.
-
-  An item has a `Generics` entry when it writes either part. Users of
-  `generics.span` (`decls.rs`, `report_imported_generics`, the impl
-  header's span) move to `params_span`.
+- `ast::ItemScope { params: Option<GenericParams>, predicates:
+  Option<Predicates> }` holds both parts of the header, each with its list
+  and its own span (`<…>`, and `where` through `)`). An item has an
+  `ItemScope` when it writes either part.
 - `ast::WherePredicate::Bound { subject: TypeId, bound: BoundId }`. The
   bound is parsed by the existing bound parser, so `+`, `Trait::{ … }`
   and nesting are the same as in an inline bound. `WherePredicate` is an
@@ -134,6 +130,33 @@ directly, so the special case goes away.
   predicates is reported as an unsupported subject. The clause itself is
   accepted; what it may state widens with step 4.
 
+As implemented:
+
+- `resolve_generic_params` takes the item's `Option<ItemScope>` and builds
+  one list of `WrittenBound { subject, name, bounds }`: each parameter's,
+  then each predicate's, merged into an existing entry on the same
+  subject. Every bound is a requirement; it is assumed as written only
+  when its subject `is_abstract` (a parameter or a projection out of one).
+  Any other subject (a trait impl's target) is assumed only through
+  `normalize_env`. The flag that marked this by where the bound was
+  written is gone; entries on such subjects are sorted first.
+- `where_subject` resolves a predicate's subject in the item's frame and
+  accepts the three subjects above; a subject that fails to resolve was
+  already reported, any other is reported as `Unsupported` ("this `where`
+  subject is not supported yet").
+- The trait arm passes its supertraits plus each `where (Self: …)`
+  predicate's bound to `resolve_subject_bounds`, so cycles and the
+  supertrait queries (`written_supertraits`, hover's bound lists) see
+  them like written supertraits.
+- An import's clause is checked through its signature as any function's.
+  Package types and associated types report each predicate, since they
+  have no frame of their own to bound yet.
+- Completion reads predicates' subjects and bounds in every item's
+  header.
+- Tests in `tir/typecheck.rs` (`a_where_bound_…`, `a_parameters_inline_
+  and_where_bounds_merge`, `a_traits_where_bound_on_self_is_a_supertrait`,
+  …). All 46 examples build byte-identical.
+
 ### 3. Remove the workaround
 
 - Rewrite core's 12 methods that write `<Self: …>` to `where (Self: …)`.
@@ -147,6 +170,20 @@ directly, so the special case goes away.
   a reserved name, suggesting `where (Self: …)`. `MisplacedSelfBound`
   (E2099) is removed, or kept for that message if it is the closest
   existing code.
+
+As implemented:
+
+- Core's 14 methods (the plan counted 12) write `where (Self: …)`.
+- `self_entry`, `is_self_entry`, the entry's bookkeeping and
+  `MisplacedSelfBound` (E2099) are gone. A parameter written `Self` is a
+  keyword used as a name like any other: the parser reports it (E1007) and
+  recovers every reserved name as the error symbol, as it does a missing
+  name. The parameter is still declared and checked, but nothing can refer
+  to it, so the item's `Self` keeps its meaning.
+- The entry's tests in `tir/typecheck.rs`, `obligations.rs`, the
+  formatter and the language server write `where`; the old rule's tests are
+  `self_cannot_be_declared_as_a_parameter` (parser) and
+  `a_parameter_written_self_is_declared_but_cannot_be_named` (checker).
 
 ### 4. Later
 

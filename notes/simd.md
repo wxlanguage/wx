@@ -182,8 +182,9 @@ comes from `M`, so multi-memory and memory64 work from the start.
 From scalars to vectors, core gives, like `as_chunks`:
 
 ```wx
-func as_vectors<Self: Slice::{ Value: Lane }, M: Memory>(self: M::&Self)
+func as_vectors<M: Memory>(self: M::&Self)
     -> (M::&[Self::Value::Vector], M::&[Self::Value])   // vectors, scalar tail
+    where (Self: Slice::{ Value: Lane })
 ```
 
 Lane alignment is what makes this a plain `from_flat_parts` and `subslice`

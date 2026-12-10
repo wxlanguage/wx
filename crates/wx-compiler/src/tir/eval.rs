@@ -32,6 +32,7 @@
 //! instance, so its failure is reported by the reader that first asks for it.
 
 use codespan_reporting::diagnostic::Diagnostic;
+use smallvec::SmallVec;
 use string_interner::symbol::SymbolU32;
 
 use super::body::{
@@ -48,8 +49,8 @@ use super::members::{TraitImplLookup, TraitMemberSelection};
 use super::numbers::DecimalFloat;
 use super::signatures::Semantics;
 use super::solver::{
-	NormalizationDepth, RewriteMode, Solver, SolverError, SolverFrame,
-	metadata_len,
+	ImplMember, NormalizationDepth, RewriteMode, Solver, SolverError,
+	SolverFrame, metadata_len,
 };
 use super::types::{Primitive, Substitution, Type, TypeIndex, TypeList};
 use crate::ast::{BinaryOp, StringInterner, UnaryOp};
@@ -2471,8 +2472,8 @@ impl Semantics {
 			return Err(ConstValueState::NoValue);
 		};
 		let size = self
-			.memory_size_type(memory.memory, memory.args)
-			.ok_or(ConstValueState::Poisoned)?;
+			.memory_size_type(strings, memory.memory, memory.args)
+			.map_err(|_| ConstValueState::Poisoned)?;
 		let size = self
 			.normalize(
 				strings,
@@ -2513,23 +2514,39 @@ impl Semantics {
 		}
 	}
 
-	/// The `Size` type declared for `memory_index`, substituted with its
-	/// package instance's `type_args` when parameterized.
+	/// The `Size` type declared for `memory_index`, judged via `assoc_value`
+	/// and substituted with its package instance's `type_args` when
+	/// parameterized.
 	pub(super) fn memory_size_type(
 		&mut self,
+		strings: &StringInterner,
 		memory_index: MemoryIdx,
 		type_args: TypeList,
-	) -> Option<TypeIndex> {
-		let size_alias = self.decls.memories[usize::from(memory_index)]
-			.size_assoc_type_index;
-		let alias = self.alias(size_alias)?;
-		let value = alias.value?;
+	) -> Result<TypeIndex, SolverError> {
+		let decl = &self.decls.memories[usize::from(memory_index)];
+		let trait_impl_index = decl.trait_impl_index;
+		let size_alias = decl.size_assoc_type_index;
+		let Some(declaration) = self.decls.intrinsics.memory_size else {
+			return Err(SolverError::Poisoned);
+		};
+		let value = self.assoc_value(
+			strings,
+			ImplMember {
+				impl_index: trait_impl_index,
+				declaration,
+			},
+			None,
+		)?;
 		if type_args.is_empty() {
-			return Some(value);
+			return Ok(value);
 		}
-		let frame = alias.generic_params;
-		let args: Box<[TypeIndex]> = self.types.list(type_args).into();
-		Some(self.types.substitute(
+		let frame = self
+			.alias(size_alias)
+			.ok_or(SolverError::Pending)?
+			.generic_params;
+		let args: SmallVec<[TypeIndex; 4]> =
+			SmallVec::from_slice(self.types.list(type_args));
+		Ok(self.types.substitute(
 			value,
 			Substitution {
 				frames: &self.generic_frames,

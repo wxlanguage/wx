@@ -1395,7 +1395,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 					&mut self.obligations.types,
 					self.scope,
 					segment,
-					&mut InferPolicy::Allow(&mut self.infer),
+					&mut InferPolicy::Infer(&mut self.infer),
 				);
 				self.sema.diagnostics.push(report_type_args_not_allowed(
 					self.builder.strings,
@@ -1435,7 +1435,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 							&mut self.obligations.types,
 							self.scope,
 							segment,
-							&mut InferPolicy::Allow(&mut self.infer),
+							&mut InferPolicy::Infer(&mut self.infer),
 						);
 						self.sema.diagnostics.push(
 							report_type_args_not_allowed(
@@ -1747,7 +1747,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 				&mut self.obligations.types,
 				self.scope,
 				prefix,
-				&mut InferPolicy::Allow(&mut self.infer),
+				&mut InferPolicy::Infer(&mut self.infer),
 			);
 			return ValuePath::Member(MemberPath::new(receiver, member));
 		}
@@ -1779,7 +1779,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			key,
 			&instances,
 			stopped,
-			&mut InferPolicy::Allow(&mut self.infer),
+			&mut InferPolicy::Infer(&mut self.infer),
 			OmittedTypeArgs::Inferred,
 		);
 		let receiver = self.builder.resolve_type_member_path(
@@ -1788,7 +1788,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			self.scope,
 			head,
 			&prefix[stop + 1..],
-			&mut InferPolicy::Allow(&mut self.infer),
+			&mut InferPolicy::Infer(&mut self.infer),
 		);
 		ValuePath::Member(MemberPath::new(receiver, member))
 	}
@@ -1959,7 +1959,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 				key,
 				&instances,
 				segment,
-				&mut InferPolicy::Allow(&mut self.infer),
+				&mut InferPolicy::Infer(&mut self.infer),
 				OmittedTypeArgs::Inferred,
 			);
 			if let Some(expr) = self.try_build_type_construction(
@@ -2293,7 +2293,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			segment,
 			params_frame,
 			owner,
-			&mut InferPolicy::Allow(&mut self.infer),
+			&mut InferPolicy::Infer(&mut self.infer),
 			OmittedTypeArgs::Inferred,
 		) else {
 			slots.fill(Some(TypeIndex::ERROR));
@@ -2461,7 +2461,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 				&mut self.obligations.types,
 				self.scope,
 				segment,
-				&mut InferPolicy::Allow(&mut self.infer),
+				&mut InferPolicy::Infer(&mut self.infer),
 			);
 			self.sema.diagnostics.push(
 				self.sema.report_type_args_on_impl_self(
@@ -3156,12 +3156,21 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		if self.body.ty(expr) == TypeIndex::NEVER {
 			return;
 		}
-		// A target with an error anywhere in it (`heap::&[u8; NOPE]`) was
-		// reported where it was written.
-		if self.sema.types.has_error(target) {
-			self.body.set_ty(expr, TypeIndex::ERROR);
-			return;
-		}
+		// A target with an error anywhere in it (`heap::&[u8; NOPE]`), or a
+		// projection that failed to normalize (e.g. a poisoned `heap::Size`),
+		// was reported where it was written.
+		let span = self.body.span(expr);
+		let target =
+			match self
+				.context()
+				.normalize_at(target, RewriteMode::Types, span)
+			{
+				Ok(target) if !self.sema.types.has_error(target) => target,
+				_ => {
+					self.body.set_ty(expr, TypeIndex::ERROR);
+					return;
+				}
+			};
 		// An untyped constant's body is of its kind already, and stays
 		// untyped.
 		if target.is_const_kind() {
@@ -7103,12 +7112,12 @@ mod tests {
 
 	#[test]
 	fn a_trait_function_bounding_self_assumes_it_in_its_body() {
-		// `Self` written first is no parameter: `f` takes one argument.
+		// A `where` bound on `Self` is no parameter: `f` takes one argument.
 		let case = TestCase::new(indoc! {r#"
 				trait Show: StackValue { func show(self: Self); }
 				trait Tr: StackValue {
-					func f<Self: Show, T: StackValue>(self: Self, t: T) { self.show() }
-					func g<Self: Show>(self: Self) { self.show() }
+					func f<T: StackValue>(self: Self, t: T) where (Self: Show) { self.show() }
+					func g(self: Self) where (Self: Show) { self.show() }
 				}
 				func call<X: StackValue + Tr + Show>(x: X) { x.f::<T = u8>(1); x.g() }
 			"#});
@@ -7120,7 +7129,7 @@ mod tests {
 		let case = TestCase::new(indoc! {r#"
 				trait Show: StackValue { func show(self: Self); }
 				trait Tr: StackValue {
-					func f<Self: Show>(self: Self) { self.show() }
+					func f(self: Self) where (Self: Show) { self.show() }
 				}
 				struct A();
 				impl A: Tr {}
@@ -7144,7 +7153,7 @@ mod tests {
 	fn a_bound_is_reported_where_its_argument_is_given() {
 		let source = indoc! {r#"
 			trait Show { func show(self: Self); }
-			trait Tr { func f<Self: Show>(self: Self) {} }
+			trait Tr { func f(self: Self) where (Self: Show) {} }
 			struct A();
 			impl A: Tr {}
 			func g<T: Show, U: Show>(t: T, u: U) {}
@@ -7171,27 +7180,21 @@ mod tests {
 	}
 
 	#[test]
-	fn self_is_bounded_only_first_in_a_trait_function() {
-		let case = TestCase::new(indoc! {r#"
-				trait Show {}
-				trait Tr: StackValue {
-					func late<T: StackValue, Self: Show>(t: T);
-					func f(self: Self);
-				}
+	fn a_parameter_written_self_is_declared_but_cannot_be_named() {
+		// The parser reports it and recovers its name as the error name: `S`
+		// still takes an argument, and `Self` in the trait is its own.
+		let (case, parsed) = TestCase::recovered(indoc! {r#"
 				struct S<Self>(a: u8);
-				func free<Self: Show>() {}
-				impl S { func inherent<Self: Show>() {} }
-				impl S: Tr {
-					func late<T: StackValue>(t: T) {}
-					func f(self: Self) {}
+				func first(s: S<u8>) -> u8 { s.a }
+				trait Tr: StackValue {
+					func f<Self>(self: Self) -> Self;
 				}
 			"#});
-		case.diagnostics().assert_codes(&[
-			DiagnosticCode::MisplacedSelfBound,
-			DiagnosticCode::MisplacedSelfBound,
-			DiagnosticCode::MisplacedSelfBound,
-			DiagnosticCode::MisplacedSelfBound,
+		DiagnosticView::new("parse", &parsed, &case.files).assert_codes(&[
+			DiagnosticCode::ReservedIdentifier,
+			DiagnosticCode::ReservedIdentifier,
 		]);
+		case.diagnostics().assert_none();
 	}
 
 	/// What the trait impls below share: `Container::show_all` requires its
@@ -7200,22 +7203,22 @@ mod tests {
 		trait Show: StackValue { func show(self: Self); }
 		trait Container: StackValue {
 			type Item;
-			func show_all<Self: Container::{ Item: Show }>(self: Self);
+			func show_all(self: Self) where (Self: Container::{ Item: Show });
 		}
 		struct Wrap<T>(inner: T);
 	"#};
 
 	#[test]
-	fn a_trait_impl_function_assumes_what_its_self_entry_means() {
+	fn a_trait_impl_function_assumes_what_its_bound_on_self_means() {
 		// `<Wrap<T> as Container>::Item: Show` means `T: Show` in the impl.
 		let case = TestCase::new(&format!(
 			"{SHOWN_ITEMS}{}",
 			indoc! {r#"
 					impl<T: StackValue> Wrap<T>: Container {
 						type Item = T;
-						func show_all<Self: Container::{ Item: Show }>(
+						func show_all(
 							self: Self,
-						) {
+						) where (Self: Container::{ Item: Show }) {
 							self.inner.show()
 						}
 					}
@@ -7225,7 +7228,7 @@ mod tests {
 	}
 
 	#[test]
-	fn without_its_self_entry_a_trait_impl_function_assumes_nothing() {
+	fn without_a_bound_on_self_a_trait_impl_function_assumes_nothing() {
 		let case = TestCase::new(&format!(
 			"{SHOWN_ITEMS}{}",
 			indoc! {r#"
@@ -7240,30 +7243,98 @@ mod tests {
 	}
 
 	#[test]
-	fn a_self_entry_reads_in_its_function_signature_checks() {
-		// `Shown<Self::Item>` needs `Item: Show`, which only the entry gives.
+	fn a_bound_on_self_reads_in_its_function_signature_checks() {
+		// `Shown<Self::Item>` needs `Item: Show`, which only the clause gives.
 		let case = TestCase::new(indoc! {r#"
 				trait Show: StackValue { func show(self: Self); }
 				struct Shown<X: Show>(x: X);
 				trait Container {
 					type Item;
-					func shown<Self: Container::{ Item: Show }>(
+					func shown(
 						item: Shown<Self::Item>,
-					);
+					) where (Self: Container::{ Item: Show });
 				}
 				struct Wrap<T>(inner: T);
 				impl<T> Wrap<T>: Container {
 					type Item = T;
-					func shown<Self: Container::{ Item: Show }>(
+					func shown(
 						item: Shown<Self::Item>,
-					) {}
+					) where (Self: Container::{ Item: Show }) {}
 				}
 			"#});
 		case.diagnostics().assert_none();
 	}
 
 	#[test]
-	fn a_self_entry_about_a_concrete_item_is_proved_where_it_is_written() {
+	fn a_where_bound_is_the_bound_written_on_the_parameter() {
+		// The clause gives the body `T: Eq`, and a use proves it.
+		let case = TestCase::new(indoc! {r#"
+				func same<T>(a: T, b: T) -> Bool where (T: Eq + StackValue) {
+					a == b
+				}
+				struct Opaque();
+				func uses() -> Bool {
+					local x: i32 = 1;
+					local o = Opaque();
+					same(x, x) && same(o, o)
+				}
+			"#});
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::TraitBoundViolation]);
+		case.diagnostics().assert_error_saying(
+			"the trait bound `Opaque: Eq` is not satisfied",
+		);
+	}
+
+	#[test]
+	fn a_parameters_inline_and_where_bounds_merge() {
+		let case = TestCase::new(indoc! {r#"
+				trait Show: StackValue { func show(self: Self) -> i32; }
+				func both<T: Show>(a: T, b: T) -> i32 where (T: Eq, T: Show) {
+					if (a == b) { a.show() } else { b.show() }
+				}
+				struct Pair<T>(a: T, b: T) where (T: Show);
+			"#});
+		case.diagnostics().assert_none();
+	}
+
+	#[test]
+	fn a_traits_where_bound_on_self_is_a_supertrait() {
+		// `T: Show` gives `T: StackValue` through the clause, as through
+		// `trait Show: StackValue`; an impl must prove it.
+		let case = TestCase::new(indoc! {r#"
+				trait Show where (Self: StackValue) {
+					func show(self: Self) -> i32;
+				}
+				func held<T: Show>(x: T) -> T { x }
+				impl i32: Show { func show(self: Self) -> i32 { self } }
+				trait Looped where (Self: Looped) {}
+			"#});
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::CyclicTraitBounds]);
+	}
+
+	#[test]
+	fn a_where_subject_the_item_cannot_bound_is_reported_once() {
+		let case = TestCase::new(indoc! {r#"
+				trait Show: StackValue { func show(self: Self) -> i32; }
+				func concrete<T: StackValue>(x: T) -> T where (i32: Show) { x }
+				struct Holder<T>(x: T) where (u32: Eq);
+				trait Tr where (u32: Eq) {}
+				trait Assoc { type Item where (Self: Eq); }
+			"#});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::Unsupported,
+			DiagnosticCode::Unsupported,
+			DiagnosticCode::Unsupported,
+			DiagnosticCode::Unsupported,
+		]);
+		case.diagnostics()
+			.assert_error_saying("this `where` subject is not supported yet");
+	}
+
+	#[test]
+	fn a_bound_on_self_about_a_concrete_item_is_proved_where_it_is_written() {
 		let case = TestCase::new(&format!(
 			"{SHOWN_ITEMS}{}",
 			indoc! {r#"
@@ -7273,16 +7344,16 @@ mod tests {
 					struct Bag();
 					impl Bag: Container {
 						type Item = Bytes;
-						func show_all<Self: Container::{ Item: Show }>(
+						func show_all(
 							self: Self,
-						) {}
+						) where (Self: Container::{ Item: Show }) {}
 					}
 					struct Page();
 					impl Page: Container {
 						type Item = Text;
-						func show_all<Self: Container::{ Item: Show }>(
+						func show_all(
 							self: Self,
-						) {}
+						) where (Self: Container::{ Item: Show }) {}
 					}
 				"#}
 		));
@@ -7294,15 +7365,15 @@ mod tests {
 	}
 
 	#[test]
-	fn a_call_of_a_trait_impl_function_proves_its_self_entry() {
+	fn a_call_of_a_trait_impl_function_proves_its_bound_on_self() {
 		let case = TestCase::new(&format!(
 			"{SHOWN_ITEMS}{}",
 			indoc! {r#"
 					impl<T: StackValue> Wrap<T>: Container {
 						type Item = T;
-						func show_all<Self: Container::{ Item: Show }>(
+						func show_all(
 							self: Self,
-						) {
+						) where (Self: Container::{ Item: Show }) {
 							self.inner.show()
 						}
 					}
@@ -7326,7 +7397,7 @@ mod tests {
 	}
 
 	#[test]
-	fn a_self_entry_assumes_only_about_an_abstract_type() {
+	fn a_bound_on_self_assumes_only_about_an_abstract_type() {
 		// `Wrap2<T>: Show` would hold only if `T: Show`, which nothing reads
 		// from an assumption about `Wrap2<T>`; `Always<T>: Show` holds anyway.
 		let case = TestCase::new(&format!(
@@ -7339,16 +7410,16 @@ mod tests {
 					struct Nest<T>(inner: T);
 					impl<T: StackValue> Nest<T>: Container {
 						type Item = Wrap2<T>;
-						func show_all<Self: Container::{ Item: Show }>(
+						func show_all(
 							self: Self,
-						) {}
+						) where (Self: Container::{ Item: Show }) {}
 					}
 					struct Keep<T>(inner: T);
 					impl<T: StackValue> Keep<T>: Container {
 						type Item = Always<T>;
-						func show_all<Self: Container::{ Item: Show }>(
+						func show_all(
 							self: Self,
-						) {}
+						) where (Self: Container::{ Item: Show }) {}
 					}
 				"#}
 		));
@@ -7360,35 +7431,33 @@ mod tests {
 	}
 
 	#[test]
-	fn a_self_entry_is_compared_with_its_declarations_meaning() {
-		// The declaration's entry, read with `Self` as `Wrap<T>`, means
-		// `T: Show`, which the impl's own entry asks no more than; asking
+	fn a_bound_on_self_is_compared_with_its_declarations_meaning() {
+		// The declaration's bound, read with `Self` as `Wrap<T>`, means
+		// `T: Show`, which the impl's own bound asks no more than; asking
 		// for `Item: Eq` beside it is more than the trait does.
 		let case = TestCase::new(indoc! {r#"
 				trait Show: StackValue { func show(self: Self); }
 				trait Eq: StackValue { func eq(self: Self, other: Self); }
 				trait Container: StackValue {
 					type Item;
-					func pair<Self: Container::{ Item: Show }, U: StackValue>(
+					func pair<U: StackValue>(
 						self: Self,
 						u: U,
-					);
-					func single<Self: Container::{ Item: Show }>(
+					) where (Self: Container::{ Item: Show });
+					func single(
 						self: Self,
-					);
+					) where (Self: Container::{ Item: Show });
 				}
 				struct Wrap<T>(inner: T);
 				impl<T: StackValue> Wrap<T>: Container {
 					type Item = T;
-					func pair<Self: Container::{ Item: Show }, U: StackValue>(
+					func pair<U: StackValue>(
 						self: Self,
 						u: U,
-					) {
+					) where (Self: Container::{ Item: Show }) {
 						self.inner.show()
 					}
-					func single<
-						Self: Container::{ Item: Show + Eq },
-					>(self: Self) {}
+					func single(self: Self) where (Self: Container::{ Item: Show + Eq }) {}
 				}
 			"#});
 		case.diagnostics()
@@ -7396,34 +7465,34 @@ mod tests {
 	}
 
 	#[test]
-	fn a_self_entry_equality_is_assumed_or_proved() {
+	fn a_bound_on_self_equality_is_assumed_or_proved() {
 		let source = indoc! {r#"
 				trait Container: StackValue {
 					type Item;
-					func of_bytes<Self: Container::{ Item = u8 }>(
+					func of_bytes(
 						self: Self,
-					);
+					) where (Self: Container::{ Item = u8 });
 				}
 				struct Bytes();
 				impl Bytes: Container {
 					type Item = u8;
-					func of_bytes<Self: Container::{ Item = u8 }>(
+					func of_bytes(
 						self: Self,
-					) {}
+					) where (Self: Container::{ Item = u8 }) {}
 				}
 				struct Words();
 				impl Words: Container {
 					type Item = u16;
-					func of_bytes<Self: Container::{ Item = u8 }>(
+					func of_bytes(
 						self: Self,
-					) {}
+					) where (Self: Container::{ Item = u8 }) {}
 				}
 				struct Any<T>(x: T);
 				impl<T: StackValue> Any<T>: Container {
 					type Item = T;
-					func of_bytes<Self: Container::{ Item = u8 }>(
+					func of_bytes(
 						self: Self,
-					) {}
+					) where (Self: Container::{ Item = u8 }) {}
 				}
 			"#};
 		let case = TestCase::new(source);
@@ -8127,7 +8196,7 @@ mod tests {
 				func neither() { local z: heap::&[u8; _] = [0; _]; }
 			"#});
 		case.diagnostics().assert_codes(&[
-			DiagnosticCode::InferInSignature,
+			DiagnosticCode::InferOutsideBody,
 			DiagnosticCode::TypeAnnotationRequired,
 			DiagnosticCode::TypeAnnotationRequired,
 		]);
@@ -12334,5 +12403,90 @@ mod tests {
 			DiagnosticCode::TypeMistmatch,
 			DiagnosticCode::TraitBoundViolation,
 		]);
+	}
+
+	#[test]
+	fn invalid_memory_size_poisons_projections_and_avoids_cascading_errors() {
+		let case = TestCase::new(indoc! {"
+			// Declared before `heap` to ensure poisoning does not depend on
+			// declaration order.
+			func before(n: u32) -> u32 {
+				_ = take_size::<M = heap>(n);
+				take_size::<M = heap>(1)
+			}
+
+			memory heap: u16x8;
+
+			func take_size<M: Memory>(n: M::Size) -> M::Size { n }
+
+			func after(p: heap::&[i32], i: u32) -> u32 {
+				_ = p[i];
+				_ = p[1];
+				p.len()
+			}
+		"});
+		let diagnostics = case.diagnostics();
+		diagnostics.assert_codes(&[DiagnosticCode::TraitBoundViolation]);
+		diagnostics
+			.assert_error_saying("`u16x8: PointerSize` is not satisfied");
+	}
+
+	#[test]
+	fn unsatisfied_assoc_type_bound_poisons_impl_member_without_cascading() {
+		let case = TestCase::new(indoc! {"
+			trait HasSize {
+				type Size: PointerSize;
+			}
+			struct Bad();
+			impl Bad: HasSize {
+				type Size = u16x8;
+			}
+
+			func use_size<T: HasSize>(n: T::Size) -> T::Size { n }
+
+			func caller(x: u32) -> u32 {
+				_ = use_size::<T = Bad>(1);
+				use_size::<T = Bad>(x)
+			}
+		"});
+		let diagnostics = case.diagnostics();
+		diagnostics.assert_codes(&[DiagnosticCode::TraitBoundViolation]);
+		diagnostics
+			.assert_error_saying("`u16x8: PointerSize` is not satisfied");
+	}
+
+	#[test]
+	fn self_referential_assoc_type_bound_reenters_without_false_cycle() {
+		let case = TestCase::new(indoc! {"
+			trait Mirror {
+				type Out: StackValue;
+			}
+			impl u32: Mirror {
+				type Out = u32;
+			}
+			impl i32: Mirror {
+				type Out = u32;
+			}
+
+			trait Checked {
+				type A: StackValue + Mirror::{ Out = Self::A };
+			}
+			struct Good();
+			impl Good: Checked {
+				type A = u32;
+			}
+			struct Bad();
+			impl Bad: Checked {
+				type A = i32;
+			}
+
+			func get<T: Checked>(x: T::A) -> T::A { x }
+
+			func callers() -> (u32, u32) {
+				(get::<T = Good>(1), get::<T = Bad>(1))
+			}
+		"});
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::AssocTypeEqualityMismatch]);
 	}
 }

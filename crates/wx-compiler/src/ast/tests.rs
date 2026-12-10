@@ -4284,26 +4284,24 @@ fn a_constant_binding_is_marked_const() {
 }
 
 #[test]
-fn self_is_a_type_parameter_name() {
-	// Where it may stand is the signature's to check, as for `self`.
+fn self_cannot_be_declared_as_a_parameter() {
+	// A keyword as any name: reported, and recovered as the error name so
+	// what follows it parses.
 	let case = TestCase::new(indoc! {"
         trait Tr { func f<Self: Other, T>(); }
     "});
-	case.diagnostics().assert_none();
+	case.diagnostics()
+		.assert_codes(&[DiagnosticCode::ReservedIdentifier]);
 	let Item::Trait { items, .. } = case.item(0) else {
 		panic!("expected trait")
 	};
 	let function = case.ast.ids(*items).next().unwrap();
-	assert!(matches!(
-		case.ast.item(function),
-		Item::Function { body: None, .. }
-	));
-	let generic_params = case.ast.generic_params(function);
+	let generic_params = case.ast.list(case.ast.generic_params(function));
 	assert_eq!(generic_params.len(), 2);
+	assert_eq!(generic_params[0].name().inner, Keyword::Error.symbol());
 	assert_eq!(
-		case.strings
-			.resolve(case.ast.list(generic_params)[0].name().inner),
-		Some("Self")
+		case.strings.resolve(generic_params[1].name().inner),
+		Some("T")
 	);
 }
 

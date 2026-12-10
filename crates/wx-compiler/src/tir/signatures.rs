@@ -39,8 +39,8 @@ use super::body::{
 };
 use super::clauses::{
 	AssumptionEnvArena, AssumptionEnvIdx, BindingRequirement, Clause,
-	ClauseArena, PublishedClauses, SourceBinding, SourceClause,
-	SourceClauseArena, SourceClauseId, TraitClause, push_trait_clause,
+	ClauseArena, PartitionedClauses, PublishedClauses, SourceBinding,
+	SourceClause, SourceClauseArena, SourceClauseId, TraitClause,
 	report_duplicate_assoc_type_binding, report_not_a_binding_member,
 	report_not_a_trait_bound,
 };
@@ -296,33 +296,6 @@ impl TraitImplSignature {
 	}
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum InferSignatureKind {
-	Function,
-	ReturnType,
-	Struct,
-	TypeAlias,
-	EnumRepr,
-	AssocBinding,
-	Const,
-	PackageInstanceArg,
-}
-
-impl InferSignatureKind {
-	fn noun(self) -> &'static str {
-		match self {
-			Self::Function => "functions",
-			Self::ReturnType => "return types",
-			Self::Struct => "structs",
-			Self::TypeAlias => "type aliases",
-			Self::EnumRepr => "enum reprs",
-			Self::AssocBinding => "associated type bindings",
-			Self::Const => "consts",
-			Self::PackageInstanceArg => "package instance arguments",
-		}
-	}
-}
-
 /// A segment's type arguments bound to its parameters, by slot: what each
 /// was written as and the type it resolved to, `None` for one left out.
 pub(super) struct BoundTypeArgs {
@@ -330,11 +303,17 @@ pub(super) struct BoundTypeArgs {
 	pub(super) types: SmallVec<[Option<TypeIndex>; 4]>,
 }
 
+/// What a written `_` (or an omitted slot type) resolves to. Only a body owns
+/// an `InferenceTable`, so signature resolution — a query that runs before
+/// and independently of any body — always passes `Reject`.
+///
+/// Threaded by `&mut` so one resolution can hand it to many nested lookups;
+/// the variant itself never changes, only the body's table does.
 pub(super) enum InferPolicy<'a> {
-	Reject(InferSignatureKind),
-	/// Used by body type-resolution contexts: each written `_` allocates a
-	/// fresh `InferVar` in the body's `InferenceTable`.
-	Allow(&'a mut InferenceTable),
+	/// Allocate a fresh `InferVar` in this body's table.
+	Infer(&'a mut InferenceTable),
+	/// Report it: the type must be written.
+	Reject,
 }
 
 /// A resolved export target, indexed in the corresponding definition arena.
@@ -767,10 +746,21 @@ pub struct Semantics {
 	pub(super) exports: FxHashMap<SymbolU32, ExportedItem>,
 }
 
-/// Whether `param` is written `Self`: a bound on the trait's `Self`, never a
-/// parameter.
-fn is_self_entry(param: &ast::GenericParam) -> bool {
-	param.name().inner == ast::Keyword::SelfPascal.symbol()
+/// A type parameter's own bound, as written after it.
+fn param_bound(param: &ast::GenericParam) -> Option<ast::BoundId> {
+	match *param {
+		ast::GenericParam::Type { bounds, .. } => bounds,
+		ast::GenericParam::Const { .. } => None,
+	}
+}
+
+/// The bounds an item's header writes on one subject: a parameter's own
+/// and the `where` predicates' on it, merged.
+struct WrittenBound {
+	subject: TypeIndex,
+	/// What the subject is written as, for reports about its values.
+	name: SymbolU32,
+	bounds: SmallVec<[ast::BoundId; 1]>,
 }
 
 impl Semantics {
@@ -1016,68 +1006,6 @@ impl Semantics {
 			trait_scopes: TraitScopes::new(&decls),
 			decls,
 		}
-	}
-
-	/// What a `Self` written first in `params` stands for: in a trait's
-	/// function, the trait's `Self`, and in a trait impl's, the impl's
-	/// target, which its bounds describe. Every other `Self` is reported;
-	/// none declares a parameter.
-	fn self_entry(
-		&mut self,
-		file_id: FileId,
-		owner: GenericFrameOwner,
-		parent: GenericFrameIdx,
-		params: &[ast::GenericParam],
-	) -> Option<TypeIndex> {
-		let mut subject = None;
-		for (index, param) in params.iter().enumerate() {
-			if !is_self_entry(param) {
-				continue;
-			}
-			let label =
-				SourceSpan::new(file_id, param.name().span).primary_label();
-			let enclosing = (parent != GenericFrameIdx::ROOT)
-				.then(|| self.generic_frames.owner(parent));
-			let diagnostic = match (index, owner, enclosing, param) {
-				(
-					0,
-					GenericFrameOwner::Function(_),
-					Some(GenericFrameOwner::Trait(_)),
-					ast::GenericParam::Type { .. },
-				) => {
-					subject = Some(self.generic_frames.param_types(parent)[0]);
-					continue;
-				}
-				(
-					0,
-					GenericFrameOwner::Function(_),
-					Some(GenericFrameOwner::TraitImpl(_)),
-					ast::GenericParam::Type { .. },
-				) => {
-					let (_, target) = self
-						.resolve_impl_self(parent)
-						.expect("an impl's function is built after its header");
-					subject = Some(target);
-					continue;
-				}
-				(0, ..) => Diagnostic::error()
-					.with_code(DiagnosticCode::MisplacedSelfBound.code())
-					.with_message("only a trait's function can bound `Self`")
-					.with_label(label.with_message("not a parameter here"))
-					.with_note(
-						"`Self` is a trait's parameter; a function written in \
-						 it can require more of it",
-					),
-				_ => Diagnostic::error()
-					.with_code(DiagnosticCode::MisplacedSelfBound.code())
-					.with_message("`Self` can be bounded only first")
-					.with_label(
-						label.with_message("write it before the parameters"),
-					),
-			};
-			self.diagnostics.push(diagnostic);
-		}
-		subject
 	}
 
 	/// What `Self` means inside an impl: the impl's target, found through the
@@ -1630,8 +1558,8 @@ impl Semantics {
 
 /// A type to infer, at `span`: a written `_`, a slot's type left out, at
 /// its name, or a type argument an expression leaves out, at the name it is
-/// for (`origin` says which). A signature has nothing to infer it from, so
-/// its policy rejects it.
+/// for (`origin` says which). Inference needs a body's table to hold the
+/// variable; a signature has none, so its policy rejects the `_` instead.
 fn resolve_infer(
 	sema: &mut Semantics,
 	file_id: FileId,
@@ -1640,28 +1568,23 @@ fn resolve_infer(
 	infer_policy: &mut InferPolicy<'_>,
 ) -> TypeIndex {
 	match infer_policy {
-		InferPolicy::Allow(infer) => {
+		InferPolicy::Infer(infer) => {
 			infer.fresh(&mut sema.types, origin, span).1
 		}
-		InferPolicy::Reject(kind) => {
-			sema.diagnostics
-				.push(report_infer_in_signature(file_id, span, *kind));
+		InferPolicy::Reject => {
+			sema.diagnostics.push(report_rejected_infer(file_id, span));
 			TypeIndex::ERROR
 		}
 	}
 }
 
-fn report_infer_in_signature(
+fn report_rejected_infer(
 	file_id: FileId,
 	span: TextSpan,
-	kind: InferSignatureKind,
 ) -> Diagnostic<FileId> {
 	Diagnostic::error()
-		.with_code(DiagnosticCode::InferInSignature.code())
-		.with_message(format!(
-			"types on item signatures for {} cannot be inferred",
-			kind.noun(),
-		))
+		.with_code(DiagnosticCode::InferOutsideBody.code())
+		.with_message("type inference is only available inside a body")
 		.with_label(
 			SourceSpan::new(file_id, span)
 				.primary_label()
@@ -1737,6 +1660,42 @@ fn report_generic_assoc_type(
 		.with_code(DiagnosticCode::Unsupported.code())
 		.with_message("generic associated types are not supported yet")
 		.with_label(SourceSpan::new(file_id, params).primary_label())
+}
+
+/// A `where` predicate on what the clause cannot bound yet: only an item's
+/// own parameters, and `Self` in a trait's header or in a trait's or trait
+/// impl's function, can be bounded.
+fn report_unsupported_where_subject(subject: SourceSpan) -> Diagnostic<FileId> {
+	Diagnostic::error()
+		.with_code(DiagnosticCode::Unsupported.code())
+		.with_message("this `where` subject is not supported yet")
+		.with_label(subject.primary_label().with_message("bounded here"))
+		.with_note(
+			"a `where` predicate bounds the item's own parameters, or \
+			 `Self` in a trait or in a trait impl's function",
+		)
+}
+
+/// Each predicate of `item`'s `where` clause, for an item whose clause is
+/// not read yet: an associated type or a package type, which have no
+/// subject of their own it could bound.
+fn report_where_on_unscoped_item(
+	sema: &mut Semantics,
+	ast: &ast::AST,
+	file_id: FileId,
+	item: ast::ItemId,
+) {
+	let Some(predicates) =
+		ast.item_scope(item).and_then(|scope| scope.predicates)
+	else {
+		return;
+	};
+	for predicate in ast.list(predicates.list) {
+		let ast::WherePredicate::Bound { subject, .. } = *predicate;
+		let span = SourceSpan::new(file_id, ast.type_span(subject));
+		sema.diagnostics
+			.push(report_unsupported_where_subject(span));
+	}
 }
 
 /// A function of an impl written without its body.
@@ -2061,7 +2020,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				continue;
 			}
 			let param_len = sema.decls.package_param_lists[pkg_idx].len();
-			let mut traits = Vec::new();
+			let mut traits = PartitionedClauses::default();
 			for slot in 0..param_len {
 				let param_idx = sema.decls.package_param_lists[pkg_idx][slot];
 				let entry = &self.entries[self.query_state
@@ -2093,6 +2052,12 @@ impl<'ast> SemanticsBuilder<'ast> {
 						);
 					}
 					ast::Item::PackageType { name, bounds, .. } => {
+						report_where_on_unscoped_item(
+							sema,
+							self.ast(file_id),
+							file_id,
+							item,
+						);
 						let subject =
 							sema.generic_frames.param_types(frame)[slot];
 						let mut occurrences = Vec::new();
@@ -2120,7 +2085,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 					_ => unreachable!(),
 				}
 			}
-			let provisional = sema.clauses.push_traits(&traits);
+			let provisional =
+				sema.clauses.push_traits(&traits.written, &traits.inherited);
 			if pkg_envs[pkg_idx].is_some() {
 				sema.assumption_envs.set_requirements(
 					frame,
@@ -2144,8 +2110,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 			}
 			let param_len = sema.decls.package_param_lists[pkg_idx].len();
 			let mut type_entries = all_occurrences[pkg_idx].iter();
-			let mut traits = Vec::new();
-			let mut equalities = Vec::new();
+			let mut traits = PartitionedClauses::default();
+			let mut equalities = PartitionedClauses::default();
 			for slot in 0..param_len {
 				let param_idx = sema.decls.package_param_lists[pkg_idx][slot];
 				let entry = &self.entries[self.query_state
@@ -2190,20 +2156,17 @@ impl<'ast> SemanticsBuilder<'ast> {
 					*name,
 				);
 			}
-			let run: Vec<Clause> = traits
-				.iter()
-				.copied()
-				.map(Clause::Trait)
-				.chain(equalities.iter().copied())
-				.collect();
-			let run = sema.clauses.push(&run);
+			let run = sema.clauses.push_final(
+				&traits.written,
+				&equalities.written,
+				&traits.inherited,
+				&equalities.inherited,
+			);
 			if pkg_envs[pkg_idx].is_some() {
-				sema.assumption_envs
-					.set_requirements(frame, PublishedClauses::Final(run));
+				sema.assumption_envs.set_requirements(frame, run);
 			}
 			if let Some(env) = pkg_envs[pkg_idx] {
-				sema.assumption_envs
-					.publish_env(env, PublishedClauses::Final(run));
+				sema.assumption_envs.publish_env(env, run);
 			}
 			let start = u32::try_from(self.obligations.len()).unwrap();
 			self.obligations.append(&mut pkg_obligations[pkg_idx]);
@@ -2223,8 +2186,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		item: ast::ItemId,
 	) {
 		let file_id = scope.file_id;
-		let infer_policy =
-			&mut InferPolicy::Reject(InferSignatureKind::PackageInstanceArg);
+		let infer_policy = &mut InferPolicy::Reject;
 		match self.ast(file_id).item(item) {
 			ast::Item::PackageType {
 				name,
@@ -2373,8 +2335,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			smallvec::smallvec![None; param_count];
 		let mut arg_types: SmallVec<[TypeIndex; 4]> =
 			smallvec::smallvec![TypeIndex::ERROR; param_count];
-		let infer_policy =
-			&mut InferPolicy::Reject(InferSignatureKind::PackageInstanceArg);
+		let infer_policy = &mut InferPolicy::Reject;
 
 		if let Some(type_args_id) = type_args {
 			let type_args = self.ast(file_id).type_args(type_args_id);
@@ -2979,6 +2940,60 @@ impl<'ast> SemanticsBuilder<'ast> {
 		location
 	}
 
+	/// The subject a `where` predicate written in an item bounds: one of
+	/// the item's own parameters, or `Self` in a trait's function (the
+	/// trait's `Self`) or in a trait impl's (the impl's target). Any other
+	/// subject is reported, and `None`.
+	fn where_subject(
+		&mut self,
+		sema: &mut Semantics,
+		obligations: &mut Vec<TypeObligation>,
+		scope: LexicalScope,
+		owner: GenericFrameOwner,
+		parent: GenericFrameIdx,
+		subject: ast::TypeId,
+	) -> Option<TypeIndex> {
+		let ty = self.resolve_type(
+			sema,
+			obligations,
+			scope,
+			subject,
+			&mut InferPolicy::Reject,
+		);
+		if ty == TypeIndex::ERROR {
+			return None;
+		}
+		if sema
+			.generic_frames
+			.param_types(scope.generic_frame)
+			.contains(&ty)
+		{
+			return Some(ty);
+		}
+		let enclosing = (matches!(owner, GenericFrameOwner::Function(_))
+			&& parent != GenericFrameIdx::ROOT)
+			.then(|| sema.generic_frames.owner(parent));
+		match enclosing {
+			Some(GenericFrameOwner::Trait(_))
+				if sema.generic_frames.param_types(parent)[0] == ty =>
+			{
+				return Some(ty);
+			}
+			Some(GenericFrameOwner::TraitImpl(_))
+				if sema
+					.resolve_impl_self(parent)
+					.is_some_and(|(_, target)| target == ty) =>
+			{
+				return Some(ty);
+			}
+			_ => {}
+		}
+		sema.diagnostics.push(report_unsupported_where_subject(
+			self.type_site(scope.file_id, subject),
+		));
+		None
+	}
+
 	/// A constant parameter's declared type, resolved in its own frame:
 	/// an integer primitive, `Bool` or `Char`. Any other is reported and is
 	/// `ERROR`; an untyped or parameter-typed constant is not supported yet
@@ -3044,14 +3059,19 @@ impl<'ast> SemanticsBuilder<'ast> {
 		namespace: Scope,
 		owner: GenericFrameOwner,
 		parent: GenericFrameIdx,
-		params: ast::List<ast::GenericParam>,
+		scope: Option<ast::ItemScope>,
 	) -> GenericFrameIdx {
-		let params = self.ast(file_id).list(params);
-		// `Self` is never a parameter: written first in a trait's function it
-		// bounds the trait's `Self`, in a trait impl's the impl's target, and
-		// anywhere else it is reported.
-		let self_subject = sema.self_entry(file_id, owner, parent, params);
-		let declared = || params.iter().filter(|param| !is_self_entry(param));
+		let ast = self.ast(file_id);
+		let params = ast.list(
+			scope
+				.and_then(|scope| scope.params)
+				.map_or(ast::List::EMPTY, |params| params.list),
+		);
+		let predicates = ast.list(
+			scope
+				.and_then(|scope| scope.predicates)
+				.map_or(ast::List::EMPTY, |predicates| predicates.list),
+		);
 		// An impl always owns a frame, even an empty one: it is where a `Self`
 		// written inside the impl finds the impl it means (`resolve_impl_self`).
 		let is_impl = matches!(
@@ -3059,13 +3079,13 @@ impl<'ast> SemanticsBuilder<'ast> {
 			GenericFrameOwner::InherentImpl(_)
 				| GenericFrameOwner::TraitImpl(_)
 		);
-		if declared().next().is_none() && !is_impl && self_subject.is_none() {
+		if params.is_empty() && predicates.is_empty() && !is_impl {
 			return parent;
 		}
 
-		for (index, param) in declared().enumerate() {
-			if let Some(colliding_param) = declared()
-				.take(index)
+		for (index, param) in params.iter().enumerate() {
+			if let Some(colliding_param) = params[..index]
+				.iter()
 				.find(|p| p.name().inner == param.name().inner)
 				.map(|p| p.name())
 			{
@@ -3082,7 +3102,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			&mut sema.types,
 			owner,
 			parent,
-			declared().map(|param| GenericParamDecl {
+			params.iter().map(|param| GenericParamDecl {
 				name: param.name(),
 				kind: match param {
 					ast::GenericParam::Type { .. } => ParamKind::Type,
@@ -3092,7 +3112,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				},
 			}),
 		);
-		for (index, param) in declared().enumerate() {
+		for (index, param) in params.iter().enumerate() {
 			if let ast::GenericParam::Const { ty, .. } = *param {
 				let ty = self.resolve_const_param_type(
 					sema,
@@ -3112,39 +3132,68 @@ impl<'ast> SemanticsBuilder<'ast> {
 				);
 			}
 		}
-		// What the bounds are written on: the `Self` entry's subject, else
-		// each parameter, in order.
-		let self_entry = self_subject.map(|_| &params[0]);
-		let written = || self_entry.into_iter().chain(declared());
-		// In a trait impl's function the entry is about the impl's target:
-		// a use proves its clauses as written, and the function assumes
-		// them once they are normalized (`Semantics::normalize_env`), which
-		// construction cannot do. Until then they are in no env.
-		let deferred = usize::from(
-			self_subject.is_some()
-				&& matches!(
-					sema.generic_frames.owner(parent),
-					GenericFrameOwner::TraitImpl(_)
-				),
-		);
-		let is_bounded = |param: &ast::GenericParam| {
-			matches!(
-				param,
-				ast::GenericParam::Type {
-					bounds: Some(_),
-					..
-				}
-			)
+		// What the bounds are written on: each parameter's, then each
+		// `where` predicate's, a bound on one subject written twice being
+		// merged. Every bound is a requirement; one is assumed as written
+		// only when its subject is abstract (`TypeInterner::is_abstract`),
+		// since any other type takes traits from impls alone. A bound on
+		// another subject (`Self` in a trait impl's function, the impl's
+		// target) is assumed once normalized (`Semantics::normalize_env`),
+		// which construction cannot do. Such bounds come first.
+		let scope = LexicalScope {
+			file_id,
+			namespace,
+			generic_frame,
 		};
-		let entry_bounded = written().take(deferred).any(is_bounded);
+		let own = sema.generic_frames.param_types(generic_frame).to_vec();
+		let mut written: Vec<WrittenBound> = Vec::new();
+		for (param, &subject) in params.iter().zip(&own) {
+			written.push(WrittenBound {
+				subject,
+				name: param.name().inner,
+				bounds: param_bound(param).into_iter().collect(),
+			});
+		}
+		for predicate in predicates {
+			let ast::WherePredicate::Bound { subject, bound } = *predicate;
+			let Some(subject) = self.where_subject(
+				sema,
+				obligations,
+				scope,
+				owner,
+				parent,
+				subject,
+			) else {
+				continue;
+			};
+			let name = match own.iter().position(|&ty| ty == subject) {
+				Some(slot) => params[slot].name().inner,
+				None => ast::Keyword::SelfPascal.symbol(),
+			};
+			match written.iter_mut().find(|entry| entry.subject == subject) {
+				Some(entry) => entry.bounds.push(bound),
+				None => written.push(WrittenBound {
+					subject,
+					name,
+					bounds: smallvec::smallvec![bound],
+				}),
+			}
+		}
+		written.sort_by_key(|entry| sema.types.is_abstract(entry.subject));
+		let unassumed = written
+			.iter()
+			.take_while(|entry| !sema.types.is_abstract(entry.subject))
+			.count();
+		let is_bounded = |entry: &WrittenBound| !entry.bounds.is_empty();
+		let unassumed_bounded = written[..unassumed].iter().any(is_bounded);
 		// Only an item that writes a bound states clauses; any other shares
 		// its parent's env.
 		let parent_env = sema.assumption_envs.written(parent);
-		let own_env = written()
-			.skip(deferred)
+		let own_env = written[unassumed..]
+			.iter()
 			.any(is_bounded)
 			.then(|| sema.assumption_envs.push_pending(parent_env, None));
-		let states_clauses = own_env.is_some() || entry_bounded;
+		let states_clauses = own_env.is_some() || unassumed_bounded;
 		sema.assumption_envs.bind_frame(
 			generic_frame,
 			own_env.unwrap_or(parent_env),
@@ -3166,72 +3215,72 @@ impl<'ast> SemanticsBuilder<'ast> {
 		// after it consume that same decided tree, so they cannot disagree
 		// about what they saw. See `collect_bound_occurrences`.
 		let mut bounded = Vec::new();
-		for (at, ast_param) in written().enumerate() {
-			let subject = match self_subject {
-				Some(self_type) if at == 0 => self_type,
-				_ => {
-					let slot = at - usize::from(self_subject.is_some());
-					sema.generic_frames.param_types(generic_frame)[slot]
-				}
-			};
+		for entry in &written {
 			let mut occurrences = Vec::new();
-			match ast_param {
-				ast::GenericParam::Type {
-					bounds: Some(bound),
-					..
-				} => self.collect_bound_occurrences(
+			for &bound in &entry.bounds {
+				self.collect_bound_occurrences(
 					sema,
 					file_id,
 					namespace,
-					*bound,
+					bound,
 					&mut occurrences,
-				),
-				ast::GenericParam::Type { bounds: None, .. }
-				| ast::GenericParam::Const { .. } => {}
+				);
 			}
-			bounded.push((subject, ast_param.name().inner, occurrences));
+			bounded.push((entry.subject, entry.name, occurrences));
 		}
 
 		// Publish every sibling's memberships first: an equality's value,
 		// resolved next, can name the members they supply. No value is
-		// resolved here. A deferred entry's clauses come first.
-		let mut traits = Vec::new();
-		let mut entry_traits = 0;
+		// resolved here. Unassumed entries (`at < unassumed`) belong to
+		// `requirements` only; the frame's own env gets `at >= unassumed`.
+		let mut unassumed_traits = PartitionedClauses::default();
+		let mut own_traits = PartitionedClauses::default();
 		for (at, (subject, _, occurrences)) in bounded.iter().enumerate() {
-			self.collect_occurrence_clauses(
-				sema,
-				&mut traits,
-				*subject,
-				occurrences,
-			);
-			if at < deferred {
-				entry_traits = traits.len();
-			}
+			let dst = if at < unassumed {
+				&mut unassumed_traits
+			} else {
+				&mut own_traits
+			};
+			self.collect_occurrence_clauses(sema, dst, *subject, occurrences);
 		}
-		let provisional = sema.clauses.push_traits(&traits);
+		let own_provisional = sema
+			.clauses
+			.push_traits(&own_traits.written, &own_traits.inherited);
+		let req_provisional = if unassumed_traits.written.is_empty()
+			&& unassumed_traits.inherited.is_empty()
+		{
+			own_provisional
+		} else {
+			let written: Vec<TraitClause> = unassumed_traits
+				.written
+				.iter()
+				.chain(&own_traits.written)
+				.copied()
+				.collect();
+			let inherited: Vec<TraitClause> = unassumed_traits
+				.inherited
+				.iter()
+				.chain(&own_traits.inherited)
+				.copied()
+				.collect();
+			sema.clauses.push_traits(&written, &inherited)
+		};
 		if states_clauses {
 			sema.assumption_envs.set_requirements(
 				generic_frame,
-				PublishedClauses::Provisional(provisional),
+				PublishedClauses::Provisional(req_provisional),
 			);
 		}
 		if let Some(env) = own_env {
 			sema.assumption_envs.publish_env(
 				env,
-				PublishedClauses::Provisional(
-					provisional.split_at(entry_traits).1,
-				),
+				PublishedClauses::Provisional(own_provisional),
 			);
 		}
 
 		// Resolve source bounds now that every sibling has provisional
 		// memberships published, so an equality RHS can reference them.
 		// Bound IDs were published above; filling their sources preserves them.
-		let scope = LexicalScope {
-			file_id,
-			namespace,
-			generic_frame,
-		};
 		for (subject, _, occurrences) in &bounded {
 			self.fill_source_bounds(
 				sema,
@@ -3242,44 +3291,74 @@ impl<'ast> SemanticsBuilder<'ast> {
 			);
 		}
 
-		let mut equalities = Vec::new();
-		let mut entry_equalities = 0;
+		let mut unassumed_values = PartitionedClauses::default();
+		let mut own_values = PartitionedClauses::default();
 		for (at, (subject, name, occurrences)) in bounded.iter().enumerate() {
 			let ids: Box<[SourceClauseId]> =
 				occurrences.iter().map(|o| o.id).collect();
+			let dst = if at < unassumed {
+				&mut unassumed_values
+			} else {
+				&mut own_values
+			};
 			sema.collect_value_clauses(
 				self.strings,
-				&mut equalities,
+				dst,
 				*subject,
 				&ids,
 				*name,
 			);
-			if at < deferred {
-				entry_equalities = equalities.len();
-			}
 		}
-		// The final run: the entry's clauses, then the parameters', each
-		// memberships first.
-		let (entry, own) = (
-			(&traits[..entry_traits], &equalities[..entry_equalities]),
-			(&traits[entry_traits..], &equalities[entry_equalities..]),
+		let own_final = sema.clauses.push_final(
+			&own_traits.written,
+			&own_values.written,
+			&own_traits.inherited,
+			&own_values.inherited,
 		);
-		let run: Vec<Clause> = [entry, own]
-			.into_iter()
-			.flat_map(|(traits, values)| {
-				let traits = traits.iter().copied().map(Clause::Trait);
-				traits.chain(values.iter().copied())
-			})
-			.collect();
-		let run = sema.clauses.push(&run);
-		let (_, own) = run.split_at(entry.0.len() + entry.1.len());
+		let req_final = if unassumed_traits.written.is_empty()
+			&& unassumed_values.written.is_empty()
+			&& unassumed_traits.inherited.is_empty()
+			&& unassumed_values.inherited.is_empty()
+		{
+			own_final
+		} else {
+			let written_traits: Vec<TraitClause> = unassumed_traits
+				.written
+				.iter()
+				.chain(&own_traits.written)
+				.copied()
+				.collect();
+			let written_values: Vec<Clause> = unassumed_values
+				.written
+				.iter()
+				.chain(&own_values.written)
+				.copied()
+				.collect();
+			let inherited_traits: Vec<TraitClause> = unassumed_traits
+				.inherited
+				.iter()
+				.chain(&own_traits.inherited)
+				.copied()
+				.collect();
+			let inherited_values: Vec<Clause> = unassumed_values
+				.inherited
+				.iter()
+				.chain(&own_values.inherited)
+				.copied()
+				.collect();
+			sema.clauses.push_final(
+				&written_traits,
+				&written_values,
+				&inherited_traits,
+				&inherited_values,
+			)
+		};
 		if states_clauses {
 			sema.assumption_envs
-				.set_requirements(generic_frame, PublishedClauses::Final(run));
+				.set_requirements(generic_frame, req_final);
 		}
 		if let Some(env) = own_env {
-			sema.assumption_envs
-				.publish_env(env, PublishedClauses::Final(own));
+			sema.assumption_envs.publish_env(env, own_final);
 		}
 		generic_frame
 	}
@@ -3360,7 +3439,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			params_frame,
 			&pkg_args,
 			GenericFrameOwner::Struct(struct_index),
-			&mut InferPolicy::Reject(InferSignatureKind::AssocBinding),
+			&mut InferPolicy::Reject,
 			OmittedTypeArgs::Missing,
 		);
 		let ty = sema.types.intern_struct(struct_index, &args);
@@ -3506,7 +3585,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		file_id: FileId,
 		namespace: Scope,
 		function_index: FunctionIdx,
-		generic_params: ast::List<ast::GenericParam>,
+		scope: Option<ast::ItemScope>,
 		header: &ast::FunctionHeader,
 	) -> SignatureLocation {
 		let pkg_frame = sema
@@ -3518,7 +3597,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			namespace,
 			GenericFrameOwner::Function(function_index),
 			pkg_frame,
-			generic_params,
+			scope,
 		);
 
 		let param_types: Vec<TypeIndex> = self
@@ -3533,8 +3612,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				if receiver {
 					return TypeIndex::ERROR;
 				}
-				let policy =
-					&mut InferPolicy::Reject(InferSignatureKind::Function);
+				let policy = &mut InferPolicy::Reject;
 				// A type left out is `_`, which a signature rejects; a slot
 				// whose name is missing was reported by the parser.
 				let Some(ty) = param.ty else {
@@ -3573,7 +3651,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					generic_frame,
 				},
 				*result,
-				&mut InferPolicy::Reject(InferSignatureKind::ReturnType),
+				&mut InferPolicy::Reject,
 			),
 			None => TypeIndex::UNIT,
 		};
@@ -3607,7 +3685,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		namespace: Scope,
 		function_index: FunctionIdx,
 		parent: GenericFrameIdx,
-		generic_params: ast::List<ast::GenericParam>,
+		scope: Option<ast::ItemScope>,
 		header: &ast::FunctionHeader,
 	) -> SignatureLocation {
 		let frame = self.resolve_generic_params(
@@ -3617,7 +3695,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			namespace,
 			GenericFrameOwner::Function(function_index),
 			parent,
-			generic_params,
+			scope,
 		);
 
 		// Definition collection diagnoses misplaced receivers.
@@ -3626,8 +3704,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			.list(header.params)
 			.iter()
 			.map(|param| {
-				let policy =
-					&mut InferPolicy::Reject(InferSignatureKind::Function);
+				let policy = &mut InferPolicy::Reject;
 				// A type left out is `_`, which a signature rejects; a slot
 				// whose name is missing was reported by the parser.
 				let Some(ty) = param.ty else {
@@ -3690,7 +3767,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					generic_frame: frame,
 				},
 				*result,
-				&mut InferPolicy::Reject(InferSignatureKind::ReturnType),
+				&mut InferPolicy::Reject,
 			),
 			None => TypeIndex::UNIT,
 		};
@@ -3956,7 +4033,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		let AstNodeRef::Struct { item, .. } = ast_node else {
 			unreachable!("a struct's parameters are read from its declaration")
 		};
-		let generic_params = self.ast(file_id).generic_params(item);
+		let scope = self.ast(file_id).item_scope(item);
 		let pkg_frame = sema
 			.package_frame(sema.decls.namespaces.scope(namespace).package_id);
 		let generic_frame = self.resolve_generic_params(
@@ -3966,7 +4043,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			namespace,
 			GenericFrameOwner::Struct(struct_index),
 			pkg_frame,
-			generic_params,
+			scope,
 		);
 		sema.structs[usize::from(struct_index)].generic_params = generic_frame;
 		SignatureLocation::Struct(struct_index)
@@ -4018,7 +4095,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				item,
 				type_alias_index,
 			} => {
-				let generic_params = ast.generic_params(item);
+				let scope = ast.item_scope(item);
 				let ast::Item::TypeAlias {
 					name, body, bounds, ..
 				} = &ast.item(item)
@@ -4042,7 +4119,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 								namespace,
 								GenericFrameOwner::TypeAlias(type_alias_index),
 								pkg_frame,
-								generic_params,
+								scope,
 							);
 							let target = match body {
 								Some(body) => self.resolve_type(
@@ -4054,9 +4131,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 										generic_frame,
 									},
 									*body,
-									&mut InferPolicy::Reject(
-										InferSignatureKind::TypeAlias,
-									),
+									&mut InferPolicy::Reject,
 								),
 								None => {
 									sema.diagnostics.push(
@@ -4103,6 +4178,10 @@ impl<'ast> SemanticsBuilder<'ast> {
 				)
 			}
 			AstNodeRef::Trait { trait_index, item } => {
+				let predicates = ast
+					.item_scope(item)
+					.and_then(|scope| scope.predicates)
+					.map_or(&[][..], |predicates| ast.list(predicates.list));
 				let item = &ast.item(item);
 				let ast::Item::Trait {
 					name, supertraits, ..
@@ -4143,15 +4222,42 @@ impl<'ast> SemanticsBuilder<'ast> {
 					generic_params: self_frame,
 				};
 				let subject = sema.generic_frames.param_types(self_frame)[0];
+				let scope = LexicalScope {
+					file_id,
+					namespace,
+					generic_frame: self_frame,
+				};
+				// `where (Self: B)` in the header is a supertrait `B`; a
+				// trait has no other subject to bound yet.
+				let mut bounds: SmallVec<[ast::BoundId; 2]> =
+					supertraits.iter().copied().collect();
+				for predicate in predicates {
+					let ast::WherePredicate::Bound {
+						subject: written,
+						bound,
+					} = *predicate;
+					let ty = self.resolve_type(
+						sema,
+						obligations,
+						scope,
+						written,
+						&mut InferPolicy::Reject,
+					);
+					if ty == subject {
+						bounds.push(bound);
+					} else if ty != TypeIndex::ERROR {
+						sema.diagnostics.push(
+							report_unsupported_where_subject(
+								self.type_site(file_id, written),
+							),
+						);
+					}
+				}
 				let (_, clauses) = self.resolve_subject_bounds(
 					sema,
 					obligations,
-					LexicalScope {
-						file_id,
-						namespace,
-						generic_frame: self_frame,
-					},
-					*supertraits,
+					scope,
+					&bounds,
 					BoundSubject::Scope(self_frame),
 					subject,
 					name.inner,
@@ -4197,7 +4303,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					namespace,
 					function_index,
 					self_frame,
-					ast.generic_params(item),
+					ast.item_scope(item),
 					header,
 				)
 			}
@@ -4253,13 +4359,15 @@ impl<'ast> SemanticsBuilder<'ast> {
 				trait_index,
 				item,
 			} => {
-				// Its own parameters would be resolved here, not supported yet.
+				// Its own parameters and clause would be resolved here, not
+				// supported yet.
 				if let Some(params) =
 					ast.item_scope(item).and_then(|scope| scope.params)
 				{
 					sema.diagnostics
 						.push(report_generic_assoc_type(file_id, params.span));
 				}
+				report_where_on_unscoped_item(sema, ast, file_id, item);
 				let item = &ast.item(item);
 				let ast::Item::TypeAlias {
 					name,
@@ -4297,7 +4405,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 						namespace,
 						generic_frame: self_frame,
 					},
-					*bounds,
+					bounds.as_slice(),
 					BoundSubject::Assoc(assoc_type_index),
 					subject,
 					name.inner,
@@ -4312,9 +4420,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 							generic_frame: self_frame,
 						},
 						*value,
-						&mut InferPolicy::Reject(
-							InferSignatureKind::AssocBinding,
-						),
+						&mut InferPolicy::Reject,
 					)
 				});
 				sema.aliases[usize::from(assoc_type_index)] =
@@ -4354,7 +4460,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					namespace,
 					function_index,
 					frame,
-					ast.generic_params(item),
+					ast.item_scope(item),
 					header,
 				)
 			}
@@ -4395,13 +4501,15 @@ impl<'ast> SemanticsBuilder<'ast> {
 				item,
 				block_index,
 			} => {
-				// Its own parameters would be resolved here, not supported yet.
+				// Its own parameters and clause would be resolved here, not
+				// supported yet.
 				if let Some(params) =
 					ast.item_scope(item).and_then(|scope| scope.params)
 				{
 					sema.diagnostics
 						.push(report_generic_assoc_type(file_id, params.span));
 				}
+				report_where_on_unscoped_item(sema, ast, file_id, item);
 				let item = &ast.item(item);
 				let ast::Item::TypeAlias { name, body, .. } = item else {
 					unreachable!()
@@ -4620,8 +4728,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				let mut field_types: Vec<TypeIndex> =
 					Vec::with_capacity(fields.len());
 				for f in self.ast(file_id).list(*fields) {
-					let policy =
-						&mut InferPolicy::Reject(InferSignatureKind::Struct);
+					let policy = &mut InferPolicy::Reject;
 					// A type left out is `_`, which a signature rejects; a slot
 					// whose name is missing was reported by the parser.
 					let Some(ty_expr) = f.ty else {
@@ -4686,7 +4793,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					file_id,
 					namespace,
 					function_index,
-					ast.generic_params(item),
+					ast.item_scope(item),
 					header,
 				)
 			}
@@ -4702,25 +4809,31 @@ impl<'ast> SemanticsBuilder<'ast> {
 				else {
 					unreachable!("an imported declaration's entry")
 				};
-				let ast::ImportDeclaration::Function { header, .. } =
+				let ast::ImportDeclaration::Function { header, scope, .. } =
 					import_block
 				else {
 					unreachable!()
 				};
 				sema.function_implementations[usize::from(function_index)] =
 					FunctionImplementation::Imported(import_index);
+				// Its parameters were reported when read; its clause is
+				// checked as any item's.
+				let scope = scope.map(|scope| ast::ItemScope {
+					params: None,
+					..ast.scope(scope)
+				});
 				self.resolve_function_signature(
 					sema,
 					obligations,
 					file_id,
 					namespace,
 					function_index,
-					ast::List::EMPTY,
+					scope,
 					header,
 				)
 			}
 			AstNodeRef::InherentImplBlock { item, block_index } => {
-				let generic_params = ast.generic_params(item);
+				let scope = ast.item_scope(item);
 				let ast::Item::InherentImpl { target, .. } = &ast.item(item)
 				else {
 					unreachable!()
@@ -4732,7 +4845,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					namespace,
 					GenericFrameOwner::InherentImpl(block_index),
 					pkg_frame,
-					generic_params,
+					scope,
 				);
 				let target_type = self.resolve_impl_target(
 					sema,
@@ -4799,7 +4912,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					namespace,
 					function_index,
 					frame,
-					ast.generic_params(item),
+					ast.item_scope(item),
 					header,
 				)
 			}
@@ -4843,13 +4956,15 @@ impl<'ast> SemanticsBuilder<'ast> {
 				item,
 				block_index,
 			} => {
-				// Its own parameters would be resolved here, not supported yet.
+				// Its own parameters and clause would be resolved here, not
+				// supported yet.
 				if let Some(params) =
 					ast.item_scope(item).and_then(|scope| scope.params)
 				{
 					sema.diagnostics
 						.push(report_generic_assoc_type(file_id, params.span));
 				}
+				report_where_on_unscoped_item(sema, ast, file_id, item);
 				let ast::Item::TypeAlias {
 					name, bounds, body, ..
 				} = ast.item(item)
@@ -4879,7 +4994,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 						obligations,
 						scope,
 						ty,
-						&mut InferPolicy::Reject(InferSignatureKind::TypeAlias),
+						&mut InferPolicy::Reject,
 					),
 					None => {
 						sema.diagnostics.push(report_missing_type_alias_body(
@@ -4901,7 +5016,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				SignatureLocation::Alias(alias_index)
 			}
 			AstNodeRef::TraitImplBlock { item, block_index } => {
-				let generic_params = ast.generic_params(item);
+				let scope = ast.item_scope(item);
 				let ast::Item::TraitImpl {
 					trait_name, target, ..
 				} = &ast.item(item)
@@ -4915,7 +5030,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					namespace,
 					GenericFrameOwner::TraitImpl(block_index),
 					pkg_frame,
-					generic_params,
+					scope,
 				);
 				let header = sema.impl_dispatch.trait_header(block_index);
 				let impl_scope = LexicalScope {
@@ -5048,9 +5163,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					.list(*repr)
 					.iter()
 					.map(|field| {
-						let policy = &mut InferPolicy::Reject(
-							InferSignatureKind::EnumRepr,
-						);
+						let policy = &mut InferPolicy::Reject;
 						// A type left out is `_`, which a signature rejects; a slot
 						// whose name is missing was reported by the parser.
 						let Some(ty) = field.ty else {
@@ -5207,7 +5320,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 						namespace,
 						generic_frame: self_frame,
 					},
-					*bounds,
+					bounds.as_slice(),
 					BoundSubject::Scope(self_frame),
 					subject,
 					name.inner,
@@ -5484,7 +5597,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			// Reported by the parser.
 			ast::ConstArgument::Error => return TypeIndex::ERROR,
 			ast::ConstArgument::Infer => match infer_policy {
-				InferPolicy::Allow(infer) => {
+				InferPolicy::Infer(infer) => {
 					return infer
 						.fresh(
 							&mut sema.types,
@@ -5493,8 +5606,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 						)
 						.1;
 				}
-				InferPolicy::Reject(kind) => {
-					report_infer_in_signature(scope.file_id, site.span, *kind)
+				InferPolicy::Reject => {
+					report_rejected_infer(scope.file_id, site.span)
 				}
 			},
 			ast::ConstArgument::Literal(ast::Literal::NegInt(_)) => {
@@ -5629,7 +5742,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				sema,
 				obligations,
 				scope,
-				Some(bound),
+				&[bound],
 				BoundSubject::Claim,
 				target,
 				name.inner,
@@ -5668,8 +5781,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		provider: AliasIdx,
 		type_expr: ast::TypeId,
 	) -> TypeIndex {
-		let infer_policy =
-			&mut InferPolicy::Reject(InferSignatureKind::AssocBinding);
+		let infer_policy = &mut InferPolicy::Reject;
 		let declaration = sema
 			.impl_dispatch
 			.trait_header(impl_index)
@@ -6914,7 +7026,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		scope: LexicalScope,
 		type_expr: ast::TypeId,
 	) -> TypeIndex {
-		let policy = &mut InferPolicy::Reject(InferSignatureKind::Const);
+		let policy = &mut InferPolicy::Reject;
 		let ast = self.ast(scope.file_id);
 		let single;
 		let segments = match ast.ty(type_expr) {
@@ -7149,13 +7261,13 @@ impl<'ast> SemanticsBuilder<'ast> {
 		sema: &mut Semantics,
 		obligations: &mut Vec<TypeObligation>,
 		scope: LexicalScope,
-		bound: Option<ast::BoundId>,
+		bounds: &[ast::BoundId],
 		location: BoundSubject,
 		subject: TypeIndex,
 		name: SymbolU32,
 	) -> (Box<[SourceClauseId]>, PublishedClauses) {
 		let mut occurrences = Vec::new();
-		if let Some(bound) = bound {
+		for &bound in bounds {
 			self.collect_bound_occurrences(
 				sema,
 				scope.file_id,
@@ -7185,15 +7297,16 @@ impl<'ast> SemanticsBuilder<'ast> {
 				}
 			}
 		}
-		let mut traits = Vec::new();
+		let mut traits = PartitionedClauses::default();
 		self.collect_occurrence_clauses(
 			sema,
 			&mut traits,
 			subject,
 			&occurrences,
 		);
-		let provisional =
-			PublishedClauses::Provisional(sema.clauses.push_traits(&traits));
+		let provisional = PublishedClauses::Provisional(
+			sema.clauses.push_traits(&traits.written, &traits.inherited),
+		);
 		match location {
 			BoundSubject::Scope(env) => {
 				sema.assumption_envs.publish(env, provisional);
@@ -7217,7 +7330,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		);
 		let ids: Box<[SourceClauseId]> =
 			occurrences.iter().map(|o| o.id).collect();
-		let mut equalities = Vec::new();
+		let mut equalities = PartitionedClauses::default();
 		sema.collect_value_clauses(
 			self.strings,
 			&mut equalities,
@@ -7227,8 +7340,11 @@ impl<'ast> SemanticsBuilder<'ast> {
 		);
 		(
 			ids,
-			PublishedClauses::Final(
-				sema.clauses.push_final(&traits, &equalities),
+			sema.clauses.push_final(
+				&traits.written,
+				&equalities.written,
+				&traits.inherited,
+				&equalities.inherited,
 			),
 		)
 	}
@@ -7239,7 +7355,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 	fn collect_occurrence_clauses(
 		&mut self,
 		sema: &mut Semantics,
-		out: &mut Vec<TraitClause>,
+		out: &mut PartitionedClauses<TraitClause>,
 		subject: TypeIndex,
 		occurrences: &[BoundOccurrence],
 	) {
@@ -7259,21 +7375,18 @@ impl<'ast> SemanticsBuilder<'ast> {
 	fn collect_trait_clauses(
 		&mut self,
 		sema: &mut Semantics,
-		out: &mut Vec<TraitClause>,
+		out: &mut PartitionedClauses<TraitClause>,
 		subject: TypeIndex,
 		occurrence: &BoundOccurrence,
 		origin: SourceClauseId,
 	) {
-		push_trait_clause(
-			out,
-			TraitClause {
-				subject,
-				trait_index: occurrence.trait_index,
-				trait_args: occurrence.trait_args,
-				source: occurrence.id,
-				origin,
-			},
-		);
+		out.push_written(TraitClause {
+			subject,
+			trait_index: occurrence.trait_index,
+			trait_args: occurrence.trait_args,
+			source: occurrence.id,
+			origin,
+		});
 		for binding in &occurrence.bindings {
 			let BindingOccurrenceKind::Bound(target, nested) = &binding.kind
 			else {
@@ -7586,9 +7699,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 							obligations,
 							scope,
 							*ty,
-							&mut InferPolicy::Reject(
-								InferSignatureKind::AssocBinding,
-							),
+							&mut InferPolicy::Reject,
 						);
 						let value = Spanned {
 							inner: value,
@@ -7641,9 +7752,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 							obligations,
 							scope,
 							*ty,
-							&mut InferPolicy::Reject(
-								InferSignatureKind::AssocBinding,
-							),
+							&mut InferPolicy::Reject,
 						);
 						BindingRequirement::Representable(
 							*target,
@@ -10331,7 +10440,7 @@ pub(super) mod tests {
 		] {
 			let case = TestCase::new(source);
 			case.diagnostics()
-				.assert_codes(&[DiagnosticCode::InferInSignature]);
+				.assert_codes(&[DiagnosticCode::InferOutsideBody]);
 			let label = &case.sema.diagnostics[0].labels[0];
 			assert_eq!(&source[label.range.clone()], name, "{source}");
 		}
@@ -10370,11 +10479,11 @@ pub(super) mod tests {
 		let diagnostic = &case.sema.diagnostics[0];
 		assert_eq!(
 			diagnostic.code.as_deref(),
-			Some(DiagnosticCode::InferInSignature.code())
+			Some(DiagnosticCode::InferOutsideBody.code())
 		);
 		assert_eq!(
 			diagnostic.message,
-			"types on item signatures for type aliases cannot be inferred"
+			"type inference is only available inside a body"
 		);
 		assert_eq!(diagnostic.labels.len(), 1);
 		assert_eq!(&source[diagnostic.labels[0].range.clone()], "_");
@@ -10478,7 +10587,7 @@ pub(super) mod tests {
 		for diagnostic in &*case.sema.diagnostics {
 			assert_eq!(
 				diagnostic.code.as_deref(),
-				Some(DiagnosticCode::InferInSignature.code())
+				Some(DiagnosticCode::InferOutsideBody.code())
 			);
 			assert_eq!(diagnostic.labels.len(), 1);
 			let range = &diagnostic.labels[0].range;
@@ -10795,11 +10904,11 @@ pub(super) mod tests {
 		for diagnostic in &*case.sema.diagnostics {
 			assert_eq!(
 				diagnostic.code.as_deref(),
-				Some(DiagnosticCode::InferInSignature.code())
+				Some(DiagnosticCode::InferOutsideBody.code())
 			);
 			assert_eq!(
 				diagnostic.message,
-				"types on item signatures for functions cannot be inferred"
+				"type inference is only available inside a body"
 			);
 			assert_eq!(diagnostic.labels.len(), 1);
 			assert_eq!(&source[diagnostic.labels[0].range.clone()], "_");
@@ -10828,7 +10937,7 @@ pub(super) mod tests {
 		for diagnostic in &*case.sema.diagnostics {
 			assert_eq!(
 				diagnostic.message,
-				"types on item signatures for return types cannot be inferred"
+				"type inference is only available inside a body"
 			);
 			assert_eq!(diagnostic.labels.len(), 1);
 			assert_eq!(&source[diagnostic.labels[0].range.clone()], "_");
@@ -10862,7 +10971,7 @@ pub(super) mod tests {
 		for diagnostic in &*case.sema.diagnostics {
 			assert_eq!(
 				diagnostic.message,
-				"types on item signatures for structs cannot be inferred"
+				"type inference is only available inside a body"
 			);
 		}
 	}
@@ -13161,7 +13270,7 @@ pub(super) mod tests {
 		);
 		assert_eq!(
 			case.sema.diagnostics[1].code.as_deref(),
-			Some(DiagnosticCode::InferInSignature.code())
+			Some(DiagnosticCode::InferOutsideBody.code())
 		);
 		assert_eq!(case.constant_signature("MISSING").ty, TypeIndex::ERROR);
 		assert_eq!(case.constant_signature("INFERRED").ty, TypeIndex::ERROR);
@@ -14245,6 +14354,62 @@ pub(super) mod tests {
 			.expect("memory's Size value is resolved");
 		// The violation is diagnosed; the written `Bool` is kept.
 		assert_eq!(size_signature.value, Some(TypeIndex::BOOL));
+	}
+
+	/// A failing typeset membership is one report: its supertraits are part of
+	/// the typeset's contract, so they are not independently reported.
+	#[test]
+	fn memory_size_violating_a_typeset_reports_only_the_typeset_bound() {
+		let case = TestCase::core(indoc! {"
+			type u32;
+			type u8;
+			trait Add {}
+			trait Div {}
+			impl u32: Add {}
+			impl u32: Div {}
+			typeset PointerSize: Add + Div { u32 }
+			trait Memory { type Size: PointerSize; }
+			enum Bool(value: u8) { False = 0, True = 1 }
+			struct Char(value: u32);
+			memory heap: Bool;
+		"});
+
+		assert_eq!(
+			case.sema.diagnostics.len(),
+			1,
+			"{:?}",
+			case.sema.diagnostics
+		);
+		let message = &case.sema.diagnostics[0].message;
+		assert!(
+			message.contains("PointerSize"),
+			"expected the typeset itself to be reported, got {message}"
+		);
+	}
+
+	/// One report per written bound: a bound that lists two traits reports
+	/// both when the type satisfies neither.
+	#[test]
+	fn a_bound_listing_two_traits_reports_each_written_bound() {
+		let case = TestCase::core(indoc! {"
+			type u32;
+			type u8;
+			trait Add {}
+			trait Div {}
+			trait Memory { type Size: Add + Div; }
+			enum Bool(value: u8) { False = 0, True = 1 }
+			struct Char(value: u32);
+			memory heap: Bool;
+		"});
+
+		assert_eq!(
+			case.sema.diagnostics.len(),
+			2,
+			"{:?}",
+			case.sema.diagnostics
+		);
+		assert!(case.sema.diagnostics.iter().all(|d| d.code.as_deref()
+			== Some(DiagnosticCode::TraitBoundViolation.code())));
 	}
 
 	#[test]
@@ -15796,7 +15961,7 @@ pub(super) mod tests {
 				.diagnostics
 				.iter()
 				.filter(|d| d.code.as_deref()
-					== Some(DiagnosticCode::InferInSignature.code()))
+					== Some(DiagnosticCode::InferOutsideBody.code()))
 				.count(),
 			3
 		);
@@ -22009,11 +22174,10 @@ pub(super) mod tests {
 			func good(c: Callback<handler>) {}
 			func bad(c: Callback<i32>) {}
 		"});
-		// `i32: Function` and, separately, its supertrait `i32: Call`.
-		case.diagnostics().assert_codes(&[
-			DiagnosticCode::TraitBoundViolation,
-			DiagnosticCode::TraitBoundViolation,
-		]);
+		// `i32: Function` alone: `Function: Call` is part of the bound's
+		// contract, so its failure is not reported separately.
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::TraitBoundViolation]);
 	}
 
 	/// A return type that names the function's own `Result` is a value

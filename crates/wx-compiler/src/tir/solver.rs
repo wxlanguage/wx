@@ -122,6 +122,11 @@ pub(super) enum UnsatisfiedClause {
 		reduced: TypeIndex,
 		trait_index: TraitIdx,
 		source: SourceClauseId,
+		/// The written bound this failure came from. A bound brings in its
+		/// trait's own clauses as well (`T: Ord` brings `T: PartialEq`), and
+		/// those derive from it: the first failure of each `origin` is the one
+		/// reported.
+		origin: SourceClauseId,
 	},
 	/// `subject`'s value of the trait constant `constant` is not representable
 	/// as `ty`, which the entry `source` requires; `value` is what is known of
@@ -133,6 +138,7 @@ pub(super) enum UnsatisfiedClause {
 		ty: TypeIndex,
 		value: RejectedValue,
 		source: BindingRef,
+		origin: SourceClauseId,
 	},
 	/// The projection the equality `source` names has another value.
 	/// `projection` and `required` are the equality's sides as stated, with
@@ -144,6 +150,7 @@ pub(super) enum UnsatisfiedClause {
 		found: TypeIndex,
 		expected: TypeIndex,
 		source: BindingRef,
+		origin: SourceClauseId,
 	},
 }
 
@@ -153,6 +160,16 @@ impl UnsatisfiedClause {
 			UnsatisfiedClause::Trait { written, .. }
 			| UnsatisfiedClause::Equality { written, .. }
 			| UnsatisfiedClause::Representable { written, .. } => written,
+		}
+	}
+
+	/// The written bound this failure came from; its trait's own clauses share
+	/// it, so only the first failure of each origin is reported.
+	pub(super) fn origin(&self) -> SourceClauseId {
+		match *self {
+			UnsatisfiedClause::Trait { origin, .. }
+			| UnsatisfiedClause::Equality { origin, .. }
+			| UnsatisfiedClause::Representable { origin, .. } => origin,
 		}
 	}
 }
@@ -488,6 +505,11 @@ pub(super) enum Verdict {
 	/// projection the member picks. The member owns this; finiteness
 	/// reported it where the cycle closed (`finiteness.rs`).
 	Infinite,
+	/// A member's value is well-formed and finite, but does not satisfy the
+	/// trait's bounds on that associated type. The member's bound check
+	/// (`conformance.rs` or `TypeObligation::Bounds`) owns reporting it;
+	/// every other reader sees `Poisoned`.
+	Unsatisfied,
 }
 
 /// What the facts in scope establish for a trait requirement, without impl
@@ -537,8 +559,13 @@ pub(super) enum SolverFrame {
 	Judgement {
 		member: ImplMember,
 		requested_by: Option<TypeIndex>,
-		outer_budget: usize,
 	},
+	/// A member's already-normalized, finite value being checked against its
+	/// trait declaration's bounds. The member's verdict is `InProgress` while
+	/// this frame is on the stack; re-entering `assoc_value` for the same
+	/// member reads its written value and marks this frame read so nothing
+	/// derived from the unvalidated member is cached.
+	MemberBounds { member: ImplMember },
 	/// A definition: an impl's requirements being judged for its own
 	/// parameters in its own scope (`impl<T: Tr::{ A = W<T> }> ..`
 	/// proves `T: Tr` and `T::A = W<T>`). Selecting the impl for those same
@@ -570,6 +597,7 @@ fn projection_steps(frames: &[SolverFrame]) -> Vec<TypeIndex> {
 			SolverFrame::Projection(step) => Some(step.ty),
 			SolverFrame::Equality
 			| SolverFrame::Judgement { .. }
+			| SolverFrame::MemberBounds { .. }
 			| SolverFrame::Requirements { .. }
 			| SolverFrame::Evaluation { .. } => None,
 		})
@@ -581,7 +609,8 @@ fn loop_owner(frames: &[SolverFrame]) -> Option<Definition> {
 	frames
 		.iter()
 		.filter_map(|frame| match *frame {
-			SolverFrame::Judgement { member, .. } => {
+			SolverFrame::Judgement { member, .. }
+			| SolverFrame::MemberBounds { member, .. } => {
 				Some(Definition::Member(member))
 			}
 			SolverFrame::Requirements { impl_kind, .. } => {
@@ -771,7 +800,8 @@ impl Semantics {
 			Verdict::Poisoned
 			| Verdict::Overflowed
 			| Verdict::Cyclic(_)
-			| Verdict::Infinite => {
+			| Verdict::Infinite
+			| Verdict::Unsatisfied => {
 				return Err(SolverError::Poisoned);
 			}
 		}
@@ -794,30 +824,138 @@ impl Semantics {
 		// Before the judgement starts: normalizing the impl's env is not part
 		// of judging this value.
 		let normalized_env = self.normalize_env(strings, impl_frame);
-		self.solver
-			.verdicts
-			.insert(Definition::Member(member), Verdict::InProgress);
-		let index = self.solver.state.frames.len();
-		self.solver.state.frames.push(SolverFrame::Judgement {
+		self.judge_member_step(
 			member,
-			requested_by,
-			outer_budget: std::mem::replace(
-				&mut self.solver.state.recursion_budget,
-				self.solver.recursion_limit,
-			),
-		});
-		let result = self.normalize(
-			strings,
-			normalized_env,
 			value,
-			NormalizationDepth::Deep,
-			RewriteMode::TypesAndValues,
-		);
-		let Some(SolverFrame::Judgement { outer_budget, .. }) =
-			self.solver.state.frames.pop()
+			SolverFrame::Judgement {
+				member,
+				requested_by,
+			},
+			|this| {
+				this.normalize(
+					strings,
+					normalized_env,
+					value,
+					NormalizationDepth::Deep,
+					RewriteMode::TypesAndValues,
+				)
+				.map(|_| true)
+			},
+		)?;
+		// Judged with the verdict already `Resolved`: an instance walk that
+		// normalizes through this member again reads its value, and finiteness
+		// sees the repeat on its own stack.
+		match self.type_is_finite(strings, normalized_env, value) {
+			Ok(true) => {}
+			Ok(false) => {
+				self.solver
+					.verdicts
+					.insert(Definition::Member(member), Verdict::Infinite);
+				return Err(SolverError::Poisoned);
+			}
+			// Reached through normalization from an owner in progress, which
+			// owns that loop; the value itself is meaningful.
+			Err(SolverError::Poisoned) => return Ok(value),
+			Err(SolverError::Pending) => {
+				self.solver
+					.verdicts
+					.insert(Definition::Member(member), Verdict::Unchecked);
+				return Err(SolverError::Pending);
+			}
+			Err(SolverError::Overflow | SolverError::Cycle(_)) => {
+				unreachable!("finiteness answers only `Pending` or `Poisoned`")
+			}
+		}
+		self.check_member_bounds(strings, member, normalized_env, value)
+	}
+
+	/// Verifies `member`'s already-normalized, finite `value` against its trait
+	/// declaration's bounds (e.g. `PointerSize` on `Memory::Size`, `StackValue`
+	/// on `Global::Value`, or user bounds on a trait's associated type).
+	fn check_member_bounds(
+		&mut self,
+		strings: &StringInterner,
+		member: ImplMember,
+		normalized_env: AssumptionEnvIdx,
+		value: TypeIndex,
+	) -> Result<TypeIndex, SolverError> {
+		let Some(clauses) = self
+			.alias(member.declaration)
+			.map(|declared| declared.clauses)
 		else {
-			unreachable!("the judgement is the innermost frame once it is done")
+			self.solver.drop_verdict(Definition::Member(member));
+			return Err(SolverError::Pending);
 		};
+		if clauses.is_empty() {
+			return Ok(value);
+		}
+		let trait_index = self
+			.impl_dispatch
+			.trait_header(member.impl_index)
+			.trait_decl
+			.expect("a judged impl names its trait")
+			.inner;
+		let receiver = self.trait_impls[usize::from(member.impl_index)]
+			.as_ref()
+			.expect("a member with a value has a resolved impl header")
+			.target()
+			.inner
+			.in_own_frame();
+		let trait_frame = self.traits[usize::from(trait_index)].generic_params;
+		let root = self.types.intern_projection(
+			member.declaration,
+			self.generic_frames.param_types(trait_frame)[0],
+		);
+		let args = self.generic_frames.trait_args(trait_frame, receiver);
+		self.judge_member_step(
+			member,
+			value,
+			SolverFrame::MemberBounds { member },
+			|this| {
+				this.satisfies_clauses(
+					strings,
+					normalized_env,
+					clauses,
+					Subjects::Rooted {
+						root,
+						subject: value,
+					},
+					(trait_frame, &args),
+					None,
+					None,
+				)
+			},
+		)
+	}
+
+	/// Runs one framed stage of judging `member`'s `value` under a fresh
+	/// recursion budget, handling outer-tautology unwinding and recording
+	/// `member`'s `Verdict`. `work` returns `Ok(true)` if the stage passed,
+	/// or `Ok(false)` if the member's own bounds failed.
+	fn judge_member_step(
+		&mut self,
+		member: ImplMember,
+		value: TypeIndex,
+		frame: SolverFrame,
+		work: impl FnOnce(&mut Self) -> Result<bool, SolverError>,
+	) -> Result<TypeIndex, SolverError> {
+		let definition = Definition::Member(member);
+		self.solver.verdicts.insert(definition, Verdict::InProgress);
+		let index = self.solver.state.frames.len();
+		let outer_budget = std::mem::replace(
+			&mut self.solver.state.recursion_budget,
+			self.solver.recursion_limit,
+		);
+		self.solver.state.frames.push(frame);
+		let result = work(self);
+		let popped = self.solver.state.frames.pop();
+		debug_assert!(matches!(
+			popped,
+			Some(
+				SolverFrame::Judgement { .. }
+					| SolverFrame::MemberBounds { .. }
+			)
+		));
 		self.solver.state.recursion_budget = outer_budget;
 		// A tautology further out is unwinding through this judgement, which was
 		// cut short: there is no verdict yet, so it is judged again when asked.
@@ -827,13 +965,15 @@ impl Semantics {
 			.blocked_at
 			.is_some_and(|blocked| blocked < index)
 		{
-			self.solver.drop_verdict(Definition::Member(member));
+			self.solver.drop_verdict(definition);
 			return Ok(value);
 		}
 		let (verdict, answer) = match result {
-			Ok(_) => (Verdict::Resolved, Ok(value)),
+			Ok(true) => (Verdict::Resolved, Ok(value)),
+			Ok(false) => (Verdict::Unsatisfied, Err(SolverError::Poisoned)),
 			Err(SolverError::Pending) => {
-				(Verdict::Unchecked, Err(SolverError::Pending))
+				self.solver.drop_verdict(definition);
+				return Err(SolverError::Pending);
 			}
 			Err(SolverError::Poisoned) => {
 				(Verdict::Poisoned, Err(SolverError::Poisoned))
@@ -842,9 +982,7 @@ impl Semantics {
 			// answers `Poisoned` once it has kept the loop, so members past it
 			// unwind as derived failures.
 			Err(SolverError::Cycle(cycle))
-				if cycle.owner.is_some_and(|owner| {
-					owner != Definition::Member(member)
-				}) =>
+				if cycle.owner.is_some_and(|owner| owner != definition) =>
 			{
 				(Verdict::Poisoned, Err(SolverError::Cycle(cycle)))
 			}
@@ -857,34 +995,8 @@ impl Semantics {
 				(Verdict::Cyclic(cycle), Err(SolverError::Poisoned))
 			}
 		};
-		self.solver
-			.verdicts
-			.insert(Definition::Member(member), verdict);
-		answer?;
-		// Judged with the verdict already `Resolved`: an instance walk that
-		// normalizes through this member again reads its value, and finiteness
-		// sees the repeat on its own stack.
-		match self.type_is_finite(strings, normalized_env, value) {
-			Ok(true) => Ok(value),
-			Ok(false) => {
-				self.solver
-					.verdicts
-					.insert(Definition::Member(member), Verdict::Infinite);
-				Err(SolverError::Poisoned)
-			}
-			// Reached through normalization from an owner in progress, which
-			// owns that loop; the value itself is meaningful.
-			Err(SolverError::Poisoned) => Ok(value),
-			Err(SolverError::Pending) => {
-				self.solver
-					.verdicts
-					.insert(Definition::Member(member), Verdict::Unchecked);
-				Err(SolverError::Pending)
-			}
-			Err(SolverError::Overflow | SolverError::Cycle(_)) => {
-				unreachable!("finiteness answers only `Pending` or `Poisoned`")
-			}
-		}
+		self.solver.verdicts.insert(definition, verdict);
+		answer
 	}
 
 	/// `member` was reached again while its judgement is on the stack. An
@@ -898,6 +1010,12 @@ impl Semantics {
 		member: ImplMember,
 		requested_by: Option<TypeIndex>,
 	) -> Result<TypeIndex, SolverError> {
+		if let Some(start) = self.solver.state.frames.iter().position(|frame| {
+			matches!(frame, SolverFrame::MemberBounds { member: judged, .. } if *judged == member)
+		}) {
+			self.solver.state.read_frame(start);
+			return self.impl_member_value(member);
+		}
 		let start = self
 			.solver
 			.state
@@ -1086,7 +1204,7 @@ impl Semantics {
 	/// `member`'s value in its impl's environment, as written: the impl's own,
 	/// or the trait's default with `Self` the impl's target. Readers go through
 	/// `Solver::assoc_value`, which judges it.
-	fn impl_member_value(
+	pub(super) fn impl_member_value(
 		&mut self,
 		member: ImplMember,
 	) -> Result<TypeIndex, SolverError> {
@@ -1177,6 +1295,7 @@ impl Solver {
 			matches!(
 				frame,
 				SolverFrame::Judgement { .. }
+					| SolverFrame::MemberBounds { .. }
 					| SolverFrame::Requirements { .. }
 			)
 		}) {
@@ -2626,9 +2745,7 @@ impl Semantics {
 			Type::Memory {
 				memory_index,
 				type_args,
-			} => self
-				.memory_size_type(memory_index, type_args)
-				.ok_or(SolverError::Pending)?,
+			} => self.memory_size_type(strings, memory_index, type_args)?,
 			Type::InferVar(_) => return Err(SolverError::Pending),
 			Type::Error => return Err(SolverError::Poisoned),
 			_ => self.memory_size(memory).ok_or(SolverError::Poisoned)?,
@@ -3204,8 +3321,10 @@ impl Semantics {
 			Verdict::Poisoned | Verdict::Overflowed | Verdict::Cyclic(_) => {
 				return Err(SolverError::Poisoned);
 			}
-			Verdict::Infinite => {
-				unreachable!("only a member's value is judged finite")
+			Verdict::Infinite | Verdict::Unsatisfied => {
+				unreachable!(
+					"only a member's value is judged finite or bounded"
+				)
 			}
 		}
 		let impl_frame =
@@ -3316,10 +3435,13 @@ impl Semantics {
 	/// meets the use; every other type is substituted over `substitution`
 	/// (the frame the clauses are written in and the arguments for its whole
 	/// chain). A clause reached through a membership that does not hold is
-	/// not proved: that membership is the failure. With `failures`, every
-	/// failure is collected for the caller to report; without, the first one
-	/// answers. A judgement passes its frame, which records the bound being
-	/// proved. Clauses whose equality pass has not run yet have no answer
+	/// not proved: that membership is the failure. With `failures`, the
+	/// failures are collected for the caller to report, at most one per
+	/// written bound: a bound's trait states its own clauses too (`T: Ord`
+	/// states `T: PartialEq`), and they share its origin, so the first one to
+	/// fail represents the bound. Without, the first failure answers. A
+	/// judgement passes its frame, which records the bound being proved.
+	/// Clauses whose equality pass has not run yet have no answer
 	/// (`SolverError::Pending`), not a failure.
 	pub(super) fn satisfies_clauses(
 		&mut self,
@@ -3331,7 +3453,7 @@ impl Semantics {
 		mut failures: Option<&mut Vec<UnsatisfiedClause>>,
 		judgement: Option<usize>,
 	) -> Result<bool, SolverError> {
-		let Some(range) = clauses.final_range() else {
+		let Some(range) = clauses.written_range() else {
 			return Err(SolverError::Pending);
 		};
 		// A clause that reads a membership already failed derives from that
@@ -3341,7 +3463,9 @@ impl Semantics {
 		let mut satisfied = true;
 		// Read one clause at a time: proving one normalizes through `self`
 		// again, and the arena only grows, so the range stays valid. Every
-		// membership is proved first.
+		// membership is proved first. `written_range()` holds only the
+		// directly written bounds/bindings; proving them already guarantees
+		// their traits'/typesets' inherited supertraits and bindings.
 		for at in 0..range.len() {
 			let Clause::Trait(clause) = self.clauses.get(range)[at] else {
 				continue;
@@ -3410,6 +3534,7 @@ impl Semantics {
 				reduced: receiver,
 				trait_index: clause.trait_index,
 				source: clause.source,
+				origin: clause.origin,
 			});
 			satisfied = false;
 		}
@@ -3449,14 +3574,23 @@ impl Semantics {
 						(&self.generic_frames, frame, arguments),
 						clause.projection,
 					);
-					let required = self.types.substitute(
-						clause.value,
-						Substitution {
-							frames: &self.generic_frames,
-							frame,
-							args: arguments,
-						},
-					);
+					let required = if subjects.reads(&self.types, clause.value)
+					{
+						subjects.stated(
+							&mut self.types,
+							(&self.generic_frames, frame, arguments),
+							clause.value,
+						)
+					} else {
+						self.types.substitute(
+							clause.value,
+							Substitution {
+								frames: &self.generic_frames,
+								frame,
+								args: arguments,
+							},
+						)
+					};
 					let found = self.normalize(
 						strings,
 						assumption_context,
@@ -3487,6 +3621,7 @@ impl Semantics {
 						found,
 						expected,
 						source: clause.source,
+						origin: clause.origin,
 					});
 					satisfied = false;
 				}
@@ -3522,14 +3657,22 @@ impl Semantics {
 						NormalizationDepth::Deep,
 						RewriteMode::TypesAndValues,
 					)?;
-					let ty = self.types.substitute(
-						clause.ty,
-						Substitution {
-							frames: &self.generic_frames,
-							frame,
-							args: arguments,
-						},
-					);
+					let ty = if subjects.reads(&self.types, clause.ty) {
+						subjects.stated(
+							&mut self.types,
+							(&self.generic_frames, frame, arguments),
+							clause.ty,
+						)
+					} else {
+						self.types.substitute(
+							clause.ty,
+							Substitution {
+								frames: &self.generic_frames,
+								frame,
+								args: arguments,
+							},
+						)
+					};
 					let ty = self.normalize(
 						strings,
 						assumption_context,
@@ -3592,6 +3735,7 @@ impl Semantics {
 						ty,
 						value,
 						source: clause.source,
+						origin: clause.origin,
 					});
 					satisfied = false;
 				}

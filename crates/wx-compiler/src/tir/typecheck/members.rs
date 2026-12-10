@@ -169,7 +169,7 @@ impl BodyBuilder<'_, '_> {
 					&mut self.obligations.types,
 					self.scope,
 					inner,
-					&mut InferPolicy::Allow(&mut self.infer),
+					&mut InferPolicy::Infer(&mut self.infer),
 				);
 				let receiver = self.builder.resolve_type_member_path(
 					self.sema,
@@ -177,7 +177,7 @@ impl BodyBuilder<'_, '_> {
 					self.scope,
 					root,
 					prefix,
-					&mut InferPolicy::Allow(&mut self.infer),
+					&mut InferPolicy::Infer(&mut self.infer),
 				);
 				MemberPath::new(receiver, member)
 			}
@@ -193,7 +193,7 @@ impl BodyBuilder<'_, '_> {
 					&mut self.obligations.types,
 					self.scope,
 					root.self_type,
-					&mut InferPolicy::Allow(&mut self.infer),
+					&mut InferPolicy::Infer(&mut self.infer),
 				);
 				let trait_segments = self.ast().list(root.trait_path);
 				let qualified = self.sema.resolve_trait_bound_path(
@@ -389,7 +389,7 @@ impl BodyBuilder<'_, '_> {
 				&mut self.obligations.types,
 				self.scope,
 				member,
-				&mut InferPolicy::Allow(&mut self.infer),
+				&mut InferPolicy::Infer(&mut self.infer),
 			);
 			self.sema.diagnostics.push(report_type_args_not_allowed(
 				self.builder.strings,
@@ -937,7 +937,7 @@ impl BodyBuilder<'_, '_> {
 						&mut self.obligations.types,
 						self.scope,
 						member,
-						&mut InferPolicy::Allow(&mut self.infer),
+						&mut InferPolicy::Infer(&mut self.infer),
 					);
 					self.sema.diagnostics.push(report_type_args_not_allowed(
 						self.builder.strings,

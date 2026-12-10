@@ -1060,9 +1060,7 @@ impl Semantics {
 		else {
 			return Ok(None);
 		};
-		let Some(size) = self.memory_size_type(memory_index, type_args) else {
-			return Err(SolverError::Pending);
-		};
+		let size = self.memory_size_type(strings, memory_index, type_args)?;
 		let size = self.normalize(
 			strings,
 			assumption_context,

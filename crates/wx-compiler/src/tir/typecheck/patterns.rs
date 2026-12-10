@@ -1167,7 +1167,7 @@ impl BodyBuilder<'_, '_> {
 					key,
 					&instances,
 					segment,
-					&mut InferPolicy::Allow(&mut self.infer),
+					&mut InferPolicy::Infer(&mut self.infer),
 					OmittedTypeArgs::Inferred,
 				);
 				return self.pattern_type_owner(ty, segment, span, expected);

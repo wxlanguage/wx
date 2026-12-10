@@ -138,10 +138,14 @@ impl Semantics {
 		parent_env: AssumptionEnvIdx,
 	) -> AssumptionEnvIdx {
 		let written = self.assumption_envs.written(frame);
-		let Some(own) = self.assumption_envs.requirements(frame).final_range()
-		else {
+		let requirements = self.assumption_envs.requirements(frame);
+		let Some(own) = requirements.final_range() else {
 			unreachable!("requirements are final once every signature exists")
 		};
+		let written_len = requirements
+			.written_range()
+			.expect("final requirements have a written prefix")
+			.len();
 		let parent_written = self.assumption_envs.written(parent);
 		// A trait's own `Self: Trait` is in its env even when it states no
 		// clause.
@@ -158,7 +162,8 @@ impl Semantics {
 		let written_own = self.written_own(written, parent_written);
 		// Under a kept parent the written env is the frame's clauses over its
 		// parent's normalized env already; under a replaced one they are put
-		// over the parent's normalized env instead. A `Self` entry is in
+		// over the parent's normalized env instead. A bound on `Self` in a
+		// trait impl's function is in
 		// neither: about a trait impl's target, lookup never matches it as
 		// written.
 		let rewriting_env = if parent_kept {
@@ -198,7 +203,15 @@ impl Semantics {
 				&mut rewritten,
 			);
 		}
-		self.rewrite_own_clauses(strings, scope, own, &mut rewritten);
+		let (own_written, own_inherited) = own.split_at(written_len);
+		self.rewrite_own_clauses(strings, scope, own_written, &mut rewritten);
+		self.rewrite_run(
+			strings,
+			scope,
+			own_inherited,
+			Provenance::Inherited,
+			&mut rewritten,
+		);
 		self.lend_declared_bounds(strings, scope, own, &mut rewritten);
 		self.prove_at_their_bounds(
 			strings,
@@ -207,7 +220,7 @@ impl Semantics {
 			&rewritten.proved,
 		);
 		// The written env says what the frame assumes when it holds every
-		// clause (no `Self` entry is missing from it), reads its parent's
+		// clause (no bound on `Self` is missing from it), reads its parent's
 		// facts where they are (the parent's env was kept), and none of them
 		// reads differently.
 		if parent_kept && written_own.len() == own.len() && !rewritten.changed {
@@ -223,7 +236,7 @@ impl Semantics {
 	}
 
 	/// Whether normalizing can change anything: an equality in scope, or a
-	/// clause about a type not rooted at a parameter (a `Self` entry's),
+	/// clause about a type not rooted at a parameter (a trait impl function's bound on `Self`),
 	/// which reduces through definitions.
 	fn may_rewrite(&self, written: AssumptionEnvIdx, own: ClauseRange) -> bool {
 		let in_scope = self.assumption_envs.chain(written).any(|env| {
@@ -280,7 +293,7 @@ impl Semantics {
 		let Some(&first) = proved.first() else {
 			return;
 		};
-		let proved = PublishedClauses::Final(self.clauses.push(proved));
+		let proved = PublishedClauses::all_written(self.clauses.push(proved));
 		if let Err(error) =
 			self.prove_clauses_at_their_bounds(strings, frame, env, proved)
 		{
