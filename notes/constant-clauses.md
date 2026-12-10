@@ -32,7 +32,7 @@ const NAME op RIGHT
 | Clause | Narrows `NAME` to |
 |---|---|
 | `const N: u32` | the values of `u32` |
-| `const N = 5` | `{5}` |
+| `const N == 5` | `{5}` |
 | `const N >= 0` | `0..` |
 | `const N > 0` | `1..` |
 | `const N <= 16` | `..=16` |
@@ -56,9 +56,13 @@ const NAME op RIGHT
   of difference constraints. `!=` would cut a hole in an interval, which is
   `or` by another name.
 
-`:` and `=` are the operators bound member constraints already use
-(`StackValue::{ Repr = v128 }`, `Sized::{ const SIZE: M::Size }`); the
-comparisons join the same family.
+A predicate relates, so it takes the comparison operators, `==` among
+them (decided 2026-12-10), and `:` for "narrow to this type". The same
+`==` states a type equality in a `where` (`notes/where-clauses.md`):
+`where (From::Repr == Into::Repr)`. A constant inside a binding is a clause
+like any other and takes `==` too: `Vector::{ const LANES == 4 }` beside
+`Vector::{ const LANES >= 4 }`. A type binding, `StackValue::{ Repr =
+v128 }`, keeps `=` for now.
 
 ## Where clauses are written
 
@@ -80,7 +84,7 @@ in Rust's `where`:
 - Bound member constraints, `Trait::{ … }`, which already take `:` and `=`:
 
   ```wx
-  func sum4<V: Vector::{ const LANES = 4 }>(v: V) -> V::Lane;
+  func sum4<V: Vector::{ const LANES == 4 }>(v: V) -> V::Lane;
   func wide<V: Vector::{ const LANES >= 4 }>(v: V) -> V;
   ```
 
@@ -145,7 +149,7 @@ Wasm immediates:
 | Instruction | Clauses |
 |---|---|
 | `extract_lane`, `replace_lane`, `load_lane`, `store_lane` | `const L >= 0, const L < Self::LANES` |
-| atomic access, alignment equal to size | `const ALIGN = <T as Sized>::SIZE` |
+| atomic access, alignment equal to size | `const ALIGN == <T as Sized>::SIZE` |
 | memarg offset fits the memory's index type | `const OFFSET: M::Size` |
 | custom page sizes (1 or 65536) | `const PAGE: PageSize`, a set |
 
@@ -153,7 +157,7 @@ Rules that move out of the compiler into core's declarations, the strongest
 reason for the feature: the compiler supplies the facts (`SIZE`, `ALIGN`,
 `LANES`) and core states the rules.
 
-- `transmute`: `where (const <From as Sized>::SIZE = <Into as Sized>::SIZE)`.
+- `transmute`: `where (const <From as Sized>::SIZE == <Into as Sized>::SIZE)`.
 - Casts that keep alignment valid, `M::&[u32]` viewed as `M::&[u8]` but not
   back: `where (const <From as Sized>::ALIGN >= <Into as Sized>::ALIGN)`.
 - The array-length rule of `notes/constant-parameters.md` ("Lengths"):
@@ -168,7 +172,7 @@ Arrays with constant lengths:
 - `chunks_exact::<K = …>` with `const K > 0`.
 
 Generic code over vectors: `V: Vector::{ const LANES >= 4 }` for any
-vector of at least four lanes, `const LANES = 4` for code written for
+vector of at least four lanes, `const LANES == 4` for code written for
 exactly four.
 
 Package and library parameters: `package const CAPACITY: const_int where

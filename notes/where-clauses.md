@@ -200,13 +200,57 @@ subjects, then interning, then constant predicates.
   (`where (Wrap<T>: StackValue)`) is proved where it is written and at
   each use. Tests: `a_where_bound_on_a_concrete_subject_is_required_not_assumed`,
   `a_false_concrete_where_bound_is_reported_once_where_written`.
-- Subjects that are projections: `where (Self::Value: Sized)`,
-  `where (M::Size: …)`. A projection subject is resolved only after its
-  base's memberships are published; the checker already orders equality
-  values that way, but not subjects. Today one is reported as depending
-  on unfinished bounds (E2075): the frame is bound before predicates are
-  resolved, so resolving reads the env instead of panicking, but the
-  base's memberships are not published yet.
+- Any subject in scope, implemented 2026-12-10: a projection
+  (`Self::Value` in a trait's function, `C::Item` for an enclosing
+  impl's `C`), an enclosing item's parameter, a qualified path. Each is
+  assumed in the body and proved at each use. Tests:
+  `a_where_bound_on_a_projection_is_assumed_and_proved_at_each_use`,
+  `a_trait_functions_where_bound_on_a_projection_of_self_is_a_requirement`.
+  Still restricted: a trait's header bounds only `Self`; an associated
+  type or a package type takes no `where` yet.
+- Shorthand through the item's own parameters, decided 2026-12-10: not
+  supported; write the trait (`where (<C as Container>::Item: Show)`), or
+  a nested binding (`C: Container::{ Item: Show }`). Both say the same,
+  so nothing is lost but brevity. A shorthand path selects from bounds
+  already published, and the item's own are published only after its
+  subjects are resolved; it reports that it depends on unfinished bounds
+  (E2075) and says to qualify. Lifting this means publishing bounds level
+  by level, by how many shorthand steps a subject takes: a lookup must
+  see every bound on its receiver before it accepts one candidate, or it
+  would miss an ambiguity a later bound adds
+  (`where (C::Inner::Item: Show, C::Inner: Tr2)` with `Item` in `Tr2`).
+  A subject spelled through a type alias cannot be leveled from its
+  syntax.
+- When a member path resolves, settled 2026-12-10: once every membership
+  it reads is known. Memberships are published first, then values, then
+  the signature and body. A bound's value (`Into: StackValue::{ Repr =
+  From::Repr }`) adds no membership, so it may select through a sibling's
+  bounds, as Rust allows (`U: Tr2<A = T::B>`); core relies on it in
+  `transmute` and `copy_from`. A `where` subject is itself a membership,
+  so it selects only through facts established before the item (an
+  enclosing item's parameter, a trait's `Self`); through the item's own
+  parameters it names the trait. One rule, which also makes a child's
+  `C::Item` on its parent's `C` consistent with a parent's own. The
+  report should state that rule rather than "depends on unfinished
+  bounds", and name the trait when one bound declares the member.
+- Equality predicates, planned with constant predicates: `where
+  (From::Repr == Into::Repr)`, the same equality clause as
+  `Into: StackValue::{ Repr = From::Repr }`. `==`, decided 2026-12-10,
+  for types and constants alike (`notes/constant-clauses.md`); a binding
+  inside `Trait::{ … }` keeps `=`. A value, so resolved after
+  memberships, and its shorthand may select through the item's own
+  parameters. The left side must be a projection and is the side
+  normalization rewrites; `where (T == u32)` states no rule the clause
+  model holds and is reported (type equality constraints are another
+  feature).
+- Open, found on the way: while bounds are provisional, a misspelled
+  member (`U::Innr` in a sibling's equality value) reports E2075, "depends
+  on unfinished bounds", instead of E2056, "not found". The Pending comes
+  from the lookup's fallback through equalities, which decision 1 of
+  `notes/member-selection-and-equalities.md` seems to rule out. And a
+  failed bound on a projection names it unnormalized
+  (`<Blob as Container>::Item: Show`, not `Bytes: Show`), as the nested
+  binding's report already does.
 - Constant predicates (`notes/constant-clauses.md`).
 - The conflict report for values names the subject type itself, so a
   trait header's reads `` `Self` requires conflicting bindings ``.

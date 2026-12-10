@@ -7316,29 +7316,114 @@ mod tests {
 
 	#[test]
 	fn a_where_subject_the_item_cannot_bound_is_reported_once() {
-		// An enclosing item's parameter, a header's subject other than
-		// `Self`, and an associated type's clause. A projection's base has
-		// no published memberships while the subject is resolved, so it is
-		// reported as depending on unfinished bounds.
+		// A trait's header bounds `Self` alone; an associated type has no
+		// subject of its own yet. Each says why.
 		let case = TestCase::new(indoc! {r#"
-				trait Show: StackValue { func show(self: Self) -> i32; }
-				trait Container: StackValue { type Item; }
-				func items<C: Container>(c: C) -> C where (C::Item: Show) { c }
-				struct Holder<T>(x: T);
-				impl<T: StackValue> Holder<T> {
-					func held(self: Self) where (T: Show) {}
-				}
 				trait Tr where (u32: Eq) {}
 				trait Assoc { type Item where (Self: Eq); }
 			"#});
 		case.diagnostics().assert_codes(&[
-			DiagnosticCode::TypeMemberNeedsQualification,
-			DiagnosticCode::Unsupported,
 			DiagnosticCode::Unsupported,
 			DiagnosticCode::Unsupported,
 		]);
 		case.diagnostics()
-			.assert_error_saying("this `where` subject is not supported yet");
+			.assert_error_saying("a trait's `where` bounds `Self`");
+		case.diagnostics()
+			.assert_error_saying("an associated type or a package type");
+	}
+
+	/// Items whose `where` bounds a projection: what `Show` the first item
+	/// of a `Container` has.
+	const FIRST_ITEMS: &str = indoc! {r#"
+		trait Show: StackValue { func show(self: Self); }
+		trait Container: StackValue {
+			type Item: StackValue;
+			func first(self: Self) -> Self::Item;
+		}
+		struct Text();
+		impl Text: Show { func show(self: Self) {} }
+		struct Bytes();
+		struct Page();
+		impl Page: Container {
+			type Item = Text;
+			func first(self: Self) -> Text { Text() }
+		}
+		struct Blob();
+		impl Blob: Container {
+			type Item = Bytes;
+			func first(self: Self) -> Bytes { Bytes() }
+		}
+	"#};
+
+	#[test]
+	fn a_where_bound_on_a_projection_is_assumed_and_proved_at_each_use() {
+		// Of an enclosing impl's parameter, and of the item's own parameter
+		// through a qualified path: assumed in the body, proved at a use.
+		let source = format!(
+			"{FIRST_ITEMS}{}",
+			indoc! {r#"
+				struct Shelf<C>(c: C);
+				impl<C: Container> Shelf<C> {
+					func show_first(self: Self) where (C::Item: Show) {
+						self.c.first().show()
+					}
+				}
+				func show_first<C: Container>(
+					c: C,
+				) where (<C as Container>::Item: Show) {
+					c.first().show()
+				}
+				func main() {
+					Shelf { c: Page() }.show_first();
+					show_first(Page());
+					Shelf { c: Blob() }.show_first();
+					show_first(Blob());
+				}
+			"#}
+		);
+		let case = TestCase::new(&source);
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::TraitBoundViolation,
+			DiagnosticCode::TraitBoundViolation,
+		]);
+		case.diagnostics()
+			.assert_error_saying("`<Blob as Container>::Item: Show`");
+	}
+
+	#[test]
+	fn a_trait_functions_where_bound_on_a_projection_of_self_is_a_requirement()
+	{
+		let case = TestCase::new(&format!(
+			"{FIRST_ITEMS}{}",
+			indoc! {r#"
+				trait Shown: Container {
+					func show_first(self: Self) where (Self::Item: Show);
+				}
+				impl Page: Shown {
+					func show_first(self: Self) where (Self::Item: Show) {
+						self.first().show()
+					}
+				}
+				func shown<S: Shown::{ Item: Show }>(s: S) { s.show_first() }
+				func unshown<S: Shown>(s: S) { s.show_first() }
+			"#}
+		));
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::TraitBoundViolation]);
+		case.diagnostics().assert_error_saying("`S::Item: Show`");
+	}
+
+	#[test]
+	fn a_shorthand_through_the_items_own_parameter_asks_for_the_trait() {
+		// The item's own bounds are not published while its subjects are
+		// resolved; the qualified path says the same.
+		let case = TestCase::new(&format!(
+			"{FIRST_ITEMS}{}",
+			"func f<C: Container>(c: C) where (C::Item: Show) {}"
+		));
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::TypeMemberNeedsQualification]);
+		case.diagnostics().assert_error_saying("<C as Trait>::Item");
 	}
 
 	#[test]

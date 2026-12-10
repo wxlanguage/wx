@@ -1664,15 +1664,15 @@ fn report_generic_assoc_type(
 /// A `where` predicate on what the clause cannot bound yet: a projection
 /// or an enclosing item's parameter, or anything but `Self` in a trait's
 /// header.
-fn report_unsupported_where_subject(subject: SourceSpan) -> Diagnostic<FileId> {
+fn report_unsupported_where_subject(
+	subject: SourceSpan,
+	why: &str,
+) -> Diagnostic<FileId> {
 	Diagnostic::error()
 		.with_code(DiagnosticCode::Unsupported.code())
 		.with_message("this `where` subject is not supported yet")
 		.with_label(subject.primary_label().with_message("bounded here"))
-		.with_note(
-			"a `where` predicate bounds a concrete type, the item's own \
-			 parameters, or `Self`",
-		)
+		.with_note(why.to_string())
 }
 
 /// Each predicate of `item`'s `where` clause, for an item whose clause is
@@ -1692,8 +1692,11 @@ fn report_where_on_unscoped_item(
 	for predicate in ast.list(predicates.list) {
 		let ast::WherePredicate::Bound { subject, .. } = *predicate;
 		let span = SourceSpan::new(file_id, ast.type_span(subject));
-		sema.diagnostics
-			.push(report_unsupported_where_subject(span));
+		sema.diagnostics.push(report_unsupported_where_subject(
+			span,
+			"an associated type or a package type has no subject of its own \
+			 to bound yet",
+		));
 	}
 }
 
@@ -2923,18 +2926,18 @@ impl<'ast> SemanticsBuilder<'ast> {
 		location
 	}
 
-	/// The subject a `where` predicate written in an item bounds. A type
-	/// that is not abstract takes any bound: it is a requirement, proved
-	/// where the type is known. An abstract one must be one of the item's
-	/// own parameters, or `Self` in a trait's function; any other (a
-	/// projection, an enclosing item's parameter) is reported, and `None`.
+	/// The subject a `where` predicate written in an item bounds: any type
+	/// in scope, `None` once its failure is reported. A shorthand member
+	/// path through the item's own parameters (`C::Item` for its `C`) is
+	/// not resolved here: their bounds are not published yet, so the path
+	/// reports that it depends on unfinished bounds and says to qualify the
+	/// trait (`<C as Container>::Item`). Publishing bounds level by level
+	/// would lift this; the qualified path says the same.
 	fn where_subject(
 		&mut self,
 		sema: &mut Semantics,
 		obligations: &mut Vec<TypeObligation>,
 		scope: LexicalScope,
-		owner: GenericFrameOwner,
-		parent: GenericFrameIdx,
 		subject: ast::TypeId,
 	) -> Option<TypeIndex> {
 		let ty = self.resolve_type(
@@ -2944,27 +2947,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			subject,
 			&mut InferPolicy::Reject,
 		);
-		if ty == TypeIndex::ERROR {
-			return None;
-		}
-		let own = sema
-			.generic_frames
-			.param_types(scope.generic_frame)
-			.contains(&ty);
-		let trait_self = matches!(owner, GenericFrameOwner::Function(_))
-			&& parent != GenericFrameIdx::ROOT
-			&& matches!(
-				sema.generic_frames.owner(parent),
-				GenericFrameOwner::Trait(_)
-			)
-			&& sema.generic_frames.param_types(parent)[0] == ty;
-		if !sema.types.is_abstract(ty) || own || trait_self {
-			return Some(ty);
-		}
-		sema.diagnostics.push(report_unsupported_where_subject(
-			self.type_site(scope.file_id, subject),
-		));
-		None
+		(ty != TypeIndex::ERROR).then_some(ty)
 	}
 
 	/// A constant parameter's declared type, resolved in its own frame:
@@ -3142,14 +3125,9 @@ impl<'ast> SemanticsBuilder<'ast> {
 		}
 		for predicate in predicates {
 			let ast::WherePredicate::Bound { subject, bound } = *predicate;
-			let Some(subject) = self.where_subject(
-				sema,
-				obligations,
-				scope,
-				owner,
-				parent,
-				subject,
-			) else {
+			let Some(subject) =
+				self.where_subject(sema, obligations, scope, subject)
+			else {
 				continue;
 			};
 			match written.iter_mut().find(|entry| entry.subject == subject) {
@@ -4131,6 +4109,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 						sema.diagnostics.push(
 							report_unsupported_where_subject(
 								self.type_site(file_id, written),
+								"a trait's `where` bounds `Self`, as its \
+								 supertraits do",
 							),
 						);
 					}
