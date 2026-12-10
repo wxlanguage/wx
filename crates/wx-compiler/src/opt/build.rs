@@ -4,15 +4,17 @@
 //! construct writes, known before the construct is built, so every edge
 //! gives a row of fixed width and nothing is pruned afterwards.
 
+use std::ops::Range;
+
 use smallvec::SmallVec;
 
 use super::fold::invert_compare;
 use super::{
-	Case, Column, Effect, Function, JoinId, NodeId, NodeKind, Region, RegionId,
+	Case, Column, Effect, Function, JoinId, NodeId, NodeKind, RegionId,
 	RegionKind, Run, TrappingOp,
 };
 use crate::mir::{
-	self, CompareOp, ExprId, ExprKind, ExprList, FunctionId, LabelId,
+	self, BinaryOp, CompareOp, ExprId, ExprKind, ExprList, FunctionId, LabelId,
 	LocalIndex, MIR, UnaryOp, ValueType,
 };
 use crate::wasm::ScalarType;
@@ -86,8 +88,8 @@ struct Builder<'a> {
 	built: Vec<NodeId>,
 	/// The statements of the regions being built, innermost last.
 	sequence: Vec<super::EffectId>,
-	/// The cases of the switches being built.
-	cases: Vec<Case>,
+	/// The cases of the switches being built, with their arms.
+	cases: Vec<(i64, Arm)>,
 	/// The joins being built, innermost last; they close in that order.
 	open: Vec<OpenJoin>,
 	/// Row buffers of closed joins, for the next ones.
@@ -115,12 +117,76 @@ struct OpenJoin {
 	edges: u32,
 }
 
+impl OpenJoin {
+	/// Give the join the row `values`, for one more edge. Returns its
+	/// index.
+	fn push_row(&mut self, values: impl IntoIterator<Item = NodeId>) -> u32 {
+		self.rows.extend(values);
+		self.edges += 1;
+		self.edges - 1
+	}
+}
+
+/// An arm of an `if` or a switch, built but not yet closed as a region.
+/// Its exit is not needed until then: only the branch closing the arm reads
+/// it, so a construct opens its exit join once it knows it needs one.
+struct Arm {
+	/// Its effects, still on the builder's sequence.
+	effects: Range<usize>,
+	/// Its row of the exit if it falls through: the bindings of the
+	/// construct's writes, then its results.
+	row: Option<SmallVec<[NodeId; 4]>>,
+}
+
+/// A row of a join: the bindings of the construct's written `locals`, then
+/// the `results` built for it.
+fn row<'a>(
+	locals: &'a [LocalIndex],
+	bindings: &'a [NodeId],
+	results: &'a [NodeId],
+) -> impl Iterator<Item = NodeId> + 'a {
+	locals
+		.iter()
+		.map(|&local| bindings[usize::from(local)])
+		.chain(results.iter().copied())
+}
+
+impl Arm {
+	/// It ran no effect and falls through: it is only values.
+	fn is_pure(&self) -> bool {
+		self.effects.is_empty() && self.row.is_some()
+	}
+
+	/// The arm as a region of `function`: its effects, read from the
+	/// builder's `sequence`, then a branch to `exit` with its row if it
+	/// falls through. The construct takes its arms' effects off the
+	/// sequence once all are closed.
+	fn close(
+		&self,
+		function: &mut Function,
+		sequence: &[super::EffectId],
+		exit: &mut OpenJoin,
+	) -> RegionId {
+		let first = function.sequence.len();
+		function
+			.sequence
+			.extend_from_slice(&sequence[self.effects.clone()]);
+		if let Some(row) = &self.row {
+			let row = exit.push_row(row.iter().copied());
+			let branch = function.push_effect(Effect::Branch {
+				join: exit.join,
+				row,
+			});
+			function.sequence.push(branch);
+		}
+		let effects = Run::of(first, function.sequence.len());
+		function.push_region(RegionKind::Arm, effects)
+	}
+}
+
 impl Builder<'_> {
 	fn effect(&mut self, effect: Effect) -> super::EffectId {
-		let id = super::EffectId::new(
-			u32::try_from(self.function.effects.len()).unwrap(),
-		);
-		self.function.effects.push(effect);
+		let id = self.function.push_effect(effect);
 		self.sequence.push(id);
 		id
 	}
@@ -151,10 +217,7 @@ impl Builder<'_> {
 	}
 
 	fn push_region(&mut self, kind: RegionKind, effects: Run) -> RegionId {
-		let id =
-			RegionId::new(u32::try_from(self.function.regions.len()).unwrap());
-		self.function.regions.push(Region { kind, effects });
-		id
+		self.function.push_region(kind, effects)
 	}
 
 	fn pop(&mut self) -> NodeId {
@@ -687,20 +750,42 @@ impl Builder<'_> {
 			};
 		}
 		let writes = self.writes.of(expr);
-		let exit = self.open_join(writes, scalars(self.mir, ty).len());
 		let saved = self.save(writes);
 		let facts_mark = self.facts.mark();
 
 		self.facts.assume_truthy(&self.function, condition);
-		let (then, then_live) = self.arm(Some(then), exit, writes);
+		let then = self.build_arm(Some(then), writes);
 		self.facts.truncate(facts_mark);
 
 		self.restore(writes, saved);
 		self.facts.assume_falsy(&self.function, condition);
-		let (otherwise, else_live) = self.arm(otherwise, exit, writes);
+		let otherwise = self.build_arm(otherwise, writes);
 		self.facts.truncate(facts_mark);
 
 		self.saved.truncate(saved);
+		if then.is_pure()
+			&& otherwise.is_pure()
+			&& let Some(values) =
+				self.fold_boolean_if(condition, &then, &otherwise)
+		{
+			self.sequence.truncate(then.effects.start);
+			self.bind(&values, writes);
+			return true;
+		}
+		let then_live = then.row.is_some();
+		let else_live = otherwise.row.is_some();
+		let exit = self.open_join(writes, scalars(self.mir, ty).len());
+		let Self {
+			function,
+			sequence,
+			open,
+			..
+		} = self;
+		let join = open.last_mut().expect("the exit just opened");
+		let start = then.effects.start;
+		let then = then.close(function, sequence, join);
+		let otherwise = otherwise.close(function, sequence, join);
+		self.sequence.truncate(start);
 		let region = self.push_region(
 			RegionKind::If {
 				condition,
@@ -724,6 +809,106 @@ impl Builder<'_> {
 			}
 		}
 		live
+	}
+
+	/// Build `expr` (`None`: an absent `else`) as an arm, leaving its
+	/// effects on the sequence for [`Self::close_arm`].
+	fn build_arm(&mut self, expr: Option<ExprId>, writes: Run) -> Arm {
+		let start = self.sequence.len();
+		let base = self.built.len();
+		let falls_through = expr.is_none_or(|expr| self.expr(expr));
+		let row = falls_through.then(|| {
+			row(
+				&self.writes.locals[writes.range()],
+				&self.bindings,
+				&self.built[base..],
+			)
+			.collect()
+		});
+		self.built.truncate(base);
+		Arm {
+			effects: start..self.sequence.len(),
+			row,
+		}
+	}
+
+	/// The values of an `if` on `condition` whose arms ran no effect and
+	/// fell through with rows `then` and `otherwise`, when each column is a
+	/// boolean function of the condition: equal rows, or one row a 0/1
+	/// constant and the other a boolean. Both rows are computed whichever
+	/// way the condition goes, which is safe as nothing in them can trap or
+	/// act. A row was built under its arm's facts, and each formula reads
+	/// it only where that arm would run. `None` keeps the `if`.
+	fn fold_boolean_if(
+		&mut self,
+		condition: NodeId,
+		then: &Arm,
+		otherwise: &Arm,
+	) -> Option<SmallVec<[NodeId; 4]>> {
+		let (Some(then), Some(otherwise)) = (&then.row, &otherwise.row) else {
+			return None;
+		};
+		let graph = &mut self.function;
+		let i32 = ScalarType::I32;
+		let condition = graph.resolve(condition);
+		let taken = if graph.is_bool(condition) {
+			condition
+		} else {
+			let zero = graph.node(NodeKind::Int(0), i32);
+			graph.fold_compare(CompareOp::Ne, condition, zero)
+		};
+		let mut values = SmallVec::new();
+		for (&then, &otherwise) in then.iter().zip(otherwise.iter()) {
+			let then = graph.resolve(then);
+			let otherwise = graph.resolve(otherwise);
+			let constant = |node| match graph.kind(node) {
+				NodeKind::Int(value @ (0 | 1)) if graph.ty(node) == i32 => {
+					Some(value)
+				}
+				_ => None,
+			};
+			let value = if then == otherwise {
+				then
+			} else {
+				match (constant(then), constant(otherwise)) {
+					(Some(1), Some(0)) => taken,
+					(Some(0), Some(1)) => {
+						graph.fold_unary(UnaryOp::Eqz, taken, i32)
+					}
+					// `c || e`, and `!c && e`.
+					(Some(1), None) if graph.is_bool(otherwise) => {
+						graph.fold_binary(BinaryOp::Or, taken, otherwise, i32)
+					}
+					(Some(0), None) if graph.is_bool(otherwise) => {
+						let not = graph.fold_unary(UnaryOp::Eqz, taken, i32);
+						graph.fold_binary(BinaryOp::And, not, otherwise, i32)
+					}
+					// `c && t`, and `!c || t`.
+					(None, Some(0)) if graph.is_bool(then) => {
+						graph.fold_binary(BinaryOp::And, taken, then, i32)
+					}
+					(None, Some(1)) if graph.is_bool(then) => {
+						let not = graph.fold_unary(UnaryOp::Eqz, taken, i32);
+						graph.fold_binary(BinaryOp::Or, not, then, i32)
+					}
+					_ => return None,
+				}
+			};
+			values.push(value);
+		}
+		Some(values)
+	}
+
+	/// A construct's joined `values` with no join: the locals of `writes`
+	/// take the first, and the rest are pushed as results.
+	fn bind(&mut self, values: &[NodeId], writes: Run) {
+		let (locals, results) = values.split_at(writes.len());
+		for (&local, &value) in
+			self.writes.locals[writes.range()].iter().zip(locals)
+		{
+			self.bindings[usize::from(local)] = value;
+		}
+		self.built.extend_from_slice(results);
 	}
 
 	fn switch(
@@ -794,10 +979,10 @@ impl Builder<'_> {
 		}
 
 		let writes = self.writes.of(expr);
-		let exit = self.open_join(writes, scalars(self.mir, ty).len());
 		let saved = self.save(writes);
 		let facts_mark = self.facts.mark();
 		let first = self.cases.len();
+		let start = self.sequence.len();
 		let mut live_cases = Cardinality::None;
 		for case in self.body.cases(cases) {
 			if !self.facts.can_equal_with_range(
@@ -810,32 +995,43 @@ impl Builder<'_> {
 			}
 			self.restore(writes, saved);
 			self.facts.assume_int(&self.function, selector, case.value);
-			let (region, arm_live) = self.arm(Some(case.body), exit, writes);
+			let arm = self.build_arm(Some(case.body), writes);
 			self.facts.truncate(facts_mark);
-			if arm_live {
+			if arm.row.is_some() {
 				live_cases.push(case.value);
 			}
-			self.cases.push(Case {
-				value: case.value,
-				region,
-			});
+			self.cases.push((case.value, arm));
 		}
 		let default = default.map(|default| {
 			self.restore(writes, saved);
 			for case in self.body.cases(cases) {
 				self.facts.assume_ne(&self.function, selector, case.value);
 			}
-			let (region, arm_live) = self.arm(Some(default), exit, writes);
+			let arm = self.build_arm(Some(default), writes);
 			self.facts.truncate(facts_mark);
-			if arm_live {
+			if arm.row.is_some() {
 				live_cases = Cardinality::Many;
 			}
-			region
+			arm
 		});
 		self.saved.truncate(saved);
-		let start = self.function.cases.len();
-		self.function.cases.extend(self.cases.drain(first..));
-		let cases = Run::of(start, self.function.cases.len());
+		let exit = self.open_join(writes, scalars(self.mir, ty).len());
+		let Self {
+			function,
+			sequence,
+			open,
+			cases: arms,
+			..
+		} = self;
+		let join = open.last_mut().expect("the exit just opened");
+		let case_start = function.cases.len();
+		for (value, arm) in arms.drain(first..) {
+			let region = arm.close(function, sequence, join);
+			function.cases.push(Case { value, region });
+		}
+		let cases = Run::of(case_start, function.cases.len());
+		let default = default.map(|arm| arm.close(function, sequence, join));
+		self.sequence.truncate(start);
 		let region = self.push_region(
 			RegionKind::Switch {
 				selector,
@@ -851,26 +1047,6 @@ impl Builder<'_> {
 			self.facts.assume_int(&self.function, selector, case_val);
 		}
 		live
-	}
-
-	/// An arm of an `if` or a switch: `expr`, or nothing, then its row of
-	/// `exit` if it falls through. Returns the arm region and whether control
-	/// fell through to `exit`.
-	fn arm(
-		&mut self,
-		expr: Option<ExprId>,
-		exit: JoinId,
-		writes: Run,
-	) -> (RegionId, bool) {
-		let start = self.sequence.len();
-		let base = self.built.len();
-		let fell_through = expr.is_none_or(|expr| self.expr(expr));
-		if fell_through {
-			let row = self.add_row(exit, writes, base);
-			self.effect(Effect::Branch { join: exit, row });
-		}
-		self.built.truncate(base);
-		(self.close_region(RegionKind::Arm, start), fell_through)
 	}
 
 	fn save(&mut self, writes: Run) -> usize {
@@ -938,14 +1114,11 @@ impl Builder<'_> {
 			.rev()
 			.find(|open| open.join == join)
 			.expect("a branch inside its join's construct");
-		open.rows.extend(
-			sets.locals[writes.range()]
-				.iter()
-				.map(|&local| bindings[usize::from(local)]),
-		);
-		open.rows.extend_from_slice(&built[base..]);
-		open.edges += 1;
-		open.edges - 1
+		open.push_row(row(
+			&sets.locals[writes.range()],
+			bindings,
+			&built[base..],
+		))
 	}
 
 	/// Give a loop's `header` a row: the scalars built since `base` for its
@@ -970,14 +1143,13 @@ impl Builder<'_> {
 			.find(|open| open.join == header)
 			.expect("a continue inside its loop");
 		let params = built.len() - base;
-		open.rows.extend_from_slice(&built[base..]);
-		open.rows.extend(
-			sets.locals[writes.range()][params..]
-				.iter()
-				.map(|&local| bindings[usize::from(local)]),
-		);
-		open.edges += 1;
-		open.edges - 1
+		open.push_row(
+			built[base..].iter().copied().chain(
+				sets.locals[writes.range()][params..]
+					.iter()
+					.map(|&local| bindings[usize::from(local)]),
+			),
+		)
 	}
 
 	/// Move the innermost open join's rows into the function.
@@ -1540,6 +1712,13 @@ impl Facts {
 			NodeKind::Unary(UnaryOp::Eqz, inner) => {
 				self.assume_int(graph, inner, 0);
 			}
+			// A true `and` of booleans: both are true.
+			NodeKind::Binary(BinaryOp::And, lhs, rhs)
+				if graph.is_bool(node) =>
+			{
+				self.assume_truthy(graph, lhs);
+				self.assume_truthy(graph, rhs);
+			}
 			NodeKind::Compare(op, lhs, rhs) => {
 				let lhs = graph.resolve(lhs);
 				let rhs = graph.resolve(rhs);
@@ -1557,6 +1736,11 @@ impl Facts {
 		match graph.kind(node) {
 			NodeKind::Unary(UnaryOp::Eqz, inner) => {
 				self.assume_truthy(graph, inner);
+			}
+			// A false `or` of booleans: both are false.
+			NodeKind::Binary(BinaryOp::Or, lhs, rhs) if graph.is_bool(node) => {
+				self.assume_falsy(graph, lhs);
+				self.assume_falsy(graph, rhs);
 			}
 			NodeKind::Compare(op, lhs, rhs) => {
 				let lhs = graph.resolve(lhs);
@@ -1926,6 +2110,208 @@ mod tests {
 			.count()
 	}
 
+	/// `source` compiled without optimization, the reference, and with it.
+	fn reference_and_optimized(source: &str) -> (Vec<u8>, Vec<u8>) {
+		let lower = || {
+			let mut strings = crate::symbols::Keyword::create_interner();
+			let mut builder = vfs::CompilationUnitBuilder::new(&mut strings);
+			builder.load_core();
+			let root = builder
+				.load_package(
+					vfs::AbsolutePath::new("/main.wx"),
+					&vfs::VirtualFileSource::from_relative(
+						std::collections::HashMap::from([(
+							"main.wx".to_string(),
+							source.to_string(),
+						)]),
+					),
+				)
+				.unwrap();
+			let unit = builder.build(root);
+			let mut sema = crate::tir::check(&unit, &mut strings);
+			let mir = crate::tir::lower(&mut sema, &strings).expect("lowers");
+			(mir, strings)
+		};
+		let (mir, strings) = lower();
+		let reference =
+			crate::codegen::Builder::build_linearized(&mir, &strings)
+				.unwrap()
+				.encode();
+		let (mut mir, strings) = lower();
+		let optimized = backend::emit(
+			&mut mir,
+			&strings,
+			Some(crate::opt::inline::Policy::DEFAULT),
+		)
+		.unwrap()
+		.encode();
+		(reference, optimized)
+	}
+
+	/// Every `if` of 0/1 values on comparisons, written out or as `&&`, `||`
+	/// and `!`, is a formula of the comparisons and leaves no `if`; and each
+	/// function gives the unoptimized build's results.
+	#[test]
+	fn boolean_ifs_fold_to_formulas_of_their_conditions() {
+		let source = r#"
+			// `if c { 1 } else { 0 }` is `c`, and the reverse `!c`.
+			func is(a: i32, b: i32, c: i32, d: i32) -> Bool {
+				if (a < b) { True } else { False }
+			}
+			func not(a: i32, b: i32, c: i32, d: i32) -> Bool {
+				if (a < b) { False } else { True }
+			}
+			// `c || e` and `c && t`.
+			func or(a: i32, b: i32, c: i32, d: i32) -> Bool { a < b || c < d }
+			func and(a: i32, b: i32, c: i32, d: i32) -> Bool { a < b && c < d }
+			// `!c && e`, and `!c || t`.
+			func and_not(a: i32, b: i32, c: i32, d: i32) -> Bool {
+				if (a < b) { False } else { c < d }
+			}
+			func or_not(a: i32, b: i32, c: i32, d: i32) -> Bool {
+				if (a < b) { c < d } else { True }
+			}
+			// Folded `if`s are booleans again, so chains fold whole.
+			func chain(a: i32, b: i32, c: i32, d: i32) -> Bool {
+				a < b && c < d && a != d
+			}
+			func negated(a: i32, b: i32, c: i32, d: i32) -> Bool {
+				!(a < b || c == d)
+			}
+			func mixed(a: i32, b: i32, c: i32, d: i32) -> Bool {
+				(a < b || c < d) && !(a == c && b == d)
+			}
+			export {
+				is as "is", not as "not", or as "or", and as "and",
+				and_not as "and_not", or_not as "or_not", chain as "chain",
+				negated as "negated", mixed as "mixed",
+			}
+		"#;
+		let names = [
+			"is", "not", "or", "and", "and_not", "or_not", "chain", "negated",
+			"mixed",
+		];
+		for name in names {
+			let (_, graph) = emit_and_graph(source, name);
+			assert_eq!(count_ifs(&graph), 0, "`{name}` keeps an `if`");
+		}
+		let (reference, optimized) = reference_and_optimized(source);
+		let engine = wasmtime::Engine::default();
+		let mut store = wasmtime::Store::new(&engine, ());
+		let mut instantiate = |bytes: &[u8]| {
+			let module = wasmtime::Module::new(&engine, bytes).unwrap();
+			wasmtime::Instance::new(&mut store, &module, &[]).unwrap()
+		};
+		let (reference, optimized) =
+			(instantiate(&reference), instantiate(&optimized));
+		let values = [-1, 0, 1, 2];
+		for name in names {
+			let run = |store: &mut wasmtime::Store<()>,
+			           instance: wasmtime::Instance,
+			           args| {
+				instance
+					.get_typed_func::<(i32, i32, i32, i32), i32>(
+						&mut *store,
+						name,
+					)
+					.unwrap()
+					.call(&mut *store, args)
+					.unwrap()
+			};
+			for a in values {
+				for b in values {
+					for c in values {
+						for d in values {
+							let args = (a, b, c, d);
+							assert_eq!(
+								run(&mut store, optimized, args),
+								run(&mut store, reference, args),
+								"{name}{args:?}"
+							);
+						}
+					}
+				}
+			}
+		}
+	}
+
+	/// An arm that can trap runs only where its condition holds, so its
+	/// `if` stays; the division is not computed for the other way.
+	#[test]
+	fn a_boolean_if_whose_arm_can_trap_stays_an_if() {
+		let source = r#"
+			func guarded(a: i32, b: i32) -> Bool { b != 0 && a / b == 2 }
+			export { guarded as "guarded" }
+		"#;
+		let (bytes, graph) = emit_and_graph(source, "guarded");
+		assert_eq!(count_ifs(&graph), 1);
+		let engine = wasmtime::Engine::default();
+		let module = wasmtime::Module::new(&engine, &bytes).unwrap();
+		let mut store = wasmtime::Store::new(&engine, ());
+		let instance =
+			wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
+		let guarded = instance
+			.get_typed_func::<(i32, i32), i32>(&mut store, "guarded")
+			.unwrap();
+		assert_eq!(guarded.call(&mut store, (4, 0)).unwrap(), 0);
+		assert_eq!(guarded.call(&mut store, (4, 2)).unwrap(), 1);
+		assert_eq!(guarded.call(&mut store, (4, 1)).unwrap(), 0);
+	}
+
+	/// What a true `&&` says about both its sides holds in its arm: there
+	/// the index is known in bounds, and its check is gone.
+	#[test]
+	fn a_true_and_proves_both_sides_in_its_arm() {
+		let source = r#"
+			#[memory_limits{ min_pages: 1 }]
+			memory heap: u32;
+			func get(at: u32, len: u32, i: u32) -> u8 {
+				local bytes: heap::&[u8] = ptr::slice_from_parts(
+					transmute::<From = u32, Into = heap::&u8>(at),
+					len,
+				);
+				if (i > 2 && i < bytes.len()) { bytes[i] } else { 0 }
+			}
+			// A false `||` makes both sides false: `i >= len` is not.
+			func get_else(at: u32, len: u32, i: u32) -> u8 {
+				local bytes: heap::&[u8] = ptr::slice_from_parts(
+					transmute::<From = u32, Into = heap::&u8>(at),
+					len,
+				);
+				if (i <= 2 || i >= bytes.len()) { 0 } else { bytes[i] }
+			}
+			export { heap as "heap", get as "get", get_else as "get_else" }
+		"#;
+		for name in ["get", "get_else"] {
+			let (bytes, graph) = emit_and_graph(source, name);
+			assert_eq!(
+				count_effects(&graph, |e| matches!(e, Effect::Unreachable)),
+				0,
+				"`{name}` keeps its bounds check"
+			);
+			let engine = wasmtime::Engine::default();
+			let module = wasmtime::Module::new(&engine, &bytes).unwrap();
+			let mut store = wasmtime::Store::new(&engine, ());
+			let instance =
+				wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
+			instance
+				.get_memory(&mut store, "heap")
+				.unwrap()
+				.data_mut(&mut store)[16..24]
+				.copy_from_slice(&[10, 11, 12, 13, 14, 15, 16, 17]);
+			let get = instance
+				.get_typed_func::<(u32, u32, u32), u32>(&mut store, name)
+				.unwrap();
+			for (i, expected) in [(0, 0), (2, 0), (3, 13), (7, 17), (8, 0)] {
+				assert_eq!(
+					get.call(&mut store, (16, 8, i)).unwrap(),
+					expected,
+					"{name}({i})"
+				);
+			}
+		}
+	}
+
 	#[test]
 	fn dominating_return_guard_eliminates_redundant_unwrap_traps() {
 		let (bytes, graph) = emit_and_graph(
@@ -2015,9 +2401,11 @@ mod tests {
 			"#,
 			"float_guard",
 		);
-		// Must keep both `if`s for floats: when `a` is NaN, both `a < b` and
-		// `a >= b` are false, so the function must return 0.
-		assert_eq!(count_ifs(&float_graph), 2);
+		// Must keep the second test for floats: when `a` is NaN, both
+		// `a < b` and `a >= b` are false, so the function must return 0.
+		// Its `if (a >= b) { 1 } else { 0 }` is that comparison itself, no
+		// longer an `if`; the first `if` (which returns) stays.
+		assert_eq!(count_ifs(&float_graph), 1);
 
 		let engine = wasmtime::Engine::default();
 		let m_int = wasmtime::Module::new(&engine, &int_bytes).unwrap();

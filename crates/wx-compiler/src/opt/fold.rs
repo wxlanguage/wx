@@ -408,13 +408,19 @@ impl Function {
 		}
 	}
 
-	/// Whether `node` is statically guaranteed to produce `0` or `1` (`I32`).
+	/// Whether `node` is statically guaranteed to produce `0` or `1` (`I32`):
+	/// a comparison, an `eqz`, or an `and`/`or` of such.
 	pub(super) fn is_bool(&self, node: NodeId) -> bool {
 		let node = self.resolve(node);
-		matches!(
-			self.kind(node),
-			NodeKind::Compare(..) | NodeKind::Unary(UnaryOp::Eqz, _)
-		)
+		match self.kind(node) {
+			NodeKind::Compare(..) | NodeKind::Unary(UnaryOp::Eqz, _) => true,
+			NodeKind::Binary(BinaryOp::And | BinaryOp::Or, lhs, rhs) => {
+				self.ty(node) == ScalarType::I32
+					&& self.is_bool(lhs)
+					&& self.is_bool(rhs)
+			}
+			_ => false,
+		}
 	}
 
 	fn simplify_int_binary(

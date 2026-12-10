@@ -294,6 +294,20 @@ impl Function {
 		}
 	}
 
+	/// Add a region of `kind` over the run `effects` of the sequence.
+	fn push_region(&mut self, kind: RegionKind, effects: Run) -> RegionId {
+		let id = RegionId::new(u32::try_from(self.regions.len()).unwrap());
+		self.regions.push(Region { kind, effects });
+		id
+	}
+
+	/// Add `effect`; the caller places it in a region's run.
+	fn push_effect(&mut self, effect: Effect) -> EffectId {
+		let id = EffectId::new(u32::try_from(self.effects.len()).unwrap());
+		self.effects.push(effect);
+		id
+	}
+
 	/// The node `kind` of type `ty`: an equal one if there is one.
 	fn node(&mut self, kind: NodeKind, ty: ScalarType) -> NodeId {
 		let hash = self.node_hasher.hash_one((kind, ty));
