@@ -118,6 +118,7 @@ define_text! {
 		VbarSp           => " | ",
 		PlusLead         => "+ ",
 		EqSp             => " = ",
+		EqEqSp           => " == ",
 		EqBare           => " =",
 		Else             => " else ",
 		LabelColon       => " :",
@@ -3398,14 +3399,14 @@ impl<'a> Builder<'a> {
 						self.arena.concat(&[name, colon, bound])
 					}
 					ast::GenericBindingKind::TypeEquals(ty) => {
-						let eq = self.text(Text::EqSp);
+						let eq = self.text(Text::EqEqSp);
 						let ty = self.build_type_expression(ty);
 						self.arena.concat(&[name, eq, ty])
 					}
 					ast::GenericBindingKind::TypeBoundEquals(bound, ty) => {
 						let colon = self.text(Text::ColonSp);
 						let bound = self.build_bound_expression(bound);
-						let eq = self.text(Text::EqSp);
+						let eq = self.text(Text::EqEqSp);
 						let ty = self.build_type_expression(ty);
 						self.arena.concat(&[name, colon, bound, eq, ty])
 					}
@@ -3417,7 +3418,7 @@ impl<'a> Builder<'a> {
 					}
 					ast::GenericBindingKind::ConstEquals(value) => {
 						let marker = self.text(Text::Const);
-						let eq = self.text(Text::EqSp);
+						let eq = self.text(Text::EqEqSp);
 						let value = self.build_const_argument(value);
 						self.arena.concat(&[marker, name, eq, value])
 					}
@@ -3425,7 +3426,7 @@ impl<'a> Builder<'a> {
 						let marker = self.text(Text::Const);
 						let colon = self.text(Text::ColonSp);
 						let ty = self.build_type_expression(ty);
-						let eq = self.text(Text::EqSp);
+						let eq = self.text(Text::EqEqSp);
 						let value = self.build_const_argument(value);
 						self.arena.concat(&[marker, name, colon, ty, eq, value])
 					}
@@ -3514,7 +3515,7 @@ impl<'a> Builder<'a> {
 				bindings,
 				open_brace,
 			} => {
-				// `Trait::{ A = u32, B: Tr }` when it fits; otherwise one
+				// `Trait::{ A == u32, B: Tr }` when it fits; otherwise one
 				// binding per line, as other braced lists break.
 				let base_id = self.build_type_path(ast.list(path));
 				let colons = self.text(Text::ColonColon);

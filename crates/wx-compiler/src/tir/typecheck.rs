@@ -6853,7 +6853,7 @@ mod tests {
 		// Representability (`const LEN: u8`) is a clause; a value (`const LEN =
 		// 4`) is not supported yet.
 		let case = TestCase::new(indoc! {r#"
-				func g<A: Array::{ const LEN: u8 }, B: Array::{ const LEN = 4 }>() {}
+				func g<A: Array::{ const LEN: u8 }, B: Array::{ const LEN == 4 }>() {}
 			"#});
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::Unsupported]);
@@ -7612,28 +7612,28 @@ mod tests {
 					type Item;
 					func of_bytes(
 						self: Self,
-					) where (Self: Container::{ Item = u8 });
+					) where (Self: Container::{ Item == u8 });
 				}
 				struct Bytes();
 				impl Bytes: Container {
 					type Item = u8;
 					func of_bytes(
 						self: Self,
-					) where (Self: Container::{ Item = u8 }) {}
+					) where (Self: Container::{ Item == u8 }) {}
 				}
 				struct Words();
 				impl Words: Container {
 					type Item = u16;
 					func of_bytes(
 						self: Self,
-					) where (Self: Container::{ Item = u8 }) {}
+					) where (Self: Container::{ Item == u8 }) {}
 				}
 				struct Any<T>(x: T);
 				impl<T: StackValue> Any<T>: Container {
 					type Item = T;
 					func of_bytes(
 						self: Self,
-					) where (Self: Container::{ Item = u8 }) {}
+					) where (Self: Container::{ Item == u8 }) {}
 				}
 			"#};
 		let case = TestCase::new(source);
@@ -7654,7 +7654,7 @@ mod tests {
 			.iter()
 			.map(|diagnostic| &source[diagnostic.labels[0].range.clone()])
 			.collect();
-		assert_eq!(at, ["Item = u8", "Item = u8"]);
+		assert_eq!(at, ["Item == u8", "Item == u8"]);
 	}
 
 	#[test]
@@ -7862,7 +7862,7 @@ mod tests {
 				struct S();
 				type Number: Ord = u32;
 				type Small: Integer = u8;
-				type Heap: Memory::{ Size = u32 } = heap;
+				type Heap: Memory::{ Size == u32 } = heap;
 				type Same<T: Ord>: Ord = T;
 				func transparent(x: Number) -> u32 { x + 1 }
 				func generic(x: Same<u8>) -> u8 { x }
@@ -7882,7 +7882,7 @@ mod tests {
 				DiagnosticCode::TraitBoundViolation,
 			),
 			(
-				"memory heap: u32; type X: Memory::{ Size = u64 } = heap;",
+				"memory heap: u32; type X: Memory::{ Size == u64 } = heap;",
 				DiagnosticCode::AssocTypeEqualityMismatch,
 			),
 			// Its parameters' bounds are what it may assume.
@@ -8484,7 +8484,7 @@ mod tests {
 		let case = TestCase::new(indoc! {"
 				global mut hits: u32 = 0;
 				global mut flag: Bool = False;
-				func bump<G: GlobalMut::{ Value = u32 }>(g: G) {
+				func bump<G: GlobalMut::{ Value == u32 }>(g: G) {
 					g.set(g.get() + 1);
 				}
 				func f() { bump(hits); bump(flag); }
@@ -10655,7 +10655,7 @@ mod tests {
 		let case = TestCase::new(indoc! {"
 				memory heap: u32;
 				struct Is<
-					P: ptr::Pointer::{ Memory = M, Pointee = T },
+					P: ptr::Pointer::{ Memory == M, Pointee == T },
 					M: Memory,
 					T,
 				>();
@@ -10678,21 +10678,21 @@ mod tests {
 		let case = TestCase::new(indoc! {"
 				memory heap: u32;
 				trait Tr { type Item; }
-				func direct<T: Tr::{ Item = [T::Item] }>(
+				func direct<T: Tr::{ Item == [T::Item] }>(
 					p: heap::&T::Item,
 				) -> <heap::&T::Item as ptr::Pointer>::Metadata {
 					ptr::metadata(p)
 				}
 				func mutual<
-					T: Tr::{ Item = [U::Item] },
-					U: Tr::{ Item = [T::Item] },
+					T: Tr::{ Item == [U::Item] },
+					U: Tr::{ Item == [T::Item] },
 				>(p: heap::*T::Item) -> heap::&T::Item { transmute(p) }
-				func nested<T: Tr::{ Item = [[T::Item]] }>(
+				func nested<T: Tr::{ Item == [[T::Item]] }>(
 					p: heap::&[T::Item],
 				) -> <heap::&[T::Item] as ptr::Pointer>::Metadata {
 					ptr::metadata(p)
 				}
-				func not_thin<T: Tr::{ Item = [T::Item] }>(
+				func not_thin<T: Tr::{ Item == [T::Item] }>(
 					p: heap::&T::Item,
 				) -> u32 { transmute(p) }
 			"});
@@ -10704,7 +10704,7 @@ mod tests {
 	fn a_pointer_carries_its_pointee_counts_as_metadata() {
 		let case = TestCase::new(indoc! {"
 				memory heap: u32;
-				struct Is<P: ptr::Pointer::{ Metadata = X }, X: StackValue>();
+				struct Is<P: ptr::Pointer::{ Metadata == X }, X: StackValue>();
 				func concrete(
 					a: Is<heap::&u8, ()>,
 					b: Is<heap::&[u8], (u32, ())>,
@@ -10743,7 +10743,7 @@ mod tests {
 	fn a_pointer_to_a_struct_carries_its_fields_metadata() {
 		let case = TestCase::new(indoc! {"
 				memory heap: u32;
-				struct Is<P: ptr::Pointer::{ Metadata = X }, X: StackValue>();
+				struct Is<P: ptr::Pointer::{ Metadata == X }, X: StackValue>();
 				struct String(bytes: [u8]);
 				struct Message(header: u32, payload: [u8], checksum: [u8]);
 				struct Image(pixels: [[u8]], palette: [u32]);
@@ -10773,7 +10773,7 @@ mod tests {
 	fn a_struct_over_a_parameter_is_known_only_when_its_fields_are() {
 		let case = TestCase::new(indoc! {"
 				memory heap: u32;
-				struct Is<P: ptr::Pointer::{ Metadata = X }, X: StackValue>();
+				struct Is<P: ptr::Pointer::{ Metadata == X }, X: StackValue>();
 				struct Tagged<T>(value: T, name: [u8]);
 				struct Wrap<T>(value: T);
 				func sized<M: Memory, T: Sized>(
@@ -10897,7 +10897,7 @@ mod tests {
 				trait Container { type Item; }
 				struct Bytes(); impl Bytes: Container { type Item = u8; }
 				struct Words(); impl Words: Container { type Item = u16; }
-				func same<A: Container, B: Container::{ Item = A::Item }>() {}
+				func same<A: Container, B: Container::{ Item == A::Item }>() {}
 				func pair() { same::<A = Bytes, B = Words>(); }
 				func widen(x: u32) -> u64 { transmute(x) }
 			"});
@@ -11573,9 +11573,9 @@ mod tests {
 		// A bound's entry: a constant's name, a type's `=` and its type.
 		for source in [
 			"func f<T: Array::{ const }>() {}\n",
-			"func f<T: Array::{ const, Value = u8 }>() {}\n",
+			"func f<T: Array::{ const, Value == u8 }>() {}\n",
 			"func f<M: Memory::{ Size }>() {}\n",
-			"func f<M: Memory::{ Size = }>() {}\n",
+			"func f<M: Memory::{ Size == }>() {}\n",
 		] {
 			assert_recovered(source, unexpected);
 		}
@@ -11999,7 +11999,7 @@ mod tests {
 			}
 
 			trait HasOut { type Out; }
-			func via_trait<T: HasOut::{ Out = Point }>(x: i32) -> i32 {
+			func via_trait<T: HasOut::{ Out == Point }>(x: i32) -> i32 {
 				local p = T::Out(x, x + 1);
 				local T::Out(a, b) = p;
 				a + b
@@ -12286,7 +12286,7 @@ mod tests {
 
 		// Impl's bounds naming its own alias is a cycle.
 		let impl_cycle = TestCase::new(
-			"trait Tr { type A; } struct W<T>(v: T); impl<T: Tr::{ A = W<T>::B }> W<T> { type B = i32; }",
+			"trait Tr { type A; } struct W<T>(v: T); impl<T: Tr::{ A == W<T>::B }> W<T> { type B = i32; }",
 		);
 		impl_cycle
 			.diagnostics()
@@ -12296,7 +12296,7 @@ mod tests {
 		// `StructParams` breaks recursion, or fails if the impl's header
 		// depends back on `W`'s bounds.
 		let struct_cycle = TestCase::new(
-			"trait Tr { type A; } struct W<T: Tr::{ A = W<T>::B }>(v: T); impl<T: Tr::{ A = i32 }> W<T> { type B = i32; }",
+			"trait Tr { type A; } struct W<T: Tr::{ A == W<T>::B }>(v: T); impl<T: Tr::{ A == i32 }> W<T> { type B = i32; }",
 		);
 		struct_cycle.diagnostics().assert_none();
 
@@ -12306,7 +12306,7 @@ mod tests {
 			impl<T> Wrap<T> { pub type X = T; }
 			trait Tr { type Out; }
 			impl i32: Tr { type Out = Wrap<u8>; }
-			func generic<T: Tr::{ Out = Wrap<i32> }>(x: T::Out::X) {}
+			func generic<T: Tr::{ Out == Wrap<i32> }>(x: T::Out::X) {}
 			func concrete(x: <i32 as Tr>::Out::X) {}
 		"});
 		proj_receiver.diagnostics().assert_codes(&[
@@ -12610,7 +12610,7 @@ mod tests {
 			}
 
 			trait Checked {
-				type A: StackValue + Mirror::{ Out = Self::A };
+				type A: StackValue + Mirror::{ Out == Self::A };
 			}
 			struct Good();
 			impl Good: Checked {

@@ -346,9 +346,9 @@ impl RawLevel {
 }
 
 /// Non-negative host handle (`>= 0`) or negative `Status` packed in one `i32`.
-pub struct RawHandle<H: StackValue::{ Repr = i32 }>(raw: i32);
+pub struct RawHandle<H: StackValue::{ Repr == i32 }>(raw: i32);
 
-impl<H: StackValue::{ Repr = i32 }> RawHandle<H> {
+impl<H: StackValue::{ Repr == i32 }> RawHandle<H> {
     pub func into_result(self: Self) -> Result<H> {
         if (self.raw < 0) {
             return Result::err(
@@ -366,9 +366,9 @@ impl<H: StackValue::{ Repr = i32 }> RawHandle<H> {
 
 /// Non-negative host handle (`>= 0`), `-1` if unregistered, or negative
 /// `Status` packed in one `i32`.
-pub struct RawOptHandle<H: StackValue::{ Repr = i32 }>(raw: i32);
+pub struct RawOptHandle<H: StackValue::{ Repr == i32 }>(raw: i32);
 
-impl<H: StackValue::{ Repr = i32 }> RawOptHandle<H> {
+impl<H: StackValue::{ Repr == i32 }> RawOptHandle<H> {
     pub func into_result(self: Self) -> Result<Option<H>> {
         local zero = transmute::<From = i32, Into = H>(0);
         if (self.raw == -1) { return Result::ok(Option::none(zero)) };

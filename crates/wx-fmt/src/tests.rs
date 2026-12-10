@@ -139,7 +139,7 @@ fn test_format_declared_type_bounds() {
 
         type B<T: Ord>: Ord + Eq = T;
 
-        pub package type P: Memory::{ Size = u32 };
+        pub package type P: Memory::{ Size == u32 };
 
         impl S: Tr {
             type Item: Ord = u32;
@@ -653,17 +653,17 @@ fn test_format_where_clause_assoc_type_bound() {
 
 	assert_eq!(
 		fmt(
-			"func f<Mem: Memory::{ Size = u32, Size: Unsigned }>(mem: Mem) -> Mem {}"
+			"func f<Mem: Memory::{ Size == u32, Size: Unsigned }>(mem: Mem) -> Mem {}"
 		),
-		"func f<Mem: Memory::{ Size = u32, Size: Unsigned }>(mem: Mem) -> Mem {}\n",
+		"func f<Mem: Memory::{ Size == u32, Size: Unsigned }>(mem: Mem) -> Mem {}\n",
 	);
 
 	// A constant's entries keep their `const`, in parameters and in `where`.
 	assert_eq!(
 		fmt(
-			"func f<B: A::{ const N = 4 }>() where (Self: A::{ const N: u8 }) {}"
+			"func f<B: A::{ const N == 4 }>() where (Self: A::{ const N: u8 }) {}"
 		),
-		"func f<B: A::{ const N = 4 }>() where (Self: A::{ const N: u8 }) {}\n",
+		"func f<B: A::{ const N == 4 }>() where (Self: A::{ const N: u8 }) {}\n",
 	);
 }
 
@@ -2441,8 +2441,8 @@ fn test_format_comments_preserved() {
 fn test_format_long_type_params_wrap() {
 	let case = TestCase::new(indoc! {"
         pub func memory_copy<Size: PointerSize, SrcMem: Memory::{
-            Size = Size
-        }, DstMem: Memory::{ Size = Size }>(dst: DstMem::*u8, src: SrcMem::&u8, len: Size) {}
+            Size == Size
+        }, DstMem: Memory::{ Size == Size }>(dst: DstMem::*u8, src: SrcMem::&u8, len: Size) {}
     "});
 	let output = format(
 		&case.ast,
@@ -2460,8 +2460,8 @@ fn test_format_long_type_params_wrap() {
 		indoc! {"
             pub func memory_copy<
                 Size: PointerSize,
-                SrcMem: Memory::{ Size = Size },
-                DstMem: Memory::{ Size = Size },
+                SrcMem: Memory::{ Size == Size },
+                DstMem: Memory::{ Size == Size },
             >(dst: DstMem::*u8, src: SrcMem::&u8, len: Size) {}
         "},
 	);
@@ -4923,7 +4923,7 @@ fn a_bound_list_breaks_with_each_bound_led_by_its_plus() {
 fn a_where_binding_block_breaks_one_binding_per_line() {
 	assert_eq!(
 		checked_format(
-			"func g<M: Memory::{ Size: Add + Sub + PartialEq, Item = u32 }>() {}",
+			"func g<M: Memory::{ Size: Add + Sub + PartialEq, Item == u32 }>() {}",
 			40,
 			4,
 		),
@@ -4931,7 +4931,7 @@ fn a_where_binding_block_breaks_one_binding_per_line() {
 			func g<
 			    M: Memory::{
 			        Size: Add + Sub + PartialEq,
-			        Item = u32,
+			        Item == u32,
 			    },
 			>() {}
 		"},
@@ -5125,7 +5125,7 @@ fn comments_in_type_lists_are_kept() {
 		    type Size;
 		}
 		func f<P: Sized::{
-		    Size = u32, // a wasm32 address
+		    Size == u32, // a wasm32 address
 		}>() {}
 	"};
 	assert_eq!(
@@ -5146,7 +5146,7 @@ fn comments_in_type_lists_are_kept() {
 
 			func f<
 			    P: Sized::{
-			        Size = u32, // a wasm32 address
+			        Size == u32, // a wasm32 address
 			    },
 			>() {}
 		"},
@@ -5429,11 +5429,11 @@ fn formats_package_instance_with_named_generic_args() {
 
 	assert_eq!(
 		checked_format(
-			"func f<M: Memory::{ Size: UnsignedInt = u32, const ALIGN: u32 = 8 }>() {}",
+			"func f<M: Memory::{ Size: UnsignedInt == u32, const ALIGN: u32 == 8 }>() {}",
 			80,
 			4,
 		),
-		"func f<M: Memory::{ Size: UnsignedInt = u32, const ALIGN: u32 = 8 }>() {}\n",
+		"func f<M: Memory::{ Size: UnsignedInt == u32, const ALIGN: u32 == 8 }>() {}\n",
 	);
 
 	assert_eq!(

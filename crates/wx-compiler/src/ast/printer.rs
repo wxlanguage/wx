@@ -1178,20 +1178,20 @@ impl<'a> Printer<'a> {
 				format!("{name}: {}", self.bound(bound))
 			}
 			GenericBindingKind::TypeEquals(ty) => {
-				format!("{name} = {}", self.ty(ty))
+				format!("{name} == {}", self.ty(ty))
 			}
 			GenericBindingKind::TypeBoundEquals(bound, ty) => {
-				format!("{name}: {} = {}", self.bound(bound), self.ty(ty))
+				format!("{name}: {} == {}", self.bound(bound), self.ty(ty))
 			}
 			GenericBindingKind::ConstType(ty) => {
 				format!("const {name}: {}", self.ty(ty))
 			}
 			GenericBindingKind::ConstEquals(value) => {
-				format!("const {name} = {}", self.constant(value))
+				format!("const {name} == {}", self.constant(value))
 			}
 			GenericBindingKind::ConstTypeEquals(ty, value) => {
 				format!(
-					"const {name}: {} = {}",
+					"const {name}: {} == {}",
 					self.ty(ty),
 					self.constant(value)
 				)

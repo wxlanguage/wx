@@ -223,7 +223,7 @@ subjects, then interning, then constant predicates.
   syntax.
 - When a member path resolves, settled 2026-12-10: once every membership
   it reads is known. Memberships are published first, then values, then
-  the signature and body. A bound's value (`Into: StackValue::{ Repr =
+  the signature and body. A bound's value (`Into: StackValue::{ Repr ==
   From::Repr }`) adds no membership, so it may select through a sibling's
   bounds, as Rust allows (`U: Tr2<A = T::B>`); core relies on it in
   `transmute` and `copy_from`. A `where` subject is itself a membership,
@@ -235,9 +235,9 @@ subjects, then interning, then constant predicates.
   bounds", and name the trait when one bound declares the member.
 - Equality predicates, planned with constant predicates: `where
   (From::Repr == Into::Repr)`, the same equality clause as
-  `Into: StackValue::{ Repr = From::Repr }`. `==`, decided 2026-12-10,
-  for types and constants alike (`notes/constant-clauses.md`); a binding
-  inside `Trait::{ … }` keeps `=`. A value, so resolved after
+  `Into: StackValue::{ Repr == From::Repr }`. `==`, decided 2026-12-10,
+  for types and constants alike, inside `Trait::{ … }` too
+  (`notes/constant-clauses.md`); `=` only names an argument. A value, so resolved after
   memberships, and its shorthand may select through the item's own
   parameters. The left side must be a projection and is the side
   normalization rewrites; `where (T == u32)` states no rule the clause

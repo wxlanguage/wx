@@ -144,7 +144,7 @@ Because `solver.normalized` is keyed by `(AssumptionEnvIdx, TypeIndex, depth, fa
   - Resolve equality RHSs and representability types (`fill_source_bounds`).
   - Collect written `EqualityRequirement` / `RepresentableRequirement` into `RequirementArena` → publish `Final` requirements.
   - Elaborate `Fact::Equality` / `Fact::Representable` (written + inherited from traits' `Fact`s) → publish `Final` env / alias facts.
-  - **Conflict detection** (`T: Tr1::{ A = u32 } + Tr2::{ A = i32 }`): `ValueClauseBuilder` walks `Requirement`s transitively across supertraits (only during signature construction, typically depth 1–3) so `AssocBindingConflict` retains exact `BindingRef` spans, while emitting span-free `Fact::Equality` into the env.
+  - **Conflict detection** (`T: Tr1::{ A == u32 } + Tr2::{ A == i32 }`): `ValueClauseBuilder` walks `Requirement`s transitively across supertraits (only during signature construction, typically depth 1–3) so `AssocBindingConflict` retains exact `BindingRef` spans, while emitting span-free `Fact::Equality` into the env.
 - **Bounds on subjects that are not abstract (`resolve_generic_params`)**:
   - Every written bound goes into `requirements` (written only). Only the bounds whose subject `TypeInterner::is_abstract` are elaborated into `own_env` facts; a bound on any other subject (a trait impl's target) is assumed only once `normalize_env` rewrites it. No flag and no multi-vector merge: a filter over one list.
 

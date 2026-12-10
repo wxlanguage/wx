@@ -61,8 +61,10 @@ them (decided 2026-12-10), and `:` for "narrow to this type". The same
 `==` states a type equality in a `where` (`notes/where-clauses.md`):
 `where (From::Repr == Into::Repr)`. A constant inside a binding is a clause
 like any other and takes `==` too: `Vector::{ const LANES == 4 }` beside
-`Vector::{ const LANES >= 4 }`. A type binding, `StackValue::{ Repr =
-v128 }`, keeps `=` for now.
+`Vector::{ const LANES >= 4 }`. A type binding states an equality as
+well and writes it the same way, `StackValue::{ Repr == v128 }`. `=` is
+left to naming an argument (`Box::<T = u32>`, a package instance's
+`{ M = heap }`), which states nothing.
 
 ## Where clauses are written
 

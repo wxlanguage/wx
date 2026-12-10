@@ -244,7 +244,7 @@ impl BoundFormatter<'_> {
 			match &binding.kind {
 				BindingRequirement::Equals(target, ty) => {
 					f.push_str(name(decls.name(target.assoc_type_index).inner));
-					f.push_str(" = ");
+					f.push_str(" == ");
 					self.type_formatter.write_type(f, ty.inner);
 				}
 				BindingRequirement::Bound(target, bounds) => {
@@ -1076,14 +1076,14 @@ mod tests {
 			trait Outer { type Item; type Count; }
 			struct Wrapper<T>( value: T );
 			func subject<T, S: Outer::{
-				Item: Inner::{ Value = Wrapper<T> } + Leaf,
-				Count = u32
+				Item: Inner::{ Value == Wrapper<T> } + Leaf,
+				Count == u32
 			} + Plain>() {}
 		"});
 		assert_eq!(
 			case.bound_formatter()
 				.display_bounds(&case.declared_clauses("subject", "S")),
-			"Outer::{ Item: Inner::{ Value = Wrapper<T> } + Leaf, Count = u32 } + Plain"
+			"Outer::{ Item: Inner::{ Value == Wrapper<T> } + Leaf, Count == u32 } + Plain"
 		);
 	}
 	/// `(u32, u32, ..., ...)`, the first `fit` elements of a long tuple of

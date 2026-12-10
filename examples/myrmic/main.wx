@@ -24,7 +24,7 @@
 // typed 1-to-1 Wasm imports and ABI types directly.
 
 /// Myrmic's Wasm ABI uses 32-bit addresses into the cell's exported `"memory"`.
-pub package type M: Memory::{ Size = u32 };
+pub package type M: Memory::{ Size == u32 };
 
 pub mod host;
 pub mod postcard;

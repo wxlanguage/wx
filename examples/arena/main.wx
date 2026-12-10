@@ -48,7 +48,7 @@
 // trait Iterator {
 //     type Item;
 
-//     func next<R: Receiver::{ Target = Self }>(receiver: R) -> (
+//     func next<R: Receiver::{ Target == Self }>(receiver: R) -> (
 //         Option,
 //         Self::Item,
 //     );
@@ -57,7 +57,7 @@
 // impl<Idx> RangeIter<Idx>: Iterator {
 //     type Item = Idx;
 
-//     func next<R: Receiver::{ Target = RangeIter<Idx> }>(receiver: R) -> (
+//     func next<R: Receiver::{ Target == RangeIter<Idx> }>(receiver: R) -> (
 //         Option,
 //         Idx,
 //     ) {
@@ -69,7 +69,7 @@
 // trait IntoIterator {
 //     type Item;
 
-//     type IntoIter: Iterator::{ Item = Self::Item };
+//     type IntoIter: Iterator::{ Item == Self::Item };
 
 //     func into_iter(self: Self) -> Self::IntoIter;
 // }

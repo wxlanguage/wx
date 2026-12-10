@@ -562,7 +562,7 @@ pub enum BoundExpression {
 	Error,
 	/// `Trait` or `module::Trait`
 	Path(List<PathSegment>),
-	/// `Memory::{ Size = u32, Size: UnsignedInt }`: a trait bound with
+	/// `Memory::{ Size == u32, Size: UnsignedInt }`: a trait bound with
 	/// constraints on its associated items.
 	WithBindings {
 		path: List<PathSegment>,

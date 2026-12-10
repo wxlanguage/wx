@@ -51,8 +51,8 @@ emulated behind it.
 Generic code goes through two traits, the pattern of `SignedInt`/`UnsignedInt`:
 
 ```wx
-pub trait Vector: StackValue::{ Repr = v128 } + Sized {
-    type Lane: Lane::{ Vector = Self };
+pub trait Vector: StackValue::{ Repr == v128 } + Sized {
+    type Lane: Lane::{ Vector == Self };
     type Lanes;                               // (f32, f32, f32, f32) for f32x4
     const LANES: const_int;
 
@@ -65,7 +65,7 @@ pub trait Vector: StackValue::{ Repr = v128 } + Sized {
 }
 
 pub trait Lane: StackValue + Sized {
-    type Vector: Vector::{ Lane = Self };
+    type Vector: Vector::{ Lane == Self };
 }
 
 impl f32: Lane { type Vector = f32x4; }
@@ -101,8 +101,8 @@ The untyped `v128.*` instructions are one intrinsic each over every vector
 type, through the `Repr` bound as `transmute` does:
 
 ```wx
-pub func v128_and<V: StackValue::{ Repr = v128 }>(a: V, b: V) -> V;
-pub func v128_any_true<V: StackValue::{ Repr = v128 }>(v: V) -> Bool;
+pub func v128_and<V: StackValue::{ Repr == v128 }>(a: V, b: V) -> V;
+pub func v128_any_true<V: StackValue::{ Repr == v128 }>(v: V) -> Bool;
 ```
 
 `i8x16.extract_lane_s` sign-extends into an `i32` and `_u` zero-extends, which

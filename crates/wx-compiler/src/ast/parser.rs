@@ -1937,6 +1937,33 @@ impl<'ctx> Parser<'ctx> {
 	/// the type-level binding block used by `::{ ... }` bounds and package
 	/// instantiation (`package "dep" as dep { ... }`). Returns a `Spanned` whose
 	/// span covers from `{` through `}`.
+	/// A binding's `==`, which states an equality as a predicate does. A
+	/// `=` in its place is reported and read as `==`, so the entry parses
+	/// on.
+	fn next_if_equality(&mut self) -> Option<Spanned<Token>> {
+		match self.lexer.peek().inner {
+			Token::EqEq => self.lexer.next_if(Token::EqEq),
+			Token::Eq => {
+				let token = self.lexer.next();
+				self.diagnostics.push(report_unexpected_token(
+					self.file_id,
+					token,
+					Token::EqEq,
+				));
+				Some(token)
+			}
+			_ => None,
+		}
+	}
+
+	/// A binding's `==` where one is required (`next_if_equality`).
+	fn expect_equality(&mut self) -> Result<Spanned<Token>, ()> {
+		match self.next_if_equality() {
+			Some(token) => Ok(token),
+			None => self.next_expect(Token::EqEq),
+		}
+	}
+
 	fn parse_generic_bindings(
 		&mut self,
 	) -> Result<Spanned<List<GenericBinding>>, ()> {
@@ -1946,9 +1973,10 @@ impl<'ctx> Parser<'ctx> {
 	}
 
 	/// One entry of a type-level `{ .. }` binding block:
-	/// `Name (: Bound)? (= Type)?` or `const NAME (: Type)? (= Const)?`, with
-	/// at least one of `:` or `=` required. Incomplete entries (`{ Si }`,
-	/// `{ Size = }`, `{ const }`, `{ const CAP }`, `{ const CAP = }`) are
+	/// `Name (: Bound)? (== Type)?` or `const NAME (: Type)? (== Const)?`,
+	/// with at least one of `:` or `==` required. Incomplete entries
+	/// (`{ Si }`, `{ Size == }`, `{ const }`, `{ const CAP }`,
+	/// `{ const CAP == }`) are
 	/// reported and kept with an error node spanning the gap so editor tooling
 	/// still sees the name.
 	fn parse_generic_binding(
@@ -2018,7 +2046,7 @@ impl<'ctx> Parser<'ctx> {
 				parser.diagnostics.push(report_unexpected_token(
 					parser.file_id,
 					token,
-					Token::Eq,
+					Token::EqEq,
 				));
 			}
 			let ty = missing_type(parser, name.span.end);
@@ -2032,7 +2060,7 @@ impl<'ctx> Parser<'ctx> {
 				(None, Some(colon)) => {
 					let bound =
 						parser.parse_bounds_expression(colon.span.end)?;
-					if let Some(eq) = parser.lexer.next_if(Token::Eq) {
+					if let Some(eq) = parser.next_if_equality() {
 						let ty = parse_type(parser, eq.span.end)?;
 						let end = parser.ast.types.spans[usize::from(ty)].end;
 						(GenericBindingKind::TypeBoundEquals(bound, ty), end)
@@ -2043,14 +2071,14 @@ impl<'ctx> Parser<'ctx> {
 					}
 				}
 				(None, None) => {
-					let eq = parser.next_expect(Token::Eq)?;
+					let eq = parser.expect_equality()?;
 					let ty = parse_type(parser, eq.span.end)?;
 					let end = parser.ast.types.spans[usize::from(ty)].end;
 					(GenericBindingKind::TypeEquals(ty), end)
 				}
 				(Some(_), Some(colon)) => {
 					let ty = parse_type(parser, colon.span.end)?;
-					if let Some(eq) = parser.lexer.next_if(Token::Eq) {
+					if let Some(eq) = parser.next_if_equality() {
 						let value = parse_const(parser, eq.span.end)?;
 						let end =
 							parser.ast.consts.spans[usize::from(value)].end;
@@ -2061,7 +2089,7 @@ impl<'ctx> Parser<'ctx> {
 					}
 				}
 				(Some(_), None) => {
-					let eq = parser.next_expect(Token::Eq)?;
+					let eq = parser.expect_equality()?;
 					let value = parse_const(parser, eq.span.end)?;
 					let end = parser.ast.consts.spans[usize::from(value)].end;
 					(GenericBindingKind::ConstEquals(value), end)
@@ -2269,7 +2297,7 @@ impl<'ctx> Parser<'ctx> {
 	}
 
 	/// A single bound: a trait's path, then, after `::`, its members'
-	/// constraints in braces: `Memory::{ Size = u32 }`.
+	/// constraints in braces: `Memory::{ Size == u32 }`.
 	fn parse_bound(&mut self) -> Result<BoundId, ()> {
 		let segments = match self.parse_type_path_segments()? {
 			TypePathEnd::Open { segments, .. }

@@ -73,7 +73,7 @@ expression: case.tree()
 (use pub (as package("math") math))
 
 (trait Shape
-  (supertraits Display + Memory::{ Size = u32 })
+  (supertraits Display + Memory::{ Size == u32 })
   (type Size (bounds PointerSize))
   (type Default u32)
   (const SIDES (type u32))

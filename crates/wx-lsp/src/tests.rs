@@ -541,14 +541,14 @@ fn where_binding_names_support_definition_and_references() {
 		trait Scalar {}\n\
 		trait Derived: Representation {}\n\
 		trait Example { type Value: Representation::{ Repr: Scalar }; }\n\
-		func equality<T: Representation::{ Repr = i32 }>() {}\n\
+		func equality<T: Representation::{ Repr == i32 }>() {}\n\
 		func inherited<T: Derived::{ Repr: Scalar }>() {}\n";
 	let (state, _) = analyzed(&root, source);
 	let uri = Uri::from_file_path(&root).unwrap();
 	let declaration = position_of(source, "Repr;", 0);
 	let uses = [
 		position_of(source, "Repr: Scalar", 0),
-		position_of(source, "Repr = i32", 0),
+		position_of(source, "Repr == i32", 0),
 		position_of(source, "Repr: Scalar", 1),
 	];
 	for position in uses {
@@ -4035,7 +4035,7 @@ fn completion_of_a_where_entry_offers_associated_types_and_constants() {
 	// An entry with its `=` written is a type's, one marked `const` a
 	// constant's.
 	assert_eq!(
-		binding_completions("func f<T: Container::{ Va$0 = u8 }>() {}")
+		binding_completions("func f<T: Container::{ Va$0 == u8 }>() {}")
 			.unwrap(),
 		["Item", "Key", "Value"]
 	);
@@ -4047,14 +4047,14 @@ fn completion_of_a_where_entry_offers_associated_types_and_constants() {
 	// The names written already are not offered again.
 	assert_eq!(
 		binding_completions(
-			"func f<T: Container::{ Key = u32, const LEN: u8, $0 }>() {}"
+			"func f<T: Container::{ Key == u32, const LEN: u8, $0 }>() {}"
 		)
 		.unwrap(),
 		["COUNT", "Item", "SIZE", "Value"]
 	);
 	assert_eq!(
 		binding_completions(
-			"func f<T: Container::{ Key = u32, It$0, Value = u8 }>() {}"
+			"func f<T: Container::{ Key == u32, It$0, Value == u8 }>() {}"
 		)
 		.unwrap(),
 		["COUNT", "Item", "LEN", "SIZE"]
@@ -4158,8 +4158,8 @@ fn completion_of_a_where_entry_inserts_a_constants_keyword() {
 		"func f<T: Base::{ const L$0 }>() {}",
 		"func f<T: Base::{ const $0 }>() {}",
 		"func f<T: Base::{ const $0}>() {}",
-		"func f<T: Base::{ Item = u8, const $0 }>() {}",
-		"func f<T: Base::{ const $0, Item = u8 }>() {}",
+		"func f<T: Base::{ Item == u8, const $0 }>() {}",
+		"func f<T: Base::{ const $0, Item == u8 }>() {}",
 	] {
 		assert_eq!(inserted(source), [name("LEN"), name("SIZE")], "{source:?}");
 	}
@@ -4168,7 +4168,8 @@ fn completion_of_a_where_entry_inserts_a_constants_keyword() {
 #[test]
 fn completion_after_a_where_entry_offers_types_or_bounds() {
 	let labels =
-		binding_completions("func f<T: Container::{ Key = $0 }>() {}").unwrap();
+		binding_completions("func f<T: Container::{ Key == $0 }>() {}")
+			.unwrap();
 	assert_offers(&labels, &["u32", "Bool"], &["Base", "Item", "Key"]);
 	let labels =
 		binding_completions("func f<T: Container::{ Key: $0 }>() {}").unwrap();
@@ -5708,7 +5709,7 @@ fn hover_shows_the_bounds_written_on_a_type() {
 		    func get(self: Self) -> Self { self }
 		}
 		typeset Small: Add { u8, u16 }
-		func f<M: Memory::{ Size = u32 }, T: Container::{ Value: Show }>(m: M) {}
+		func f<M: Memory::{ Size == u32 }, T: Container::{ Value: Show }>(m: M) {}
 	"};
 	let (state, _) = analyzed(&root, source);
 	let uri = Uri::from_file_path(&root).unwrap();
@@ -5733,12 +5734,12 @@ fn hover_shows_the_bounds_written_on_a_type() {
 		("Self", 0, "type Self: Container"),
 		("Small", 0, "typeset Small: Add { u8, u16 }"),
 		// Type parameters, alone and in their declaration's signature.
-		("M:", 0, "type M: Memory::{ Size = u32 }"),
+		("M:", 0, "type M: Memory::{ Size == u32 }"),
 		("T:", 0, "type T: Container::{ Value: Show }"),
 		(
 			"f<",
 			0,
-			"func f<M: Memory::{ Size = u32 }, T: Container::{ Value: Show }>(m: M) -> ()",
+			"func f<M: Memory::{ Size == u32 }, T: Container::{ Value: Show }>(m: M) -> ()",
 		),
 	] {
 		assert_eq!(
@@ -5997,7 +5998,7 @@ fn package_instance_argument_completion_offers_remaining_params_and_rhs_names()
 	let app = PathBuf::from("/virtual/param_app/main.wx");
 	let dep = PathBuf::from("/virtual/param_dep/main.wx");
 	let dep_source = "\
-package type M: Memory::{ Size = u32 };
+package type M: Memory::{ Size == u32 };
 package const CAP: u32;
 pub func cap() -> u32 { CAP }
 ";
@@ -6094,7 +6095,7 @@ fn package_instance_arguments_support_hover_definition_and_references() {
 	let app = PathBuf::from("/virtual/nav_app/main.wx");
 	let dep = PathBuf::from("/virtual/nav_dep/main.wx");
 	let dep_source = "\
-package type M: Memory::{ Size = u32 };
+package type M: Memory::{ Size == u32 };
 package const CAP: u32;
 pub func cap() -> u32 { CAP }
 ";

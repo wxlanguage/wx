@@ -5907,7 +5907,7 @@ mod tests {
 		let source = r#"
 			func double(x: u32) -> u32 { x * 2 }
 			func add(a: u32, b: u32) -> u32 { a + b }
-			func apply<F: Call::{ Args = u32, Result = u32 }>(f: F, x: u32) -> u32 {
+			func apply<F: Call::{ Args == u32, Result == u32 }>(f: F, x: u32) -> u32 {
 				f(x)
 			}
 			func run(x: u32) -> u32 {
@@ -9695,16 +9695,16 @@ mod tests {
 			memory heap: u32;
 			global mut counter: i32 = 0;
 			func double(x: i32) -> i32 { x * 2 }
-			func apply<F: Function::{ Args = (i32,), Result = i32 }>(
+			func apply<F: Function::{ Args == (i32,), Result == i32 }>(
 				x: i32,
 			) -> i32 {
 				F::SELF.call((x,))
 			}
-			func bump<G: GlobalMut::{ Value = i32 }>() -> i32 {
+			func bump<G: GlobalMut::{ Value == i32 }>() -> i32 {
 				G::SELF.set(G::SELF.get() + 1);
 				G::SELF.get()
 			}
-			func pages<M: Memory::{ Size = u32 }>() -> u32 {
+			func pages<M: Memory::{ Size == u32 }>() -> u32 {
 				M::SELF.size_pages()
 			}
 			func called() -> i32 { apply::<F = double>(21) }
@@ -11625,7 +11625,7 @@ mod tests {
 			(
 				"/buf/main.wx",
 				r#"
-				package type M: Memory::{ Size = u32 };
+				package type M: Memory::{ Size == u32 };
 				package const TAG: u8;
 
 				const GREETING: M::&[u8] = "hi";

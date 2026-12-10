@@ -1971,7 +1971,7 @@ mod tests {
 			struct Bad();
 			impl Good: Inner { type Value = u32; }
 			impl Bad: Inner { type Value = u8; }
-			trait Outer { type Item: Inner::{ Value = u32 }; }
+			trait Outer { type Item: Inner::{ Value == u32 }; }
 			struct A();
 			struct B();
 			impl A: Outer { type Item = Good; }
@@ -2023,7 +2023,7 @@ mod tests {
 	fn a_supertraits_binding_is_proved_for_the_target() {
 		let case = TestCase::new(indoc! {"
 			trait Base { type Out; }
-			trait Derived: Base::{ Out = u32 } {}
+			trait Derived: Base::{ Out == u32 } {}
 			struct Good();
 			struct Bad();
 			impl Good: Base { type Out = u32; }
@@ -2429,7 +2429,7 @@ mod tests {
 			indoc! {"
 				trait Store { func take<U: StackValue + Container>(x: U); }
 				impl Bag: Store {
-					func take<U: StackValue + Container::{ Item = u32 }>(x: U) {}
+					func take<U: StackValue + Container::{ Item == u32 }>(x: U) {}
 				}
 			"}
 		));
@@ -2446,9 +2446,9 @@ mod tests {
 		let case = TestCase::new(&format!(
 			"{PRELUDE}{ORDERING}{}",
 			indoc! {"
-				trait Store { func take<U: StackValue + Container::{ Item = u8 }>(x: U); }
+				trait Store { func take<U: StackValue + Container::{ Item == u8 }>(x: U); }
 				impl Bag: Store {
-					func take<U: StackValue + Container::{ Item = u16 }>(x: U) {}
+					func take<U: StackValue + Container::{ Item == u16 }>(x: U) {}
 				}
 			"}
 		));
@@ -2468,10 +2468,10 @@ mod tests {
 			"{PRELUDE}{ORDERING}{}",
 			indoc! {"
 				trait Store {
-					func take<U: StackValue + Container::{ Item = V } + Container::{ Item: PartialEq }, V>(x: U);
+					func take<U: StackValue + Container::{ Item == V } + Container::{ Item: PartialEq }, V>(x: U);
 				}
 				impl Bag: Store {
-					func take<U: StackValue + Container::{ Item = V }, V: PartialEq>(x: U) {}
+					func take<U: StackValue + Container::{ Item == V }, V: PartialEq>(x: U) {}
 				}
 			"}
 		));
@@ -2486,10 +2486,10 @@ mod tests {
 			"{PRELUDE}{ORDERING}{}",
 			indoc! {"
 				trait Store {
-					func take<U: StackValue + Container::{ Item = V }, V: PartialEq>(x: U);
+					func take<U: StackValue + Container::{ Item == V }, V: PartialEq>(x: U);
 				}
 				impl Bag: Store {
-					func take<U: StackValue + Container::{ Item = V } + Container::{ Item: PartialEq }, V>(x: U) {}
+					func take<U: StackValue + Container::{ Item == V } + Container::{ Item: PartialEq }, V>(x: U) {}
 				}
 			"}
 		));
@@ -2528,9 +2528,9 @@ mod tests {
 			"{PRELUDE}{ORDERING}{}",
 			indoc! {"
 				trait Into { type Out; }
-				trait Convert { func from<T: StackValue + Into::{ Out = Self }>(x: T); }
+				trait Convert { func from<T: StackValue + Into::{ Out == Self }>(x: T); }
 				impl Bag: Convert {
-					func from<T: StackValue + Into::{ Out = Bag }>(x: T) {}
+					func from<T: StackValue + Into::{ Out == Bag }>(x: T) {}
 				}
 			"}
 		));
@@ -2543,8 +2543,8 @@ mod tests {
 			"{PRELUDE}{ORDERING}{}",
 			indoc! {"
 				trait Store {
-					func read<U: Container::{ Item = u32 }>(x: U::Item);
-					func write<U: Container::{ Item = u32 }>(x: u32);
+					func read<U: Container::{ Item == u32 }>(x: U::Item);
+					func write<U: Container::{ Item == u32 }>(x: u32);
 				}
 				impl Bag: Store {
 					func read<U: Container>(x: u32) {}

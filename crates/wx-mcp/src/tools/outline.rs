@@ -204,7 +204,7 @@ shapes::Point::origin — func origin() -> Point  [main.wx:7:18]"
 			("buf/wx.json", r#"{ "entry": "main.wx" }"#),
 			(
 				"buf/main.wx",
-				"pub package type M: Memory::{ Size = u32 };\npub package const CAP: u32;\npub func cap() -> u32 { CAP }\n",
+				"pub package type M: Memory::{ Size == u32 };\npub package const CAP: u32;\npub func cap() -> u32 { CAP }\n",
 			),
 		]);
 		let analysis = fixture.analysis_of("app");
@@ -233,7 +233,7 @@ shapes::Point::origin — func origin() -> Point  [main.wx:7:18]"
 		.unwrap();
 		assert!(
 			line2.contains(
-				"M (column 22): `package type M: Memory::{ Size = u32 }`"
+				"M (column 22): `package type M: Memory::{ Size == u32 }`"
 			),
 			"{line2}"
 		);

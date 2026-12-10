@@ -35,8 +35,8 @@ pub mod iter;
 /// scalar types are. A program opts in by using one, not by importing it.
 pub mod simd;
 pub use simd::{
-    Lane, Vector, f32x4, f64x2, i16x8, i32x4, i64x2, i8x16, u16x8, u32x4,
-    u64x2, u8x16, v128,
+    Lane, Vector, f32x4, f64x2, i16x8, i32x4, i64x2, i8x16, u16x8, u32x4, u64x2,
+    u8x16, v128,
 };
 pub use iter::{DoubleEndedIterator, Iterator};
 
@@ -461,7 +461,7 @@ pub trait Slice {
     /// equally long. `src` may overlap `self`, or be in another memory with
     /// the same `Size`.
     #[inline]
-    func copy_from<M: Memory, Src: Memory::{ Size = M::Size }>(
+    func copy_from<M: Memory, Src: Memory::{ Size == M::Size }>(
         self: M::*Self,
         src: Src::&[Self::Value],
     ) where (Self: Slice::{ Value: Sized::{ const SIZE: M::Size } }) {
@@ -2067,11 +2067,11 @@ pub typeset Integer:
     + Sized { u8, i8, u16, i16, u32, i32, u64, i64 }
 
 pub trait UnsignedInt: StackValue {
-    type Signed: SignedInt::{ Unsigned = Self };
+    type Signed: SignedInt::{ Unsigned == Self };
 }
 
 pub trait SignedInt: StackValue {
-    type Unsigned: UnsignedInt::{ Signed = Self };
+    type Unsigned: UnsignedInt::{ Signed == Self };
 }
 
 impl u8: UnsignedInt {
@@ -2118,7 +2118,7 @@ pub typeset PointerSize:
     + PartialOrd
     + UnsignedInt
     + Default
-    + StackValue::{ Flat = Self }
+    + StackValue::{ Flat == Self }
     + Sized::{ const SIZE: Self, const ALIGN: Self } { u32, u64 }
 
 /// How a value sits on the Wasm stack; the compiler answers it from the type's
@@ -2132,7 +2132,7 @@ pub typeset PointerSize:
 /// any other type stays whole: `((), u32, (u32, Char))` is
 /// `(u32, u32, Char)`. It is held as the value is.
 pub trait StackValue {
-    type Flat: StackValue::{ Repr = Self::Repr };
+    type Flat: StackValue::{ Repr == Self::Repr };
     type Repr;
 }
 

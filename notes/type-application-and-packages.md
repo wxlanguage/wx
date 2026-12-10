@@ -11,13 +11,13 @@ Three syntaxes after a type's name, each with one meaning:
 |---|---|---|---|
 | `Box<u32>` | positional application of parameters | types, in order | types only |
 | `Box::<T = u32>` | named application of parameters | `Name = Type` only | types and expressions |
-| `Memory::{ Size = u32 }` | constraints on members | `Name = Type`, `Name: Bound`, `const N: T` | bounds |
+| `Memory::{ Size == u32 }` | constraints on members | `Name == Type`, `Name: Bound`, `const N: T` | bounds |
 
 `<…>` and `::<…>` give values to what the user chooses: a type's or a
 function's parameters, its inputs. `::{…}` constrains what an impl decides:
 a trait's associated items, its outputs. The two never share a group, so a
 generic trait's parameters and its associated items stay apart:
-`Add<u32>::{ Output = u32 }`, in that order (path, application, member
+`Add<u32>::{ Output == u32 }`, in that order (path, application, member
 group).
 
 A package dependency is reached through `package("name")` at the root of a
@@ -69,7 +69,7 @@ package's namespace type, and it matches the attribute form planned in
 (the type of a package), `package::` (a path from the current package's
 root) and `package type`/`package const` (a package parameter).
 
-A package parameter (`pub package type M: Memory::{ Size = u32 };`) is
+A package parameter (`pub package type M: Memory::{ Size == u32 };`) is
 declared like an associated type, but it is an input: whoever names the
 package chooses it. So it is given by application, `::<M = heap>`, not
 constrained with `::{ }`. A package has no positional parameters, so it
@@ -91,7 +91,7 @@ takes only the named form.
 
 ### Step 0: `Trait::{ … }` for member constraints (done)
 
-Bounds write `Memory::{ Size = u32 }` instead of `Memory where { … }`.
+Bounds write `Memory::{ Size == u32 }` instead of `Memory where { … }`.
 `where` is left for the item-level `where (…)` clause.
 
 ### Step 1: named application (done)

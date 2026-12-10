@@ -539,7 +539,7 @@ pub(super) enum Assumption {
 /// which it passes through:
 ///
 /// ```text
-/// func f<T: Tr::{ A = U::A }, U: Tr::{ A = T::A }>() {}
+/// func f<T: Tr::{ A == U::A }, U: Tr::{ A == T::A }>() {}
 /// // T::A -> U::A -> T::A through equalities: a tautology, T::A stays abstract
 ///
 /// impl W: Tr { type A = <W as Tr>::A; }
@@ -551,7 +551,7 @@ pub(super) enum SolverFrame {
 	/// are distinct cycle keys.
 	Projection(Normalization),
 	/// The projection below was rewritten by an equality written in a bound
-	/// (`T: Tr::{ A = U }` rewrites `T::A` to `U`). It states what the
+	/// (`T: Tr::{ A == U }` rewrites `T::A` to `U`). It states what the
 	/// caller may assume, not what a type is, so a loop through one is a
 	/// tautology.
 	Equality,
@@ -573,7 +573,7 @@ pub(super) enum SolverFrame {
 	/// derived from the unvalidated member is cached.
 	MemberBounds { member: ImplMember },
 	/// A definition: an impl's requirements being judged for its own
-	/// parameters in its own scope (`impl<T: Tr::{ A = W<T> }> ..`
+	/// parameters in its own scope (`impl<T: Tr::{ A == W<T> }> ..`
 	/// proves `T: Tr` and `T::A = W<T>`). Selecting the impl for those same
 	/// parameters there again closes a loop; for other arguments it is
 	/// ordinary recursion (`impl<T: Tr> Box<T>: Tr`). `bound` is the bound

@@ -1052,7 +1052,7 @@ impl Cursor<'_> {
 	}
 
 	/// A bound names a trait or a typeset; a binding's own name (`Size` in
-	/// `::{ Size = u32 }`) is a member of the trait.
+	/// `::{ Size == u32 }`) is a member of the trait.
 	fn bound(&self, bound: BoundId) -> Option<Site> {
 		let ast = self.ast;
 		let span = ast.bound_span(bound);

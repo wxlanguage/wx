@@ -202,7 +202,7 @@ impl<M: Memory> Writer<M> {
     /// may be different memories with the same address size. Overlap has
     /// memory.copy's memmove semantics.
     #[inline]
-    pub func write_bytes<S: Memory::{ Size = M::Size }>(
+    pub func write_bytes<S: Memory::{ Size == M::Size }>(
         self: Self,
         bytes: S::&[u8],
     ) -> Write<M> {

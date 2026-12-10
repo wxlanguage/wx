@@ -46,8 +46,8 @@ pub type f64x2;
 
 /// A vector type: lanes of one primitive, `Lane`, in a `v128`. Generic code
 /// over vectors goes through it, as `T::Vector` for an element type `T`.
-pub trait Vector: StackValue::{ Repr = v128 } + Sized {
-    type Lane: Lane::{ Vector = Self };
+pub trait Vector: StackValue::{ Repr == v128 } + Sized {
+    type Lane: Lane::{ Vector == Self };
     /// One `Lane` per lane: `(f32, f32, f32, f32)` for `f32x4`.
     type Lanes: StackValue;
 
@@ -74,7 +74,7 @@ pub trait Vector: StackValue::{ Repr = v128 } + Sized {
 
 /// A primitive a vector type has lanes of.
 pub trait Lane: StackValue + Sized {
-    type Vector: Vector::{ Lane = Self };
+    type Vector: Vector::{ Lane == Self };
 }
 
 impl u8: Lane {
