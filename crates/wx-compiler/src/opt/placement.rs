@@ -219,20 +219,25 @@ impl<'a> Placement<'a> {
 					}
 				});
 			}
-			let location = candidate.expect("a used computation has readers");
+			let latest = candidate.expect("a used computation has readers");
 			let definition = earliest[usize::from(node)].unwrap();
-			if !dominators.dominates(definition, location) {
+			if !dominators.dominates(definition, latest) {
 				return Err(PlacementError::Unavailable {
 					node,
 					definition,
-					reader: location,
+					reader: latest,
 				});
 			}
-			plan.values[usize::from(node)] = Some(if has_multiple_uses {
-				ValuePlacement::Stored(location)
-			} else {
-				ValuePlacement::Nested(location)
-			});
+			let location =
+				shallowest(latest, definition, &dominators, locations);
+			// A nested computation is built inside its one reader, so only
+			// one left where that reader runs can be nested.
+			plan.values[usize::from(node)] =
+				Some(if has_multiple_uses || location != latest {
+					ValuePlacement::Stored(location)
+				} else {
+					ValuePlacement::Nested(location)
+				});
 		}
 		drop(earliest);
 
@@ -542,6 +547,39 @@ impl<'a> Placement<'a> {
 	}
 }
 
+/// Where a computation runs, between `earliest`, where its inputs are first
+/// all available, and `latest`, the last point before every reader (which
+/// `earliest` dominates): the point on the dominator path between them that
+/// the fewest loops enclose, the latest of those. A computation that does
+/// not read a loop's variables leaves that loop, and one that does stays;
+/// on a path without loops it stays at `latest`. Only computations are
+/// placed so, which are pure and cannot trap: run once before a loop that
+/// never needed them, they change nothing but the work.
+fn shallowest(
+	latest: Location,
+	earliest: Location,
+	dominators: &Dominators<'_>,
+	locations: &Locations<'_>,
+) -> Location {
+	let mut best = latest;
+	let mut depth = locations.loop_depth(latest);
+	let mut point = latest;
+	// Points on the path can be shallower than `earliest` (a loop body
+	// dominates the gap after the loop), so the walk ends at `earliest` or
+	// where no point can be shallower.
+	while depth > 0 && point != earliest {
+		point = dominators
+			.immediate_dominator(point)
+			.expect("`earliest` dominates `latest`");
+		let here = locations.loop_depth(point);
+		if here < depth {
+			best = point;
+			depth = here;
+		}
+	}
+	best
+}
+
 #[derive(PartialEq, Eq)]
 enum Walk {
 	/// Every value was available, and the target was not among them.
@@ -769,6 +807,335 @@ mod tests {
 			unreachable!()
 		};
 		assert!(matches!(plan.value(phi), Some(ValuePlacement::Fixed(_))));
+	}
+
+	/// The loops of `graph`, outermost first, each with the gap before its
+	/// construct: where a computation hoisted out of it is placed.
+	fn loops(
+		graph: &Function,
+		locations: &Locations<'_>,
+	) -> Vec<(super::super::RegionId, Location)> {
+		let mut loops: Vec<_> = (0..graph.regions.len())
+			.map(|index| super::super::RegionId::new(index as u32))
+			.filter(|&region| {
+				matches!(
+					graph.regions[usize::from(region)].kind,
+					RegionKind::Loop { .. }
+				)
+			})
+			.map(|region| (region, locations.entry(region).unwrap()))
+			.collect();
+		loops.sort_by_key(|&(region, _)| {
+			locations.loop_depth(Location {
+				region,
+				position: 0,
+			})
+		});
+		loops
+	}
+
+	/// The one used computation of `kind`'s shape.
+	fn only(
+		graph: &Function,
+		plan: &Placement<'_>,
+		matches: impl Fn(NodeKind) -> bool,
+	) -> NodeId {
+		let mut found = plan
+			.computations()
+			.iter()
+			.copied()
+			.filter(|&node| matches(graph.kind(node)));
+		let node = found.next().expect("a matching computation");
+		assert!(found.next().is_none(), "one matching computation");
+		node
+	}
+
+	/// `k * 3` reads nothing the loop changes: it is computed once, before
+	/// the loop, in a local; `acc + …` reads a loop variable and stays.
+	#[test]
+	fn a_loop_invariant_computation_is_placed_before_the_loop() {
+		let graph = graph_of(
+			r#"
+			func f(n: i32, k: i32) -> i32 {
+				loop (i: i32 = 0, acc: i32 = 0) {
+					if (i == n) { break acc };
+					continue (i + 1, acc + k * 3);
+				}
+			}
+			export { f as "f" }
+		"#,
+			"f",
+		);
+		let locations = Locations::build(&graph);
+		let plan = plan(&graph);
+		let [(_, before_loop)] = loops(&graph, &locations)[..] else {
+			panic!("one loop")
+		};
+		let invariant = only(&graph, &plan, |kind| {
+			matches!(kind, NodeKind::Binary(BinaryOp::Mul, ..))
+		});
+		assert_eq!(
+			plan.value(invariant),
+			Some(ValuePlacement::Stored(before_loop))
+		);
+		let accumulate = only(
+			&graph,
+			&plan,
+			|kind| matches!(kind, NodeKind::Binary(BinaryOp::Add, _, rhs) if graph.resolve(rhs) == invariant),
+		);
+		assert_eq!(locations.loop_depth(computed(&plan, accumulate)), 1);
+	}
+
+	/// An invariant expression leaves the loop as one tree: its root is
+	/// stored before the loop, and its inner computation nests in the root
+	/// there, without a local of its own.
+	#[test]
+	fn an_invariant_expression_leaves_the_loop_with_one_local() {
+		let graph = graph_of(
+			r#"
+			func f(n: i32, k: i32) -> i32 {
+				loop (i: i32 = 0, acc: i32 = 0) {
+					if (i == n) { break acc };
+					continue (i + 1, acc + (k - 1) * 4);
+				}
+			}
+			export { f as "f" }
+		"#,
+			"f",
+		);
+		let locations = Locations::build(&graph);
+		let plan = plan(&graph);
+		let [(_, before_loop)] = loops(&graph, &locations)[..] else {
+			panic!("one loop")
+		};
+		let product = only(&graph, &plan, |kind| {
+			matches!(kind, NodeKind::Binary(BinaryOp::Mul, ..))
+		});
+		let difference = only(&graph, &plan, |kind| {
+			matches!(kind, NodeKind::Binary(BinaryOp::Sub, ..))
+		});
+		assert_eq!(
+			plan.value(product),
+			Some(ValuePlacement::Stored(before_loop))
+		);
+		assert_eq!(
+			plan.value(difference),
+			Some(ValuePlacement::Nested(before_loop))
+		);
+	}
+
+	/// `i * 5` changes with the outer loop but not the inner one: it goes
+	/// before the inner loop, inside the outer one.
+	#[test]
+	fn a_computation_leaves_only_the_loops_it_does_not_vary_in() {
+		let graph = graph_of(
+			r#"
+			func f(n: i32, m: i32) -> i32 {
+				loop (i: i32 = 0, acc: i32 = 0) {
+					if (i == n) { break acc };
+					local inner = loop (j: i32 = 0, s: i32 = acc) {
+						if (j == m) { break s };
+						continue (j + 1, s + i * 5);
+					};
+					continue (i + 1, inner);
+				}
+			}
+			export { f as "f" }
+		"#,
+			"f",
+		);
+		let locations = Locations::build(&graph);
+		let plan = plan(&graph);
+		let [_, (_, before_inner)] = loops(&graph, &locations)[..] else {
+			panic!("two loops")
+		};
+		let scaled = only(&graph, &plan, |kind| {
+			matches!(kind, NodeKind::Binary(BinaryOp::Mul, ..))
+		});
+		assert_eq!(
+			plan.value(scaled),
+			Some(ValuePlacement::Stored(before_inner))
+		);
+		assert_eq!(locations.loop_depth(before_inner), 1);
+	}
+
+	/// `k * 3`, read in an inner loop that can return and after the outer
+	/// loop, is one value computed before both loops.
+	#[test]
+	fn an_invariant_read_inside_and_after_loops_is_computed_before_them() {
+		let graph = graph_of(
+			r#"
+			func f(n: i32, k: i32) -> i32 {
+				loop (i: i32 = 0) {
+					if (i == n) { break };
+					loop (j: i32 = 0) {
+						if (j == i) { break };
+						if (j == k * 3) { return j };
+						continue j + 1;
+					};
+					continue i + 1;
+				};
+				k * 3
+			}
+			export { f as "f" }
+		"#,
+			"f",
+		);
+		let locations = Locations::build(&graph);
+		let plan = plan(&graph);
+		let [(_, before_outer), _] = loops(&graph, &locations)[..] else {
+			panic!("two loops")
+		};
+		let invariant = only(&graph, &plan, |kind| {
+			matches!(kind, NodeKind::Binary(BinaryOp::Mul, ..))
+		});
+		assert_eq!(
+			plan.value(invariant),
+			Some(ValuePlacement::Stored(before_outer))
+		);
+	}
+
+	/// `start + 1`, read only by a `continue :outer` inside the inner loop,
+	/// changes with the outer loop but not the inner one: it goes before
+	/// the inner loop. The jump to the outer loop is an ordinary control
+	/// edge to dominance.
+	#[test]
+	fn a_value_for_an_outer_loop_leaves_the_inner_loop_that_jumps_to_it() {
+		let graph = graph_of(
+			r#"
+			func f(n: i32, m: i32, x: i32) -> i32 {
+				loop :outer (start: i32 = 0) {
+					if (start == n) { break :outer start };
+					loop (k: i32 = 0) {
+						if (k == m) { break :outer k };
+						if (k == x) { continue :outer start + 1 };
+						continue k + 1;
+					}
+				}
+			}
+			export { f as "f" }
+		"#,
+			"f",
+		);
+		let locations = Locations::build(&graph);
+		let plan = plan(&graph);
+		let [_, (_, before_inner)] = loops(&graph, &locations)[..] else {
+			panic!("two loops")
+		};
+		let next = plan
+			.computations()
+			.iter()
+			.copied()
+			.find(|&node| {
+				matches!(graph.kind(node), NodeKind::Binary(BinaryOp::Add, ..))
+					&& locations.loop_depth(computed(&plan, node)) < 2
+			})
+			.expect("`start + 1`");
+		assert_eq!(
+			plan.value(next),
+			Some(ValuePlacement::Stored(before_inner))
+		);
+	}
+
+	/// Hoisted computations run before loops that may run no iteration
+	/// past their exit test, and are read inside and after them: the
+	/// optimized module gives what the unoptimized reference gives, for
+	/// every input.
+	#[test]
+	fn hoisted_computations_keep_every_loops_results() {
+		let source = r#"
+			// Exits on its first iteration when `n == 0`; `k * 3` is read
+			// only after the exit test and after the loop.
+			func first(n: i32, k: i32) -> i32 {
+				local sum = loop (i: i32 = 0, acc: i32 = 0) {
+					if (i == n) { break acc };
+					continue (i + 1, acc + k * 3);
+				};
+				sum + k * 3
+			}
+			// `(k - 1) * 4` is read only in an arm that may never run.
+			func rare(n: i32, k: i32) -> i32 {
+				loop (i: i32 = 0, acc: i32 = 0) {
+					if (i == n) { break acc };
+					if (i == 7) { continue (i + 1, acc + (k - 1) * 4) };
+					continue (i + 1, acc + 1);
+				}
+			}
+			// An inner loop jumping to the outer one and out of both.
+			func nested(n: i32, k: i32) -> i32 {
+				loop :outer (start: i32 = 0) {
+					if (start == n) { break :outer k * 5 };
+					loop (j: i32 = 0) {
+						if (j == k) { break :outer start + k * 5 };
+						if (j == start) { continue :outer start + 1 };
+						continue j + 1;
+					}
+				}
+			}
+			export { first as "first", rare as "rare", nested as "nested" }
+		"#;
+		let lower = || {
+			let mut strings = crate::symbols::Keyword::create_interner();
+			let mut builder =
+				crate::vfs::CompilationUnitBuilder::new(&mut strings);
+			builder.load_core();
+			let root = builder
+				.load_package(
+					crate::vfs::AbsolutePath::new("/main.wx"),
+					&crate::vfs::VirtualFileSource::from_relative(
+						std::collections::HashMap::from([(
+							"main.wx".to_string(),
+							source.to_string(),
+						)]),
+					),
+				)
+				.unwrap();
+			let graph = builder.build(root);
+			let mut sema = crate::tir::check(&graph, &mut strings);
+			let mir = crate::tir::lower(&mut sema, &strings).expect("lowers");
+			(mir, strings)
+		};
+		let (mir, strings) = lower();
+		let reference =
+			crate::codegen::Builder::build_linearized(&mir, &strings)
+				.unwrap()
+				.encode();
+		let (mut mir, strings) = lower();
+		let optimized = crate::backend::emit(
+			&mut mir,
+			&strings,
+			Some(crate::opt::inline::Policy::DEFAULT),
+		)
+		.unwrap()
+		.encode();
+		let engine = wasmtime::Engine::default();
+		let mut store = wasmtime::Store::new(&engine, ());
+		let mut instantiate = |bytes: &[u8]| {
+			let module = wasmtime::Module::new(&engine, bytes).unwrap();
+			wasmtime::Instance::new(&mut store, &module, &[]).unwrap()
+		};
+		let (reference, optimized) =
+			(instantiate(&reference), instantiate(&optimized));
+		for name in ["first", "rare", "nested"] {
+			let run = |store: &mut wasmtime::Store<()>,
+			           instance: wasmtime::Instance,
+			           args| {
+				instance
+					.get_typed_func::<(i32, i32), i32>(&mut *store, name)
+					.unwrap()
+					.call(&mut *store, args)
+					.unwrap()
+			};
+			for n in 0..10 {
+				for k in [-3, 0, 1, 2, 9] {
+					assert_eq!(
+						run(&mut store, optimized, (n, k)),
+						run(&mut store, reference, (n, k)),
+						"{name}({n}, {k})"
+					);
+				}
+			}
+		}
 	}
 
 	#[test]

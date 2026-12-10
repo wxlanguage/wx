@@ -267,6 +267,9 @@ fn path_removal_oracle_checks_nested_branches_loops_and_nonlocal_exits() {
 		"local mut i: i32 = 0; loop { if (i == n) { break; }; if (i == 2) { i += 1; continue; }; i += 1; }; i",
 		"block :done { local mut i: i32 = 0; loop { loop { if (i == n) { break :done i; }; if (i == 2) { break; }; i += 1; }; if (i > n) { break; }; i += 1; }; i }",
 		"loop { if (n == 0) { return 1; }; continue; }",
+		// Loop-invariant computations, placed before the loops they leave.
+		"local mut i: i32 = 0; loop { if (i == n) { break; }; i += n * 3 + 1; }; i + n * 3",
+		"block :done { local mut i: i32 = 0; loop { local mut j: i32 = 0; loop { if (j == n * 2) { break; }; if (j > 9) { break :done j + n * 2; }; j += 1; }; if (i == n) { break; }; i += j + n * 2; }; i }",
 	];
 	for body in bodies {
 		let source = format!(
