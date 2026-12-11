@@ -22,6 +22,8 @@ import "wasi_snapshot_preview1" as sys {
     ) -> Errno;
     func args_sizes_get(count: M::*u32, text_bytes: M::*u32) -> Errno;
     func args_get(pointers: M::*u32, text: M::*u8) -> Errno;
+    func environ_sizes_get(count: M::*u32, text_bytes: M::*u32) -> Errno;
+    func environ_get(pointers: M::*u32, text: M::*u8) -> Errno;
     func proc_exit(code: u32) -> !;
     func path_open(
         dir: u32,

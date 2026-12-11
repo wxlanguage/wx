@@ -18,6 +18,7 @@ pub struct Errno(pub code: u16);
 
 impl Errno {
     pub const SUCCESS: Self = Self(0);
+    pub const AFNOSUPPORT: Self = Self(5);
     pub const AGAIN: Self = Self(6);
     pub const BADF: Self = Self(8);
     pub const INTR: Self = Self(27);
@@ -39,6 +40,18 @@ impl Errno: Eq;
 pub struct Result<T: StackValue>(error: Errno, value: T);
 
 impl<T: StackValue> Result<T> {
+    /// Wraps a successful value. For operations implemented outside this
+    /// module, such as WASIX calls layered on top of Preview 1.
+    pub func ok(value: T) -> Self {
+        Self{ error: Errno::SUCCESS, value }
+    }
+
+    /// Wraps an error. The placeholder value is never read: `unwrap` traps and
+    /// `or_exit` terminates while the error stands.
+    pub func fail(error: Errno, placeholder: T) -> Self {
+        Self{ error, value: placeholder }
+    }
+
     pub func error(self: Self) -> Errno {
         self.error
     }
@@ -260,34 +273,163 @@ impl ArgsScratch {
         local error =
             raw::args_get(slice_start_mut(pointers), slice_start_mut(text));
         if (error != Errno::SUCCESS) { return Result{ error, value: [] } };
-        local base = ptr::address(text);
-        loop (i: u32 = 0) {
-            if (i == required.count) { break };
-            local address = pointers[i];
-            if (address < base || address - base >= required.text_bytes) {
-                return Result{ error: Errno::IO, value: [] };
-            }
-            local start = address - base;
-            local end = loop (at = start) {
-                if (at == required.text_bytes) {
-                    return Result{ error: Errno::IO, value: [] };
-                }
-                if (text[at] == '\0') { break at };
-                continue at + 1;
+        variable_views(
+            pointers,
+            text,
+            required.count,
+            required.text_bytes,
+            views,
+        )
+    }
+}
+
+/// Sizes reported by the host for the environment block; storage is still
+/// chosen by the application.
+pub struct EnvironSizes(pub count: u32, pub text_bytes: u32);
+
+/// Addressable size-query cells for the environment. Exclusively borrowed
+/// during each operation and holding no pointers into variable storage.
+pub struct EnvironScratch(count: M::*u32, text_bytes: M::*u32);
+
+impl EnvironScratch {
+    /// The two cells must be valid, disjoint and exclusively borrowed for the
+    /// workspace's lifetime. They must not overlap variable storage.
+    pub func new(count: M::*u32, text_bytes: M::*u32) -> Self {
+        Self{ count, text_bytes }
+    }
+
+    pub func new_in<A: Allocator::{ Mem == M }>(allocator: M::*A) -> Self {
+        Self::new(
+            allocator.allocate_value::<T = u32>(0),
+            allocator.allocate_value::<T = u32>(0),
+        )
+    }
+
+    pub func sizes(self: Self) -> Result<EnvironSizes> {
+        self.count.* = 0;
+        self.text_bytes.* = 0;
+        local error = raw::environ_sizes_get(self.count, self.text_bytes);
+        if (error != Errno::SUCCESS) {
+            return Result{
+                error,
+                value: EnvironSizes{ count: 0, text_bytes: 0 },
             };
-            views[i] = text.subslice(start, end - start);
-            continue i + 1;
         }
-        // `subslice` would need `M::&[u8]`'s size as an `M::Size`, which a
-        // generic memory cannot show yet.
-        // SAFETY: `views` holds at least `required.count` values (checked
-        // above), each written by the loop.
-        local start = RawPtr::from_slice(views).as_ref();
         Result{
-            error: Errno::SUCCESS,
-            value: ptr::slice_from_parts(start, required.count),
+            error,
+            value: EnvironSizes{
+                count: self.count.*,
+                text_bytes: self.text_bytes.*,
+            },
         }
     }
+
+    /// Fills caller-owned storage with the `NAME=value` variables, checking
+    /// capacities before calling environ_get. Sizes are queried again rather
+    /// than trusting a possibly stale size token.
+    ///
+    /// All writable regions (including self's cells) must be disjoint during
+    /// this call. The returned outer view borrows views; its strings borrow
+    /// text. Neither region may be mutated or released while the result is in
+    /// use. pointers and self's cells are temporary scratch and may be reused
+    /// after returning. On failure storage contents are unspecified and no
+    /// variable view is returned.
+    pub func read(
+        self: Self,
+        pointers: M::*[u32],
+        text: M::*[u8],
+        views: M::*[M::&[u8]],
+    ) -> Result<M::&[M::&[u8]]> {
+        local sizes = self.sizes();
+        if (sizes.error() != Errno::SUCCESS) {
+            return Result{ error: sizes.error(), value: [] };
+        }
+        local required = sizes.unwrap();
+        if (pointers.len() < required.count
+            || views.len() < required.count
+            || text.len() < required.text_bytes) {
+            return Result{ error: Errno::INVAL, value: [] };
+        }
+        if (required.count == 0) {
+            return Result{ error: Errno::SUCCESS, value: [] };
+        }
+        if (required.text_bytes == 0) {
+            return Result{ error: Errno::IO, value: [] };
+        }
+        local error =
+            raw::environ_get(slice_start_mut(pointers), slice_start_mut(text));
+        if (error != Errno::SUCCESS) { return Result{ error, value: [] } };
+        variable_views(
+            pointers,
+            text,
+            required.count,
+            required.text_bytes,
+            views,
+        )
+    }
+}
+
+/// The value of `name` in one of the `NAME=value` views, as a view into the
+/// same text buffer. Returns an empty slice when the variable is absent; WX has
+/// no payload-carrying optional yet, so an empty value and absence look alike.
+pub func find(variables: M::&[M::&[u8]], name: M::&[u8]) -> M::&[u8] {
+    loop (i: u32 = 0) {
+        if (i == variables.len()) { break "" };
+        local variable = variables[i];
+        if (variable.len() > name.len()
+            && has_prefix(variable, name)
+            && variable[name.len()] == '=') {
+            return variable.subslice(
+                name.len() + 1,
+                variable.len() - name.len() - 1,
+            );
+        }
+        continue i + 1;
+    }
+}
+
+func has_prefix(text: M::&[u8], prefix: M::&[u8]) -> Bool {
+    if (text.len() < prefix.len()) { return False };
+    loop (i: u32 = 0) {
+        if (i == prefix.len()) { return True };
+        if (text[i] != prefix[i]) { return False };
+        continue i + 1;
+    }
+}
+
+/// Turns the host-filled pointer table and text block into views, rejecting
+/// entries that do not point inside the text block or that lack a terminator.
+func variable_views(
+    pointers: M::*[u32],
+    text: M::*[u8],
+    count: u32,
+    text_bytes: u32,
+    views: M::*[M::&[u8]],
+) -> Result<M::&[M::&[u8]]> {
+    local base = ptr::address(text);
+    loop (i: u32 = 0) {
+        if (i == count) { break };
+        local address = pointers[i];
+        if (address < base || address - base >= text_bytes) {
+            return Result{ error: Errno::IO, value: [] };
+        }
+        local start = address - base;
+        local end = loop (at = start) {
+            if (at == text_bytes) {
+                return Result{ error: Errno::IO, value: [] };
+            }
+            if (text[at] == '\0') { break at };
+            continue at + 1;
+        };
+        views[i] = text.subslice(start, end - start);
+        continue i + 1;
+    }
+    // `subslice` would need `M::&[u8]`'s size as an `M::Size`, which a generic
+    // memory cannot show yet.
+    // SAFETY: `views` holds at least `count` values (checked by the caller),
+    // each written by the loop.
+    local start = RawPtr::from_slice(views).as_ref();
+    Result{ error: Errno::SUCCESS, value: ptr::slice_from_parts(start, count) }
 }
 
 /// Explicit process termination; ordinary I/O operations never call this.

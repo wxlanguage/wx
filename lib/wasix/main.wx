@@ -1,0 +1,470 @@
+// Typed WASIX networking over application-owned memory.
+//
+// WASIX is the WASI superset Wasmer runs in "proxy" mode: an application that
+// listens on a socket and answers HTTP is deployed as a Wasmer Edge app, with
+// the edge gateway forwarding requests to it. This package wraps the
+// `wasix_32v1` socket calls with the same discipline as `package("wasi")`: the
+// application owns memory, allocators and lifetimes, every operation returns a
+// `Result`, and nothing allocates on its own.
+use package("wasi")::<M = M>::{Fd, IoScratch};
+
+// The WASIX socket calls share Preview 1's error model, so callers see the
+// same `Errno` and `Result` they already use for streams.
+pub use package("wasi")::<M = M>::{Errno, Result};
+
+pub mod raw;
+
+/// WASIX uses 32-bit addresses.
+pub package type M: Memory::{ Size == u32 };
+
+/// Address families in `__wasi_address_family_t`. The host accepts exactly
+/// these four values; `Unspec` is a tag, not a usable family for `sock_open`.
+pub enum AddressFamily(pub value: u8) {
+    Unspec = 0,
+    Inet4 = 1,
+    Inet6 = 2,
+    Unix = 3,
+}
+
+/// Socket kinds in `__wasi_sock_type_t`. `Unused` exists only so that
+/// datagram sockets are not zero, as in the C API.
+pub enum SocketType(pub value: u8) {
+    Unused = 0,
+    Stream = 1,
+    Dgram = 2,
+    Raw = 3,
+    SeqPacket = 4,
+}
+
+/// A protocol number in `__wasi_sock_proto_t`.
+///
+/// This is a newtype rather than an enum: WASIX enumerates the whole 0..=263
+/// range but names only a few values, and the gaps are IANA protocol numbers
+/// that can legitimately be passed to a raw socket. A closed WX enum would
+/// turn every unnamed number into an unrepresentable state. Named values read
+/// like variants (`SocketProtocol::TCP`), and any other number stays
+/// `SocketProtocol(n)`.
+pub struct SocketProtocol(pub code: u16);
+
+impl SocketProtocol {
+    pub const IP: Self = Self(0);
+    pub const ICMP: Self = Self(1);
+    pub const IGMP: Self = Self(2);
+    pub const IPIP: Self = Self(4);
+    pub const TCP: Self = Self(6);
+    pub const EGP: Self = Self(8);
+    pub const PUP: Self = Self(12);
+    pub const UDP: Self = Self(17);
+    pub const IDP: Self = Self(22);
+    pub const TP: Self = Self(29);
+    pub const DCCP: Self = Self(33);
+    pub const IPV6: Self = Self(41);
+    pub const ROUTING: Self = Self(43);
+    pub const FRAGMENT: Self = Self(44);
+    pub const RSVP: Self = Self(46);
+    pub const GRE: Self = Self(47);
+    pub const ESP: Self = Self(50);
+    pub const AH: Self = Self(51);
+    pub const ICMPV6: Self = Self(58);
+    pub const RAW: Self = Self(255);
+    pub const MPTCP: Self = Self(262);
+    /// The top of WASIX's protocol range, not a wire protocol.
+    pub const MAX: Self = Self(263);
+}
+
+/// The lifecycle states in `__wasi_sock_status_t`.
+pub enum SocketStatus(pub value: u8) {
+    /// The host is still opening the socket.
+    Opening = 0,
+    /// The socket is ready for use.
+    Opened = 1,
+    Closed = 2,
+    Failed = 3,
+}
+
+/// Options in `__wasi_sock_option_t`, as accepted by `set_flag`, `get_flag`,
+/// `set_size` and `get_size`.
+pub enum SocketOption(pub value: u8) {
+    Noop = 0,
+    ReusePort = 1,
+    ReuseAddr = 2,
+    NoDelay = 3,
+    DontRoute = 4,
+    OnlyV6 = 5,
+    Broadcast = 6,
+    MulticastLoopV4 = 7,
+    MulticastLoopV6 = 8,
+    Promiscuous = 9,
+    Listening = 10,
+    LastError = 11,
+    KeepAlive = 12,
+    Linger = 13,
+    OobInline = 14,
+    RecvBufSize = 15,
+    SendBufSize = 16,
+    RecvLowat = 17,
+    SendLowat = 18,
+    RecvTimeout = 19,
+    SendTimeout = 20,
+    ConnectTimeout = 21,
+    AcceptTimeout = 22,
+    Ttl = 23,
+    MulticastTtlV4 = 24,
+    Type = 25,
+    Proto = 26,
+}
+
+/// An IPv4 address, first octet most significant.
+pub struct Ipv4(pub n0: u8, pub n1: u8, pub n2: u8, pub n3: u8);
+
+impl Ipv4 {
+    /// `0.0.0.0`: every local address. This is what a server behind the edge
+    /// gateway binds, since the gateway connects on an address the runtime
+    /// chooses.
+    pub const UNSPECIFIED: Self = Self(0, 0, 0, 0);
+}
+
+/// An IPv4 address with its port, as `__wasi_addr_ip4_port_t` carries them.
+pub struct Ipv4Endpoint(pub address: Ipv4, pub port: u16);
+
+/// Addressable ABI cells for the socket calls: a descriptor, a 110-byte
+/// endpoint, a status byte, a boolean-option byte and a 64-bit size. Each
+/// operation writes only the cells it needs. `new_in` places them in a
+/// caller-selected allocator; `new` accepts caller-owned cells. The workspace
+/// borrows its cells for its lifetime and each operation reborrows them
+/// exclusively for the call.
+pub struct SocketScratch(
+    fd: M::*u32,
+    address: M::*[u8; 110],
+    status: M::*u8,
+    flag: M::*u8,
+    size: M::*u64,
+);
+
+impl SocketScratch {
+    /// All five cells must be valid, disjoint and exclusively borrowed for
+    /// the workspace's lifetime. None may overlap the buffers passed to reads
+    /// or writes.
+    pub func new(
+        fd: M::*u32,
+        address: M::*[u8; 110],
+        status: M::*u8,
+        flag: M::*u8,
+        size: M::*u64,
+    ) -> Self {
+        Self{ fd, address, status, flag, size }
+    }
+
+    pub func new_in<A: Allocator::{ Mem == M }>(allocator: M::*A) -> Self {
+        local bytes =
+            allocator.allocate_slice_uninit::<T = u8>(raw::ADDR_BYTES);
+        Self::new(
+            allocator.allocate_value::<T = u32>(0),
+            intrinsics::transmute(ptr::address(bytes)),
+            allocator.allocate_value::<T = u8>(0),
+            allocator.allocate_value::<T = u8>(0),
+            allocator.allocate_value::<T = u64>(0),
+        )
+    }
+}
+
+/// A listening TCP socket. Copying this value does not duplicate the host
+/// descriptor, and WX has no destructors: the application closes it with
+/// `close`, after which no alias may use it.
+pub struct TcpListener(raw: u32);
+
+impl TcpListener {
+    /// Opens, binds and listens on `address`:`port`. `backlog` is the host's
+    /// pending-connection queue, not a concurrency limit. `AddressFamily`,
+    /// `SocketType` and `SocketProtocol` name the three `sock_open` arguments.
+    /// On failure the descriptor is closed again and no listener is returned.
+    pub func bind(
+        scratch: SocketScratch,
+        address: Ipv4,
+        port: u16,
+        backlog: u32,
+    ) -> Result<Self> {
+        scratch.fd.* = 0;
+        local error = Errno(
+            raw::sock_open(
+                AddressFamily::Inet4,
+                SocketType::Stream,
+                SocketProtocol::TCP,
+                scratch.fd,
+            ),
+        );
+        if (error != Errno::SUCCESS) {
+            return Result::fail(error, Self(0));
+        }
+        raw::write_ipv4(scratch.address, address, port);
+        local error = Errno(raw::sock_bind(scratch.fd.*, scratch.address));
+        if (error != Errno::SUCCESS) {
+            _ = raw::fd_close(scratch.fd.*);
+            return Result::fail(error, Self(0));
+        }
+        local error = Errno(raw::sock_listen(scratch.fd.*, backlog));
+        if (error != Errno::SUCCESS) {
+            _ = raw::fd_close(scratch.fd.*);
+            return Result::fail(error, Self(0));
+        }
+        Result::ok(Self(scratch.fd.*))
+    }
+
+    /// Waits for one connection. The host writes the new descriptor and the
+    /// peer address into `scratch`; the returned connection owns that
+    /// descriptor, and `scratch` may be reused once the call returns.
+    pub func accept(self: Self, scratch: SocketScratch) -> Result<Connection> {
+        scratch.fd.* = 0;
+        local error = Errno(
+            raw::sock_accept_v2(self.raw, 0, scratch.fd, scratch.address),
+        );
+        if (error != Errno::SUCCESS) {
+            return Result::fail(error, Connection(0));
+        }
+        Result::ok(Connection(scratch.fd.*))
+    }
+
+    /// The bound IPv4 endpoint, as `getsockname` reports it.
+    pub func local_endpoint(
+        self: Self,
+        scratch: SocketScratch,
+    ) -> Result<Ipv4Endpoint> {
+        socket_local_endpoint(self.raw, scratch)
+    }
+
+    pub func status(
+        self: Self,
+        scratch: SocketScratch,
+    ) -> Result<SocketStatus> {
+        socket_status(self.raw, scratch)
+    }
+
+    pub func set_flag(self: Self, option: SocketOption, value: Bool) -> Errno {
+        socket_set_flag(self.raw, option, value)
+    }
+
+    pub func get_flag(
+        self: Self,
+        scratch: SocketScratch,
+        option: SocketOption,
+    ) -> Result<Bool> {
+        socket_get_flag(self.raw, scratch, option)
+    }
+
+    pub func set_size(self: Self, option: SocketOption, bytes: u64) -> Errno {
+        socket_set_size(self.raw, option, bytes)
+    }
+
+    pub func get_size(
+        self: Self,
+        scratch: SocketScratch,
+        option: SocketOption,
+    ) -> Result<u64> {
+        socket_get_size(self.raw, scratch, option)
+    }
+
+    pub func close(self: Self) -> Errno {
+        Errno(raw::fd_close(self.raw))
+    }
+}
+
+/// One connected TCP socket, either accepted by a listener or opened by
+/// `connect`. The descriptor behaves like any other WASI stream descriptor,
+/// so reads and writes go through `package("wasi")`'s buffers and workspaces;
+/// the connection is owned until `close`.
+pub struct Connection(raw: u32);
+
+impl Connection {
+    /// Opens a TCP socket and connects it to `address`:`port`. On failure the
+    /// descriptor is closed again and no connection is returned.
+    pub func connect(
+        scratch: SocketScratch,
+        address: Ipv4,
+        port: u16,
+    ) -> Result<Self> {
+        scratch.fd.* = 0;
+        local error = Errno(
+            raw::sock_open(
+                AddressFamily::Inet4,
+                SocketType::Stream,
+                SocketProtocol::TCP,
+                scratch.fd,
+            ),
+        );
+        if (error != Errno::SUCCESS) {
+            return Result::fail(error, Self(0));
+        }
+        raw::write_ipv4(scratch.address, address, port);
+        local error = Errno(raw::sock_connect(scratch.fd.*, scratch.address));
+        if (error != Errno::SUCCESS) {
+            _ = raw::fd_close(scratch.fd.*);
+            return Result::fail(error, Self(0));
+        }
+        Result::ok(Self(scratch.fd.*))
+    }
+
+    pub func read(
+        self: Self,
+        scratch: IoScratch,
+        buffer: M::*[u8],
+    ) -> Result<M::&[u8]> {
+        Fd::from_raw_unchecked(self.raw).read(scratch, buffer)
+    }
+
+    pub func write(
+        self: Self,
+        scratch: IoScratch,
+        bytes: M::&[u8],
+    ) -> Result<u32> {
+        Fd::from_raw_unchecked(self.raw).write(scratch, bytes)
+    }
+
+    /// Writes every byte or returns the error; see `Fd::write_all` for the
+    /// partial-write and AGAIN policy.
+    pub func write_all(
+        self: Self,
+        scratch: IoScratch,
+        bytes: M::&[u8],
+    ) -> Errno {
+        Fd::from_raw_unchecked(self.raw).write_all(scratch, bytes)
+    }
+
+    /// The local IPv4 endpoint, as `getsockname` reports it.
+    pub func local_endpoint(
+        self: Self,
+        scratch: SocketScratch,
+    ) -> Result<Ipv4Endpoint> {
+        socket_local_endpoint(self.raw, scratch)
+    }
+
+    /// The remote IPv4 endpoint, as `getpeername` reports it.
+    pub func peer_endpoint(
+        self: Self,
+        scratch: SocketScratch,
+    ) -> Result<Ipv4Endpoint> {
+        socket_peer_endpoint(self.raw, scratch)
+    }
+
+    pub func status(
+        self: Self,
+        scratch: SocketScratch,
+    ) -> Result<SocketStatus> {
+        socket_status(self.raw, scratch)
+    }
+
+    pub func set_flag(self: Self, option: SocketOption, value: Bool) -> Errno {
+        socket_set_flag(self.raw, option, value)
+    }
+
+    pub func get_flag(
+        self: Self,
+        scratch: SocketScratch,
+        option: SocketOption,
+    ) -> Result<Bool> {
+        socket_get_flag(self.raw, scratch, option)
+    }
+
+    pub func set_size(self: Self, option: SocketOption, bytes: u64) -> Errno {
+        socket_set_size(self.raw, option, bytes)
+    }
+
+    pub func get_size(
+        self: Self,
+        scratch: SocketScratch,
+        option: SocketOption,
+    ) -> Result<u64> {
+        socket_get_size(self.raw, scratch, option)
+    }
+
+    pub func close(self: Self) -> Errno {
+        Errno(raw::fd_close(self.raw))
+    }
+}
+
+// The calls below are shared by listeners and connections; the wrappers above
+// only name the descriptor each one operates on.
+
+func socket_status(fd: u32, scratch: SocketScratch) -> Result<SocketStatus> {
+    scratch.status.* = 0;
+    local error = Errno(raw::sock_status(fd, scratch.status));
+    if (error != Errno::SUCCESS) {
+        return Result::fail(error, SocketStatus::Failed);
+    }
+    local code = scratch.status.*;
+    if (code == SocketStatus::Opening.value) {
+        return Result::ok(SocketStatus::Opening);
+    }
+    if (code == SocketStatus::Opened.value) {
+        return Result::ok(SocketStatus::Opened);
+    }
+    if (code == SocketStatus::Closed.value) {
+        return Result::ok(SocketStatus::Closed);
+    }
+    if (code == SocketStatus::Failed.value) {
+        return Result::ok(SocketStatus::Failed);
+    }
+    // The host reports one of the four states above. Anything else is a
+    // broken ABI answer rather than a new state to expose.
+    Result::fail(Errno::IO, SocketStatus::Failed)
+}
+
+func socket_local_endpoint(
+    fd: u32,
+    scratch: SocketScratch,
+) -> Result<Ipv4Endpoint> {
+    endpoint(scratch, Errno(raw::sock_addr_local(fd, scratch.address)))
+}
+
+func socket_peer_endpoint(
+    fd: u32,
+    scratch: SocketScratch,
+) -> Result<Ipv4Endpoint> {
+    endpoint(scratch, Errno(raw::sock_addr_peer(fd, scratch.address)))
+}
+
+func endpoint(scratch: SocketScratch, error: Errno) -> Result<Ipv4Endpoint> {
+    if (error != Errno::SUCCESS) {
+        return Result::fail(error, Ipv4Endpoint(Ipv4::UNSPECIFIED, 0));
+    }
+    if (!raw::is_ipv4(scratch.address)) {
+        return Result::fail(
+            Errno::AFNOSUPPORT,
+            Ipv4Endpoint(Ipv4::UNSPECIFIED, 0),
+        );
+    }
+    Result::ok(raw::read_ipv4(scratch.address))
+}
+
+func socket_set_flag(fd: u32, option: SocketOption, value: Bool) -> Errno {
+    Errno(raw::sock_set_opt_flag(fd, option, value))
+}
+
+func socket_get_flag(
+    fd: u32,
+    scratch: SocketScratch,
+    option: SocketOption,
+) -> Result<Bool> {
+    scratch.flag.* = 0;
+    local error = Errno(raw::sock_get_opt_flag(fd, option, scratch.flag));
+    if (error != Errno::SUCCESS) {
+        return Result::fail(error, False);
+    }
+    Result::ok(scratch.flag.* != 0)
+}
+
+func socket_set_size(fd: u32, option: SocketOption, bytes: u64) -> Errno {
+    Errno(raw::sock_set_opt_size(fd, option, bytes))
+}
+
+func socket_get_size(
+    fd: u32,
+    scratch: SocketScratch,
+    option: SocketOption,
+) -> Result<u64> {
+    scratch.size.* = 0;
+    local error = Errno(raw::sock_get_opt_size(fd, option, scratch.size));
+    if (error != Errno::SUCCESS) {
+        return Result::fail(error, 0);
+    }
+    Result::ok(scratch.size.*)
+}

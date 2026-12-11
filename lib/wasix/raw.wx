@@ -1,0 +1,85 @@
+// Unchecked WASIX socket ABI. Callers establish descriptor validity, buffer
+// capacities and lifetimes; typed wrappers live in the parent module.
+use super::{
+    AddressFamily, Ipv4, Ipv4Endpoint, M, SocketOption, SocketProtocol,
+    SocketType,
+};
+
+/// `__wasi_addr_port_t` is a one-byte tag followed by a two-byte-aligned
+/// union, so the address itself starts at byte 2 and the whole struct is 110
+/// bytes. IPv4 keeps its port at bytes 2-3 (little-endian) and its four
+/// octets from byte 4. The host reads only the fields the tag selects, but the
+/// call still points at the whole struct, so callers own all 110 bytes.
+pub const ADDR_BYTES: u32 = 110;
+
+const TAG_AT: u32 = 0;
+const PORT_AT: u32 = 2;
+const IPV4_AT: u32 = 4;
+
+/// Writes `address`:`port` into a zeroed `ADDR_BYTES` buffer.
+pub func write_ipv4(buffer: M::*[u8; 110], address: Ipv4, port: u16) {
+    loop (i: u32 = 0) {
+        if (i == ADDR_BYTES) { break };
+        buffer[i] = 0;
+        continue i + 1;
+    }
+    buffer[TAG_AT] = AddressFamily::Inet4.value;
+    buffer[PORT_AT] = intrinsics::transmute::<Into = u8>(port & 255);
+    buffer[PORT_AT + 1] = intrinsics::transmute::<Into = u8>(port >> 8);
+    buffer[IPV4_AT] = address.n0;
+    buffer[IPV4_AT + 1] = address.n1;
+    buffer[IPV4_AT + 2] = address.n2;
+    buffer[IPV4_AT + 3] = address.n3;
+}
+
+/// Reads the IPv4 endpoint a host call wrote into `buffer`. The caller checks
+/// the tag first; this reads the IPv4 fields of the union unconditionally.
+pub func read_ipv4(buffer: M::*[u8; 110]) -> Ipv4Endpoint {
+    local port =
+        (buffer[PORT_AT].extend_u32()
+            | (buffer[PORT_AT + 1].extend_u32() << 8)).wrap_u16();
+    Ipv4Endpoint(
+        Ipv4(
+            buffer[IPV4_AT],
+            buffer[IPV4_AT + 1],
+            buffer[IPV4_AT + 2],
+            buffer[IPV4_AT + 3],
+        ),
+        port,
+    )
+}
+
+/// Whether the host wrote the IPv4 tag into `buffer`.
+pub func is_ipv4(buffer: M::*[u8; 110]) -> Bool {
+    buffer[TAG_AT] == AddressFamily::Inet4.value
+}
+
+import "wasix_32v1" as sys {
+    use super::{AddressFamily, M, SocketOption, SocketProtocol, SocketType};
+
+    func sock_open(
+        family: AddressFamily,
+        ty: SocketType,
+        protocol: SocketProtocol,
+        fd: M::*u32,
+    ) -> u16;
+    func sock_bind(fd: u32, address: M::*[u8; 110]) -> u16;
+    func sock_listen(fd: u32, backlog: u32) -> u16;
+    func sock_accept_v2(
+        fd: u32,
+        flags: u16,
+        accepted: M::*u32,
+        peer: M::*[u8; 110],
+    ) -> u16;
+    func sock_connect(fd: u32, address: M::*[u8; 110]) -> u16;
+    func sock_status(fd: u32, status: M::*u8) -> u16;
+    func sock_addr_local(fd: u32, address: M::*[u8; 110]) -> u16;
+    func sock_addr_peer(fd: u32, address: M::*[u8; 110]) -> u16;
+    func sock_set_opt_flag(fd: u32, option: SocketOption, flag: Bool) -> u16;
+    func sock_get_opt_flag(fd: u32, option: SocketOption, flag: M::*u8) -> u16;
+    func sock_set_opt_size(fd: u32, option: SocketOption, size: u64) -> u16;
+    func sock_get_opt_size(fd: u32, option: SocketOption, size: M::*u64) -> u16;
+    func fd_close(fd: u32) -> u16;
+}
+
+pub use sys::*;

@@ -1,0 +1,83 @@
+// A WX HTTP server on WASIX, the runtime Wasmer Edge uses in "proxy" mode.
+//
+// The edge gateway forwards requests to a port the server listens on, so this
+// program opens a TCP socket with `package("wasix")`, accepts connections in a
+// loop, and answers each one over the ordinary WASI stream calls. `wasmer.toml`
+// needs only `abi = "wasi"`: the socket imports are part of the runtime, not of
+// the WX compiler.
+use package("alloc")::BumpAllocator;
+use package("wasi")::<M = heap> as wasi;
+use package("wasi")::<M = heap>::IoScratch;
+use package("wasix")::<M = heap>::{Ipv4, SocketScratch, TcpListener};
+
+#[memory_limits{ min_pages: 2 }]
+memory heap: u32;
+
+// The gateway connects to the port named by PORT; Edge's proxy uses 80.
+const DEFAULT_PORT: u16 = 80;
+
+const RESPONSE: heap::&[u8] = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 30\r\nConnection: close\r\n\r\nHello from WX on Wasmer Edge!\n";
+
+/// A decimal port, or `fallback` when the value is empty, not a number, or out
+/// of range. WX has no payload-carrying optional, so the caller states the
+/// policy for a missing or malformed variable.
+func decimal(value: heap::&[u8], fallback: u16) -> u16 {
+    if (value.len() == 0 || value.len() > 5) { return fallback };
+    local mut total: u32 = 0;
+    loop (i: u32 = 0) {
+        if (i == value.len()) { break };
+        local byte = value[i];
+        if (!byte.is_ascii_digit()) { return fallback };
+        total = total * 10 + intrinsics::transmute::<Into = u32>(byte - '0');
+        continue i + 1;
+    }
+    if (total == 0 || total > 65535) { return fallback };
+    total.wrap_u16()
+}
+
+func main() {
+    local arena = BumpAllocator::<Mem = heap>::bootstrap(heap);
+    local io = IoScratch::new_in(arena);
+
+    // The environment block is read once, before the accept loop: its storage
+    // is sized by the host's sizes query and never grows afterwards.
+    local environment = wasi::EnvironScratch::new_in(arena);
+    local sizes = environment.sizes();
+    if (sizes.error() != wasi::Errno::SUCCESS) { wasi::exit(1) };
+    local counts = sizes.unwrap();
+    local pointers = arena.allocate_slice_uninit::<T = u32>(counts.count);
+    local text = arena.allocate_slice_uninit::<T = u8>(counts.text_bytes);
+    local views = arena.allocate_slice_uninit::<T = heap::&[u8]>(counts.count);
+    local variables = environment.read(pointers, text, views);
+    if (variables.error() != wasi::Errno::SUCCESS) { wasi::exit(2) };
+    local port = decimal(wasi::find(variables.unwrap(), "PORT"), DEFAULT_PORT);
+
+    local bound = TcpListener::bind(
+        SocketScratch::new_in(arena),
+        Ipv4::UNSPECIFIED,
+        port,
+        128,
+    );
+    if (bound.error() != wasi::Errno::SUCCESS) { wasi::exit(3) };
+    local listener = bound.unwrap();
+    // One scratch workspace serves every accepted connection: the loop handles
+    // one request at a time, so no two calls borrow it concurrently.
+    local accepting = SocketScratch::new_in(arena);
+    local request = arena.allocate_slice_uninit::<T = u8>(8192);
+
+    loop {
+        local accepted = listener.accept(accepting);
+        if (accepted.error() != wasi::Errno::SUCCESS) { continue };
+        local connection = accepted.unwrap();
+        // One read consumes the request head; this response does not depend on
+        // it. The connection closes after the write, which also ends the body.
+        _ = connection.read(io, request);
+        connection.write_all(io, RESPONSE).or_exit();
+        _ = connection.close();
+    }
+}
+
+export {
+    main as "_start",
+    heap as "memory",
+}
