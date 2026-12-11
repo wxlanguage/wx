@@ -1,11 +1,14 @@
 //! Exhaustiveness and unreachable arms: a match's patterns, lowered for the
 //! usefulness pass (`tir::usefulness`), and what it finds, reported.
 //!
-//! A constant compares as its value when it is one number, else it is
-//! opaque: it is compared by its type's `Eq`, covers nothing but itself, and
-//! a match naming it still needs `_`. Each opaque constant of a match is given
-//! an identity (`OpaqueKey`), so that the same one written twice is found
-//! unreachable. An enum whose variants have no value is unlisted. A constant's
+//! A constant with a value is the pattern its value is written as: an
+//! integer or an enum its number, a struct or a tuple its constructor over
+//! its fields' values (`Errno::BADF` is `Errno(8)`), since a constant pattern
+//! needs `Eq`, which compares exactly that. One with no value here (a trait's
+//! constant over an abstract type) is opaque: it covers nothing but itself,
+//! and a match naming it still needs `_`. Each opaque constant of a match is
+//! given an identity (`OpaqueKey`), so that the same one written twice is
+//! found unreachable. An enum whose variants have no value is unlisted. A constant's
 //! body is built before any value exists, so its matches are decided once they
 //! do (`ExprObligation::Match`).
 
@@ -15,7 +18,7 @@ use super::{BodyContext, Integer};
 use crate::diagnostics::DiagnosticCode;
 use crate::tir::body::{ExprIdx, ExprKind, PatIdx, PatternKind, PatternRange};
 use crate::tir::decls::{ConstIdx, EnumIdx, FieldOwner};
-use crate::tir::eval::ConstScalar;
+use crate::tir::eval::{ConstScalar, value_bits};
 use crate::tir::signatures::Semantics;
 use crate::tir::types::{GenericArgs, Type, TypeIndex};
 use crate::tir::usefulness::{
@@ -26,9 +29,8 @@ use crate::tir::usefulness::{
 const SHOWN_WITNESSES: usize = 3;
 
 /// An opaque constant as its pattern names it: the constant and its type
-/// arguments (`[Self]` for a trait's declaration). What makes two of a match
-/// the same test is `same`'s to decide. The usefulness pass sees only its
-/// position in the match's table (`Ctor::Opaque`).
+/// arguments (`[Self]` for a trait's declaration). The usefulness pass sees
+/// only its position in the match's table (`Ctor::Opaque`).
 #[derive(Clone, Copy)]
 struct OpaqueKey {
 	constant: ConstIdx,
@@ -36,31 +38,13 @@ struct OpaqueKey {
 }
 
 impl OpaqueKey {
-	/// Whether two are one test. Two with values are when their values are,
-	/// whatever they are named: `eq` is called with the same arguments.
-	/// Otherwise they are when they are the same constant of the same
-	/// arguments, which has one value even where it is not known; arguments
-	/// are compared by their types, since each pattern holds its own list. A
-	/// constant either has a value or not, so a pair of one with a value and
-	/// one without is two constants, and not the same.
+	/// Whether two are one test: the same constant of the same arguments,
+	/// which has one value even where it is not known. Arguments are compared
+	/// by their types, since each pattern holds its own list.
 	fn same(self, other: OpaqueKey, sema: &Semantics) -> bool {
-		match (self.value(sema), other.value(sema)) {
-			(Some(a), Some(b)) => a == b,
-			_ => {
-				let args = &sema.generic_args;
-				self.constant == other.constant
-					&& args.types(self.type_args) == args.types(other.type_args)
-			}
-		}
-	}
-
-	/// Its value, from the solver's memo, when it has no arguments and has
-	/// been evaluated.
-	fn value(self, sema: &Semantics) -> Option<&[ConstScalar]> {
-		match self.type_args.is_empty() {
-			true => sema.evaluated_value(self.constant),
-			false => None,
-		}
+		let args = &sema.generic_args;
+		self.constant == other.constant
+			&& args.types(self.type_args) == args.types(other.type_args)
 	}
 }
 
@@ -242,12 +226,8 @@ impl BodyContext<'_> {
 			PatternKind::Constant {
 				constant,
 				type_args,
-			} => match self.pattern_constant_value(constant, type_args, ty) {
-				Some(bits) if ty == TypeIndex::CHAR => {
-					let code = pats.arena.ctor(Ctor::Value(bits), &[]);
-					pats.arena.ctor(Ctor::Single, &[code])
-				}
-				Some(bits) => pats.arena.ctor(Ctor::Value(bits), &[]),
+			} => match self.constant_pattern(constant, type_args, ty, pats) {
+				Some(pattern) => pattern,
 				None => self.opaque_pattern(constant, type_args, pats),
 			},
 			PatternKind::AbstractConstant {
@@ -286,11 +266,6 @@ impl BodyContext<'_> {
 		type_args: GenericArgs,
 		pats: &mut MatchPatterns,
 	) -> PatId {
-		// Evaluated first, so that `same` can read its value; one that has
-		// none is compared as the constant it is.
-		if type_args.is_empty() {
-			let _ = self.sema.const_value(self.strings, constant);
-		}
 		let key = OpaqueKey {
 			constant,
 			type_args,
@@ -307,26 +282,56 @@ impl BodyContext<'_> {
 		pats.arena.ctor(Ctor::Opaque(at as u32), &[])
 	}
 
-	/// The value a constant of type `ty` compares as, when this body can
-	/// evaluate it and it is one of the values `ty`'s set lists or counts.
-	fn pattern_constant_value(
+	/// The pattern a constant of type `ty` is, written as its value, when
+	/// this body can evaluate it; `None` when it has no value here.
+	fn constant_pattern(
 		&mut self,
 		constant: ConstIdx,
 		type_args: GenericArgs,
 		ty: TypeIndex,
-	) -> Option<u64> {
+		pats: &mut MatchPatterns,
+	) -> Option<PatId> {
 		if !type_args.is_empty() {
 			return None;
 		}
-		let bits = self.pattern_bits(constant)?;
-		match Integer::from_type(ty) {
-			Some(integer) => Some(bits & integer.mask()),
+		let value =
+			self.sema.const_value(self.strings, constant).ok()?.to_vec();
+		let mut rest = &value[..];
+		let pattern = self.value_pattern(ty, &mut rest, &mut pats.arena)?;
+		debug_assert!(rest.is_empty(), "a value has one number per scalar");
+		Some(pattern)
+	}
+
+	/// The pattern of the part of a value of type `ty` at the front of
+	/// `value`, which is advanced past it: an integer or an enum is its
+	/// number, a struct or a tuple its constructor over its fields', in the
+	/// order the value holds them. `None` for a part no pattern names (a
+	/// pattern's type is `Eq`, so its parts are these).
+	fn value_pattern(
+		&mut self,
+		ty: TypeIndex,
+		value: &mut &[ConstScalar],
+		arena: &mut Patterns,
+	) -> Option<PatId> {
+		let mask = match Integer::from_type(ty) {
+			Some(integer) => integer.mask(),
 			None => match *self.sema.types.resolve(ty) {
-				Type::Enum { .. } => Some(bits),
-				_ if ty == TypeIndex::CHAR => Some(bits),
-				_ => None,
+				Type::Enum { .. } => u64::MAX,
+				Type::Tuple { .. } | Type::Struct { .. } => {
+					let fields = self.fields(ty);
+					let fields = fields
+						.into_iter()
+						.map(|field| self.value_pattern(field, value, arena))
+						.collect::<Option<Vec<_>>>()?;
+					return Some(arena.ctor(Ctor::Single, &fields));
+				}
+				_ => return None,
 			},
-		}
+		};
+		let (number, rest) = value.split_first()?;
+		*value = rest;
+		let bits = value_bits(std::slice::from_ref(number))?;
+		Some(arena.ctor(Ctor::Value(bits & mask), &[]))
 	}
 
 	/// A constant's value as a pattern compares with it; `None` when it has
@@ -393,7 +398,7 @@ impl BodyContext<'_> {
 			}
 			return bits.to_string();
 		}
-		if let Type::Enum { enum_index } = *self.sema.types.resolve(ty) {
+		if let Type::Enum { enum_index, .. } = *self.sema.types.resolve(ty) {
 			let decl = &self.sema.decls.enums[usize::from(enum_index)];
 			let (enum_name, variants) = (
 				self.sema.decls.item(decl.loc).name.inner,
@@ -427,7 +432,7 @@ impl Shapes for BodyContext<'_> {
 		}
 		match *self.sema.types.resolve(ty) {
 			Type::Tuple { .. } | Type::Struct { .. } => CtorSet::Single,
-			Type::Enum { enum_index } => {
+			Type::Enum { enum_index, .. } => {
 				match self.variant_values(enum_index) {
 					Some(values) => CtorSet::Listed(values),
 					None => CtorSet::Unlisted,
@@ -446,7 +451,7 @@ impl Shapes for BodyContext<'_> {
 			} => {
 				let type_args = self.sema.types.list(type_args).to_vec();
 				let count = self.sema.structs[usize::from(struct_index)]
-					.field_types
+					.field_types()
 					.len();
 				(0..count)
 					.map(|field| {

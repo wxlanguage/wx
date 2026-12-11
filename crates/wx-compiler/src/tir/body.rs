@@ -20,16 +20,19 @@
 //! and resolved: the mode it was written in is gone, and destructuring has
 //! one child per element or field of its type, in declaration order.
 
+use rustc_hash::FxHashSet;
 use string_interner::symbol::SymbolU32;
 
 use super::decls::{
 	ConstIdx, FieldIdx, FieldOwner, FunctionIdx, GlobalIdx, ImportIdx,
 	MemoryIdx, StructIdx,
 };
+use super::intrinsics::Intrinsic;
 use super::numbers::DecimalFloat;
 use super::obligations::TypeObligation;
 use super::signatures::Semantics;
-use super::types::{GenericArgs, TypeIndex};
+use super::typecheck::InferenceTable;
+use super::types::{GenericArgs, TypeIndex, TypeInterner};
 use crate::ast::{
 	self, AST, BinaryOp, ExprId, Expression, Ownership, Spanned, UnaryOp,
 };
@@ -51,7 +54,7 @@ index_newtype!(PatIdx);
 impl ScopeIdx {
 	/// Every body's outermost scope: a function's parameters are declared in
 	/// it, and `return` leaves it.
-	pub(super) const ROOT: ScopeIdx = ScopeIdx(0);
+	pub(super) const ROOT: ScopeIdx = ScopeIdx::new(0);
 }
 
 /// The definition a body belongs to.
@@ -72,9 +75,8 @@ pub(super) enum FunctionImplementation {
 	/// Its checked block, in `Semantics::bodies`.
 	Defined(BodyIdx),
 	Imported(ImportIdx),
-	/// A package function parameter: whoever instantiates its package
-	/// supplies it (for core, the compiler, when lowering).
-	Parameter,
+	/// Implemented by the compiler: a core `#[intrinsic]`.
+	Intrinsic(Intrinsic),
 	Declaration,
 }
 
@@ -82,7 +84,7 @@ impl FunctionImplementation {
 	pub(super) fn body(self) -> Option<BodyIdx> {
 		match self {
 			Self::Defined(body) => Some(body),
-			Self::Imported(_) | Self::Parameter | Self::Declaration => None,
+			Self::Imported(_) | Self::Intrinsic(_) | Self::Declaration => None,
 		}
 	}
 }
@@ -290,6 +292,11 @@ pub enum ExprKind {
 	AbstractConst {
 		constant: ConstIdx,
 		type_args: GenericArgs,
+	},
+	/// A constant parameter's value: `param` is its `Type::GenericParam`, which
+	/// an instance's arguments replace with the constant they give.
+	ConstParam {
+		param: TypeIndex,
 	},
 	/// An enum variant written without a value: the value of the variant
 	/// before it, plus one, in the enum's repr.
@@ -733,6 +740,10 @@ pub struct Body {
 	/// The string and array literals, in arena order (an inner one before the one
 	/// holding it): the static data lowering evaluates.
 	statics: Vec<ExprIdx>,
+	/// This body's settled inference variables. Its types are stored as
+	/// checked, `InferVar`s included: every reader resolves them here
+	/// (`resolve_ty`, `TypeFormatter::with_infer`).
+	infer: InferenceTable,
 }
 
 impl Body {
@@ -845,13 +856,13 @@ impl Body {
 	/// in the body.
 	pub fn locals_at(&self, offset: TextOffset) -> Vec<LocalIdx> {
 		let mut found: Vec<LocalIdx> = Vec::new();
+		let mut seen = FxHashSet::default();
 		for (scope, locals) in self.scopes_from(offset) {
 			for local in locals {
 				let name = self.local(local).name.inner;
-				if !found
-					.iter()
-					.any(|&kept| self.local(kept).name.inner == name)
-				{
+				// Lookup order chooses the binding; the set only records
+				// names already chosen, without rescanning the output.
+				if seen.insert(name) {
 					found.push(local);
 				}
 			}
@@ -1220,6 +1231,35 @@ impl Body {
 	pub(super) fn set_ty(&mut self, expr: ExprIdx, ty: TypeIndex) {
 		self.types[usize::from(expr)] = ty;
 	}
+
+	pub(super) fn set_infer(&mut self, infer: InferenceTable) {
+		self.infer = infer;
+	}
+
+	/// The settled inference variable table for this body.
+	pub fn infer(&self) -> &InferenceTable {
+		&self.infer
+	}
+
+	/// Resolves any `Type::InferVar`s in `ty` using this body's inference
+	/// table, interning substituted compound types into `types` on demand.
+	pub fn resolve_ty(
+		&self,
+		types: &mut TypeInterner,
+		ty: TypeIndex,
+	) -> TypeIndex {
+		let resolved = self.infer.resolve_readonly(types, ty);
+		types.collapse_error(resolved)
+	}
+
+	/// Resolves a top-level `Type::InferVar` in `ty` without mutating `types`.
+	pub fn shallow_resolve_ty(
+		&self,
+		types: &TypeInterner,
+		ty: TypeIndex,
+	) -> TypeIndex {
+		self.infer.shallow_resolve_readonly(types, ty)
+	}
 }
 
 #[cfg(test)]
@@ -1230,7 +1270,7 @@ mod tests {
 	use crate::diagnostics::{DiagnosticCode, SourceSpan};
 	use crate::symbols::{Keyword, StringInterner};
 	use crate::testing::DiagnosticView;
-	use crate::tir::decls::{FunctionIdx, Scope};
+	use crate::tir::decls::FunctionIdx;
 	use crate::tir::resolutions::{Reference, Site};
 	use crate::tir::signatures::Semantics;
 	use crate::tir::signatures::tests::source_graph;
@@ -1278,10 +1318,12 @@ mod tests {
 			mut strings: StringInterner,
 		) -> Self {
 			let sema = crate::tir::check(&graph, &mut strings);
-			let file = sema
-				.decls
-				.namespaces
-				.file_id(Scope::Package(sema.decls.root_package).into());
+			let file = sema.decls.namespaces.file_id(
+				sema.decls
+					.namespaces
+					.package_scope(sema.decls.root_package)
+					.into(),
+			);
 			Self {
 				source,
 				file,
@@ -1422,6 +1464,39 @@ mod tests {
 		assert!(checked > 20, "only {checked} uses checked");
 	}
 
+	#[test]
+	fn many_visible_locals_keep_lookup_order_and_the_nearest_binding() {
+		let mut source = String::from("func f() {\n");
+		for index in 0..128 {
+			source.push_str(&format!("local v{index}: u32 = 1;\n"));
+		}
+		source.push_str("local v64: u32 = 2;\n// cursor\n}\n");
+		let case = Case::new(&source);
+		DiagnosticView::new(
+			"checking",
+			case.sema.diagnostics(),
+			&case.graph.files,
+		)
+		.assert_none();
+		let body = case.body("f");
+		let offset = TextOffset::from(source.find("// cursor").unwrap() as u32);
+		let expected: Vec<_> = (0..129)
+			.rev()
+			.filter(|&index| index != 64)
+			.map(LocalIdx::new)
+			.collect();
+		for _ in 0..3 {
+			let found = body.locals_at(offset);
+			assert_eq!(found, expected);
+			for local in found {
+				assert_eq!(
+					body.local_named_at(offset, body.local(local).name.inner),
+					Some(local),
+				);
+			}
+		}
+	}
+
 	/// What `operand_with_span` finds in `function` at `object`, which
 	/// starts the one occurrence of `written` in the source, and its type.
 	fn operand(
@@ -1445,7 +1520,7 @@ mod tests {
 			.iter()
 			.enumerate()
 			.filter(|&(_, &at)| at == span)
-			.map(|(index, _)| ExprId(index as u32))
+			.map(|(index, _)| ExprId::new(index as u32))
 			.next_back()
 			.unwrap_or_else(|| panic!("no expression `{object}`"));
 		let body = case.body(function);
@@ -1545,7 +1620,7 @@ mod tests {
 		    struct Empty();
 		    impl Empty { pub func id(self: Self) -> Self { self } }
 		    struct Caller();
-		    impl Call for Caller {
+		    impl Caller: Call {
 		        type Args = ();
 		        type Result = f32;
 		        func call(self: Self, args: ()) -> f32 { 1.0 }
@@ -1607,7 +1682,7 @@ mod tests {
 				.spans
 				.iter()
 				.position(|&span| span == body.span(value))
-				.map(|index| ExprId(index as u32))
+				.map(|index| ExprId::new(index as u32))
 				.unwrap();
 			let Expression::Call { arguments, .. } = ast.expr(expr) else {
 				panic!("`{object}` is not written as a call");
@@ -2006,7 +2081,7 @@ mod tests {
 			case.sema.diagnostics(),
 			&case.graph.files,
 		)
-		.assert_codes(&[DiagnosticCode::IntegerLiteralOutOfRange]);
+		.assert_codes(&[DiagnosticCode::ConstantOutOfRange]);
 		assert_eq!(error_pattern_types(&case, "999"), ["u8"]);
 		let mut sema = case.sema;
 		assert!(crate::tir::lower(&mut sema, &case.strings).is_err());
@@ -2082,7 +2157,7 @@ mod tests {
 		.assert_codes(&[DiagnosticCode::RefutablePatternInLocal]);
 		assert_eq!(error_pattern_types(&case, "const N"), ["Bool"]);
 		let start = case.source.rfind("N =").unwrap() as u32;
-		let site = Site::Value(SourceSpan::new(
+		let site = Site::Name(SourceSpan::new(
 			case.file,
 			TextSpan::from(start..start + 1),
 		));

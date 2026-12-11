@@ -1,4 +1,4 @@
-//! Trait-impl conformance: whether `impl Tr for X` keeps the contract `Tr`
+//! Trait-impl conformance: whether `impl X: Tr` keeps the contract `Tr`
 //! states for `X`. It is one check per impl, run after the impl's other
 //! declaration checks once every signature exists (`check_declarations`), so everything an impl owes its trait is decided and
 //! reported in one place:
@@ -27,24 +27,28 @@
 //! parameters. Its own clauses are proved there, and its signature is
 //! compared there.
 
-use super::bounds::{
-	AssumptionEnvIdx, BoundClauses, BoundId, Clause, EqualityClause,
-	RepresentableClause, TraitClause,
+use super::clauses::{
+	AssumptionEnvIdx, Clause, EqualityClause, PublishedClauses, PublishedRuns,
+	RepresentableClause, RewriteScope, RewrittenClauses, SourceClauseId,
+	TraitClause,
 };
 use super::decls::{
-	AstNodeRef, BindingKey, ConstIdx, DeclKind, FunctionIdx, MemberIdx,
-	MemberKind, SignatureQuery, Tier, TraitIdx, TraitImplIdx,
+	AstNodeRef, ConstIdx, DeclKind, FieldIdx, FieldOwner, FunctionIdx,
+	MemberIdx, MemberKind, SignatureQuery, TraitIdx, TraitImplIdx,
 };
+use super::impls::ImplTarget;
 use super::members::TraitMemberSelection;
 use super::obligations::BoundRequirements;
 use super::resolutions::{Reference, Site};
+use super::satisfaction::bound_type_args;
 use super::signatures::{Semantics, SemanticsBuilder};
 use super::solver::{
-	ImplMember, NormalizationDepth, RewriteFlags, SolverError, Subjects,
-	UnsatisfiedClause,
+	Definition, ImplMember, NormalizationDepth, RewriteMode, SolverError,
+	Subjects, UnsatisfiedClause, Verdict,
 };
+use super::types::ImplArgs;
 use super::types::{
-	GenericEnvIdx, GenericEnvOwner, Substitution, Type, TypeIndex,
+	GenericFrameIdx, GenericFrameOwner, Substitution, Type, TypeIndex, TypeList,
 };
 use crate::ast::{self, Spanned, StringInterner};
 use crate::diagnostics::{DiagnosticCode, SourceSpan, TextSpan};
@@ -67,55 +71,86 @@ impl Semantics {
 		)
 	}
 
+	fn trait_member_substitution_args(
+		&self,
+		trait_args: TypeList,
+		target: TypeIndex,
+		own_params: &[TypeIndex],
+	) -> Box<[TypeIndex]> {
+		self.types
+			.list(trait_args)
+			.iter()
+			.copied()
+			.chain(std::iter::once(target))
+			.chain(own_params.iter().copied())
+			.collect()
+	}
+
 	/// The env a caller through the trait sees `function` in: the impl's
-	/// env around it, and what the clauses the declaration itself states
-	/// mean with `Self` as `target` and the declaration's parameters as the
-	/// function's, by position (`normalize_clauses`, as the function's own
-	/// `Self` entry is read). It exists for the check alone; its index is
-	/// new, so its cache entries alias no declaration's. A function whose
-	/// declaration states nothing is read in its impl's.
+	/// env around it, and the clauses the declaration itself states with
+	/// `Self` as `target` and the declaration's parameters as the
+	/// function's, by position, rewritten as a frame's own are when its env
+	/// is normalized. It exists for the check alone; its index is new, so its
+	/// cache entries alias no declaration's. A function whose declaration
+	/// states nothing is read in its impl's.
 	fn contract_env(
 		&mut self,
 		strings: &StringInterner,
 		declaration: FunctionIdx,
 		function: FunctionIdx,
+		trait_args: TypeList,
 		target: TypeIndex,
-	) -> Result<AssumptionEnvIdx, SolverError> {
-		let env = self.functions[usize::from(function)].type_params;
-		let impl_env = self.impl_env(function);
-		let declaration_env =
-			self.functions[usize::from(declaration)].type_params;
-		let requirements = self.own_requirements(declaration_env);
-		if requirements.is_empty() {
-			return Ok(impl_env);
+	) -> AssumptionEnvIdx {
+		let frame = self.functions[usize::from(function)].generic_params;
+		let impl_env = self.impl_env(strings, function);
+		let declaration_frame =
+			self.functions[usize::from(declaration)].generic_params;
+		let assumed = self.own_bounds(declaration_frame).assumed();
+		if assumed.is_empty() {
+			return impl_env;
 		}
-		let arguments: Box<[TypeIndex]> = std::iter::once(target)
-			.chain(self.own_params(env).iter().copied())
-			.collect();
+		let arguments = self.trait_member_substitution_args(
+			trait_args,
+			target,
+			self.own_params(frame),
+		);
 		let clauses =
-			self.instantiate_clauses(requirements, declaration_env, &arguments);
-		let (assumed, _) =
-			self.normalize_clauses(strings, impl_env, clauses)?;
-		let contract = self.assumption_envs.push(impl_env, None);
-		*self.assumption_envs.clauses_mut(contract) = assumed;
-		Ok(contract)
+			self.instantiate_clauses(assumed, declaration_frame, &arguments);
+		let own = clauses
+			.final_range()
+			.expect("instantiated clauses are final");
+		let rewriting_env =
+			self.assumption_envs.push_final(impl_env, None, own);
+		let scope = RewriteScope {
+			own_frame: self.own_frame(frame),
+			rewriting_env,
+			parent_env: impl_env,
+		};
+		let mut rewritten = RewrittenClauses::default();
+		self.rewrite_own_clauses(strings, scope, own, &mut rewritten);
+		self.lend_declared_bounds(strings, scope, own, &mut rewritten);
+		if !rewritten.changed {
+			return rewriting_env;
+		}
+		let run = self.clauses.push(&rewritten.assumed);
+		self.assumption_envs.push_final(impl_env, None, run)
 	}
 
-	/// `clauses`, written in `env`'s chain, with that chain's parameters
+	/// `clauses`, written in `frame`'s chain, with that chain's parameters
 	/// replaced by `arguments`: a new run, the written bounds they come from
 	/// kept.
-	fn instantiate_clauses(
+	pub(super) fn instantiate_clauses(
 		&mut self,
-		clauses: BoundClauses,
-		env: GenericEnvIdx,
+		clauses: PublishedClauses,
+		frame: GenericFrameIdx,
 		arguments: &[TypeIndex],
-	) -> BoundClauses {
+	) -> PublishedClauses {
 		let Some(range) = clauses.final_range() else {
 			unreachable!("every signature exists when declarations are checked")
 		};
 		let substitution = Substitution {
-			envs: &self.generic_envs,
-			env,
+			frames: &self.generic_frames,
+			frame,
 			args: arguments,
 		};
 		let instantiated: Vec<Clause> = self
@@ -127,6 +162,9 @@ impl Semantics {
 					subject: self
 						.types
 						.substitute(clause.subject, substitution),
+					trait_args: self
+						.types
+						.substitute_type_list(clause.trait_args, substitution),
 					..clause
 				}),
 				Clause::Equality(clause) => Clause::Equality(EqualityClause {
@@ -147,7 +185,7 @@ impl Semantics {
 				}
 			})
 			.collect();
-		BoundClauses::Final(self.clauses.push(&instantiated))
+		PublishedClauses::Final(self.clauses.push(&instantiated))
 	}
 
 	/// Proves the clauses `function`'s own env states in `contract`, where
@@ -163,68 +201,50 @@ impl Semantics {
 		(declaration, function): (FunctionIdx, FunctionIdx),
 		contract: AssumptionEnvIdx,
 	) -> Result<bool, SolverError> {
-		let env = self.functions[usize::from(function)].type_params;
-		let requirements = self.own_requirements(env);
+		let frame = self.functions[usize::from(function)].generic_params;
+		let requirements = self.own_bounds(frame).requirements();
 		if requirements.is_empty() {
 			return Ok(true);
 		}
-		// Only what the function assumes is compared: a clause about a type
-		// that is not abstract holds or not of its own, and is checked where
-		// it is written (`normalize_self_entry`). Each is read where the
-		// function is written, not under the contract's assumptions.
-		let impl_env = self.impl_env(function);
-		let (clauses, _) =
-			self.normalize_clauses(strings, impl_env, requirements)?;
+		// Only what the function assumes is compared, as its normalized env
+		// reads it: a clause about a type that is not abstract holds or not
+		// of its own, and normalizing its env proves it at its bound. Each is read
+		// where the function is written, not under the contract's
+		// assumptions.
+		let env = self.normalize_env(strings, frame);
+		let scope = RewriteScope {
+			own_frame: Some(frame),
+			rewriting_env: env,
+			parent_env: self.impl_env(strings, function),
+		};
+		let Some(own) = requirements.final_range() else {
+			unreachable!("every signature exists when declarations are checked")
+		};
+		let mut rewritten = RewrittenClauses::default();
+		self.rewrite_own_clauses(strings, scope, own, &mut rewritten);
+		let clauses =
+			PublishedClauses::Final(self.clauses.push(&rewritten.assumed));
 		let arguments: Box<[TypeIndex]> =
-			self.generic_envs.identity_args(env).into();
+			self.generic_frames.identity_args(frame).into();
 		let mut failures = Vec::new();
 		let holds = self.satisfies_clauses(
 			strings,
 			contract,
 			clauses,
 			Subjects::All,
-			(env, &arguments),
+			(frame, &arguments),
 			Some(&mut failures),
 			None,
 		)?;
 		if !holds {
-			// The written bound each failure came from.
-			let mut reported = Vec::new();
+			// The solver reports at most one failure per written bound.
 			for failure in failures {
-				let origin = match failure {
-					UnsatisfiedClause::Trait {
-						trait_index,
-						source,
-						..
-					} => self
-						.clauses
-						.traits(clauses.range())
-						.find(|clause| {
-							clause.trait_index == trait_index
-								&& clause.source == source
-						})
-						.map(|clause| clause.origin),
-					UnsatisfiedClause::Equality { source, .. } => self
-						.clauses
-						.equalities(clauses.range())
-						.find(|clause| clause.source == source)
-						.map(|clause| clause.origin),
-					UnsatisfiedClause::Representable { source, .. } => self
-						.clauses
-						.representable(clauses.range())
-						.find(|clause| clause.source == source)
-						.map(|clause| clause.origin),
-				}
-				.expect("a failure is one of the proved clauses");
-				if reported.contains(&origin) {
-					continue;
-				}
-				reported.push(origin);
 				self.report_stricter_bound(
 					strings,
+					env,
 					trait_index,
 					(declaration, function),
-					origin,
+					failure.origin(),
 					&failure,
 				);
 			}
@@ -236,33 +256,46 @@ impl Semantics {
 	/// the trait's or impl's around it, which a function without its own
 	/// parameters is read in.
 	/// The env of the impl `function` is written in.
-	fn impl_env(&self, function: FunctionIdx) -> AssumptionEnvIdx {
-		let env = self.functions[usize::from(function)].type_params;
-		let impl_frame = match self.generic_envs.owner(env) {
-			GenericEnvOwner::Function(_) => self
-				.generic_envs
-				.parent(env)
+	fn impl_env(
+		&mut self,
+		strings: &StringInterner,
+		function: FunctionIdx,
+	) -> AssumptionEnvIdx {
+		let frame = self.functions[usize::from(function)].generic_params;
+		let impl_frame = match self.generic_frames.owner(frame) {
+			GenericFrameOwner::Function(_) => self
+				.generic_frames
+				.parent(frame)
 				.expect("a function's own frame has its impl's around it"),
-			_ => env,
+			_ => frame,
 		};
-		self.assumption_envs.of_frame(impl_frame)
+		self.normalize_env(strings, impl_frame)
 	}
 
-	/// What `frame`'s function itself states: nothing when it has no frame
+	/// What `frame`'s function itself writes: nothing when it has no frame
 	/// of its own and `frame` is its impl's or its trait's.
-	fn own_requirements(&self, frame: GenericEnvIdx) -> BoundClauses {
-		match self.generic_envs.owner(frame) {
-			GenericEnvOwner::Function(_) => {
-				self.assumption_envs.requirements(frame)
+	fn own_bounds(&self, frame: GenericFrameIdx) -> PublishedRuns {
+		match self.generic_frames.owner(frame) {
+			GenericFrameOwner::Function(_) => {
+				self.assumption_envs.bounds(frame)
 			}
-			_ => BoundClauses::NONE,
+			_ => PublishedRuns::NONE,
 		}
 	}
 
-	fn own_params(&self, frame: GenericEnvIdx) -> &[TypeIndex] {
-		match self.generic_envs.owner(frame) {
-			GenericEnvOwner::Function(_) => {
-				self.generic_envs.param_types(frame)
+	/// `frame` when it is its function's own, not its impl's or trait's.
+	fn own_frame(&self, frame: GenericFrameIdx) -> Option<GenericFrameIdx> {
+		matches!(
+			self.generic_frames.owner(frame),
+			GenericFrameOwner::Function(_)
+		)
+		.then_some(frame)
+	}
+
+	fn own_params(&self, frame: GenericFrameIdx) -> &[TypeIndex] {
+		match self.generic_frames.owner(frame) {
+			GenericFrameOwner::Function(_) => {
+				self.generic_frames.param_types(frame)
 			}
 			_ => &[],
 		}
@@ -280,10 +313,11 @@ impl Semantics {
 	fn expected_found(
 		&self,
 		strings: &StringInterner,
+		env: AssumptionEnvIdx,
 		expected: TypeIndex,
 		found: TypeIndex,
 	) -> String {
-		let formatter = self.type_formatter(strings);
+		let formatter = self.type_formatter_in(strings, env);
 		format!(
 			"expected `{}`, found `{}`",
 			formatter.display_type(expected),
@@ -354,9 +388,10 @@ impl Semantics {
 	fn report_stricter_bound(
 		&mut self,
 		strings: &StringInterner,
+		env: AssumptionEnvIdx,
 		trait_index: TraitIdx,
 		(declaration, function): (FunctionIdx, FunctionIdx),
-		origin: BoundId,
+		origin: SourceClauseId,
 		failure: &UnsatisfiedClause,
 	) {
 		let read = match *failure {
@@ -365,7 +400,7 @@ impl Semantics {
 			} => Some(self.types.intern_const_ref(constant, &[subject])),
 			_ => None,
 		};
-		let formatter = self.type_formatter(strings);
+		let formatter = self.type_formatter_in(strings, env);
 		let requirement = match *failure {
 			UnsatisfiedClause::Trait {
 				subject,
@@ -404,9 +439,14 @@ impl Semantics {
 				"impl has stricter requirements than trait `{}`",
 				self.trait_name(strings, trait_index),
 			))
-			.with_label(self.bounds.span(origin).primary_label().with_message(
-				format!("impl has extra requirement `{requirement}`"),
-			))
+			.with_label(
+				self.source_clauses
+					.span(origin)
+					.primary_label()
+					.with_message(format!(
+						"impl has extra requirement `{requirement}`"
+					)),
+			)
 			.with_label(
 				self.decls
 					.declaration_span(expected_decl.loc)
@@ -444,6 +484,14 @@ impl Semantics {
 					.primary_label()
 					.with_message(format!("not a member of `{trait_name}`")),
 			);
+		let diagnostic = if Some(trait_index) == self.decls.intrinsics.eq {
+			diagnostic.with_note(
+				"`Eq` has no members: the compiler compares every field and \
+				 supplies `==`, so the impl is empty",
+			)
+		} else {
+			diagnostic
+		};
 		self.diagnostics.push(diagnostic);
 	}
 
@@ -534,6 +582,7 @@ impl Semantics {
 	fn report_type_mismatch(
 		&mut self,
 		strings: &StringInterner,
+		env: AssumptionEnvIdx,
 		asts: &[ast::AST],
 		head: Diagnostic<FileId>,
 		(expected_file, expected_written): (FileId, WrittenType),
@@ -564,6 +613,7 @@ impl Semantics {
 					.primary_label()
 					.with_message(self.expected_found(
 						strings,
+						env,
 						label_expected,
 						label_found,
 					)),
@@ -583,7 +633,7 @@ impl Semantics {
 				.join(" → ");
 			diagnostic = diagnostic.with_note(format!(
 				"they differ in {place}: {}",
-				self.expected_found(strings, inner_expected, inner_found),
+				self.expected_found(strings, env, inner_expected, inner_found),
 			));
 		}
 		self.diagnostics.push(diagnostic);
@@ -682,24 +732,52 @@ impl Semantics {
 						.last()
 						.expect("a path is never empty");
 					let site =
-						Site::Type(SourceSpan::new(file_id, last.ident.span));
-					let spells_its_arguments = self
-						.resolutions
-						.get(site)
-						.and_then(|reference| match reference {
-							Reference::Item { item, .. } => Some(item),
-							_ => None,
-						})
-						.is_some_and(|key| {
-							matches!(
-								key.symbol_kind(&self.decls),
-								DeclKind::Struct(_) | DeclKind::Function(_)
-							)
-						});
-					match ast.list(last.type_args).get(index) {
-						Some(&ast::TypeArgument::Type(argument))
-							if spells_its_arguments =>
-						{
+						Site::Name(SourceSpan::new(file_id, last.ident.span));
+					// Only a struct or a function spells its arguments where
+					// it is named, and only its own: `index` counts the
+					// frames around it too.
+					let own =
+						match self.resolutions.get(site).and_then(|reference| {
+							match reference {
+								Reference::Item { item, .. } => {
+									Some(item.symbol_kind(&self.decls))
+								}
+								_ => None,
+							}
+						}) {
+							Some(DeclKind::Struct(index)) => {
+								self.generic_frames.own_frame(
+									self.structs[usize::from(index)]
+										.generic_params,
+									GenericFrameOwner::Struct(index),
+								)
+							}
+							Some(DeclKind::Function(index)) => {
+								self.generic_frames.own_frame(
+									self.functions[usize::from(index)]
+										.generic_params,
+									GenericFrameOwner::Function(index),
+								)
+							}
+							_ => GenericFrameIdx::ROOT,
+						};
+					let written =
+						(own != GenericFrameIdx::ROOT)
+							.then(|| {
+								bound_type_args(
+									ast,
+									ast.segment_type_args(last),
+									self.generic_frames.params(own),
+								)
+							})
+							.flatten()
+							.zip(index.checked_sub(
+								self.generic_frames.parent_count(own),
+							))
+							.and_then(|(written, at)| written.get(at).copied())
+							.flatten();
+					match written {
+						Some(ast::GenericArgument::Type(argument)) => {
 							Some(argument)
 						}
 						_ => None,
@@ -818,19 +896,19 @@ impl Semantics {
 					vec![(TypePathStep::Element, a_of, b_of)]
 				}
 				(
-					&Type::TypeProjection {
-						trait_index: a_trait,
-						assoc_type_index: a,
-						base: a_base,
+					&Type::Alias {
+						alias: a,
+						args: a_args,
 					},
-					&Type::TypeProjection {
-						trait_index: b_trait,
-						assoc_type_index: b,
-						base: b_base,
+					&Type::Alias {
+						alias: b,
+						args: b_args,
 					},
-				) if a_trait == b_trait && a == b => {
-					vec![(TypePathStep::ProjectionBase, a_base, b_base)]
-				}
+				) if a == b => vec![(
+					TypePathStep::ProjectionBase,
+					types.list(a_args)[0],
+					types.list(b_args)[0],
+				)],
 				_ => Vec::new(),
 			};
 		let mut differing = parts.into_iter().filter(|(_, a, b)| a != b);
@@ -848,6 +926,7 @@ impl Semantics {
 	fn report_unfinished(
 		&mut self,
 		strings: &StringInterner,
+		env: AssumptionEnvIdx,
 		result: Result<(), SolverError>,
 		reference: SourceSpan,
 	) -> Result<(), SolverError> {
@@ -855,7 +934,7 @@ impl Semantics {
 			Ok(()) | Err(SolverError::Poisoned) => Ok(()),
 			Err(SolverError::Cycle(cycle)) => {
 				let diagnostic =
-					self.cycle_diagnostic(strings, &cycle, reference);
+					self.cycle_diagnostic(strings, env, &cycle, reference);
 				self.diagnostics.push(diagnostic);
 				Ok(())
 			}
@@ -942,35 +1021,57 @@ impl<'ast> SemanticsBuilder<'ast> {
 		let header = sema.trait_impls[usize::from(impl_index)]
 			.as_ref()
 			.expect("every signature exists when declarations are checked");
-		let (scope, target) = (header.type_params, header.target);
+		let (frame, header_trait_args) =
+			(header.generic_params, header.trait_args);
+		let written = header.target();
+		let target = Spanned {
+			inner: written.inner.in_own_frame(),
+			span: written.span,
+		};
 		let file_id = sema.decls.trait_impls[usize::from(impl_index)].file_id;
 		let at_target = SourceSpan::new(file_id, target.span);
-		let owner = GenericEnvOwner::Trait(trait_index);
+		let owner = GenericFrameOwner::Trait(trait_index);
 
 		self.check_members(
 			sema,
+			sema.assumption_envs.written(frame),
 			impl_index,
 			trait_index,
+			header_trait_args,
 			target.inner,
 			at_target,
 		)?;
+		if Some(trait_index) == sema.decls.intrinsics.eq {
+			self.check_structural_eq(sema, target.inner, frame, at_target)?;
+		}
 
 		// The supertraits are the clauses on the trait's `Self`; the target
 		// must satisfy them where the impl is written, with its parameters'
 		// bounds assumed.
-		let trait_env = sema.traits[usize::from(trait_index)].env;
-		let args = sema.generic_args.push([(target.inner, target.span)]);
+		let trait_frame = sema.traits[usize::from(trait_index)].generic_params;
+		let mut trait_args: Vec<TypeIndex> =
+			sema.types.list(header_trait_args).to_vec();
+		trait_args.push(target.inner);
+		let args = sema
+			.generic_args
+			.push(trait_args.into_iter().map(|ty| (ty, target.span)));
+		let normalized_env = sema.normalize_env(self.strings, frame);
 		let result = sema.check_bound_requirements(
 			self.strings,
-			sema.assumption_envs.of_frame(scope),
+			normalized_env,
 			BoundRequirements::Frame {
-				env: trait_env,
+				frame: trait_frame,
 				args,
 			},
 			at_target,
 			owner,
 		);
-		sema.report_unfinished(self.strings, result, at_target)?;
+		sema.report_unfinished(
+			self.strings,
+			normalized_env,
+			result,
+			at_target,
+		)?;
 
 		for member_index in
 			0..sema.decls.traits[usize::from(trait_index)].members.len()
@@ -982,20 +1083,32 @@ impl<'ast> SemanticsBuilder<'ast> {
 			else {
 				continue;
 			};
-			// The value's own judgement (`CheckAssocValue`) reports a value
-			// that has no meaning; one the impl omits with no default is
-			// reported missing above.
-			let value = match sema.assoc_value(
-				self.strings,
-				ImplMember {
-					impl_index,
-					declaration: declaration_index,
-				},
-				None,
-			) {
-				Ok(value) => value,
+			// `assoc_value` already checked the trait's bounds on this member:
+			// `Ok` means they hold, `Unsatisfied` means they failed and we
+			// report the diagnostic at the written value (or the impl target
+			// for an inherited default), and every other error was reported by
+			// its own owner.
+			let member = ImplMember {
+				impl_index,
+				declaration: declaration_index,
+			};
+			let value = match sema.assoc_value(self.strings, member, None) {
+				Ok(_) => continue,
 				Err(SolverError::Pending) => return Err(SolverError::Pending),
-				Err(_) => continue,
+				Err(_) => {
+					if *sema.solver.verdict(Definition::Member(member))
+						!= Verdict::Unsatisfied
+					{
+						continue;
+					}
+					match sema.impl_member_value(member) {
+						Ok(value) => value,
+						Err(SolverError::Pending) => {
+							return Err(SolverError::Pending);
+						}
+						Err(_) => continue,
+					}
+				}
 			};
 			// A written value is pointed at; an inherited default is written
 			// in the trait, so the impl's target stands for it.
@@ -1005,24 +1118,30 @@ impl<'ast> SemanticsBuilder<'ast> {
 						provider,
 					)) => {
 						let entry =
-							self.ast_entry(SignatureQuery::AssocType(provider));
+							self.ast_entry(SignatureQuery::Alias(provider));
 						let AstNodeRef::TraitImplAssocType { item, .. } =
 							entry.node
 						else {
 							unreachable!("a trait impl's associated type")
 						};
-						let ast::ImplItem::AssocType { ty, .. } =
-							self.ast(entry.file_id).impl_item(item)
+						let ast::Item::TypeAlias { name, body, .. } =
+							self.ast(entry.file_id).item(item)
 						else {
 							unreachable!("a trait impl's associated type")
 						};
-						self.type_site(entry.file_id, ty)
+						// One written without its type is reported where
+						// it is resolved; its name stands for it.
+						match body {
+							Some(ty) => self.type_site(entry.file_id, ty),
+							None => SourceSpan::new(entry.file_id, name.span),
+						}
 					}
 					_ => at_target,
 				};
+			let normalized_env = sema.normalize_env(self.strings, frame);
 			let result = sema.check_bound_requirements(
 				self.strings,
-				sema.assumption_envs.of_frame(scope),
+				normalized_env,
 				BoundRequirements::AssociatedType {
 					declaration: declaration_index,
 					trait_index,
@@ -1032,7 +1151,144 @@ impl<'ast> SemanticsBuilder<'ast> {
 				reference,
 				owner,
 			);
-			sema.report_unfinished(self.strings, result, reference)?;
+			sema.report_unfinished(
+				self.strings,
+				normalized_env,
+				result,
+				reference,
+			)?;
+		}
+		Ok(())
+	}
+
+	/// What an `Eq` impl owes beyond its trait, which has no members: the
+	/// compiler compares every field of the target, so each must be `Eq`
+	/// under the impl's bounds (that the impl is in the target's module is
+	/// checked with its locality); and it supplies the target's `PartialEq`,
+	/// so none may be written. A target without fields (an integer) owes
+	/// only the last.
+	fn check_structural_eq(
+		&mut self,
+		sema: &mut Semantics,
+		target: TypeIndex,
+		frame: GenericFrameIdx,
+		at_target: SourceSpan,
+	) -> Result<(), SolverError> {
+		if let Some(written) = ImplTarget::from_type(sema.types.resolve(target))
+			.and_then(|key| {
+				sema.impl_dispatch.trait_candidates(key).iter().find_map(
+					|&(trait_index, written)| {
+						(Some(trait_index) == sema.decls.intrinsics.partial_eq)
+							.then_some(written)
+					},
+				)
+			}) {
+			let file_id = sema.decls.trait_impls[usize::from(written)].file_id;
+			let span = sema.trait_impls[usize::from(written)]
+				.as_ref()
+				.expect("every signature exists when declarations are checked")
+				.target()
+				.span;
+			let ty = sema
+				.type_formatter_in(
+					self.strings,
+					sema.assumption_envs.written(frame),
+				)
+				.display_type(target);
+			let diagnostic = Diagnostic::error()
+				.with_code(DiagnosticCode::DuplicateTraitImpl.code())
+				.with_message(format!(
+					"`{ty}` is `Eq`, so its `PartialEq` is the compiler's"
+				))
+				.with_label(
+					SourceSpan::new(file_id, span)
+						.primary_label()
+						.with_message("remove this impl"),
+				)
+				.with_label(
+					at_target
+						.secondary_label()
+						.with_message("`Eq` is implemented here"),
+				)
+				.with_note(
+					"the compiler supplies `==` for an `Eq` type, comparing \
+					 every field, so the type has one `==`",
+				);
+			sema.diagnostics.push(diagnostic);
+		}
+		let Type::Struct {
+			struct_index,
+			type_args,
+		} = *sema.types.resolve(target)
+		else {
+			return Ok(());
+		};
+		let fields = sema.structs[usize::from(struct_index)].field_types();
+		let args = ImplArgs::from(sema.types.list(type_args));
+		// Read one field at a time: instantiating may store more lists.
+		let field_types: Vec<TypeIndex> = (0..fields.len())
+			.map(|at| {
+				let field = fields.get(&sema.types, at);
+				sema.instantiate(field, &args)
+			})
+			.collect();
+		let owner = FieldOwner::Struct(struct_index);
+		let field_range = owner.fields(&sema.decls);
+		let struct_file = sema.decls.file_id(owner.loc(&sema.decls));
+		let field_site = |sema: &Semantics, at: usize| {
+			let field = FieldIdx::new(at as u32);
+			let name = sema
+				.decls
+				.fields
+				.name(field_range, field)
+				.map(|name| self.strings.resolve(name).unwrap().to_owned());
+			let span = sema.decls.fields.name_span(field_range, field);
+			(name, SourceSpan::new(struct_file, span))
+		};
+		let normalized_env = sema.normalize_env(self.strings, frame);
+		let at = match sema.first_part_not_eq(
+			self.strings,
+			normalized_env,
+			&field_types,
+		) {
+			Ok(at) => at,
+			Err(error) => {
+				return sema.report_unfinished(
+					self.strings,
+					normalized_env,
+					Err(error),
+					at_target,
+				);
+			}
+		};
+		if let Some(at) = at {
+			let (name, site) = field_site(sema, at);
+			let name = name.map_or("a field".to_owned(), |n| format!("`{n}`"));
+			let formatter =
+				sema.type_formatter_in(self.strings, normalized_env);
+			let ty = formatter.display_type(target);
+			let field_ty = formatter.display_type(field_types[at]);
+			let mut diagnostic = Diagnostic::error()
+				.with_code(DiagnosticCode::TraitBoundViolation.code())
+				.with_message(format!(
+					"`Eq` for `{ty}` needs field {name} to be `Eq`, but \
+					 `{field_ty}` is not known to be"
+				))
+				.with_label(
+					site.primary_label()
+						.with_message(format!("`{field_ty}` is not `Eq`")),
+				)
+				.with_label(
+					at_target
+						.secondary_label()
+						.with_message("`Eq` is implemented here"),
+				);
+			if sema.types.is_param_or_projection(field_types[at]) {
+				diagnostic = diagnostic.with_note(format!(
+					"require it on the impl: `{field_ty}: Eq`"
+				));
+			}
+			sema.diagnostics.push(diagnostic);
 		}
 		Ok(())
 	}
@@ -1047,8 +1303,10 @@ impl<'ast> SemanticsBuilder<'ast> {
 	fn check_members(
 		&mut self,
 		sema: &mut Semantics,
+		impl_env: AssumptionEnvIdx,
 		impl_index: TraitImplIdx,
 		trait_index: TraitIdx,
+		trait_args: TypeList,
 		target: TypeIndex,
 		at_target: SourceSpan,
 	) -> Result<(), SolverError> {
@@ -1059,26 +1317,14 @@ impl<'ast> SemanticsBuilder<'ast> {
 			let member = impl_decl.members[index].kind;
 			let name = sema.decls.name(member);
 			// A second member of one name was reported as a duplicate.
-			if impl_decl
-				.bindings
-				.get(&BindingKey::new(member.tier(), name.inner))
+			if impl_decl.bindings.get(&name.inner)
 				!= Some(&MemberIdx::new(index as u32))
 			{
 				continue;
 			}
 			let at_member = SourceSpan::new(impl_file, name.span);
-			let other_tier = match member.tier() {
-				Tier::Type => Tier::Value,
-				Tier::Value => Tier::Type,
-			};
 			let trait_decl = &sema.decls.traits[usize::from(trait_index)];
-			let Some(declaration_index) =
-				[member.tier(), other_tier].into_iter().find_map(|tier| {
-					trait_decl
-						.bindings
-						.get(&BindingKey::new(tier, name.inner))
-						.copied()
-				})
+			let Some(&declaration_index) = trait_decl.bindings.get(&name.inner)
 			else {
 				sema.report_not_a_member(
 					self.strings,
@@ -1103,9 +1349,15 @@ impl<'ast> SemanticsBuilder<'ast> {
 						declaration,
 						expected,
 						found,
+						trait_args,
 						target,
 					);
-					sema.report_unfinished(self.strings, result, at_member)?;
+					sema.report_unfinished(
+						self.strings,
+						impl_env,
+						result,
+						at_member,
+					)?;
 				}
 				(
 					MemberKind::Constant(expected),
@@ -1116,9 +1368,15 @@ impl<'ast> SemanticsBuilder<'ast> {
 						trait_index,
 						expected,
 						found,
+						trait_args,
 						target,
 					);
-					sema.report_unfinished(self.strings, result, at_member)?;
+					sema.report_unfinished(
+						self.strings,
+						impl_env,
+						result,
+						at_member,
+					)?;
 				}
 				(
 					MemberKind::AssociatedType(_),
@@ -1153,18 +1411,17 @@ impl<'ast> SemanticsBuilder<'ast> {
 	/// Whether the trait's declaration supplies what an impl omits.
 	fn has_default(&self, sema: &Semantics, declaration: MemberKind) -> bool {
 		match declaration {
-			MemberKind::AssociatedType(index) => sema.assoc_types
-				[usize::from(index)]
-			.as_ref()
-			.is_some_and(|signature| signature.value.is_some()),
+			MemberKind::AssociatedType(index) => sema
+				.alias(index)
+				.is_some_and(|declaration| declaration.value.is_some()),
 			MemberKind::Function(index) | MemberKind::Method(index) => {
 				let entry = self.ast_entry(SignatureQuery::Function(index));
 				let AstNodeRef::TraitFunction { item, .. } = entry.node else {
 					return false;
 				};
 				matches!(
-					self.ast(entry.file_id).trait_item(item),
-					ast::TraitItem::Function { body: Some(_), .. }
+					self.ast(entry.file_id).item(item),
+					ast::Item::Function { body: Some(_), .. }
 				)
 			}
 			MemberKind::Constant(index) => {
@@ -1173,8 +1430,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 					return false;
 				};
 				matches!(
-					self.ast(entry.file_id).trait_item(item),
-					ast::TraitItem::Const { value: Some(_), .. }
+					self.ast(entry.file_id).item(item),
+					ast::Item::Const { value: Some(_), .. }
 				)
 			}
 		}
@@ -1194,14 +1451,15 @@ impl<'ast> SemanticsBuilder<'ast> {
 		member: MemberKind,
 		declaration: FunctionIdx,
 		function: FunctionIdx,
+		trait_args: TypeList,
 		target: TypeIndex,
 	) -> Result<(), SolverError> {
-		let declaration_env =
-			sema.functions[usize::from(declaration)].type_params;
-		let env = sema.functions[usize::from(function)].type_params;
+		let declaration_frame =
+			sema.functions[usize::from(declaration)].generic_params;
+		let frame = sema.functions[usize::from(function)].generic_params;
 		let (expected_own, own) = (
-			sema.own_params(declaration_env).len(),
-			sema.own_params(env).len(),
+			sema.own_params(declaration_frame).len(),
+			sema.own_params(frame).len(),
 		);
 		if expected_own != own {
 			sema.report_count_mismatch(
@@ -1214,8 +1472,13 @@ impl<'ast> SemanticsBuilder<'ast> {
 			);
 			return Ok(());
 		}
-		let contract =
-			sema.contract_env(self.strings, declaration, function, target)?;
+		let contract = sema.contract_env(
+			self.strings,
+			declaration,
+			function,
+			trait_args,
+			target,
+		);
 		if !sema.check_own_bounds(
 			self.strings,
 			trait_index,
@@ -1229,13 +1492,15 @@ impl<'ast> SemanticsBuilder<'ast> {
 			&sema.functions[usize::from(function)],
 		);
 		let (expected_params, expected_result) = (
-			expected_signature.param_types,
-			expected_signature.return_type,
+			expected_signature.param_types(),
+			expected_signature.return_type(),
 		);
-		let (found_params, found_result) =
-			(signature.param_types, signature.return_type);
+		let (found_params, found_result) = (
+			signature.param_types().in_own_frame(),
+			signature.return_type().in_own_frame(),
+		);
 		let params = sema.types.list(found_params).len();
-		let expected_count = sema.types.list(expected_params).len();
+		let expected_count = expected_params.len();
 		if expected_count != params {
 			sema.report_count_mismatch(
 				self.strings,
@@ -1247,14 +1512,16 @@ impl<'ast> SemanticsBuilder<'ast> {
 			);
 			return Ok(());
 		}
-		let arguments: Box<[TypeIndex]> = std::iter::once(target)
-			.chain(sema.own_params(env).iter().copied())
-			.collect();
+		let arguments = sema.trait_member_substitution_args(
+			trait_args,
+			target,
+			sema.own_params(frame),
+		);
 		// The result is compared as one more position, after the parameters.
 		for position in 0..=params {
 			let (expected, found) = if position < params {
 				(
-					sema.types.list(expected_params)[position],
+					expected_params.get(&sema.types, position),
 					sema.types.list(found_params)[position],
 				)
 			} else {
@@ -1263,7 +1530,9 @@ impl<'ast> SemanticsBuilder<'ast> {
 			// A type that failed to lower was reported where it is written,
 			// and the parameter is not understood well enough to compare,
 			// its name included.
-			if sema.types.has_error(expected) || sema.types.has_error(found) {
+			if sema.types.has_error(expected.as_written())
+				|| sema.types.has_error(found)
+			{
 				continue;
 			}
 			if position < params {
@@ -1301,27 +1570,20 @@ impl<'ast> SemanticsBuilder<'ast> {
 					return Ok(());
 				}
 			}
-			let expected = sema.types.substitute(
-				expected,
-				Substitution {
-					envs: &sema.generic_envs,
-					env: declaration_env,
-					args: &arguments,
-				},
-			);
+			let expected = sema.instantiate(expected, &arguments);
 			let expected = sema.normalize(
 				self.strings,
 				contract,
 				expected,
 				NormalizationDepth::Deep,
-				RewriteFlags::ALL,
+				RewriteMode::TypesAndValues,
 			)?;
 			let found = sema.normalize(
 				self.strings,
 				contract,
 				found,
 				NormalizationDepth::Deep,
-				RewriteFlags::ALL,
+				RewriteMode::TypesAndValues,
 			)?;
 			// Normalizing may still meet an error (a projection with no value),
 			// which was reported where it belongs.
@@ -1343,7 +1605,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					.file_id(sema.decls.functions[usize::from(function)].loc),
 			);
 			// A left-out result is `()`; its function's name stands for it.
-			let written = |file_id, syntax: &ast::FunctionSignature| {
+			let written = |file_id, syntax: &ast::FunctionHeader| {
 				if position < params {
 					// A parameter with no type written has the error type,
 					// which matches anything; its name stands for it.
@@ -1365,8 +1627,10 @@ impl<'ast> SemanticsBuilder<'ast> {
 				member,
 				function,
 			);
+			let env = sema.normalize_env(self.strings, frame);
 			sema.report_type_mismatch(
 				self.strings,
+				env,
 				self.asts,
 				head,
 				(expected_file, written(expected_file, &expected_syntax)),
@@ -1386,34 +1650,30 @@ impl<'ast> SemanticsBuilder<'ast> {
 		trait_index: TraitIdx,
 		declaration: ConstIdx,
 		constant: ConstIdx,
+		trait_args: TypeList,
 		target: TypeIndex,
 	) -> Result<(), SolverError> {
-		let expected_signature = &sema.constants[usize::from(declaration)];
-		let (expected, declaration_env) =
-			(expected_signature.ty, expected_signature.env);
+		let expected = sema.constants[usize::from(declaration)].ty();
 		let signature = &sema.constants[usize::from(constant)];
-		let (found, env) = (signature.ty, signature.env);
-		let expected = sema.types.substitute(
-			expected,
-			Substitution {
-				envs: &sema.generic_envs,
-				env: declaration_env,
-				args: &[target],
-			},
-		);
+		let frame = signature.generic_params;
+		let found = signature.ty().in_own_frame();
+		let arguments =
+			sema.trait_member_substitution_args(trait_args, target, &[]);
+		let expected = sema.instantiate(expected, &arguments);
+		let normalized_env = sema.normalize_env(self.strings, frame);
 		let expected = sema.normalize(
 			self.strings,
-			sema.assumption_envs.of_frame(env),
+			normalized_env,
 			expected,
 			NormalizationDepth::Deep,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		)?;
 		let found = sema.normalize(
 			self.strings,
-			sema.assumption_envs.of_frame(env),
+			normalized_env,
 			found,
 			NormalizationDepth::Deep,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		)?;
 		if expected == found
 			|| sema.types.has_error(expected)
@@ -1427,9 +1687,10 @@ impl<'ast> SemanticsBuilder<'ast> {
 		let AstNodeRef::TraitConst { item, .. } = expected_entry.node else {
 			unreachable!("a trait's constant")
 		};
-		let ast::TraitItem::Const {
-			ty: expected_ty, ..
-		} = self.ast(expected_entry.file_id).trait_item(item)
+		let ast::Item::Const {
+			ty: Some(expected_ty),
+			..
+		} = self.ast(expected_entry.file_id).item(item)
 		else {
 			unreachable!("a trait's constant")
 		};
@@ -1438,8 +1699,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 		else {
 			unreachable!("a trait impl's constant")
 		};
-		let ast::ImplItem::Constant { ty: Some(ty), .. } =
-			self.ast(found_entry.file_id).impl_item(item)
+		let ast::Item::Const { ty: Some(ty), .. } =
+			self.ast(found_entry.file_id).item(item)
 		else {
 			unreachable!("a trait impl's constant with a written type")
 		};
@@ -1455,6 +1716,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			));
 		sema.report_type_mismatch(
 			self.strings,
+			normalized_env,
 			self.asts,
 			head,
 			(expected_file, WrittenType::Written(expected_ty)),
@@ -1466,25 +1728,21 @@ impl<'ast> SemanticsBuilder<'ast> {
 
 	/// The written signature of a trait's or a trait impl's function, for
 	/// its spans.
-	fn function_syntax(&self, function: FunctionIdx) -> ast::FunctionSignature {
+	fn function_syntax(&self, function: FunctionIdx) -> ast::FunctionHeader {
 		let entry = self.ast_entry(SignatureQuery::Function(function));
 		let ast = self.ast(entry.file_id);
 		match entry.node {
 			AstNodeRef::TraitFunction { item, .. } => {
-				let ast::TraitItem::Function { signature, .. } =
-					ast.trait_item(item)
-				else {
+				let ast::Item::Function { header, .. } = ast.item(item) else {
 					unreachable!("a trait's function")
 				};
-				*ast.signature(signature)
+				header
 			}
 			AstNodeRef::TraitImplFunction { item, .. } => {
-				let ast::ImplItem::Function { signature, .. } =
-					ast.impl_item(item)
-				else {
+				let ast::Item::Function { header, .. } = ast.item(item) else {
 					unreachable!("a trait impl's function")
 				};
-				*ast.signature(signature)
+				header
 			}
 			_ => unreachable!("a trait's or a trait impl's function"),
 		}
@@ -1576,14 +1834,72 @@ mod tests {
 		}
 	}
 
+	/// An `Eq` impl is empty, written with a block or without one; every
+	/// field is `Eq` under its bounds, and the written bound on a generic
+	/// impl is what makes a parameter's field `Eq`.
+	#[test]
+	fn an_eq_impl_whose_fields_are_eq_reports_nothing() {
+		let case = TestCase::new(indoc! {"
+			enum Color(value: u8) { Red = 0 }
+			struct Errno(code: u16, color: Color, at: (u32, Char));
+			impl Errno: Eq {}
+			struct Pair<T>(a: T, b: T);
+			impl<T: Eq> Pair<T>: Eq;
+			func same(a: Pair<Errno>, b: Pair<Errno>) -> Bool { a == b }
+		"});
+		case.diagnostics().assert_none();
+	}
+
+	#[test]
+	fn an_eq_impl_needs_every_field_eq() {
+		let case = TestCase::new(indoc! {"
+			struct Reading(at: u32, value: f32);
+			impl Reading: Eq {}
+			struct Pair<T>(a: T, b: T);
+			impl<T: StackValue> Pair<T>: Eq {}
+		"});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::TraitBoundViolation,
+			DiagnosticCode::TraitBoundViolation,
+		]);
+		case.diagnostics().assert_error_saying(
+			"`Eq` for `Reading` needs field `value` to be `Eq`, but `f32` is \
+			 not known to be",
+		);
+		assert_eq!(
+			case.sema.diagnostics[1].notes,
+			["require it on the impl: `T: Eq`"]
+		);
+	}
+
+	#[test]
+	fn an_eq_impl_has_no_members_and_no_written_partial_eq() {
+		let case = TestCase::new(indoc! {"
+			struct Errno(code: u16);
+			impl Errno: PartialEq {
+				func eq(self: Self, other: Self) -> Bool { self.code == other.code }
+			}
+			impl Errno: Eq {
+				func eq(self: Self, other: Self) -> Bool { Bool::True }
+			}
+		"});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::NotATraitMember,
+			DiagnosticCode::DuplicateTraitImpl,
+		]);
+		case.diagnostics().assert_error_saying(
+			"`Errno` is `Eq`, so its `PartialEq` is the compiler's",
+		);
+	}
+
 	#[test]
 	fn an_associated_type_value_satisfies_its_declared_bound() {
 		let case = TestCase::new(indoc! {"
 			trait Size {}
-			impl Size for u32 {}
+			impl u32: Size {}
 			trait Container { type Item: Size; }
 			struct Bag();
-			impl Container for Bag { type Item = u32; }
+			impl Bag: Container { type Item = u32; }
 		"});
 		case.diagnostics().assert_none();
 	}
@@ -1594,7 +1910,7 @@ mod tests {
 			trait Size {}
 			trait Container { type Item: Size; }
 			struct Bag();
-			impl Container for Bag { type Item = u8; }
+			impl Bag: Container { type Item = u8; }
 		"});
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::TraitBoundViolation]);
@@ -1608,7 +1924,7 @@ mod tests {
 			trait Size {}
 			trait Container { type Item: Size = u8; }
 			struct Bag();
-			impl Container for Bag {}
+			impl Bag: Container {}
 		"});
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::TraitBoundViolation]);
@@ -1621,7 +1937,7 @@ mod tests {
 		let case = TestCase::new(indoc! {"
 			trait Size {}
 			trait Container: Size + StackValue { type Item: Size; func f(self: Self); }
-			impl Container for Missing { type Item = u8; func f(self: Self) {} }
+			impl Missing: Container { type Item = u8; func f(self: Self) {} }
 		"});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::UndeclaredIdentifier,
@@ -1638,8 +1954,8 @@ mod tests {
 			trait Container { type Item: Size; }
 			struct Bounded<T>();
 			struct Unbounded<T>();
-			impl<T: Size> Container for Bounded<T> { type Item = T; }
-			impl<T> Container for Unbounded<T> { type Item = T; }
+			impl<T: Size> Bounded<T>: Container { type Item = T; }
+			impl<T> Unbounded<T>: Container { type Item = T; }
 		"});
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::TraitBoundViolation]);
@@ -1653,13 +1969,13 @@ mod tests {
 			trait Inner { type Value; }
 			struct Good();
 			struct Bad();
-			impl Inner for Good { type Value = u32; }
-			impl Inner for Bad { type Value = u8; }
-			trait Outer { type Item: Inner where { Value = u32 }; }
+			impl Good: Inner { type Value = u32; }
+			impl Bad: Inner { type Value = u8; }
+			trait Outer { type Item: Inner::{ Value == u32 }; }
 			struct A();
 			struct B();
-			impl Outer for A { type Item = Good; }
-			impl Outer for B { type Item = Bad; }
+			impl A: Outer { type Item = Good; }
+			impl B: Outer { type Item = Bad; }
 		"});
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::AssocTypeEqualityMismatch]);
@@ -1672,9 +1988,9 @@ mod tests {
 			trait Derived: Base {}
 			struct Both();
 			struct Only();
-			impl Base for Both {}
-			impl Derived for Both {}
-			impl Derived for Only {}
+			impl Both: Base {}
+			impl Both: Derived {}
+			impl Only: Derived {}
 		"});
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::TraitBoundViolation]);
@@ -1691,10 +2007,10 @@ mod tests {
 			trait Derived: Base {}
 			struct W<T>();
 			struct V<T>();
-			impl<T: Marker> Base for W<T> {}
-			impl<T: Marker> Derived for W<T> {}
-			impl<T: Marker> Base for V<T> {}
-			impl<T> Derived for V<T> {}
+			impl<T: Marker> W<T>: Base {}
+			impl<T: Marker> W<T>: Derived {}
+			impl<T: Marker> V<T>: Base {}
+			impl<T> V<T>: Derived {}
 		"});
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::TraitBoundViolation]);
@@ -1707,13 +2023,13 @@ mod tests {
 	fn a_supertraits_binding_is_proved_for_the_target() {
 		let case = TestCase::new(indoc! {"
 			trait Base { type Out; }
-			trait Derived: Base where { Out = u32 } {}
+			trait Derived: Base::{ Out == u32 } {}
 			struct Good();
 			struct Bad();
-			impl Base for Good { type Out = u32; }
-			impl Derived for Good {}
-			impl Base for Bad { type Out = u8; }
-			impl Derived for Bad {}
+			impl Good: Base { type Out = u32; }
+			impl Good: Derived {}
+			impl Bad: Base { type Out = u8; }
+			impl Bad: Derived {}
 		"});
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::AssocTypeEqualityMismatch]);
@@ -1746,7 +2062,7 @@ mod tests {
 				const ZERO: Self;
 			}
 			struct Bag<T>();
-			impl<T: StackValue> Store for Bag<T> {
+			impl<T: StackValue> Bag<T>: Store {
 				type Item = T;
 				func get(self: Self) -> Box<T> { Box() }
 				func put(self: Self, mut item: T, at: u32) {}
@@ -1773,7 +2089,7 @@ mod tests {
 					const K: u32 = 0;
 				}
 				struct Bag();
-				impl Store for Bag {}
+				impl Bag: Store {}
 			"}
 		));
 		case.diagnostics()
@@ -1791,7 +2107,7 @@ mod tests {
 			indoc! {"
 				trait Store { func size() -> u32; type Item; }
 				struct Bag();
-				impl Store for Bag { const size: u32 = 0; func Item() {} }
+				impl Bag: Store { const size: u32 = 0; func Item() {} }
 			"}
 		));
 		case.diagnostics().assert_codes(&[
@@ -1818,7 +2134,7 @@ mod tests {
 			indoc! {"
 				trait Store { func size() -> u32 { 0 } }
 				struct Bag();
-				impl Store for Bag { type size = u32; }
+				impl Bag: Store { type size = u32; }
 			"}
 		));
 		case.diagnostics()
@@ -1832,7 +2148,7 @@ mod tests {
 			indoc! {"
 				trait Store {}
 				struct Bag();
-				impl Store for Bag { func extra() {} type Extra = u8; }
+				impl Bag: Store { func extra() {} type Extra = u8; }
 			"}
 		));
 		case.diagnostics().assert_codes(&[
@@ -1855,7 +2171,7 @@ mod tests {
 				func receiver(self: Self);
 			}
 			struct Bag();
-			impl Store for Bag {
+			impl Bag: Store {
 				func renamed(self: Self, other: u32) {}
 				func kept(self: Self, at: u32) {}
 				func receiver(this: Self) {}
@@ -1888,7 +2204,7 @@ mod tests {
 				func b(self: Self, at: u32);
 			}
 			struct Bag();
-			impl Store for Bag {
+			impl Bag: Store {
 				func a(self: Self, at: u32) {}
 				func b(self: Self, _: u32) {}
 			}
@@ -1911,7 +2227,7 @@ mod tests {
 					func arity(self: Self, a: u32);
 				}
 				struct Bag();
-				impl Store for Bag {
+				impl Bag: Store {
 					func generic<T: StackValue, U>(x: T) {}
 					func arity(self: Self) {}
 				}
@@ -1938,7 +2254,7 @@ mod tests {
 			indoc! {"
 				trait Store { func pair<A: StackValue, B: StackValue>(a: A, b: B); }
 				struct Bag();
-				impl Store for Bag { func pair<A: StackValue, B: StackValue>(a: B, b: A) {} }
+				impl Bag: Store { func pair<A: StackValue, B: StackValue>(a: B, b: A) {} }
 			"}
 		));
 		case.diagnostics()
@@ -1956,7 +2272,7 @@ mod tests {
 			indoc! {"
 			trait Store: StackValue { func put(self: Self, slot: Box<(u8, u32)>); }
 			struct Bag();
-			impl Store for Bag { func put(self: Self, slot: Box<(u8, u64)>) {} }
+			impl Bag: Store { func put(self: Self, slot: Box<(u8, u64)>) {} }
 		"}
 		);
 		let case = TestCase::new(&source);
@@ -1977,7 +2293,7 @@ mod tests {
 			indoc! {"
 			trait Store: StackValue { type Item; func get(self: Self) -> Box<Self::Item>; }
 			struct Bag();
-			impl Store for Bag { type Item = u8; func get(self: Self) -> Box<u16> { Box() } }
+			impl Bag: Store { type Item = u8; func get(self: Self) -> Box<u16> { Box() } }
 		"}
 		);
 		let case = TestCase::new(&source);
@@ -1997,7 +2313,7 @@ mod tests {
 			type Alias = Box<(u8, u64)>;
 			trait Store: StackValue { func put(self: Self, slot: Box<(u8, u32)>); }
 			struct Bag();
-			impl Store for Bag { func put(self: Self, slot: Alias) {} }
+			impl Bag: Store { func put(self: Self, slot: Alias) {} }
 		"}
 		);
 		let case = TestCase::new(&source);
@@ -2021,7 +2337,7 @@ mod tests {
 			indoc! {"
 			trait Store: StackValue { func count(self: Self) -> u32; }
 			struct Bag();
-			impl Store for Bag { func count(self: Self) {} }
+			impl Bag: Store { func count(self: Self) {} }
 		"}
 		);
 		let case = TestCase::new(&source);
@@ -2039,7 +2355,7 @@ mod tests {
 			indoc! {"
 			trait Store { const SELF: Self; const N: u32; }
 			struct Bag();
-			impl Store for Bag { const SELF: Bag = Bag(); const N: u64 = 0; }
+			impl Bag: Store { const SELF: Bag = Bag(); const N: u64 = 0; }
 		"}
 		);
 		let case = TestCase::new(&source);
@@ -2070,7 +2386,7 @@ mod tests {
 					func same<T: StackValue + PartialOrd>(x: T);
 					func implied<T: StackValue + Ord>(x: T);
 				}
-				impl Sorter for Bag {
+				impl Bag: Sorter {
 					func fewer<T: StackValue>(x: T) {}
 					func same<T: StackValue + PartialOrd>(x: T) {}
 					func implied<T: StackValue + PartialEq>(x: T) {}
@@ -2086,7 +2402,7 @@ mod tests {
 			"{PRELUDE}{ORDERING}{}",
 			indoc! {"
 			trait Sorter { func sort<T: StackValue + PartialEq>(x: T); }
-			impl Sorter for Bag { func sort<T: StackValue + Ord>(x: T) {} }
+			impl Bag: Sorter { func sort<T: StackValue + Ord>(x: T) {} }
 		"}
 		);
 		let case = TestCase::new(&source);
@@ -2112,8 +2428,8 @@ mod tests {
 			"{PRELUDE}{ORDERING}{}",
 			indoc! {"
 				trait Store { func take<U: StackValue + Container>(x: U); }
-				impl Store for Bag {
-					func take<U: StackValue + Container where { Item = u32 }>(x: U) {}
+				impl Bag: Store {
+					func take<U: StackValue + Container::{ Item == u32 }>(x: U) {}
 				}
 			"}
 		));
@@ -2121,7 +2437,7 @@ mod tests {
 			.assert_codes(&[DiagnosticCode::ImplStricterThanTrait]);
 		assert_eq!(
 			case.sema.diagnostics[0].labels[0].message,
-			"impl has extra requirement `<U as Container>::Item == u32`"
+			"impl has extra requirement `U::Item == u32`"
 		);
 	}
 
@@ -2130,9 +2446,9 @@ mod tests {
 		let case = TestCase::new(&format!(
 			"{PRELUDE}{ORDERING}{}",
 			indoc! {"
-				trait Store { func take<U: StackValue + Container where { Item = u8 }>(x: U); }
-				impl Store for Bag {
-					func take<U: StackValue + Container where { Item = u16 }>(x: U) {}
+				trait Store { func take<U: StackValue + Container::{ Item == u8 }>(x: U); }
+				impl Bag: Store {
+					func take<U: StackValue + Container::{ Item == u16 }>(x: U) {}
 				}
 			"}
 		));
@@ -2140,8 +2456,44 @@ mod tests {
 			.assert_codes(&[DiagnosticCode::ImplStricterThanTrait]);
 		assert_eq!(
 			case.sema.diagnostics[0].labels[0].message,
-			"impl has extra requirement `<U as Container>::Item == u16`"
+			"impl has extra requirement `U::Item == u16`"
 		);
+	}
+
+	/// The declaration's `Item: PartialEq` reads `V: PartialEq` by its own
+	/// `Item = V`, so the function's `V: PartialEq` follows.
+	#[test]
+	fn a_contract_reads_its_clauses_by_its_own_equalities() {
+		let case = TestCase::new(&format!(
+			"{PRELUDE}{ORDERING}{}",
+			indoc! {"
+				trait Store {
+					func take<U: StackValue + Container::{ Item == V } + Container::{ Item: PartialEq }, V>(x: U);
+				}
+				impl Bag: Store {
+					func take<U: StackValue + Container::{ Item == V }, V: PartialEq>(x: U) {}
+				}
+			"}
+		));
+		case.diagnostics().assert_none();
+	}
+
+	/// The function's `Item: PartialEq` reads `V: PartialEq` by its own
+	/// `Item = V`, which the declaration states.
+	#[test]
+	fn an_impl_function_reads_its_clauses_by_its_own_equalities() {
+		let case = TestCase::new(&format!(
+			"{PRELUDE}{ORDERING}{}",
+			indoc! {"
+				trait Store {
+					func take<U: StackValue + Container::{ Item == V }, V: PartialEq>(x: U);
+				}
+				impl Bag: Store {
+					func take<U: StackValue + Container::{ Item == V } + Container::{ Item: PartialEq }, V>(x: U) {}
+				}
+			"}
+		));
+		case.diagnostics().assert_none();
 	}
 
 	/// A bound nested on a projection is proved like one on the parameter:
@@ -2154,11 +2506,11 @@ mod tests {
 			indoc! {"
 				trait Store {
 					func strict<U: StackValue + Container>(x: U);
-					func loose<U: StackValue + Container where { Item: Ord }>(x: U);
+					func loose<U: StackValue + Container::{ Item: Ord }>(x: U);
 				}
-				impl Store for Bag {
-					func strict<U: StackValue + Container where { Item: Ord }>(x: U) {}
-					func loose<U: StackValue + Container where { Item: PartialEq }>(x: U) {}
+				impl Bag: Store {
+					func strict<U: StackValue + Container::{ Item: Ord }>(x: U) {}
+					func loose<U: StackValue + Container::{ Item: PartialEq }>(x: U) {}
 				}
 			"}
 		));
@@ -2166,7 +2518,7 @@ mod tests {
 			.assert_codes(&[DiagnosticCode::ImplStricterThanTrait]);
 		assert_eq!(
 			case.sema.diagnostics[0].labels[0].message,
-			"impl has extra requirement `<U as Container>::Item: Ord`"
+			"impl has extra requirement `U::Item: Ord`"
 		);
 	}
 
@@ -2176,9 +2528,9 @@ mod tests {
 			"{PRELUDE}{ORDERING}{}",
 			indoc! {"
 				trait Into { type Out; }
-				trait Convert { func from<T: StackValue + Into where { Out = Self }>(x: T); }
-				impl Convert for Bag {
-					func from<T: StackValue + Into where { Out = Bag }>(x: T) {}
+				trait Convert { func from<T: StackValue + Into::{ Out == Self }>(x: T); }
+				impl Bag: Convert {
+					func from<T: StackValue + Into::{ Out == Bag }>(x: T) {}
 				}
 			"}
 		));
@@ -2191,10 +2543,10 @@ mod tests {
 			"{PRELUDE}{ORDERING}{}",
 			indoc! {"
 				trait Store {
-					func read<U: Container where { Item = u32 }>(x: U::Item);
-					func write<U: Container where { Item = u32 }>(x: u32);
+					func read<U: Container::{ Item == u32 }>(x: U::Item);
+					func write<U: Container::{ Item == u32 }>(x: u32);
 				}
-				impl Store for Bag {
+				impl Bag: Store {
 					func read<U: Container>(x: u32) {}
 					func write<U: Container>(x: U::Item) {}
 				}

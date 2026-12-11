@@ -105,11 +105,20 @@ uses `wx lsp`; set `wx.path` if the CLI is not on your `PATH`.
 
 See [two memories](examples/two_memories) for typed memory separation,
 [hello browser](examples/hello_browser) for host imports,
-[SHA-256](examples/sha256) for reusable cryptographic primitives generic over
-memories, [UTF-8](examples/utf8) for a validated borrowed string primitive,
+[SHA-256](examples/sha256) for a browser page over cryptographic primitives,
+[text](examples/text) for core's UTF-8 `String`, its iterators and builder,
 [telegram](examples/telegram) for a declarative bot framework with a
 [stateful quiz bot](examples/telegram_bot), and [WASI word count](examples/wasi_wc)
 for a command-line application. More packages live in [examples/](examples).
+
+## Libraries
+
+[lib/](lib) holds packages that examples and applications depend on, each
+added separately: [alloc](lib/alloc) (a bump allocator), [binary](lib/binary)
+(byte encodings), [crypto](lib/crypto) (SHA-256, HMAC, PBKDF2, generic over
+memories), [math](lib/math) (sine and cosine) and [wasi](lib/wasi) (WASI
+preview 1). A dependency names one by path:
+`{ "type": "local", "path": "../../lib/alloc" }`.
 
 ## Credits
 

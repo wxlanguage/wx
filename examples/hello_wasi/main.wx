@@ -34,16 +34,7 @@ impl Errno {
 }
 
 // A constant is a pattern through the type's `Eq`.
-impl PartialEq for Errno {
-    #[inline]
-    func eq(self: Self, other: Self) -> Bool {
-        local Errno(a) = self;
-        local Errno(b) = other;
-        a == b
-    }
-}
-
-impl Eq for Errno {}
+impl Errno: Eq;
 
 import "wasi_snapshot_preview1" as wasi {
     use super::*;
@@ -64,7 +55,7 @@ func main() {
     match (wasi::fd_write(
         FileDescriptor::StdOut,
         io_vecs,
-        transmute(written),
+        intrinsics::transmute(written),
     )) {
         Errno::SUCCESS => (),
         _ => trap(),

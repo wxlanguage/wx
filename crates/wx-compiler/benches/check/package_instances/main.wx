@@ -1,0 +1,108 @@
+// Direct/forwarded instance diamonds with distinct specializations. Each pair
+// has equal arguments written as literals versus named, computed constants.
+// Repeated paths and generic items exercise composition, argument assembly,
+// normalization, and bound checking rather than only instance declaration.
+const N0: u32 = 0 + 0;
+const N1: u32 = 0 + 1;
+const N2: u32 = 1 + 1;
+const N3: u32 = 1 + 2;
+const N4: u32 = 2 + 2;
+const N5: u32 = 2 + 3;
+const N6: u32 = 3 + 3;
+const N7: u32 = 3 + 4;
+
+use package("leaf")::<T = u32, N = 0> as a0;
+
+use package("leaf")::<T = u32, N = 1> as a1;
+
+use package("leaf")::<T = u32, N = 2> as a2;
+
+use package("leaf")::<T = u32, N = 3> as a3;
+
+use package("leaf")::<T = u32, N = 4> as a4;
+
+use package("leaf")::<T = u32, N = 5> as a5;
+
+use package("leaf")::<T = u32, N = 6> as a6;
+
+use package("leaf")::<T = u32, N = 7> as a7;
+
+use package("mid")::<T = u32, N = N0> as b0;
+
+use package("mid")::<T = u32, N = N1> as b1;
+
+use package("mid")::<T = u32, N = N2> as b2;
+
+use package("mid")::<T = u32, N = N3> as b3;
+
+use package("mid")::<T = u32, N = N4> as b4;
+
+use package("mid")::<T = u32, N = N5> as b5;
+
+use package("mid")::<T = u32, N = N6> as b6;
+
+use package("mid")::<T = u32, N = N7> as b7;
+
+func case0(x: a0::Wrap<a0::heap::&u8>, f: a0::Flag, g: a0::state) -> (
+    b0::Wrap<b0::heap::&u8>,
+    b0::Flag,
+    b0::state,
+) {
+    (b0::identity(x), f, g)
+}
+
+func case1(x: a1::Wrap<a1::heap::&u8>, f: a1::Flag, g: a1::state) -> (
+    b1::Wrap<b1::heap::&u8>,
+    b1::Flag,
+    b1::state,
+) {
+    (b1::identity(x), f, g)
+}
+
+func case2(x: a2::Wrap<a2::heap::&u8>, f: a2::Flag, g: a2::state) -> (
+    b2::Wrap<b2::heap::&u8>,
+    b2::Flag,
+    b2::state,
+) {
+    (b2::identity(x), f, g)
+}
+
+func case3(x: a3::Wrap<a3::heap::&u8>, f: a3::Flag, g: a3::state) -> (
+    b3::Wrap<b3::heap::&u8>,
+    b3::Flag,
+    b3::state,
+) {
+    (b3::identity(x), f, g)
+}
+
+func case4(x: a4::Wrap<a4::heap::&u8>, f: a4::Flag, g: a4::state) -> (
+    b4::Wrap<b4::heap::&u8>,
+    b4::Flag,
+    b4::state,
+) {
+    (b4::identity(x), f, g)
+}
+
+func case5(x: a5::Wrap<a5::heap::&u8>, f: a5::Flag, g: a5::state) -> (
+    b5::Wrap<b5::heap::&u8>,
+    b5::Flag,
+    b5::state,
+) {
+    (b5::identity(x), f, g)
+}
+
+func case6(x: a6::Wrap<a6::heap::&u8>, f: a6::Flag, g: a6::state) -> (
+    b6::Wrap<b6::heap::&u8>,
+    b6::Flag,
+    b6::state,
+) {
+    (b6::identity(x), f, g)
+}
+
+func case7(x: a7::Wrap<a7::heap::&u8>, f: a7::Flag, g: a7::state) -> (
+    b7::Wrap<b7::heap::&u8>,
+    b7::Flag,
+    b7::state,
+) {
+    (b7::identity(x), f, g)
+}

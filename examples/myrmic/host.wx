@@ -1,0 +1,606 @@
+// Typed 1-to-1 Myrmic WASM Host Interface (`myrmic-wasm-host`).
+//
+// Self-contained bottom layer of the SDK: defines every type appearing in the
+// host import signatures (status codes, `Result`/`Option`, handles, enums,
+// `OutBuf`, and multiplexed-return wrappers) alongside all 12 import namespaces
+// and 65 host functions matching Rust's `myrmic-sdk`.
+//
+// WX flattens structs, enums, and thin pointers directly to Wasm scalars at
+// import boundaries, so closed integer parameters, distinct handles, fixed-size
+// out-buffers, `Option<u32>`, and status/multiplexed returns are expressed in
+// the type system with zero ABI overhead. Unused imports are eliminated by the
+// compiler, so minimal cells only emit imports for host functions they call.
+use super::M;
+
+// ── Status, Result, and Option ───────────────────────────────────────────────
+
+/// Host return code across the Myrmic FFI boundary (`0` on success, negative on error).
+pub struct Status(pub code: i32);
+
+impl Status {
+    // ── Common POSIX-negated & framework status codes ────────────────────────
+    pub const SUCCESS: Self = Self(0);
+    pub const GENERIC_ERROR: Self = Self(-2147483648);
+    pub const EPERM: Self = Self(-1);
+    pub const ENOENT: Self = Self(-2);
+    pub const EAGAIN: Self = Self(-11);
+    pub const ENOMEM: Self = Self(-12);
+    pub const EACCES: Self = Self(-13);
+    pub const EINVAL: Self = Self(-22);
+    pub const ETIMEDOUT: Self = Self(-110);
+    pub const ESTALE: Self = Self(-116);
+    pub const ERR_SERIALISATION: Self = Self(-127);
+
+    // ── Cell command error codes ─────────────────────────────────────────────
+    pub const CMD_CELL_NOT_PRESENT: Self = Self(-2);
+    pub const CMD_COMMAND_NOT_PRESENT: Self = Self(-3);
+    pub const CMD_CELL_ERROR: Self = Self(-4);
+    pub const CMD_INTERNAL: Self = Self(-5);
+    pub const CMD_SMALL_BUFFER: Self = Self(-6);
+    pub const CMD_TIMEOUT: Self = Self(-7);
+
+    // ── Spawn error codes ────────────────────────────────────────────────────
+    pub const SPAWN_CLASS_NOT_FOUND: Self = Self(-10);
+    pub const SPAWN_ALREADY_EXISTS: Self = Self(-11);
+    pub const SPAWN_DEPLOY_FAILED: Self = Self(-12);
+
+    // ── Terminate error codes ────────────────────────────────────────────────
+    pub const TERMINATE_NOT_FOUND: Self = Self(-20);
+    pub const TERMINATE_UNDEPLOY_FAILED: Self = Self(-21);
+    pub const TERMINATE_ERASE_FAILED: Self = Self(-22);
+    pub const TERMINATE_NOT_PERMITTED: Self = Self(-23);
+
+    // ── Gateway error codes ──────────────────────────────────────────────────
+    pub const GATEWAY_INVALID_MOUNT: Self = Self(-30);
+    pub const GATEWAY_MOUNT_TAKEN: Self = Self(-31);
+    pub const GATEWAY_WRITE_FAILED: Self = Self(-32);
+    pub const GATEWAY_NOT_FOUND: Self = Self(-33);
+
+    // ── SDK-local sentinel errors ────────────────────────────────────────────
+    /// Wire type id mismatch between the caller's type and a tap/outlet slot.
+    pub const TYPE_MISMATCH: Self = Self(-128);
+
+    pub func is_ok(self: Self) -> Bool {
+        self.code == 0
+    }
+
+    pub func is_err(self: Self) -> Bool {
+        self.code != 0
+    }
+
+    /// Traps if this status is an error.
+    pub func unwrap(self: Self) {
+        if (self.code != 0) { trap() };
+    }
+}
+
+impl Status: Eq;
+
+/// A checked operation result whose payload is private until verified.
+pub struct Result<T: StackValue>(status: Status, value: T);
+
+impl<T: StackValue> Result<T> {
+    pub func ok(value: T) -> Self {
+        Self{ status: Status::SUCCESS, value }
+    }
+
+    pub func err(status: Status, placeholder: T) -> Self {
+        Self{ status, value: placeholder }
+    }
+
+    pub func status(self: Self) -> Status {
+        self.status
+    }
+
+    pub func is_ok(self: Self) -> Bool {
+        self.status.is_ok()
+    }
+
+    pub func is_err(self: Self) -> Bool {
+        self.status.is_err()
+    }
+
+    /// Traps on error. Check `is_ok()` or `status()` first when handling failures.
+    pub func unwrap(self: Self) -> T {
+        if (self.status.is_err()) { trap() };
+        self.value
+    }
+
+    pub func unwrap_or(self: Self, fallback: T) -> T {
+        if (self.status.is_ok()) { self.value } else { fallback }
+    }
+}
+
+/// A value-optional wrapper (WX does not yet have payload-carrying enums).
+///
+/// Flattens to `(present: i32, value...)` across the Wasm ABI.
+pub struct Option<T: StackValue>(present: Bool, value: T);
+
+impl<T: StackValue> Option<T> {
+    pub func some(value: T) -> Self {
+        Self{ present: True, value }
+    }
+
+    pub func none(placeholder: T) -> Self {
+        Self{ present: False, value: placeholder }
+    }
+
+    pub func is_some(self: Self) -> Bool {
+        self.present
+    }
+
+    pub func is_none(self: Self) -> Bool {
+        !self.present
+    }
+
+    /// Traps if `none`.
+    pub func unwrap(self: Self) -> T {
+        if (!self.present) { trap() };
+        self.value
+    }
+
+    pub func unwrap_or(self: Self, fallback: T) -> T {
+        if (self.present) { self.value } else { fallback }
+    }
+}
+
+// ── Host parameter & handle types ────────────────────────────────────────────
+
+/// Severity level mirroring Myrmic's host logger.
+pub enum LogLevel(pub value: i32) {
+    Trace = 0,
+    Debug = 1,
+    Info = 2,
+    Warn = 3,
+    Error = 4,
+}
+
+impl LogLevel: Eq;
+
+/// Digital GPIO pin logic level.
+pub enum Level(pub value: i32) {
+    Low = 0,
+    High = 1,
+}
+
+impl Level: Eq;
+
+/// Digital GPIO pin transition edge for `wait_for_edge`.
+pub enum Edge(pub value: i32) {
+    Rising = 0,
+    Falling = 1,
+    Any = 2,
+}
+
+impl Edge: Eq;
+
+/// Handle to a host-exposed GPIO pin.
+pub struct Pin(pin: u32);
+
+impl Pin {
+    /// Wraps a raw pin number without querying `is_pin_supported`.
+    pub func from_raw(pin: u32) -> Self {
+        Self(pin)
+    }
+
+    pub func number(self: Self) -> u32 {
+        self.pin
+    }
+}
+
+impl Pin: Eq;
+
+/// Distinct host handle for a resolved Signal Layer tap.
+pub struct TapHandle(pub id: u32);
+
+impl TapHandle: Eq;
+
+/// Kind of a Signal Layer tap or outlet slot.
+pub struct TapKind(pub raw: i32);
+
+impl TapKind {
+    pub const RETAINED: Self = Self(0);
+    pub const EVENT: Self = Self(1);
+    pub const BATCH: Self = Self(2);
+}
+
+impl TapKind: Eq;
+
+/// Distinct host handle for a resolved Signal Layer outlet.
+pub struct OutletHandle(pub id: u32);
+
+impl OutletHandle: Eq;
+
+/// Handle to an active timer created via `create_timer`.
+/// Dropping this handle does NOT cancel the timer; persist `id` if you need to
+/// cancel it in a later invocation.
+pub struct TimerHandle(pub id: u32);
+
+impl TimerHandle: Eq;
+
+/// Distinct handle for an established BLE connection.
+pub struct ConnectionId(pub id: u32);
+
+impl ConnectionId: Eq;
+
+/// Distinct handle for an active GATT characteristic notification subscription.
+pub struct SubscriptionId(pub id: u32);
+
+impl SubscriptionId: Eq;
+
+/// Static 6-digit BLE pairing passkey (`0..=999_999`).
+pub struct Passkey(code: u32);
+
+impl Passkey {
+    pub const MAX: u32 = 999_999;
+
+    /// Returns `Option::some` when `code <= 999_999`, or `Option::none` otherwise.
+    pub func new(code: u32) -> Option<Self> {
+        if (code > Self::MAX) { return Option::none(Self(0)) };
+        Option::some(Self(code))
+    }
+
+    pub func code(self: Self) -> u32 {
+        self.code
+    }
+}
+
+impl Passkey: Eq;
+
+// ── ABI boundary wrappers ────────────────────────────────────────────────────
+
+/// Fixed-size `(ptr, len)` out-buffer for host functions whose Wasm ABI takes
+/// a pointer and byte length for a fixed-size value `T`.
+///
+/// Flattens to `(ptr: i32, len: i32)` with `len == T::SIZE`, statically
+/// guaranteeing the buffer size matches what the host writes.
+pub struct OutBuf<T: Sized::{ const SIZE: u32 }>(ptr: M::*T, len: u32);
+
+impl<T: Sized::{ const SIZE: u32 }> OutBuf<T> {
+    pub func new(ptr: M::*T) -> Self {
+        Self{ ptr, len: T::SIZE }
+    }
+}
+
+/// Non-negative byte length or count (`>= 0`) or negative `Status` packed in
+/// one Wasm `i32`.
+pub struct RawLen(raw: i32);
+
+impl RawLen {
+    pub func into_result(self: Self) -> Result<u32> {
+        if (self.raw < 0) { return Result::err(Status(self.raw), 0) };
+        Result::ok(intrinsics::transmute::<Into = u32>(self.raw))
+    }
+
+    pub func raw_code(self: Self) -> i32 {
+        self.raw
+    }
+}
+
+/// Positive byte length (`> 0`), `0` if empty, or negative `Status` packed in
+/// one Wasm `i32`.
+pub struct RawNonEmptyLen(raw: i32);
+
+impl RawNonEmptyLen {
+    pub func into_result(self: Self) -> Result<Option<u32>> {
+        if (self.raw == 0) { return Result::ok(Option::none(0)) };
+        if (self.raw < 0) {
+            return Result::err(Status(self.raw), Option::none(0));
+        }
+        Result::ok(Option::some(intrinsics::transmute::<Into = u32>(self.raw)))
+    }
+
+    pub func raw_code(self: Self) -> i32 {
+        self.raw
+    }
+}
+
+/// Non-negative byte length (`>= 0`), `-1` if out of bounds, or negative
+/// `Status` packed in one Wasm `i32`.
+pub struct RawOptLen(raw: i32);
+
+impl RawOptLen {
+    pub func into_result(self: Self) -> Result<Option<u32>> {
+        if (self.raw == -1) { return Result::ok(Option::none(0)) };
+        if (self.raw < 0) {
+            return Result::err(Status(self.raw), Option::none(0));
+        }
+        Result::ok(Option::some(intrinsics::transmute::<Into = u32>(self.raw)))
+    }
+
+    pub func raw_code(self: Self) -> i32 {
+        self.raw
+    }
+}
+
+/// Boolean (`0` = false, `1` = true) or negative `Status` packed in one `i32`.
+pub struct RawBool(raw: i32);
+
+impl RawBool {
+    pub func into_result(self: Self) -> Result<Bool> {
+        if (self.raw == 0) { return Result::ok(False) };
+        if (self.raw == 1) { return Result::ok(True) };
+        if (self.raw < 0) { return Result::err(Status(self.raw), False) };
+        Result::err(Status::GENERIC_ERROR, False)
+    }
+
+    pub func raw_code(self: Self) -> i32 {
+        self.raw
+    }
+}
+
+/// GPIO `Level` (`0` = Low, `1` = High) or negative `Status` in one `i32`.
+pub struct RawLevel(raw: i32);
+
+impl RawLevel {
+    pub func into_result(self: Self) -> Result<Level> {
+        if (self.raw == 0) { return Result::ok(Level::Low) };
+        if (self.raw == 1) { return Result::ok(Level::High) };
+        if (self.raw < 0) { return Result::err(Status(self.raw), Level::Low) };
+        Result::err(Status::GENERIC_ERROR, Level::Low)
+    }
+
+    pub func raw_code(self: Self) -> i32 {
+        self.raw
+    }
+}
+
+/// Non-negative host handle (`>= 0`) or negative `Status` packed in one `i32`.
+pub struct RawHandle<H: StackValue::{ Repr == i32 }>(raw: i32);
+
+impl<H: StackValue::{ Repr == i32 }> RawHandle<H> {
+    pub func into_result(self: Self) -> Result<H> {
+        if (self.raw < 0) {
+            return Result::err(
+                Status(self.raw),
+                intrinsics::transmute::<From = i32, Into = H>(0),
+            );
+        }
+        Result::ok(intrinsics::transmute::<Into = H>(self.raw))
+    }
+
+    pub func raw_code(self: Self) -> i32 {
+        self.raw
+    }
+}
+
+/// Non-negative host handle (`>= 0`), `-1` if unregistered, or negative
+/// `Status` packed in one `i32`.
+pub struct RawOptHandle<H: StackValue::{ Repr == i32 }>(raw: i32);
+
+impl<H: StackValue::{ Repr == i32 }> RawOptHandle<H> {
+    pub func into_result(self: Self) -> Result<Option<H>> {
+        local zero = intrinsics::transmute::<From = i32, Into = H>(0);
+        if (self.raw == -1) { return Result::ok(Option::none(zero)) };
+        if (self.raw < 0) {
+            return Result::err(Status(self.raw), Option::none(zero));
+        }
+        Result::ok(Option::some(intrinsics::transmute::<Into = H>(self.raw)))
+    }
+
+    pub func raw_code(self: Self) -> i32 {
+        self.raw
+    }
+}
+
+// ── Host import namespaces ───────────────────────────────────────────────────
+
+pub import "arguments" as arguments {
+    use super::{M, RawLen};
+
+    /// Copies the command/event/init payload into `buffer`.
+    func get_arguments(buffer: M::*[u8]) -> RawLen;
+}
+
+pub import "error" as error {
+    use super::{M, Status};
+
+    /// Records a UTF-8 error message in the host's error queue for this cell.
+    func report_error(message: M::&[u8]) -> Status;
+}
+
+pub import "logging" as logging {
+    use super::{LogLevel, M, Status};
+
+    /// Logs a UTF-8 message at `log_level`.
+    func log_host(message: M::&[u8], log_level: LogLevel) -> Status;
+}
+
+pub import "time" as time {
+    use super::{M, RawLen, Status};
+
+    /// Pauses the cell for a postcard-serialized `Duration`.
+    func wait_host(duration: M::&[u8]) -> Status;
+
+    /// Writes swarm-synchronised wall-clock time (postcard `Duration` since UNIX_EPOCH).
+    /// Returns `EAGAIN` if the host clock is not yet synced.
+    func now_host(buffer: M::*[u8]) -> RawLen;
+
+    /// Writes monotonic host uptime (postcard `Duration`).
+    func uptime_host(buffer: M::*[u8]) -> RawLen;
+}
+
+pub import "runtime" as runtime {
+    use super::{M, RawLen, Status};
+
+    /// Returns the byte length of the postcard-serialized `Vec<String>` runtime tag list.
+    func runtime_tags_len_host() -> RawLen;
+
+    /// Writes the postcard-serialized `Vec<String>` runtime tag list into `buffer`.
+    func runtime_tags_host(buffer: M::*[u8]) -> Status;
+
+    /// Writes the postcard-serialized `String` runtime Zenoh id into `buffer`.
+    func runtime_id_host(buffer: M::*[u8]) -> Status;
+}
+
+pub import "gpio" as gpio {
+    use super::{Edge, Level, Pin, RawBool, RawLevel, Status};
+
+    /// Reports whether hardware pin `pin` is available on this host.
+    func is_pin_supported(pin: u32) -> RawBool;
+
+    /// Drives `pin` to `level`.
+    func set(pin: Pin, level: Level) -> Status;
+
+    /// Reads the current logic level of `pin`.
+    func read(pin: Pin) -> RawLevel;
+
+    /// Blocks until `pin` reaches `level`.
+    func wait_for_level(pin: Pin, level: Level) -> Status;
+
+    /// Blocks until `pin` observes `edge`.
+    func wait_for_edge(pin: Pin, edge: Edge) -> Status;
+}
+
+pub import "tap" as tap {
+    use super::{
+        M, OutBuf, RawLen, RawNonEmptyLen, RawOptHandle, RawOptLen, Status,
+        TapHandle, TapKind,
+    };
+
+    /// Resolves a UTF-8 tap name to its `TapHandle` (`None` if unregistered).
+    func tap_resolve(name: M::&[u8]) -> RawOptHandle<TapHandle>;
+
+    /// Reads the latest retained value into `buf` and host timestamp (ms) into `ts_out`.
+    func tap_read_retained(
+        handle: TapHandle,
+        buf: M::*[u8],
+        ts_out: OutBuf<u64>,
+    ) -> RawNonEmptyLen;
+
+    /// Takes the next pending event into `buf`.
+    func tap_take_event(handle: TapHandle, buf: M::*[u8]) -> RawNonEmptyLen;
+
+    /// Returns the number of registered taps.
+    func tap_list_len() -> RawLen;
+
+    /// Writes tap name at `index` into `name_buf` and its `TapKind` into `out_kind`.
+    func tap_list_entry(
+        index: u32,
+        name_buf: M::*[u8],
+        out_kind: OutBuf<TapKind>,
+    ) -> RawOptLen;
+
+    /// Writes the FNV-1a-32 wire type id of `handle` into `out_id`.
+    func tap_type_id(handle: TapHandle, out_id: OutBuf<u32>) -> Status;
+}
+
+pub import "outlet" as outlet {
+    use super::{
+        M, OutBuf, OutletHandle, RawLen, RawOptHandle, RawOptLen, Status,
+        TapKind,
+    };
+
+    /// Resolves a UTF-8 outlet name to its `OutletHandle` (`None` if unregistered).
+    func outlet_resolve(name: M::&[u8]) -> RawOptHandle<OutletHandle>;
+
+    /// Writes a postcard-encoded command payload into `handle`.
+    func outlet_write_retained(handle: OutletHandle, buf: M::&[u8]) -> Status;
+
+    /// Returns the number of registered outlets.
+    func outlet_list_len() -> RawLen;
+
+    /// Writes outlet name at `index` into `name_buf` and its `TapKind` into `out_kind`.
+    /// Follows `myrmic-sdk` and embedded WAMR ABI (5 Wasm i32 params).
+    func outlet_list_entry(
+        index: u32,
+        name_buf: M::*[u8],
+        out_kind: OutBuf<TapKind>,
+    ) -> RawOptLen;
+
+    /// Writes the FNV-1a-32 wire type id of `handle` into `out_id`.
+    func outlet_type_id(handle: OutletHandle, out_id: OutBuf<u32>) -> Status;
+}
+
+pub import "cell" as cell {
+    use super::{M, Option, RawHandle, RawLen, Status, TimerHandle};
+
+    /// Sends a postcard-serialized `CommandRequest`.
+    func send_command(request: M::&[u8]) -> Status;
+
+    /// Publishes a postcard-serialized `EventPublishRequest`.
+    func publish_event(request: M::&[u8]) -> Status;
+
+    /// Spawns a cell from a postcard-serialized `SpawnRequest`, writing the
+    /// child's 16-byte big-endian UUID into `out_sri`.
+    func spawn_cell_host(request: M::&[u8], out_sri: M::*[u8; 16]) -> Status;
+
+    /// Terminates the cell named by a UTF-8 hyphenated SRI string.
+    func terminate_cell_host(sri_utf8: M::&[u8]) -> Status;
+
+    /// Stops the calling cell and its subtree, optionally reporting `code`.
+    func stop_self_host(code: Option<u32>) -> Status;
+
+    /// Creates a timer from a postcard-serialized `CreateTimerRequest`.
+    func create_timer(request: M::&[u8]) -> RawHandle<TimerHandle>;
+
+    /// Cancels an active timer.
+    func cancel_timer(id: TimerHandle) -> Status;
+
+    /// Looks up the UTF-8 name for a postcard-serialized `Sri` into `out_buf`.
+    /// Returns `ENOENT` if no name is recorded.
+    func cell_name_host(sri: M::&[u8], out_buf: M::*[u8]) -> RawLen;
+}
+
+pub import "gateway" as gateway {
+    use super::{M, Status};
+
+    /// Registers a gateway route from a postcard-serialized `MountRequest`.
+    func gateway_mount(request: M::&[u8]) -> Status;
+
+    /// Drops a gateway route from a postcard-serialized `UnmountRequest`.
+    func gateway_unmount(request: M::&[u8]) -> Status;
+}
+
+pub import "db" as db {
+    use super::{M, Status};
+
+    // ── Key-Value ────────────────────────────────────────────────────────────
+    func key_put(request: M::&[u8]) -> Status;
+    func key_get(request: M::&[u8], response: M::*[u8]) -> Status;
+    func key_delete(request: M::&[u8]) -> Status;
+    func key_prefix(request: M::&[u8], response: M::*[u8]) -> Status;
+
+    // ── Table ────────────────────────────────────────────────────────────────
+    func tb_insert(request: M::&[u8], response: M::*[u8]) -> Status;
+    func tb_count(request: M::&[u8], response: M::*[u8]) -> Status;
+    func tb_get(request: M::&[u8], response: M::*[u8]) -> Status;
+    func tb_list(request: M::&[u8], response: M::*[u8]) -> Status;
+    func tb_delete(request: M::&[u8]) -> Status;
+    func tb_append(request: M::&[u8]) -> Status;
+
+    // ── Blob ─────────────────────────────────────────────────────────────────
+    func blob_store(
+        request: M::&[u8],
+        blob: M::&[u8],
+        response: M::*[u8],
+    ) -> Status;
+    func blob_link(request: M::&[u8]) -> Status;
+    func blob_unlink(request: M::&[u8]) -> Status;
+    func blob_move(request: M::&[u8]) -> Status;
+    func blob_resolve(request: M::&[u8], response: M::*[u8]) -> Status;
+    func path_resolve(request: M::&[u8], response: M::*[u8]) -> Status;
+    func paths_list(request: M::&[u8], response: M::*[u8]) -> Status;
+
+    // ── Semantic ─────────────────────────────────────────────────────────────
+    func sem_update(request: M::&[u8]) -> Status;
+    func sem_select(request: M::&[u8], response: M::*[u8]) -> Status;
+
+    // ── Time-Series ──────────────────────────────────────────────────────────
+    func publish_measurement(request: M::&[u8]) -> Status;
+    func find_measurement(request: M::&[u8], response: M::*[u8]) -> Status;
+}
+
+pub import "ble" as ble {
+    use super::{ConnectionId, M, Passkey, RawHandle, Status, SubscriptionId};
+
+    func ble_scan(request: M::&[u8]) -> Status;
+    func ble_stop_scan() -> Status;
+    func ble_connect(request: M::&[u8]) -> Status;
+    func ble_disconnect(id: ConnectionId) -> Status;
+    func ble_subscribe(request: M::&[u8]) -> RawHandle<SubscriptionId>;
+    func ble_unsubscribe(id: SubscriptionId) -> Status;
+    func ble_read(request: M::&[u8]) -> Status;
+    func ble_write(request: M::&[u8]) -> Status;
+    func ble_set_pair_passkey(passkey: Passkey) -> Status;
+}

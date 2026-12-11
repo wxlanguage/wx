@@ -1,0 +1,100 @@
+// Host time wrappers (`time` namespace): swarm wall clock, monotonic uptime, and wait.
+use super::{M, host};
+use super::host::{Result, Status};
+use super::postcard::{Decoder, Encoder};
+
+/// Rust `core::time::Duration` equivalent (`secs: u64`, `nanos: u32`).
+pub struct Duration(pub secs: u64, pub nanos: u32);
+
+impl Duration {
+    pub const ZERO: Self = Self{ secs: 0, nanos: 0 };
+
+    /// Maximum Postcard-encoded size of a `Duration` (10-byte u64 + 5-byte u32).
+    pub const POSTCARD_MAX_SIZE: u32 = 15;
+
+    pub func new(secs: u64, nanos: u32) -> Self {
+        Self{ secs, nanos }
+    }
+
+    pub func from_secs(secs: u64) -> Self {
+        Self{ secs, nanos: 0 }
+    }
+
+    pub func from_millis(millis: u64) -> Self {
+        local secs = millis / 1000;
+        local rem = millis % 1000;
+        local nanos = (rem * 1_000_000).wrap_u32();
+        Self{ secs, nanos }
+    }
+
+    pub func from_micros(micros: u64) -> Self {
+        local secs = micros / 1_000_000;
+        local rem = micros % 1_000_000;
+        local nanos = (rem * 1000).wrap_u32();
+        Self{ secs, nanos }
+    }
+
+    pub func from_nanos(nanos: u64) -> Self {
+        local secs = nanos / 1_000_000_000;
+        local rem = nanos % 1_000_000_000;
+        local sub = rem.wrap_u32();
+        Self{ secs, nanos: sub }
+    }
+
+    pub func as_millis(self: Self) -> u64 {
+        self.secs * 1000 + (self.nanos / 1_000_000).extend_u64()
+    }
+
+    pub func encode(self: Self, enc: Encoder) -> Encoder {
+        enc.write_u64(self.secs).write_u32(self.nanos)
+    }
+
+    pub func decode(bytes: M::&[u8]) -> Result<Self> {
+        local secs = Decoder::new(bytes).read_u64();
+        if (secs.is_err()) { return Result::err(secs.status, Self::ZERO) };
+        local nanos = secs.next.read_u32();
+        if (nanos.is_err()) { return Result::err(nanos.status, Self::ZERO) };
+        Result::ok(Self{ secs: secs.value, nanos: nanos.value })
+    }
+}
+
+impl Duration: Eq;
+
+/// Pauses the cell for `duration`. `scratch` must be at least
+/// `Duration::POSTCARD_MAX_SIZE` (15) bytes.
+pub func wait(duration: Duration, scratch: M::*[u8]) -> Status {
+    local encoded = duration.encode(Encoder::new(scratch)).finish();
+    if (encoded.is_err()) { return encoded.status() };
+    host::time::wait_host(encoded.unwrap())
+}
+
+/// Returns swarm-synchronised wall-clock time since `UNIX_EPOCH`.
+/// `scratch` must be at least `Duration::POSTCARD_MAX_SIZE` (15) bytes.
+/// Returns `Status::EAGAIN` on embedded hosts before clock sync completes.
+pub func now(scratch: M::*[u8]) -> Result<Duration> {
+    if (scratch.len() < Duration::POSTCARD_MAX_SIZE) {
+        return Result::err(Status::ENOMEM, Duration::ZERO);
+    }
+    local res = host::time::now_host(scratch).into_result();
+    if (res.is_err()) { return Result::err(res.status(), Duration::ZERO) };
+    local len = res.unwrap();
+    if (len > scratch.len()) {
+        return Result::err(Status::GENERIC_ERROR, Duration::ZERO);
+    }
+    Duration::decode(scratch.subslice(0, len))
+}
+
+/// Returns monotonic host uptime since process start (edge) or boot (embedded).
+/// `scratch` must be at least `Duration::POSTCARD_MAX_SIZE` (15) bytes.
+pub func uptime(scratch: M::*[u8]) -> Result<Duration> {
+    if (scratch.len() < Duration::POSTCARD_MAX_SIZE) {
+        return Result::err(Status::ENOMEM, Duration::ZERO);
+    }
+    local res = host::time::uptime_host(scratch).into_result();
+    if (res.is_err()) { return Result::err(res.status(), Duration::ZERO) };
+    local len = res.unwrap();
+    if (len > scratch.len()) {
+        return Result::err(Status::GENERIC_ERROR, Duration::ZERO);
+    }
+    Duration::decode(scratch.subslice(0, len))
+}

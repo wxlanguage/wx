@@ -13,6 +13,9 @@ Linked changes:
    `T: Array where { const LEN: u8 }`.
 5. Array and string literals are arrays (`[const_int; 3]`, `[u8; 5]`),
    placed in a memory when coerced to a pointer; `{array}` and `{string}` go.
+   A string literal can also become a shared pointer to core's `String`
+   (`M::&String`), since its contents are always UTF-8: no escape writes a
+   lone byte (added 2026-12-05).
 6. `Sized`, a compiler-answered trait with untyped `SIZE` and `ALIGN`: a
    type's layout in linear memory. It replaces `size_of`/`align_of`, and
    `Array::SIZE` becomes `Array::LEN`.
@@ -68,6 +71,8 @@ After it:
   and a qualified path's root (`<[u8; 4] as Array>::LEN`) need nothing. See
   "Values are `StackValue`s".
 - `[T]` and `[T; N]` will be well-formed only when `T: Sized` (see "Sized").
+  Superseded 2026-11-25 (`pointee-and-sized.md`, "Infinite types"): elements
+  need only be well-formed and finite; `[[u8]; 4]` is runtime sized.
 - One place rule covers fields and elements: each place step goes through at
   most one pointer, so `p.field` is `p.*.field` and `s[i]` is `s.*[i]`.
 
@@ -228,6 +233,12 @@ struct Box<M: Memory, T>(p: M::*T);       // holds u32, [u8], later dyn alike
 - E2098 is "this position needs a `StackValue`", answered by the solver;
   E2130 and `may_be_slice` are gone, `id::<[u8]>` being an unmet bound of
   `id`'s own. `Slice` means only "has elements".
+- E2098 is retired (2026-12-06): an unmet `StackValue` is E2046, as every
+  bound the language requires is (an operator's trait, `Call`, `Sized` on a
+  place). The message states the bound, the label what requires it
+  ("required to hold a value here"), the note what the part is and the fix.
+  An untyped local (`local x = 0`) is this error, not E2003: its type is
+  known, and `const_int` has no value at runtime.
 - `dyn Tr` would be one more type that is neither, plus its pointer's shape.
 
 ### As implemented
@@ -316,7 +327,7 @@ field that makes it so.
 
 ```wx
 struct Message(header: u32, payload: [u8], checksum: [u8]);
-// metadata (count, count): payload's length, checksum's length
+// metadata ((), count, count): payload's length, checksum's length
 
 struct Image(pixels: [[u8]], palette: [u32]);
 // metadata ((count, count), count)
@@ -345,27 +356,35 @@ fn pointer_metadata(
 |---|---|
 | a `Sized` type | `()` |
 | `[T]` | `(size, metadata(T))` |
-| a struct, a tuple | the tuple of its fields' metadata in declaration order, `()` skipped |
+| `[T; N]` | `metadata(T)` |
+| a struct, a tuple | one part per field in declaration order, `()` for a sized one; all `()` is `()` |
 | an abstract type not assumed `Sized`, or a type holding one (`Wrap<T>`) | `None` |
 
-Interning does the collapsing: an empty tuple is `UNIT` and a tuple of one
-is its element, so `[u8]` gives `(Size, ())`, which is `Size`. Skipping `()`
-fields inside a longer tuple is explicit. In `heap` (`Size = u32`):
+A slice whose element is `Sized` gives `Size` alone, and interning makes a
+tuple of one its element, so `String(bytes: [u8])` gives `Size` as `[u8]`
+does. A struct keeps a `()` part for each sized field (decided 2026-12-05,
+replacing skipping them): a field's part then stays where it is whatever
+another field's type is, so in `Tagged<T>(value: T, name: [u8])` `name`'s
+metadata is part 1 even while `T`'s is unknown. Code that wants the counts
+without the `()`s reads `<P::Metadata as StackValue>::Flat`
+(`((), u32, u32)` flattens to `(u32, u32)`), which is held as the metadata
+is. In `heap` (`Size = u32`):
 
 | Pointee | Metadata |
 |---|---|
 | `u32`, `[u8; 4]` | `()` |
 | `[u8]` | `u32` |
 | `[[f32]]` | `(u32, u32)`: rows, columns |
-| `Message(header: u32, payload: [u8], checksum: [u8])` | `(u32, u32)` |
+| `Message(header: u32, payload: [u8], checksum: [u8])` | `((), u32, u32)` |
 | `Image(pixels: [[u8]], palette: [u32])` | `((u32, u32), u32)` |
 
 and in an abstract memory each `u32` is `M::Size`. A slice of slices is
 rectangular: every element shares the one inner metadata.
 
 - A pointer's representation is its address, then
-  `push_stack_elements(metadata)`, which already flattens nested tuples;
-  `push_stack_elements`, `layout.rs`'s pointer piece and `eval.rs` read it
+  the metadata's elements, nested tuples flattened (`push_opened_elements`
+  in `solver.rs`); the representation, `layout.rs`'s pointer piece and
+  `eval.rs` read it
   (`pointer_metadata`; `is_fat_pointee` is gone).
 - A layout's `Count(i)` (see "Layouts are expressions") is the i-th element
   of the flattened metadata, the order the representation uses.
@@ -462,6 +481,10 @@ inside the compiler as `<T as Pointee>::Metadata<M::Size>`, which also
 makes the two rigid forms above one type; the `Pointer` API does not
 change.
 
+Revisited 2026-11-25 (`pointee-and-sized.md`): metadata moves to a
+`Pointee` trait with `type Metadata<Size: PointerSize>`, `Sized: Pointee`,
+and `Pointer`'s metadata is derived from it.
+
 What the trait does not change yet:
 
 - `len()` on a slice reads the first count, as it does now.
@@ -485,21 +508,22 @@ What the trait does not change yet:
 A length (`Type::Value { bits }`) is a natural number. It has no type of its
 own:
 
-- `[T; N]` is well-formed for any `N`.
-- `M::&[T; N]` is well-formed only when `N` fits `M::Size`: `CheckConstantRepresentable`
-  is recorded by the pointer, not the array (`length_representable`), a concrete
-  `Size`'s range (E2005), or every member of the typesets an abstract `Size`
-  is bounded by (`PointerSize`, so `u32`; E2033). It may later tighten to
-  `<[T; N] as Sized>::SIZE`, the real addressing limit. A pointer type made by
-  substitution (`M::&S` with `S = [u8; N]`) is not checked again: see the
+- A length is a non-negative integer with no type of its own, checked
+  against a range wherever it is written (`TypeObligation::LengthFits`,
+  `notes/constant-parameters.md`, "Lengths"): a literal's or an untyped
+  constant's value, a typed constant's or a constant parameter's type.
+- `[T; N]` in no memory: `N` is representable as `u64`. `Bool`, `Char` and
+  negative values are no lengths.
+- `M::&[T; N]`: `N` is representable as `M::Size`, a concrete `Size`'s range
+  (E2005) or every member of the typesets an abstract `Size` is bounded by
+  (`PointerSize`, so `u32`; E2033). Checked for the array a pointer holds
+  written there or through an alias. It may later tighten to
+  `<[T; N] as Sized>::SIZE`, the real addressing limit. A pointer type made
+  by substitution (`M::&S` with `S = [u8; N]`) is not checked again: see the
   open point under "Representability clauses".
 - At runtime a count is only ever read through a pointer, where it has the
   type `M::Size`: `len<M>(self: M::&Self) -> M::Size` returns the fat
   pointer's length or `N`.
-- A constant named as a length must have the pointer's `Size` as its type, or
-  be an untyped `const_int` count that fits it (`CheckConstantType`, also
-  recorded by the pointer). A bare array type's constant length is not
-  checked for its type yet.
 
 ## The slice traits
 
@@ -678,6 +702,28 @@ func f<T: Array where { const LEN: u8 }>() -> u8 { T::LEN }  // fine
   is not an equality.
 - Clauses are written, never implied by the types in a signature (the
   2026-10-17 rule: no implied bounds).
+- A typeset bound gives the values instead (2026-12-06): typesets are closed,
+  so an integer trait constant over a `Self` bounded by one is read for each
+  member (`UntypedValue::Abstract`'s values), and each value must be representable,
+  as a literal's must be for every member. `<T as Sized>::SIZE` with
+  `T: Integer` is 1, 2, 4 or 8, so it fits `u8` and any `M::Size` with no
+  clause written. This is not an implied bound: nothing is read from the
+  shapes of a signature's types; it is what the written bound `T: Integer`
+  already says, the way a supertrait's clauses are inherited. A member that
+  does not fit is named in E2101 ("its value `300` for `Block`"). A written
+  clause still takes precedence: `T: Wide where { const SIZE: u8 }` narrows
+  the members a caller may pass, so the body may rely on it even though
+  `Wide` has a member that does not fit. A `Self` bounded by several
+  typesets is one of each, so it is read for the members they share, as a
+  literal is checked against them: `T: Integer + Wide` is only `u8`. Typesets
+  that share none, or an empty one, leave no type `T` may be: what holds for
+  each of its types holds for `T`, so its values, literals and constants, are
+  all representable. Such a function can never be called, and nothing of its
+  body reaches code generation; that is not reported (a lint could, from the
+  same `ConcreteTypes` query). An unbounded `T` is `Open`, which is distinct:
+  nothing is known of it, and an untyped value cannot be given it. User
+  trait constants do not benefit until an impl can
+  define an untyped constant (E2085).
 - A bound never states a constant's type. A constant's type is its
   declaration's (and the associated types it names); the one thing a bound
   says about a constant is representability, which means something only for
@@ -691,10 +737,11 @@ func f<T: Array where { const LEN: u8 }>() -> u8 { T::LEN }  // fine
   the declared type; no clause is built.
 - `const LEN = 4` (a value, rustc's `ConstEquate`) is parsed and reported
   unsupported (E2085).
-- Open: a pointer to an abstract count, `M::&[u8; T::LEN]`, needs `T::LEN`
-  representable as `M::Size` for well-formedness. Either the signature writes
-  the clause, or the obligation is proved where the signature is
-  instantiated, as `M::&S` with `S: Array` already has to work.
+- A pointer to an abstract length, `M::&[u8; T::LEN]`, needs `T::LEN`
+  representable as `M::Size`: the signature writes the clause
+  (`T: Array where { const LEN: u32 }`), decided 2026-11-29
+  (`notes/constant-parameters.md`, "Lengths"). `M::&S` with `S: Array` made by
+  substitution is still not checked again.
 
 ## Sized
 
@@ -751,7 +798,9 @@ Where it is required:
   `func get<M: Memory, T>(p: M::&T) -> T { p.* }` needs `T: Sized`, which says
   that a `funcref` cannot be loaded from memory.
 - An element of an array is `Sized` by its well-formedness; an element of a
-  slice only needs a layout, so `[[u8]]` is well-formed. `Slice::Value`
+  slice only needs a layout, so `[[u8]]` is well-formed. (Superseded
+  2026-11-25, `pointee-and-sized.md`: an array's element need not be
+  `Sized` either, so `[[u8]; 4]` is well-formed and runtime sized.) `Slice::Value`
   carries no bound (`[[u8]]`'s is `[u8]`); generic code that loads elements
   states `Value: Sized`.
 
@@ -785,6 +834,22 @@ are the same expressions (see "Unsized fields"), and MIR lowers the ones
 that read a count to arithmetic on the metadata the pointer carries. A type
 with no layout (a reference, an abstract type of unknown shape) is no
 expression at all.
+Implemented on 2026-12-05 for unsized types only (`layout.rs`): a `Sized`
+type keeps its numeric `Layout`, and an unsized one has an `UnsizedLayout`,
+a size and field offsets as interned `Size` nodes over its own counts, an
+alignment and its count, cached per concrete type. Decided with it:
+
+- Two representations, so every reader of a sized layout stays numeric; one
+  may replace both later if it costs the same.
+- Unsized fields are placed in declaration order after the sized ones, which
+  `placement` orders as for a sized aggregate; sorting them may come later.
+- A part's counts are its own: embedding its size shifts its `Count`s to
+  where its run starts in the whole's.
+- Nodes fold as they are built, including an `AlignUp` the expression already
+  guarantees, so `[u32]` tails emit no masking.
+- Lowering emits the arithmetic unchecked: an overflowing size wraps, until
+  build profiles add traps.
+
 - Not on a pointer type: `M::&T` for a `T` not `Sized` is well-formed, as in
   Rust, or every trait with a `self: M::&Self` method (`Allocator`) would need
   `Sized` as a supertrait. If a useless `heap::&funcref` should be refused,

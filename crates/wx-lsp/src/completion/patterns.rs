@@ -7,9 +7,9 @@ use wx_compiler::ast::{self, AST, Destructure, Pattern, PatternElement};
 use wx_compiler::diagnostics::{SourceSpan, TextSpan};
 use wx_compiler::symbols::StringInterner;
 use wx_compiler::tir::{
-	BodyOwner, ConstIdx, DeclKind, Definition, FieldIdx, FieldListShape,
-	FieldOwner, NameUse, Operand, Reference, Semantics, Site, Type, TypeIndex,
-	TypeList, positional_pattern_gap,
+	BodyOwner, ConstIdx, Definition, FieldIdx, FieldListShape, FieldOwner,
+	NameUse, Operand, Semantics, Site, Type, TypeIndex, TypeList,
+	positional_pattern_gap,
 };
 use wx_compiler::vfs::FileId;
 
@@ -43,6 +43,7 @@ pub(crate) enum PatternForms {
 fn constructor_item(
 	snapshot: &Snapshot,
 	name: SymbolU32,
+	definition: Definition,
 	owner: FieldOwner,
 	suffix: &str,
 	options: CompletionSupport,
@@ -53,7 +54,6 @@ fn constructor_item(
 	} else {
 		('(', ')')
 	};
-	let definition = Definition::Item(owner.loc(&snapshot.sema.decls));
 	let mut item = reference_item(
 		snapshot,
 		name,
@@ -123,37 +123,62 @@ pub(super) fn complete(
 	});
 	let candidates = match (prefix, resolved_prefix) {
 		(None, _) => snapshot.sema.names_at(owner, offset, NameUse::Pattern),
-		(Some(_), Some(Definition::Item(loc))) => {
-			snapshot.sema.names_in(scope, loc, NameUse::Pattern)
+		(Some(_), Some(prefix)) => {
+			let mut names = match prefix {
+				Definition::Item(loc) => {
+					snapshot.sema.names_in(scope, loc, NameUse::Pattern)
+				}
+				_ => Vec::new(),
+			};
+			for (name, definition) in snapshot.sema.type_member_names(
+				&snapshot.strings,
+				declaration,
+				prefix,
+				NameUse::Pattern,
+			) {
+				if !names.iter().any(|&(listed, _)| listed == name) {
+					names.push((name, definition));
+				}
+			}
+			names
 		}
-		_ => return Some(items),
+		(Some(_), None) => return Some(items),
 	};
 	let source = &snapshot.compilation.files.get(file).ok()?.source;
 	let suffix =
 		after_name(source, snapshot.compilation.comments(file), offset);
 	let constructor = match *snapshot.sema.types.resolve(expected) {
-		Type::Enum { enum_index } if forms == PatternForms::Tests => {
+		Type::Enum { enum_index, .. } if forms == PatternForms::Tests => {
 			let enum_loc =
 				snapshot.sema.decls.enums[usize::from(enum_index)].loc;
-			// The qualifier may already name this enum; otherwise a visible
-			// enum name in the selected namespace supplies the insertion path.
-			let qualifier =
-				if resolved_prefix == Some(Definition::Item(enum_loc)) {
-					Some(String::new())
-				} else {
-					candidates
-						.iter()
-						.find(|(_, definition)| {
-							*definition == Definition::Item(enum_loc)
+			// The qualifier may already name this enum (directly, or through
+			// an alias or `Self`); otherwise a visible enum or alias name in
+			// the selected namespace supplies the insertion path.
+			let qualifier = if resolved_prefix
+				.and_then(|definition| snapshot.sema.field_owner_of(definition))
+				== Some(FieldOwner::Enum(enum_index))
+			{
+				Some(String::new())
+			} else {
+				candidates
+					.iter()
+					.find(|(_, definition)| {
+						*definition == Definition::Item(enum_loc)
+					})
+					.or_else(|| {
+						candidates.iter().find(|(_, definition)| {
+							snapshot.sema.field_owner_of(*definition)
+								== Some(FieldOwner::Enum(enum_index))
 						})
-						.map(|&(name, _)| {
-							let name = snapshot
-								.strings
-								.resolve(name)
-								.expect("a listed name is interned");
-							format!("{name}::")
-						})
-				};
+					})
+					.map(|&(name, _)| {
+						let name = snapshot
+							.strings
+							.resolve(name)
+							.expect("a listed name is interned");
+						format!("{name}::")
+					})
+			};
 			if let Some(qualifier) = qualifier {
 				let variants =
 					snapshot.sema.names_in(scope, enum_loc, NameUse::Pattern);
@@ -192,18 +217,17 @@ pub(super) fn complete(
 			}
 			None
 		}
-		Type::Enum { enum_index } => Some(FieldOwner::Enum(enum_index)),
+		Type::Enum { enum_index, .. } => Some(FieldOwner::Enum(enum_index)),
 		Type::Struct { struct_index, .. } => {
 			Some(FieldOwner::Struct(struct_index))
 		}
 		_ => None,
 	};
 	if let Some(owner) = constructor {
-		let loc = owner.loc(&snapshot.sema.decls);
 		for (name, definition) in candidates {
-			if definition == Definition::Item(loc) {
+			if snapshot.sema.field_owner_of(definition) == Some(owner) {
 				items.push(constructor_item(
-					snapshot, name, owner, suffix, options,
+					snapshot, name, definition, owner, suffix, options,
 				));
 			}
 		}
@@ -281,18 +305,18 @@ impl PatternContext<'_> {
 			let Some(ty) = body.pattern_type_of(self.ast, pattern) else {
 				continue;
 			};
-			let Type::Enum { enum_index } = *self.sema.types.resolve(ty) else {
+			let Type::Enum { enum_index, .. } = *self.sema.types.resolve(ty)
+			else {
 				continue;
 			};
 			let Some(segment) = self.ast.list(path).last() else {
 				continue;
 			};
 			let site =
-				Site::Value(SourceSpan::new(self.file, segment.ident.span));
-			if let Some(Reference::Item { item, .. }) =
-				self.references.get(&site)
-				&& self.sema.declaration_kind(*item)
-					== DeclKind::Enum(enum_index)
+				Site::Name(SourceSpan::new(self.file, segment.ident.span));
+			if let Some(reference) = self.references.get(&site)
+				&& self.sema.field_owner_of(reference.definition())
+					== Some(FieldOwner::Enum(enum_index))
 			{
 				return PatternForms::Bindings;
 			}
@@ -412,22 +436,18 @@ impl PatternContext<'_> {
 		let path = self.ast.list(path);
 		// Written generic arguments have no source-to-checked-type query yet.
 		// Do not ignore a conflicting argument or recheck its syntax here.
-		if path.iter().any(|segment| !segment.type_args.is_empty()) {
+		if path.iter().any(|segment| segment.type_args.is_some()) {
 			return None;
 		}
 		let site =
-			Site::Value(SourceSpan::new(self.file, path.last()?.ident.span));
-		let Reference::Item { item, .. } =
-			self.references.get(&site).copied()?
-		else {
-			return None;
-		};
+			Site::Name(SourceSpan::new(self.file, path.last()?.ident.span));
+		let reference = self.references.get(&site).copied()?;
 		let fields = match (
-			self.sema.declaration_kind(item),
+			self.sema.field_owner_of(reference.definition())?,
 			*self.sema.types.resolve(expected),
 		) {
 			(
-				DeclKind::Struct(written),
+				FieldOwner::Struct(written),
 				Type::Struct {
 					struct_index,
 					type_args,
@@ -436,12 +456,11 @@ impl PatternContext<'_> {
 				owner: FieldOwner::Struct(written),
 				args: type_args,
 			},
-			(DeclKind::Enum(written), Type::Enum { enum_index })
+			(FieldOwner::Enum(written), Type::Enum { enum_index, .. })
 				if written == enum_index =>
 			{
-				let field_owner = FieldOwner::Enum(written);
 				Fields {
-					owner: field_owner,
+					owner: FieldOwner::Enum(written),
 					args: TypeList::EMPTY,
 				}
 			}
@@ -467,11 +486,11 @@ impl PatternContext<'_> {
 	) -> Option<TypeIndex> {
 		let ty = match fields.owner {
 			FieldOwner::Struct(index) => {
-				let signature = &self.sema.structs[usize::from(index)];
-				let ty = self.sema.types.list(signature.field_types)[field];
-				let env = signature.type_params;
+				let ty = self.sema.structs[usize::from(index)]
+					.field_types()
+					.get(&self.sema.types, field);
 				let args = self.sema.types.list(fields.args).to_vec();
-				self.sema.substitute_type(ty, env, &args)
+				self.sema.instantiate(ty, &args)
 			}
 			FieldOwner::Enum(index) => self
 				.sema
@@ -578,7 +597,7 @@ mod tests {
 				.kinds
 				.iter()
 				.position(|kind| matches!(kind, ast::Expression::Match { .. }))
-				.map(|at| ast::ExprId(at as u32))
+				.map(|at| ast::ExprId::new(at as u32))
 				.unwrap();
 			Self {
 				source: source.into(),
@@ -852,7 +871,7 @@ mod tests {
 
 	#[test]
 	fn unresolved_and_incompatible_owners_are_not_guessed() {
-		for constructor in ["Unknown", "Other", "Holder::<u32>"] {
+		for constructor in ["Unknown", "Other", "Holder::<T = u32>"] {
 			let mut case = Case::new(&format!(
 				"struct Holder<T>(value: T);
 				 struct Other(value: u32);
@@ -873,7 +892,7 @@ mod tests {
 		let mut case = Case::new(
 			"struct Holder<T>(value: T);
 			 func f(value: Holder<Bool>) {
-				match (value) { Holder::<Bool>{ value: target } => {} }
+				match (value) { Holder::<T = Bool>{ value: target } => {} }
 			 }",
 		);
 		case.expect_pattern("target", "Bool");

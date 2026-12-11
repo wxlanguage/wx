@@ -27,6 +27,8 @@
 // The return value is the number of reply bytes written at `output_ptr`.
 // Replies are plain text (no `parse_mode`), so there is no markup to escape.
 
+use ptr::RawPtr;
+
 import "host" as host {
     memory io: u32;
     /// A seed for the bot's own xorshift generator. The host should use a real
@@ -88,7 +90,7 @@ impl Response {
         local start = self.len;
         local res = loop (res = self, rest = value) {
             local digit = rest % 10;
-            local next = res.push(transmute('0' + digit));
+            local next = res.push(intrinsics::transmute('0' + digit));
             local more = rest / 10;
             if (more == 0) { break next };
             (next, more)
@@ -100,10 +102,8 @@ impl Response {
         if (value == 0) { return self.push('0') };
         local start = self.len;
         local res = loop (res = self, rest = value) {
-            local digit = transmute::<i32, u32>(
-                i32_wrap_i64(transmute::<u64, i64>(rest % 10)),
-            );
-            local next = res.push(transmute('0' + digit));
+            local digit = (rest % 10).wrap_u32();
+            local next = res.push(intrinsics::transmute('0' + digit));
             local more = rest / 10;
             if (more == 0) { break next };
             (next, more)
@@ -115,9 +115,9 @@ impl Response {
     /// fits in a `u64`.
     pub func signed64(self: Self, value: i64) -> Self {
         local (negative, magnitude) = if (value < 0) {
-            (True, 0 - transmute::<i64, u64>(value))
+            (True, 0 - intrinsics::transmute::<Into = u64>(value))
         } else {
-            (False, transmute::<i64, u64>(value))
+            (False, intrinsics::transmute::<Into = u64>(value))
         };
         local res = if (negative) { self.push('-') } else { self };
         res.decimal64(magnitude)
@@ -157,9 +157,9 @@ impl Response {
 
 func hex_digit(nibble: u32) -> u8 {
     if (nibble < 10) {
-        transmute('0' + nibble)
+        intrinsics::transmute('0' + nibble)
     } else {
-        transmute('a' + nibble - 10)
+        intrinsics::transmute('a' + nibble - 10)
     }
 }
 
@@ -188,12 +188,12 @@ pub func is_space(byte: u8) -> Bool {
 
 pub func tail(text: Input, at: u32) -> Input {
     if (at >= text.len()) { return "" };
-    slice_from_parts(text[at].&, text.len() - at)
+    ptr::slice_from_parts(text[at].&, text.len() - at)
 }
 
 pub func prefix(text: Input, end: u32) -> Input {
     if (end >= text.len()) { return text };
-    slice_from_parts(text.as_ref(), end)
+    text.subslice(0, end)
 }
 
 pub func trim_start(text: Input) -> Input {
@@ -208,7 +208,7 @@ pub func trim_end(text: Input) -> Input {
     loop (end: u32 = text.len()) {
         if (end == 0) { break "" };
         if (!is_space(text[end - 1])) {
-            break slice_from_parts(text.as_ref(), end)
+            break text.subslice(0, end);
         }
         continue end - 1;
     }
@@ -222,7 +222,7 @@ pub func split_word(text: Input) -> (Input, Input) {
     loop (at: u32 = 0) {
         if (at == text.len()) { break (text, "") };
         if (is_space(text[at])) {
-            break (prefix(text, at), trim_start(tail(text, at + 1)))
+            break (prefix(text, at), trim_start(tail(text, at + 1)));
         }
         continue at + 1;
     }
@@ -241,9 +241,11 @@ pub func command_name(word: Input) -> Input {
     if (word.len() <= 1) { return "" };
     loop (end: u32 = 1) {
         if (end == word.len()) {
-            break slice_from_parts(word[1].&, word.len() - 1)
+            break ptr::slice_from_parts(word[1].&, word.len() - 1);
         }
-        if (word[end] == '@') { break slice_from_parts(word[1].&, end - 1) };
+        if (word[end] == '@') {
+            break ptr::slice_from_parts(word[1].&, end - 1);
+        }
         continue end + 1;
     }
 }
@@ -257,14 +259,14 @@ pub func eq_text(input: Input, text: Text) -> Bool {
     }
 }
 
-pub func parse_u32(text: Input) -> (Bool, u32) {
-    if (text.len() == 0) { return (False, 0) };
+pub func parse_u32(text: Input) -> Option<u32> {
+    if (text.len() == 0) { return None() };
     loop (i: u32 = 0, value: u32 = 0) {
-        if (i == text.len()) { break (True, value) };
+        if (i == text.len()) { break Some(value) };
         local byte = text[i];
-        if (byte < '0' || byte > '9') { break (False, 0) };
-        local digit = transmute::<u8, u32>(byte - '0');
-        if (value > (0xFFFFFFFF - digit) / 10) { break (False, 0) };
+        if (!byte.is_ascii_digit()) { break None() };
+        local digit = (byte - '0').extend_u32();
+        if (value > (0xFFFFFFFF - digit) / 10) { break None() };
         continue (i + 1, value * 10 + digit);
     }
 }
@@ -359,10 +361,10 @@ pub func help<A: StackValue>(
 func find_command<A: StackValue>(
     commands: text::&[Command<A>],
     name: Input,
-) -> (Bool, u32) {
+) -> Option<u32> {
     loop (i: u32 = 0) {
-        if (i == commands.len()) { break (False, 0) };
-        if (eq_text(name, commands[i].name)) { break (True, i) };
+        if (i == commands.len()) { break None() };
+        if (eq_text(name, commands[i].name)) { break Some(i) };
         continue i + 1;
     }
 }
@@ -384,12 +386,12 @@ pub func serve<B: Bot>(
     if (text[0] == '/') {
         local (word, args) = split_word(text);
         local name = command_name(word);
-        local (found, index) = find_command(commands, name);
-        if (found) {
-            local action = commands[index].action;
-            return bot.command(res, ctx, action, args).written()
+        local found = find_command(commands, name);
+        if (found.is_some()) {
+            local action = commands[found.unwrap()].action;
+            return bot.command(res, ctx, action, args).written();
         }
-        return bot.unknown(res, ctx, name).written()
+        return bot.unknown(res, ctx, name).written();
     }
 
     bot.message(res, ctx, text).written()
@@ -406,12 +408,12 @@ pub func serve_raw<B: Bot>(
     output_ptr: u32,
     output_cap: u32,
 ) -> u32 {
-    local input = slice_from_parts(
-        RawPtr::<host::io, u8>::from_addr(input_ptr).as_ref(),
+    local input = ptr::slice_from_parts(
+        RawPtr::<Mem = host::io, T = u8>::from_addr(input_ptr).as_ref(),
         input_len,
     );
-    local output = slice_from_parts_mut(
-        RawPtr::<host::io, u8>::from_addr(output_ptr).as_ptr(),
+    local output = ptr::slice_from_parts_mut(
+        RawPtr::<Mem = host::io, T = u8>::from_addr(output_ptr).as_ptr(),
         output_cap,
     );
     serve(bot, commands, chat_id, input, output)

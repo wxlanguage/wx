@@ -10,6 +10,8 @@
 //   │  static data │  alloc 0 │  alloc 1 │  alloc 2 │  (free)   │
 //   └──────────────┴──────────┴──────────┴──────────┴────── ·· ─┘
 //   0          DATA_END                            bump      heap end
+use ptr::RawPtr;
+
 #[memory_limits{ min_pages: 1 }]
 memory heap: u32; // start with one 64 KiB page
 
@@ -22,10 +24,12 @@ global mut bump: u32 = 4;
 
 // ── core allocator ────────────────────────────────────────────────────────────
 // Allocates space for one T, respecting its alignment.
-pub func alloc<T: StackValue>() -> heap::*T {
-    local ptr = RawPtr::<heap, T>::from_addr(bump.get())
-        .align_up(align_of::<T, heap>());
-    local new_end = ptr.addr() + size_of::<T, heap>();
+pub func alloc<
+    T: Sized::{ const SIZE: heap::Size, const ALIGN: heap::Size },
+>() -> heap::*T {
+    local ptr =
+        RawPtr::<Mem = heap, T>::from_addr(bump.get()).align_up(T::ALIGN);
+    local new_end = ptr.addr() + T::SIZE;
     local cur_end = heap.size_bytes();
     if (new_end > cur_end) {
         local needed =
@@ -48,7 +52,7 @@ struct Node(value: i32, next: RawPtr<heap, Node>);
 
 impl Node {
     pub func new(value: i32, next: RawPtr<heap, Node>) -> RawPtr<heap, Node> {
-        local n = alloc::<Node>();
+        local n = alloc::<T = Node>();
         n.* = Node{ value, next };
         RawPtr::from_ptr(n)
     }

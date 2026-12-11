@@ -1,0 +1,103 @@
+typeset AsciiScalar { Char, u8 }
+
+pub trait Ascii: AsciiScalar + PartialOrd {
+    func to_ascii_uppercase(self: Self) -> Self;
+    func to_ascii_lowercase(self: Self) -> Self;
+
+    #[inline]
+    func is_ascii(self: Self) -> Bool {
+        self <= '\x7F'
+    }
+
+    #[inline]
+    func is_ascii_uppercase(self: Self) -> Bool {
+        self >= 'A' && self <= 'Z'
+    }
+
+    #[inline]
+    func is_ascii_lowercase(self: Self) -> Bool {
+        self >= 'a' && self <= 'z'
+    }
+
+    #[inline]
+    func is_ascii_alphabetic(self: Self) -> Bool {
+        self.is_ascii_uppercase() | self.is_ascii_lowercase()
+    }
+
+    #[inline]
+    func is_ascii_digit(self: Self) -> Bool {
+        self >= '0' && self <= '9'
+    }
+
+    #[inline]
+    func is_ascii_alphanumeric(self: Self) -> Bool {
+        self.is_ascii_alphabetic() | self.is_ascii_digit()
+    }
+
+    #[inline]
+    func is_ascii_whitespace(self: Self) -> Bool {
+        self == '\t'
+            || self == '\n'
+            || self == '\x0C'
+            || self == '\r'
+            || self == ' '
+    }
+
+    #[inline]
+    func is_ascii_control(self: Self) -> Bool {
+        (self <= '\x1F') | (self == '\x7F')
+    }
+
+    #[inline]
+    func is_ascii_hexdigit(self: Self) -> Bool {
+        self.is_ascii_digit()
+            | (self >= 'A' && self <= 'F')
+            | (self >= 'a' && self <= 'f')
+    }
+
+    #[inline]
+    func is_ascii_punctuation(self: Self) -> Bool {
+        (self >= '!' && self <= '/')
+            | (self >= ':' && self <= '@')
+            | (self >= '[' && self <= '`')
+            | (self >= '{' && self <= '~')
+    }
+
+    #[inline]
+    func is_ascii_graphic(self: Self) -> Bool {
+        self >= '!' && self <= '~'
+    }
+
+    #[inline]
+    func eq_ignore_ascii_case(self: Self, other: Self) -> Bool {
+        self.to_ascii_lowercase() == other.to_ascii_lowercase()
+    }
+}
+
+impl Char: Ascii {
+    #[inline]
+    func to_ascii_uppercase(self: Self) -> Self {
+        // SAFETY: clearing bit 5 of an ASCII lowercase letter gives its
+        // uppercase letter.
+        if (self.is_ascii_lowercase()) { Char(self.value ^ 0x20) } else { self }
+    }
+
+    #[inline]
+    func to_ascii_lowercase(self: Self) -> Self {
+        // SAFETY: setting bit 5 of an ASCII uppercase letter gives its
+        // lowercase letter.
+        if (self.is_ascii_uppercase()) { Char(self.value ^ 0x20) } else { self }
+    }
+}
+
+impl u8: Ascii {
+    #[inline]
+    func to_ascii_uppercase(self: Self) -> Self {
+        if (self.is_ascii_lowercase()) { self ^ 0x20 } else { self }
+    }
+
+    #[inline]
+    func to_ascii_lowercase(self: Self) -> Self {
+        if (self.is_ascii_uppercase()) { self ^ 0x20 } else { self }
+    }
+}

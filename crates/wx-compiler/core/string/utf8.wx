@@ -1,0 +1,141 @@
+//! The UTF-8 encoding rules: a character is one to four bytes, a code unit
+//! sequence. Private to `string`, which reads and checks text with them;
+//! `Utf8Char` is the one item it re-exports.
+
+/// How many code units, bytes, one character's sequence takes.
+pub enum Utf8Len(value: u32) {
+    One = 1,
+    Two = 2,
+    Three = 3,
+    Four = 4,
+}
+
+/// The code unit sequence of one character, as one value: its `len`
+/// bytes, the first in the lowest eight bits of `bytes`. Made only by
+/// encoding a `Char`, so they are always valid UTF-8.
+pub struct Utf8Char(bytes: u32, len: Utf8Len);
+
+impl Utf8Char {
+    /// How many bytes the sequence takes, from one to four.
+    #[inline]
+    pub func len(self: Self) -> u32 {
+        local Utf8Len(len) = self.len;
+        len
+    }
+
+    /// The byte at `index`. Traps unless `index < len`.
+    #[inline]
+    pub func byte(self: Self, index: u32) -> u8 {
+        if (index >= self.len()) { trap() };
+        (self.bytes >> (index * 8)).wrap_u8()
+    }
+}
+
+impl Char {
+    /// The UTF-8 code unit sequence of `self`.
+    #[inline]
+    pub func encode_utf8(self: Self) -> Utf8Char {
+        local Char(value) = self;
+        if (value < 0x80) {
+            return Utf8Char{ bytes: value, len: Utf8Len::One };
+        }
+        local last = continuation(value);
+        if (value < 0x800) {
+            return Utf8Char{
+                bytes: (0xC0 | (value >> 6)) | (last << 8),
+                len: Utf8Len::Two,
+            };
+        }
+        local middle = continuation(value >> 6);
+        if (value < 0x10000) {
+            return Utf8Char{
+                bytes: (0xE0 | (value >> 12)) | (middle << 8) | (last << 16),
+                len: Utf8Len::Three,
+            };
+        }
+        Utf8Char{
+            bytes: (0xF0 | (value >> 18))
+                | (continuation(value >> 12) << 8)
+                | (middle << 16)
+                | (last << 24),
+            len: Utf8Len::Four,
+        }
+    }
+}
+
+/// The continuation byte holding the low six bits of `bits`.
+#[inline]
+func continuation(bits: u32) -> u32 {
+    0x80 | (bits & 0x3F)
+}
+
+/// Whether `b` continues a sequence rather than starting one.
+#[inline]
+pub func is_continuation(b: u8) -> Bool {
+    (b & 0xC0) == 0x80
+}
+
+/// How many bytes from the start of `bytes` are well-formed UTF-8: the
+/// offset of the first sequence that is not, or the length when all are.
+pub func valid_up_to<M: Memory>(bytes: M::&[u8]) -> M::Size {
+    local len = bytes.len();
+    loop (at: M::Size = 0) {
+        if (at == len) { break at };
+        local b = bytes[at];
+        if (b < 0x80) { continue at + 1 };
+        local (low, high, width) = sequence::<M>(b);
+        if (width == 0 || width > len - at) { break at };
+        local second = bytes[at + 1];
+        if (second < low || second > high) { break at };
+        if (width >= 3 && !is_continuation(bytes[at + 2])) { break at };
+        if (width == 4 && !is_continuation(bytes[at + 3])) { break at };
+        continue at + width;
+    }
+}
+
+/// The character starting at byte `at` of valid UTF-8, and its length.
+///
+/// # Safety
+///
+/// `bytes` must be valid UTF-8 and `at` the start of a character;
+/// otherwise the result may be no Unicode scalar value.
+pub func decode<M: Memory>(bytes: M::&[u8], at: M::Size) -> (Char, M::Size) {
+    // SAFETY: valid UTF-8 encodes only scalar values, so each
+    // `from_u32_unchecked` below gets one.
+    local b = bytes[at].extend_u32();
+    if (b < 0x80) { return (Char::from_u32_unchecked(b), 1) };
+    local one = continuation_bits(bytes, at + 1);
+    if (b < 0xE0) {
+        return (Char::from_u32_unchecked(((b & 0x1F) << 6) | one), 2);
+    }
+    local two = (one << 6) | continuation_bits(bytes, at + 2);
+    if (b < 0xF0) {
+        return (Char::from_u32_unchecked(((b & 0x0F) << 12) | two), 3);
+    }
+    (
+        Char::from_u32_unchecked(
+            ((b & 0x07) << 18) | (two << 6) | continuation_bits(bytes, at + 3),
+        ),
+        4,
+    )
+}
+
+/// For the first byte `b` of a sequence: the range its second byte falls in,
+/// and its length, which is 0 when no sequence starts with `b`.
+func sequence<M: Memory>(b: u8) -> (u8, u8, M::Size) {
+    if (b >= 0xC2 && b <= 0xDF) { return (0x80, 0xBF, 2) };
+    if (b == 0xE0) { return (0xA0, 0xBF, 3) };
+    if (b >= 0xE1 && b <= 0xEC) { return (0x80, 0xBF, 3) };
+    if (b == 0xED) { return (0x80, 0x9F, 3) };
+    if (b >= 0xEE && b <= 0xEF) { return (0x80, 0xBF, 3) };
+    if (b == 0xF0) { return (0x90, 0xBF, 4) };
+    if (b >= 0xF1 && b <= 0xF3) { return (0x80, 0xBF, 4) };
+    if (b == 0xF4) { return (0x80, 0x8F, 4) };
+    (0, 0, 0)
+}
+
+/// The six bits of the continuation byte at `at`.
+#[inline]
+func continuation_bits<M: Memory>(bytes: M::&[u8], at: M::Size) -> u32 {
+    bytes[at].extend_u32() & 0x3F
+}

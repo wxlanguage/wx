@@ -182,12 +182,12 @@ fn compilation_units_share_a_caller_owned_interner() {
 	fn function_name(unit: &CompilationUnit) -> SymbolU32 {
 		let package = &unit.packages[unit.root_package.as_usize()];
 		let module = &package.modules[package.root.as_usize()];
-		let ast::Item::Function { signature, .. } =
+		let ast::Item::Function { header, .. } =
 			unit.ast(module.file_id).list(unit.ast(module.file_id).root)[0]
 		else {
 			panic!("expected a function");
 		};
-		unit.ast(module.file_id).signature(signature).name.inner
+		header.name.inner
 	}
 
 	let mut strings = Keyword::create_interner();

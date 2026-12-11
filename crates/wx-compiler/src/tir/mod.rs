@@ -1,8 +1,9 @@
 mod body;
-mod bounds;
+mod clauses;
 mod conformance;
 mod decls;
 mod eval;
+mod finiteness;
 mod format;
 mod impls;
 mod imports;
@@ -11,6 +12,7 @@ mod layout;
 mod literals;
 mod lower;
 mod members;
+mod names;
 mod numbers;
 mod obligations;
 mod operators;
@@ -19,6 +21,7 @@ mod resolutions;
 mod satisfaction;
 mod signatures;
 mod solver;
+mod trait_scopes;
 mod typecheck;
 mod types;
 mod usefulness;
@@ -35,26 +38,28 @@ pub use self::body::{
 };
 use self::decls::Declarations;
 pub use self::decls::{
-	AssocTypeIdx, ConstIdx, DeclKind, Declared, EnumIdx, FieldIdx, FieldOwner,
-	FunctionIdx, GlobalIdx, InherentImplIdx, ItemLoc, MemberKind, MemberOwner,
-	MemoryIdx, NameUse, Scope, StructIdx, Tier, TraitIdx, TraitImplIdx,
-	TypeAliasIdx, TypeRole, TypesetIdx, UseItemIndex, Visibility,
+	AliasIdx, ConstIdx, DeclKind, Declared, EnumIdx, FieldIdx, FieldOwner,
+	FunctionIdx, GlobalIdx, InherentImplIdx, ItemLoc, ItemPath, MemberKind,
+	MemberOwner, MemoryIdx, NameUse, NamespaceIdx, NamespaceOwner, Scope,
+	StructIdx, TraitIdx, TraitImplIdx, TypeRole, TypesetIdx, UseItemIndex,
+	Visibility,
 };
 pub use self::eval::{AllocIdx, ConstScalar, Val};
-pub use self::format::{BoundFormatter, TypeFormatter};
+pub use self::format::{BoundFormatter, DefinitionFormatter, TypeFormatter};
 use self::impls::ImplDispatch;
 pub use self::literals::{
 	StringLiteralError, StringLiteralErrorKind, unescape_string_literal,
 };
+pub use self::paths::ItemReach;
 pub use self::resolutions::{
 	BindingName, Definition, NameResolutions, Reference, Route, Site,
 };
-pub use self::signatures::Semantics;
 use self::signatures::SemanticsBuilder;
+pub use self::signatures::{AliasSignature, Semantics};
 pub use self::typecheck::{FieldListShape, positional_pattern_gap};
 pub use self::types::{
-	GenericArgs, GenericEnvIdx, GenericEnvOwner, Primitive, Type, TypeIndex,
-	TypeList,
+	FrameType, FrameTypeList, GenericArgs, GenericFrameIdx, GenericFrameOwner,
+	ParamKind, Primitive, Type, TypeIndex, TypeList,
 };
 
 /// Checks declarations and bodies into a live [`Semantics`], which holds

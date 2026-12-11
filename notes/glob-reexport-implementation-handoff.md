@@ -65,7 +65,7 @@ because that's exactly the complexity the user wants to avoid.
 
 4. **`pub use *;` (bare, no path) doesn't exist as a case to worry about** —
    confirmed the parser already requires at least one identifier before
-   `::*` (`ast::mod.rs`'s `parse_use_tree` always calls `parse_path_ident`
+   `::*` (`ast::mod.rs`'s `parse_use_tree` always calls `parse_segment_identifier`
    first), so `use *;` is already a plain `UnexpectedToken` parse error.
    Pinned by `ast::tests::test_bare_glob_with_no_path_reports_unexpected_token`.
 

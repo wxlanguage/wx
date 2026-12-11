@@ -1,59 +1,28 @@
 //! Expand compiler-provided function implementations, never source names.
 
-use super::{Body, ExprIdx, FunctionInstance, FunctionState, Lowerer, mir};
-use crate::tir::bounds::AssumptionEnvIdx;
+use super::{
+	Body, ExprIdx, FunctionInstance, FunctionState, GlobalInstance, Lowerer,
+	mir,
+};
 use crate::tir::intrinsics::Intrinsic;
-use crate::tir::types::Type;
+use crate::tir::types::{Primitive, Type};
 
 impl Lowerer<'_> {
 	pub(super) fn lower_intrinsic(
 		&mut self,
 		body: &Body,
 		state: &mut FunctionState,
-		expr: ExprIdx,
+		_expr: ExprIdx,
 		callee: FunctionInstance,
 		intrinsic: Intrinsic,
 		args: ExprIdx,
 		ty: mir::ValueType,
 	) -> Result<mir::ExprId, ()> {
-		// `size_of<T, Mem>()`/`align_of<T, Mem>()` are `T`'s layout, a
-		// constant of `Mem::Size`; they take no arguments.
-		if let Intrinsic::SizeOf | Intrinsic::AlignOf = intrinsic {
-			let [value_type, _] = *self.sema.types.list(callee.args) else {
-				unreachable!("`size_of` and `align_of` take `T` and `Mem`")
-			};
-			let Ok(Some(layout)) = self.sema.memory_layout(
-				self.strings,
-				AssumptionEnvIdx::ROOT,
-				value_type,
-			) else {
-				self.unsupported(
-					state.file_id,
-					body.span(expr),
-					"the layout of a type with no linear-memory layout",
-				)?;
-				unreachable!()
-			};
-			let value = match intrinsic {
-				Intrinsic::SizeOf => layout.size,
-				_ => layout.align,
-			};
-			let value = state.push(
-				mir::ExprKind::Int {
-					value: i64::from(value),
-				},
-				ty,
-			);
-			// The arguments are `()`; they still run.
-			let args = self.lower_expr(body, state, args)?;
-			return Ok(self.sequence(state, vec![args], value));
-		}
-
 		let mut prefix = Vec::new();
 		// A lone argument is its parameter's value, so it must not be
 		// unpacked even when that value is itself a tuple (`transmute((a, b))`).
 		let params =
-			self.sema.functions[usize::from(callee.function)].param_types;
+			self.sema.functions[usize::from(callee.function)].param_types();
 		let arguments = if params.len() == 1 {
 			vec![self.lower_expr(body, state, args)?]
 		} else {
@@ -140,34 +109,20 @@ impl Lowerer<'_> {
 				}
 			};
 		}
-		// Wasm has no integer negation or bitwise not: `0 - x`, `x ^ -1`.
-		macro_rules! with_constant {
-			($op:ident, $constant:expr, $first:expr) => {{
-				let value = operand!();
-				let constant =
-					state.push(mir::ExprKind::Int { value: $constant }, ty);
-				let (lhs, rhs) = if $first {
-					(constant, value)
-				} else {
-					(value, constant)
-				};
-				mir::ExprKind::Binary {
-					op: mir::BinaryOp::$op,
-					lhs,
-					rhs,
-				}
-			}};
-		}
 		let kind = match intrinsic {
 			Intrinsic::Trap => mir::ExprKind::Unreachable,
-			Intrinsic::I32Neg | Intrinsic::I64Neg => {
-				with_constant!(Sub, 0, true)
-			}
 			Intrinsic::F32Neg | Intrinsic::F64Neg => unary!(Neg),
-			Intrinsic::I32BitNot | Intrinsic::I64BitNot => {
-				with_constant!(Xor, -1, false)
+			Intrinsic::I32Eqz | Intrinsic::I64Eqz => unary!(Eqz),
+			Intrinsic::I32Clz | Intrinsic::I64Clz => unary!(Clz),
+			Intrinsic::I32Ctz | Intrinsic::I64Ctz => unary!(Ctz),
+			Intrinsic::I32Popcnt | Intrinsic::I64Popcnt => unary!(Popcnt),
+			Intrinsic::I32Extend8S | Intrinsic::I64Extend8S => {
+				unary!(SignExtend8)
 			}
-			Intrinsic::I32Eqz => unary!(Eqz),
+			Intrinsic::I32Extend16S | Intrinsic::I64Extend16S => {
+				unary!(SignExtend16)
+			}
+			Intrinsic::I64Extend32S => unary!(SignExtend32),
 			Intrinsic::F32Sqrt | Intrinsic::F64Sqrt => unary!(Sqrt),
 			Intrinsic::F32Abs | Intrinsic::F64Abs => unary!(Abs),
 			Intrinsic::F32Floor | Intrinsic::F64Floor => unary!(Floor),
@@ -197,6 +152,8 @@ impl Lowerer<'_> {
 			Intrinsic::I32Shl | Intrinsic::I64Shl => binary!(Shl),
 			Intrinsic::I32ShrS | Intrinsic::I64ShrS => binary!(ShrS),
 			Intrinsic::I32ShrU | Intrinsic::I64ShrU => binary!(ShrU),
+			Intrinsic::I32Rotl | Intrinsic::I64Rotl => binary!(Rotl),
+			Intrinsic::I32Rotr | Intrinsic::I64Rotr => binary!(Rotr),
 			Intrinsic::I32Eq
 			| Intrinsic::I64Eq
 			| Intrinsic::F32Eq
@@ -241,6 +198,14 @@ impl Lowerer<'_> {
 			| Intrinsic::U32TruncF64
 			| Intrinsic::U64TruncF32
 			| Intrinsic::U64TruncF64 => convert!(TruncU),
+			Intrinsic::I32TruncSatF32
+			| Intrinsic::I32TruncSatF64
+			| Intrinsic::I64TruncSatF32
+			| Intrinsic::I64TruncSatF64 => convert!(TruncSatS),
+			Intrinsic::U32TruncSatF32
+			| Intrinsic::U32TruncSatF64
+			| Intrinsic::U64TruncSatF32
+			| Intrinsic::U64TruncSatF64 => convert!(TruncSatU),
 			Intrinsic::F64PromoteF32 => convert!(Promote),
 			Intrinsic::F32DemoteF64 => convert!(Demote),
 			Intrinsic::I32ReinterpretF32
@@ -260,6 +225,60 @@ impl Lowerer<'_> {
 					"core intrinsic operand count"
 				);
 				return Ok(self.sequence(state, prefix, value));
+			}
+			Intrinsic::SimdUnary(op) => mir::ExprKind::SimdUnary {
+				op,
+				value: operand!(),
+			},
+			Intrinsic::SimdBinary(op) => mir::ExprKind::SimdBinary {
+				op,
+				lhs: operand!(),
+				rhs: operand!(),
+			},
+			// `vector_splat<V>(lane)`: `V`'s splat.
+			Intrinsic::VectorSplat => mir::ExprKind::Splat {
+				shape: shape(self.vector_lane(callee)),
+				value: operand!(),
+			},
+			// `vector_new<V>(lanes)`: its one operand is the tuple of lanes,
+			// kept in temporaries and read one by one.
+			Intrinsic::VectorNew => {
+				let shape = shape(self.vector_lane(callee));
+				let (set, lanes) = self.temporary(state, operand!());
+				prefix.push(set);
+				let lanes: Vec<_> = lanes
+					.locals()
+					.map(|local| {
+						let ty = state.locals[usize::from(local)].ty;
+						state.push(mir::ExprKind::LocalGet { local }, ty)
+					})
+					.collect();
+				debug_assert_eq!(lanes.len(), usize::from(shape.lanes()));
+				let lanes = state.list(lanes);
+				mir::ExprKind::VectorNew { shape, lanes }
+			}
+			// `vector_extract_lanes<V>(vector)`: the vector kept in a
+			// temporary, and one extraction of it per lane.
+			Intrinsic::VectorExtractLanes => {
+				let read = lane_read(self.vector_lane(callee));
+				let (set, vector) = self.temporary(state, operand!());
+				prefix.push(set);
+				let local = vector.locals().next().expect("a vector's local");
+				let lane_ty = read.shape().lane_type();
+				let lanes: Vec<_> = (0..read.shape().lanes())
+					.map(|lane| {
+						let vector = state.push(
+							mir::ExprKind::LocalGet { local },
+							mir::ValueType::V128,
+						);
+						state.push(
+							mir::ExprKind::ExtractLane { read, lane, vector },
+							lane_ty,
+						)
+					})
+					.collect();
+				let values = state.list(lanes);
+				mir::ExprKind::Values { values }
 			}
 			// `global_get<G>(g)`/`global_set<G>(g, value)`: the handle `g` is
 			// zero-sized and runs for its effects; `G` names the global, whose
@@ -311,16 +330,20 @@ impl Lowerer<'_> {
 				src: operand!(),
 				len: operand!(),
 			},
-			Intrinsic::SizeOf | Intrinsic::AlignOf => {
-				unreachable!(
-					"lowered by its call site before its arguments, and \
-					 generic, so it has no function of its own"
-				)
-			}
 		};
 		assert!(arguments.next().is_none(), "core intrinsic operand count");
 		let value = state.push(kind, ty);
 		Ok(self.sequence(state, prefix, value))
+	}
+
+	/// The lane of the vector type an instance of a vector intrinsic names
+	/// as its first type argument, `V`.
+	fn vector_lane(&self, callee: FunctionInstance) -> Primitive {
+		let vector = self.sema.types.list(callee.args)[0];
+		let Type::Vector { lane } = *self.sema.types.resolve(vector) else {
+			unreachable!("a vector intrinsic's `V: Vector` is a vector type")
+		};
+		lane
 	}
 
 	/// The memory an instance of a memory intrinsic names as its type
@@ -343,10 +366,43 @@ impl Lowerer<'_> {
 		let [handle] = *self.sema.types.list(callee.args) else {
 			unreachable!("`global_get` and `global_set` take one type argument")
 		};
-		let Type::Global { global_index } = *self.sema.types.resolve(handle)
+		let Type::Global {
+			global_index,
+			type_args,
+		} = *self.sema.types.resolve(handle)
 		else {
 			unreachable!("an instance's `G: Global` is a global's handle type")
 		};
-		self.global(global_index)
+		self.global(GlobalInstance {
+			global: global_index,
+			args: type_args,
+		})
+	}
+}
+
+/// The shape an instruction reads a vector of `lane`s in.
+fn shape(lane: Primitive) -> mir::Shape {
+	match lane {
+		Primitive::U8 | Primitive::I8 => mir::Shape::I8x16,
+		Primitive::U16 | Primitive::I16 => mir::Shape::I16x8,
+		Primitive::U32 | Primitive::I32 => mir::Shape::I32x4,
+		Primitive::U64 | Primitive::I64 => mir::Shape::I64x2,
+		Primitive::F32 => mir::Shape::F32x4,
+		Primitive::F64 => mir::Shape::F64x2,
+	}
+}
+
+/// How a lane of `lane` is extracted: a narrow one extended as its
+/// signedness says, so it is held as its scalar type is.
+fn lane_read(lane: Primitive) -> mir::LaneRead {
+	match lane {
+		Primitive::U8 => mir::LaneRead::I8x16U,
+		Primitive::I8 => mir::LaneRead::I8x16S,
+		Primitive::U16 => mir::LaneRead::I16x8U,
+		Primitive::I16 => mir::LaneRead::I16x8S,
+		Primitive::U32 | Primitive::I32 => mir::LaneRead::I32x4,
+		Primitive::U64 | Primitive::I64 => mir::LaneRead::I64x2,
+		Primitive::F32 => mir::LaneRead::F32x4,
+		Primitive::F64 => mir::LaneRead::F64x2,
 	}
 }

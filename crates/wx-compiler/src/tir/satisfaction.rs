@@ -13,26 +13,31 @@
 //! target's supertraits through the same check.
 
 use codespan_reporting::diagnostic::Diagnostic;
+use smallvec::SmallVec;
 
-use super::bounds::{
-	AssumptionEnvIdx, BoundClauses, BoundId, Clause, EqualityClause,
-	RepresentableClause, TraitClause,
-};
+use super::clauses::{AssumptionEnvIdx, PublishedClauses, SourceClauseId};
 use string_interner::symbol::SymbolU32;
 
-use super::decls::{BindingKey, DeclKind, Declarations, TraitIdx};
+use super::decls::{DeclKind, Declarations, MemberKind, TraitIdx};
+use super::eval::const_param_bits;
 use super::impls::ImplTarget;
+use super::literals::{
+	ExactValue, NotRepresentable, RejectedValue, Represented,
+};
 use super::members::{MemberLookup, report_no_such_type_member};
 use super::obligations::{BoundRequirements, TypeObligation};
+use super::resolutions::{Definition, Reference, Site};
 use super::signatures::{LexicalScope, Semantics};
 use super::solver::{
-	NormalizationDepth, RewriteFlags, SolverError, Subjects, UnsatisfiedClause,
+	NormalizationDepth, RewriteMode, SolverError, Subjects, UnsatisfiedClause,
 };
-use super::types::{GenericArgs, GenericEnvIdx, Type, TypeIndex};
+use super::types::{
+	GenericArgs, GenericFrameIdx, GenericParamDecl, ParamKind, Type, TypeIndex,
+};
 use crate::ast::{self, Keyword, Spanned, StringInterner};
 use crate::diagnostics::{DiagnosticCode, SourceSpan, TextSpan};
-use crate::tir::bounds::{BindingRef, BindingRequirement};
-use crate::tir::types::GenericEnvOwner;
+use crate::tir::clauses::{BindingRef, BindingRequirement};
+use crate::tir::types::GenericFrameOwner;
 use crate::vfs::FileId;
 
 impl Semantics {
@@ -43,12 +48,12 @@ impl Semantics {
 	pub(super) fn record_bounds_check(
 		&mut self,
 		obligations: &mut Vec<TypeObligation>,
-		frame: GenericEnvIdx,
+		frame: GenericFrameIdx,
 		requirements: BoundRequirements,
 		reference: SourceSpan,
-		owner: GenericEnvOwner,
+		owner: GenericFrameOwner,
 	) {
-		obligations.push(TypeObligation::CheckBounds {
+		obligations.push(TypeObligation::Bounds {
 			frame,
 			requirements,
 			reference,
@@ -56,79 +61,442 @@ impl Semantics {
 		});
 	}
 
-	/// Resolves a written type-argument list against `params_env`, `owner`'s
-	/// own frame (`ROOT` when it declares no parameters). Always returns as
-	/// many arguments as the frame declares. A wrong count is reported and makes every one `ERROR`:
-	/// there is no sensible pairing to salvage, and the caller still sees a
-	/// `Wrapper`, not a second "not a struct" error. Otherwise the arguments
-	/// are kept as written, and the frame's bounds are recorded, each failure
-	/// reported at the argument it is about, so `T: A + B` is two reports
-	/// when an argument satisfies neither. `parent_args` are the arguments of
-	/// the frames around `params_env`, outer first, which a bound may name;
-	/// a failure about one is reported at the segment.
-	pub(super) fn resolve_type_args(
+	/// Checks `args`, resolved from `written` as `bind_type_args` bound them
+	/// to `params_frame`, `owner`'s own frame (`ROOT` when it declares no
+	/// parameters). Each is checked against its parameter's kind, and the
+	/// frame's bounds are recorded, each failure reported at the argument it
+	/// is about, so `T: A + B` is two reports when an argument satisfies
+	/// neither. `parent_args` are the arguments of the frames around
+	/// `params_frame`, outer first, which a bound may name; a failure about
+	/// one is reported at the segment.
+	pub(super) fn check_type_args(
 		&mut self,
 		strings: &StringInterner,
 		obligations: &mut Vec<TypeObligation>,
 		scope: LexicalScope,
 		asts: &[ast::AST],
 		segment: &ast::PathSegment,
-		params_env: GenericEnvIdx,
+		params_frame: GenericFrameIdx,
 		parent_args: &[TypeIndex],
-		args: &[TypeIndex],
-		owner: GenericEnvOwner,
-	) -> Box<[TypeIndex]> {
-		if !self.check_type_arg_count(
-			strings, scope, asts, segment, params_env, owner,
-		) {
-			let expected = self.generic_envs.param_names(params_env).len();
-			return vec![TypeIndex::ERROR; expected].into_boxed_slice();
+		written: &[Option<ast::GenericArgument>],
+		args: &mut [TypeIndex],
+		owner: GenericFrameOwner,
+	) {
+		if params_frame == GenericFrameIdx::ROOT {
+			return;
 		}
-		if params_env == GenericEnvIdx::ROOT {
-			return Box::new([]);
-		}
+		self.check_argument_kinds(
+			strings,
+			obligations,
+			scope,
+			asts,
+			params_frame,
+			written,
+			args,
+		);
 		debug_assert_eq!(
 			parent_args.len(),
-			self.generic_envs.parent_count(params_env),
+			self.generic_frames.parent_count(params_frame),
 			"a bound is substituted over the frame's whole chain"
 		);
 		let parents = parent_args.iter().map(|&ty| (ty, segment.ident.span));
 		let ast = &asts[scope.file_id.as_usize()];
-		let written = ast
-			.list(segment.type_args)
-			.iter()
-			.map(|&argument| ast.type_argument_span(argument));
+		let written = written.iter().map(|&argument| {
+			argument.map_or(segment.ident.span, |argument| {
+				ast.generic_argument_span(argument)
+			})
+		});
 		let generic_args = self
 			.generic_args
 			.push(parents.chain(args.iter().copied().zip(written)));
 		self.record_bounds_check(
 			obligations,
-			scope.generic_env,
+			scope.generic_frame,
 			BoundRequirements::Frame {
-				env: params_env,
+				frame: params_frame,
 				args: generic_args,
 			},
 			SourceSpan::new(scope.file_id, segment.ident.span),
 			owner,
 		);
-		args.into()
 	}
 
-	/// Whether `segment` writes as many type arguments as `params_env`
-	/// declares; reports the mismatch when it does not.
-	pub(super) fn check_type_arg_count(
+	/// Whether each of `args`, resolved from `written` for `params_frame`'s
+	/// own parameters in slot order, is of its parameter's kind: a type for a type parameter, a
+	/// constant for a constant one. A literal is checked against the declared
+	/// type here, where its sign is still written; a named constant records
+	/// that its type is the declared one (`TypeObligation::ConstantType`).
+	/// An argument that does not fit is reported and made `ERROR`.
+	pub(super) fn check_argument_kinds(
+		&mut self,
+		strings: &StringInterner,
+		obligations: &mut Vec<TypeObligation>,
+		scope: LexicalScope,
+		asts: &[ast::AST],
+		params_frame: GenericFrameIdx,
+		written: &[Option<ast::GenericArgument>],
+		args: &mut [TypeIndex],
+	) {
+		let ast = &asts[scope.file_id.as_usize()];
+		for (index, (arg, &written)) in args.iter_mut().zip(written).enumerate()
+		{
+			// A parameter left out has nothing written to check.
+			let Some(written) = written else {
+				continue;
+			};
+			let index = u32::try_from(index).unwrap();
+			let site = SourceSpan::new(
+				scope.file_id,
+				ast.generic_argument_span(written),
+			);
+			let param = self.generic_frames.params(params_frame)
+				[index as usize]
+				.name
+				.inner;
+			let fits = match (
+				self.generic_frames.param_kind(params_frame, index),
+				written,
+			) {
+				(ParamKind::Type, _) if self.is_constant_type(*arg) => {
+					self.diagnostics.push(report_argument_kind(
+						strings,
+						site,
+						param,
+						"a type",
+						"a constant",
+					));
+					false
+				}
+				(ParamKind::Type, ast::GenericArgument::Type(_)) => true,
+				(ParamKind::Type, ast::GenericArgument::Const(_)) => {
+					self.diagnostics.push(report_argument_kind(
+						strings,
+						site,
+						param,
+						"a type",
+						"a constant",
+					));
+					false
+				}
+				// `_` leaves either kind to be inferred.
+				(ParamKind::Const { .. }, ast::GenericArgument::Type(ty))
+					if matches!(ast.ty(ty), ast::TypeExpression::Infer) =>
+				{
+					true
+				}
+				(ParamKind::Const { ty }, ast::GenericArgument::Type(_))
+					if self.is_constant_type(*arg) =>
+				{
+					if ty != TypeIndex::ERROR {
+						obligations.push(TypeObligation::ConstantType {
+							frame: scope.generic_frame,
+							constant: *arg,
+							expected: ty,
+							reference: site,
+						});
+					}
+					true
+				}
+				// An argument whose type expression already failed to resolve
+				// (`ERROR`) was reported at its own error.
+				(ParamKind::Const { .. }, ast::GenericArgument::Type(_))
+					if *arg == TypeIndex::ERROR =>
+				{
+					true
+				}
+				(ParamKind::Const { .. }, ast::GenericArgument::Type(_)) => {
+					self.diagnostics.push(report_argument_kind(
+						strings,
+						site,
+						param,
+						"a constant",
+						"a type",
+					));
+					false
+				}
+				(
+					ParamKind::Const { ty },
+					ast::GenericArgument::Const(constant),
+				) => {
+					ty == TypeIndex::ERROR
+						|| self.check_constant_argument(
+							strings,
+							obligations,
+							scope,
+							site,
+							ty,
+							ast.constant(constant),
+							arg,
+						)
+				}
+			};
+			if !fits {
+				*arg = TypeIndex::ERROR;
+			}
+		}
+	}
+
+	/// Whether the constant argument `written`, resolved as `arg`, can be a
+	/// constant parameter of type `ty`. A literal's `arg` becomes its
+	/// value's bits in `ty` (`const_param_bits`), which a negative one could
+	/// not be before its type was known.
+	#[allow(clippy::too_many_arguments)]
+	pub(super) fn check_constant_argument(
+		&mut self,
+		strings: &StringInterner,
+		obligations: &mut Vec<TypeObligation>,
+		scope: LexicalScope,
+		site: SourceSpan,
+		ty: TypeIndex,
+		written: ast::ConstArgument,
+		arg: &mut TypeIndex,
+	) -> bool {
+		// What a literal of another kind is, for the mismatch: its kind, or a
+		// string's bytes.
+		let (value, found) = match written {
+			ast::ConstArgument::Literal(ast::Literal::Int(magnitude)) => (
+				ExactValue::Integer(i128::from(magnitude)),
+				TypeIndex::CONST_INT,
+			),
+			ast::ConstArgument::Literal(ast::Literal::NegInt(magnitude)) => (
+				ExactValue::Integer(-i128::from(magnitude)),
+				TypeIndex::CONST_INT,
+			),
+			ast::ConstArgument::Literal(ast::Literal::Char) => {
+				// An invalid character was reported where it was resolved.
+				let Type::Value { bits } = *self.types.resolve(*arg) else {
+					return true;
+				};
+				let code_point = u32::try_from(bits)
+					.ok()
+					.and_then(char::from_u32)
+					.expect("a character argument is its code point");
+				(ExactValue::Char(code_point), TypeIndex::CONST_CHAR)
+			}
+			ast::ConstArgument::Literal(
+				ast::Literal::Float | ast::Literal::String,
+			) => {
+				let found = match written {
+					ast::ConstArgument::Literal(ast::Literal::Float) => {
+						TypeIndex::CONST_FLOAT
+					}
+					// Its bytes' array, or `ERROR` when it was reported.
+					_ => *arg,
+				};
+				if found != TypeIndex::ERROR {
+					self.diagnostics.push(self.report_mismatch(
+						strings,
+						AssumptionEnvIdx::ROOT,
+						site,
+						ty,
+						found,
+					));
+				}
+				return false;
+			}
+			// Reported where it was resolved.
+			_ if *arg == TypeIndex::ERROR => {
+				return true;
+			}
+			// A named constant: its type is checked once types are known.
+			_ => {
+				obligations.push(TypeObligation::ConstantType {
+					frame: scope.generic_frame,
+					constant: *arg,
+					expected: ty,
+					reference: site,
+				});
+				return true;
+			}
+		};
+		// An integer is an integer type's; a character a `Char`'s or an
+		// integer type's. `Bool` has no literal: it is `const True`.
+		let kind_fits = match value {
+			ExactValue::Integer(_) => ty.is_integer(),
+			ExactValue::Char(_) => ty.is_integer() || ty == TypeIndex::CHAR,
+			ExactValue::Float(_) => false,
+		};
+		let checked = match kind_fits {
+			false => Err(NotRepresentable::WrongKind),
+			true => self.check_representable(
+				strings,
+				AssumptionEnvIdx::ROOT,
+				ty,
+				value,
+				Represented::Unnamed,
+				site,
+			),
+		};
+		match checked {
+			Ok(()) => {}
+			Err(NotRepresentable::Report(diagnostic)) => {
+				self.diagnostics.push(diagnostic);
+				return false;
+			}
+			Err(NotRepresentable::WrongKind) => {
+				self.diagnostics.push(self.report_mismatch(
+					strings,
+					AssumptionEnvIdx::ROOT,
+					site,
+					ty,
+					found,
+				));
+				return false;
+			}
+		}
+		// A character stays its code point for a `Char`; an integer becomes
+		// its value's bits in its type.
+		let value = match value {
+			ExactValue::Integer(value) => value,
+			ExactValue::Char(value) if ty.is_integer() => {
+				i128::from(u32::from(value))
+			}
+			ExactValue::Char(_) | ExactValue::Float(_) => return true,
+		};
+		*arg = self.types.intern(Type::Value {
+			bits: const_param_bits(value, ty),
+		});
+		true
+	}
+
+	/// Checks the names of `segment`'s named type arguments against
+	/// `params_frame`, `owner`'s own frame: each is recorded as a reference
+	/// to the parameter it names, and a name no parameter has, a name given
+	/// twice, and, when `omitted` is `Missing`, a parameter left out are
+	/// reported. Positional arguments have no names to check.
+	pub(super) fn check_type_arg_names(
 		&mut self,
 		strings: &StringInterner,
 		scope: LexicalScope,
 		asts: &[ast::AST],
 		segment: &ast::PathSegment,
-		params_env: GenericEnvIdx,
-		owner: GenericEnvOwner,
-	) -> bool {
-		let expected = self.generic_envs.param_names(params_env).len();
-		if segment.type_args.len() == expected {
-			return true;
+		params_frame: GenericFrameIdx,
+		owner: GenericFrameOwner,
+		omitted: OmittedTypeArgs,
+	) {
+		let ast = &asts[scope.file_id.as_usize()];
+		let Some(labels) =
+			ast.segment_type_args(segment).and_then(|a| a.labels)
+		else {
+			return;
+		};
+		let labels = ast.list(labels);
+		let Self {
+			generic_frames,
+			decls,
+			diagnostics,
+			resolutions,
+			..
+		} = self;
+		let params = generic_frames.params(params_frame);
+		let declared_at = owner.name(decls).map(|declared| {
+			SourceSpan::new(owner.file_id(decls), declared.span)
+				.secondary_label()
+				.with_message(format!("{} defined here", owner.noun()))
+		});
+		let target = strings.resolve(segment.ident.inner).unwrap();
+		for (at, &name) in labels.iter().enumerate() {
+			let site = SourceSpan::new(scope.file_id, name.span);
+			let text = strings.resolve(name.inner).unwrap();
+			let Some(index) = params
+				.iter()
+				.position(|param| param.name.inner == name.inner)
+			else {
+				diagnostics.push(
+					Diagnostic::error()
+						.with_code(DiagnosticCode::UnknownParameterName.code())
+						.with_message(format!(
+							"{} `{target}` has no generic parameter named `{text}`",
+							owner.noun()
+						))
+						.with_labels(
+							std::iter::once(site.primary_label())
+								.chain(declared_at.clone())
+								.collect(),
+						),
+				);
+				continue;
+			};
+			// A label, as a named argument's parameter is: a shorthand's name
+			// is also its value.
+			resolutions.record(
+				Site::Label(site),
+				Reference::GenericParam {
+					frame: params_frame,
+					index: u32::try_from(index).unwrap(),
+				},
+			);
+			if let Some(first) = labels[..at]
+				.iter()
+				.find(|earlier| earlier.inner == name.inner)
+			{
+				diagnostics.push(
+					Diagnostic::error()
+						.with_code(
+							DiagnosticCode::DuplicateNamedArgument.code(),
+						)
+						.with_message(format!(
+							"type argument `{text}` given more than once"
+						))
+						.with_labels(vec![
+							site.primary_label(),
+							SourceSpan::new(scope.file_id, first.span)
+								.secondary_label()
+								.with_message("first given here"),
+						]),
+				);
+			}
 		}
+		if let OmittedTypeArgs::Missing = omitted {
+			let missing: Vec<String> = params
+				.iter()
+				.filter(|param| {
+					!labels.iter().any(|label| label.inner == param.name.inner)
+				})
+				.map(|param| {
+					format!("`{}`", strings.resolve(param.name.inner).unwrap())
+				})
+				.collect();
+			if !missing.is_empty() {
+				diagnostics.push(
+					Diagnostic::error()
+						.with_code(DiagnosticCode::MissingArguments.code())
+						.with_message(format!(
+							"missing type argument{} {} for {} `{target}`",
+							if missing.len() == 1 { "" } else { "s" },
+							missing.join(", "),
+							owner.noun(),
+						))
+						.with_labels(
+							std::iter::once(
+								SourceSpan::new(
+									scope.file_id,
+									ast.type_args_span(segment),
+								)
+								.primary_label()
+								.with_message(
+									"a type names every generic parameter",
+								),
+							)
+							.chain(declared_at)
+							.collect(),
+						),
+				);
+			}
+		}
+	}
+
+	/// Reports type arguments written in `segment` that `bind_type_args`
+	/// could not bind to `params_frame`'s parameters.
+	pub(super) fn report_unbound_type_args(
+		&mut self,
+		strings: &StringInterner,
+		scope: LexicalScope,
+		asts: &[ast::AST],
+		segment: &ast::PathSegment,
+		params_frame: GenericFrameIdx,
+		owner: GenericFrameOwner,
+	) {
 		self.diagnostics.push(report_type_arg_count_mismatch(
 			strings,
 			&self.decls,
@@ -136,32 +504,151 @@ impl Semantics {
 			&asts[scope.file_id.as_usize()],
 			segment,
 			owner,
-			self.generic_envs.param_names(params_env),
+			self.generic_frames.params(params_frame),
 		));
-		false
 	}
+}
+
+/// For each of `params`, in slot order, which of `args` is written for it,
+/// by its index in written order: positional arguments in order, named ones
+/// by name, the first when a name is given twice. A parameter no argument
+/// names is `None`. `None` overall when positional arguments are not one for
+/// each parameter, as writing no list is not when there are any. Every
+/// reading of a written argument goes through this pairing, so it is decided
+/// in one place.
+pub(super) fn bind_type_args(
+	ast: &ast::AST,
+	args: Option<ast::TypeArgs>,
+	params: &[GenericParamDecl],
+) -> Option<SmallVec<[Option<usize>; 4]>> {
+	let Some(args) = args else {
+		return params.is_empty().then(SmallVec::new);
+	};
+	match args.labels {
+		None => (args.values.len() == params.len())
+			.then(|| (0..params.len()).map(Some).collect()),
+		Some(labels) => {
+			let labels = ast.list(labels);
+			Some(
+				params
+					.iter()
+					.map(|param| {
+						labels
+							.iter()
+							.position(|label| label.inner == param.name.inner)
+					})
+					.collect(),
+			)
+		}
+	}
+}
+
+/// The argument written for each of `params`, in slot order, as
+/// `bind_type_args` pairs them.
+pub(super) fn bound_type_args(
+	ast: &ast::AST,
+	args: Option<ast::TypeArgs>,
+	params: &[GenericParamDecl],
+) -> Option<SmallVec<[Option<ast::GenericArgument>; 4]>> {
+	let written = ast.list(args.map_or(ast::List::EMPTY, |args| args.values));
+	let binding = bind_type_args(ast, args, params)?;
+	Some(binding.iter().map(|at| at.map(|at| written[at])).collect())
+}
+
+impl Semantics {
+	/// The names a named list of type arguments written on `target` can
+	/// give, with the parameter each names, in declaration order: the own
+	/// parameters of a struct, a function or method, or a type alias.
+	/// Nothing for what takes no type arguments.
+	pub fn type_argument_names(
+		&self,
+		target: Definition,
+	) -> Vec<(SymbolU32, Definition)> {
+		let (frame, owner) = match target {
+			Definition::Item(loc) => match self.declaration_kind(loc) {
+				DeclKind::Struct(index) => (
+					self.structs[usize::from(index)].generic_params,
+					GenericFrameOwner::Struct(index),
+				),
+				DeclKind::Function(index) => (
+					self.functions[usize::from(index)].generic_params,
+					GenericFrameOwner::Function(index),
+				),
+				DeclKind::TypeAlias(index) => match self.alias(index) {
+					Some(alias) => (
+						alias.generic_params,
+						GenericFrameOwner::TypeAlias(index),
+					),
+					None => return Vec::new(),
+				},
+				_ => return Vec::new(),
+			},
+			Definition::Member(
+				MemberKind::Function(index) | MemberKind::Method(index),
+			) => (
+				self.functions[usize::from(index)].generic_params,
+				GenericFrameOwner::Function(index),
+			),
+			_ => return Vec::new(),
+		};
+		let frame = self.generic_frames.own_frame(frame, owner);
+		(self.generic_frames.params(frame).iter())
+			.enumerate()
+			.map(|(index, param)| {
+				let index = u32::try_from(index).unwrap();
+				(param.name.inner, Definition::GenericParam { frame, index })
+			})
+			.collect()
+	}
+}
+
+/// What a parameter that a list of named type arguments leaves out is: in
+/// an expression, inferred, as if written `_`; in a type, where every
+/// parameter is written, missing.
+#[derive(Clone, Copy)]
+pub(super) enum OmittedTypeArgs {
+	Inferred,
+	Missing,
+}
+
+/// The parameter `param` takes `expected`, a type or a constant, and is
+/// given `found`, the other.
+pub(super) fn report_argument_kind(
+	strings: &StringInterner,
+	site: SourceSpan,
+	param: SymbolU32,
+	expected: &str,
+	found: &str,
+) -> Diagnostic<FileId> {
+	let param = strings.resolve(param).unwrap();
+	Diagnostic::error()
+		.with_code(DiagnosticCode::GenericArgumentKind.code())
+		.with_message(format!(
+			"`{param}` takes {expected}, but this is {found}"
+		))
+		.with_label(
+			site.primary_label()
+				.with_message(format!("expected {expected}, found {found}")),
+		)
 }
 
 /// The checks bound satisfaction owns, run by the declaration check.
 impl Semantics {
-	/// Completes `frame`'s env with what its `Self` entry, `clauses` about a
-	/// trait impl's target, means (`normalize_clauses`). What is not about an
-	/// abstract type is proved there and dropped. One that does not hold is
-	/// reported at its bound: an error without a parameter (`Bytes: Show`
-	/// never holds), and unsupported with one (`Wrap<T>: Show` would be an
+	/// Proves `proved`, clauses of `frame` that normalizing its env found not
+	/// to be about an abstract type, in `env`, and reports each that does not
+	/// hold at its bound: an error without a parameter (`Bytes: Show` never
+	/// holds), and unsupported with one (`Wrap<T>: Show` would be an
 	/// assumption about a type that is not abstract, which lookup never
 	/// reads).
-	pub(super) fn normalize_self_entry(
+	pub(super) fn prove_clauses_at_their_bounds(
 		&mut self,
 		strings: &StringInterner,
-		frame: GenericEnvIdx,
-		clauses: BoundClauses,
+		frame: GenericFrameIdx,
+		env: AssumptionEnvIdx,
+		proved: PublishedClauses,
 	) -> Result<(), SolverError> {
-		let env = self.assumption_envs.of_frame(frame);
-		let (assumed, proved) =
-			self.normalize_clauses(strings, env, clauses)?;
 		let arguments: Box<[TypeIndex]> =
-			self.generic_envs.identity_args(frame).into();
+			self.generic_frames.identity_args(frame).into();
 		let mut failures = Vec::new();
 		self.satisfies_clauses(
 			strings,
@@ -172,7 +659,7 @@ impl Semantics {
 			Some(&mut failures),
 			None,
 		)?;
-		let owner = self.generic_envs.owner(frame);
+		let owner = self.generic_frames.owner(frame);
 		for failure in failures {
 			let diagnostic = match failure {
 				UnsatisfiedClause::Trait {
@@ -182,18 +669,20 @@ impl Semantics {
 					source,
 					..
 				} => {
-					let at = self.bounds.span(source);
+					let at = self.source_clauses.span(source);
 					if self.types.has_param(reduced) {
 						let trait_name = self.decls.name(trait_index).inner;
 						let clause = format!(
 							"{}: {}",
-							self.type_formatter(strings).display_type(reduced),
+							self.type_formatter_in(strings, env)
+								.display_type(reduced),
 							strings.resolve(trait_name).unwrap()
 						);
 						report_unassumable_clause(at, &clause)
 					} else {
 						self.report_trait_bound_violation(
 							strings,
+							env,
 							at.file_id,
 							Spanned {
 								inner: (subject, reduced),
@@ -218,11 +707,12 @@ impl Semantics {
 						|| self.types.has_param(expected)
 					{
 						self.report_unassumable_equality(
-							strings, at, projection, found, expected,
+							strings, env, at, projection, found, expected,
 						)
 					} else {
 						self.report_equality_mismatch(
 							strings,
+							env,
 							at,
 							(projection, required),
 							found,
@@ -242,19 +732,22 @@ impl Semantics {
 				} => {
 					let at = self.binding_span(source);
 					match value {
-						Some(_) => self.report_unrepresentable_constant(
+						RejectedValue::Known(_)
+						| RejectedValue::ForMember(_) => self.report_unrepresentable_constant(
 							strings,
+							env,
 							at,
 							(subject, constant),
 							ty,
 							value,
 							None,
 						),
-						None => {
+						RejectedValue::Unknown => {
 							let read = self
 								.types
 								.intern_const_ref(constant, &[subject]);
-							let formatter = self.type_formatter(strings);
+							let formatter =
+								self.type_formatter_in(strings, env);
 							let clause = format!(
 								"{} is representable as {}",
 								formatter.display_type(read),
@@ -267,27 +760,23 @@ impl Semantics {
 			};
 			self.diagnostics.push(diagnostic);
 		}
-
-		if !assumed.is_empty() {
-			let completed = self.assumption_envs.push(env, None);
-			*self.assumption_envs.clauses_mut(completed) = assumed;
-			self.assumption_envs.complete_frame(frame, completed);
-		}
 		Ok(())
 	}
 
-	/// An equality a `Self` entry states that holds only for some of the
+	/// An equality a trait impl function's bound on `Self` states that holds
+	/// only for some of the
 	/// impl's arguments (`Item = u8` where `Item` is `T`): assuming it would
 	/// make a parameter equal a type, which no assumption can state.
 	fn report_unassumable_equality(
 		&self,
 		strings: &StringInterner,
+		env: AssumptionEnvIdx,
 		at: SourceSpan,
 		projection: TypeIndex,
 		found: TypeIndex,
 		expected: TypeIndex,
 	) -> Diagnostic<FileId> {
-		let formatter = self.type_formatter(strings);
+		let formatter = self.type_formatter_in(strings, env);
 		let (projection, found, expected) = (
 			formatter.display_type(projection),
 			formatter.display_type(found),
@@ -313,7 +802,7 @@ impl Semantics {
 	/// Where the equality or representability clause `source` is written: from
 	/// its name to its value or type (`Item = u8`, `LEN: u8`).
 	pub(super) fn binding_span(&self, source: BindingRef) -> SourceSpan {
-		let binding = self.bounds.binding(source);
+		let binding = self.source_clauses.binding(source);
 		let (BindingRequirement::Equals(_, value)
 		| BindingRequirement::Representable(_, value)) = &binding.kind
 		else {
@@ -322,106 +811,9 @@ impl Semantics {
 			)
 		};
 		SourceSpan::new(
-			self.bounds.span(source.bound).file_id,
+			self.source_clauses.span(source.bound).file_id,
 			TextSpan::new(binding.name.span.start, value.span.end),
 		)
-	}
-
-	/// `clauses`, about types (a `Self` entry's, read in a trait impl),
-	/// normalized in `env`: those that now read about an abstract type, as
-	/// they read, which is what assuming them means; then the rest, as
-	/// written, which holds or not of its own and assumes nothing.
-	pub(super) fn normalize_clauses(
-		&mut self,
-		strings: &StringInterner,
-		env: AssumptionEnvIdx,
-		clauses: BoundClauses,
-	) -> Result<(BoundClauses, BoundClauses), SolverError> {
-		let Some(range) = clauses.final_range() else {
-			unreachable!("normalized clauses are final")
-		};
-		let (mut assumed, mut other) = (Vec::new(), Vec::new());
-		// Read one clause at a time: normalizing interns, and the arena only
-		// grows, so the range stays valid.
-		for at in 0..range.len() {
-			let clause = self.clauses.get(range)[at];
-			let normalized = match clause {
-				Clause::Trait(clause) => {
-					let subject = self.normalize(
-						strings,
-						env,
-						clause.subject,
-						NormalizationDepth::Deep,
-						RewriteFlags::ALL,
-					)?;
-					self.types.is_abstract(subject).then_some(Clause::Trait(
-						TraitClause { subject, ..clause },
-					))
-				}
-				Clause::Equality(clause) => {
-					let projection = self.normalize(
-						strings,
-						env,
-						clause.projection,
-						NormalizationDepth::Deep,
-						RewriteFlags::ALL,
-					)?;
-					if matches!(
-						self.types.resolve(projection),
-						Type::TypeProjection { .. }
-					) && self.types.is_abstract(projection)
-					{
-						let value = self.normalize(
-							strings,
-							env,
-							clause.value,
-							NormalizationDepth::Deep,
-							RewriteFlags::ALL,
-						)?;
-						Some(Clause::Equality(EqualityClause {
-							projection,
-							value,
-							..clause
-						}))
-					} else {
-						None
-					}
-				}
-				Clause::Representable(clause) => {
-					let subject = self.normalize(
-						strings,
-						env,
-						clause.subject,
-						NormalizationDepth::Deep,
-						RewriteFlags::ALL,
-					)?;
-					if self.types.is_abstract(subject) {
-						let ty = self.normalize(
-							strings,
-							env,
-							clause.ty,
-							NormalizationDepth::Deep,
-							RewriteFlags::ALL,
-						)?;
-						Some(Clause::Representable(RepresentableClause {
-							subject,
-							ty,
-							..clause
-						}))
-					} else {
-						None
-					}
-				}
-			};
-			match normalized {
-				Some(normalized) => assumed.push(normalized),
-				None => other.push(clause),
-			}
-		}
-		Ok((
-			BoundClauses::Final(self.clauses.push(&assumed)),
-			BoundClauses::Final(self.clauses.push(&other)),
-		))
 	}
 
 	/// Gather violations before emitting them: another requirement can still
@@ -432,18 +824,24 @@ impl Semantics {
 		assumption_context: AssumptionEnvIdx,
 		requirements: BoundRequirements,
 		reference: SourceSpan,
-		owner: GenericEnvOwner,
+		owner: GenericFrameOwner,
 	) -> Result<(), SolverError> {
 		// The clauses are written in the declaration's frame, about its own
 		// subject; the use supplies that frame's arguments and the subject.
 		// The arguments are owned: the proof interns while it reads them.
 		let (clauses, subjects, frame, arguments): (_, _, _, Box<[TypeIndex]>) =
 			match requirements {
-				BoundRequirements::Frame { env, args } => (
-					self.assumption_envs.requirements(env),
-					Subjects::All,
-					env,
+				BoundRequirements::Frame { frame, args } => (
+					self.assumption_envs.requirements(frame),
+					Subjects::Parametric,
+					frame,
 					self.generic_args.types(args).into(),
+				),
+				BoundRequirements::Claimed { frame, clauses } => (
+					clauses,
+					Subjects::All,
+					frame,
+					self.generic_frames.identity_args(frame).into(),
 				),
 				BoundRequirements::AssociatedType {
 					declaration,
@@ -451,25 +849,31 @@ impl Semantics {
 					receiver,
 					value,
 				} => {
-					let Some(signature) =
-						&self.assoc_types[usize::from(declaration)]
+					let Some(clauses) = self
+						.alias(declaration)
+						.map(|declared| declared.clauses.requirements())
 					else {
 						return Err(SolverError::Pending);
 					};
-					let env = self.traits[usize::from(trait_index)].env;
-					let root = self.types.intern(Type::TypeProjection {
-						base: self.generic_envs.param_types(env)[0],
-						trait_index,
-						assoc_type_index: declaration,
-					});
+					let frame =
+						self.traits[usize::from(trait_index)].generic_params;
+					let root = self.types.intern_projection(
+						declaration,
+						self.generic_frames.param_types(frame)[0],
+					);
+					let args = self
+						.generic_frames
+						.trait_args(frame, receiver)
+						.into_vec()
+						.into_boxed_slice();
 					(
-						signature.clauses,
+						clauses,
 						Subjects::Rooted {
 							root,
 							subject: value,
 						},
-						env,
-						Box::new([receiver]),
+						frame,
+						args,
 					)
 				}
 			};
@@ -490,7 +894,8 @@ impl Semantics {
 				BoundRequirements::Frame { args, .. } => {
 					self.argument_span(args, failure.written())
 				}
-				BoundRequirements::AssociatedType { .. } => None,
+				BoundRequirements::Claimed { .. }
+				| BoundRequirements::AssociatedType { .. } => None,
 			}
 			.unwrap_or(reference.span);
 			let diagnostic = match failure {
@@ -502,6 +907,7 @@ impl Semantics {
 					..
 				} => self.report_trait_bound_violation(
 					strings,
+					assumption_context,
 					reference.file_id,
 					Spanned {
 						inner: (subject, reduced),
@@ -520,6 +926,7 @@ impl Semantics {
 					..
 				} => self.report_equality_mismatch(
 					strings,
+					assumption_context,
 					SourceSpan::new(reference.file_id, at),
 					(projection, required),
 					found,
@@ -536,6 +943,7 @@ impl Semantics {
 					..
 				} => self.report_unrepresentable_constant(
 					strings,
+					assumption_context,
 					SourceSpan::new(reference.file_id, at),
 					(subject, constant),
 					ty,
@@ -556,41 +964,39 @@ impl Semantics {
 		args: GenericArgs,
 		mut written: TypeIndex,
 	) -> Option<TextSpan> {
-		let (env, param_index) = loop {
+		let slot = loop {
 			match *self.types.resolve(written) {
-				Type::TypeParam { env, param_index } => {
-					break (env, param_index);
-				}
-				Type::TypeProjection { base, .. } => written = base,
+				Type::GenericParam { index, .. } => break index as usize,
+				Type::Alias { args, .. } => written = self.types.list(args)[0],
 				_ => return None,
 			}
 		};
-		let slot = self.generic_envs.parent_count(env) + param_index as usize;
 		Some(self.generic_args.spans(args)[slot])
 	}
 
 	/// `projection::name` could not be selected from the projection's declared
-	/// bounds. Resolve what the projection's value is and which traits could
-	/// supply `name` on it, as rustc does to build its suggestion. Selecting
-	/// through an impl unqualified is ambiguous by design, so a trait that
-	/// *would* work is still an error, but one that says how to write it.
-	/// Always fails: the lowered type was `ERROR`.
+	/// bounds. A member is never selected through what the projection is
+	/// equal to, by an equality or an impl's definition
+	/// (`notes/member-selection-and-equalities.md`), so this always fails: the
+	/// lowered type was `ERROR`. It decides what to say: a plain "no such
+	/// member", or, when the projection's value has one, how to write it,
+	/// naming the value and, for a trait member, the trait, as rustc does.
 	pub(super) fn check_projection_member(
 		&mut self,
 		strings: &StringInterner,
 		assumption_context: AssumptionEnvIdx,
 		projection: TypeIndex,
 		name: SymbolU32,
+		noun: &'static str,
 		reference: SourceSpan,
 	) -> Result<(), SolverError> {
-		let key = BindingKey::ty(name);
 		let ident = Spanned {
 			inner: name,
 			span: reference.span,
 		};
 		let declared_anywhere = (0..self.decls.traits.len()).any(|index| {
 			self.decls
-				.declared_trait_member(TraitIdx::new(index as u32), key)
+				.declared_trait_member(TraitIdx::new(index as u32), name)
 				.is_some()
 		});
 		let normalized = match self.normalize(
@@ -598,7 +1004,7 @@ impl Semantics {
 			assumption_context,
 			projection,
 			NormalizationDepth::Shallow,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		) {
 			Ok(normalized) => normalized,
 			// The projection has no value (an impl omits it, or its own
@@ -610,7 +1016,7 @@ impl Semantics {
 						reference.file_id,
 						strings,
 						ident,
-						"associated type",
+						noun,
 					));
 				}
 				return Err(SolverError::Poisoned);
@@ -621,12 +1027,21 @@ impl Semantics {
 		// impl per trait per type constructor, and `declared_bound_member` skips
 		// a trait it has already collected.
 		let mut traits: Vec<TraitIdx> = Vec::new();
+		let mut inherent = false;
 		match ImplTarget::from_type(self.types.resolve(normalized)) {
 			Some(target) => {
+				inherent =
+					self.impl_dispatch.inherent_candidates(target).iter().any(
+						|&impl_index| {
+							self.decls.inherent_impls[usize::from(impl_index)]
+								.bindings
+								.contains_key(&name)
+						},
+					);
 				for trait_index in self.trait_candidates(target) {
 					if self
 						.decls
-						.declared_trait_member(trait_index, key)
+						.declared_trait_member(trait_index, name)
 						.is_some()
 					{
 						traits.push(trait_index);
@@ -636,7 +1051,7 @@ impl Semantics {
 			// Every signature exists, so the bounds are ready to read.
 			None if matches!(
 				self.types.resolve(normalized),
-				Type::TypeParam { .. } | Type::TypeProjection { .. }
+				Type::GenericParam { .. } | Type::Alias { .. }
 			) =>
 			{
 				let declared = self.clause_tables().declared_traits(
@@ -648,7 +1063,7 @@ impl Semantics {
 				match Semantics::select_declared_member(
 					&self.decls,
 					declared,
-					key,
+					name,
 				) {
 					MemberLookup::Found(member) => {
 						traits.extend(
@@ -665,28 +1080,38 @@ impl Semantics {
 			}
 			None => {}
 		}
-		if traits.is_empty() {
+		if traits.is_empty() && !inherent {
 			self.diagnostics.push(report_no_such_type_member(
 				reference.file_id,
 				strings,
 				ident,
-				"associated type",
+				noun,
 			));
 			return Err(SolverError::Poisoned);
 		}
-		let name_str = strings.resolve(name).unwrap().to_string();
-		let receiver = self.type_formatter(strings).display_type(projection);
+		let name = strings.resolve(name).unwrap();
+		let formatter = self.type_formatter_in(strings, assumption_context);
+		let receiver = formatter.display_type(projection);
+		let value = formatter.display_type(normalized);
+		let message = if traits.is_empty() {
+			format!("`{name}` is not selected through `{receiver}`")
+		} else {
+			format!("ambiguous {noun} `{name}`")
+		};
 		let mut diagnostic = Diagnostic::error()
 			.with_code(DiagnosticCode::TypeMemberNeedsQualification.code())
-			.with_message(format!("ambiguous associated type `{name_str}`"))
+			.with_message(message)
 			.with_label(reference.primary_label().with_message(format!(
-				"`{receiver}` is known only through an impl, so the trait must be named"
-			)));
+				"`{receiver}` declares no `{name}`; only its value does"
+			)))
+			.with_note(format!(
+				"`{receiver}` is `{value}` here: write `{value}::{name}`"
+			));
 		for trait_index in traits {
 			let trait_name =
 				strings.resolve(self.decls.name(trait_index).inner).unwrap();
 			diagnostic = diagnostic.with_note(format!(
-				"qualify the trait: `<{receiver} as {trait_name}>::{name_str}`"
+				"qualify the trait: `<{receiver} as {trait_name}>::{name}`"
 			));
 		}
 		self.diagnostics.push(diagnostic);
@@ -698,13 +1123,14 @@ impl Semantics {
 	fn report_trait_bound_violation(
 		&self,
 		strings: &StringInterner,
+		env: AssumptionEnvIdx,
 		file_id: FileId,
 		argument: Spanned<(TypeIndex, TypeIndex)>,
 		trait_index: TraitIdx,
-		bound_id: BoundId,
-		owner: GenericEnvOwner,
+		bound_id: SourceClauseId,
+		owner: GenericFrameOwner,
 	) -> Diagnostic<FileId> {
-		let formatter = self.type_formatter(strings);
+		let formatter = self.type_formatter_in(strings, env);
 		let (subject, reduced) = argument.inner;
 		let (subject, reduced) = (
 			formatter.display_type(subject),
@@ -725,16 +1151,19 @@ impl Semantics {
 					)),
 			)
 			.with_label(
-				self.bounds.span(bound_id).secondary_label().with_message(
-					// An impl has no name to point at; its bound is shown.
-					match owner.name(&self.decls) {
-						Some(name) => format!(
-							"required by a bound in `{}`",
-							strings.resolve(name.inner).unwrap()
-						),
-						None => "required by this bound".to_owned(),
-					},
-				),
+				self.source_clauses
+					.span(bound_id)
+					.secondary_label()
+					.with_message(
+						// An impl has no name to point at; its bound is shown.
+						match owner.name(&self.decls) {
+							Some(name) => format!(
+								"required by a bound in `{}`",
+								strings.resolve(name.inner).unwrap()
+							),
+							None => "required by this bound".to_owned(),
+						},
+					),
 			)
 	}
 
@@ -745,29 +1174,35 @@ impl Semantics {
 	fn report_equality_mismatch(
 		&self,
 		strings: &StringInterner,
+		env: AssumptionEnvIdx,
 		reference: SourceSpan,
 		(projection, required): (TypeIndex, TypeIndex),
 		found: TypeIndex,
 		expected: TypeIndex,
 		source: BindingRef,
-		owner: GenericEnvOwner,
+		owner: GenericFrameOwner,
 	) -> Diagnostic<FileId> {
-		let formatter = self.type_formatter(strings);
+		let formatter = self.type_formatter_in(strings, env);
 		let (projection, required, found, expected) = (
 			formatter.display_type(projection),
 			formatter.display_type(required),
 			formatter.display_type(found),
 			formatter.display_type(expected),
 		);
-		let ast::Spanned { span, .. } = match self.bounds.binding(source).kind {
-			BindingRequirement::Equals(_, value) => value,
-			BindingRequirement::Bound(..)
-			| BindingRequirement::Representable(..) => {
-				unreachable!("an equality clause comes from a written equality")
-			}
-		};
-		let written =
-			SourceSpan::new(self.bounds.span(source.bound).file_id, span);
+		let ast::Spanned { span, .. } =
+			match self.source_clauses.binding(source).kind {
+				BindingRequirement::Equals(_, value) => value,
+				BindingRequirement::Bound(..)
+				| BindingRequirement::Representable(..) => {
+					unreachable!(
+						"an equality clause comes from a written equality"
+					)
+				}
+			};
+		let written = SourceSpan::new(
+			self.source_clauses.span(source.bound).file_id,
+			span,
+		);
 		Diagnostic::error()
 			.with_code(DiagnosticCode::AssocTypeEqualityMismatch.code())
 			.with_message(format!(
@@ -797,10 +1232,13 @@ pub(super) enum TypeArgsNotAllowedOn<'a> {
 	Declaration(DeclKind),
 	/// A generic parameter or a trait's `Self`, and the declaration whose
 	/// frame declares it.
-	TypeParam {
-		owner: GenericEnvOwner,
+	GenericParam {
+		owner: GenericFrameOwner,
 		name: &'a Spanned<SymbolU32>,
+		kind: ParamKind,
 	},
+	/// A local variable or value parameter in a body.
+	Local(SourceSpan),
 }
 
 /// Type arguments on a name that never takes any, as opposed to a wrong
@@ -817,14 +1255,17 @@ pub(super) fn report_type_args_not_allowed(
 		TypeArgsNotAllowedOn::Declaration(kind) => {
 			(kind.noun(), kind.declared_at(decls))
 		}
-		TypeArgsNotAllowedOn::TypeParam { owner, name } => (
+		TypeArgsNotAllowedOn::GenericParam { owner, name, kind } => (
 			if name.inner == Keyword::SelfPascal.symbol() {
 				"self type"
+			} else if matches!(kind, ParamKind::Const { .. }) {
+				"constant parameter"
 			} else {
 				"type parameter"
 			},
 			Some(SourceSpan::new(owner.file_id(decls), name.span)),
 		),
+		TypeArgsNotAllowedOn::Local(span) => ("local", Some(span)),
 	};
 	let name = strings.resolve(segment.ident.inner).unwrap();
 	let mut labels = vec![
@@ -832,7 +1273,7 @@ pub(super) fn report_type_args_not_allowed(
 			.primary_label()
 			.with_message(format!(
 				"type argument{} not allowed",
-				if segment.type_args.len() == 1 {
+				if ast.type_arg_values(segment).len() == 1 {
 					""
 				} else {
 					"s"
@@ -868,14 +1309,14 @@ fn report_type_arg_count_mismatch(
 	file_id: FileId,
 	ast: &ast::AST,
 	segment: &ast::PathSegment,
-	owner: GenericEnvOwner,
-	params: &[Spanned<SymbolU32>],
+	owner: GenericFrameOwner,
+	params: &[GenericParamDecl],
 ) -> Diagnostic<FileId> {
 	let (noun, name) = (owner.noun(), segment.ident.inner);
 	let declaration = owner.name(decls).map(|declared| {
 		(SourceSpan::new(owner.file_id(decls), declared.span), params)
 	});
-	let args = ast.list(segment.type_args);
+	let args = ast.list(ast.type_arg_values(segment));
 	let params = declaration.map_or(&[][..], |(_, params)| params);
 	let expected = params.len();
 	let found = args.len();
@@ -890,7 +1331,7 @@ fn report_type_arg_count_mismatch(
 			)),
 	];
 	for (index, &arg) in args.iter().enumerate() {
-		let label = SourceSpan::new(file_id, ast.type_argument_span(arg))
+		let label = SourceSpan::new(file_id, ast.generic_argument_span(arg))
 			.secondary_label();
 		labels.push(if index + 1 == args.len() {
 			if expected == 0 {
@@ -913,7 +1354,7 @@ fn report_type_arg_count_mismatch(
 		)));
 		for param in params {
 			labels.push(
-				SourceSpan::new(declared_at.file_id, param.span)
+				SourceSpan::new(declared_at.file_id, param.name.span)
 					.secondary_label(),
 			);
 		}
@@ -931,14 +1372,14 @@ fn report_type_arg_count_mismatch(
 		.with_labels(labels)
 }
 
-/// A `Self` entry's clause that normalizes to a statement about a type with a
+/// A clause of a trait impl function's bound on `Self` that normalizes to a statement about a type with a
 /// parameter that is not abstract, which no lookup would read.
 fn report_unassumable_clause(
 	at: SourceSpan,
 	clause: &str,
 ) -> Diagnostic<FileId> {
 	Diagnostic::bug()
-		.with_code(DiagnosticCode::UnsupportedExpression.code())
+		.with_code(DiagnosticCode::Unsupported.code())
 		.with_message(format!("assuming `{clause}` is not supported yet"))
 		.with_label(at.primary_label().with_message(
 			"a bound on `Self` here is assumed only about a parameter or a \
@@ -955,11 +1396,10 @@ mod tests {
 	use crate::ast::{self, Spanned};
 	use crate::diagnostics::TextOffset;
 	use crate::diagnostics::TextSpan;
-	use crate::tir::decls::{DeclKind, Scope, Tier};
+	use crate::tir::decls::DeclKind;
 	use crate::tir::paths::PathResolver;
 	use crate::tir::resolutions::NameResolutions;
 	use crate::tir::signatures::tests::source_graph;
-	use crate::tir::types::Type;
 
 	/// A checked `Semantics` over the embedded core, with its interner.
 	struct TestCase {
@@ -976,10 +1416,14 @@ mod tests {
 			Self { strings, sema }
 		}
 
-		/// Resolves `path` (`::`-separated) as a `tier`-tier path from the
-		/// root namespace, the same mechanism a written bound or type uses.
-		fn resolve(&self, tier: Tier, path: &str) -> DeclKind {
-			let root = Scope::Package(self.sema.decls.root_package);
+		/// Resolves `path` (`::`-separated) from the root namespace, the same
+		/// mechanism a written bound or type uses.
+		fn resolve(&self, path: &str) -> DeclKind {
+			let root = self
+				.sema
+				.decls
+				.namespaces
+				.package_scope(self.sema.decls.root_package);
 			let file_id = self.sema.decls.namespaces.file_id(root.into());
 			let segments: Box<[ast::PathSegment]> = path
 				.split("::")
@@ -1002,7 +1446,7 @@ mod tests {
 				&self.sema.decls,
 				&[],
 			)
-			.resolve_path(file_id, root, &segments, tier)
+			.resolve_path(file_id, root, &segments)
 			.loc()
 			.unwrap_or_else(|| {
 				panic!("expected `{path}` to resolve: {diagnostics:?}")
@@ -1011,8 +1455,7 @@ mod tests {
 		}
 
 		fn trait_index(&self, path: &str) -> TraitIdx {
-			let DeclKind::Trait(trait_index) = self.resolve(Tier::Type, path)
-			else {
+			let DeclKind::Trait(trait_index) = self.resolve(path) else {
 				panic!("expected `{path}` to be a trait");
 			};
 			trait_index
@@ -1021,9 +1464,7 @@ mod tests {
 		/// The compiler-generated backing trait of the typeset `path`: what
 		/// a `T: <path>` bound naming it resolves to.
 		fn typeset_trait_index(&self, path: &str) -> TraitIdx {
-			let DeclKind::TypeSet(typeset_index) =
-				self.resolve(Tier::Type, path)
-			else {
+			let DeclKind::TypeSet(typeset_index) = self.resolve(path) else {
 				panic!("expected `{path}` to be a typeset");
 			};
 			self.sema.decls.typesets[usize::from(typeset_index)].trait_index
@@ -1031,8 +1472,7 @@ mod tests {
 
 		/// The type of the non-generic struct `path`.
 		fn struct_type(&mut self, path: &str) -> TypeIndex {
-			let DeclKind::Struct(struct_index) = self.resolve(Tier::Type, path)
-			else {
+			let DeclKind::Struct(struct_index) = self.resolve(path) else {
 				panic!("expected `{path}` to be a struct");
 			};
 			self.sema.types.intern_struct(struct_index, &[])
@@ -1047,15 +1487,15 @@ mod tests {
 			param_index: u32,
 		) -> (TypeIndex, AssumptionEnvIdx) {
 			let DeclKind::Function(function_index) =
-				self.resolve(Tier::Value, function_path)
+				self.resolve(function_path)
 			else {
 				panic!("expected `{function_path}` to be a function");
 			};
-			let env =
-				self.sema.functions[usize::from(function_index)].type_params;
-			let param =
-				self.sema.types.intern(Type::TypeParam { env, param_index });
-			(param, self.sema.assumption_envs.of_frame(env))
+			let frame =
+				self.sema.functions[usize::from(function_index)].generic_params;
+			let param = self.sema.generic_frames.param_types(frame)
+				[param_index as usize];
+			(param, self.sema.assumption_envs.normalized(frame))
 		}
 
 		/// Whether `receiver` implements `required_trait` under `env`.
@@ -1077,15 +1517,13 @@ mod tests {
 	}
 
 	#[test]
-	fn error_and_infer_are_recovery_not_proofs() {
+	fn error_is_recovery_not_proof() {
 		let mut case = TestCase::new("trait Foo {}");
 		let foo = case.trait_index("Foo");
-		for receiver in [TypeIndex::ERROR, TypeIndex::INFER] {
-			assert_eq!(
-				case.implements(AssumptionEnvIdx::ROOT, receiver, foo),
-				Err(SolverError::Poisoned)
-			);
-		}
+		assert_eq!(
+			case.implements(AssumptionEnvIdx::ROOT, TypeIndex::ERROR, foo),
+			Err(SolverError::Poisoned)
+		);
 	}
 
 	#[test]
@@ -1093,7 +1531,7 @@ mod tests {
 		let mut case = TestCase::new(indoc! {"
 			trait Foo {}
 			struct S();
-			impl Foo for S {}
+			impl S: Foo {}
 		"});
 		let foo = case.trait_index("Foo");
 		let s = case.struct_type("S");
@@ -1106,7 +1544,7 @@ mod tests {
 			trait Foo {}
 			trait Bar {}
 			struct S();
-			impl Foo for S {}
+			impl S: Foo {}
 		"});
 		let bar = case.trait_index("Bar");
 		let s = case.struct_type("S");

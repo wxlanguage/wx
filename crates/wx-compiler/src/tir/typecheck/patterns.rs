@@ -21,24 +21,33 @@
 //! are reported; an aggregate that has one still needs aggregate matching,
 //! which is a later checkpoint. Such values can always be bound instead.
 
+use smallvec::SmallVec;
 use std::ops::Range;
 
 use codespan_reporting::diagnostic::{Diagnostic, Label};
 use string_interner::symbol::SymbolU32;
 
+use super::members::Member;
 use super::{BodyBuilder, Integer, ValuePath};
 use crate::ast::{self, Keyword, Spanned};
 use crate::diagnostics::{DiagnosticCode, SourceSpan, TextSpan};
 use crate::tir::body::{ExprKind, LocalIdx, PatIdx, PatternKind};
+use crate::tir::clauses::AssumptionEnvIdx;
 use crate::tir::decls::{
-	BindingTarget, DeclKind, EnumIdx, FieldIdx, FieldOwner, TraitIdx,
+	DeclKind, EnumIdx, FieldIdx, FieldOwner, StructIdx, TraitIdx,
 };
 use crate::tir::imports::report_private_identifier;
-use crate::tir::literals::{CharLiteralError, parse_char_literal};
+use crate::tir::literals::{
+	ExactValue, NotRepresentable, Represented, parse_char_literal,
+};
+use crate::tir::paths::PathTarget;
 use crate::tir::resolutions::{Definition, Reference, Site};
-use crate::tir::signatures::Semantics;
+use crate::tir::satisfaction::OmittedTypeArgs;
+use crate::tir::signatures::{InferPolicy, Semantics};
 use crate::tir::solver::SolverError;
-use crate::tir::types::{GenericArgs, GenericEnvOwner, Type, TypeIndex};
+use crate::tir::types::{
+	GenericArgs, GenericFrameOwner, INLINE_GENERIC_ARGS, Type, TypeIndex,
+};
 use crate::vfs::FileId;
 
 /// Validate a positional pattern list and return the element range covered by
@@ -236,6 +245,12 @@ impl BodyBuilder<'_, '_> {
 	) -> PatIdx {
 		let ast = self.ast();
 		let span = ast.pattern_span(pattern);
+		let expected = match ast.pattern(pattern) {
+			ast::Pattern::Wildcard | ast::Pattern::Binding { .. } => {
+				self.infer.resolve(&mut self.sema.types, expected)
+			}
+			_ => self.require_known_head(expected),
+		};
 		match ast.pattern(pattern) {
 			ast::Pattern::Wildcard => {
 				self.body
@@ -330,7 +345,6 @@ impl BodyBuilder<'_, '_> {
 		match *self.sema.types.resolve(normalized) {
 			// A literal or inference placeholder has its own diagnostic.
 			Type::Error
-			| Type::Infer
 			| Type::ConstInt
 			| Type::ConstFloat
 			| Type::ConstChar => return Ok(()),
@@ -346,7 +360,7 @@ impl BodyBuilder<'_, '_> {
 			.expect("the core must declare the `Eq` trait");
 		match self.sema.find_trait_impl_query(
 			self.builder.strings,
-			self.scope.assumption_env,
+			self.assumption_env,
 			normalized,
 			trait_index,
 		) {
@@ -366,6 +380,7 @@ impl BodyBuilder<'_, '_> {
 				let site = SourceSpan::new(self.scope.file_id, span);
 				let diagnostic = self.sema.cycle_diagnostic(
 					self.builder.strings,
+					self.assumption_env,
 					&cycle,
 					site,
 				);
@@ -386,7 +401,7 @@ impl BodyBuilder<'_, '_> {
 	) {
 		let name = self
 			.sema
-			.type_formatter(self.builder.strings)
+			.type_formatter_in(self.builder.strings, self.assumption_env)
 			.display_type(ty)
 			.to_string();
 		let trait_name = self
@@ -491,7 +506,10 @@ impl BodyBuilder<'_, '_> {
 							),
 					);
 				}
-				if self.sema.types.meet(bound.ty, expected).is_none() {
+				if bound.ty != expected
+					&& bound.ty != TypeIndex::ERROR
+					&& expected != TypeIndex::ERROR
+				{
 					let diagnostic = self.binding_mismatch(
 						bound.ty,
 						expected,
@@ -608,7 +626,9 @@ impl BodyBuilder<'_, '_> {
 		span: TextSpan,
 		first: TextSpan,
 	) -> Diagnostic<FileId> {
-		let formatter = self.sema.type_formatter(self.builder.strings);
+		let formatter = self
+			.sema
+			.type_formatter_in(self.builder.strings, self.assumption_env);
 		Diagnostic::error()
 			.with_code(DiagnosticCode::TypeMistmatch.code())
 			.with_message("type mismatch")
@@ -972,7 +992,7 @@ impl BodyBuilder<'_, '_> {
 				continue;
 			};
 			self.sema.resolutions.record(
-				Site::Value(SourceSpan::new(self.scope.file_id, name.span)),
+				Site::Name(SourceSpan::new(self.scope.file_id, name.span)),
 				Reference::Field {
 					owner,
 					field: index,
@@ -1073,32 +1093,46 @@ impl BodyBuilder<'_, '_> {
 		expected: TypeIndex,
 	) -> Option<(FieldOwner, TypeIndex, Vec<TypeIndex>)> {
 		let segment = path.last().unwrap();
-		let (struct_index, written) = if let [segment] = path
+		if let [segment] = path
 			&& segment.ident.inner == Keyword::SelfPascal.symbol()
 		{
-			let (struct_index, type_args) = self.impl_self_struct(segment)?;
-			if !self.constructor_accessible(struct_index) {
-				let diagnostic = self.report_private_constructor(
-					struct_index,
-					None,
-					segment,
+			let Some(target) = self.impl_self_target(segment) else {
+				self.sema.diagnostics.push(
+					Diagnostic::error()
+						.with_code(DiagnosticCode::InvalidMatchPattern.code())
+						.with_message("`Self` names no struct or enum here")
+						.with_label(Label::primary(
+							self.scope.file_id,
+							segment.ident.span,
+						)),
 				);
-				self.sema.diagnostics.push(diagnostic);
-			}
-			(struct_index, type_args)
-		} else {
-			let walk = match self.resolve_value_path(path, span) {
-				Ok(ValuePath::Item(walk)) => walk,
-				Ok(ValuePath::Member(_)) => {
-					self.report_not_a_struct("an associated item", span);
-					return None;
+				return None;
+			};
+			return self.pattern_type_owner(target, segment, span, expected);
+		}
+		let (struct_index, written) = {
+			let walk = match self.resolve_value_path(path) {
+				ValuePath::Item(walk) => walk,
+				ValuePath::Member(member_path) => {
+					return match self.select_member(&member_path) {
+						Some(Member::Type { ty, .. }) => {
+							self.pattern_type_owner(ty, segment, span, expected)
+						}
+						Some(_) => {
+							self.report_not_a_struct(
+								"an associated item",
+								span,
+							);
+							None
+						}
+						None => None,
+					};
 				}
-				Err(_) => return None,
 			};
 			let key = walk.target.loc()?;
 			let kind = key.symbol_kind(&self.sema.decls);
 			if let DeclKind::Enum(enum_index) = kind {
-				if let BindingTarget::Inaccessible(key) = walk.target {
+				if let PathTarget::Inaccessible(key) = walk.target {
 					self.sema.diagnostics.push(report_private_identifier(
 						&self.sema.decls.namespaces,
 						self.builder.strings,
@@ -1107,13 +1141,44 @@ impl BodyBuilder<'_, '_> {
 						Some(key),
 					));
 				}
-				return self.pattern_enum(enum_index, segment, span, expected);
+				return self
+					.pattern_enum(enum_index, path, segment, span, expected);
+			}
+			if matches!(kind, DeclKind::TypeAlias(_) | DeclKind::PackageType(_))
+			{
+				if let PathTarget::Inaccessible(key) = walk.target {
+					self.sema.diagnostics.push(report_private_identifier(
+						&self.sema.decls.namespaces,
+						self.builder.strings,
+						segment.ident.inner,
+						SourceSpan::new(self.scope.file_id, segment.ident.span),
+						Some(key),
+					));
+				}
+				let instances = crate::tir::paths::collect_package_instances(
+					&self.sema.decls,
+					self.scope.namespace,
+					path,
+				);
+				let ty = self.builder.resolve_named_type(
+					self.sema,
+					&mut self.obligations.types,
+					self.scope,
+					key,
+					&instances,
+					segment,
+					&mut InferPolicy::Infer(&mut self.infer),
+					OmittedTypeArgs::Inferred,
+				);
+				return self.pattern_type_owner(ty, segment, span, expected);
 			}
 			let DeclKind::Struct(struct_index) = kind else {
 				self.report_not_a_struct(&format!("a {}", kind.noun()), span);
 				return None;
 			};
-			if let BindingTarget::Inaccessible(key) = walk.target {
+			if matches!(walk.target, PathTarget::Inaccessible(_))
+				|| !self.constructor_accessible(struct_index)
+			{
 				let diagnostic = self.report_private_constructor(
 					struct_index,
 					Some(key),
@@ -1122,30 +1187,128 @@ impl BodyBuilder<'_, '_> {
 				self.sema.diagnostics.push(diagnostic);
 			}
 			let params =
-				self.sema.structs[usize::from(struct_index)].type_params;
-			let count = self.sema.generic_envs.param_names(params).len();
-			let mut written = vec![TypeIndex::INFER; count].into_boxed_slice();
+				self.sema.structs[usize::from(struct_index)].generic_params;
+			let own = self
+				.sema
+				.generic_frames
+				.own_frame(params, GenericFrameOwner::Struct(struct_index));
+			let pkg_args = self.sema.compose_path_package_args(
+				self.scope.namespace,
+				path,
+				self.sema.decls.package_id(key),
+			);
+			let own_len = self.sema.generic_frames.params(own).len();
+			let mut slots: SmallVec<[Option<TypeIndex>; INLINE_GENERIC_ARGS]> =
+				(pkg_args.iter())
+					.map(|&arg| Some(arg))
+					.chain(std::iter::repeat_n(None, own_len))
+					.collect();
 			self.write_type_args(
 				segment,
-				params,
-				GenericEnvOwner::Struct(struct_index),
-				&mut written,
+				own,
+				GenericFrameOwner::Struct(struct_index),
+				&mut slots,
 			);
+			let written: Box<[TypeIndex]> =
+				self.fill_infer_vars(params, segment.ident.span, &slots);
 			(struct_index, written)
 		};
-		let named = self.sema.types.intern_struct(struct_index, &written);
-		let ty = if expected == TypeIndex::ERROR {
-			TypeIndex::ERROR
-		} else {
-			match self.sema.types.meet(expected, named) {
-				Some(ty) => ty,
-				None => {
-					let diagnostic =
-						self.context().mismatch_at(expected, named, span);
+		self.pattern_struct_from_args(struct_index, &written, span, expected)
+	}
+
+	fn pattern_type_owner(
+		&mut self,
+		ty: TypeIndex,
+		segment: &ast::PathSegment,
+		span: TextSpan,
+		expected: TypeIndex,
+	) -> Option<(FieldOwner, TypeIndex, Vec<TypeIndex>)> {
+		let ty = self.context().normalized(ty);
+		match *self.sema.types.resolve(ty) {
+			Type::Struct {
+				struct_index,
+				type_args,
+			} => {
+				if !self.constructor_accessible(struct_index) {
+					let diagnostic = self.report_private_constructor(
+						struct_index,
+						None,
+						segment,
+					);
 					self.sema.diagnostics.push(diagnostic);
-					return None;
 				}
+				let written: Vec<TypeIndex> =
+					self.sema.types.list(type_args).to_vec();
+				self.pattern_struct_from_args(
+					struct_index,
+					&written,
+					span,
+					expected,
+				)
 			}
+			Type::Enum {
+				enum_index,
+				type_args,
+			} => {
+				let pkg_args: Vec<TypeIndex> =
+					self.sema.types.list(type_args).to_vec();
+				self.pattern_enum_from_args(
+					enum_index, &pkg_args, segment, span, expected,
+				)
+			}
+			Type::Error => None,
+			_ => {
+				let rendered = self
+					.sema
+					.type_formatter_in(
+						self.builder.strings,
+						self.assumption_env,
+					)
+					.display_type(ty);
+				self.report_not_a_struct(&format!("type `{rendered}`"), span);
+				None
+			}
+		}
+	}
+
+	fn pattern_struct_from_args(
+		&mut self,
+		struct_index: StructIdx,
+		written: &[TypeIndex],
+		span: TextSpan,
+		expected: TypeIndex,
+	) -> Option<(FieldOwner, TypeIndex, Vec<TypeIndex>)> {
+		let named = self.sema.types.intern_struct(struct_index, written);
+		let ty = if expected == TypeIndex::ERROR {
+			self.infer.bind_to_error(&self.sema.types, named);
+			TypeIndex::ERROR
+		} else if self.sema.types.has_infer_var(named)
+			|| self.sema.types.has_infer_var(expected)
+		{
+			let expected_norm = self.try_normalize(expected);
+			let named_norm = self.try_normalize(named);
+			if self
+				.infer
+				.unify(&self.sema.types, expected_norm, named_norm)
+			{
+				self.infer.resolve(&mut self.sema.types, expected_norm)
+			} else {
+				self.infer.bind_to_error(&self.sema.types, named);
+				let expected_disp =
+					self.infer.resolve(&mut self.sema.types, expected);
+				let named_disp =
+					self.infer.resolve(&mut self.sema.types, named);
+				let diagnostic =
+					self.context().mismatch_at(expected_disp, named_disp, span);
+				self.sema.diagnostics.push(diagnostic);
+				return None;
+			}
+		} else if expected == named {
+			named
+		} else {
+			let diagnostic = self.context().mismatch_at(expected, named, span);
+			self.sema.diagnostics.push(diagnostic);
+			return None;
 		};
 		let type_args: Vec<TypeIndex> = match *self.sema.types.resolve(ty) {
 			Type::Struct { type_args, .. } => {
@@ -1154,7 +1317,7 @@ impl BodyBuilder<'_, '_> {
 			_ => vec![TypeIndex::ERROR; written.len()],
 		};
 		let count = self.sema.structs[usize::from(struct_index)]
-			.field_types
+			.field_types()
 			.len();
 		let types = (0..count)
 			.map(|field| {
@@ -1169,12 +1332,12 @@ impl BodyBuilder<'_, '_> {
 	fn pattern_enum(
 		&mut self,
 		enum_index: EnumIdx,
+		path: &[ast::PathSegment],
 		segment: &ast::PathSegment,
 		span: TextSpan,
 		expected: TypeIndex,
 	) -> Option<(FieldOwner, TypeIndex, Vec<TypeIndex>)> {
-		let owner = FieldOwner::Enum(enum_index);
-		if !segment.type_args.is_empty() {
+		if segment.type_args.is_some() {
 			self.sema.diagnostics.push(
 				Diagnostic::error()
 					.with_code(DiagnosticCode::TypeArgumentsNotAllowed.code())
@@ -1188,6 +1351,29 @@ impl BodyBuilder<'_, '_> {
 					),
 			);
 		}
+		let pkg_id = self
+			.sema
+			.decls
+			.package_id(self.sema.decls.enums[usize::from(enum_index)].loc);
+		let pkg_args = self.sema.compose_path_package_args(
+			self.scope.namespace,
+			path,
+			pkg_id,
+		);
+		self.pattern_enum_from_args(
+			enum_index, &pkg_args, segment, span, expected,
+		)
+	}
+
+	fn pattern_enum_from_args(
+		&mut self,
+		enum_index: EnumIdx,
+		pkg_args: &[TypeIndex],
+		segment: &ast::PathSegment,
+		span: TextSpan,
+		expected: TypeIndex,
+	) -> Option<(FieldOwner, TypeIndex, Vec<TypeIndex>)> {
+		let owner = FieldOwner::Enum(enum_index);
 		let range = owner.fields(&self.sema.decls);
 		let hidden = (0..range.len()).any(|field| {
 			!self.sema.field_accessible(
@@ -1214,25 +1400,32 @@ impl BodyBuilder<'_, '_> {
 					)),
 			);
 		}
-		let named = self.sema.types.intern(Type::Enum { enum_index });
-		let ty = if expected == TypeIndex::ERROR {
-			TypeIndex::ERROR
+		let pkg_id = self
+			.sema
+			.decls
+			.package_id(self.sema.decls.enums[usize::from(enum_index)].loc);
+		let pkg_frame = self.sema.package_frame(pkg_id);
+		let named = self.sema.types.intern_enum(enum_index, pkg_args);
+		let ty = if expected == TypeIndex::ERROR || expected == named {
+			expected
 		} else {
-			match self.sema.types.meet(expected, named) {
-				Some(ty) => ty,
-				None => {
-					let diagnostic =
-						self.context().mismatch_at(expected, named, span);
-					self.sema.diagnostics.push(diagnostic);
-					return None;
-				}
-			}
+			let diagnostic = self.context().mismatch_at(expected, named, span);
+			self.sema.diagnostics.push(diagnostic);
+			return None;
 		};
 		let types = self
 			.sema
 			.types
 			.list(self.sema.enums[usize::from(enum_index)].field_types)
 			.to_vec();
+		let types = if pkg_args.is_empty() {
+			types
+		} else {
+			types
+				.into_iter()
+				.map(|t| self.sema.substitute_type(t, pkg_frame, pkg_args))
+				.collect()
+		};
 		Some((owner, ty, types))
 	}
 
@@ -1281,38 +1474,28 @@ impl BodyBuilder<'_, '_> {
 							)
 						}
 						Some(_) => {
-							let diagnostic = self.sema.report_out_of_range(
-								self.builder.strings,
-								format_args!("literal {value:?}"),
-								expected,
-								SourceSpan::new(self.scope.file_id, span),
-							);
+							let Err(NotRepresentable::Report(diagnostic)) =
+								self.sema.check_representable(
+									self.builder.strings,
+									AssumptionEnvIdx::ROOT,
+									expected,
+									ExactValue::Char(value),
+									Represented::Unnamed,
+									SourceSpan::new(self.scope.file_id, span),
+								)
+							else {
+								unreachable!(
+									"an integer type holds a character or reports it"
+								)
+							};
 							self.sema.diagnostics.push(diagnostic);
 							self.error_pattern(span, expected)
 						}
 					},
 					Err(error) => {
-						let message = match error {
-							CharLiteralError::Empty => {
-								"empty character literal"
-							}
-							CharLiteralError::TooLong => {
-								"character literal may only contain one \
-								 codepoint"
-							}
-						};
-						self.sema.diagnostics.push(
-							Diagnostic::error()
-								.with_code(
-									DiagnosticCode::InvalidCharacterLiteral
-										.code(),
-								)
-								.with_message(message)
-								.with_label(Label::primary(
-									self.scope.file_id,
-									span,
-								)),
-						);
+						self.sema.diagnostics.push(error.diagnostic(
+							SourceSpan::new(self.scope.file_id, span),
+						));
 						self.error_pattern(span, expected)
 					}
 				}
@@ -1357,13 +1540,15 @@ impl BodyBuilder<'_, '_> {
 		} else {
 			i128::from(magnitude)
 		};
-		if !integer.contains(value) {
-			let diagnostic = self.sema.report_out_of_range(
+		if let Err(NotRepresentable::Report(diagnostic)) =
+			self.sema.check_representable(
 				self.builder.strings,
-				format_args!("literal `{value}`"),
+				AssumptionEnvIdx::ROOT,
 				expected,
+				ExactValue::Integer(value),
+				Represented::Unnamed,
 				SourceSpan::new(self.scope.file_id, span),
-			);
+			) {
 			self.sema.diagnostics.push(diagnostic);
 			return self.error_pattern(span, expected);
 		}
@@ -1391,7 +1576,7 @@ impl BodyBuilder<'_, '_> {
 		let test = self.check_pattern_test(context, span, expected);
 		// Even a rejected test resolves its name: navigation, missing-name
 		// reports and notes about locals must survive diagnostic recovery.
-		let found = self.resolve_pattern_constant(segments, span);
+		let found = self.resolve_pattern_constant(segments, span, expected);
 		let (Ok(()), Some((kind, ty))) = (test, found) else {
 			return self.error_pattern(span, expected);
 		};
@@ -1409,15 +1594,16 @@ impl BodyBuilder<'_, '_> {
 		&mut self,
 		segments: &[ast::PathSegment],
 		span: TextSpan,
+		expected: TypeIndex,
 	) -> Option<(PatternKind, TypeIndex)> {
-		match self.resolve_value_path(segments, span) {
-			Ok(ValuePath::Item(walk)) => {
+		match self.resolve_value_path(segments) {
+			ValuePath::Item(walk) => {
 				let Some(key) = walk.target.loc() else {
 					self.note_local_not_constant(segments);
 					return None;
 				};
 				let kind = key.symbol_kind(&self.sema.decls);
-				if let BindingTarget::Inaccessible(_) = walk.target {
+				if let PathTarget::Inaccessible(_) = walk.target {
 					let segment = &segments[walk.stopped_at as usize];
 					self.sema.diagnostics.push(report_private_identifier(
 						&self.sema.decls.namespaces,
@@ -1430,15 +1616,33 @@ impl BodyBuilder<'_, '_> {
 				match kind {
 					DeclKind::Const(constant)
 					| DeclKind::EnumVariant(constant) => {
-						let signature =
-							&self.sema.constants[usize::from(constant)];
-						let ty = signature.ty;
-						let env =
-							self.sema.assumption_envs.of_frame(signature.env);
-						let ty = self.context().normalized_in(ty, env);
+						let target_pkg = self.sema.decls.package_id(key);
+						let pkg_args = self.sema.compose_path_package_args(
+							self.scope.namespace,
+							segments,
+							target_pkg,
+						);
+						let declared =
+							self.sema.constants[usize::from(constant)].ty();
+						let ty = self.sema.instantiate(declared, &pkg_args);
+						let (ty, type_args) = if pkg_args.is_empty() {
+							let env = self
+								.sema
+								.assumption_envs
+								.normalized(declared.frame());
+							let ty = self.context().normalized_in(ty, env);
+							(ty, GenericArgs::EMPTY)
+						} else {
+							let ty = self.context().normalized(ty);
+							let type_args = self
+								.sema
+								.generic_args
+								.push(pkg_args.iter().map(|&arg| (arg, span)));
+							(ty, type_args)
+						};
 						let kind = PatternKind::Constant {
 							constant,
-							type_args: GenericArgs::EMPTY,
+							type_args,
 						};
 						Some((kind, ty))
 					}
@@ -1472,36 +1676,37 @@ impl BodyBuilder<'_, '_> {
 					}
 				}
 			}
-			Ok(ValuePath::Member(path)) => match self.select_constant(path) {
-				Some((
-					ExprKind::Const {
-						constant,
-						type_args,
-					},
-					ty,
-				)) => Some((
-					PatternKind::Constant {
-						constant,
-						type_args,
-					},
-					ty,
-				)),
-				Some((
-					ExprKind::AbstractConst {
-						constant,
-						type_args,
-					},
-					ty,
-				)) => Some((
-					PatternKind::AbstractConstant {
-						constant,
-						type_args,
-					},
-					ty,
-				)),
-				_ => None,
-			},
-			Err(_) => None,
+			ValuePath::Member(path) => {
+				match self.select_constant(path, Some(expected)) {
+					Some((
+						ExprKind::Const {
+							constant,
+							type_args,
+						},
+						ty,
+					)) => Some((
+						PatternKind::Constant {
+							constant,
+							type_args,
+						},
+						ty,
+					)),
+					Some((
+						ExprKind::AbstractConst {
+							constant,
+							type_args,
+						},
+						ty,
+					)) => Some((
+						PatternKind::AbstractConstant {
+							constant,
+							type_args,
+						},
+						ty,
+					)),
+					_ => None,
+				}
+			}
 		}
 	}
 
@@ -1572,7 +1777,7 @@ impl BodyBuilder<'_, '_> {
 	) {
 		let expected = self
 			.sema
-			.type_formatter(self.builder.strings)
+			.type_formatter_in(self.builder.strings, self.assumption_env)
 			.display_type(expected);
 		self.sema.diagnostics.push(
 			Diagnostic::error()
@@ -1657,37 +1862,16 @@ impl Semantics {
 	/// The names a struct pattern with braces, `Name({ .. })`, can give
 	/// after a path that means `owner`, with the field each names, in
 	/// declaration order, as the checker matches them (`pattern_owner`,
-	/// `check_fields`): a struct's fields (named, or `Self` in an impl for
-	/// it), or an enum's repr. Nothing for an owner with an unnamed field,
-	/// which is matched by position only, or for a path naming neither.
+	/// `check_fields`): a struct's fields or an enum's repr (named directly,
+	/// through `Self`, or through an alias). Nothing for an owner with an
+	/// unnamed field, which is matched by position only, or for a path naming
+	/// neither.
 	pub fn pattern_field_names(
 		&self,
 		owner: Definition,
 	) -> Vec<(SymbolU32, Definition)> {
-		let target = match owner {
-			Definition::InherentImplTarget(index) => self.inherent_impls
-				[usize::from(index)]
-			.as_ref()
-			.map(|header| header.target.inner),
-			Definition::TraitImplTarget(index) => self.trait_impls
-				[usize::from(index)]
-			.as_ref()
-			.map(|header| header.target.inner),
-			_ => None,
-		};
-		let owner = match (owner, target) {
-			(Definition::Item(loc), _) => match self.declaration_kind(loc) {
-				DeclKind::Struct(index) => FieldOwner::Struct(index),
-				DeclKind::Enum(index) => FieldOwner::Enum(index),
-				_ => return Vec::new(),
-			},
-			(_, Some(target)) => match *self.types.resolve(target) {
-				Type::Struct { struct_index, .. } => {
-					FieldOwner::Struct(struct_index)
-				}
-				_ => return Vec::new(),
-			},
-			_ => return Vec::new(),
+		let Some(owner) = self.field_owner_of(owner) else {
+			return Vec::new();
 		};
 		let fields = owner.fields(&self.decls);
 		if !self.decls.fields.is_fully_named(fields) {

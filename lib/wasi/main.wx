@@ -1,0 +1,447 @@
+// Allocation-free, typed WASI Preview 1 operations over application-owned memory.
+//
+//   use package("wasi")::<M = heap> as wasi;
+//
+// The application exports M as "memory" for the host. It chooses the allocator,
+// storage regions and lifetimes. Operations never allocate or retain buffers;
+// only explicitly requested new_in conveniences allocate their scratch cells.
+// `raw` is the unchecked ABI escape hatch, not the everyday interface.
+use ptr::RawPtr;
+
+pub mod raw;
+
+/// Preview 1 uses 32-bit addresses.
+pub package type M: Memory::{ Size == u32 };
+
+/// WASI can return any u16, including errors not named here.
+pub struct Errno(pub code: u16);
+
+impl Errno {
+    pub const SUCCESS: Self = Self(0);
+    pub const AFNOSUPPORT: Self = Self(5);
+    pub const AGAIN: Self = Self(6);
+    pub const BADF: Self = Self(8);
+    pub const INTR: Self = Self(27);
+    pub const INVAL: Self = Self(28);
+    pub const IO: Self = Self(29);
+    pub const PIPE: Self = Self(64);
+
+    /// Explicit command-line policy: terminate on error.
+    pub func or_exit(self: Self) {
+        if (self != Self::SUCCESS) { exit(intrinsics::transmute(self.code)) };
+    }
+}
+
+impl Errno: Eq;
+
+/// A checked operation result. WX does not yet have payload-carrying enums.
+/// The payload is private: extraction checks success, rather than exposing a
+/// meaningless value alongside an error. Operations themselves never exit.
+pub struct Result<T: StackValue>(error: Errno, value: T);
+
+impl<T: StackValue> Result<T> {
+    /// Wraps a successful value. For operations implemented outside this
+    /// module, such as WASIX calls layered on top of Preview 1.
+    pub func ok(value: T) -> Self {
+        Self{ error: Errno::SUCCESS, value }
+    }
+
+    /// Wraps an error. The placeholder value is never read: `unwrap` traps and
+    /// `or_exit` terminates while the error stands.
+    pub func fail(error: Errno, placeholder: T) -> Self {
+        Self{ error, value: placeholder }
+    }
+
+    pub func error(self: Self) -> Errno {
+        self.error
+    }
+
+    /// Traps on error. Use error() first when handling failure.
+    pub func unwrap(self: Self) -> T {
+        if (self.error != Errno::SUCCESS) { trap() };
+        self.value
+    }
+
+    /// Explicit command-line policy: terminate with the errno on failure.
+    pub func or_exit(self: Self) -> T {
+        self.error.or_exit();
+        self.value
+    }
+}
+
+/// Non-owning access to a descriptor, not ownership of an open file.
+/// Copying this value does not duplicate the host descriptor. It must remain
+/// open throughout every call; another alias must not close or renumber it.
+/// There is deliberately no automatic close or pretend linear ownership.
+pub struct Fd(raw: u32);
+
+/// Reusable addressable ABI cells, not a buffer owner or allocator.
+/// Self::new_in() places the cells in a caller-selected allocator. Self::new()
+/// instead borrows cells supplied by the application, including static storage.
+///
+/// The workspace borrows its cells for its lifetime; each operation reborrows
+/// them exclusively for the duration of the call. Do not copy/use an alias
+/// concurrently or reentrantly. WX cannot yet enforce these borrowing rules;
+/// passing Self by value is not a transfer of ownership. No buffer pointer is
+/// retained after the call, and returned views never borrow the scratch.
+pub struct IoScratch(iovec: M::*raw::Iovec, count: M::*u32);
+
+impl IoScratch {
+    /// Both cells must be valid, disjoint and exclusively borrowed for the
+    /// lifetime of this workspace. They must not overlap any I/O buffer.
+    pub func new(iovec: M::*raw::Iovec, count: M::*u32) -> Self {
+        Self{ iovec, count }
+    }
+
+    /// Explicit allocation convenience, with no global allocator or policy.
+    pub func new_in<A: Allocator::{ Mem == M }>(allocator: M::*A) -> Self {
+        Self::new(
+            allocator.allocate_value(raw::Iovec{ address: 0, length: 0 }),
+            allocator.allocate_value::<T = u32>(0),
+        )
+    }
+
+    func reset(self: Self) {
+        self.iovec.* = raw::Iovec{ address: 0, length: 0 };
+        self.count.* = 0;
+    }
+}
+
+impl Fd {
+    pub const STDIN: Self = Self(0);
+    pub const STDOUT: Self = Self(1);
+    pub const STDERR: Self = Self(2);
+
+    /// Escape hatch: the caller establishes validity and keeps the descriptor
+    /// open. This neither adopts ownership nor duplicates the descriptor.
+    pub func from_raw_unchecked(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    pub func as_raw(self: Self) -> u32 {
+        self.raw
+    }
+
+    /// Performs one write, returning its byte count, including partial writes.
+    /// Borrows bytes readonly and scratch exclusively, only during this call.
+    pub func write(
+        self: Self,
+        scratch: IoScratch,
+        bytes: M::&[u8],
+    ) -> Result<u32> {
+        scratch.reset();
+        if (bytes.len() == 0) {
+            return Result{ error: Errno::SUCCESS, value: 0 };
+        }
+        scratch.iovec.* = raw::Iovec{
+            address: ptr::address(bytes),
+            length: bytes.len(),
+        };
+        local error = raw::fd_write(self.raw, scratch.iovec, 1, scratch.count);
+        // Never read a host output cell on failure.
+        local count = if (error == Errno::SUCCESS) {
+            scratch.count.*
+        } else {
+            0
+        };
+        scratch.reset();
+        if (count > bytes.len()) {
+            return Result{ error: Errno::IO, value: 0 };
+        }
+        Result{ error, value: count }
+    }
+
+    /// Retries partial writes and interrupted calls. A successful zero-byte
+    /// write on nonempty input is IO, not an infinite loop. On failure a prefix
+    /// may already have been written; AGAIN is returned without busy-waiting.
+    pub func write_all(
+        self: Self,
+        scratch: IoScratch,
+        bytes: M::&[u8],
+    ) -> Errno {
+        loop (rest = bytes) {
+            if (rest.len() == 0) { return Errno::SUCCESS };
+            local result = self.write(scratch, rest);
+            local error = result.error();
+            if (error == Errno::INTR) { continue rest };
+            if (error != Errno::SUCCESS) { return error };
+            local count = result.unwrap();
+            if (count == 0) { return Errno::IO };
+            continue rest.subslice(count, rest.len() - count);
+        }
+    }
+
+    /// Performs one read. Returns only the initialized prefix, as a readonly
+    /// view borrowing buffer (not scratch). No mutable alias to buffer may be
+    /// used while this view is live. An empty buffer succeeds without a host
+    /// call; an empty result from a nonempty buffer means EOF.
+    pub func read(
+        self: Self,
+        scratch: IoScratch,
+        buffer: M::*[u8],
+    ) -> Result<M::&[u8]> {
+        scratch.reset();
+        if (buffer.len() == 0) {
+            return Result{ error: Errno::SUCCESS, value: "" };
+        }
+        scratch.iovec.* = raw::Iovec{
+            address: ptr::address(buffer),
+            length: buffer.len(),
+        };
+        local error = raw::fd_read(self.raw, scratch.iovec, 1, scratch.count);
+        local count = if (error == Errno::SUCCESS) {
+            scratch.count.*
+        } else {
+            0
+        };
+        scratch.reset();
+        if (error != Errno::SUCCESS) { return Result{ error, value: "" } };
+        if (count > buffer.len()) {
+            return Result{ error: Errno::IO, value: "" };
+        }
+        Result{ error, value: buffer.subslice(0, count) }
+    }
+}
+
+/// Sizes reported by the host; storage is still chosen by the application.
+pub struct ArgSizes(pub count: u32, pub text_bytes: u32);
+
+/// Addressable size-query cells. Exclusively borrowed during each operation.
+/// Contains no pointers into argument storage.
+pub struct ArgsScratch(count: M::*u32, text_bytes: M::*u32);
+
+impl ArgsScratch {
+    /// The two cells must be valid, disjoint and exclusively borrowed for the
+    /// workspace's lifetime. They must not overlap argument storage.
+    pub func new(count: M::*u32, text_bytes: M::*u32) -> Self {
+        Self{ count, text_bytes }
+    }
+
+    pub func new_in<A: Allocator::{ Mem == M }>(allocator: M::*A) -> Self {
+        Self::new(
+            allocator.allocate_value::<T = u32>(0),
+            allocator.allocate_value::<T = u32>(0),
+        )
+    }
+
+    pub func sizes(self: Self) -> Result<ArgSizes> {
+        self.count.* = 0;
+        self.text_bytes.* = 0;
+        local error = raw::args_sizes_get(self.count, self.text_bytes);
+        if (error != Errno::SUCCESS) {
+            return Result{ error, value: ArgSizes{ count: 0, text_bytes: 0 } };
+        }
+        Result{
+            error,
+            value: ArgSizes{
+                count: self.count.*,
+                text_bytes: self.text_bytes.*,
+            },
+        }
+    }
+
+    /// Fills caller-owned storage, checking capacities before calling args_get.
+    /// Sizes are queried again rather than trusting a possibly stale size token.
+    ///
+    /// All writable regions (including self's cells) must be disjoint during this call.
+    /// The returned outer view borrows views; its strings borrow text. Neither
+    /// region may be mutated/released while the result is in use. pointers and
+    /// self's cells are temporary scratch and may be reused after returning.
+    /// On failure storage contents are unspecified and no argument view is returned.
+    pub func read(
+        self: Self,
+        pointers: M::*[u32],
+        text: M::*[u8],
+        views: M::*[M::&[u8]],
+    ) -> Result<M::&[M::&[u8]]> {
+        local sizes = self.sizes();
+        if (sizes.error() != Errno::SUCCESS) {
+            return Result{ error: sizes.error(), value: [] };
+        }
+        local required = sizes.unwrap();
+        if (pointers.len() < required.count
+            || views.len() < required.count
+            || text.len() < required.text_bytes) {
+            return Result{ error: Errno::INVAL, value: [] };
+        }
+        if (required.count == 0) {
+            return Result{ error: Errno::SUCCESS, value: [] };
+        }
+        if (required.text_bytes == 0) {
+            return Result{ error: Errno::IO, value: [] };
+        }
+        local error =
+            raw::args_get(slice_start_mut(pointers), slice_start_mut(text));
+        if (error != Errno::SUCCESS) { return Result{ error, value: [] } };
+        variable_views(
+            pointers,
+            text,
+            required.count,
+            required.text_bytes,
+            views,
+        )
+    }
+}
+
+/// Sizes reported by the host for the environment block; storage is still
+/// chosen by the application.
+pub struct EnvironSizes(pub count: u32, pub text_bytes: u32);
+
+/// Addressable size-query cells for the environment. Exclusively borrowed
+/// during each operation and holding no pointers into variable storage.
+pub struct EnvironScratch(count: M::*u32, text_bytes: M::*u32);
+
+impl EnvironScratch {
+    /// The two cells must be valid, disjoint and exclusively borrowed for the
+    /// workspace's lifetime. They must not overlap variable storage.
+    pub func new(count: M::*u32, text_bytes: M::*u32) -> Self {
+        Self{ count, text_bytes }
+    }
+
+    pub func new_in<A: Allocator::{ Mem == M }>(allocator: M::*A) -> Self {
+        Self::new(
+            allocator.allocate_value::<T = u32>(0),
+            allocator.allocate_value::<T = u32>(0),
+        )
+    }
+
+    pub func sizes(self: Self) -> Result<EnvironSizes> {
+        self.count.* = 0;
+        self.text_bytes.* = 0;
+        local error = raw::environ_sizes_get(self.count, self.text_bytes);
+        if (error != Errno::SUCCESS) {
+            return Result{
+                error,
+                value: EnvironSizes{ count: 0, text_bytes: 0 },
+            };
+        }
+        Result{
+            error,
+            value: EnvironSizes{
+                count: self.count.*,
+                text_bytes: self.text_bytes.*,
+            },
+        }
+    }
+
+    /// Fills caller-owned storage with the `NAME=value` variables, checking
+    /// capacities before calling environ_get. Sizes are queried again rather
+    /// than trusting a possibly stale size token.
+    ///
+    /// All writable regions (including self's cells) must be disjoint during
+    /// this call. The returned outer view borrows views; its strings borrow
+    /// text. Neither region may be mutated or released while the result is in
+    /// use. pointers and self's cells are temporary scratch and may be reused
+    /// after returning. On failure storage contents are unspecified and no
+    /// variable view is returned.
+    pub func read(
+        self: Self,
+        pointers: M::*[u32],
+        text: M::*[u8],
+        views: M::*[M::&[u8]],
+    ) -> Result<M::&[M::&[u8]]> {
+        local sizes = self.sizes();
+        if (sizes.error() != Errno::SUCCESS) {
+            return Result{ error: sizes.error(), value: [] };
+        }
+        local required = sizes.unwrap();
+        if (pointers.len() < required.count
+            || views.len() < required.count
+            || text.len() < required.text_bytes) {
+            return Result{ error: Errno::INVAL, value: [] };
+        }
+        if (required.count == 0) {
+            return Result{ error: Errno::SUCCESS, value: [] };
+        }
+        if (required.text_bytes == 0) {
+            return Result{ error: Errno::IO, value: [] };
+        }
+        local error =
+            raw::environ_get(slice_start_mut(pointers), slice_start_mut(text));
+        if (error != Errno::SUCCESS) { return Result{ error, value: [] } };
+        variable_views(
+            pointers,
+            text,
+            required.count,
+            required.text_bytes,
+            views,
+        )
+    }
+}
+
+/// The value of `name` in one of the `NAME=value` views, as a view into the
+/// same text buffer. Returns an empty slice when the variable is absent; WX has
+/// no payload-carrying optional yet, so an empty value and absence look alike.
+pub func find(variables: M::&[M::&[u8]], name: M::&[u8]) -> M::&[u8] {
+    loop (i: u32 = 0) {
+        if (i == variables.len()) { break "" };
+        local variable = variables[i];
+        if (variable.len() > name.len()
+            && has_prefix(variable, name)
+            && variable[name.len()] == '=') {
+            return variable.subslice(
+                name.len() + 1,
+                variable.len() - name.len() - 1,
+            );
+        }
+        continue i + 1;
+    }
+}
+
+func has_prefix(text: M::&[u8], prefix: M::&[u8]) -> Bool {
+    if (text.len() < prefix.len()) { return False };
+    loop (i: u32 = 0) {
+        if (i == prefix.len()) { return True };
+        if (text[i] != prefix[i]) { return False };
+        continue i + 1;
+    }
+}
+
+/// Turns the host-filled pointer table and text block into views, rejecting
+/// entries that do not point inside the text block or that lack a terminator.
+func variable_views(
+    pointers: M::*[u32],
+    text: M::*[u8],
+    count: u32,
+    text_bytes: u32,
+    views: M::*[M::&[u8]],
+) -> Result<M::&[M::&[u8]]> {
+    local base = ptr::address(text);
+    loop (i: u32 = 0) {
+        if (i == count) { break };
+        local address = pointers[i];
+        if (address < base || address - base >= text_bytes) {
+            return Result{ error: Errno::IO, value: [] };
+        }
+        local start = address - base;
+        local end = loop (at = start) {
+            if (at == text_bytes) {
+                return Result{ error: Errno::IO, value: [] };
+            }
+            if (text[at] == '\0') { break at };
+            continue at + 1;
+        };
+        views[i] = text.subslice(start, end - start);
+        continue i + 1;
+    }
+    // `subslice` would need `M::&[u8]`'s size as an `M::Size`, which a generic
+    // memory cannot show yet.
+    // SAFETY: `views` holds at least `count` values (checked by the caller),
+    // each written by the loop.
+    local start = RawPtr::from_slice(views).as_ref();
+    Result{ error: Errno::SUCCESS, value: ptr::slice_from_parts(start, count) }
+}
+
+/// Explicit process termination; ordinary I/O operations never call this.
+pub func exit(code: u32) -> ! {
+    raw::proc_exit(code)
+}
+
+// Where an already-writable slice starts, for a host call that writes there;
+// never an arbitrary readonly reference. With borrowing it must preserve that
+// slice's exclusive borrow.
+func slice_start_mut<T: Sized>(slice: M::*[T]) -> M::*T {
+    // SAFETY: callers pass a non-empty slice, so a `T` is there, and the
+    // pointer is that exclusive slice's own.
+    RawPtr::from_slice(slice).as_ptr()
+}

@@ -267,7 +267,7 @@ fn only_the_selected_package_is_reported() {
 		(
 			vfs::AbsolutePath::new("/main.wx"),
 			indoc! {"
-				package \"dep\" as dep;
+				use package(\"dep\") as dep;
 				func main() -> u32 { dep::helper() }
 			"}
 			.to_string(),

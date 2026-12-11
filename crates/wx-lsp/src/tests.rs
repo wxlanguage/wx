@@ -27,6 +27,9 @@ use crate::state::{
 use crate::trace::Trace;
 use crate::{Backend, build_service};
 
+#[path = "benchmarks.rs"]
+mod benchmarks;
+
 fn open_document(text: &str) -> OpenDocument {
 	OpenDocument {
 		text: text.to_string(),
@@ -208,7 +211,7 @@ fn editing_a_dependency_file_does_not_clear_the_dependent_root() {
 	state.open_documents.insert(
 		hashing_main.clone(),
 		open_document(
-			"package \"pow\" as pow;\nfunc test() -> i32 { pow::pow(2, 3) }\nexport { test }\n",
+			"use package(\"pow\") as pow;\nfunc test() -> i32 { pow::pow(2, 3) }\nexport { test }\n",
 		),
 	);
 	state.open_documents.insert(
@@ -400,7 +403,7 @@ fn a_shared_file_resolves_to_its_own_project_whatever_the_hash_order() {
 		);
 		state.open_documents.insert(
 			PathBuf::from(consumer).join("main.wx"),
-			open_document("package \"dep\" as dep;\nfunc main() {}\n"),
+			open_document("use package(\"dep\") as dep;\nfunc main() {}\n"),
 		);
 	}
 	let dep_dir = PathBuf::from("/dep");
@@ -537,15 +540,15 @@ fn where_binding_names_support_definition_and_references() {
 	let source = "trait Representation { type Repr; }\n\
 		trait Scalar {}\n\
 		trait Derived: Representation {}\n\
-		trait Example { type Value: Representation where { Repr: Scalar }; }\n\
-		func equality<T: Representation where { Repr = i32 }>() {}\n\
-		func inherited<T: Derived where { Repr: Scalar }>() {}\n";
+		trait Example { type Value: Representation::{ Repr: Scalar }; }\n\
+		func equality<T: Representation::{ Repr == i32 }>() {}\n\
+		func inherited<T: Derived::{ Repr: Scalar }>() {}\n";
 	let (state, _) = analyzed(&root, source);
 	let uri = Uri::from_file_path(&root).unwrap();
 	let declaration = position_of(source, "Repr;", 0);
 	let uses = [
 		position_of(source, "Repr: Scalar", 0),
-		position_of(source, "Repr = i32", 0),
+		position_of(source, "Repr == i32", 0),
 		position_of(source, "Repr: Scalar", 1),
 	];
 	for position in uses {
@@ -607,6 +610,27 @@ fn goto_definition_goes_to_the_declaring_name() {
 		)
 		.is_none()
 	);
+}
+
+/// A named type argument's label leads to the parameter it names; a
+/// shorthand's leads to the value it supplies, as a value shorthand does.
+#[test]
+fn a_named_type_arguments_label_goes_to_its_parameter() {
+	let root = PathBuf::from("/test/main.wx");
+	let source = "struct Pair<A, B>(a: A, b: B);\ntype Same<T> = Pair::<B = T, A = T>;\ntype Own<A> = Pair::<A, B = u8>;\n";
+	let (state, _) = analyzed(&root, source);
+	let uri = Uri::from_file_path(&root).unwrap();
+	let goto = |needle, occurrence| {
+		scalar(requests::goto_definition(
+			&state,
+			&definition_params(&uri, position_of(source, needle, occurrence)),
+		))
+		.range
+		.start
+	};
+	assert_eq!(goto("B = T", 0), position_of(source, "B>(", 0));
+	assert_eq!(goto("A = T", 0), position_of(source, "A, B>(", 0));
+	assert_eq!(goto("A, B = u8", 0), position_of(source, "A> =", 0));
 }
 
 #[test]
@@ -955,7 +979,7 @@ async fn initialization_advertises_references_and_completion_triggers() {
 fn references_reach_dependencies_without_comparing_ids_from_other_snapshots() {
 	let app = PathBuf::from("/refs/app/main.wx");
 	let lib = PathBuf::from("/refs/lib/main.wx");
-	let source = "package \"lib\" as lib; func main() { lib::run(); }";
+	let source = "use package(\"lib\") as lib; func main() { lib::run(); }";
 	let lib_source = "pub func run() {} func other() { run(); }";
 	let mut state = ServerState::default();
 	state
@@ -1053,6 +1077,97 @@ fn hover_text(
 		panic!("expected markup contents");
 	};
 	Some(markup.value)
+}
+
+#[test]
+fn hover_renders_a_type_alias_with_its_bounds() {
+	let root = PathBuf::from("/test/main.wx");
+	let source = indoc::indoc! {"
+		type Number: Ord + Eq = u32;
+		type Plain = u32;
+		func f(x: Number, y: Plain) {}
+	"};
+	let (state, _) = analyzed(&root, source);
+	let uri = Uri::from_file_path(root).unwrap();
+	let hover = |needle, occurrence| {
+		hover_text(&state, &uri, source, needle, occurrence)
+			.unwrap_or_else(|| panic!("no hover on `{needle}` #{occurrence}"))
+	};
+	let wx = |signature: &str| format!("```wx\n{signature}\n```");
+	assert_eq!(hover("Number", 1), wx("type Number: Ord + Eq = u32"));
+	assert_eq!(hover("Plain", 1), wx("type Plain = u32"));
+}
+
+/// An inherent alias named off its impl's target hovers as written, under
+/// the impl, and goes to its declaration.
+#[test]
+fn an_inherent_alias_hovers_and_goes_to_its_declaration() {
+	let root = PathBuf::from("/test/main.wx");
+	let source = indoc::indoc! {"
+		struct W<T>(value: T);
+		impl<T> W<T> { type Inner: Eq = T; }
+		func f(x: W<u8>::Inner) {}
+	"};
+	let (state, _) = analyzed(&root, source);
+	let uri = Uri::from_file_path(&root).unwrap();
+	let hover = hover_text(&state, &uri, source, "Inner", 1)
+		.expect("a hover on the use");
+	assert_eq!(hover, "```wx\nimpl<T> W<T>\ntype Inner: Eq = T\n```");
+	let location = scalar(requests::goto_definition(
+		&state,
+		&definition_params(&uri, position_of(source, "Inner", 1)),
+	));
+	assert_eq!(location.range.start, position_of(source, "Inner", 0));
+}
+
+#[test]
+fn hover_renders_a_constant_parameter_as_a_constant() {
+	let root = PathBuf::from("/test/main.wx");
+	let source = indoc::indoc! {"
+		memory heap: u32;
+		struct Buf<const N: u32>(data: heap::&[u8; N]);
+		func scaled<const K: u8, T>(x: u8) -> u8 { x * K }
+		func len<const N: u32>(b: Buf<N>) -> u32 { N }
+	"};
+	let (state, _) = analyzed(&root, source);
+	let uri = Uri::from_file_path(root).unwrap();
+	let hover = |needle, occurrence| {
+		hover_text(&state, &uri, source, needle, occurrence)
+			.unwrap_or_else(|| panic!("no hover on `{needle}` #{occurrence}"))
+	};
+	let wx = |signature: &str| format!("```wx\n{signature}\n```");
+	assert_eq!(hover("N]", 0), wx("const N: u32"));
+	assert_eq!(hover("K }", 0), wx("const K: u8"));
+	assert_eq!(hover("T>", 0), wx("type T"));
+	// Written bare as an argument, and as a value.
+	assert_eq!(hover("N>)", 0), wx("const N: u32"));
+	assert_eq!(hover("N }", 0), wx("const N: u32"));
+}
+
+#[test]
+fn hover_shows_a_body_type_with_its_inference_variables_settled() {
+	let root = PathBuf::from("/test/main.wx");
+	let source = indoc::indoc! {"
+		struct W<T>(v: T);
+		impl<T: StackValue> W<T> {
+			func empty() -> Self { loop {} }
+			func push(self: Self, v: T) -> Self { W(v) }
+		}
+		func f() -> W<u8> {
+			local w = W::empty();
+			block { break w.push(5: u8) }
+		}
+	"};
+	let (state, _) = analyzed(&root, source);
+	let uri = Uri::from_file_path(root).unwrap();
+	let hover = |needle, occurrence| {
+		hover_text(&state, &uri, source, needle, occurrence)
+			.unwrap_or_else(|| panic!("no hover on `{needle}` #{occurrence}"))
+	};
+	let wx = |signature: &str| format!("```wx\n{signature}\n```");
+	assert_eq!(hover("w =", 0), wx("local w: W<u8>"));
+	assert_eq!(hover("w.push", 0), wx("local w: W<u8>"));
+	assert_eq!(hover("block", 0), wx("block() -> W<u8>"));
 }
 
 #[test]
@@ -1232,7 +1347,7 @@ fn hover_on_a_trait_method_shows_its_signature() {
 		trait Shl {
 		    func shl(self: Self, rhs: Self) -> Self;
 		}
-		impl Shl for i32 {
+		impl i32: Shl {
 		    func shl(self: Self, rhs: Self) -> Self { self }
 		}
 		func main() -> u32 { 0 }
@@ -1246,7 +1361,7 @@ fn hover_on_a_trait_method_shows_its_signature() {
 	);
 	assert_eq!(
 		hover_text(&state, &uri, source, "shl", 1).unwrap(),
-		"```wx\nimpl Shl for i32\nfunc shl(self: i32, rhs: i32) -> i32\n```"
+		"```wx\nimpl i32: Shl\nfunc shl(self: i32, rhs: i32) -> i32\n```"
 	);
 }
 
@@ -1262,9 +1377,9 @@ fn hover_separates_inherent_impl_and_function_type_params() {
 		}
 		memory heap: u32;
 		func main() -> u32 {
-		    local layout = Layout::<heap>(4);
-		    _ = layout.with_extra::<u32>(0);
-		    _ = Layout::<heap>::make(4);
+		    local layout = Layout::<Mem = heap>(4);
+		    _ = layout.with_extra::<T = u32>(0);
+		    _ = Layout::<Mem = heap>::make(4);
 		    layout.size()
 		}
 		export { main }
@@ -1279,7 +1394,7 @@ fn hover_separates_inherent_impl_and_function_type_params() {
 	for (needle, expected) in [
 		(
 			"size(",
-			"impl<Mem: Memory> Layout<Mem>\nfunc size(self: Layout<Mem>) -> <Mem as Memory>::Size",
+			"impl<Mem: Memory> Layout<Mem>\nfunc size(self: Layout<Mem>) -> Mem::Size",
 		),
 		(
 			"with_extra",
@@ -1287,7 +1402,7 @@ fn hover_separates_inherent_impl_and_function_type_params() {
 		),
 		(
 			"make",
-			"impl<Mem: Memory> Layout<Mem>\nfunc make(size: <Mem as Memory>::Size) -> Layout<Mem>",
+			"impl<Mem: Memory> Layout<Mem>\nfunc make(size: Mem::Size) -> Layout<Mem>",
 		),
 	] {
 		for occurrence in 0..2 {
@@ -1306,17 +1421,17 @@ fn hover_separates_trait_impl_and_function_type_params() {
 	let source = indoc::indoc! {"
 		struct Wrapper<T: StackValue>(value: T);
 		trait Convert: StackValue {
-		    func convert<Self: StackValue, U: StackValue>(self: Self, value: U) -> U;
+		    func convert<U: StackValue>(self: Self, value: U) -> U where (Self: StackValue);
 		    func identity(self: Self) -> Self;
 		}
-		impl<T: StackValue> Convert for Wrapper<T> {
-		    func convert<Self: StackValue, U: StackValue>(self: Self, value: U) -> U { value }
+		impl<T: StackValue> Wrapper<T>: Convert {
+		    func convert<U: StackValue>(self: Self, value: U) -> U where (Self: StackValue) { value }
 		    func identity(self: Self) -> Self { self }
 		}
 		func main() -> u32 {
-		    local wrapper = Wrapper::<u32>(0);
+		    local wrapper = Wrapper::<T = u32>(0);
 		    _ = wrapper.identity();
-		    wrapper.convert::<u32>(1)
+		    wrapper.convert::<U = u32>(1)
 		}
 		export { main }
 	"};
@@ -1338,11 +1453,11 @@ fn hover_separates_trait_impl_and_function_type_params() {
 	for (needle, expected) in [
 		(
 			"convert",
-			"impl<T: StackValue> Convert for Wrapper<T>\nfunc convert<U: StackValue>(self: Wrapper<T>, value: U) -> U",
+			"impl<T: StackValue> Wrapper<T>: Convert\nfunc convert<U: StackValue>(self: Wrapper<T>, value: U) -> U",
 		),
 		(
 			"identity",
-			"impl<T: StackValue> Convert for Wrapper<T>\nfunc identity(self: Wrapper<T>) -> Wrapper<T>",
+			"impl<T: StackValue> Wrapper<T>: Convert\nfunc identity(self: Wrapper<T>) -> Wrapper<T>",
 		),
 	] {
 		for occurrence in 1..3 {
@@ -2020,7 +2135,7 @@ fn semantic_tokens_mark_only_what_the_compiler_provides() {
 		func main() -> i32 {
 		    local same = (1: u32).ne(2);
 		    _ = same;
-		    transmute(7: u32)
+		    intrinsics::transmute(7: u32)
 		}
 		export { main }
 	"};
@@ -2042,6 +2157,7 @@ fn semantic_tokens_mark_only_what_the_compiler_provides() {
 			"u32:type.defaultLibrary",
 			"ne:method",
 			"same:variable",
+			"intrinsics:namespace",
 			"transmute:function.defaultLibrary",
 			"u32:type.defaultLibrary",
 			"main:function",
@@ -2197,6 +2313,39 @@ fn rename_expands_a_shorthand_to_keep_its_other_side() {
 	let text = rename("right\n}", 0, "rest").unwrap();
 	assert!(text.contains("local Pair{ right: rest, .. }"), "{text}");
 	assert!(text.contains("+ rest"), "{text}");
+}
+
+/// A type argument's shorthand, `Pair::<A>`, is a label, the parameter of
+/// `Pair`, and a value, the caller's own `A`: renaming either expands it with
+/// `=`, so the other keeps its name.
+#[test]
+fn rename_expands_a_type_argument_shorthand() {
+	let root = PathBuf::from("/test/main.wx");
+	let source = indoc::indoc! {"
+		struct Pair<A, B>(a: A, b: B);
+		type Same<A> = Pair::<A, B = A>;
+	"};
+	let (state, dir) = analyzed(&root, source);
+	assert!(
+		!state.cached[&dir].sema.diagnostics().has_errors(),
+		"the fixture checks cleanly"
+	);
+	let uri = Uri::from_file_path(&root).unwrap();
+	let rename = |needle, occurrence, new| {
+		renamed(&state, &uri, source, needle, occurrence, new)
+	};
+
+	// `Pair`'s parameter is the label side.
+	let text = rename("A, B>(", 0, "First").unwrap();
+	assert!(text.contains("struct Pair<First, B>(a: First"), "{text}");
+	assert!(text.contains("Pair::<First = A, B = A>"), "{text}");
+
+	// The alias's own parameter is the value side, and the value of `B`.
+	let text = rename("A> =", 0, "T").unwrap();
+	assert!(
+		text.contains("type Same<T> = Pair::<A = T, B = T>;"),
+		"{text}"
+	);
 }
 
 #[test]
@@ -2465,7 +2614,21 @@ fn use_completions(source: &str) -> Option<Vec<String>> {
 
 #[test]
 fn completion_of_a_use_path_starts_in_its_scope_and_the_prelude() {
-	let root = ["Bool", "Ordering", "core", "package", "self", "shapes"];
+	let root = [
+		"Bool",
+		"Ordering",
+		"ascii",
+		"core",
+		"fmt",
+		"intrinsics",
+		"iter",
+		"mod",
+		"package",
+		"ptr",
+		"shapes",
+		"simd",
+		"string",
+	];
 	for source in [
 		"use $0;\n",
 		"use sha$0;\n",
@@ -2474,14 +2637,42 @@ fn completion_of_a_use_path_starts_in_its_scope_and_the_prelude() {
 	] {
 		assert_eq!(use_completions(source).unwrap(), root, "{source:?}");
 	}
-	// No enclosing module's names, and `core` is bound in the root only.
+	// No enclosing module's names; `core` comes from the prelude.
 	assert_eq!(
 		use_completions("mod m {\n    use $0;\n}\n").unwrap(),
-		["Bool", "Ordering", "package", "self", "super"]
+		[
+			"Bool",
+			"Ordering",
+			"ascii",
+			"core",
+			"fmt",
+			"intrinsics",
+			"iter",
+			"mod",
+			"package",
+			"ptr",
+			"simd",
+			"string",
+			"super"
+		]
 	);
 	assert_eq!(
 		use_completions("import \"env\" as env {\n    use $0;\n}\n").unwrap(),
-		["Bool", "Ordering", "package", "self", "super"]
+		[
+			"Bool",
+			"Ordering",
+			"ascii",
+			"core",
+			"fmt",
+			"intrinsics",
+			"iter",
+			"mod",
+			"package",
+			"ptr",
+			"simd",
+			"string",
+			"super"
+		]
 	);
 }
 
@@ -2489,7 +2680,7 @@ fn completion_of_a_use_path_starts_in_its_scope_and_the_prelude() {
 fn completion_of_a_use_path_continues_into_namespaces() {
 	assert_eq!(
 		use_completions("use shapes::in$0ner::deep;\n").unwrap(),
-		["Kind", "inner", "package", "self"]
+		["Kind", "inner", "mod", "package"]
 	);
 	assert_eq!(
 		use_completions("use shapes::Kind::$0;\n").unwrap(),
@@ -2523,7 +2714,7 @@ fn completion_of_a_use_leaf_offers_anything_once() {
 	);
 	assert_eq!(
 		use_completions("use shapes::{area, in$0ner::deep};\n").unwrap(),
-		["Kind", "inner", "package", "self"]
+		["Kind", "inner", "mod", "package"]
 	);
 }
 
@@ -2580,18 +2771,27 @@ fn completion_of_a_value_offers_the_namespaces_a_path_starts_with() {
 	assert_eq!(shapes.insert_text, None, "a module is not called");
 	let labels: Vec<_> = items.into_iter().map(|item| item.label).collect();
 	// The root module has no `super`.
-	assert_offers(&labels, &["core", "package", "self"], &["super"]);
-	// A local of the module's name does not hide it: a path's prefix is
-	// read as a type.
-	let shadowed = completions(
+	assert_offers(&labels, &["core", "mod", "package"], &["super"]);
+	// A local of the module's name does not hide it: a multi-segment path
+	// (`shapes::...`) never resolves local variables.
+	let shadowed = completion_items(
 		&source.replace("    sha$0", "    local shapes: u32 = 1;\n    sha$0"),
+		true,
 	)
 	.unwrap();
-	assert_eq!(
-		shadowed.iter().filter(|label| *label == "shapes").count(),
-		2,
-		"{shadowed:?}"
-	);
+	let shapes_items: Vec<_> = shadowed
+		.iter()
+		.filter(|item| item.label == "shapes")
+		.collect();
+	assert_eq!(shapes_items.len(), 2, "{shadowed:?}");
+	assert!(shapes_items.iter().any(|item| {
+		item.kind
+			== Some(tower_lsp_server::ls_types::CompletionItemKind::VARIABLE)
+	}));
+	assert!(shapes_items.iter().any(|item| {
+		item.kind
+			== Some(tower_lsp_server::ls_types::CompletionItemKind::MODULE)
+	}));
 }
 
 #[test]
@@ -2625,7 +2825,7 @@ mod shapes {
         func hidden() {}
     }
 }
-impl Show for shapes::Point {
+impl shapes::Point: Show {
     func show(self: Self) -> u32 { 1 }
     func make() -> Self { shapes::Point(0) }
 }
@@ -2658,12 +2858,68 @@ fn completion_after_self_and_a_type_parameter_offers_their_members() {
 		"func hidden() {}\n        func g() { Self::$0 }",
 	))
 	.expect("a segment after `Self`");
-	assert_offers(&labels, &["hidden", "origin", "show"], &[]);
+	assert_offers(&labels, &["hidden", "origin"], &["show"]);
 	let labels = completions(&format!(
 		"{TYPE_MEMBER_ITEMS}func f<T: Show>() -> T {{\n    T::$0\n}}\n"
 	))
 	.expect("a segment after a type parameter");
 	assert_eq!(labels, ["make", "show"]);
+}
+
+#[test]
+fn completion_of_trait_members_requires_the_trait_in_scope() {
+	let declarations = "
+		mod extensions {
+			pub struct S();
+			pub trait Extension: StackValue {
+				type Out;
+				func extension(self: Self) -> u32 { 7 }
+			}
+			impl S: Extension { type Out = u32; }
+		}
+		use extensions::S;
+	";
+	for usage in [
+		"func f(x: S) { x.$0 }",
+		"func f() { S::$0 }",
+		"func f(x: S::$0) {}",
+	] {
+		let member = if usage.ends_with(") {}") {
+			"Out"
+		} else {
+			"extension"
+		};
+		let labels =
+			completions(&format!("{declarations} {usage}")).unwrap_or_default();
+		assert_offers(&labels, &[], &[member]);
+		for import in [
+			"use extensions::Extension;",
+			"use extensions::Extension as Alias;",
+			"use extensions::*;",
+		] {
+			let labels =
+				completions(&format!("{declarations} {import} {usage}"))
+					.unwrap();
+			assert_offers(&labels, &[member], &[]);
+		}
+	}
+	let labels = completions(&format!(
+		"{declarations}
+		 func f<T: extensions::Extension>(x: T) {{ x.$0 }}"
+	))
+	.unwrap();
+	assert_offers(&labels, &["extension"], &[]);
+}
+
+#[test]
+fn completion_keeps_failed_trait_imports_from_exposing_prelude_members() {
+	let labels = completions(
+		"mod missing {}
+		 use missing::Add;
+		 func f(x: u32) { x.$0 }",
+	)
+	.unwrap();
+	assert_offers(&labels, &["sub"], &["add"]);
 }
 
 #[test]
@@ -2686,7 +2942,7 @@ fn completion_after_a_type_inserts_a_methods_self() {
 #[test]
 fn completion_after_a_generic_type_without_arguments_offers_inherent_members() {
 	let labels = completions(&format!(
-		"{TYPE_MEMBER_ITEMS}struct Wrap<T>(value: T);\nimpl<T: StackValue> Wrap<T> {{\n    pub func new(value: T) -> Self {{ Self(value) }}\n}}\nimpl<T: StackValue> Show for Wrap<T> {{\n    func show(self: Self) -> u32 {{ 1 }}\n    func make() -> Self {{ Wrap::make() }}\n}}\nfunc f() {{\n    Wrap::$0\n}}\n"
+		"{TYPE_MEMBER_ITEMS}struct Wrap<T>(value: T);\nimpl<T: StackValue> Wrap<T> {{\n    pub func new(value: T) -> Self {{ Self(value) }}\n}}\nimpl<T: StackValue> Wrap<T>: Show {{\n    func show(self: Self) -> u32 {{ 1 }}\n    func make() -> Self {{ Wrap::make() }}\n}}\nfunc f() {{\n    Wrap::$0\n}}\n"
 	))
 	.expect("a segment after a generic type");
 	assert_eq!(labels, ["new"]);
@@ -2708,6 +2964,266 @@ fn completion_after_a_type_in_a_signature_offers_associated_types() {
 	)
 	.expect("a type segment after a type parameter");
 	assert_eq!(labels, ["Item"]);
+}
+
+#[test]
+fn completion_after_a_type_in_type_position_offers_inherent_aliases() {
+	// Concrete struct, same module: sees its inherent alias (not its const/func).
+	let labels = completions(
+		"struct S();\nimpl S {\n    type Alias = u32;\n    const N: u32 = 1;\n    func f() {}\n}\nfunc use_sig(x: S::$0) {}\n",
+	)
+	.expect("a type segment after a struct in a signature");
+	assert_eq!(labels, ["Alias"]);
+
+	// Inside a body type annotation and across a module boundary (respects `pub`).
+	let labels = completions(
+		"mod m {\n    pub struct S();\n    impl S {\n        pub type Public = u32;\n        type Secret = u32;\n        pub const N: u32 = 1;\n    }\n}\nfunc use_body() {\n    local x: m::S::$0 = 1;\n}\n",
+	)
+	.expect("a type segment after a qualified struct in a body");
+	assert_eq!(labels, ["Public"]);
+
+	// `Self::` inside a generic impl, and `Wrap<u8>::` outside.
+	let labels = completions(
+		"struct Wrap<T>(v: T);\nimpl<T> Wrap<T> {\n    pub type Inner = T;\n    func take(x: Self::$0) {}\n}\n",
+	)
+	.expect("a type segment after Self in an inherent impl");
+	assert_eq!(labels, ["Inner"]);
+
+	let labels = completions(
+		"struct Wrap<T>(v: T);\nimpl<T> Wrap<T> {\n    pub type Inner = T;\n}\nfunc take(x: Wrap<u8>::$0) {}\n",
+	)
+	.expect("a type segment after a generic struct");
+	assert_eq!(labels, ["Inner"]);
+
+	// Chaining past a concrete inherent alias (`S::P::`) completes its target's members.
+	let labels = completions(
+		"struct P();\nimpl P { pub type Leaf = u32; }\nstruct S();\nimpl S { pub type P = P; }\nfunc chain(x: S::P::$0) {}\n",
+	)
+	.expect("a type segment after an inherent alias");
+	assert_eq!(labels, ["Leaf"]);
+}
+
+#[test]
+fn hover_and_definition_work_on_alias_constructors_patterns_and_bare_const_args()
+ {
+	let root = PathBuf::from("/test/main.wx");
+	let source = indoc::indoc! {"
+		struct Point(x: i32);
+		struct S();
+		impl S {
+			pub type P = Point;
+			pub const N: u32 = 4;
+		}
+		func take<const K: u32>() -> u32 { K }
+		func f() -> i32 {
+			_ = take::<K = S::N>();
+			local p = S::P(1);
+			local S::P(x) = p;
+			x
+		}
+	"};
+	let (state, _) = analyzed(&root, source);
+	let uri = Uri::from_file_path(&root).unwrap();
+
+	// Constructor `S::P(1)` and pattern `S::P(x)` both hover and go to `type P`.
+	let decl_p = position_of(source, "P = Point", 0);
+	for occ in [1, 2] {
+		let pos = position_of(source, "P(", occ - 1);
+		let hover = hover_text(&state, &uri, source, "P(", occ - 1)
+			.expect("hover on alias head");
+		assert_eq!(hover, "```wx\nimpl S\ntype P = Point\n```");
+		let location = scalar(requests::goto_definition(
+			&state,
+			&definition_params(&uri, pos),
+		));
+		assert_eq!(location.range.start, decl_p);
+	}
+
+	// Bare associated constant generic argument `take::<K = S::N>()`.
+	let decl_n = position_of(source, "N: u32", 0);
+	let hover_n = hover_text(&state, &uri, source, "N>()", 0)
+		.expect("hover on bare associated const arg");
+	assert_eq!(hover_n, "```wx\nimpl S\nconst N: u32\n```");
+	let loc_n = scalar(requests::goto_definition(
+		&state,
+		&definition_params(&uri, position_of(source, "N>()", 0)),
+	));
+	assert_eq!(loc_n.range.start, decl_n);
+}
+
+#[test]
+fn alias_and_enum_self_completions_match_direct_types() {
+	let declarations = indoc::indoc! {"
+		mod secret {
+			pub struct Hidden(x: u32);
+		}
+		struct Point(x: u32, flag: Bool);
+		enum Signal(pub number: i32) { Off = 0, On }
+		type FP = Point;
+		type Sig = Signal;
+		type Raw = u32;
+		type HiddenAlias = secret::Hidden;
+		struct S();
+		impl S {
+			pub type P = Point;
+			pub type Sig = Signal;
+			pub type Raw = u32;
+			pub type HiddenAlias = secret::Hidden;
+			pub func make() -> u32 { 1 }
+		}
+	"};
+
+	// Named constructor arguments through free and inherent aliases.
+	assert_eq!(
+		completions(&format!(
+			"{declarations}func f() {{ _ = FP{{ x: 1, $0 }}; }}\n"
+		))
+		.unwrap(),
+		["flag"]
+	);
+	assert_eq!(
+		completions(&format!(
+			"{declarations}func f() {{ _ = S::P{{ $0 }}; }}\n"
+		))
+		.unwrap(),
+		["x", "flag"]
+	);
+
+	// Named pattern fields through free aliases, inherent aliases, and enum `Self`.
+	assert_eq!(
+		completions(&format!(
+			"{declarations}func f(p: Point) {{ local FP{{ x, $0 }} = p; }}\n"
+		))
+		.unwrap(),
+		["flag"]
+	);
+	assert_eq!(
+		completions(&format!(
+			"{declarations}func f(p: Point) {{ local S::P{{ $0 }} = p; }}\n"
+		))
+		.unwrap(),
+		["x", "flag"]
+	);
+	assert_eq!(
+		completions(&format!(
+			"{declarations}func f(s: Signal) {{ local Sig{{ $0 }} = s; }}\n"
+		))
+		.unwrap(),
+		["number"]
+	);
+	assert_eq!(
+		completions(&format!(
+			"{declarations}func f(s: Signal) {{ local S::Sig{{ $0 }} = s; }}\n"
+		))
+		.unwrap(),
+		["number"]
+	);
+	assert_eq!(
+		completions(&format!(
+			"{declarations}impl Signal {{ func f(self: Self) {{ local Self{{ $0 }} = self; }} }}\n"
+		))
+		.unwrap(),
+		["number"]
+	);
+
+	// Positional pattern completions follow alias heads.
+	for pattern in ["FP(_, Tr$0)", "S::P(_, Tr$0)"] {
+		assert_eq!(
+			completions(&format!(
+				"{declarations}func f(p: Point) {{ match (p) {{ {pattern} => () }} }}\n"
+			))
+			.unwrap(),
+			["_", "False", "True"],
+			"{pattern}"
+		);
+	}
+
+	// Pattern head & enum variant completions through aliases and enum `Self`.
+	let match_point = completions(&format!(
+		"{declarations}func f(p: Point) {{ match (p) {{ $0 }} }}\n"
+	))
+	.unwrap();
+	assert_offers(
+		&match_point,
+		&["_", "Point", "FP"],
+		&["Raw", "HiddenAlias", "Sig"],
+	);
+	assert_eq!(
+		completions(&format!(
+			"{declarations}func f(p: Point) {{ match (p) {{ S::$0 }} }}\n"
+		))
+		.unwrap(),
+		["P"]
+	);
+	for source in [
+		format!(
+			"{declarations}func f(s: Signal) {{ match (s) {{ Sig::$0 }} }}\n"
+		),
+		format!(
+			"{declarations}func f(s: Signal) {{ match (s) {{ S::Sig::$0 }} }}\n"
+		),
+		format!(
+			"{declarations}impl Signal {{ func f(self: Self) {{ match (self) {{ Self::$0 }} }} }}\n"
+		),
+	] {
+		assert_eq!(completions(&source).unwrap(), ["Off", "On"], "{source}");
+	}
+	// When only an enum alias is in scope, variant completions qualify with it.
+	let alias_only = indoc::indoc! {"
+		mod m {
+			pub enum Signal(value: u8) { Off = 0, On = 1 }
+			pub type Sig = Signal;
+		}
+		use m::Sig;
+		func f(s: Sig) { match (s) { $0 } }
+	"};
+	let items = completion_items(alias_only, false).unwrap();
+	let on = items.iter().find(|item| item.label == "On").unwrap();
+	assert_eq!(on.insert_text.as_deref(), Some("Sig::On"));
+
+	// Value completions offer accessible struct/enum aliases, not primitive or
+	// private-constructor aliases, and insert struct aliases as calls.
+	let bare_values =
+		completion_items(&format!("{declarations}func f() {{ $0 }}\n"), true)
+			.unwrap();
+	let bare_names: Vec<String> = bare_values
+		.iter()
+		.map(|item| {
+			item.filter_text
+				.clone()
+				.unwrap_or_else(|| item.label.clone())
+		})
+		.collect();
+	assert_offers(&bare_names, &["FP", "Sig"], &["Raw", "HiddenAlias"]);
+	let fp = bare_values
+		.iter()
+		.find(|item| item.filter_text.as_deref() == Some("FP"))
+		.unwrap();
+	assert_eq!(fp.insert_text.as_deref(), Some("FP($1)"));
+
+	let member_values = completion_items(
+		&format!("{declarations}func f() {{ S::$0 }}\n"),
+		true,
+	)
+	.unwrap();
+	let member_names: Vec<String> = member_values
+		.iter()
+		.map(|item| {
+			item.filter_text
+				.clone()
+				.unwrap_or_else(|| item.label.clone())
+		})
+		.collect();
+	assert_offers(
+		&member_names,
+		&["P", "Sig", "make"],
+		&["Raw", "HiddenAlias"],
+	);
+	let sp = member_values
+		.iter()
+		.find(|item| item.filter_text.as_deref() == Some("P"))
+		.unwrap();
+	assert_eq!(sp.insert_text.as_deref(), Some("P($1)"));
 }
 
 const QUALIFIED_ITEMS: &str = "trait Base: StackValue {
@@ -3017,7 +3533,7 @@ fn pattern_variants_follow_nested_generic_and_positional_expectations() {
 		(
 			"struct Holder<T>(value: T);",
 			"Holder<Bool>",
-			"Holder::<Bool>{ value: ((Tr$0)) }",
+			"Holder::<T = Bool>{ value: ((Tr$0)) }",
 		),
 		("struct Pair(a: u32, b: Bool);", "Pair", "Pair(_, Tr$0)"),
 		(
@@ -3121,7 +3637,7 @@ fn ordinary_patterns_exclude_constants_and_incompatible_qualifiers() {
 		("u32", "Tr$0"),
 		("Point", "Unknown{ x: Tr$0 }"),
 		("Point", "Other{ x: Tr$0 }"),
-		("Holder<Bool>", "Holder::<u32>{ value: Tr$0 }"),
+		("Holder<Bool>", "Holder::<T = u32>{ value: Tr$0 }"),
 	] {
 		let source = format!(
 			"struct Point(x: u32); struct Other(x: Bool); struct Holder<T>(value: T);
@@ -3393,6 +3909,22 @@ fn completion_in_a_signature_offers_its_parameters_and_types() {
 			&["Show"],
 			&[],
 		),
+		// A type alias's bound and then its value, a package type's bound.
+		(
+			"trait Show {}\ntype X: Sh$0 = u32;\n",
+			&["Show"],
+			&["Point"],
+		),
+		(
+			"trait Show {}\ntype X: Show = Po$0;\n",
+			&["Point", "u32"],
+			&["Show"],
+		),
+		(
+			"trait Show {}\npackage type X: Sh$0;\n",
+			&["Show"],
+			&["Point"],
+		),
 		// What has no bounds: a typeset's members, an associated type's
 		// default.
 		("typeset Small { u8, u1$0 }\n", &["u16"], &[]),
@@ -3404,12 +3936,12 @@ fn completion_in_a_signature_offers_its_parameters_and_types() {
 		// An impl: its header, its members' signatures and associated types,
 		// with the impl's parameters.
 		(
-			"struct W<T>(v: T);\ntrait Tr { type Item; }\nimpl<T> Tr for W<T$0> {\n    type Item = T;\n}\n",
+			"struct W<T>(v: T);\ntrait Tr { type Item; }\nimpl<T> W<T$0>: Tr {\n    type Item = T;\n}\n",
 			&["T", "W"],
 			&[],
 		),
 		(
-			"struct W<T>(v: T);\ntrait Tr { type Item; }\nimpl<T> Tr for W<T> {\n    type Item = T$0;\n}\n",
+			"struct W<T>(v: T);\ntrait Tr { type Item; }\nimpl<T> W<T>: Tr {\n    type Item = T$0;\n}\n",
 			&["T"],
 			&[],
 		),
@@ -3418,6 +3950,10 @@ fn completion_in_a_signature_offers_its_parameters_and_types() {
 			&["U", "T"],
 			&[],
 		),
+		// An impl's target not written yet, with or without a trait.
+		("impl $0 {}\n", &["Point", "u32"], &["Add"]),
+		("impl<T> $0 {}\n", &["T", "Point"], &["Add"]),
+		("trait Tr {}\nimpl $0: Tr {}\n", &["Point", "u32"], &["Tr"]),
 	] {
 		let labels = completions(&format!("{COMPLETION_ITEMS}{source}"))
 			.unwrap_or_else(|| panic!("nothing offered in {source:?}"));
@@ -3451,7 +3987,7 @@ fn completion_in_a_missing_function_result_offers_types() {
 			&["Self", "T"][..],
 		),
 		(
-			"trait Tr: StackValue { func f(self: Self) -> f64; } impl Tr for Point { func f(self: Self) -> $0 { 1 } }",
+			"trait Tr: StackValue { func f(self: Self) -> f64; } impl Point: Tr { func f(self: Self) -> $0 { 1 } }",
 			&["Self"][..],
 		),
 		("trait Tr { func f(self: Self) -> $0; }", &["Self"][..]),
@@ -3485,11 +4021,11 @@ fn binding_completions(source: &str) -> Option<Vec<String>> {
 #[test]
 fn completion_of_a_where_entry_offers_associated_types_and_constants() {
 	for source in [
-		"func f<T: Container where { $0 }>() {}",
-		"func f<T: Container where {$0}>() {}",
-		"func f<T: Container where { Va$0 }>() {}",
-		"trait X { type T: Container where { $0 }; }",
-		"func f<T: Show + Container where { $0 }>() {}",
+		"func f<T: Container::{ $0 }>() {}",
+		"func f<T: Container::{$0}>() {}",
+		"func f<T: Container::{ Va$0 }>() {}",
+		"trait X { type T: Container::{ $0 }; }",
+		"func f<T: Show + Container::{ $0 }>() {}",
 	] {
 		assert_eq!(
 			binding_completions(source).unwrap(),
@@ -3500,26 +4036,26 @@ fn completion_of_a_where_entry_offers_associated_types_and_constants() {
 	// An entry with its `=` written is a type's, one marked `const` a
 	// constant's.
 	assert_eq!(
-		binding_completions("func f<T: Container where { Va$0 = u8 }>() {}")
+		binding_completions("func f<T: Container::{ Va$0 == u8 }>() {}")
 			.unwrap(),
 		["Item", "Key", "Value"]
 	);
 	assert_eq!(
-		binding_completions("func f<T: Container where { const L$0 }>() {}")
+		binding_completions("func f<T: Container::{ const L$0 }>() {}")
 			.unwrap(),
 		["COUNT", "LEN", "SIZE"]
 	);
 	// The names written already are not offered again.
 	assert_eq!(
 		binding_completions(
-			"func f<T: Container where { Key = u32, const LEN: u8, $0 }>() {}"
+			"func f<T: Container::{ Key == u32, const LEN: u8, $0 }>() {}"
 		)
 		.unwrap(),
 		["COUNT", "Item", "SIZE", "Value"]
 	);
 	assert_eq!(
 		binding_completions(
-			"func f<T: Container where { Key = u32, It$0, Value = u8 }>() {}"
+			"func f<T: Container::{ Key == u32, It$0, Value == u8 }>() {}"
 		)
 		.unwrap(),
 		["COUNT", "Item", "LEN", "SIZE"]
@@ -3527,15 +4063,24 @@ fn completion_of_a_where_entry_offers_associated_types_and_constants() {
 	// Two supertraits declaring `Item` make it ambiguous, as the checker
 	// finds it.
 	assert_eq!(
-		binding_completions("func f<T: Both where { $0 }>() {}").unwrap(),
+		binding_completions("func f<T: Both::{ $0 }>() {}").unwrap(),
 		["LEN", "Own", "SIZE"]
 	);
 	assert_eq!(
-		binding_completions("func f<M: Memory where { $0 }>() {}").unwrap(),
-		["DATA_END", "PAGE_SIZE", "Repr", "Size"]
+		binding_completions("func f<M: Memory::{ $0 }>() {}").unwrap(),
+		[
+			"ALIGN",
+			"DATA_END",
+			"Flat",
+			"PAGE_SIZE",
+			"Repr",
+			"SELF",
+			"SIZE",
+			"Size"
+		]
 	);
 	assert_eq!(
-		binding_completions("func f<T: Array where { $0 }>() {}").unwrap(),
+		binding_completions("func f<T: Array::{ $0 }>() {}").unwrap(),
 		["LEN", "Value"]
 	);
 }
@@ -3558,7 +4103,7 @@ fn completion_of_a_where_entry_lists_the_nearest_trait_first() {
 		(name.to_string(), Some(format!("(as {from})")))
 	};
 	assert_eq!(
-		entries("func f<T: Deep where { $0 }>() {}"),
+		entries("func f<T: Deep::{ $0 }>() {}"),
 		[
 			own("Extra"),
 			from("Key", "Container"),
@@ -3570,12 +4115,16 @@ fn completion_of_a_where_entry_lists_the_nearest_trait_first() {
 		]
 	);
 	assert_eq!(
-		entries("func f<M: Memory where { $0 }>() {}"),
+		entries("func f<M: Memory::{ $0 }>() {}"),
 		[
 			own("Size"),
+			own("SELF"),
 			own("DATA_END"),
 			own("PAGE_SIZE"),
+			from("Flat", "StackValue"),
 			from("Repr", "StackValue"),
+			from("SIZE", "Sized"),
+			from("ALIGN", "Sized"),
 		]
 	);
 }
@@ -3598,8 +4147,8 @@ fn completion_of_a_where_entry_inserts_a_constants_keyword() {
 	let constant =
 		|name: &str| (name.to_string(), Some(format!("const {name}")));
 	for source in [
-		"func f<T: Base where { $0 }>() {}",
-		"func f<T: Base where { L$0 }>() {}",
+		"func f<T: Base::{ $0 }>() {}",
+		"func f<T: Base::{ L$0 }>() {}",
 	] {
 		assert_eq!(
 			inserted(source),
@@ -3607,11 +4156,11 @@ fn completion_of_a_where_entry_inserts_a_constants_keyword() {
 		);
 	}
 	for source in [
-		"func f<T: Base where { const L$0 }>() {}",
-		"func f<T: Base where { const $0 }>() {}",
-		"func f<T: Base where { const $0}>() {}",
-		"func f<T: Base where { Item = u8, const $0 }>() {}",
-		"func f<T: Base where { const $0, Item = u8 }>() {}",
+		"func f<T: Base::{ const L$0 }>() {}",
+		"func f<T: Base::{ const $0 }>() {}",
+		"func f<T: Base::{ const $0}>() {}",
+		"func f<T: Base::{ Item == u8, const $0 }>() {}",
+		"func f<T: Base::{ const $0, Item == u8 }>() {}",
 	] {
 		assert_eq!(inserted(source), [name("LEN"), name("SIZE")], "{source:?}");
 	}
@@ -3620,12 +4169,11 @@ fn completion_of_a_where_entry_inserts_a_constants_keyword() {
 #[test]
 fn completion_after_a_where_entry_offers_types_or_bounds() {
 	let labels =
-		binding_completions("func f<T: Container where { Key = $0 }>() {}")
+		binding_completions("func f<T: Container::{ Key == $0 }>() {}")
 			.unwrap();
 	assert_offers(&labels, &["u32", "Bool"], &["Base", "Item", "Key"]);
 	let labels =
-		binding_completions("func f<T: Container where { Key: $0 }>() {}")
-			.unwrap();
+		binding_completions("func f<T: Container::{ Key: $0 }>() {}").unwrap();
 	assert_offers(&labels, &["Base", "Add"], &["u32", "Key"]);
 	// Outside the braces, nothing of the trait's.
 	assert_eq!(
@@ -3647,7 +4195,7 @@ fn completion_distinguishes_bounds_from_impl_traits() {
 		"trait X { type Item: $0; }",
 		"trait X { type Item: $0 = u8; }",
 		"typeset X: $0 { u8 }",
-		"func f<T: Show where { Item: $0 }>() {}",
+		"func f<T: Show::{ Item: $0 }>() {}",
 		"func f<T>() { <T as Sh$0>::x; }",
 	] {
 		let labels = completions(&format!("{ITEMS}{source}\n"))
@@ -3658,19 +4206,33 @@ fn completion_distinguishes_bounds_from_impl_traits() {
 			&["Self", "T", "Point", "u32", "helper"],
 		);
 	}
-	let labels = completions(&format!("{ITEMS}impl Sh$0 for Point {{}}\n"))
-		.expect("an impl names a declared trait");
-	assert_offers(
-		&labels,
-		&["Show", "Add", "core"],
-		&["Small", "PointerSize", "Self", "Point", "u32", "helper"],
-	);
+	// Also a trait not written yet, before the block, its `;`, the end of
+	// the file, or the next item.
+	for source in [
+		"impl Point: Sh$0 {}",
+		"impl Point: $0 {}",
+		"impl Point:$0 {}",
+		"impl<T> Point: $0;",
+		"impl Point: $0",
+		"impl Point: $0\nfunc after() {}",
+		"impl Point: $0 {\n    func m() {}\n}",
+	] {
+		let labels = completions(&format!("{ITEMS}{source}\n"))
+			.unwrap_or_else(|| panic!("nothing offered in {source:?}"));
+		assert_offers(
+			&labels,
+			&["Show", "Add", "core"],
+			&["Small", "PointerSize", "Self", "Point", "u32", "helper"],
+		);
+	}
 	// The same distinction applies to the final segment after a namespace.
 	const MODULE: &str = "mod names { pub trait Show {} pub typeset Small { u8 } pub struct Other(); pub func helper() {} }\nstruct Point();\n";
 	for (source, bound) in [
 		("func f<T: names::Sh$0>() {}", true),
 		("trait X: names::Sh$0 {}", true),
-		("impl names::Sh$0 for Point {}", false),
+		("impl Point: names::Sh$0 {}", false),
+		("impl Point: names::$0 {}", false),
+		("func f<T: names::$0>() {}", true),
 	] {
 		let labels = completions(&format!("{MODULE}{source}\n"))
 			.unwrap_or_else(|| panic!("nothing offered in {source:?}"));
@@ -3687,7 +4249,7 @@ const NAMED_CALLS: &str = "\
 func g(alpha: u32, beta: u32) {}
 struct W();
 trait Tr { func m(self: Self, a: u32); }
-impl Tr for W { func m(self: Self, count: u32) {} }
+impl W: Tr { func m(self: Self, count: u32) {} }
 impl W { func own(self: Self, first: u32) {} }
 func h(a: u32) {}
 ";
@@ -3724,7 +4286,7 @@ fn completion_of_a_named_argument_through_self_offers_the_structs_fields() {
 		"impl Pair { func make() -> Self { Self{ $0 } } }",
 		"impl Pair { func make() -> Self { Pair{ $0 } } }",
 		"impl Pair { func make() -> Self { Self{ first: 1, $0 } } }",
-		"trait Make { func make() -> Self; }\nimpl Make for Pair { func make() -> Self { Self{ $0 } } }",
+		"trait Make { func make() -> Self; }\nimpl Pair: Make { func make() -> Self { Self{ $0 } } }",
 	] {
 		let labels = completions(&format!("{PAIR}{source}\n"))
 			.unwrap_or_else(|| panic!("nothing offered in {source:?}"));
@@ -4190,7 +4752,7 @@ fn completion_of_a_member_excludes_methods_whose_impl_bounds_fail() {
 			struct Closed();
 			pub struct Conn<S>(pub fd: i32);
 			trait CanSend {{}}
-			impl CanSend for Open {{}}
+			impl Open: CanSend {{}}
 			impl<S: CanSend> Conn<S> {{ pub func send(self: Self) -> i32 {{ 1 }} }}
 			func f(c: Conn<{state}>) {{ local a = c.$0 }}"
 		)
@@ -4235,7 +4797,7 @@ fn completion_after_a_call_of_a_value_uses_its_result() {
 	for object in ["g()", "g{}", "cb()", "c()", "consume_unit()"] {
 		let labels = completions(&format!(
 			"struct Caller();
-			impl Call for Caller {{
+			impl Caller: Call {{
 			    type Args = ();
 			    type Result = f32;
 			    func call(self: Self, args: ()) -> f32 {{ 1.0 }}
@@ -4387,6 +4949,39 @@ fn signature_help_chooses_the_innermost_call_and_ignores_comment_commas() {
 }
 
 #[test]
+fn signature_help_distinguishes_comment_delimiters_and_call_boundaries() {
+	for (call, active) in [
+		("pair($0 1, 2)", Some(0)),
+		("pair(1, // not a closing delimiter )\n $0", Some(1)),
+		("pair(1, 2 // not a closing delimiter )\n $0", Some(1)),
+		("pair(1, 2$0)", Some(1)),
+	] {
+		let help = signature_help(
+			&format!("{SIGNATURE_FUNCTIONS}func f() {{ {call}"),
+			true,
+		)
+		.unwrap_or_else(|| panic!("no signature for {call}"));
+		assert_eq!(help.active_parameter, active, "{call}");
+	}
+	for call in [
+		"pair$0(1, 2)",
+		"pair(1, 2)$0",
+		"pair(1, 2) $0",
+		"pair(1, // $0comment\n 2)",
+		"pair(1, // comment$0\n 2)",
+	] {
+		assert!(
+			signature_help(
+				&format!("{SIGNATURE_FUNCTIONS}func f() {{ {call}"),
+				true,
+			)
+			.is_none(),
+			"{call}",
+		);
+	}
+}
+
+#[test]
 fn signature_help_omits_only_an_implicit_method_receiver() {
 	let source = "struct S(); impl S { pub func get(self: Self, count: u32) -> u32 { count } pub func sin(self: Self) -> f64 { 0.0 } }";
 	for (call, expected, active) in [
@@ -4413,7 +5008,7 @@ fn signature_help_omits_only_an_implicit_method_receiver() {
 fn signature_help_instantiates_types_and_keeps_unknown_generic_names() {
 	let source = "func id<T: StackValue>(value: T) -> T { value } struct Point(x: u32, y: u32);";
 	for (call, expected) in [
-		("id::<u32>($0)", "func id(value: u32) -> u32"),
+		("id::<T = u32>($0)", "func id(value: u32) -> u32"),
 		("id($0)", "func id(value: ()) -> ()"),
 		("Point(1, $0)", "Point(x: u32, y: u32) -> Point"),
 	] {
@@ -4422,6 +5017,19 @@ fn signature_help_instantiates_types_and_keeps_unknown_generic_names() {
 				.unwrap();
 		assert_eq!(help.signatures[0].label, expected);
 	}
+}
+
+/// The constructed type is in the caller's terms already: its parameters are
+/// not the struct's to substitute again.
+#[test]
+fn signature_help_shows_a_constructed_type_in_the_callers_parameters() {
+	let source = "struct Pair<A: StackValue, B: StackValue>(first: A, second: B);\n\
+		func f<T: StackValue, U: StackValue>(t: T, u: U) { Pair(u, $0t); }";
+	let help = signature_help(source, true).unwrap();
+	assert_eq!(
+		help.signatures[0].label,
+		"Pair(first: U, second: T) -> Pair<U, T>"
+	);
 }
 
 #[test]
@@ -4470,7 +5078,7 @@ fn signature_help_offers_nothing_outside_arguments_or_for_unresolved_calls() {
 fn signature_help_names_parameters_through_impls_and_bounds() {
 	let source =
 		"trait Get: StackValue { func get(self: Self, count: u32) -> u32; }
-	struct S(); impl Get for S { func get(self: Self, count: u32) -> u32 { 0 } }";
+	struct S(); impl S: Get { func get(self: Self, count: u32) -> u32 { 0 } }";
 	for function in [
 		"func f(s: S) { s.get{ count: $0 }; }",
 		"func f<T: Get>(s: T) { s.get($0); }",
@@ -4484,7 +5092,7 @@ fn signature_help_names_parameters_through_impls_and_bounds() {
 
 #[test]
 fn signature_help_reads_custom_call_signatures_and_generic_constructors() {
-	let source = "struct C(); impl Call for C {
+	let source = "struct C(); impl C: Call {
 	    type Args = (u32, u32); type Result = u32;
 	    func call(self: Self, args: (u32, u32)) -> u32 { 0 }
 	}
@@ -4492,7 +5100,10 @@ fn signature_help_reads_custom_call_signatures_and_generic_constructors() {
 	func pick<T: StackValue>(a: T, b: T) -> T { a }";
 	for (call, label) in [
 		("c(1, $0)", "func c(args: (u32, u32)) -> u32"),
-		("Point::<u32>($0)", "Point(x: u32, y: u32) -> Point<u32>"),
+		(
+			"Point::<T = u32>($0)",
+			"Point(x: u32, y: u32) -> Point<u32>",
+		),
 		("Point($0)", "Point(x: T, y: T) -> Point<T>"),
 		("pick($0)", "func pick(a: T, b: T) -> T"),
 	] {
@@ -4549,8 +5160,8 @@ fn completion_labels_name_the_trait_that_supplies_a_method() {
 	trait Defaulted: StackValue { func defaulted(self: Self) -> u32 { 0 } }
 	struct S(pub field: u32);
 	impl S { pub func inherent(self: Self) -> u32 { self.field } }
-	impl Named for S { func named(self: Self) -> u32 { self.field } }
-	impl Defaulted for S {}
+	impl S: Named { func named(self: Self) -> u32 { self.field } }
+	impl S: Defaulted {}
 	func f(s: S) { s.$0 }";
 	let items = completion_items(source, true).unwrap();
 	assert_eq!(
@@ -4706,7 +5317,7 @@ fn completion_documentation_uses_the_selected_methods_declaration() {
 		/// Documentation for the struct.
 		struct S(pub field: u32);
 		impl S { pub func plain(self: Self) {} }
-		impl Tr for S {
+		impl S: Tr {
 		    /// Reads **this** value.
 		    ///
 		    /// Returned in `u32`.
@@ -4881,6 +5492,59 @@ fn completion_displays_call_punctuation_for_functions_and_constructors() {
 	}
 }
 
+/// A label in a named type argument list, a shorthand's included, is one of
+/// the generic parameters of what the segment names, not written yet; after
+/// its `=` is a type.
+#[test]
+fn named_type_argument_completion_offers_the_parameters_not_written() {
+	let declarations = "struct Pair<A, B>(a: A, b: B);\nfunc pick<T: StackValue, U>(x: T) -> T { x }";
+	for (source, expected) in [
+		("type X = Pair::<A = u8, B$0>;", vec!["B"]),
+		("type X = Pair::<$0B = u8>;", vec!["A", "B"]),
+		("type X = Pair::<B = u8, A$0>;", vec!["A"]),
+		("func f() -> u32 { pick::<T = u32, U$0>(1) }", vec!["U"]),
+		("func f() -> u32 { pick::<T$0 = u32>(1) }", vec!["T", "U"]),
+		("func f() { pick::<T$0 = u32>; }", vec!["T", "U"]),
+		(
+			"func f() -> u32 { pick::<T = Pair::<A$0>, U = u8>(1) }",
+			vec!["A", "B"],
+		),
+		// Where nothing is written yet: an empty list, after a comma.
+		("func f() -> u32 { pick::<$0>(1) }", vec!["T", "U"]),
+		("func f() -> u32 { pick::<T = u32, $0>(1) }", vec!["U"]),
+		("type X = Pair::<$0>;", vec!["A", "B"]),
+		("type X = Pair::<A = u8, $0>;", vec!["B"]),
+		// A list still being typed, not closed yet.
+		("func f() -> u32 { pick::<$0 }", vec!["T", "U"]),
+		("func f() -> u32 { pick::<T$0 }", vec!["T", "U"]),
+		("func f() -> u32 { pick::<T = u32, U$0 }", vec!["U"]),
+		(
+			"func f() -> u32 {\n    local x = pick::<T$0\n    1\n}",
+			vec!["T", "U"],
+		),
+		("func f(p: Pair::<A$0) {}", vec!["A", "B"]),
+	] {
+		let items =
+			completion_items(&format!("{declarations}\n{source}"), false)
+				.unwrap();
+		assert_eq!(
+			items
+				.iter()
+				.map(|item| item.label.as_str())
+				.collect::<Vec<_>>(),
+			expected,
+			"{source}"
+		);
+	}
+	let items = completion_items(
+		&format!("{declarations}\ntype X = Pair::<A = u$0>;"),
+		false,
+	)
+	.unwrap();
+	assert!(items.iter().any(|item| item.label == "u8"));
+	assert!(!items.iter().any(|item| item.label == "B"));
+}
+
 #[test]
 fn named_argument_completion_instantiates_a_methods_self_type() {
 	for call in ["x.add{ $0 }", "x.add{ rh$0 }", "x.add{ rhs$0: 0.0 }"] {
@@ -4907,7 +5571,7 @@ fn named_argument_completion_uses_inferred_and_explicit_generic_arguments() {
 			vec![("second", "second: f64")],
 		),
 		(
-			"func f() { choose::<u32>{ $0 }; }",
+			"func f() { choose::<T = u32>{ $0 }; }",
 			vec![("first", "first: u32"), ("second", "second: u32")],
 		),
 		(
@@ -4946,13 +5610,10 @@ fn named_argument_completion_normalizes_associated_types_when_known() {
 	    type Item: StackValue;
 	    func put(self: Self, value: Self::Item) {}
 	}
-	struct S(); impl Has for S { type Item = u32; }";
+	struct S(); impl S: Has { type Item = u32; }";
 	for (function, expected) in [
 		("func f(s: S) { s.put{ $0 }; }", "value: u32"),
-		(
-			"func f<T: Has>(s: T) { s.put{ $0 }; }",
-			"value: <T as Has>::Item",
-		),
+		("func f<T: Has>(s: T) { s.put{ $0 }; }", "value: T::Item"),
 	] {
 		let items =
 			completion_items(&format!("{declarations}{function}"), false)
@@ -4964,10 +5625,33 @@ fn named_argument_completion_normalizes_associated_types_when_known() {
 }
 
 #[test]
+fn signature_help_names_a_member_as_the_calling_body_resolves_it() {
+	let declarations = "trait Has: StackValue {
+	    type Item: StackValue;
+	    func put(self: Self, value: Self::Item) {}
+	}
+	trait Other { type Item; }";
+	for (function, expected) in [
+		(
+			"func f<T: Has>(s: T) { s.put($0",
+			"func put(value: T::Item) -> ()",
+		),
+		(
+			"func f<T: Has + Other>(s: T) { s.put($0",
+			"func put(value: <T as Has>::Item) -> ()",
+		),
+	] {
+		let help = signature_help(&format!("{declarations}{function}"), false)
+			.unwrap_or_else(|| panic!("no signature for {function}"));
+		assert_eq!(help.signatures[0].label, expected, "{function}");
+	}
+}
+
+#[test]
 fn named_argument_completion_uses_the_impls_parameter_names() {
 	let declarations =
 		"trait Tr: StackValue { func take(self: Self, a: Self); }
-	struct S(); impl Tr for S { func take(self: Self, rhs: Self) {} }";
+	struct S(); impl S: Tr { func take(self: Self, rhs: Self) {} }";
 	for (call, expected) in [
 		("s.take{ $0 }", vec![("rhs", "rhs: S")]),
 		(
@@ -5016,17 +5700,17 @@ fn hover_shows_the_bounds_written_on_a_type() {
 		trait Container: StackValue {
 		    type Item: Show + StackValue;
 		    type Key = u32;
-		    type Value: StackValue where { Repr: StackScalar };
+		    type Value: StackValue::{ Repr: StackScalar };
 		    func get(self: Self) -> Self;
 		}
 		struct Box(value: u32);
-		impl Container for Box {
+		impl Box: Container {
 		    type Item = Box;
 		    type Value = u32;
 		    func get(self: Self) -> Self { self }
 		}
 		typeset Small: Add { u8, u16 }
-		func f<M: Memory where { Size = u32 }, T: Container where { Value: Show }>(m: M) {}
+		func f<M: Memory::{ Size == u32 }, T: Container::{ Value: Show }>(m: M) {}
 	"};
 	let (state, _) = analyzed(&root, source);
 	let uri = Uri::from_file_path(&root).unwrap();
@@ -5035,27 +5719,28 @@ fn hover_shows_the_bounds_written_on_a_type() {
 	};
 	for (needle, occurrence, expected) in [
 		// An associated type's declaration, with its default, and nested
-		// bindings; an impl's value has no bounds of its own.
-		("Item", 0, "type Item: Show + StackValue"),
-		("Key", 0, "type Key = u32"),
+		// bindings, under its trait; an impl's value has no bounds of its
+		// own and is under its impl.
+		("Item", 0, "trait Container\ntype Item: Show + StackValue"),
+		("Key", 0, "trait Container\ntype Key = u32"),
 		(
 			"Value:",
 			0,
-			"type Value: StackValue where { Repr: StackScalar }",
+			"trait Container\ntype Value: StackValue::{ Repr: StackScalar }",
 		),
-		("Item", 1, "type Item = Box"),
+		("Item", 1, "impl Box: Container\ntype Item = Box"),
 		// What a trait or typeset writes, not what it implies; a trait's
 		// own `Self` is the trait.
 		("Container", 0, "trait Container: StackValue"),
 		("Self", 0, "type Self: Container"),
 		("Small", 0, "typeset Small: Add { u8, u16 }"),
 		// Type parameters, alone and in their declaration's signature.
-		("M:", 0, "type M: Memory where { Size = u32 }"),
-		("T:", 0, "type T: Container where { Value: Show }"),
+		("M:", 0, "type M: Memory::{ Size == u32 }"),
+		("T:", 0, "type T: Container::{ Value: Show }"),
 		(
 			"f<",
 			0,
-			"func f<M: Memory where { Size = u32 }, T: Container where { Value: Show }>(m: M) -> ()",
+			"func f<M: Memory::{ Size == u32 }, T: Container::{ Value: Show }>(m: M) -> ()",
 		),
 	] {
 		assert_eq!(
@@ -5154,23 +5839,23 @@ fn completion_of_a_package_key_offers_the_manifests_dependencies() {
 		end: Position::new(0, end),
 	};
 	// Between empty quotes; the core is not offered.
-	let items = package_key_items("package \"$0\" as lib;\n").unwrap();
+	let items = package_key_items("use package(\"$0\") as lib;\n").unwrap();
 	assert_eq!(
 		package_key_edits(&items),
 		[
-			("lib", span(9, 9), "lib"),
-			("odd\"key", span(9, 9), "odd\\\"key")
+			("lib", span(13, 13), "lib"),
+			("odd\"key", span(13, 13), "odd\\\"key")
 		]
 	);
 	// Inside a written key, all of it is replaced.
-	let items = package_key_items("package \"l$0i\" as lib;\n").unwrap();
-	assert_eq!(package_key_edits(&items)[0], ("lib", span(9, 11), "lib"));
+	let items = package_key_items("use package(\"l$0i\") as lib;\n").unwrap();
+	assert_eq!(package_key_edits(&items)[0], ("lib", span(13, 15), "lib"));
 	// An open literal is closed, and nothing after the cursor is replaced.
-	let items = package_key_items("package \"l$0").unwrap();
-	assert_eq!(package_key_edits(&items)[0], ("lib", span(9, 10), "lib\""));
+	let items = package_key_items("use package(\"l$0").unwrap();
+	assert_eq!(package_key_edits(&items)[0], ("lib", span(13, 14), "lib\""));
 	// Before the opening quote and after the closing one is not the key.
-	assert!(package_key_items("package $0\"lib\" as lib;\n").is_none());
-	assert!(package_key_items("package \"lib\"$0 as lib;\n").is_none());
+	assert!(package_key_items("use package($0\"lib\") as lib;\n").is_none());
+	assert!(package_key_items("use package(\"lib\"$0) as lib;\n").is_none());
 	// Nor is another string literal.
 	assert!(
 		package_key_items("import \"$0env\" as env { func f(); }\n").is_none()
@@ -5179,7 +5864,7 @@ fn completion_of_a_package_key_offers_the_manifests_dependencies() {
 
 #[test]
 fn goto_definition_on_a_package_key_opens_the_packages_entry_file() {
-	let source = "package \"lib\" as lib;\nfunc main() { lib::run(); }\n";
+	let source = "use package(\"lib\") as lib;\nfunc main() { lib::run(); }\n";
 	let state = package_keys_state(source);
 	let app = Uri::from_file_path(KEYS_APP).unwrap();
 	let definition = |needle, occurrence| match requests::goto_definition(
@@ -5190,7 +5875,7 @@ fn goto_definition_on_a_package_key_opens_the_packages_entry_file() {
 		other => panic!("{needle}: {other:?}"),
 	};
 	// On the key, from either quote, into the package.
-	for needle in ["\"lib\"", "lib\" as"] {
+	for needle in ["\"lib\"", "lib\") as"] {
 		let location = definition(needle, 0);
 		assert_eq!(location.uri, Uri::from_file_path(KEYS_LIB).unwrap());
 		assert_eq!(location.range, Range::default());
@@ -5205,7 +5890,7 @@ fn goto_definition_on_a_package_key_opens_the_packages_entry_file() {
 
 #[test]
 fn hover_on_a_package_key_shows_where_its_package_is() {
-	let source = "package \"lib\" as lib;\nfunc main() { lib::run(); }\n";
+	let source = "use package(\"lib\") as lib;\nfunc main() { lib::run(); }\n";
 	let state = package_keys_state(source);
 	let app = Uri::from_file_path(KEYS_APP).unwrap();
 	assert_eq!(
@@ -5216,7 +5901,7 @@ fn hover_on_a_package_key_shows_where_its_package_is() {
 	for needle in ["lib;", "lib::"] {
 		assert_eq!(
 			hover_text(&state, &app, source, needle, 0).as_deref(),
-			Some("```wx\npackage \"lib\" as lib\n```"),
+			Some("```wx\nuse package(\"lib\") as lib\n```"),
 			"{needle}"
 		);
 	}
@@ -5224,7 +5909,7 @@ fn hover_on_a_package_key_shows_where_its_package_is() {
 
 #[test]
 fn semantic_tokens_leave_a_package_key_a_string() {
-	let source = "package \"lib\" as lib;\nfunc main() { lib::run(); }\n";
+	let source = "use package(\"lib\") as lib;\nfunc main() { lib::run(); }\n";
 	let state = package_keys_state(source);
 	let app = Uri::from_file_path(KEYS_APP).unwrap();
 	let tokens = semantic_tokens(&state, &app, source, None);
@@ -5233,6 +5918,25 @@ fn semantic_tokens_leave_a_package_key_a_string() {
 		"{tokens:?}"
 	);
 	assert!(tokens.contains(&"lib:namespace.declaration".to_owned()));
+
+	// Direct path import (`use package("lib")::run;`) also leaves `"lib"` as a
+	// string and lets go-to-definition open the target package's entry file.
+	let direct = "use package(\"lib\")::run;\nfunc main() { run(); }\n";
+	let direct_state = package_keys_state(direct);
+	let direct_tokens = semantic_tokens(&direct_state, &app, direct, None);
+	assert!(
+		!direct_tokens.iter().any(|token| token.starts_with('"')),
+		"{direct_tokens:?}"
+	);
+	let GotoDefinitionResponse::Scalar(location) = requests::goto_definition(
+		&direct_state,
+		&definition_params(&app, position_of(direct, "\"lib\"", 0)),
+	)
+	.expect("definition on package key") else {
+		panic!("expected scalar location");
+	};
+	assert_eq!(location.uri, Uri::from_file_path(KEYS_LIB).unwrap());
+	assert_eq!(location.range, Range::default());
 }
 
 /// Only a written `block` or loop is a jump target, so nothing claims a
@@ -5287,4 +5991,220 @@ fn a_local_destructuring_path_offers_constructors_and_no_tests() {
 			&["LIMIT", "On", "Off"],
 		);
 	}
+}
+
+#[test]
+fn package_instance_argument_completion_offers_remaining_params_and_rhs_names()
+{
+	let app = PathBuf::from("/virtual/param_app/main.wx");
+	let dep = PathBuf::from("/virtual/param_dep/main.wx");
+	let dep_source = "\
+package type M: Memory::{ Size == u32 };
+package const CAP: u32;
+pub func cap() -> u32 { CAP }
+";
+	let complete_at = |source: &str| {
+		let offset = source.find("$0").expect("a `$0` marks the cursor");
+		let text = source.replacen("$0", "", 1);
+		let mut state = ServerState::default();
+		state
+			.open_documents
+			.insert(app.clone(), open_document(&text));
+		state
+			.open_documents
+			.insert(dep.clone(), open_document(dep_source));
+		state.open_documents.insert(
+				app.parent().unwrap().join("wx.json"),
+				open_document(
+					r#"{"entry":"main.wx","dependencies":{"dep":{"type":"local","path":"../param_dep"}}}"#,
+				),
+			);
+		state.open_documents.insert(
+			dep.parent().unwrap().join("wx.json"),
+			open_document(r#"{"entry":"main.wx"}"#),
+		);
+		compute_refresh(&mut state, &app, &mut trace());
+		let line = text[..offset].matches('\n').count();
+		let line_start = text[..offset].rfind('\n').map_or(0, |at| at + 1);
+		let params = tower_lsp_server::ls_types::CompletionParams {
+			text_document_position: TextDocumentPositionParams {
+				text_document: TextDocumentIdentifier {
+					uri: Uri::from_file_path(&app).unwrap(),
+				},
+				position: Position {
+					line: line as u32,
+					character: (offset - line_start) as u32,
+				},
+			},
+			work_done_progress_params: Default::default(),
+			partial_result_params: Default::default(),
+			context: None,
+		};
+		match crate::completion::completion(&mut state, &params)? {
+			tower_lsp_server::ls_types::CompletionResponse::Array(items) => {
+				Some(items)
+			}
+			_ => None,
+		}
+	};
+
+	// Empty argument list offers both `M` and `CAP`.
+	let items =
+		complete_at("memory heap: u32;\nuse package(\"dep\")::<$0> as d;\n")
+			.expect("offers package params");
+	let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+	assert_eq!(labels, ["M", "CAP"]);
+	assert_eq!(items[0].insert_text, None);
+	assert_eq!(items[1].insert_text, None);
+
+	// Already-supplied `M` is filtered out, leaving only `CAP`.
+	let remaining = complete_at(
+		"memory heap: u32;\nuse package(\"dep\")::<M = heap, $0> as d;\n",
+	)
+	.expect("offers remaining package param");
+	let remaining_labels: Vec<&str> =
+		remaining.iter().map(|i| i.label.as_str()).collect();
+	assert_eq!(remaining_labels, ["CAP"]);
+
+	// RHS of `M = ` offers types in scope (like `heap`).
+	let rhs_types = complete_at(
+			"memory heap: u32;\nconst LIMIT: u32 = 64;\nuse package(\"dep\")::<M = h$0> as d;\n",
+		)
+		.expect("offers types on RHS");
+	let rhs_type_labels: Vec<&str> =
+		rhs_types.iter().map(|i| i.label.as_str()).collect();
+	assert!(
+		rhs_type_labels.contains(&"heap"),
+		"expected `heap` in {rhs_type_labels:?}"
+	);
+
+	// RHS of `const CAP = ` offers constants in scope (like `LIMIT`).
+	let rhs_consts = complete_at(
+			"memory heap: u32;\nconst LIMIT: u32 = 64;\nuse package(\"dep\")::<M = heap, CAP = L$0> as d;\n",
+		)
+		.expect("offers constants on RHS");
+	let rhs_const_labels: Vec<&str> =
+		rhs_consts.iter().map(|i| i.label.as_str()).collect();
+	assert!(
+		rhs_const_labels.contains(&"LIMIT"),
+		"expected `LIMIT` in {rhs_const_labels:?}"
+	);
+}
+
+#[test]
+fn package_instance_arguments_support_hover_definition_and_references() {
+	let app = PathBuf::from("/virtual/nav_app/main.wx");
+	let dep = PathBuf::from("/virtual/nav_dep/main.wx");
+	let dep_source = "\
+package type M: Memory::{ Size == u32 };
+package const CAP: u32;
+pub func cap() -> u32 { CAP }
+";
+	let app_source = "\
+memory heap: u32;
+use package(\"dep\")::<M = heap, CAP = 64> as d;
+func run() -> u32 { d::cap() }
+";
+	let mut state = ServerState::default();
+	state
+		.open_documents
+		.insert(app.clone(), open_document(app_source));
+	state
+		.open_documents
+		.insert(dep.clone(), open_document(dep_source));
+	state.open_documents.insert(
+			app.parent().unwrap().join("wx.json"),
+			open_document(
+				r#"{"entry":"main.wx","dependencies":{"dep":{"type":"local","path":"../nav_dep"}}}"#,
+			),
+		);
+	state.open_documents.insert(
+		dep.parent().unwrap().join("wx.json"),
+		open_document(r#"{"entry":"main.wx"}"#),
+	);
+	compute_refresh(&mut state, &app, &mut trace());
+
+	let app_uri = Uri::from_file_path(&app).unwrap();
+	let dep_uri = Uri::from_file_path(&dep).unwrap();
+
+	// Hover on instance alias `d` shows the applied instance arguments.
+	let alias_col =
+		"use package(\"dep\")::<M = heap, CAP = 64> as ".len() as u32;
+	let hover = crate::requests::hover(
+		&state,
+		&HoverParams {
+			text_document_position_params: TextDocumentPositionParams {
+				text_document: TextDocumentIdentifier {
+					uri: app_uri.clone(),
+				},
+				position: Position {
+					line: 1,
+					character: alias_col,
+				},
+			},
+			work_done_progress_params: Default::default(),
+		},
+	)
+	.expect("hover on package instance alias");
+	let HoverContents::Markup(markup) = hover.contents else {
+		panic!("expected markdown hover");
+	};
+	assert!(
+		markup
+			.value
+			.contains("use package(\"dep\")::<M = heap, CAP = 64> as d"),
+		"unexpected hover: {}",
+		markup.value
+	);
+
+	// Go-to-definition on `CAP` in the instance list jumps to `dep/main.wx`.
+	let cap_col = "use package(\"dep\")::<M = heap, ".len() as u32;
+	let def = crate::requests::goto_definition(
+		&state,
+		&GotoDefinitionParams {
+			text_document_position_params: TextDocumentPositionParams {
+				text_document: TextDocumentIdentifier {
+					uri: app_uri.clone(),
+				},
+				position: Position {
+					line: 1,
+					character: cap_col,
+				},
+			},
+			work_done_progress_params: Default::default(),
+			partial_result_params: Default::default(),
+		},
+	)
+	.expect("definition on package param argument");
+	let GotoDefinitionResponse::Scalar(loc) = def else {
+		panic!("expected scalar definition");
+	};
+	assert_eq!(loc.uri, dep_uri);
+	assert_eq!(loc.range.start.line, 1);
+
+	// Hover on `CAP` in the instance block shows `package const CAP: u32`.
+	let param_hover = crate::requests::hover(
+		&state,
+		&HoverParams {
+			text_document_position_params: TextDocumentPositionParams {
+				text_document: TextDocumentIdentifier {
+					uri: app_uri.clone(),
+				},
+				position: Position {
+					line: 1,
+					character: cap_col,
+				},
+			},
+			work_done_progress_params: Default::default(),
+		},
+	)
+	.expect("hover on package param argument");
+	let HoverContents::Markup(param_markup) = param_hover.contents else {
+		panic!("expected markdown hover");
+	};
+	assert!(
+		param_markup.value.contains("package const CAP: u32"),
+		"unexpected hover: {}",
+		param_markup.value
+	);
 }

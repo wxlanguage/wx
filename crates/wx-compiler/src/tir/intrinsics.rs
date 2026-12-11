@@ -1,23 +1,33 @@
-//! Compiler implementations of core's function parameters.
+//! Compiler implementations of core's `#[intrinsic]` functions.
 //!
-//! Names are interpreted only when binding core's package contract. Checked
-//! calls retain their ordinary `FunctionIdx`; its implementation then names
-//! one of these operations, without further name or package checks. Core is
-//! maintained with the compiler: an unknown provided function is an invariant
+//! Names are interpreted only when an intrinsic's signature is built.
+//! Checked calls retain their ordinary `FunctionIdx`; its implementation then
+//! names one of these operations, without further name or package checks.
+//! Core is maintained with the compiler: an unknown intrinsic is an invariant
 //! failure, not a user-facing signature validation error.
 //! Scalar variants identify individual supplied operations, including width
 //! and signedness; they are not type-erased arithmetic categories.
 
+use crate::mir;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Intrinsic {
 	Trap,
-	I32Neg,
-	I64Neg,
 	F32Neg,
 	F64Neg,
-	I32BitNot,
-	I64BitNot,
 	I32Eqz,
+	I64Eqz,
+	I32Clz,
+	I64Clz,
+	I32Ctz,
+	I64Ctz,
+	I32Popcnt,
+	I64Popcnt,
+	I32Extend8S,
+	I32Extend16S,
+	I64Extend8S,
+	I64Extend16S,
+	I64Extend32S,
 	F32Sqrt,
 	F64Sqrt,
 	F32Abs,
@@ -64,6 +74,10 @@ pub(super) enum Intrinsic {
 	I32ShrU,
 	I64ShrS,
 	I64ShrU,
+	I32Rotl,
+	I64Rotl,
+	I32Rotr,
+	I64Rotr,
 	I32Eq,
 	I64Eq,
 	F32Eq,
@@ -121,6 +135,14 @@ pub(super) enum Intrinsic {
 	U64TruncF32,
 	I64TruncF64,
 	U64TruncF64,
+	I32TruncSatF32,
+	U32TruncSatF32,
+	I32TruncSatF64,
+	U32TruncSatF64,
+	I64TruncSatF32,
+	U64TruncSatF32,
+	I64TruncSatF64,
+	U64TruncSatF64,
 	F64PromoteF32,
 	F32DemoteF64,
 	I32ReinterpretF32,
@@ -134,23 +156,38 @@ pub(super) enum Intrinsic {
 	GlobalGet,
 	GlobalSet,
 	Transmute,
-	SizeOf,
-	AlignOf,
+	/// A SIMD instruction, named in core after it (`f32x4_add`); its
+	/// signedness, where it has one, is the name's.
+	SimdUnary(mir::SimdUnaryOp),
+	SimdBinary(mir::SimdBinaryOp),
+	/// `vector_new<V>(lanes)`, `vector_extract_lanes<V>(vector)` and
+	/// `vector_splat<V>(lane)`: their shape is `V`'s lanes.
+	VectorNew,
+	VectorExtractLanes,
+	VectorSplat,
 }
 
 impl Intrinsic {
-	/// Only core contract members are eligible. Callers must not use this to
-	/// classify ordinary declarations or another package's parameters.
+	/// Only for a core function marked `#[intrinsic]`; never to classify
+	/// an ordinary declaration by its name.
 	pub(super) fn from_core_name(name: &str) -> Option<Self> {
 		Some(match name {
 			"trap" => Self::Trap,
-			"i32_neg" => Self::I32Neg,
-			"i64_neg" => Self::I64Neg,
 			"f32_neg" => Self::F32Neg,
 			"f64_neg" => Self::F64Neg,
-			"i32_bitnot" => Self::I32BitNot,
-			"i64_bitnot" => Self::I64BitNot,
 			"i32_eqz" => Self::I32Eqz,
+			"i64_eqz" => Self::I64Eqz,
+			"i32_clz" => Self::I32Clz,
+			"i64_clz" => Self::I64Clz,
+			"i32_ctz" => Self::I32Ctz,
+			"i64_ctz" => Self::I64Ctz,
+			"i32_popcnt" => Self::I32Popcnt,
+			"i64_popcnt" => Self::I64Popcnt,
+			"i32_extend8" => Self::I32Extend8S,
+			"i32_extend16" => Self::I32Extend16S,
+			"i64_extend8" => Self::I64Extend8S,
+			"i64_extend16" => Self::I64Extend16S,
+			"i64_extend32" => Self::I64Extend32S,
 			"f32_sqrt" => Self::F32Sqrt,
 			"f64_sqrt" => Self::F64Sqrt,
 			"f32_abs" => Self::F32Abs,
@@ -197,6 +234,10 @@ impl Intrinsic {
 			"u32_shr" => Self::I32ShrU,
 			"i64_shr" => Self::I64ShrS,
 			"u64_shr" => Self::I64ShrU,
+			"i32_rotl" => Self::I32Rotl,
+			"i64_rotl" => Self::I64Rotl,
+			"i32_rotr" => Self::I32Rotr,
+			"i64_rotr" => Self::I64Rotr,
 			"i32_eq" => Self::I32Eq,
 			"i64_eq" => Self::I64Eq,
 			"f32_eq" => Self::F32Eq,
@@ -254,6 +295,14 @@ impl Intrinsic {
 			"u64_trunc_f32" => Self::U64TruncF32,
 			"i64_trunc_f64" => Self::I64TruncF64,
 			"u64_trunc_f64" => Self::U64TruncF64,
+			"i32_trunc_sat_f32" => Self::I32TruncSatF32,
+			"u32_trunc_sat_f32" => Self::U32TruncSatF32,
+			"i32_trunc_sat_f64" => Self::I32TruncSatF64,
+			"u32_trunc_sat_f64" => Self::U32TruncSatF64,
+			"i64_trunc_sat_f32" => Self::I64TruncSatF32,
+			"u64_trunc_sat_f32" => Self::U64TruncSatF32,
+			"i64_trunc_sat_f64" => Self::I64TruncSatF64,
+			"u64_trunc_sat_f64" => Self::U64TruncSatF64,
 			"f64_promote_f32" => Self::F64PromoteF32,
 			"f32_demote_f64" => Self::F32DemoteF64,
 			"i32_reinterpret_f32" => Self::I32ReinterpretF32,
@@ -267,21 +316,65 @@ impl Intrinsic {
 			"global_get" => Self::GlobalGet,
 			"global_set" => Self::GlobalSet,
 			"transmute" => Self::Transmute,
-			"size_of" => Self::SizeOf,
-			"align_of" => Self::AlignOf,
-			_ => return None,
+			"vector_new" => Self::VectorNew,
+			"vector_extract_lanes" => Self::VectorExtractLanes,
+			"vector_splat" => Self::VectorSplat,
+			_ => return Self::simd(name),
 		})
+	}
+
+	/// A SIMD instruction's intrinsic: `v128_` and its bitwise operation,
+	/// or a shape (`f32x4_`) and its operation.
+	fn simd(name: &str) -> Option<Self> {
+		use mir::{Shape, SimdBinaryOp as B, SimdUnaryOp as U};
+		let (prefix, operation) = name.split_once('_')?;
+		if prefix == "v128" {
+			return Some(match operation {
+				"not" => Self::SimdUnary(U::Not),
+				"and" => Self::SimdBinary(B::And),
+				"or" => Self::SimdBinary(B::Or),
+				"xor" => Self::SimdBinary(B::Xor),
+				_ => return None,
+			});
+		}
+		let shape = match prefix {
+			"i8x16" => Shape::I8x16,
+			"i16x8" => Shape::I16x8,
+			"i32x4" => Shape::I32x4,
+			"i64x2" => Shape::I64x2,
+			"f32x4" => Shape::F32x4,
+			"f64x2" => Shape::F64x2,
+			_ => return None,
+		};
+		let intrinsic = match operation {
+			"neg" => Self::SimdUnary(U::Neg(shape)),
+			"abs" => Self::SimdUnary(U::Abs(shape)),
+			"sqrt" => Self::SimdUnary(U::Sqrt(shape)),
+			"add" => Self::SimdBinary(B::Add(shape)),
+			"sub" => Self::SimdBinary(B::Sub(shape)),
+			"mul" => Self::SimdBinary(B::Mul(shape)),
+			"div" => Self::SimdBinary(B::Div(shape)),
+			"min" => Self::SimdBinary(B::Min(shape)),
+			"max" => Self::SimdBinary(B::Max(shape)),
+			_ => return None,
+		};
+		let exists = match intrinsic {
+			Self::SimdUnary(op) => op.is_instruction(),
+			Self::SimdBinary(op) => op.is_instruction(),
+			_ => unreachable!("a SIMD intrinsic is an operation"),
+		};
+		exists.then_some(intrinsic)
 	}
 }
 
 #[cfg(test)]
 mod tests {
 	use super::Intrinsic;
-	use crate::tir::decls::{Declarations, PackageMemberItem, Tier};
+	use crate::tir::decls::{Declarations, FunctionIdx};
 	use crate::tir::resolutions::NameResolutions;
 
 	#[test]
-	fn core_function_parameters_have_distinct_intrinsics() {
+	fn core_intrinsics_have_distinct_operations() {
 		let mut strings = crate::symbols::Keyword::create_interner();
 		let graph =
 			crate::tir::signatures::tests::source_graph("", &mut strings);
@@ -299,23 +392,24 @@ mod tests {
 		);
 		assert!(diagnostics.is_empty(), "{diagnostics:#?}");
 		let mut seen = Vec::new();
-		for (key, member) in
-			&decls.package_contracts[graph.core_package.as_usize()].members
-		{
-			if key.tier != Tier::Value
-				|| !matches!(member.item, PackageMemberItem::Function(_))
-			{
+		for index in 0..decls.functions.len() {
+			let function = FunctionIdx::new(u32::try_from(index).unwrap());
+			if !decls.is_intrinsic(function) {
 				continue;
 			}
-			let name = strings.resolve(key.symbol).unwrap();
+			assert_eq!(
+				decls.package_id(decls.functions[index].loc),
+				graph.core_package
+			);
+			let name = strings.resolve(decls.name(function).inner).unwrap();
 			let intrinsic = Intrinsic::from_core_name(name)
-				.unwrap_or_else(|| panic!("unmapped core function `{name}`"));
+				.unwrap_or_else(|| panic!("unmapped intrinsic `{name}`"));
 			assert!(
 				!seen.contains(&intrinsic),
-				"core function `{name}` shares its intrinsic {intrinsic:?}"
+				"intrinsic `{name}` shares its operation {intrinsic:?}"
 			);
 			seen.push(intrinsic);
 		}
-		assert!(!seen.is_empty(), "the core contract must have functions");
+		assert!(!seen.is_empty(), "core must declare intrinsics");
 	}
 }

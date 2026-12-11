@@ -1,0 +1,57 @@
+//! Iteration: `Iterator`, whose `next` gives the state after an element
+//! together with the element, or none.
+
+/// A sequence of `Item`s, walked by value: `next` returns the iterator to
+/// continue with and the element it passed, or none at the end. The iterator
+/// is returned rather than changed, since a method cannot change a local;
+/// once a binding can be passed in and out, `next` takes `self` that way and
+/// returns the result alone.
+///
+/// ```wx
+/// loop (it = text.chars()) {
+///     local (it, step) = it.next();
+///     if (step.is_none()) { break };
+///     // use step.unwrap()
+///     continue it;
+/// }
+/// ```
+pub trait Iterator: StackValue {
+    type Item: StackValue;
+
+    func next(self: Self) -> (Self, Option<Self::Item>);
+}
+
+/// An iterator that can also be walked from its end: `next_back` returns
+/// the iterator without its last element, and that element. The two ends
+/// meet: once every element is passed from either, both are done.
+pub trait DoubleEndedIterator: Iterator {
+    func next_back(self: Self) -> (Self, Option<Self::Item>);
+
+    /// `self` walked from its end.
+    #[inline]
+    func rev(self: Self) -> Rev<Self> {
+        Rev{ inner: self }
+    }
+}
+
+/// An iterator walked from its end, which `rev` makes: its `next` is the
+/// inner iterator's `next_back`, and the other way around.
+pub struct Rev<I: DoubleEndedIterator>(inner: I);
+
+impl<I: DoubleEndedIterator> Rev<I>: Iterator {
+    type Item = I::Item;
+
+    #[inline]
+    func next(self: Self) -> (Self, Option<I::Item>) {
+        local (inner, step) = self.inner.next_back();
+        (Rev{ inner }, step)
+    }
+}
+
+impl<I: DoubleEndedIterator> Rev<I>: DoubleEndedIterator {
+    #[inline]
+    func next_back(self: Self) -> (Self, Option<I::Item>) {
+        local (inner, step) = self.inner.next();
+        (Rev{ inner }, step)
+    }
+}

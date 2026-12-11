@@ -2,17 +2,21 @@
 //! address.
 //!
 //! Every place is reached through a pointer (`p.*`), with fields after it
-//! (`p.*.x.y`), so it lowers to the pointer, evaluated once, a constant byte
-//! offset (TIR's, the fields' offsets in declaration order summed), and the
-//! memory the pointer's type names. An element (`s[i]`) moves the pointer:
-//! it is checked against the length and scaled by the element's size, and
-//! the fields after it are the constant offset. `Slice::len` and
-//! `Slice::as_ref`, which the compiler supplies, read the same two parts of
-//! a pointer to a slice or an array (`sequence_length`, `sequence_base`). A write evaluates its value first and
+//! (`p.*.x.y`), so it lowers to the pointer's address, evaluated once, a
+//! constant byte offset (TIR's, the fields' offsets in declaration order
+//! summed), the memory the pointer's type names, and, for an unsized place,
+//! the counts it holds: the pointer's metadata, held in locals, of which a
+//! field takes its own run. An element (`s[i]`) moves the address: it is
+//! checked against the length, the slice's first count or the array's, and
+//! scaled by the element's size, and the fields after it are the constant
+//! offset. `Slice::len`, which the compiler supplies, reads the same length
+//! (`sequence_length`); the address is the pointer's first part
+//! (`sequence_base`). A write evaluates its value first and
 //! the place's address after it, as an assignment to a local does; a
 //! compound write then reads the place, applies the operation, and writes
 //! it back through the same address.
 
+use super::shapes::ScalarRange;
 use super::{
 	Body, FunctionInstance, FunctionState, LocalRun, Lowerer, binary_kind,
 	canonical_narrow, mir,
@@ -20,18 +24,23 @@ use super::{
 use crate::ast::BinaryOp;
 use crate::diagnostics::TextSpan;
 use crate::tir::body::{ExprIdx, Place, PlaceIdx, PlaceKind};
-use crate::tir::bounds::AssumptionEnvIdx;
+use crate::tir::clauses::AssumptionEnvIdx;
+use crate::tir::decls::FieldIdx;
 use crate::tir::decls::FunctionIdx;
-use crate::tir::layout::Piece;
+use crate::tir::layout::{
+	MemoryForm, MemoryValue, Size, SizeIdx, UnsizedField, UnsizedLayout,
+};
 use crate::tir::types::Primitive;
 use crate::tir::types::{GenericArgs, Type, TypeIndex};
 
 /// Where a place's bytes are: `offset` bytes past the address `pointer`
-/// computes, in `memory`.
+/// computes, in `memory`. An unsized place's counts are in `metadata`, set
+/// by `pointer`, so read after it; a sized place's is empty.
 #[derive(Clone, Copy)]
 struct Address {
 	pointer: mir::ExprId,
 	offset: u32,
+	metadata: LocalRun,
 	memory: mir::MemoryId,
 }
 
@@ -40,7 +49,7 @@ struct Address {
 #[derive(Clone, Copy)]
 struct PlaceValue {
 	ty: mir::ValueType,
-	piece: Piece,
+	form: MemoryForm,
 }
 
 /// How a load or a store reads the address it accesses, once per scalar.
@@ -79,21 +88,45 @@ impl Lowerer<'_> {
 		match data.kind {
 			PlaceKind::Deref { pointer, .. } => {
 				let pointer = self.lower_expr(body, state, pointer)?;
-				let memory =
-					self.substitute(data.memory, state.env, &state.args);
+				let memory = body.resolve_ty(&mut self.sema.types, data.memory);
+				let memory = self.substitute(memory, state.frame, &state.args);
+				let memory = self.memory_of_type(memory);
+				// A pointer with counts is held in locals: its address first.
+				if state.ty(pointer) == mir::ValueType::Never
+					|| self.signatures.scalars(&state.ty(pointer)).len() == 1
+				{
+					return Ok(Address {
+						pointer,
+						offset: 0,
+						metadata: LocalRun::EMPTY,
+						memory,
+					});
+				}
+				let (set, locals) = self.temporary(state, pointer);
+				let address = self.sequence_base(state, locals);
 				Ok(Address {
-					pointer,
+					pointer: self.sequence(state, vec![set], address),
 					offset: 0,
-					memory: self.memory_of_type(memory),
+					metadata: LocalRun {
+						start: locals.start + 1,
+						len: locals.len - 1,
+					},
+					memory,
 				})
 			}
 			PlaceKind::Field { object, field, .. } => {
 				let address = self.lower_place(body, state, object)?;
-				let object_ty = body.place(object).ty;
+				let object_ty = body
+					.resolve_ty(&mut self.sema.types, body.place(object).ty);
 				let object_ty =
-					self.substitute(object_ty, state.env, &state.args);
+					self.substitute(object_ty, state.frame, &state.args);
 				let object_ty =
 					self.normalize_type(object_ty, state.file_id, data.span)?;
+				if address.metadata.len != 0 {
+					return self.lower_unsized_field(
+						state, data, address, object_ty, field,
+					);
+				}
 				let offset = match self.sema.field_offset(
 					self.strings,
 					AssumptionEnvIdx::ROOT,
@@ -101,18 +134,25 @@ impl Lowerer<'_> {
 					field,
 				) {
 					Ok(Some(offset)) => offset,
-					// A slice as the last field leaves the aggregate unsized.
 					Ok(None) => {
 						self.unsupported(
 							state.file_id,
 							data.span,
-							"a field of an aggregate with no layout (an \
-							 unsized type)",
+							"a field of an aggregate with no linear-memory \
+							 layout",
 						)?;
 						unreachable!()
 					}
 					// Checking reported a failure on this type.
 					Err(_) => return Err(()),
+				};
+				let Ok(offset) = u32::try_from(offset) else {
+					self.unsupported(
+						state.file_id,
+						data.span,
+						"a field offset wider than u32",
+					)?;
+					unreachable!()
 				};
 				Ok(Address {
 					offset: address.offset + offset,
@@ -125,12 +165,157 @@ impl Lowerer<'_> {
 		}
 	}
 
+	/// `object.field` where `object` is unsized, laid out over the counts
+	/// in `address`: the field's offset, constant or read from them, and
+	/// its own run of them.
+	fn lower_unsized_field(
+		&mut self,
+		state: &mut FunctionState,
+		data: Place,
+		address: Address,
+		object_ty: TypeIndex,
+		field: FieldIdx,
+	) -> Result<Address, ()> {
+		let layout = self.unsized_layout_of(state, object_ty, data.span)?;
+		debug_assert_eq!(layout.counts, address.metadata.len);
+		let fields = self.sema.solver.layouts.unsized_fields(layout);
+		let at = usize::from(field);
+		let counts_end = fields
+			.get(at + 1)
+			.map_or(layout.counts, |next| next.counts_start);
+		let UnsizedField {
+			offset,
+			counts_start,
+		} = fields[at];
+		let metadata = address
+			.metadata
+			.slice(ScalarRange::new(counts_start, counts_end - counts_start));
+		let address = self.offset_by(state, address, offset, data.span)?;
+		Ok(Address {
+			metadata,
+			..address
+		})
+	}
+
+	/// The layout over its counts of `ty`, an unsized pointee lowering
+	/// reached; one with none (a part with no linear-memory layout) is
+	/// reported.
+	fn unsized_layout_of(
+		&mut self,
+		state: &FunctionState,
+		ty: TypeIndex,
+		span: TextSpan,
+	) -> Result<UnsizedLayout, ()> {
+		match self
+			.sema
+			.unsized_layout(self.strings, AssumptionEnvIdx::ROOT, ty)
+		{
+			Ok(Some(layout)) => Ok(layout),
+			Ok(None) => {
+				self.unsupported(
+					state.file_id,
+					span,
+					"a value with no linear-memory layout",
+				)?;
+				unreachable!()
+			}
+			// Checking reported a failure on this type.
+			Err(_) => Err(()),
+		}
+	}
+
+	/// `address` moved by `offset`, over its counts: a constant joins its
+	/// offset, any other is added to its pointer, which sets the counts
+	/// before they are read.
+	fn offset_by(
+		&mut self,
+		state: &mut FunctionState,
+		address: Address,
+		offset: SizeIdx,
+		span: TextSpan,
+	) -> Result<Address, ()> {
+		if let Size::Const(offset) = self.sema.solver.layouts.size(offset) {
+			let Ok(offset) = u32::try_from(offset) else {
+				self.unsupported(
+					state.file_id,
+					span,
+					"a field offset wider than u32",
+				)?;
+				unreachable!()
+			};
+			return Ok(Address {
+				offset: address.offset + offset,
+				..address
+			});
+		}
+		let ty = state.ty(address.pointer);
+		let offset = self.lower_size(state, offset, address.metadata, ty);
+		let pointer = state.push(
+			mir::ExprKind::Binary {
+				op: mir::BinaryOp::Add,
+				lhs: address.pointer,
+				rhs: offset,
+			},
+			ty,
+		);
+		Ok(Address { pointer, ..address })
+	}
+
+	/// `size` as arithmetic of type `ty` on the counts held in `counts`,
+	/// unchecked: a size that overflows its memory's `Size` wraps.
+	fn lower_size(
+		&self,
+		state: &mut FunctionState,
+		size: SizeIdx,
+		counts: LocalRun,
+		ty: mir::ValueType,
+	) -> mir::ExprId {
+		let binary = |state: &mut FunctionState, op, lhs, rhs| {
+			state.push(mir::ExprKind::Binary { op, lhs, rhs }, ty)
+		};
+		match self.sema.solver.layouts.size(size) {
+			Size::Const(value) => state.push(
+				mir::ExprKind::Int {
+					value: value.cast_signed(),
+				},
+				ty,
+			),
+			Size::Count(at) => {
+				assert!(at < counts.len, "a count of the value's");
+				let local = mir::LocalIndex::new(counts.start + at);
+				state.push(mir::ExprKind::LocalGet { local }, ty)
+			}
+			Size::Add(lhs, rhs) => {
+				let lhs = self.lower_size(state, lhs, counts, ty);
+				let rhs = self.lower_size(state, rhs, counts, ty);
+				binary(state, mir::BinaryOp::Add, lhs, rhs)
+			}
+			Size::Mul(lhs, rhs) => {
+				let lhs = self.lower_size(state, lhs, counts, ty);
+				let rhs = self.lower_size(state, rhs, counts, ty);
+				binary(state, mir::BinaryOp::Mul, lhs, rhs)
+			}
+			// `(size + align - 1) & -align`, `align` a power of two.
+			Size::AlignUp(inner, align) => {
+				let inner = self.lower_size(state, inner, counts, ty);
+				let align = i64::from(align);
+				let bump =
+					state.push(mir::ExprKind::Int { value: align - 1 }, ty);
+				let bumped = binary(state, mir::BinaryOp::Add, inner, bump);
+				let mask = state.push(mir::ExprKind::Int { value: -align }, ty);
+				binary(state, mir::BinaryOp::And, bumped, mask)
+			}
+		}
+	}
+
 	/// `sequence[index]`: the sequence's address, then the index, each
 	/// evaluated once into a temporary; a trap unless `index < len`, compared
-	/// unsigned; and the address `base + index * stride`. A slice's address
-	/// and length are its pointer's; an array is any place (`p.*`, a field,
-	/// an element), its length its type's, and the constant offset of its
-	/// place carries over to the element, as later fields' do.
+	/// unsigned; and the address `base + index * stride`. A sequence is any
+	/// place (`p.*`, a field, an element): a slice's length is its first
+	/// count, an array's its type's, and the constant offset of its place
+	/// carries over to the element, as later fields' do. Every element has
+	/// the sequence's other counts, so an unsized one's stride is its size
+	/// over them.
 	fn lower_element(
 		&mut self,
 		body: &Body,
@@ -141,58 +326,61 @@ impl Lowerer<'_> {
 	) -> Result<Address, ()> {
 		let (file_id, span) = (state.file_id, element.span);
 		let sequence = *body.place(object);
-		let memory = self.substitute(sequence.memory, state.env, &state.args);
+		let memory = body.resolve_ty(&mut self.sema.types, sequence.memory);
+		let memory = self.substitute(memory, state.frame, &state.args);
 		let memory = self.memory_of_type(memory);
-		let sequence_ty = self.substitute(sequence.ty, state.env, &state.args);
+		let sequence_ty = body.resolve_ty(&mut self.sema.types, sequence.ty);
+		let sequence_ty =
+			self.substitute(sequence_ty, state.frame, &state.args);
 		let sequence_ty = self.normalize_type(sequence_ty, file_id, span)?;
-		let element_ty = self.substitute(element.ty, state.env, &state.args);
+		let element_ty = body.resolve_ty(&mut self.sema.types, element.ty);
+		let element_ty = self.substitute(element_ty, state.frame, &state.args);
 		let element_ty = self.normalize_type(element_ty, file_id, span)?;
-		let stride = match self.sema.memory_layout(
-			self.strings,
-			AssumptionEnvIdx::ROOT,
-			element_ty,
-		) {
-			Ok(Some(layout)) => layout.size,
-			Ok(None) => {
-				self.unsupported(
-					file_id,
-					span,
-					"an element with no linear-memory layout",
-				)?;
-				unreachable!()
-			}
-			// Checking reported a failure on this type.
-			Err(_) => return Err(()),
-		};
-
-		// A slice is reached through its pointer, which holds its length;
-		// an array is wherever its place is, as a field is.
-		let is_slice =
-			matches!(self.sema.types.resolve(sequence_ty), Type::Slice { .. });
-		let (pointer, offset) = match sequence.kind {
-			PlaceKind::Deref { pointer, .. } if is_slice => {
-				(self.lower_expr(body, state, pointer)?, 0)
-			}
-			_ if is_slice => {
-				self.unsupported(
-					file_id,
-					sequence.span,
-					"a slice that is a field (an unsized type)",
-				)?;
-				unreachable!()
-			}
-			_ => {
-				let address = self.lower_place(body, state, object)?;
-				(address.pointer, address.offset)
-			}
-		};
+		let Address {
+			pointer,
+			offset,
+			metadata,
+			..
+		} = self.lower_place(body, state, object)?;
 		if state.ty(pointer) == mir::ValueType::Never {
 			return Ok(Address {
 				pointer,
 				offset,
+				metadata: LocalRun::EMPTY,
 				memory,
 			});
 		}
+		let length_count = u32::from(matches!(
+			self.sema.types.resolve(sequence_ty),
+			Type::Slice { .. }
+		));
+		let counts = LocalRun {
+			start: metadata.start + length_count,
+			len: metadata.len - length_count,
+		};
+		let stride = if counts.len == 0 {
+			match self.sema.memory_layout(
+				self.strings,
+				AssumptionEnvIdx::ROOT,
+				element_ty,
+			) {
+				Ok(Some(layout)) => {
+					self.sema.solver.layouts.constant(layout.size)
+				}
+				Ok(None) => {
+					self.unsupported(
+						file_id,
+						span,
+						"an element with no linear-memory layout",
+					)?;
+					unreachable!()
+				}
+				// Checking reported a failure on this type.
+				Err(_) => return Err(()),
+			}
+		} else {
+			self.unsized_layout_of(state, element_ty, span)?.size
+		};
 		let (set_pointer, pointer_locals) = self.temporary(state, pointer);
 		let mut prefix = vec![set_pointer];
 
@@ -201,6 +389,7 @@ impl Lowerer<'_> {
 			return Ok(Address {
 				pointer: self.sequence(state, prefix, index),
 				offset,
+				metadata: LocalRun::EMPTY,
 				memory,
 			});
 		}
@@ -211,7 +400,7 @@ impl Lowerer<'_> {
 
 		let base = self.sequence_base(state, pointer_locals);
 		let length =
-			self.sequence_length(state, pointer_locals, sequence_ty, size_ty);
+			self.sequence_length(state, metadata, sequence_ty, size_ty);
 
 		let out_of_bounds = state.push(
 			mir::ExprKind::Compare {
@@ -235,19 +424,15 @@ impl Lowerer<'_> {
 		let address_ty = state.ty(base);
 		// An index is the memory's `Size`, as wide as its addresses.
 		debug_assert!(address_ty == size_ty);
-		let address = match stride {
-			0 => base,
-			_ => {
+		let address = match self.sema.solver.layouts.size(stride) {
+			Size::Const(0) => base,
+			stride_size => {
 				let index = self.read_locals(state, index_local, size_ty);
-				let scaled = match stride {
-					1 => index,
+				let scaled = match stride_size {
+					Size::Const(1) => index,
 					_ => {
-						let stride = state.push(
-							mir::ExprKind::Int {
-								value: i64::from(stride),
-							},
-							size_ty,
-						);
+						let stride =
+							self.lower_size(state, stride, counts, size_ty);
 						state.push(
 							mir::ExprKind::Binary {
 								op: mir::BinaryOp::Mul,
@@ -271,6 +456,7 @@ impl Lowerer<'_> {
 		Ok(Address {
 			pointer: self.sequence(state, prefix, address),
 			offset,
+			metadata: counts,
 			memory,
 		})
 	}
@@ -288,18 +474,17 @@ impl Lowerer<'_> {
 		state.push(mir::ExprKind::LocalGet { local }, ty)
 	}
 
-	/// The length of the slice or array (`sequence_ty`, concrete) a pointer
-	/// in the temporaries `pointer` points at, as `size_ty`, its memory's
-	/// `Size`: a slice's metadata, its second scalar, or an array's length,
-	/// a constant.
+	/// The length of the slice or array (`sequence_ty`, concrete) whose
+	/// counts are in `metadata`, as `size_ty`, its memory's `Size`: a
+	/// slice's first count, or an array's length, a constant.
 	fn sequence_length(
 		&self,
 		state: &mut FunctionState,
-		pointer: LocalRun,
+		metadata: LocalRun,
 		sequence_ty: TypeIndex,
 		size_ty: mir::ValueType,
 	) -> mir::ExprId {
-		match pointer.locals().nth(1) {
+		match metadata.locals().next() {
 			Some(local) => {
 				#[cfg(debug_assertions)]
 				debug_assert_eq!(state.locals[usize::from(local)].ty, size_ty);
@@ -309,7 +494,7 @@ impl Lowerer<'_> {
 				let Type::Array { length, .. } =
 					*self.sema.types.resolve(sequence_ty)
 				else {
-					unreachable!("a thin pointer to a sequence is an array's")
+					unreachable!("a sequence with no counts is an array")
 				};
 				let Type::Value { bits } = *self.sema.types.resolve(length)
 				else {
@@ -322,9 +507,8 @@ impl Lowerer<'_> {
 
 	/// A call of a function the compiler supplies, `callee` the
 	/// declaration's instance (`[Self, M]` for `Slice`'s), on the value of
-	/// `receiver`, evaluated once: `len` is the sequence's length and
-	/// `as_ref` its address, as `sequence_length` and `sequence_base` read
-	/// them.
+	/// `receiver`, evaluated once: `len` is the sequence's length, as
+	/// `sequence_length` reads it.
 	pub(super) fn lower_supplied(
 		&mut self,
 		body: &Body,
@@ -336,9 +520,7 @@ impl Lowerer<'_> {
 	) -> Result<mir::ExprId, ()> {
 		let (file_id, span) = (state.file_id, body.span(expr));
 		let intrinsics = &self.sema.decls.intrinsics;
-		let function = Some(callee.function);
-		let is_len = function == intrinsics.slice_len;
-		if !is_len && function != intrinsics.slice_as_ref {
+		if intrinsics.slice_len != Some(callee.function) {
 			self.unsupported(
 				file_id,
 				span,
@@ -353,11 +535,11 @@ impl Lowerer<'_> {
 			return Ok(pointer);
 		}
 		let (set, locals) = self.temporary(state, pointer);
-		let value = if is_len {
-			self.sequence_length(state, locals, sequence_ty, ty)
-		} else {
-			self.sequence_base(state, locals)
+		let metadata = LocalRun {
+			start: locals.start + 1,
+			len: locals.len - 1,
 		};
+		let value = self.sequence_length(state, metadata, sequence_ty, ty);
 		#[cfg(debug_assertions)]
 		debug_assert_eq!(state.ty(value), ty);
 		Ok(self.sequence(state, vec![set], value))
@@ -371,22 +553,23 @@ impl Lowerer<'_> {
 		place: PlaceIdx,
 	) -> Result<PlaceValue, ()> {
 		let data = *body.place(place);
-		let ty = self.substitute(data.ty, state.env, &state.args);
+		let ty = body.resolve_ty(&mut self.sema.types, data.ty);
+		let ty = self.substitute(ty, state.frame, &state.args);
 		let ty = self.normalize_type(ty, state.file_id, data.span)?;
 		let lowered = self.lower_type(ty, state.file_id, data.span)?;
-		let piece = match lowered {
+		let form = match lowered {
 			mir::ValueType::Never => None,
-			_ => match self.sema.memory_piece(
+			_ => match self.sema.memory_form(
 				self.strings,
 				AssumptionEnvIdx::ROOT,
 				ty,
 			) {
-				Ok(piece) => piece,
+				Ok(form) => form,
 				// Checking reported a failure on this type.
 				Err(_) => return Err(()),
 			},
 		};
-		let Some(piece) = piece else {
+		let Some(form) = form else {
 			self.unsupported(
 				state.file_id,
 				data.span,
@@ -396,11 +579,11 @@ impl Lowerer<'_> {
 		};
 		// Lowering's shape and TIR's layout flatten a value in one order.
 		debug_assert_eq!(
-			self.sema.solver.layouts.scalar_count(piece),
+			self.sema.solver.layouts.scalar_count(form),
 			self.signatures.scalars(&lowered).len(),
 			"TIR's layout and lowering's shape hold the same scalars"
 		);
-		Ok(PlaceValue { ty: lowered, piece })
+		Ok(PlaceValue { ty: lowered, form })
 	}
 
 	/// How to read the address `pointer` computes once per scalar of
@@ -451,7 +634,9 @@ impl Lowerer<'_> {
 			.enumerate()
 			.map(|(at, &ty)| {
 				let pointer = self.read_address(state, read);
-				let (primitive, offset) = layouts.scalar(value.piece, at);
+				let (primitive, offset) = layouts.scalar(value.form, at);
+				let offset = u32::try_from(offset)
+					.expect("a stack value's scalar offset fits u32");
 				state.push(
 					mir::ExprKind::PointerLoad {
 						pointer,
@@ -491,7 +676,9 @@ impl Lowerer<'_> {
 				let pointer = self.read_address(state, read);
 				let ty = state.locals[usize::from(local)].ty;
 				let scalar = state.push(mir::ExprKind::LocalGet { local }, ty);
-				let (primitive, offset) = layouts.scalar(value.piece, at);
+				let (primitive, offset) = layouts.scalar(value.form, at);
+				let offset = u32::try_from(offset)
+					.expect("a stack value's scalar offset fits u32");
 				state.push(
 					mir::ExprKind::PointerStore {
 						pointer,
@@ -544,9 +731,9 @@ impl Lowerer<'_> {
 		Ok(self.sequence(state, set.into_iter().collect(), load))
 	}
 
-	/// `place.&`: the place's address, its fields' offset added. A shared
-	/// pointer to a place has the place's memory, so its width is the
-	/// pointer's it was reached through.
+	/// `place.&`: the place's address, its fields' offset added, then its
+	/// counts. A shared pointer to a place has the place's memory, so its
+	/// width is the pointer's it was reached through.
 	pub(super) fn lower_address_of(
 		&mut self,
 		body: &Body,
@@ -555,25 +742,39 @@ impl Lowerer<'_> {
 		ty: mir::ValueType,
 	) -> Result<mir::ExprId, ()> {
 		let address = self.lower_place(body, state, place)?;
-		if state.ty(address.pointer) == mir::ValueType::Never
-			|| address.offset == 0
-		{
+		let pointer_ty = state.ty(address.pointer);
+		if pointer_ty == mir::ValueType::Never {
 			return Ok(address.pointer);
 		}
-		let offset = state.push(
-			mir::ExprKind::Int {
-				value: i64::from(address.offset),
-			},
-			ty,
-		);
-		Ok(state.push(
-			mir::ExprKind::Binary {
-				op: mir::BinaryOp::Add,
-				lhs: address.pointer,
-				rhs: offset,
-			},
-			ty,
-		))
+		let pointer = match address.offset {
+			0 => address.pointer,
+			offset => {
+				let offset = state.push(
+					mir::ExprKind::Int {
+						value: i64::from(offset),
+					},
+					pointer_ty,
+				);
+				state.push(
+					mir::ExprKind::Binary {
+						op: mir::BinaryOp::Add,
+						lhs: address.pointer,
+						rhs: offset,
+					},
+					pointer_ty,
+				)
+			}
+		};
+		if address.metadata.len == 0 {
+			return Ok(pointer);
+		}
+		let mut values = vec![pointer];
+		for local in address.metadata.locals() {
+			let ty = state.locals[usize::from(local)].ty;
+			values.push(state.push(mir::ExprKind::LocalGet { local }, ty));
+		}
+		let values = state.list(values);
+		Ok(state.push(mir::ExprKind::Values { values }, ty))
 	}
 
 	/// `place = value`: the value runs first, then the place's address, then
@@ -642,7 +843,10 @@ impl Lowerer<'_> {
 		let read = self.load(state, address, address_read, place_value);
 		let result = match operation {
 			Operation::Primitive(op) => {
-				let Piece::Primitives { primitive, .. } = place_value.piece
+				let MemoryForm::Scalars {
+					value: MemoryValue::Scalar(primitive),
+					..
+				} = place_value.form
 				else {
 					unreachable!("a primitive operator's place is a primitive")
 				};
@@ -655,12 +859,12 @@ impl Lowerer<'_> {
 			}
 			Operation::Method { method, type_args } => {
 				let (callee, callee_id) =
-					self.callee(state, method, type_args, span)?;
+					self.callee(body, state, method, type_args, span)?;
 				// The checked signature's count; nothing about the callee is
 				// lowered for it.
 				let param_count = self.sema.functions
 					[usize::from(callee.function)]
-				.param_types
+				.param_types()
 				.len();
 				if param_count != 2 {
 					self.unsupported(
@@ -685,9 +889,17 @@ impl Lowerer<'_> {
 	}
 }
 
-/// How a load reads a scalar laid out as `primitive`: a narrow one extended
-/// as its signedness says.
-fn load_access(primitive: Primitive) -> mir::LoadAccess {
+/// How a load reads a scalar laid out as `value`: a narrow one extended
+/// as its signedness says, a vector as aligned as its lane.
+fn load_access(value: MemoryValue) -> mir::LoadAccess {
+	let primitive = match value {
+		MemoryValue::Scalar(primitive) => primitive,
+		MemoryValue::Vector { .. } | MemoryValue::V128 => {
+			return mir::LoadAccess::V128 {
+				align_log2: value.align().trailing_zeros() as u8,
+			};
+		}
+	};
 	match primitive {
 		Primitive::U8 => mir::LoadAccess::I8U,
 		Primitive::I8 => mir::LoadAccess::I8S,
@@ -700,8 +912,16 @@ fn load_access(primitive: Primitive) -> mir::LoadAccess {
 	}
 }
 
-/// How a store writes a scalar laid out as `primitive`.
-fn store_access(primitive: Primitive) -> mir::StoreAccess {
+/// How a store writes a scalar laid out as `value`.
+fn store_access(value: MemoryValue) -> mir::StoreAccess {
+	let primitive = match value {
+		MemoryValue::Scalar(primitive) => primitive,
+		MemoryValue::Vector { .. } | MemoryValue::V128 => {
+			return mir::StoreAccess::V128 {
+				align_log2: value.align().trailing_zeros() as u8,
+			};
+		}
+	};
 	match primitive {
 		Primitive::U8 | Primitive::I8 => mir::StoreAccess::I8,
 		Primitive::U16 | Primitive::I16 => mir::StoreAccess::I16,

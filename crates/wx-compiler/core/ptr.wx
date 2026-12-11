@@ -1,0 +1,242 @@
+//! Pointers: the `Pointer` trait every pointer type implements, and the
+//! functions that take pointers apart and put them together.
+//!
+//! A pointer is trusted to reach a live value of its pointee. Taking one
+//! apart is always sound; putting one together from an address is a claim
+//! nothing checks, so those functions carry a `# Safety` section.
+
+/// Every pointer type, `M::&T` and `M::*T`; the compiler answers it from the
+/// pointer's structure. `Metadata` is what the pointer carries beside its
+/// address, each count a `Memory::Size`: `()` for a pointer to a `Sized`
+/// value, the pair of the length and the element's metadata for a slice
+/// (`(Size, ())` for `[u8]`, so the length comes first whatever the
+/// element), the element's for an array, and one part per field for a
+/// struct or a tuple, `()` for a sized field (`((), (Size, ()), (Size, ()))`
+/// for `Message(header: u32, payload: [u8], checksum: [u8])`). `Flat` drops
+/// the `()` parts: `(Size, Size)` for that `Message`.
+pub trait Pointer:
+    + Sized
+    + StackValue::{
+        Repr == <(Self::Memory::Size, Self::Metadata) as StackValue>::Repr,
+    } {
+    type Memory: Memory;
+    type Pointee;
+    type Metadata: StackValue;
+}
+
+/// The pointer of type `P` at `address`, carrying `metadata` beside it.
+///
+/// # Safety
+///
+/// `address` and `metadata` must describe a live value of `P`'s pointee in
+/// `P`'s memory, all of it for a slice, and an exclusive `P` must be the only
+/// way to reach that value while it is used.
+#[inline]
+pub func from_raw_parts<P: Pointer>(
+    address: P::Memory::Size,
+    metadata: P::Metadata,
+) -> P {
+    transmute(address, metadata)
+}
+
+/// `from_raw_parts` with the metadata in its flat form (`flat_metadata`):
+/// `from_flat_parts::<P = heap::&Message>(at, (3, 4))` carries
+/// `((), (3, ()), (4, ()))`.
+///
+/// # Safety
+///
+/// As `from_raw_parts`.
+#[inline]
+pub func from_flat_parts<P: Pointer>(
+    address: P::Memory::Size,
+    metadata: P::Metadata::Flat,
+) -> P {
+    from_raw_parts(address, transmute(metadata))
+}
+
+#[inline]
+pub func into_raw_parts<P: Pointer>(pointer: P) -> (
+    P::Memory::Size,
+    P::Metadata,
+) {
+    // SAFETY: a pointer is held as its address and metadata, which are plain
+    // counts; any values are valid ones.
+    transmute(pointer)
+}
+
+/// What `pointer` carries beside its address: `()` for a thin pointer, and
+/// for a slice the pair of its length and its element's metadata.
+#[inline]
+pub func metadata<P: Pointer>(pointer: P) -> P::Metadata {
+    // SAFETY: as in `into_raw_parts`.
+    local (_, metadata) =
+        transmute::<Into = (P::Memory::Size, P::Metadata)>(pointer);
+    metadata
+}
+
+/// `metadata` in its flat form, without the `()` of its sized parts: the
+/// lengths of its slices in declaration order, outer before inner. Known only
+/// where the pointee is, unlike `metadata`, which a generic pointee keeps
+/// structured.
+#[inline]
+pub func flat_metadata<P: Pointer>(pointer: P) -> P::Metadata::Flat {
+    // SAFETY: as in `into_raw_parts`.
+    transmute(metadata(pointer))
+}
+
+/// Where `pointer` points: its address in its memory.
+#[inline]
+pub func address<P: Pointer>(pointer: P) -> P::Memory::Size {
+    // SAFETY: as in `into_raw_parts`.
+    local (address, _) =
+        transmute::<Into = (P::Memory::Size, P::Metadata)>(pointer);
+    address
+}
+
+/// The slice of `len` values starting at `data`.
+///
+/// # Safety
+///
+/// The `len` values from `data` must be live `T`s, one run of `len *
+/// T::SIZE` bytes within `Mem`.
+#[inline]
+pub func slice_from_parts<Mem: Memory, T: Sized>(
+    data: Mem::&T,
+    len: Mem::Size,
+) -> Mem::&[T] {
+    transmute(data, len)
+}
+
+/// The exclusive slice of `len` values starting at `data`.
+///
+/// # Safety
+///
+/// As `slice_from_parts`, and the slice must be the only way to reach those
+/// values while it is used.
+#[inline]
+pub func slice_from_parts_mut<Mem: Memory, T: Sized>(
+    data: Mem::*T,
+    len: Mem::Size,
+) -> Mem::*[T] {
+    transmute(data, len)
+}
+
+/// The array of the one value `data` points at.
+#[inline]
+pub func array_from_ref<Mem: Memory, T: Sized>(data: Mem::&T) -> Mem::&[T; 1] {
+    // SAFETY: `[T; 1]` is laid out as its one `T`, at the same address.
+    transmute(data)
+}
+
+/// The exclusive array of the one value `data` points at.
+#[inline]
+pub func array_from_mut<Mem: Memory, T: Sized>(data: Mem::*T) -> Mem::*[T; 1] {
+    // SAFETY: as in `array_from_ref`; the array is `data`'s one value.
+    transmute(data)
+}
+
+/// The bytes of the value `data` points at, as memory holds them. This asks
+/// nothing of `T`; the other direction, bytes read as a `T`, is each type's
+/// own conversion.
+#[inline]
+pub func bytes_of<Mem: Memory, T: Sized::{ const SIZE: Mem::Size }>(
+    data: Mem::&T,
+) -> Mem::&[u8] {
+    // SAFETY: the `T::SIZE` bytes at `data` are the value's own, shared as it
+    // is, and any byte is a valid `u8`.
+    slice_from_parts(transmute(data), T::SIZE)
+}
+
+/// A thin pointer as a plain address in `Mem`, for arithmetic and alignment
+/// that `Mem::&T` and `Mem::*T` do not offer. Making, moving and casting one
+/// is arithmetic; only `as_ref` and `as_ptr` claim something.
+pub struct RawPtr<Mem: Memory, T>(addr: Mem::Size);
+
+impl<Mem: Memory, T> RawPtr<Mem, T> {
+    #[inline]
+    pub func addr(self: Self) -> Mem::Size {
+        self.addr
+    }
+
+    #[inline]
+    pub func null() -> Self {
+        Self{ addr: 0 }
+    }
+
+    #[inline]
+    pub func from_addr(addr: Mem::Size) -> Self {
+        Self{ addr }
+    }
+
+    #[inline]
+    pub func is_null(self: Self) -> Bool {
+        self.addr == 0
+    }
+
+    #[inline]
+    pub func cast<U>(self: Self) -> RawPtr<Mem, U> {
+        RawPtr{ addr: self.addr }
+    }
+
+    /// Rounds `addr` up to the next multiple of `align`.
+    /// **`align` must be a power of two.**
+    #[inline]
+    pub func align_up(self: Self, align: Mem::Size) -> Self {
+        Self{ addr: (self.addr + align - 1) & ^(align - 1) }
+    }
+}
+
+/// What needs `T`'s pointers thin: an address and nothing else.
+impl<Mem: Memory, T: Sized> RawPtr<Mem, T> {
+    #[inline]
+    pub func from_ref(ref: Mem::&T) -> Self {
+        // SAFETY: a thin pointer is held as its address, a plain count.
+        Self{ addr: transmute(ref) }
+    }
+
+    #[inline]
+    pub func from_ptr(ptr: Mem::*T) -> Self {
+        // SAFETY: as in `from_ref`.
+        Self{ addr: transmute(ptr) }
+    }
+
+    /// Where `slice` starts, even when it is empty. Reading there is
+    /// `as_ref`'s claim: an empty slice has no first value.
+    #[inline]
+    pub func from_slice(slice: Mem::&[T]) -> Self {
+        Self{ addr: address(slice) }
+    }
+
+    /// The reference at `self`'s address.
+    ///
+    /// # Safety
+    ///
+    /// The address must hold a live `T` in `Mem` while the reference is used.
+    #[inline]
+    pub func as_ref(self: Self) -> Mem::&T {
+        transmute(self.addr)
+    }
+
+    /// The exclusive pointer at `self`'s address.
+    ///
+    /// # Safety
+    ///
+    /// As `as_ref`, and the pointer must be the only way to reach that `T`
+    /// while it is used.
+    #[inline]
+    pub func as_ptr(self: Self) -> Mem::*T {
+        transmute(self.addr)
+    }
+}
+
+impl<Mem: Memory, T: Sized::{ const SIZE: Mem::Size }> RawPtr<Mem, T> {
+    #[inline]
+    pub func sub(self: Self, count: Mem::Size) -> Self {
+        Self{ addr: self.addr - count * T::SIZE }
+    }
+
+    #[inline]
+    pub func add(self: Self, count: Mem::Size) -> Self {
+        Self{ addr: self.addr + count * T::SIZE }
+    }
+}

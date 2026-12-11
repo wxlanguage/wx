@@ -3,7 +3,7 @@
     "dependencies": {
         "alloc": {
             "type": "local",
-            "path": "../alloc"
+            "path": "../../lib/alloc"
         }
     }
 }

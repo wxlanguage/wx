@@ -88,6 +88,7 @@ The main responsibilities are grouped as follows:
 | Files under `src/tir/` | Responsibility |
 | --- | --- |
 | `decls.rs`, `imports.rs`, `paths.rs` | Register declarations and namespaces; resolve paths and imports with the language's visibility rules. |
+| `names.rs`, `trait_scopes.rs` | Share namespace name exploration between tooling and checking, and construct lexical trait vocabularies. |
 | `impls.rs`, `members.rs` | Index impl candidates and select members through concrete types or trait bounds. |
 | `signatures.rs` | Own `Semantics`; construct signatures, schedule their queries and coordinate checking phases. |
 | `types.rs`, `bounds.rs` | Intern types, substitute generic arguments, and represent generic identities and assumptions. |
@@ -100,6 +101,14 @@ The main responsibilities are grouped as follows:
 | `lower.rs`, `lower/` | Translate checked meaning into concrete MIR. |
 
 ### Construction, queries and owned results
+
+Namespace symbol tables share one arena, indexed by `NamespaceIdx`, independently
+of their package, module, enum or import-block owner IDs. Owner declarations hold
+their namespace handles. `Scope` is a validated lexical handle into that same
+arena, not a second index space. Enum namespaces expose variants but retain the
+surrounding scope for variant initializers. Giving enums their own lexical
+lookup with parent fallback is a possible future language change, not part of
+this storage model.
 
 Checking first registers declarations, resolves imports, and builds the impl
 index. `SemanticsBuilder` then constructs signatures on demand, tracking

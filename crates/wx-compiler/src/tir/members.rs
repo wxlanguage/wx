@@ -4,8 +4,9 @@
 //! through the namespace graph — this module picks up exactly where that
 //! one's own doc comment says it has to stop: once a segment names
 //! something that doesn't own a namespace, continuing needs impl dispatch
-//! (`impls.rs`) or bound projection instead, neither of which involves the
-//! namespace graph, `use`, or `Visibility` at all.
+//! (`impls.rs`) or bound projection instead. Implicit discovery of a concrete
+//! receiver's trait members is restricted to traits in the lexical namespace;
+//! declared bounds and explicitly qualified paths already identify their traits.
 
 use codespan_reporting::diagnostic::Diagnostic;
 use string_interner::symbol::SymbolU32;
@@ -17,26 +18,61 @@ use crate::vfs::FileId;
 use smallvec::SmallVec;
 
 use super::body::BodyOwner;
-use super::bounds::{AssumptionEnvIdx, Readiness, report_not_a_binding_member};
+use super::clauses::{AssumptionEnvIdx, Readiness};
 use super::decls::{
-	AssocTypeIdx, AstNodeRef, BindingKey, ConstIdx, DeclKind, Declarations,
-	Declared, FieldIdx, FieldOwner, FunctionIdx, InherentImplIdx, MemberKind,
-	MemberOwner, NameUse, Scope, SignatureQuery, Tier, TraitIdx, TraitImplIdx,
+	AliasIdx, AstNodeRef, ConstIdx, DeclKind, Declarations, Declared, FieldIdx,
+	FieldOwner, FunctionIdx, InherentImplIdx, MemberKind, MemberOwner, NameUse,
+	Scope, SignatureQuery, TraitIdx, TraitImplIdx,
 };
 use super::format::TypeFormatter;
 use super::impls::ImplTarget;
 use super::obligations::{BoundRequirements, TypeObligation};
-use super::resolutions::{Definition, Reference, Site};
+use super::resolutions::{Definition, Reference, Route, Site};
+use super::satisfaction::{TypeArgsNotAllowedOn, report_type_args_not_allowed};
 use super::signatures::{
 	InferPolicy, LexicalScope, QueryInfo, Semantics, SemanticsBuilder,
 	SignatureLocation, SignatureStatus,
 };
-use super::solver::{
-	Assumption, NormalizationDepth, RewriteFlags, SolverError,
-};
+use super::solver::{Assumption, NormalizationDepth, RewriteMode, SolverError};
 use super::types::{
-	GenericEnvIdx, GenericEnvOwner, Substitution, Type, TypeIndex, TypeInterner,
+	GenericFrameIdx, GenericFrameOwner, INLINE_GENERIC_ARGS, ImplArgs,
+	ImplKind, Projection, Substitution, Type, TypeIndex, TypeInterner,
+	TypeList,
 };
+
+/// What the final segment of a type-level path may name: a type only (in
+/// ordinary type annotations), either a type or a constant (in positional
+/// generic arguments `<...>`), or a constant only (in array lengths `[T; N]`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MemberMode {
+	TypeOnly,
+	TypeOrConst,
+	ConstOnly,
+}
+
+impl MemberMode {
+	pub(super) fn allows_const(self) -> bool {
+		matches!(self, Self::TypeOrConst | Self::ConstOnly)
+	}
+
+	pub(super) fn requires_const(self) -> bool {
+		self == Self::ConstOnly
+	}
+}
+
+/// What a path prefix names for member completion.
+enum PrefixType {
+	Type(TypeIndex),
+	/// A generic struct named without its arguments: some instantiation of
+	/// the struct, any of its inherent impls'.
+	Unapplied(ImplTarget),
+}
+
+enum InherentMemberSelection {
+	Found(MemberKind, ImplArgs),
+	NotFound,
+	Cycle,
+}
 
 /// What type-relative member applicability found.
 pub(super) enum MemberLookup {
@@ -82,7 +118,7 @@ pub(super) struct ConstantTarget {
 #[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
 pub(super) struct TypeProjectionTarget {
 	pub(super) trait_index: TraitIdx,
-	pub(super) assoc_type_index: AssocTypeIdx,
+	pub(super) assoc_type_index: AliasIdx,
 }
 
 impl TypeProjectionTarget {
@@ -91,11 +127,7 @@ impl TypeProjectionTarget {
 		types: &mut TypeInterner,
 		base: TypeIndex,
 	) -> TypeIndex {
-		types.intern(Type::TypeProjection {
-			trait_index: self.trait_index,
-			assoc_type_index: self.assoc_type_index,
-			base,
-		})
+		types.intern_projection(self.assoc_type_index, base)
 	}
 }
 
@@ -104,30 +136,57 @@ type Candidates = SmallVec<[ApplicableMember; 1]>;
 
 /// A member found through impl dispatch or trait bounds. Trait candidates
 /// retain the declaration; a concrete impl can provide a different definition.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum ApplicableMember {
+	/// An inherent impl's member, the impl at `args`, its bounds aside.
 	Inherent {
 		impl_index: InherentImplIdx,
 		kind: MemberKind,
+		args: ImplArgs,
 	},
 	/// The receiver has trait membership through a bound or assumption.
 	AbstractTraitMember {
 		trait_index: TraitIdx,
 		declaration: MemberKind,
 	},
-	/// A concrete trait impl applies; its member may use the trait declaration.
+	/// A concrete trait impl applies, at `args`; its member may use the trait
+	/// declaration.
 	TraitImplMember {
 		trait_index: TraitIdx,
 		impl_index: TraitImplIdx,
+		args: ImplArgs,
 		declaration: MemberKind,
 	},
 }
 
+/// What a member's visibility is read from: an inherent member's own item,
+/// a trait member's trait.
+#[derive(Clone, Copy)]
+pub(super) enum MemberProvider {
+	Inherent {
+		impl_index: InherentImplIdx,
+		kind: MemberKind,
+	},
+	Trait(TraitIdx),
+}
+
 impl ApplicableMember {
+	pub(super) fn provider(&self) -> MemberProvider {
+		match *self {
+			Self::Inherent {
+				impl_index, kind, ..
+			} => MemberProvider::Inherent { impl_index, kind },
+			Self::AbstractTraitMember { trait_index, .. }
+			| Self::TraitImplMember { trait_index, .. } => {
+				MemberProvider::Trait(trait_index)
+			}
+		}
+	}
+
 	/// The trait constant a representability clause can read, for a constant's
 	/// member.
-	pub(super) fn constant_declaration(self) -> Option<ConstantTarget> {
-		match self {
+	pub(super) fn constant_declaration(&self) -> Option<ConstantTarget> {
+		match *self {
 			Self::AbstractTraitMember {
 				trait_index,
 				declaration: MemberKind::Constant(constant),
@@ -145,8 +204,8 @@ impl ApplicableMember {
 	}
 
 	/// Only a trait-associated type has a projection declaration.
-	pub(super) fn type_declaration(self) -> Option<TypeProjectionTarget> {
-		match self {
+	pub(super) fn type_declaration(&self) -> Option<TypeProjectionTarget> {
+		match *self {
 			Self::AbstractTraitMember {
 				trait_index,
 				declaration: MemberKind::AssociatedType(assoc_type_index),
@@ -164,8 +223,8 @@ impl ApplicableMember {
 	}
 
 	/// Returns the definition used for a value member.
-	pub(super) fn selected_kind(self, decls: &Declarations) -> MemberKind {
-		match self {
+	pub(super) fn selected_kind(&self, decls: &Declarations) -> MemberKind {
+		match *self {
 			Self::Inherent { kind, .. } => kind,
 			Self::TraitImplMember {
 				impl_index,
@@ -198,23 +257,22 @@ impl Declarations {
 	pub(super) fn declared_trait_member(
 		&self,
 		trait_index: TraitIdx,
-		key: BindingKey,
+		name: SymbolU32,
 	) -> Option<MemberKind> {
 		let definition = &self.traits[usize::from(trait_index)];
-		definition.bindings.get(&key).copied().map(|member_index| {
+		definition.bindings.get(&name).copied().map(|member_index| {
 			definition.members[usize::from(member_index)].kind
 		})
 	}
 
-	pub(super) fn member_key(&self, declaration: MemberKind) -> BindingKey {
-		let name = match declaration {
+	pub(super) fn member_name(&self, declaration: MemberKind) -> SymbolU32 {
+		match declaration {
 			MemberKind::Function(index) | MemberKind::Method(index) => {
 				self.name(index).inner
 			}
 			MemberKind::Constant(index) => self.name(index).inner,
 			MemberKind::AssociatedType(index) => self.name(index).inner,
-		};
-		BindingKey::new(declaration.tier(), name)
+		}
 	}
 
 	/// Selects an impl member or its trait declaration. The caller must pass a
@@ -228,9 +286,9 @@ impl Declarations {
 		impl_index: TraitImplIdx,
 		declaration: MemberKind,
 	) -> TraitMemberSelection {
-		let key = self.member_key(declaration);
+		let name = self.member_name(declaration);
 		let impl_decl = &self.trait_impls[usize::from(impl_index)];
-		match impl_decl.bindings.get(&key) {
+		match impl_decl.bindings.get(&name) {
 			Some(&index)
 				if impl_decl.members[usize::from(index)]
 					.kind
@@ -249,8 +307,12 @@ impl Declarations {
 pub(super) enum TraitImplLookup {
 	/// Concrete receiver, with a registered `impl required_trait for
 	/// receiver` (`impls.rs`'s dispatch) — `TraitImplIdx` names it, in
-	/// case it overrides the member being looked up.
-	Concrete { impl_index: TraitImplIdx },
+	/// case it overrides the member being looked up — and the impl's
+	/// arguments for the receiver, flat over its chain.
+	Concrete {
+		impl_index: TraitImplIdx,
+		args: ImplArgs,
+	},
 	/// Membership supplied by the caller's assumptions, including evidence
 	/// on an equivalent subject. No concrete provider was selected; dispatch
 	/// remains symbolic until instantiation.
@@ -270,52 +332,67 @@ pub(super) enum ResolvedFunction {
 	/// with `[Self, own...]`.
 	Instance {
 		function: FunctionIdx,
-		args: Box<[TypeIndex]>,
+		args: SmallVec<[TypeIndex; 4]>,
 	},
 	/// `Call::call` of a function item: the item's function with its own
 	/// arguments, called with the `Args` value as its parameters.
 	Item {
 		function: FunctionIdx,
-		args: Box<[TypeIndex]>,
+		args: SmallVec<[TypeIndex; 4]>,
 	},
 	/// A function the compiler supplies for `Self` (`Call` of a function
-	/// reference, a slice's or an array's `len` and `as_ref`;
+	/// reference, a slice's or an array's `len`;
 	/// `IntrinsicDefs::supplies`). No function provides it.
-	Builtin,
+	Builtin { args: SmallVec<[TypeIndex; 4]> },
 	/// A trait's declaration whose `Self` is not known here.
 	Abstract,
 }
 
 impl Semantics {
 	/// What `function` with `args` runs, as `resolve_constant` is for a
-	/// constant: itself, or, for a trait's declaration (`args` is `[Self,
-	/// own...]`), what the impl its `Self` selects provides.
+	/// constant: itself, or, for a trait's declaration (`args` is
+	/// `[trait_pkg_args..., Self, own...]`), what the impl its `Self` selects
+	/// provides.
 	pub(super) fn resolve_function(
 		&mut self,
 		strings: &StringInterner,
 		function: FunctionIdx,
-		args: &[TypeIndex],
+		args: SmallVec<[TypeIndex; 4]>,
 	) -> Result<ResolvedFunction, SolverError> {
 		let MemberOwner::Trait(trait_index) =
 			self.decls.functions[usize::from(function)].owner
 		else {
-			return Ok(ResolvedFunction::Instance {
-				function,
-				args: args.into(),
-			});
+			return Ok(ResolvedFunction::Instance { function, args });
 		};
-		let receiver = args[0];
-		if self.types.has_param(receiver) {
+		let trait_pkg = self.decls.package_id(trait_index.loc(&self.decls));
+		let pkg_count = self
+			.generic_frames
+			.generic_count(self.package_frame(trait_pkg));
+		let trait_args_slice = &args[..pkg_count];
+		let receiver = args[pkg_count];
+		let own_args = &args[pkg_count + 1..];
+		if self.types.has_param(receiver)
+			|| trait_args_slice.iter().any(|&a| self.types.has_param(a))
+		{
 			return Ok(ResolvedFunction::Abstract);
 		}
+		let trait_args = if trait_args_slice.is_empty() {
+			TypeList::EMPTY
+		} else {
+			self.types.push_list(trait_args_slice)
+		};
 		Ok(
-			match self.find_trait_impl_query(
+			match self.find_applied_trait_impl_query(
 				strings,
 				AssumptionEnvIdx::ROOT,
 				receiver,
 				trait_index,
+				trait_args,
 			)? {
-				Some(TraitImplLookup::Concrete { impl_index }) => {
+				Some(TraitImplLookup::Concrete {
+					impl_index,
+					args: impl_args,
+				}) => {
 					// A function item's `impl Call` is the compiler's: it
 					// declares `Args` and `Result`, and the call runs the item.
 					if let Type::Function {
@@ -335,24 +412,15 @@ impl Semantics {
 					) {
 						TraitMemberSelection::Impl(
 							MemberKind::Function(own) | MemberKind::Method(own),
-						) => ResolvedFunction::Instance {
-							function: own,
-							args: self
-								.trait_impl_args(
-									strings,
-									AssumptionEnvIdx::ROOT,
-									impl_index,
-									receiver,
-								)
-								.iter()
-								.chain(&args[1..])
-								.copied()
-								.collect(),
-						},
-						_ => ResolvedFunction::Instance {
-							function,
-							args: args.into(),
-						},
+						) => {
+							let mut args = impl_args;
+							args.extend_from_slice(own_args);
+							ResolvedFunction::Instance {
+								function: own,
+								args,
+							}
+						}
+						_ => ResolvedFunction::Instance { function, args },
 					}
 				}
 				// What the compiler supplies has no function; a default is
@@ -364,12 +432,11 @@ impl Semantics {
 						.intrinsics
 						.supplies(trait_index, function) =>
 				{
-					ResolvedFunction::Builtin
+					ResolvedFunction::Builtin { args }
 				}
-				Some(TraitImplLookup::Builtin) => ResolvedFunction::Instance {
-					function,
-					args: args.into(),
-				},
+				Some(TraitImplLookup::Builtin) => {
+					ResolvedFunction::Instance { function, args }
+				}
 				Some(TraitImplLookup::Abstract) => ResolvedFunction::Abstract,
 				// The unmet bound was reported where the function is named.
 				None => return Err(SolverError::Poisoned),
@@ -379,27 +446,39 @@ impl Semantics {
 
 	/// The traits some type of `target`'s may have: those its impls
 	/// implement, and those the compiler implements for typed function
-	/// references, slices and arrays.
+	/// references, slices and arrays, for enums (`Eq` and `PartialEq`), and
+	/// `PartialEq` for a target with an `Eq` impl.
 	pub(super) fn trait_candidates(
 		&self,
 		target: ImplTarget,
 	) -> impl Iterator<Item = TraitIdx> + use<'_> {
 		let intrinsics = &self.decls.intrinsics;
+		let written = self.impl_dispatch.trait_candidates(target);
 		let callable =
 			(target == ImplTarget::TypedFuncref).then_some(intrinsics.call);
 		let sequence = matches!(target, ImplTarget::Slice | ImplTarget::Array)
 			.then_some([intrinsics.slice, intrinsics.array]);
-		self.impl_dispatch
-			.trait_candidates(target)
+		let is_enum = matches!(target, ImplTarget::Enum(_));
+		let has_eq = written
+			.iter()
+			.any(|&(trait_index, _)| Some(trait_index) == intrinsics.eq);
+		let equality = [
+			is_enum.then_some(intrinsics.eq).flatten(),
+			(is_enum || has_eq)
+				.then_some(intrinsics.partial_eq)
+				.flatten(),
+		];
+		written
 			.iter()
 			.map(|&(trait_index, _)| trait_index)
 			.chain(callable.flatten())
 			.chain(sequence.into_iter().flatten().flatten())
+			.chain(equality.into_iter().flatten())
 	}
 
 	/// The member a type-position `lookup` of `segment` off `current` found,
-	/// or `None` once its failure is reported: an associated type for a type
-	/// tier `key`, a constant for a value one.
+	/// or `None` once its failure is reported.
+	#[allow(clippy::too_many_arguments)]
 	pub(super) fn type_member_found(
 		&mut self,
 		strings: &StringInterner,
@@ -407,19 +486,16 @@ impl Semantics {
 		scope: LexicalScope,
 		current: TypeIndex,
 		segment: &ast::PathSegment,
-		key: BindingKey,
+		noun: &'static str,
 		lookup: MemberLookup,
 	) -> Option<ApplicableMember> {
 		let reference = SourceSpan::new(scope.file_id, segment.ident.span);
-		let noun = match key.tier {
-			Tier::Type => "associated type",
-			Tier::Value => "associated constant",
-		};
+		let env = self.assumption_envs.written(scope.generic_frame);
 		match lookup {
 			MemberLookup::Found(member) => return Some(member),
 			MemberLookup::Pending => {
 				let receiver =
-					self.type_formatter(strings).display_type(current);
+					self.type_formatter_in(strings, env).display_type(current);
 				let name = strings.resolve(segment.ident.inner).unwrap();
 				self.diagnostics.push(
 					Diagnostic::error()
@@ -440,35 +516,45 @@ impl Semantics {
 				self.diagnostics.push(self.overflow_diagnostic(reference));
 			}
 			MemberLookup::Stuck(SolverError::Cycle(cycle)) => {
-				self.diagnostics
-					.push(self.cycle_diagnostic(strings, &cycle, reference));
+				self.diagnostics.push(
+					self.cycle_diagnostic(strings, env, &cycle, reference),
+				);
 			}
 			MemberLookup::Stuck(_) => {}
 			// No name is written (`T::` unfinished): the parser reported it.
 			MemberLookup::NotFound if segment.is_missing() => {}
-			// A projection's declared bounds are only half of what it can
-			// have: its value may be a type that does. That takes impls, so
-			// the declaration check decides what to say.
+			// Its value may have the member, which is never selected through
+			// it but says how to write the path; finding the value takes
+			// equalities and impls, so the declaration check decides what to
+			// say.
 			MemberLookup::NotFound
-				if key.tier == Tier::Type
-					&& matches!(
-						self.types.resolve(current),
-						Type::TypeProjection { .. }
-					) =>
+				if matches!(
+					self.types.resolve(current),
+					Type::Alias { .. }
+				) =>
 			{
-				obligations.push(TypeObligation::CheckProjectionMember {
-					frame: scope.generic_env,
+				obligations.push(TypeObligation::ProjectionMember {
+					frame: scope.generic_frame,
 					projection: current,
 					name: segment.ident.inner,
+					noun,
 					reference,
 				});
 			}
 			MemberLookup::NotFound => {
-				self.diagnostics.push(report_no_such_type_member(
+				let diagnostic = report_no_such_type_member(
 					scope.file_id,
 					strings,
 					segment.ident,
 					noun,
+				);
+				self.diagnostics.push(self.trait_scope_help(
+					strings,
+					env,
+					scope.namespace,
+					current,
+					segment.ident.inner,
+					diagnostic,
 				));
 			}
 			MemberLookup::Ambiguous(candidates) => {
@@ -484,40 +570,37 @@ impl Semantics {
 		None
 	}
 
-	/// The constant `<receiver as required_trait>::segment` names in a type:
-	/// the trait's declaration with the receiver as `Self`, as
-	/// `select_type_constant` gives one.
-	pub(super) fn select_qualified_constant(
+	/// The variant `segment` names when `receiver` is an enum, with the enum's
+	/// package arguments, recorded as what the segment refers to. Shared by
+	/// type-level (`Alias::A`, `Self::A`) and value-level member lookup.
+	pub(super) fn select_enum_variant(
 		&mut self,
-		strings: &StringInterner,
-		obligations: &mut Vec<TypeObligation>,
-		scope: LexicalScope,
+		file_id: FileId,
 		receiver: TypeIndex,
-		required_trait: TraitIdx,
 		segment: &ast::PathSegment,
-	) -> Option<(ConstIdx, Vec<TypeIndex>)> {
-		let kind = self
-			.resolve_trait_qualified_type_member(
-				strings,
-				obligations,
-				scope.generic_env,
-				receiver,
-				required_trait,
-				BindingKey::value(segment.ident.inner),
-				segment.ident,
-				scope.file_id,
-			)
-			.ok()?;
-		let MemberKind::Constant(constant) = kind else {
-			self.report_length_not_constant(
-				strings,
-				"function",
-				segment.ident.inner,
-				SourceSpan::new(scope.file_id, segment.ident.span),
-			);
+	) -> Option<(ConstIdx, TypeList)> {
+		let &Type::Enum {
+			enum_index,
+			type_args,
+		} = self.types.resolve(receiver)
+		else {
 			return None;
 		};
-		Some((constant, vec![receiver]))
+		let decls = &self.decls;
+		let variants = decls.enums[usize::from(enum_index)].variants.clone();
+		let variant = (usize::from(variants.start)..usize::from(variants.end))
+			.map(|index| ConstIdx::new(index as u32))
+			.find(|&variant| {
+				decls.name(variant).inner == segment.ident.inner
+			})?;
+		self.resolutions.record(
+			Site::Name(SourceSpan::new(file_id, segment.ident.span)),
+			Reference::Item {
+				item: decls.constants[usize::from(variant)].loc,
+				route: Route::Direct,
+			},
+		);
+		Some((variant, type_args))
 	}
 
 	/// Build a symbolic projection. Ordinary signature types normalize it;
@@ -531,16 +614,16 @@ impl Semantics {
 	}
 
 	/// Resolve the trait declaration named by the first segment of a
-	/// qualified type path: an associated type or a function. Later segments
-	/// use ordinary type-member lookup.
+	/// qualified type path: an associated type, constant, or function. Later
+	/// segments use ordinary type-member lookup.
+	#[allow(clippy::too_many_arguments)]
 	pub(super) fn resolve_trait_qualified_type_member(
 		&mut self,
 		strings: &StringInterner,
 		obligations: &mut Vec<TypeObligation>,
-		frame: GenericEnvIdx,
+		frame: GenericFrameIdx,
 		receiver: TypeIndex,
 		required_trait: TraitIdx,
-		key: BindingKey,
 		name: Spanned<SymbolU32>,
 		file_id: FileId,
 	) -> Result<MemberKind, ()> {
@@ -550,17 +633,16 @@ impl Semantics {
 		let kind = self.resolve_trait_member_declaration(
 			strings,
 			required_trait,
-			key,
 			name,
 			file_id,
 		)?;
 		self.resolutions.record(
-			Site::new(key.tier, SourceSpan::new(file_id, name.span)),
+			Site::Name(SourceSpan::new(file_id, name.span)),
 			Reference::Member(kind),
 		);
 		// Naming the member does not need an impl; whether `receiver`
 		// implements the trait is the declaration check's question.
-		obligations.push(TypeObligation::CheckTraitMembership {
+		obligations.push(TypeObligation::TraitMembership {
 			frame,
 			subject: receiver,
 			required: required_trait,
@@ -569,41 +651,43 @@ impl Semantics {
 		Ok(kind)
 	}
 
+	#[allow(clippy::too_many_arguments)]
 	pub(super) fn resolve_trait_qualified_value(
 		&mut self,
 		strings: &StringInterner,
 		obligations: &mut Vec<TypeObligation>,
-		frame: GenericEnvIdx,
+		frame: GenericFrameIdx,
 		receiver: TypeIndex,
 		required_trait: TraitIdx,
+		trait_args: TypeList,
 		name: Spanned<SymbolU32>,
 		file_id: FileId,
 	) -> Result<ApplicableMember, ()> {
-		let key = BindingKey::value(name.inner);
 		if receiver == TypeIndex::ERROR {
 			return Err(());
 		}
 		let declaration = self.resolve_trait_member_declaration(
 			strings,
 			required_trait,
-			key,
 			name,
 			file_id,
 		)?;
-		let found = self.find_trait_impl(
+		let found = self.find_applied_trait_impl(
 			strings,
 			obligations,
 			frame,
 			receiver,
 			required_trait,
+			trait_args,
 			file_id,
 			name.span,
 		)?;
 		let member = match found {
-			TraitImplLookup::Concrete { impl_index, .. } => {
+			TraitImplLookup::Concrete { impl_index, args } => {
 				ApplicableMember::TraitImplMember {
 					trait_index: required_trait,
 					impl_index,
+					args,
 					declaration,
 				}
 			}
@@ -617,24 +701,23 @@ impl Semantics {
 			}
 		};
 		self.resolutions.record(
-			Site::Value(SourceSpan::new(file_id, name.span)),
+			Site::Name(SourceSpan::new(file_id, name.span)),
 			Reference::Member(member.selected_kind(&self.decls)),
 		);
 		Ok(member)
 	}
 
-	/// The trait's own declaration of `key`, with no impl involved. A missing
+	/// The trait's own declaration of `name`, with no impl involved. A missing
 	/// member is a written-site error reported here.
 	fn resolve_trait_member_declaration(
 		&mut self,
 		strings: &StringInterner,
 		required_trait: TraitIdx,
-		key: BindingKey,
 		name: Spanned<SymbolU32>,
 		file_id: FileId,
 	) -> Result<MemberKind, ()> {
 		let trait_decl = &self.decls.traits[usize::from(required_trait)];
-		let Some(&member_index) = trait_decl.bindings.get(&key) else {
+		let Some(&member_index) = trait_decl.bindings.get(&name.inner) else {
 			// No name is written (`<T as Tr>::` unfinished): the parser
 			// reported it.
 			if name.inner == Keyword::Error.symbol() {
@@ -645,7 +728,6 @@ impl Semantics {
 				strings,
 				name,
 				self.decls.item(trait_decl.loc).name.inner,
-				key.tier,
 			));
 			return Err(());
 		};
@@ -661,27 +743,31 @@ impl Semantics {
 	/// check: it doesn't care whether that impl/bound actually provides
 	/// everything the trait requires, only whether one exists at all —
 	/// completeness is `check_trait_conformance`'s own, separate job.
-	pub(super) fn find_trait_impl(
+	#[allow(clippy::too_many_arguments)]
+	pub(super) fn find_applied_trait_impl(
 		&mut self,
 		strings: &StringInterner,
 		obligations: &mut Vec<TypeObligation>,
-		frame: GenericEnvIdx,
+		frame: GenericFrameIdx,
 		receiver: TypeIndex,
 		required_trait: TraitIdx,
+		trait_args: TypeList,
 		file_id: FileId,
 		span: TextSpan,
 	) -> Result<TraitImplLookup, ()> {
 		let reference = SourceSpan::new(file_id, span);
-		match self.find_trait_impl_query(
+		let normalized_env = self.normalize_env(strings, frame);
+		match self.find_applied_trait_impl_query(
 			strings,
-			self.assumption_envs.of_frame(frame),
+			normalized_env,
 			receiver,
 			required_trait,
+			trait_args,
 		) {
 			Ok(Some(found)) => Ok(found),
 			Ok(None) => {
 				let diagnostic = report_type_does_not_implement_trait(
-					&self.type_formatter(strings),
+					&self.type_formatter_in(strings, normalized_env),
 					file_id,
 					span,
 					receiver,
@@ -696,14 +782,18 @@ impl Semantics {
 				Err(())
 			}
 			Err(SolverError::Cycle(cycle)) => {
-				self.diagnostics
-					.push(self.cycle_diagnostic(strings, &cycle, reference));
+				self.diagnostics.push(self.cycle_diagnostic(
+					strings,
+					normalized_env,
+					&cycle,
+					reference,
+				));
 				Err(())
 			}
 			Err(SolverError::Pending) => {
 				// A qualified member already has a declaration identity.
 				// Membership is checked before the owning query completes.
-				obligations.push(TypeObligation::CheckTraitMembership {
+				obligations.push(TypeObligation::TraitMembership {
 					frame,
 					subject: receiver,
 					required: required_trait,
@@ -721,32 +811,44 @@ impl Semantics {
 		&mut self,
 		strings: &StringInterner,
 		assumption_context: AssumptionEnvIdx,
+		namespace: Scope,
 		receiver: TypeIndex,
 		target: ImplTarget,
-		key: BindingKey,
+		name: SymbolU32,
 	) -> MemberLookup {
 		// Only a candidate that declares this name can affect precedence. The
-		// dispatch is fixed before bodies, so each is read in place.
+		// dispatch is fixed before bodies, so each is read in place. The
+		// receiver is normalized deeply once, for the first such candidate.
+		let mut deep_receiver = None;
 		for at in 0..self.impl_dispatch.inherent_candidates(target).len() {
 			let index = self.impl_dispatch.inherent_candidates(target)[at];
 			let impl_decl = &self.decls.inherent_impls[usize::from(index)];
-			let Some(&member_index) = impl_decl.bindings.get(&key) else {
+			let Some(&member_index) = impl_decl.bindings.get(&name) else {
 				continue;
 			};
 			let kind = impl_decl.members[usize::from(member_index)].kind;
-			match self.match_inherent_impl_target_query(
-				strings,
-				assumption_context,
-				index,
-				receiver,
-			) {
-				Ok(true) => {
+			let deep = match deep_receiver {
+				Some(deep) => deep,
+				None => match self.normalize(
+					strings,
+					assumption_context,
+					receiver,
+					NormalizationDepth::Deep,
+					RewriteMode::TypesAndValues,
+				) {
+					Ok(deep) => *deep_receiver.insert(deep),
+					Err(error) => return error.into(),
+				},
+			};
+			match self.match_inherent_impl_target(index, deep) {
+				Ok(Some(args)) => {
 					return MemberLookup::Found(ApplicableMember::Inherent {
-						kind,
 						impl_index: index,
+						kind,
+						args,
 					});
 				}
-				Ok(false) => {}
+				Ok(None) => {}
 				Err(error) => return error.into(),
 			}
 		}
@@ -754,8 +856,14 @@ impl Semantics {
 		// trait, so no assumption in scope can add a candidate
 		// (`Solver::find_trait_impl_query`).
 		let mut traits = SmallVec::<[TraitIdx; 1]>::new();
+		let lexical_traits = self.trait_scopes.get(namespace);
 		for trait_index in self.trait_candidates(target) {
-			if self.decls.declared_trait_member(trait_index, key).is_some() {
+			if lexical_traits.contains(&trait_index)
+				&& self
+					.decls
+					.declared_trait_member(trait_index, name)
+					.is_some()
+			{
 				traits.push(trait_index);
 			}
 		}
@@ -763,7 +871,7 @@ impl Semantics {
 			strings,
 			assumption_context,
 			receiver,
-			key,
+			name,
 			traits,
 			Readiness::Ready,
 		)
@@ -774,7 +882,7 @@ impl Semantics {
 	fn assumed_member_traits(
 		&mut self,
 		assumption_context: AssumptionEnvIdx,
-		key: BindingKey,
+		name: SymbolU32,
 	) -> Result<(Vec<TraitIdx>, Readiness), MemberLookup> {
 		let tables = self.clause_tables();
 		let readiness = tables.assumptions_readiness(assumption_context);
@@ -782,7 +890,7 @@ impl Semantics {
 		for (_, trait_index) in tables.assumed_traits(assumption_context) {
 			if self.decls.traits[usize::from(trait_index)]
 				.bindings
-				.contains_key(&key)
+				.contains_key(&name)
 				&& !traits.contains(&trait_index)
 			{
 				traits.push(trait_index);
@@ -799,14 +907,14 @@ impl Semantics {
 		strings: &StringInterner,
 		assumption_context: AssumptionEnvIdx,
 		receiver: TypeIndex,
-		key: BindingKey,
+		name: SymbolU32,
 		traits: impl IntoIterator<Item = TraitIdx>,
 		mut readiness: Readiness,
 	) -> MemberLookup {
 		let mut candidates = Candidates::new();
 		for trait_index in traits {
 			let Some(declaration) =
-				self.decls.declared_trait_member(trait_index, key)
+				self.decls.declared_trait_member(trait_index, name)
 			else {
 				continue;
 			};
@@ -816,10 +924,11 @@ impl Semantics {
 				receiver,
 				trait_index,
 			) {
-				Ok(Some(TraitImplLookup::Concrete { impl_index, .. })) => {
+				Ok(Some(TraitImplLookup::Concrete { impl_index, args })) => {
 					candidates.push(ApplicableMember::TraitImplMember {
 						trait_index,
 						impl_index,
+						args,
 						declaration,
 					});
 				}
@@ -847,11 +956,11 @@ impl Semantics {
 		}
 	}
 
-	/// The members named `key` among the traits `bounds` supply.
+	/// The members named `name` among the traits `bounds` supply.
 	pub(super) fn select_declared_member(
 		decls: &Declarations,
 		traits: impl IntoIterator<Item = TraitIdx>,
-		key: BindingKey,
+		name: SymbolU32,
 	) -> MemberLookup {
 		let mut candidates = Candidates::new();
 		for trait_index in traits {
@@ -863,7 +972,7 @@ impl Semantics {
 				continue;
 			}
 			if let Some(declaration) =
-				decls.declared_trait_member(trait_index, key)
+				decls.declared_trait_member(trait_index, name)
 			{
 				candidates.push(ApplicableMember::AbstractTraitMember {
 					trait_index,
@@ -874,10 +983,10 @@ impl Semantics {
 		Self::classify(candidates)
 	}
 
-	fn classify(candidates: Candidates) -> MemberLookup {
-		match *candidates {
-			[] => MemberLookup::NotFound,
-			[candidate] => MemberLookup::Found(candidate),
+	fn classify(mut candidates: Candidates) -> MemberLookup {
+		match candidates.len() {
+			0 => MemberLookup::NotFound,
+			1 => MemberLookup::Found(candidates.remove(0)),
 			_ => MemberLookup::Ambiguous(
 				candidates.into_vec().into_boxed_slice(),
 			),
@@ -890,27 +999,47 @@ fn report_missing_trait_member(
 	strings: &StringInterner,
 	name: Spanned<SymbolU32>,
 	trait_name: SymbolU32,
-	tier: Tier,
 ) -> Diagnostic<FileId> {
-	match tier {
-		Tier::Type => report_not_a_binding_member(
-			file_id,
-			strings,
-			name,
-			trait_name,
-			"an associated type",
-		),
-		Tier::Value => {
-			let name_str = strings.resolve(name.inner).unwrap();
-			let trait_str = strings.resolve(trait_name).unwrap();
-			Diagnostic::error()
-				.with_code(DiagnosticCode::NotATraitMember.code())
+	let name_str = strings.resolve(name.inner).unwrap();
+	let trait_str = strings.resolve(trait_name).unwrap();
+	Diagnostic::error()
+		.with_code(DiagnosticCode::NotATraitMember.code())
+		.with_message(format!(
+			"`{name_str}` is not a member of trait `{trait_str}`"
+		))
+		.with_label(SourceSpan::new(file_id, name.span).primary_label())
+}
+
+pub(super) fn report_member_not_a_type(
+	decls: &Declarations,
+	file_id: FileId,
+	strings: &StringInterner,
+	name: Spanned<SymbolU32>,
+	kind: MemberKind,
+) -> Diagnostic<FileId> {
+	let name_str = strings.resolve(name.inner).unwrap();
+	let noun = match kind {
+		MemberKind::Constant(_) => "associated constant",
+		MemberKind::Function(_) => "associated function",
+		MemberKind::Method(_) => "method",
+		MemberKind::AssociatedType(_) => "associated type",
+	};
+	Diagnostic::error()
+		.with_code(DiagnosticCode::NotAType.code())
+		.with_message(format!("expected type, found {noun} `{name_str}`"))
+		.with_label(
+			SourceSpan::new(file_id, name.span)
+				.primary_label()
+				.with_message("not a type"),
+		)
+		.with_label(
+			kind.loc(decls)
+				.source_span(&decls.namespaces)
+				.secondary_label()
 				.with_message(format!(
-					"`{name_str}` is not a value member of trait `{trait_str}`"
-				))
-				.with_label(SourceSpan::new(file_id, name.span).primary_label())
-		}
-	}
+					"`{name_str}` is the {noun} declared here"
+				)),
+		)
 }
 
 pub(super) fn report_no_such_type_member(
@@ -976,7 +1105,7 @@ pub(super) fn report_type_does_not_implement_trait(
 	let receiver_name = formatter.display_type(receiver);
 	let trait_name = formatter
 		.strings
-		.resolve(formatter.decls.name(required_trait).inner)
+		.resolve(formatter.sema.decls.name(required_trait).inner)
 		.unwrap();
 	Diagnostic::error()
 		.with_code(DiagnosticCode::TraitBoundViolation.code())
@@ -1014,8 +1143,91 @@ pub(super) enum ReceiverFit {
 }
 
 impl Semantics {
-	/// The member `key` of `receiver` in the scope `assumption_context`:
-	/// the shared applicability and ambiguity search. Declaration identity
+	/// Explain an unsuccessful implicit lookup without making out-of-scope
+	/// traits candidates. Keep private traits out of suggestions.
+	pub(super) fn trait_scope_help(
+		&self,
+		strings: &StringInterner,
+		env: AssumptionEnvIdx,
+		namespace: Scope,
+		receiver: TypeIndex,
+		name: SymbolU32,
+		mut diagnostic: Diagnostic<FileId>,
+	) -> Diagnostic<FileId> {
+		let resolved = self.types.resolve(receiver);
+		if let Some(target) = ImplTarget::from_type(resolved) {
+			let lexical_traits = self.trait_scopes.get(namespace);
+			for index in self.trait_candidates(target) {
+				let loc = self.decls.traits[usize::from(index)].loc;
+				if !lexical_traits.contains(&index)
+					&& self.decls.declared_trait_member(index, name).is_some()
+					&& self.decls.namespaces.is_accessible_from(
+						namespace,
+						self.decls.scope(loc).into(),
+						self.decls.item(loc).visibility,
+					) {
+					let trait_name =
+						strings.resolve(self.decls.name(index).inner).unwrap();
+					diagnostic = diagnostic
+						.with_label(
+							self.decls.declaration_span(loc)
+								.secondary_label()
+								.with_message(format!("trait `{trait_name}` defines this member")),
+						)
+						.with_note(format!(
+							"trait `{trait_name}` is not in scope; import it or use an explicitly trait-qualified member path",
+						));
+				}
+			}
+		}
+		// Compiler-answered structural traits (`Sized`, `StackValue`,
+		// `Pointer`) are not in `trait_candidates` for concrete receivers;
+		// suggest explicit qualification when the requested member matches.
+		let intrinsics = &self.decls.intrinsics;
+		let structural = [
+			(
+				intrinsics.sized,
+				!matches!(
+					resolved,
+					Type::Slice { .. }
+						| Type::Funcref
+						| Type::TypedFuncref { .. }
+				),
+			),
+			(
+				intrinsics.stack_value,
+				!matches!(resolved, Type::Slice { .. } | Type::Array { .. }),
+			),
+			(intrinsics.pointer, matches!(resolved, Type::Pointer { .. })),
+		];
+		for (trait_index, plausible) in structural {
+			let Some(trait_index) = trait_index else {
+				continue;
+			};
+			if plausible
+				&& self
+					.decls
+					.declared_trait_member(trait_index, name)
+					.is_some()
+			{
+				let trait_name = strings
+					.resolve(self.decls.name(trait_index).inner)
+					.unwrap();
+				let member_name = strings.resolve(name).unwrap();
+				let ty =
+					self.type_formatter_in(strings, env).display_type(receiver);
+				diagnostic = diagnostic.with_note(format!(
+					"`{trait_name}` is a compiler-provided trait; qualify it as `<{ty} as {trait_name}>::{member_name}`",
+				));
+			}
+		}
+		diagnostic
+	}
+
+	/// The member `name` of `receiver`: `assumption_context` supplies proofs,
+	/// while `namespace` restricts implicit concrete trait discovery. Lexical
+	/// imports never change impl selection or its solver caches.
+	/// This is the shared applicability and ambiguity search. Declaration identity
 	/// and implementation selection happen after it completes. It reads
 	/// finished signatures only, so it runs once every signature exists: in
 	/// bodies, and after the sweep.
@@ -1023,18 +1235,19 @@ impl Semantics {
 		&mut self,
 		strings: &StringInterner,
 		assumption_context: AssumptionEnvIdx,
+		namespace: Scope,
 		receiver: TypeIndex,
-		key: BindingKey,
+		name: SymbolU32,
 	) -> MemberLookup {
 		if matches!(
 			self.types.resolve(receiver),
-			Type::TypeParam { .. } | Type::TypeProjection { .. }
+			Type::GenericParam { .. } | Type::Alias { .. }
 		) {
 			match self.resolve_bound_member(
 				strings,
 				assumption_context,
 				receiver,
-				key,
+				name,
 			) {
 				MemberLookup::NotFound => {}
 				found => return found,
@@ -1045,7 +1258,7 @@ impl Semantics {
 			assumption_context,
 			receiver,
 			NormalizationDepth::Shallow,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		) {
 			Ok(receiver) => receiver,
 			Err(error) => return error.into(),
@@ -1057,44 +1270,51 @@ impl Semantics {
 			Some(target) => self.resolve_concrete_member(
 				strings,
 				assumption_context,
+				namespace,
 				receiver,
 				target,
-				key,
+				name,
 			),
 			None => self.resolve_bound_member(
 				strings,
 				assumption_context,
 				receiver,
-				key,
+				name,
 			),
 		}
 	}
 
-	/// The member `key` of `receiver` that a use accepts: the one
+	/// The member `name` of `receiver` that a use accepts: the one
 	/// `resolve_applicable_member` selects, when the bounds of an inherent
 	/// member's impl also hold, which its use would otherwise report.
 	fn usable_member(
 		&mut self,
 		strings: &StringInterner,
 		assumption_context: AssumptionEnvIdx,
+		namespace: Scope,
 		receiver: TypeIndex,
-		key: BindingKey,
+		name: SymbolU32,
 	) -> Option<ApplicableMember> {
 		let MemberLookup::Found(member) = self.resolve_applicable_member(
 			strings,
 			assumption_context,
+			namespace,
 			receiver,
-			key,
+			name,
 		) else {
 			return None;
 		};
-		if let ApplicableMember::Inherent { impl_index, .. } = member
+		if let ApplicableMember::Inherent {
+			impl_index,
+			ref args,
+			..
+		} = member
 			&& !matches!(
-				self.match_inherent_impl_candidate_query(
+				self.impl_requirements_hold(
 					strings,
 					assumption_context,
-					impl_index,
-					receiver,
+					ImplKind::Inherent(impl_index),
+					args,
 				),
 				Ok(true)
 			) {
@@ -1125,6 +1345,7 @@ impl Semantics {
 		receiver: TypeIndex,
 	) -> Vec<(SymbolU32, Definition)> {
 		let scope = self.owner_scope(owner);
+		let env = self.assumption_envs.normalized(scope.generic_frame);
 		let mut found = Vec::new();
 		if receiver == TypeIndex::ERROR || self.types.needs_context(receiver) {
 			return found;
@@ -1138,7 +1359,7 @@ impl Semantics {
 			Type::Struct { struct_index, .. } => {
 				Some(FieldOwner::Struct(struct_index))
 			}
-			Type::Enum { enum_index } => Some(FieldOwner::Enum(enum_index)),
+			Type::Enum { enum_index, .. } => Some(FieldOwner::Enum(enum_index)),
 			_ => None,
 		};
 		if let Some(owner) = owner {
@@ -1154,16 +1375,16 @@ impl Semantics {
 				}
 			}
 		}
-		if self.types.has_infer(receiver) {
+		if self.types.has_infer_var(receiver) {
 			return found;
 		}
 		let receiver = self
 			.normalize(
 				strings,
-				scope.assumption_env,
+				env,
 				receiver,
 				NormalizationDepth::Deep,
-				RewriteFlags::EQUALITIES | RewriteFlags::DEFINITIONS,
+				RewriteMode::Types,
 			)
 			.unwrap_or(receiver);
 		// A method is looked up on a pointer's pointee.
@@ -1171,14 +1392,9 @@ impl Semantics {
 			Type::Pointer { to, .. } => to,
 			_ => receiver,
 		};
-		for key in self.member_candidates(
-			strings,
-			scope.assumption_env,
-			path,
-			Tier::Value,
-		) {
+		for name in self.member_candidates(strings, env, path) {
 			let Some(member) =
-				self.usable_member(strings, scope.assumption_env, path, key)
+				self.usable_member(strings, env, scope.namespace, path, name)
 			else {
 				continue;
 			};
@@ -1186,13 +1402,13 @@ impl Semantics {
 			else {
 				continue;
 			};
-			if self.member_accessible(member, key, scope.namespace)
+			if self.member_accessible(member.provider(), scope.namespace)
 				&& matches!(
 					self.receiver_fit(receiver, method),
 					ReceiverFit::Direct | ReceiverFit::Shared { .. }
 				) {
 				found.push((
-					key.symbol,
+					name,
 					Definition::Member(MemberKind::Method(method)),
 				));
 			}
@@ -1200,21 +1416,21 @@ impl Semantics {
 		found
 	}
 
-	/// The inherent impls of `target` that declare `key` and whose target,
-	/// with what `receiver` (partly unknown) teaches their parameters, still
-	/// meets it: each with the member and the impl's arguments learned.
+	/// The inherent impls of `target` that declare `name` and whose target,
+	/// with what `receiver` (partly unknown) teaches all their parameters, is
+	/// `receiver`: each with the member and the impl's arguments learned.
 	/// Reports nothing.
 	pub(super) fn inherent_candidates_with_holes(
 		&mut self,
 		target: ImplTarget,
 		receiver: TypeIndex,
-		key: BindingKey,
-	) -> Vec<(InherentImplIdx, MemberKind, Box<[TypeIndex]>)> {
+		name: SymbolU32,
+	) -> Vec<ApplicableMember> {
 		let impl_dispatch = &self.impl_dispatch;
 		let mut candidates = Vec::new();
 		for &impl_index in impl_dispatch.inherent_candidates(target) {
 			let impl_decl = &self.decls.inherent_impls[usize::from(impl_index)];
-			let Some(&member_index) = impl_decl.bindings.get(&key) else {
+			let Some(&member_index) = impl_decl.bindings.get(&name) else {
 				continue;
 			};
 			let kind = impl_decl.members[usize::from(member_index)].kind;
@@ -1222,27 +1438,30 @@ impl Semantics {
 			else {
 				continue;
 			};
-			let (env, pattern) = (header.type_params, header.target.inner);
-			let count = self.generic_envs.generic_count(env);
-			let mut impl_args =
-				vec![TypeIndex::INFER; count].into_boxed_slice();
+			let pattern = header.target().inner;
+			let count = self.generic_frames.generic_count(pattern.frame());
+			let mut slots =
+				SmallVec::<[Option<TypeIndex>; INLINE_GENERIC_ARGS]>::from_elem(
+					None, count,
+				);
 			self.types.learn(
-				&self.generic_envs,
-				env,
-				&mut impl_args,
+				&self.generic_frames,
+				&mut slots,
 				pattern,
 				receiver,
 			);
-			let instantiated = self.types.substitute(
-				pattern,
-				Substitution {
-					envs: &self.generic_envs,
-					env,
-					args: &impl_args,
-				},
-			);
-			if self.types.meet(instantiated, receiver).is_some() {
-				candidates.push((impl_index, kind, impl_args));
+			let Some(args) = slots.into_iter().collect::<Option<ImplArgs>>()
+			else {
+				continue;
+			};
+			let instantiated =
+				self.types.instantiate(pattern, &self.generic_frames, &args);
+			if instantiated == receiver {
+				candidates.push(ApplicableMember::Inherent {
+					impl_index,
+					kind,
+					args,
+				});
 			}
 		}
 		candidates
@@ -1266,124 +1485,166 @@ impl Semantics {
 		prefix: Definition,
 		used_as: NameUse,
 	) -> Vec<(SymbolU32, Definition)> {
-		let tier = match used_as {
-			NameUse::Value | NameUse::Constant | NameUse::Pattern => {
-				Tier::Value
-			}
-			NameUse::Type => Tier::Type,
-			_ => return Vec::new(),
-		};
-		let (Some((namespace, env)), Some(receiver)) =
-			(self.signature_scope(declaration), self.named_type(prefix))
+		if !matches!(
+			used_as,
+			NameUse::Value
+				| NameUse::Constant
+				| NameUse::Pattern
+				| NameUse::Type
+				| NameUse::TypeArgument
+		) {
+			return Vec::new();
+		}
+		let (Some((namespace, env)), Some(prefix)) =
+			(self.signature_scope(declaration), self.prefix_type(prefix))
 		else {
 			return Vec::new();
 		};
-		let assumption_env = self.assumption_envs.of_frame(env);
 		let mut found = Vec::new();
-		if receiver == TypeIndex::ERROR {
-			return found;
-		}
-		if self.types.has_infer(receiver) {
-			let Some(target) =
-				ImplTarget::from_type(self.types.resolve(receiver))
-			else {
-				return found;
-			};
-			let keys = self
-				.impl_dispatch
-				.inherent_candidates(target)
-				.iter()
-				.flat_map(|&index| {
-					self.decls.inherent_impls[usize::from(index)]
+		let receiver = match prefix {
+			PrefixType::Type(TypeIndex::ERROR) => return found,
+			PrefixType::Type(receiver) => receiver,
+			PrefixType::Unapplied(target) => {
+				let impls = self.impl_dispatch.inherent_candidates(target);
+				let members = impls.iter().flat_map(|&impl_index| {
+					self.decls.inherent_impls[usize::from(impl_index)]
 						.members
 						.iter()
-						.map(|member| self.decls.member_key(member.kind))
+						.map(move |member| (impl_index, member.kind))
 				});
-			let keys: Vec<BindingKey> =
-				keys.filter(|key| key.tier == tier).collect();
-			for key in keys {
-				let candidates =
-					self.inherent_candidates_with_holes(target, receiver, key);
-				if let [(impl_index, kind, _)] = candidates[..]
-					&& used_as.takes_member(kind)
-					&& self.member_accessible(
-						ApplicableMember::Inherent { impl_index, kind },
-						key,
-						namespace,
-					) {
-					found.push((key.symbol, Definition::Member(kind)));
+				for (impl_index, kind) in members {
+					let name = self.decls.member_name(kind);
+					let declared_once = impls
+						.iter()
+						.filter(|&&other| {
+							self.decls.inherent_impls[usize::from(other)]
+								.bindings
+								.contains_key(&name)
+						})
+						.count()
+						== 1;
+					if declared_once
+						&& self.lists_member(namespace, used_as, kind)
+						&& self.member_accessible(
+							MemberProvider::Inherent { impl_index, kind },
+							namespace,
+						) {
+						found.push((name, Definition::Member(kind)));
+					}
 				}
+				return found;
 			}
-			return found;
-		}
-		for key in
-			self.member_candidates(strings, assumption_env, receiver, tier)
-		{
-			if let Some(member) =
-				self.usable_member(strings, assumption_env, receiver, key)
-				&& self.member_accessible(member, key, namespace)
+		};
+		let assumption_env = self.normalize_env(strings, env);
+		for name in self.member_candidates(strings, assumption_env, receiver) {
+			if let Some(member) = self.usable_member(
+				strings,
+				assumption_env,
+				namespace,
+				receiver,
+				name,
+			) && self.member_accessible(member.provider(), namespace)
 			{
 				let kind = member.selected_kind(&self.decls);
-				if used_as.takes_member(kind) {
-					found.push((key.symbol, Definition::Member(kind)));
+				if self.lists_member(namespace, used_as, kind) {
+					found.push((name, Definition::Member(kind)));
 				}
 			}
 		}
 		found
 	}
 
-	/// The type a path ending at `definition` names when no type argument
-	/// is written on it: a generic struct's unknown, as `resolve_value_path`
-	/// builds it. `None` for what is no type, or one whose arguments a path
-	/// cannot leave out (a generic alias).
-	fn named_type(&mut self, definition: Definition) -> Option<TypeIndex> {
-		Some(match definition {
+	/// What a path ending at `definition` names when no type argument is
+	/// written on it: a generic struct is unapplied, its arguments unknown, as
+	/// `resolve_value_path` reads it. `None` for what is no type, or one whose
+	/// arguments a path cannot leave out (a generic alias).
+	fn prefix_type(&mut self, definition: Definition) -> Option<PrefixType> {
+		Some(PrefixType::Type(match definition {
 			Definition::Item(loc) => match self.declaration_kind(loc) {
 				DeclKind::Struct(index) => {
-					let params = self.structs[usize::from(index)].type_params;
-					let count = self.generic_envs.param_names(params).len();
-					self.types
-						.intern_struct(index, &vec![TypeIndex::INFER; count])
+					let params =
+						self.structs[usize::from(index)].generic_params;
+					let own = self
+						.generic_frames
+						.own_frame(params, GenericFrameOwner::Struct(index));
+					if !self.generic_frames.params(own).is_empty() {
+						return Some(PrefixType::Unapplied(
+							ImplTarget::Struct(index),
+						));
+					}
+					let pkg_frame = self.generic_frames.package_frame(params);
+					let pkg_args =
+						self.generic_frames.identity_args(pkg_frame).to_vec();
+					self.types.intern_struct(index, &pkg_args)
 				}
 				DeclKind::Enum(enum_index) => {
-					self.types.intern(Type::Enum { enum_index })
+					let pkg_frame =
+						self.package_frame(self.decls.package_id(loc));
+					let pkg_args =
+						self.generic_frames.identity_args(pkg_frame).to_vec();
+					self.types.intern_enum(enum_index, &pkg_args)
+				}
+				DeclKind::PackageType(param_index) => {
+					let decl =
+						&self.decls.package_params[usize::from(param_index)];
+					let frame = self.package_frame(decl.package);
+					self.generic_frames.param_types(frame)[decl.index as usize]
 				}
 				DeclKind::TypeAlias(index) => {
 					match self.decls.intrinsics.identity_of(index) {
 						Some(primitive) => primitive,
 						None => {
-							let alias = &self.type_aliases[usize::from(index)];
-							if !self
-								.generic_envs
-								.param_names(alias.type_params)
-								.is_empty()
-							{
+							let alias = self
+								.alias(index)
+								.expect("aliases resolve before bodies");
+							let own = self.generic_frames.own_frame(
+								alias.generic_params,
+								GenericFrameOwner::TypeAlias(index),
+							);
+							if !self.generic_frames.params(own).is_empty() {
 								return None;
 							}
-							alias.target
+							alias.value.expect("a free alias has a value")
 						}
 					}
 				}
 				_ => return None,
 			},
-			Definition::TypeParam { env, index } => {
-				self.generic_envs.param_types(env)[index as usize]
+			Definition::GenericParam { frame, index } => {
+				self.generic_frames.param_types(frame)[index as usize]
 			}
-			Definition::InherentImplTarget(index) => {
-				self.inherent_impls[usize::from(index)]
-					.as_ref()?
-					.target
-					.inner
-			}
-			Definition::TraitImplTarget(index) => {
-				self.trait_impls[usize::from(index)].as_ref()?.target.inner
+			Definition::InherentImplTarget(index) => self.inherent_impls
+				[usize::from(index)]
+			.as_ref()?
+			.target()
+			.inner
+			.in_own_frame(),
+			Definition::TraitImplTarget(index) => self.trait_impls
+				[usize::from(index)]
+			.as_ref()?
+			.target()
+			.inner
+			.in_own_frame(),
+			Definition::Member(MemberKind::AssociatedType(index)) => {
+				if !matches!(
+					self.decls.aliases[usize::from(index)].owner,
+					MemberOwner::InherentImpl(_)
+				) {
+					return None;
+				}
+				let alias = self.alias(index)?;
+				if self.generic_frames.generic_count(alias.generic_params) != 0
+				{
+					return None;
+				}
+				alias.value?
 			}
 			_ => return None,
-		})
+		}))
 	}
 
 	/// The names of members some impl or trait could supply to
-	/// `receiver` in `tier`, each once, in declaration order: a superset of
+	/// `receiver`, each once, in declaration order: a superset of
 	/// what the member lookup finds. For a concrete head, the inherent impls and
 	/// the traits with an impl for it (`trait_candidates`); for an
 	/// abstract type, the traits its bounds and the scope's assumptions
@@ -1393,8 +1654,7 @@ impl Semantics {
 		strings: &StringInterner,
 		assumption_context: AssumptionEnvIdx,
 		receiver: TypeIndex,
-		tier: Tier,
-	) -> Vec<BindingKey> {
+	) -> Vec<SymbolU32> {
 		let mut traits: Vec<TraitIdx> = Vec::new();
 		let mut members: Vec<MemberKind> = Vec::new();
 		let normalized = self
@@ -1403,7 +1663,7 @@ impl Semantics {
 				assumption_context,
 				receiver,
 				NormalizationDepth::Shallow,
-				RewriteFlags::ALL,
+				RewriteMode::TypesAndValues,
 			)
 			.unwrap_or(receiver);
 		for ty in [receiver, normalized] {
@@ -1444,14 +1704,14 @@ impl Semantics {
 				);
 			}
 		}
-		let mut keys = Vec::new();
+		let mut names = Vec::new();
 		for member in members {
-			let key = self.decls.member_key(member);
-			if key.tier == tier && !keys.contains(&key) {
-				keys.push(key);
+			let name = self.decls.member_name(member);
+			if !names.contains(&name) {
+				names.push(name);
 			}
 		}
-		keys
+		names
 	}
 
 	/// How `receiver`, normalized, gives `method` its `self`
@@ -1461,8 +1721,11 @@ impl Semantics {
 		receiver: TypeIndex,
 		method: FunctionIdx,
 	) -> ReceiverFit {
-		let params = self.functions[usize::from(method)].param_types;
-		let declared = match *self.types.resolve(self.types.list(params)[0]) {
+		let first = self.functions[usize::from(method)]
+			.param_types()
+			.get(&self.types, 0)
+			.as_written();
+		let declared = match *self.types.resolve(first) {
 			Type::Pointer { ownership, .. } => Some(ownership),
 			_ => None,
 		};
@@ -1489,28 +1752,53 @@ impl Semantics {
 		}
 	}
 
-	/// Whether the member `found`, selected for `key`, is visible from
-	/// `accessor`: an inherent member by its own visibility, a trait's by
-	/// the trait's.
+	/// Reports member `name`, `selected` from `provider`, when it is not
+	/// visible from `accessor`.
+	pub(super) fn check_member_access(
+		&mut self,
+		strings: &StringInterner,
+		provider: MemberProvider,
+		selected: MemberKind,
+		name: SymbolU32,
+		accessor: Scope,
+		reference: SourceSpan,
+	) {
+		if self.member_accessible(provider, accessor) {
+			return;
+		}
+		let noun = match selected {
+			MemberKind::Function(_) => "associated function",
+			MemberKind::Method(_) => "method",
+			MemberKind::Constant(_) => "associated constant",
+			MemberKind::AssociatedType(_) => "associated type",
+		};
+		let name = strings.resolve(name).expect("names are interned");
+		self.diagnostics.push(
+			Diagnostic::error()
+				.with_code(DiagnosticCode::PrivateItem.code())
+				.with_message(format!("{noun} `{name}` is private"))
+				.with_label(
+					reference
+						.primary_label()
+						.with_message(format!("private {noun}")),
+				),
+		);
+	}
+
+	/// Whether a member from `provider` is visible from `accessor`: an
+	/// inherent member by its own visibility, a trait's by the trait's.
 	pub(super) fn member_accessible(
 		&self,
-		found: ApplicableMember,
-		key: BindingKey,
+		provider: MemberProvider,
 		accessor: Scope,
 	) -> bool {
 		let decls = &self.decls;
-		let (namespace, visibility) = match found {
-			ApplicableMember::Inherent { impl_index, .. } => {
-				let impl_decl = &decls.inherent_impls[usize::from(impl_index)];
-				let member =
-					&impl_decl.members[usize::from(impl_decl.bindings[&key])];
-				(
-					impl_decl.namespace,
-					decls.item(member.kind.loc(decls)).visibility,
-				)
-			}
-			ApplicableMember::TraitImplMember { trait_index, .. }
-			| ApplicableMember::AbstractTraitMember { trait_index, .. } => {
+		let (namespace, visibility) = match provider {
+			MemberProvider::Inherent { impl_index, kind } => (
+				decls.inherent_impls[usize::from(impl_index)].namespace,
+				decls.item(kind.loc(decls)).visibility,
+			),
+			MemberProvider::Trait(trait_index) => {
 				let trait_decl = &decls.traits[usize::from(trait_index)];
 				(
 					decls.scope(trait_decl.loc),
@@ -1543,21 +1831,13 @@ impl Semantics {
 				struct_index,
 				type_args,
 			} => {
-				let signature = &self.structs[usize::from(struct_index)];
-				let declared =
-					self.types.list(signature.field_types)[usize::from(field)];
-				let env = signature.type_params;
+				let declared = self.structs[usize::from(struct_index)]
+					.field_types()
+					.get(&self.types, usize::from(field));
 				let args = self.types.list(type_args).to_vec();
-				Some(self.types.substitute(
-					declared,
-					Substitution {
-						envs: &self.generic_envs,
-						env,
-						args: &args,
-					},
-				))
+				Some(self.instantiate(declared, &args))
 			}
-			Type::Enum { enum_index } => Some(
+			Type::Enum { enum_index, .. } => Some(
 				self.types
 					.list(self.enums[usize::from(enum_index)].field_types)
 					[usize::from(field)],
@@ -1590,22 +1870,21 @@ impl Semantics {
 		&self,
 		assumption_context: AssumptionEnvIdx,
 		receiver: TypeIndex,
-		key: BindingKey,
+		name: SymbolU32,
 	) -> MemberLookup {
 		if !matches!(
 			self.types.resolve(receiver),
-			Type::TypeParam { .. } | Type::TypeProjection { .. }
+			Type::GenericParam { .. } | Type::Alias { .. }
 		) {
 			return MemberLookup::NotFound;
 		}
 		let mut path = receiver;
-		while let Type::TypeProjection {
+		while let Some(Projection {
+			declaration: assoc_type_index,
 			base,
-			assoc_type_index,
-			..
-		} = *self.types.resolve(path)
+		}) = self.types.projection(path)
 		{
-			if self.assoc_types[usize::from(assoc_type_index)].is_none() {
+			if self.aliases[usize::from(assoc_type_index)].is_none() {
 				return MemberLookup::Pending;
 			}
 			path = base;
@@ -1618,7 +1897,7 @@ impl Semantics {
 				receiver,
 				self.solver.state.recursion_budget,
 			),
-			key,
+			name,
 		)
 	}
 
@@ -1627,17 +1906,17 @@ impl Semantics {
 		strings: &StringInterner,
 		assumption_context: AssumptionEnvIdx,
 		receiver: TypeIndex,
-		key: BindingKey,
+		name: SymbolU32,
 	) -> MemberLookup {
 		// Preserve direct declaration lookup, including known provisional
 		// memberships. Equality-based discovery is a fallback when these bounds
 		// do not identify the requested name.
-		match self.declared_bound_member(assumption_context, receiver, key) {
+		match self.declared_bound_member(assumption_context, receiver, name) {
 			MemberLookup::NotFound => {}
 			found => return found,
 		}
 		let (traits, readiness) =
-			match self.assumed_member_traits(assumption_context, key) {
+			match self.assumed_member_traits(assumption_context, name) {
 				Ok(traits) => traits,
 				Err(lookup) => return lookup,
 			};
@@ -1645,7 +1924,7 @@ impl Semantics {
 			strings,
 			assumption_context,
 			receiver,
-			key,
+			name,
 			traits,
 			readiness,
 		)
@@ -1653,10 +1932,11 @@ impl Semantics {
 }
 
 impl<'ast> SemanticsBuilder<'ast> {
-	/// Selects the trait that supplies an associated type named by `key` off
+	/// Selects the trait that supplies a member named by `name` off
 	/// `receiver`, for a written type path. Selection reads declarations only:
 	/// a parameter's bounds, the assumptions in scope, and the traits that have
-	/// an impl for the receiver's type constructor (`ImplDispatch`). With one
+	/// an impl for the receiver's type constructor (`ImplDispatch`) and are
+	/// lexically in scope. With one
 	/// impl per trait per constructor that index names the provider exactly, so
 	/// no impl header is read and nothing is matched. Whether the receiver
 	/// really implements the selected trait is recorded as a membership check.
@@ -1664,35 +1944,23 @@ impl<'ast> SemanticsBuilder<'ast> {
 		&mut self,
 		sema: &mut Semantics,
 		assumption_context: AssumptionEnvIdx,
+		namespace: Scope,
 		receiver: TypeIndex,
-		key: BindingKey,
+		name: SymbolU32,
 		reference: SourceSpan,
 	) -> MemberLookup {
 		match self.declared_bound_member(
 			sema,
 			assumption_context,
 			receiver,
-			key,
+			name,
 			reference,
 		) {
 			MemberLookup::NotFound => {}
 			found => return found,
 		}
-		// Only assumed equalities may rewrite the receiver here, so a concrete
-		// head can come from evidence in scope but never from selecting an impl.
-		let receiver = match sema.normalize(
-			self.strings,
-			assumption_context,
-			receiver,
-			NormalizationDepth::Deep,
-			RewriteFlags::EQUALITIES,
-		) {
-			Ok(receiver) => receiver,
-			Err(error) => return error.into(),
-		};
-		if receiver == TypeIndex::ERROR {
-			return MemberLookup::Error;
-		}
+		// The receiver as written: what it is equal to never selects a member
+		// (`notes/member-selection-and-equalities.md`).
 		let mut traits = Vec::new();
 		let mut readiness = Readiness::Ready;
 		if !sema.types.is_abstract(receiver) {
@@ -1702,11 +1970,13 @@ impl<'ast> SemanticsBuilder<'ast> {
 			if let Some(target) =
 				ImplTarget::from_type(sema.types.resolve(receiver))
 			{
+				let lexical_traits = sema.trait_scopes.get(namespace);
 				for trait_index in sema.trait_candidates(target) {
-					if sema
-						.decls
-						.declared_trait_member(trait_index, key)
-						.is_some()
+					if lexical_traits.contains(&trait_index)
+						&& sema
+							.decls
+							.declared_trait_member(trait_index, name)
+							.is_some()
 					{
 						traits.push(trait_index);
 					}
@@ -1717,13 +1987,12 @@ impl<'ast> SemanticsBuilder<'ast> {
 			// must be shown to apply by assumptions alone. No impl is consulted.
 			let scoped;
 			(scoped, readiness) =
-				match sema.assumed_member_traits(assumption_context, key) {
+				match sema.assumed_member_traits(assumption_context, name) {
 					Ok(traits) => traits,
 					Err(lookup) => return lookup,
 				};
 			for trait_index in scoped {
-				match sema.check_assumed_trait(
-					self.strings,
+				match sema.states_trait(
 					assumption_context,
 					receiver,
 					trait_index,
@@ -1741,7 +2010,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		for trait_index in traits {
 			let declaration = sema
 				.decls
-				.declared_trait_member(trait_index, key)
+				.declared_trait_member(trait_index, name)
 				.expect("candidate traits declare the member");
 			candidates.push(ApplicableMember::AbstractTraitMember {
 				trait_index,
@@ -1772,43 +2041,134 @@ impl<'ast> SemanticsBuilder<'ast> {
 		sema: &mut Semantics,
 		obligations: &mut Vec<TypeObligation>,
 		scope: LexicalScope,
+		current: TypeIndex,
+		segments: &[ast::PathSegment],
+		infer_policy: &mut InferPolicy<'_>,
+	) -> TypeIndex {
+		self.resolve_type_member_path_in(
+			sema,
+			obligations,
+			scope,
+			current,
+			segments,
+			infer_policy,
+			MemberMode::TypeOnly,
+		)
+	}
+
+	/// [`Self::resolve_type_member_path`], with `mode` governing what the last
+	/// segment may resolve to (a type, a type or constant, or a constant only).
+	#[allow(clippy::too_many_arguments)]
+	pub(super) fn resolve_type_member_path_in(
+		&mut self,
+		sema: &mut Semantics,
+		obligations: &mut Vec<TypeObligation>,
+		scope: LexicalScope,
 		mut current: TypeIndex,
 		segments: &[ast::PathSegment],
-		infer_policy: InferPolicy,
+		infer_policy: &mut InferPolicy<'_>,
+		mode: MemberMode,
 	) -> TypeIndex {
 		if current == TypeIndex::ERROR {
 			return current;
 		}
-		for segment in segments {
-			// An inherent function comes first, as in value lookup.
-			if let Some(function) = self.select_inherent_function(
+		for (index, segment) in segments.iter().enumerate() {
+			let segment_mode = if index + 1 == segments.len() {
+				mode
+			} else {
+				MemberMode::TypeOnly
+			};
+			// An enum variant reached through an alias or `Self` (`Alias::A`,
+			// `Self::A`).
+			if let Some((variant, type_args)) =
+				sema.select_enum_variant(scope.file_id, current, segment)
+			{
+				if !segment_mode.allows_const() {
+					let loc = sema.decls.constants[usize::from(variant)].loc;
+					sema.diagnostics.push(
+						super::signatures::report_not_a_type(
+							&sema.decls.namespaces,
+							scope.file_id,
+							self.strings,
+							segment.ident,
+							loc,
+							DeclKind::EnumVariant(variant),
+						),
+					);
+					return TypeIndex::ERROR;
+				}
+				if segment.type_args.is_some() {
+					self.resolve_rejected_type_args(
+						sema,
+						obligations,
+						scope,
+						segment,
+						infer_policy,
+					);
+					sema.diagnostics.push(report_type_args_not_allowed(
+						self.strings,
+						&sema.decls,
+						self.ast(scope.file_id),
+						scope.file_id,
+						segment,
+						TypeArgsNotAllowedOn::Declaration(
+							DeclKind::EnumVariant(variant),
+						),
+					));
+					return TypeIndex::ERROR;
+				}
+				let pkg_args = sema.types.list(type_args).to_vec();
+				current = sema.types.intern_const_ref(variant, &pkg_args);
+				continue;
+			}
+			// An inherent member comes first, as in value lookup.
+			if let Some(member) = self.select_inherent_type_member(
 				sema,
 				obligations,
 				scope,
 				current,
 				segment,
 				infer_policy,
+				segment_mode,
 			) {
-				current = function;
+				if member == TypeIndex::ERROR {
+					if let InferPolicy::Infer(infer) = infer_policy {
+						infer.bind_to_error(&sema.types, current);
+					}
+					return member;
+				}
+				current = member;
 				continue;
 			}
-			let key = BindingKey::ty(segment.ident.inner);
+			let name = segment.ident.inner;
+			let reference = SourceSpan::new(scope.file_id, segment.ident.span);
+			// Selection matches clauses as written, in a body too.
+			let written = sema.assumption_envs.written(scope.generic_frame);
 			let lookup = self.select_associated_type(
 				sema,
-				scope.assumption_env,
+				written,
+				scope.namespace,
 				current,
-				key,
-				SourceSpan::new(scope.file_id, segment.ident.span),
+				name,
+				reference,
 			);
+			let noun = if segment_mode.requires_const() {
+				"associated constant"
+			} else {
+				"associated type"
+			};
 			let Some(member) = sema.type_member_found(
 				self.strings,
 				obligations,
 				scope,
 				current,
 				segment,
-				key,
+				noun,
 				lookup,
 			) else {
+				if let InferPolicy::Infer(infer) = infer_policy {
+					infer.bind_to_error(&sema.types, current);
+				}
 				return TypeIndex::ERROR;
 			};
 			let ApplicableMember::AbstractTraitMember {
@@ -1820,204 +2180,362 @@ impl<'ast> SemanticsBuilder<'ast> {
 					"type-position selection reads trait declarations only"
 				)
 			};
+			sema.resolutions
+				.record(Site::Name(reference), Reference::Member(declaration));
+			let resolved = self.lower_trait_type_member(
+				sema,
+				obligations,
+				scope,
+				current,
+				trait_index,
+				segment,
+				declaration,
+				infer_policy,
+				segment_mode,
+			);
+			if resolved == TypeIndex::ERROR {
+				if let InferPolicy::Infer(infer) = infer_policy {
+					infer.bind_to_error(&sema.types, current);
+				}
+				return TypeIndex::ERROR;
+			}
 			// Selection named the trait without matching an impl; that
 			// the receiver implements it is the declaration check's question.
-			obligations.push(TypeObligation::CheckTraitMembership {
-				frame: scope.generic_env,
+			obligations.push(TypeObligation::TraitMembership {
+				frame: scope.generic_frame,
 				subject: current,
 				required: trait_index,
-				reference: SourceSpan::new(scope.file_id, segment.ident.span),
+				reference,
 			});
-			sema.resolutions.record(
-				Site::Type(SourceSpan::new(scope.file_id, segment.ident.span)),
-				Reference::Member(declaration),
-			);
-			current = match declaration {
-				MemberKind::AssociatedType(assoc_type_index) => {
-					if !segment.type_args.is_empty() {
-						self.report_assoc_type_args(
-							sema,
-							obligations,
-							scope,
-							segment,
-							assoc_type_index,
-							infer_policy,
-						);
-						return TypeIndex::ERROR;
-					}
-					sema.project_assoc_type(
-						current,
-						TypeProjectionTarget {
-							trait_index,
-							assoc_type_index,
-						},
-					)
-				}
-				// `<current as Trait>::f`: the declaration over
-				// `current`, whatever impl `current` has.
-				MemberKind::Function(function)
-				| MemberKind::Method(function) => {
-					let own_args = self.member_function_type_args(
-						sema,
-						obligations,
-						scope,
-						function,
-						&[current],
-						segment,
-						infer_policy,
-					);
-					let mut type_args = vec![current];
-					type_args.extend_from_slice(&own_args);
-					sema.types.intern_function(function, &type_args)
-				}
-				MemberKind::Constant(_) => {
-					unreachable!("a constant is a value member")
-				}
-			};
+			current = resolved;
 		}
 		current
 	}
 
-	/// The constant `segment` names off `receiver` in a type (`T::SIZE`,
-	/// `Self::SIZE`, `A::SIZE`), with its arguments: an inherent one with its
-	/// impl's, or a trait's declaration with the receiver as `Self`, as
-	/// `T::Item` is a projection, whose value is the impl's once `Self` is
-	/// known. Whether the receiver implements the trait is recorded as a
-	/// membership check. `None` once a failure is reported.
-	pub(super) fn select_type_constant(
+	/// Lowers a selected trait member (`declaration` of `trait_index` on
+	/// `receiver`) according to `mode`, reporting kind mismatches and
+	/// disallowed generic arguments.
+	#[allow(clippy::too_many_arguments)]
+	pub(super) fn lower_trait_type_member(
 		&mut self,
 		sema: &mut Semantics,
 		obligations: &mut Vec<TypeObligation>,
 		scope: LexicalScope,
 		receiver: TypeIndex,
+		trait_index: TraitIdx,
 		segment: &ast::PathSegment,
-	) -> Option<(ConstIdx, Vec<TypeIndex>)> {
-		if receiver == TypeIndex::ERROR {
-			return None;
-		}
-		let key = BindingKey::value(segment.ident.inner);
-		if let Some((kind, impl_args)) = self.select_inherent_member(
-			sema,
-			obligations,
-			scope,
-			receiver,
-			segment,
-			key,
-		) {
-			let MemberKind::Constant(constant) = kind else {
-				unreachable!("a value-tier inherent member here is a constant")
-			};
-			return Some((constant, impl_args));
-		}
+		declaration: MemberKind,
+		infer_policy: &mut InferPolicy<'_>,
+		mode: MemberMode,
+	) -> TypeIndex {
 		let reference = SourceSpan::new(scope.file_id, segment.ident.span);
-		let lookup = self.select_associated_type(
-			sema,
-			scope.assumption_env,
-			receiver,
-			key,
-			reference,
-		);
-		let ApplicableMember::AbstractTraitMember {
-			trait_index,
-			declaration,
-		} = sema.type_member_found(
-			self.strings,
-			obligations,
-			scope,
-			receiver,
-			segment,
-			key,
-			lookup,
-		)?
-		else {
-			unreachable!(
-				"type-position selection reads trait declarations only"
-			)
-		};
-		let MemberKind::Constant(constant) = declaration else {
-			sema.report_length_not_constant(
-				self.strings,
-				"function",
-				segment.ident.inner,
-				reference,
-			);
-			return None;
-		};
-		obligations.push(TypeObligation::CheckTraitMembership {
-			frame: scope.generic_env,
-			subject: receiver,
-			required: trait_index,
-			reference,
-		});
-		sema.resolutions
-			.record(Site::Value(reference), Reference::Member(declaration));
-		Some((constant, vec![receiver]))
+		match (declaration, mode) {
+			(
+				MemberKind::Constant(constant),
+				MemberMode::TypeOrConst | MemberMode::ConstOnly,
+			) => {
+				if segment.type_args.is_some() {
+					self.resolve_rejected_type_args(
+						sema,
+						obligations,
+						scope,
+						segment,
+						infer_policy,
+					);
+					sema.diagnostics.push(report_type_args_not_allowed(
+						self.strings,
+						&sema.decls,
+						self.ast(scope.file_id),
+						scope.file_id,
+						segment,
+						TypeArgsNotAllowedOn::Declaration(DeclKind::Const(
+							constant,
+						)),
+					));
+					return TypeIndex::ERROR;
+				}
+				sema.types.intern_const_ref(constant, &[receiver])
+			}
+			(MemberKind::Constant(_), MemberMode::TypeOnly) => {
+				sema.diagnostics.push(report_member_not_a_type(
+					&sema.decls,
+					scope.file_id,
+					self.strings,
+					segment.ident,
+					declaration,
+				));
+				TypeIndex::ERROR
+			}
+			(MemberKind::AssociatedType(_), MemberMode::ConstOnly) => {
+				sema.report_length_not_constant(
+					self.strings,
+					"associated type",
+					segment.ident.inner,
+					reference,
+				);
+				TypeIndex::ERROR
+			}
+			(
+				MemberKind::Function(_) | MemberKind::Method(_),
+				MemberMode::ConstOnly,
+			) => {
+				sema.report_length_not_constant(
+					self.strings,
+					"function",
+					segment.ident.inner,
+					reference,
+				);
+				TypeIndex::ERROR
+			}
+			(MemberKind::AssociatedType(assoc_type_index), _) => {
+				if segment.type_args.is_some() {
+					self.resolve_rejected_type_args(
+						sema,
+						obligations,
+						scope,
+						segment,
+						infer_policy,
+					);
+					sema.diagnostics.push(report_type_args_not_allowed(
+						self.strings,
+						&sema.decls,
+						self.ast(scope.file_id),
+						scope.file_id,
+						segment,
+						TypeArgsNotAllowedOn::Declaration(DeclKind::AssocType(
+							assoc_type_index,
+						)),
+					));
+					return TypeIndex::ERROR;
+				}
+				sema.project_assoc_type(
+					receiver,
+					TypeProjectionTarget {
+						trait_index,
+						assoc_type_index,
+					},
+				)
+			}
+			// `<receiver as Trait>::f`: the declaration over `receiver`,
+			// whatever impl `receiver` has.
+			(
+				MemberKind::Function(function) | MemberKind::Method(function),
+				_,
+			) => {
+				let mut type_args = self.member_function_type_args(
+					sema,
+					obligations,
+					scope,
+					function,
+					&[receiver],
+					segment,
+					infer_policy,
+				);
+				type_args.insert(0, receiver);
+				sema.types.intern_function(function, &type_args)
+			}
+		}
 	}
 
-	/// The inherent function `segment` names off a concrete `receiver`, as
-	/// its function type with the impl's arguments. `None` leaves the name to
-	/// the trait members.
-	fn select_inherent_function(
+	/// The inherent member `segment` names off a concrete `receiver`: a
+	/// function, as its type with the impl's arguments and its own, an alias,
+	/// as its value with the impl's arguments substituted, or a constant,
+	/// according to `mode`. `None` leaves the name to the trait members;
+	/// `ERROR` once a failure is reported.
+	#[allow(clippy::too_many_arguments)]
+	fn select_inherent_type_member(
 		&mut self,
 		sema: &mut Semantics,
 		obligations: &mut Vec<TypeObligation>,
 		scope: LexicalScope,
 		receiver: TypeIndex,
 		segment: &ast::PathSegment,
-		infer_policy: InferPolicy,
+		infer_policy: &mut InferPolicy<'_>,
+		mode: MemberMode,
 	) -> Option<TypeIndex> {
-		let (kind, mut type_args) = self.select_inherent_member(
+		let (kind, mut type_args) = match self.select_inherent_member(
 			sema,
 			obligations,
 			scope,
 			receiver,
 			segment,
-			BindingKey::ty(segment.ident.inner),
-		)?;
-		let (MemberKind::Function(function) | MemberKind::Method(function)) =
-			kind
-		else {
-			unreachable!("a type-tier inherent member is a function")
+		) {
+			InherentMemberSelection::Found(kind, args) => (kind, args),
+			InherentMemberSelection::Cycle => return Some(TypeIndex::ERROR),
+			InherentMemberSelection::NotFound => return None,
 		};
-		let own_args = self.member_function_type_args(
-			sema,
-			obligations,
-			scope,
-			function,
-			&type_args,
-			segment,
-			infer_policy,
-		);
-		type_args.extend_from_slice(&own_args);
-		Some(sema.types.intern_function(function, &type_args))
+		let reference = SourceSpan::new(scope.file_id, segment.ident.span);
+		Some(match (kind, mode) {
+			(
+				MemberKind::Constant(constant),
+				MemberMode::TypeOrConst | MemberMode::ConstOnly,
+			) => {
+				if segment.type_args.is_some() {
+					self.resolve_rejected_type_args(
+						sema,
+						obligations,
+						scope,
+						segment,
+						infer_policy,
+					);
+					sema.diagnostics.push(report_type_args_not_allowed(
+						self.strings,
+						&sema.decls,
+						self.ast(scope.file_id),
+						scope.file_id,
+						segment,
+						TypeArgsNotAllowedOn::Declaration(DeclKind::Const(
+							constant,
+						)),
+					));
+					return Some(TypeIndex::ERROR);
+				}
+				sema.types.intern_const_ref(constant, &type_args)
+			}
+			(MemberKind::Constant(_), MemberMode::TypeOnly) => {
+				sema.diagnostics.push(report_member_not_a_type(
+					&sema.decls,
+					scope.file_id,
+					self.strings,
+					segment.ident,
+					kind,
+				));
+				TypeIndex::ERROR
+			}
+			(MemberKind::AssociatedType(_), MemberMode::ConstOnly) => {
+				sema.report_length_not_constant(
+					self.strings,
+					"associated type",
+					segment.ident.inner,
+					reference,
+				);
+				TypeIndex::ERROR
+			}
+			(
+				MemberKind::Function(_) | MemberKind::Method(_),
+				MemberMode::ConstOnly,
+			) => {
+				sema.report_length_not_constant(
+					self.strings,
+					"function",
+					segment.ident.inner,
+					reference,
+				);
+				TypeIndex::ERROR
+			}
+			(
+				MemberKind::Function(function) | MemberKind::Method(function),
+				_,
+			) => {
+				let own_args = self.member_function_type_args(
+					sema,
+					obligations,
+					scope,
+					function,
+					&type_args,
+					segment,
+					infer_policy,
+				);
+				type_args.extend_from_slice(&own_args);
+				sema.types.intern_function(function, &type_args)
+			}
+			(MemberKind::AssociatedType(alias), _) => self
+				.expand_inherent_alias(
+					sema,
+					obligations,
+					scope,
+					alias,
+					&type_args,
+					segment,
+					infer_policy,
+				),
+		})
 	}
 
-	/// The inherent member `key` names off a concrete `receiver`, a function
-	/// for a type tier key and a constant for a value one, with the arguments
-	/// of the impl whose target matches the receiver; its bounds on them are
-	/// recorded as checks. `None` leaves the name to the trait members.
-	pub(super) fn select_inherent_member(
+	/// An inherent alias's value, `impl_args` substituted for its impl's
+	/// parameters: expanded where it is named, as a free alias is.
+	#[allow(clippy::too_many_arguments)]
+	fn expand_inherent_alias(
+		&mut self,
+		sema: &mut Semantics,
+		obligations: &mut Vec<TypeObligation>,
+		scope: LexicalScope,
+		alias: AliasIdx,
+		impl_args: &[TypeIndex],
+		segment: &ast::PathSegment,
+		infer_policy: &mut InferPolicy<'_>,
+	) -> TypeIndex {
+		if segment.type_args.is_some() {
+			self.resolve_rejected_type_args(
+				sema,
+				obligations,
+				scope,
+				segment,
+				infer_policy,
+			);
+			sema.diagnostics.push(report_type_args_not_allowed(
+				self.strings,
+				&sema.decls,
+				self.ast(scope.file_id),
+				scope.file_id,
+				segment,
+				TypeArgsNotAllowedOn::Declaration(DeclKind::AssocType(alias)),
+			));
+			return TypeIndex::ERROR;
+		}
+		let query = SignatureQuery::Alias(alias);
+		let reference = SourceSpan::new(scope.file_id, segment.ident.span);
+		match self.ensure_signature(
+			sema,
+			QueryInfo {
+				query,
+				requested_at: Some(reference),
+			},
+		) {
+			SignatureStatus::Cycle => {
+				let diagnostic =
+					self.report_cyclic_type_alias(sema, query, reference);
+				sema.diagnostics.push(diagnostic);
+				TypeIndex::ERROR
+			}
+			SignatureStatus::CycleReported => TypeIndex::ERROR,
+			SignatureStatus::Available(_) => {
+				let signature = sema
+					.alias(alias)
+					.expect("a finished query filled its alias");
+				let value =
+					signature.value.expect("an inherent alias has a value");
+				sema.types.substitute(
+					value,
+					Substitution {
+						frames: &sema.generic_frames,
+						frame: signature.generic_params,
+						args: impl_args,
+					},
+				)
+			}
+		}
+	}
+
+	/// The inherent member `segment` names off a concrete `receiver`, with the
+	/// arguments of the impl whose target matches the receiver; its bounds on
+	/// them are recorded as checks. `NotFound` leaves the name to the trait
+	/// members; `Cycle` reports the cycle and stops selection.
+	fn select_inherent_member(
 		&mut self,
 		sema: &mut Semantics,
 		obligations: &mut Vec<TypeObligation>,
 		scope: LexicalScope,
 		receiver: TypeIndex,
 		segment: &ast::PathSegment,
-		key: BindingKey,
-	) -> Option<(MemberKind, Vec<TypeIndex>)> {
+	) -> InherentMemberSelection {
+		let name = segment.ident.inner;
 		let reference = SourceSpan::new(scope.file_id, segment.ident.span);
-		// Only assumed equalities may rewrite the receiver here, as for an
-		// associated type; a failure is the trait selection's to report.
-		let receiver = sema
-			.normalize(
-				self.strings,
-				scope.assumption_env,
-				receiver,
-				NormalizationDepth::Deep,
-				RewriteFlags::EQUALITIES,
-			)
-			.ok()?;
-		let target = ImplTarget::from_type(sema.types.resolve(receiver))?;
+		// The receiver as written, as for an associated type.
+		let Some(target) = ImplTarget::from_type(sema.types.resolve(receiver))
+		else {
+			return InherentMemberSelection::NotFound;
+		};
 		let wanted: Vec<_> = sema
 			.impl_dispatch
 			.inherent_candidates(target)
@@ -2025,36 +2543,40 @@ impl<'ast> SemanticsBuilder<'ast> {
 			.filter_map(|&impl_index| {
 				let impl_decl =
 					&sema.decls.inherent_impls[usize::from(impl_index)];
-				let &member_index = impl_decl.bindings.get(&key)?;
+				let &member_index = impl_decl.bindings.get(&name)?;
 				let kind = impl_decl.members[usize::from(member_index)].kind;
-				let wanted = match key.tier {
-					Tier::Type => matches!(
-						kind,
-						MemberKind::Function(_) | MemberKind::Method(_)
-					),
-					Tier::Value => matches!(kind, MemberKind::Constant(_)),
-				};
-				wanted.then_some((impl_index, kind))
+				Some((impl_index, kind))
 			})
 			.collect();
 		for (impl_index, kind) in wanted {
-			let _ = self.ensure_signature(
+			let query = SignatureQuery::InherentImpl(impl_index);
+			match self.ensure_signature(
 				sema,
 				QueryInfo {
-					query: SignatureQuery::InherentImpl(impl_index),
+					query,
 					requested_at: Some(reference),
 				},
-			);
+			) {
+				SignatureStatus::Cycle => {
+					let diagnostic =
+						self.report_cyclic_type_alias(sema, query, reference);
+					sema.diagnostics.push(diagnostic);
+					return InherentMemberSelection::Cycle;
+				}
+				SignatureStatus::CycleReported => {
+					return InherentMemberSelection::Cycle;
+				}
+				SignatureStatus::Available(_) => {}
+			}
 			let Some(header) = &sema.inherent_impls[usize::from(impl_index)]
 			else {
 				continue;
 			};
-			let env = header.type_params;
+			let frame = header.generic_params;
 			let Some(impl_args) = sema.types.match_impl_target(
-				header.target.inner,
+				header.target().inner,
 				receiver,
-				&sema.generic_envs,
-				env,
+				&sema.generic_frames,
 			) else {
 				continue;
 			};
@@ -2063,18 +2585,24 @@ impl<'ast> SemanticsBuilder<'ast> {
 				.push(impl_args.iter().map(|&ty| (ty, segment.ident.span)));
 			sema.record_bounds_check(
 				obligations,
-				scope.generic_env,
-				BoundRequirements::Frame { env, args },
+				scope.generic_frame,
+				BoundRequirements::Frame { frame, args },
 				reference,
-				GenericEnvOwner::InherentImpl(impl_index),
+				GenericFrameOwner::InherentImpl(impl_index),
 			);
-			sema.resolutions.record(
-				Site::new(key.tier, reference),
-				Reference::Member(kind),
+			sema.resolutions
+				.record(Site::Name(reference), Reference::Member(kind));
+			sema.check_member_access(
+				self.strings,
+				MemberProvider::Inherent { impl_index, kind },
+				kind,
+				name,
+				scope.namespace,
+				reference,
 			);
-			return Some((kind, impl_args.into_vec()));
+			return InherentMemberSelection::Found(kind, impl_args);
 		}
-		None
+		InherentMemberSelection::NotFound
 	}
 
 	/// `Semantics::declared_bound_member`, after forcing the associated
@@ -2085,7 +2613,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		sema: &mut Semantics,
 		assumption_context: AssumptionEnvIdx,
 		receiver: TypeIndex,
-		key: BindingKey,
+		name: SymbolU32,
 		reference: SourceSpan,
 	) -> MemberLookup {
 		if self
@@ -2094,7 +2622,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		{
 			return MemberLookup::Error;
 		}
-		sema.declared_bound_member(assumption_context, receiver, key)
+		sema.declared_bound_member(assumption_context, receiver, name)
 	}
 
 	/// Forces a trait declaration's bounds, never an impl provider's value.
@@ -2103,10 +2631,10 @@ impl<'ast> SemanticsBuilder<'ast> {
 	pub(super) fn ensure_assoc_type_bounds(
 		&mut self,
 		sema: &mut Semantics,
-		assoc_type_index: AssocTypeIdx,
+		assoc_type_index: AliasIdx,
 		requested_at: SourceSpan,
 	) -> Result<(), ()> {
-		let query = SignatureQuery::AssocType(assoc_type_index);
+		let query = SignatureQuery::Alias(assoc_type_index);
 		assert!(
 			matches!(
 				self.ast_entry(query).node,
@@ -2121,9 +2649,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				requested_at: Some(requested_at),
 			},
 		) {
-			SignatureStatus::Available(SignatureLocation::AssocType(..)) => {
-				Ok(())
-			}
+			SignatureStatus::Available(SignatureLocation::Alias(..)) => Ok(()),
 			SignatureStatus::Available(_) => unreachable!(
 				"a trait associated-type declaration has its own signature query"
 			),
@@ -2174,10 +2700,12 @@ mod tests {
 				.filter(|diagnostic| diagnostic.severity >= Severity::Error)
 				.collect();
 			assert!(errors.is_empty(), "{errors:?}");
-			let file = sema
-				.decls
-				.namespaces
-				.file_id(Scope::Package(sema.decls.root_package).into());
+			let file = sema.decls.namespaces.file_id(
+				sema.decls
+					.namespaces
+					.package_scope(sema.decls.root_package)
+					.into(),
+			);
 			Self {
 				source,
 				file,
@@ -2239,7 +2767,7 @@ mod tests {
 				.iter()
 				.enumerate()
 				.filter(|&(_, &at)| at == span)
-				.map(|(index, _)| ast::ExprId(index as u32))
+				.map(|(index, _)| ast::ExprId::new(index as u32))
 				.next_back()
 				.unwrap_or_else(|| {
 					panic!("no expression `{}`", &written[..dot])
@@ -2266,10 +2794,10 @@ mod tests {
 		    pub func double(self: Self) -> u32 { self.v + self.v }
 		    pub func make() -> Inner { Inner(0) }
 		}
-		impl Show for Inner {
+		impl Inner: Show {
 		    func show(self: Self) -> u32 { self.v }
 		}
-		impl Peek for Inner {
+		impl Inner: Peek {
 		    func peek(self: heap::&Self) -> u32 { self.v }
 		}
 		struct Outer(inner: Inner, n: u32);
@@ -2304,7 +2832,7 @@ mod tests {
 			.collect();
 		let mut checked = 0;
 		for (object, member) in accesses {
-			let site = Site::Value(SourceSpan::new(case.file, member.span));
+			let site = Site::Name(SourceSpan::new(case.file, member.span));
 			let Some(reference) = case.sema.resolutions.get(site) else {
 				continue;
 			};
@@ -2399,7 +2927,7 @@ mod tests {
 		    pub func new() -> Self { Self(0) }
 		    pub func get(self: Self) -> u32 { Self::ZERO }
 		}
-		impl Show for P {
+		impl P: Show {
 		    func show(self: Self) -> u32 { P::get(self) }
 		    func make() -> Self { P::new() }
 		}
@@ -2463,9 +2991,8 @@ mod tests {
 			.collect();
 		let mut checked = 0;
 		for (prefix, member) in paths {
-			let at =
-				|tier| Site::new(tier, SourceSpan::new(case.file, prefix.span));
-			let site = Site::Value(SourceSpan::new(case.file, member.span));
+			let at = Site::Name(SourceSpan::new(case.file, prefix.span));
+			let site = Site::Name(SourceSpan::new(case.file, member.span));
 			let Some(Reference::Member(kind)) = case.sema.resolutions.get(site)
 			else {
 				continue;
@@ -2473,8 +3000,7 @@ mod tests {
 			let prefix_reference = case
 				.sema
 				.resolutions
-				.get(at(Tier::Type))
-				.or_else(|| case.sema.resolutions.get(at(Tier::Value)))
+				.get(at)
 				.expect("a member's prefix is resolved");
 			let offered = case.offered_after_type(
 				prefix.span.start,
@@ -2500,7 +3026,7 @@ mod tests {
 		let names = |case: &mut Case<'_>, written: &str| {
 			let offset =
 				TextOffset::from(case.source.find(written).unwrap() as u32);
-			let site = Site::Type(SourceSpan::new(
+			let site = Site::Name(SourceSpan::new(
 				case.file,
 				TextSpan::new(
 					offset,
@@ -2522,6 +3048,7 @@ mod tests {
 		);
 		assert_eq!(names(&mut case, "T::show"), ["show", "make"]);
 		assert_eq!(names(&mut case, "W::wrap"), ["wrap"]);
-		assert_eq!(names(&mut case, "Kind::of"), ["of"]);
+		// An enum is `PartialEq` by the compiler's rule.
+		assert_eq!(names(&mut case, "Kind::of"), ["of", "eq", "ne"]);
 	}
 }

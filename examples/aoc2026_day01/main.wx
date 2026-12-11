@@ -1,0 +1,207 @@
+// Advent of Code 2026, Day 1: Dusty Shed.
+//
+// Exports `solve(data)`: parses unsigned container IDs from `data`, finds the
+// three most frequent IDs, and returns their product.
+use package("alloc") as alloc;
+
+import "host" as host {
+    memory input: u32;
+}
+
+#[memory_limits{ min_pages: 1 }]
+memory scratch: u32;
+
+type Bump = alloc::BumpAllocator<scratch>;
+
+// SplitMix64 finalizer, folded to a 32-bit slot hash.
+func hash_u64(mut x: u64) -> u32 {
+    x = (x ^ (x >> 30)) * 0xbf58_476d_1ce4_e5b9;
+    x = (x ^ (x >> 27)) * 0x94d0_49bb_1331_11eb;
+    x ^= x >> 31;
+    x.wrap_u32()
+}
+
+// Iterator over unsigned decimal integers in an ASCII byte slice.
+struct Numbers(data: host::input::&[u8], pos: u32);
+
+impl Numbers {
+    func new(data: host::input::&[u8]) -> Self {
+        Self{ data, pos: 0 }
+    }
+}
+
+impl Numbers: Iterator {
+    type Item = u64;
+
+    func next(self: Self) -> (Self, Option<u64>) {
+        local data = self.data;
+        local mut pos = self.pos;
+
+        loop {
+            if (pos == data.len() || data[pos].is_ascii_digit()) { break };
+            pos += 1;
+        }
+        if (pos == data.len()) { return (Self{ data, pos }, None()) };
+
+        local mut value: u64 = 0;
+        loop {
+            if (pos == data.len() || !data[pos].is_ascii_digit()) { break };
+            local digit = (data[pos] - '0').extend_u64();
+            value = value * 10 + digit;
+            pos += 1;
+        }
+        (Self{ data, pos }, Some(value))
+    }
+}
+
+// A hash-table slot. `count == 0` marks an empty slot; every live ID has
+// `count >= 1`.
+struct Entry(id: u64, mut count: u32);
+
+impl Entry {
+    const EMPTY: Self = Self{ id: 0, count: 0 };
+}
+
+// Open-addressing frequency table backed by a bump allocator.
+struct FreqTable(
+    mut slots: scratch::*[Entry],
+    mut len: u32,
+    alloc: scratch::*Bump,
+);
+
+impl FreqTable {
+    const INITIAL_CAP: u32 = 16;
+
+    func new_in(alloc: scratch::*Bump) -> scratch::*Self {
+        local slots = Self::alloc_slots(alloc, Self::INITIAL_CAP);
+        alloc.allocate_value(Self{ slots, len: 0, alloc })
+    }
+
+    func alloc_slots(alloc: scratch::*Bump, cap: u32) -> scratch::*[Entry] {
+        local slots = alloc.allocate_slice_uninit::<T = Entry>(cap);
+        loop (i: u32 = 0) {
+            if (i == cap) { break slots };
+            slots[i] = Entry::EMPTY;
+            continue i + 1;
+        }
+    }
+
+    // Inserts `id` with frequency `delta`, returning `True` if a new slot was
+    // claimed. `slots.len()` must be a power of two with at least one empty
+    // slot.
+    func insert_into(slots: scratch::*[Entry], id: u64, delta: u32) -> Bool {
+        local mask = slots.len() - 1;
+        loop (at = hash_u64(id) & mask) {
+            if (slots[at].count == 0) {
+                slots[at] = Entry{ id, count: delta };
+                break True;
+            }
+            if (slots[at].id == id) {
+                slots[at].count += delta;
+                break False;
+            }
+            continue (at + 1) & mask;
+        }
+    }
+
+    func grow(self: scratch::*Self) {
+        local old_slots = self.slots;
+        local new_slots = Self::alloc_slots(self.alloc, old_slots.len() * 2);
+        loop (i: u32 = 0) {
+            if (i == old_slots.len()) { break };
+            local entry = old_slots[i];
+            if (entry.count > 0) {
+                _ = Self::insert_into(new_slots, entry.id, entry.count);
+            }
+            continue i + 1;
+        }
+        self.slots = new_slots;
+    }
+
+    func increment(self: scratch::*Self, id: u64) {
+        if ((self.len + 1) * 2 > self.slots.len()) { self.grow() };
+        if (Self::insert_into(self.slots, id, 1)) {
+            self.len += 1;
+        }
+    }
+
+    func entries(self: scratch::*Self) -> scratch::&[Entry] {
+        self.slots
+    }
+}
+
+// Product of the three IDs with the highest counts.
+func most_common_product(entries: scratch::&[Entry]) -> u64 {
+    local mut first = Entry::EMPTY;
+    local mut second = Entry::EMPTY;
+    local mut third = Entry::EMPTY;
+
+    loop (i: u32 = 0) {
+        if (i == entries.len()) { break };
+        local entry = entries[i];
+        if (entry.count > first.count) {
+            third = second;
+            second = first;
+            first = entry;
+        } else if (entry.count > second.count) {
+            third = second;
+            second = entry;
+        } else if (entry.count > third.count) {
+            third = entry;
+        }
+        continue i + 1;
+    }
+
+    first.id * second.id * third.id
+}
+
+const MAX_COUNT: u32 = 0xFFFF_FFFF;
+
+// Product of the three IDs with the lowest non-zero counts.
+func least_common_product(entries: scratch::&[Entry]) -> u64 {
+    local mut first = Entry{ id: 0, count: MAX_COUNT };
+    local mut second = Entry{ id: 0, count: MAX_COUNT };
+    local mut third = Entry{ id: 0, count: MAX_COUNT };
+
+    loop (i: u32 = 0) {
+        if (i == entries.len()) { break };
+        local entry = entries[i];
+        if (entry.count == 0) { continue i + 1 };
+        if (entry.count < first.count) {
+            third = second;
+            second = first;
+            first = entry;
+        } else if (entry.count < second.count) {
+            third = second;
+            second = entry;
+        } else if (entry.count < third.count) {
+            third = entry;
+        }
+        continue i + 1;
+    }
+
+    first.id * second.id * third.id
+}
+
+pub func solve(data: host::input::&[u8]) -> (u64, u64) {
+    local arena = Bump::bootstrap(scratch);
+    local saved = arena.mark();
+    local table = FreqTable::new_in(arena);
+
+    loop (it = Numbers::new(data)) {
+        local (it, next) = it.next();
+        if (next.is_none()) { break };
+        table.increment(next.unwrap());
+        continue it;
+    }
+
+    local entries = table.entries();
+    local answer =
+        (most_common_product(entries), least_common_product(entries));
+    arena.release(saved);
+    answer
+}
+
+export {
+    solve,
+}

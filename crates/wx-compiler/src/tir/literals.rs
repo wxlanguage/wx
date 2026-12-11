@@ -1,15 +1,15 @@
 use std::borrow::Cow;
-use std::fmt;
+use std::fmt::Write as _;
 
-use codespan_reporting::diagnostic::Diagnostic;
+use codespan_reporting::diagnostic::{Diagnostic, Label};
 
-use super::bounds::{AssumptionEnvIdx, BindingRef, Readiness};
-use super::decls::{ConstIdx, TypesetIdx};
-use super::eval::ResolvedConstant;
+use super::clauses::{AssumptionEnvIdx, BindingRef, Readiness};
+use super::decls::{ConstIdx, MemberOwner, TypesetIdx};
+use super::eval::{EvaluatedConst, ResolvedConstant};
 use super::numbers::{DecimalFloat, FloatRangeError};
 use super::signatures::Semantics;
-use super::solver::{NormalizationDepth, RewriteFlags, SolverError};
-use super::types::{GenericEnvOwner, Substitution, Type, TypeIndex};
+use super::solver::{NormalizationDepth, RewriteMode, SolverError};
+use super::types::{GenericFrameOwner, Substitution, Type, TypeIndex};
 use crate::ast::{Spanned, StringInterner, UnaryOp};
 use crate::{
 	diagnostics::{DiagnosticCode, SourceSpan, TextOffset, TextSpan},
@@ -183,12 +183,78 @@ mod tests {
 			assert_eq!(error.span, TextSpan::from(0..source.len() as u32));
 		}
 	}
+	#[test]
+	fn character_literals_decode_supported_escapes() {
+		for (source, expected) in [
+			("'λ'", 'λ'),
+			(r"'\n'", '\n'),
+			(r"'\r'", '\r'),
+			(r"'\t'", '\t'),
+			(r"'\\'", '\\'),
+			(r"'\''", '\''),
+			(r#"'\"'"#, '"'),
+			(r"'\0'", '\0'),
+			(r"'\x00'", '\0'),
+			(r"'\x7f'", '\x7f'),
+			(r"'\xFF'", 'ÿ'),
+		] {
+			assert_eq!(parse_char_literal(source), Ok(expected), "{source}");
+		}
+	}
+
+	#[test]
+	fn unknown_character_escapes_have_utf8_byte_ranges() {
+		for (source, ch, end) in
+			[(r"'\q'", 'q', 3), (r"'\💥'", '💥', 6), (r"'\λ'", 'λ', 4)]
+		{
+			assert_eq!(
+				parse_char_literal(source),
+				Err(CharLiteralError::UnknownEscape {
+					ch,
+					span: TextSpan::from(2..end),
+				}),
+			);
+		}
+	}
+
+	#[test]
+	fn malformed_character_literals_keep_their_existing_errors() {
+		assert_eq!(parse_char_literal("''"), Err(CharLiteralError::Empty));
+		for source in ["'ab'", r"'\x'", r"'\x0'", r"'\xGG'"] {
+			assert_eq!(
+				parse_char_literal(source),
+				Err(CharLiteralError::TooLong),
+				"{source}",
+			);
+		}
+	}
 }
 
 #[cfg_attr(test, derive(Debug, PartialEq))]
 pub enum CharLiteralError {
 	Empty,
 	TooLong,
+	UnknownEscape { ch: char, span: TextSpan },
+}
+
+impl CharLiteralError {
+	pub(super) fn diagnostic(self, literal: SourceSpan) -> Diagnostic<FileId> {
+		let message = match self {
+			Self::Empty => "empty character literal",
+			Self::TooLong => "character literal may only contain one codepoint",
+			Self::UnknownEscape { ch, span } => {
+				return StringLiteralError {
+					kind: StringLiteralErrorKind::UnknownEscape(ch),
+					span,
+				}
+				.diagnostic(literal);
+			}
+		};
+		Diagnostic::error()
+			.with_code(DiagnosticCode::InvalidCharacterLiteral.code())
+			.with_message(message)
+			.with_label(literal.primary_label())
+	}
 }
 
 pub fn parse_char_literal(s: &str) -> Result<char, CharLiteralError> {
@@ -208,6 +274,7 @@ pub fn parse_char_literal(s: &str) -> Result<char, CharLiteralError> {
 			Some('t') => '\t',
 			Some('\\') => '\\',
 			Some('\'') => '\'',
+			Some('"') => '"',
 			Some('0') => '\0',
 			Some('x') => {
 				let hi = chars.next().and_then(|c| c.to_digit(16));
@@ -220,7 +287,18 @@ pub fn parse_char_literal(s: &str) -> Result<char, CharLiteralError> {
 					_ => return Err(CharLiteralError::TooLong),
 				}
 			}
-			Some(c) => c,
+			Some(ch) => {
+				let content_offset = usize::from(s.len() != content.len());
+				let offset = content_offset + content.len()
+					- chars.as_str().len()
+					- ch.len_utf8();
+				return Err(CharLiteralError::UnknownEscape {
+					ch,
+					span: TextSpan::from(
+						offset as u32..(offset + ch.len_utf8()) as u32,
+					),
+				});
+			}
 		},
 		Some('\r') if chars.as_str() == "\n" => chars.next().unwrap(),
 		Some(c) => c,
@@ -331,18 +409,114 @@ impl Float {
 	}
 }
 
-/// A concrete type a target may be: the target itself, or, for an abstract
-/// target, a member of a typeset it is bounded by, as written. An untyped
-/// value given the target must be representable as every one.
+/// A member of a typeset, `ty` spanned where the typeset lists it.
 #[derive(Clone, Copy)]
-pub(super) enum ConcreteType {
-	Target(TypeIndex),
-	Member(TypesetIdx, Spanned<TypeIndex>),
+pub(super) struct TypesetMember {
+	pub(super) typeset: TypesetIdx,
+	pub(super) ty: Spanned<TypeIndex>,
 }
 
-/// Why a concrete type does not hold an integer.
+/// The concrete types a type may be. An untyped value given the type must be
+/// representable as every one.
+pub(super) enum ConcreteTypes {
+	/// The type itself, a concrete one.
+	Target(TypeIndex),
+	/// An abstract type no typeset bounds: the types implementing its bounds,
+	/// which are open, so none is known.
+	Open,
+	/// The members every typeset bounding an abstract type shares, as the
+	/// first of them lists them. None when they share none, and then no type
+	/// satisfies its bounds: what holds for each of its types holds for it.
+	Closed(Vec<TypesetMember>),
+}
+
+impl ConcreteTypes {
+	/// Whether every one of the types satisfies `f`; not when they are open.
+	pub(super) fn all(&self, mut f: impl FnMut(TypeIndex) -> bool) -> bool {
+		match self {
+			ConcreteTypes::Target(ty) => f(*ty),
+			ConcreteTypes::Open => false,
+			ConcreteTypes::Closed(members) => {
+				members.iter().all(|member| f(member.ty.inner))
+			}
+		}
+	}
+
+	/// The integers every one of the types holds: every integer when there is
+	/// none. `None` when one is no integer type, or they are open.
+	fn integer_range(&self) -> Option<IntegerRange> {
+		let range = |ty| Integer::from_type(ty).map(IntegerRange::of);
+		match self {
+			ConcreteTypes::Target(ty) => range(*ty),
+			ConcreteTypes::Open => None,
+			ConcreteTypes::Closed(members) => {
+				members.iter().try_fold(IntegerRange::ALL, |held, member| {
+					Some(held.intersection(range(member.ty.inner)?))
+				})
+			}
+		}
+	}
+
+	/// Whether one of the types satisfies `f`; not when they are open.
+	pub(super) fn any(&self, mut f: impl FnMut(TypeIndex) -> bool) -> bool {
+		match self {
+			ConcreteTypes::Target(ty) => f(*ty),
+			ConcreteTypes::Open => false,
+			ConcreteTypes::Closed(members) => {
+				members.iter().any(|member| f(member.ty.inner))
+			}
+		}
+	}
+}
+
+/// An exact compile-time value, checked against a type
+/// (`Semantics::check_representable`).
 #[derive(Clone, Copy)]
-pub(super) enum IntegerMiss {
+pub(super) enum ExactValue {
+	Integer(i128),
+	Char(char),
+	Float(DecimalFloat),
+}
+
+/// How a report names a value checked against a type.
+#[derive(Clone, Copy)]
+pub(super) enum Represented<'a> {
+	/// A constant written as its value (`300`, `'a'`), named by it:
+	/// "constant `300`".
+	Unnamed,
+	/// A named untyped constant, named with its value: "constant
+	/// `BIG = 300`".
+	Named(&'a str),
+}
+
+/// Why a value is not representable as a type
+/// (`Semantics::check_representable`).
+pub(super) enum NotRepresentable {
+	/// Reported as a value that type cannot represent.
+	Report(Diagnostic<FileId>),
+	/// The type is of another kind (a `Bool` for an integer): the caller's
+	/// mismatch to report, which knows what was expected.
+	WrongKind,
+}
+
+/// Why a concrete type cannot represent a value, of whichever kind it is.
+#[derive(Clone, Copy)]
+enum UnrepresentableValue {
+	/// Outside an integer type's range.
+	OutOfRange,
+	/// Not exactly a value of a float type.
+	Inexact,
+	/// It reads as infinity at a float type's width.
+	TooLarge,
+	/// It is nonzero but rounds to zero at a float type's width.
+	TooSmall,
+	/// The type holds no value of its kind.
+	WrongKind,
+}
+
+/// Why a concrete type cannot represent an integer.
+#[derive(Clone, Copy)]
+pub(super) enum UnrepresentableInteger {
 	/// Outside an integer type's range.
 	OutOfRange,
 	/// Not exactly a value of a float type.
@@ -351,19 +525,19 @@ pub(super) enum IntegerMiss {
 	WrongKind,
 }
 
-/// Why a concrete type does not hold a character.
+/// Why a concrete type cannot represent a character.
 #[derive(Clone, Copy)]
-pub(super) enum CharMiss {
+pub(super) enum UnrepresentableChar {
 	/// A code point outside an integer type's range.
 	OutOfRange,
 	/// Neither `Char` nor an integer type.
 	WrongKind,
 }
 
-/// Why a concrete type does not hold a float literal.
+/// Why a concrete type cannot represent a float literal.
 #[derive(Clone, Copy)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug))]
-pub(super) enum FloatMiss {
+pub(super) enum UnrepresentableFloat {
 	/// It reads as infinity at the concrete type's width.
 	TooLarge,
 	/// It is nonzero but rounds to zero at the concrete type's width.
@@ -372,55 +546,88 @@ pub(super) enum FloatMiss {
 	WrongKind,
 }
 
-impl ConcreteType {
-	pub(super) fn ty(&self) -> TypeIndex {
-		match *self {
-			ConcreteType::Target(ty) => ty,
-			ConcreteType::Member(_, member) => member.inner,
+/// The integers from `lowest` to `highest`, inclusive.
+#[derive(Clone, Copy)]
+pub(super) struct IntegerRange {
+	lowest: i128,
+	highest: i128,
+}
+
+impl IntegerRange {
+	const ALL: IntegerRange = IntegerRange {
+		lowest: i128::MIN,
+		highest: i128::MAX,
+	};
+
+	fn of(integer: Integer) -> IntegerRange {
+		IntegerRange {
+			lowest: i128::from(integer.min()),
+			highest: i128::from(integer.max()),
 		}
 	}
 
-	/// An integer: an integer type's value, or a float type's exactly.
-	pub(super) fn holds_integer(&self, value: i128) -> Result<(), IntegerMiss> {
-		if let Some(integer) = Integer::from_type(self.ty()) {
-			integer
-				.contains(value)
-				.then_some(())
-				.ok_or(IntegerMiss::OutOfRange)
-		} else if let Some(float) = Float::from_type(self.ty()) {
-			float
-				.holds_exactly(value)
-				.then_some(())
-				.ok_or(IntegerMiss::Inexact)
-		} else {
-			Err(IntegerMiss::WrongKind)
-		}
+	fn contains(self, value: i128) -> bool {
+		self.lowest <= value && value <= self.highest
 	}
 
-	/// A character: a `Char`, or an integer type its code point is a value
-	/// of.
-	pub(super) fn holds_char(&self, code_point: u32) -> Result<(), CharMiss> {
-		if self.ty() == TypeIndex::CHAR {
-			return Ok(());
-		}
-		match Integer::from_type(self.ty()) {
-			Some(integer) if integer.contains(i128::from(code_point)) => Ok(()),
-			Some(_) => Err(CharMiss::OutOfRange),
-			None => Err(CharMiss::WrongKind),
-		}
+	fn contains_range(self, other: IntegerRange) -> bool {
+		self.lowest <= other.lowest && other.highest <= self.highest
 	}
 
-	/// Whether `op` means anything over a value of the concrete type.
-	pub(super) fn allows_unary(&self, op: UnaryOp) -> bool {
-		let ty = self.ty();
-		match op {
-			UnaryOp::InvertSign => {
-				Integer::from_type(ty).is_some_and(Integer::is_signed)
-					|| Float::from_type(ty).is_some()
-			}
-			UnaryOp::BitNot => Integer::from_type(ty).is_some(),
-			UnaryOp::Not => false,
+	fn intersection(self, other: IntegerRange) -> IntegerRange {
+		IntegerRange {
+			lowest: self.lowest.max(other.lowest),
+			highest: self.highest.min(other.highest),
 		}
+	}
+}
+
+/// Whether the concrete `ty` holds the integer `value`: as an integer type's
+/// value, or a float type's exactly.
+fn holds_integer(
+	ty: TypeIndex,
+	value: i128,
+) -> Result<(), UnrepresentableInteger> {
+	if let Some(integer) = Integer::from_type(ty) {
+		integer
+			.contains(value)
+			.then_some(())
+			.ok_or(UnrepresentableInteger::OutOfRange)
+	} else if let Some(float) = Float::from_type(ty) {
+		float
+			.holds_exactly(value)
+			.then_some(())
+			.ok_or(UnrepresentableInteger::Inexact)
+	} else {
+		Err(UnrepresentableInteger::WrongKind)
+	}
+}
+
+/// Whether the concrete `ty` holds a character: as a `Char`, or as an integer
+/// type its code point is a value of.
+fn holds_char(
+	ty: TypeIndex,
+	code_point: u32,
+) -> Result<(), UnrepresentableChar> {
+	if ty == TypeIndex::CHAR {
+		return Ok(());
+	}
+	match Integer::from_type(ty) {
+		Some(integer) if integer.contains(i128::from(code_point)) => Ok(()),
+		Some(_) => Err(UnrepresentableChar::OutOfRange),
+		None => Err(UnrepresentableChar::WrongKind),
+	}
+}
+
+/// Whether `op` means anything over a value of the concrete `ty`.
+pub(super) fn allows_unary(ty: TypeIndex, op: UnaryOp) -> bool {
+	match op {
+		UnaryOp::InvertSign => {
+			Integer::from_type(ty).is_some_and(Integer::is_signed)
+				|| Float::from_type(ty).is_some()
+		}
+		UnaryOp::BitNot => Integer::from_type(ty).is_some(),
+		UnaryOp::Not => false,
 	}
 }
 
@@ -428,11 +635,52 @@ impl ConcreteType {
 pub(super) enum UntypedValue {
 	Known(i128),
 	KnownFloat(DecimalFloat),
-	/// A trait's constant over a `Self` not known here: only a representability
-	/// clause says what it is representable as.
-	Abstract,
+	/// A trait's constant over a `Self` not known here: a representability
+	/// clause says what it is representable as, or the values the typeset
+	/// members `Self` may be give it.
+	Abstract(MemberValues),
 	/// It has no value; why was reported where it is.
 	Failed,
+}
+
+/// The values of a trait constant over an abstract `Self`, one for each
+/// typeset member `Self` may be: `<T as Sized>::SIZE` with `T: Integer` is 1,
+/// 2, 4 or 8.
+#[derive(Clone, Copy)]
+pub(super) enum MemberValues {
+	/// Not known: no typeset bounds `Self`, the constant is no integer, or a
+	/// member gives it no value.
+	Unknown,
+	/// The least and greatest of all its values, as typesets are closed:
+	/// a value is representable as an integer type when both are. `None`
+	/// when no type satisfies the bounds of `Self`, and it has no value.
+	Closed(Option<MemberExtremes>),
+}
+
+/// The members giving a trait constant its least and greatest values.
+#[derive(Clone, Copy)]
+pub(super) struct MemberExtremes {
+	pub(super) least: MemberValue,
+	pub(super) greatest: MemberValue,
+}
+
+/// A trait constant's value when its `Self` is `member`.
+#[derive(Clone, Copy)]
+pub(super) struct MemberValue {
+	pub(super) member: TypesetMember,
+	pub(super) value: i128,
+}
+
+/// What is known, where it is used, of a constant's value that is not
+/// representable as a type.
+#[derive(Clone, Copy)]
+pub(super) enum RejectedValue {
+	/// Its `Self` is abstract, and no representability clause in scope says
+	/// it is representable.
+	Unknown,
+	Known(i128),
+	/// Its value for one of the typeset members its `Self` may be.
+	ForMember(MemberValue),
 }
 
 impl Semantics {
@@ -440,16 +688,16 @@ impl Semantics {
 	pub(super) fn read_float_literal(
 		&self,
 		literal: DecimalFloat,
-		concrete: ConcreteType,
-	) -> Result<f64, FloatMiss> {
-		let read = match Float::from_type(concrete.ty()) {
+		ty: TypeIndex,
+	) -> Result<f64, UnrepresentableFloat> {
+		let read = match Float::from_type(ty) {
 			Some(Float::F32) => self.numbers.to_f32(literal).map(f64::from),
 			Some(Float::F64) => self.numbers.to_f64(literal),
-			None => return Err(FloatMiss::WrongKind),
+			None => return Err(UnrepresentableFloat::WrongKind),
 		};
-		read.map_err(|miss| match miss {
-			FloatRangeError::TooLarge => FloatMiss::TooLarge,
-			FloatRangeError::TooSmall => FloatMiss::TooSmall,
+		read.map_err(|error| match error {
+			FloatRangeError::TooLarge => UnrepresentableFloat::TooLarge,
+			FloatRangeError::TooSmall => UnrepresentableFloat::TooSmall,
 		})
 	}
 
@@ -462,19 +710,21 @@ impl Semantics {
 		constant: ConstIdx,
 		args: &[TypeIndex],
 	) -> Result<UntypedValue, SolverError> {
-		let resolved = match self.resolve_constant(strings, constant, args) {
+		let resolved = match self.resolve_constant(strings, env, constant, args)
+		{
 			Ok(resolved) => resolved,
 			Err(SolverError::Pending) => return Err(SolverError::Pending),
 			Err(_) => return Ok(UntypedValue::Failed),
 		};
 		Ok(match resolved {
+			ResolvedConstant::Exact(value) => UntypedValue::Known(value),
 			ResolvedConstant::Length(length) => {
 				let length = match self.normalize(
 					strings,
 					env,
 					length,
 					NormalizationDepth::Deep,
-					RewriteFlags::ALL,
+					RewriteMode::TypesAndValues,
 				) {
 					Ok(length) => length,
 					Err(SolverError::Pending) => {
@@ -486,78 +736,125 @@ impl Semantics {
 					Type::Value { bits } => {
 						UntypedValue::Known(i128::from(bits))
 					}
-					_ => UntypedValue::Abstract,
+					_ => UntypedValue::Abstract(MemberValues::Unknown),
 				}
 			}
-			ResolvedConstant::Instance(instance)
-				if self.constants[usize::from(instance.constant)].ty
-					== TypeIndex::CONST_FLOAT =>
-			{
-				self.float_value(strings, instance)
-					.map_or(UntypedValue::Failed, UntypedValue::KnownFloat)
+			ResolvedConstant::Instance(instance) => {
+				match self.instance_value(strings, instance, None) {
+					Ok(EvaluatedConst::Int(value)) => {
+						UntypedValue::Known(*value)
+					}
+					Ok(EvaluatedConst::Float(value)) => {
+						UntypedValue::KnownFloat(*value)
+					}
+					_ => UntypedValue::Failed,
+				}
 			}
-			ResolvedConstant::Instance(instance) => self
-				.exact_value(strings, instance.constant)
-				.map_or(UntypedValue::Failed, UntypedValue::Known),
-			ResolvedConstant::Abstract => UntypedValue::Abstract,
+			ResolvedConstant::Abstract => {
+				self.member_values(strings, env, constant, args)?
+			}
 			ResolvedConstant::DataEnd(_) => {
 				unreachable!("`Memory::DATA_END` is a pointer, not untyped")
+			}
+			ResolvedConstant::Item => {
+				unreachable!("an item's `SELF` is the item, not untyped")
 			}
 		})
 	}
 
+	/// `constant`, a trait's, read for each typeset member its `Self` in
+	/// `args` may be, when it is an integer constant and each member gives it
+	/// a value; no values otherwise.
+	fn member_values(
+		&mut self,
+		strings: &StringInterner,
+		env: AssumptionEnvIdx,
+		constant: ConstIdx,
+		args: &[TypeIndex],
+	) -> Result<UntypedValue, SolverError> {
+		let MemberOwner::Trait(trait_index) =
+			self.decls.constants[usize::from(constant)].owner
+		else {
+			unreachable!("only a trait's constant resolves to `Abstract`")
+		};
+		if self.constants[usize::from(constant)].ty().as_written()
+			!= TypeIndex::CONST_INT
+		{
+			return Ok(UntypedValue::Abstract(MemberValues::Unknown));
+		}
+		let position = self.trait_receiver_position(trait_index);
+		let ConcreteTypes::Closed(members) =
+			self.concrete_types(env, args[position])
+		else {
+			return Ok(UntypedValue::Abstract(MemberValues::Unknown));
+		};
+		let mut member_args = args.to_vec();
+		let mut extremes: Option<MemberExtremes> = None;
+		for member in members {
+			member_args[position] = member.ty.inner;
+			let UntypedValue::Known(value) =
+				self.untyped_value(strings, env, constant, &member_args)?
+			else {
+				return Ok(UntypedValue::Abstract(MemberValues::Unknown));
+			};
+			let read = MemberValue { member, value };
+			extremes = Some(match extremes {
+				None => MemberExtremes {
+					least: read,
+					greatest: read,
+				},
+				Some(MemberExtremes { least, greatest }) => MemberExtremes {
+					least: if value < least.value { read } else { least },
+					greatest: if value > greatest.value {
+						read
+					} else {
+						greatest
+					},
+				},
+			});
+		}
+		Ok(UntypedValue::Abstract(MemberValues::Closed(extremes)))
+	}
+
 	/// The types an untyped value given `ty` must be representable as: `ty`
-	/// itself when it is a scalar or `Char`, or every member of every typeset
-	/// an abstract `ty` is bounded by. Empty when no untyped value can be
-	/// given `ty`.
+	/// itself when it is concrete, or the members common to every typeset an
+	/// abstract `ty` is bounded by, since it is one of each.
 	pub(super) fn concrete_types(
 		&self,
 		env: AssumptionEnvIdx,
 		ty: TypeIndex,
-	) -> Vec<ConcreteType> {
-		if Integer::from_type(ty).is_some()
-			|| Float::from_type(ty).is_some()
-			|| ty == TypeIndex::CHAR
-		{
-			return vec![ConcreteType::Target(ty)];
+	) -> ConcreteTypes {
+		if !self.types.is_abstract(ty) {
+			return ConcreteTypes::Target(ty);
 		}
 		// An abstract type is constrained by its own bounds alone, so read
 		// the typesets those name rather than probing every typeset.
-		let mut concrete_types = Vec::new();
-		for trait_index in self.clause_tables().declared_traits(
-			&self.types,
-			env,
-			ty,
-			self.solver.state.recursion_budget,
-		) {
-			let Some(typeset) =
+		let mut typesets = self
+			.clause_tables()
+			.declared_traits(
+				&self.types,
+				env,
+				ty,
+				self.solver.state.recursion_budget,
+			)
+			.filter_map(|trait_index| {
 				self.decls.traits[usize::from(trait_index)].typeset
-			else {
-				continue;
-			};
-			for &member in self.typeset_members(typeset) {
-				concrete_types.push(ConcreteType::Member(typeset, member));
-			}
+			});
+		let Some(first) = typesets.next() else {
+			return ConcreteTypes::Open;
+		};
+		let mut members: Vec<TypesetMember> = self
+			.typeset_members(first)
+			.iter()
+			.map(|&ty| TypesetMember { typeset: first, ty })
+			.collect();
+		for typeset in typesets {
+			let others = self.typeset_members(typeset);
+			members.retain(|member| {
+				others.iter().any(|other| other.inner == member.ty.inner)
+			});
 		}
-		concrete_types
-	}
-
-	/// The integers every concrete type of `ty` holds, as an inclusive range.
-	/// `None` when a concrete type is no integer type, or there is none.
-	fn integer_range(
-		&self,
-		env: AssumptionEnvIdx,
-		ty: TypeIndex,
-	) -> Option<(i128, i128)> {
-		let mut range: Option<(i128, i128)> = None;
-		for concrete in self.concrete_types(env, ty) {
-			let integer = Integer::from_type(concrete.ty())?;
-			let (low, high) =
-				(i128::from(integer.min()), i128::from(integer.max()));
-			let (lowest, highest) = range.unwrap_or((low, high));
-			range = Some((lowest.max(low), highest.min(high)));
-		}
-		range
+		ConcreteTypes::Closed(members)
 	}
 
 	/// Whether `value` is representable as `ty`.
@@ -567,8 +864,9 @@ impl Semantics {
 		ty: TypeIndex,
 		value: i128,
 	) -> bool {
-		self.integer_range(env, ty)
-			.is_some_and(|(low, high)| low <= value && value <= high)
+		self.concrete_types(env, ty)
+			.integer_range()
+			.is_some_and(|range| range.contains(value))
 	}
 
 	pub(super) fn float_representable(
@@ -577,16 +875,13 @@ impl Semantics {
 		ty: TypeIndex,
 		value: DecimalFloat,
 	) -> bool {
-		let concrete = self.concrete_types(env, ty);
-		!concrete.is_empty()
-			&& concrete
-				.iter()
-				.all(|&ty| self.read_float_literal(value, ty).is_ok())
+		self.concrete_types(env, ty)
+			.all(|ty| self.read_float_literal(value, ty).is_ok())
 	}
 
 	/// Whether being representable as `assumed` implies being representable as
 	/// `target`.
-	fn representable_implies(
+	pub(super) fn representable_implies(
 		&self,
 		env: AssumptionEnvIdx,
 		assumed: TypeIndex,
@@ -595,26 +890,24 @@ impl Semantics {
 		if assumed == target {
 			return true;
 		}
-		let assumed_types = self.concrete_types(env, assumed);
 		let targets = self.concrete_types(env, target);
-		let fits_f32 = assumed_types.iter().any(|ty| ty.ty() == TypeIndex::F32);
-		let fits_f64 = fits_f32
-			|| assumed_types.iter().any(|ty| ty.ty() == TypeIndex::F64);
+		// Every value is representable as a type no type satisfies.
+		if let ConcreteTypes::Closed(members) = &targets
+			&& members.is_empty()
+		{
+			return true;
+		}
+		let assumed_types = self.concrete_types(env, assumed);
+		let fits_f32 = assumed_types.any(|ty| ty == TypeIndex::F32);
+		let fits_f64 = fits_f32 || assumed_types.any(|ty| ty == TypeIndex::F64);
 		if fits_f64
-			&& !targets.is_empty()
-			&& targets.iter().all(|ty| {
-				ty.ty() == TypeIndex::F64
-					|| (fits_f32 && ty.ty() == TypeIndex::F32)
+			&& targets.all(|ty| {
+				ty == TypeIndex::F64 || (fits_f32 && ty == TypeIndex::F32)
 			}) {
 			return true;
 		}
-		match (
-			self.integer_range(env, assumed),
-			self.integer_range(env, target),
-		) {
-			(Some((low, high)), Some((lowest, highest))) => {
-				lowest <= low && high <= highest
-			}
+		match (assumed_types.integer_range(), targets.integer_range()) {
+			(Some(assumed), Some(target)) => target.contains_range(assumed),
 			_ => false,
 		}
 	}
@@ -648,7 +941,7 @@ impl Semantics {
 				if clause.target.constant == constant
 					&& source.names(
 						&self.types,
-						&self.generic_envs,
+						&self.generic_frames,
 						clause.subject,
 						subject,
 					) {
@@ -663,8 +956,8 @@ impl Semantics {
 				Some(context) => self.types.substitute(
 					assumed,
 					Substitution {
-						envs: &self.generic_envs,
-						env: context.env,
+						frames: &self.generic_frames,
+						frame: context.frame,
 						args: &[context.receiver],
 					},
 				),
@@ -675,7 +968,7 @@ impl Semantics {
 				env,
 				assumed,
 				NormalizationDepth::Deep,
-				RewriteFlags::ALL,
+				RewriteMode::TypesAndValues,
 			)?;
 			if self.representable_implies(env, assumed, ty) {
 				return Ok(true);
@@ -684,54 +977,276 @@ impl Semantics {
 		Ok(false)
 	}
 
-	/// E2005: `what` ("literal `300`") is outside the range of the integer
-	/// type `ty`.
-	pub(super) fn report_out_of_range(
-		&self,
+	/// Why `subject`'s abstract `constant`, of the typeset member values
+	/// `members`, is not representable as `ty`; `None` when it is: every
+	/// member's value is, or a representability clause in scope says so. A
+	/// clause takes precedence, as it narrows the members a caller may pass.
+	pub(super) fn abstract_constant_rejection(
+		&mut self,
 		strings: &StringInterner,
-		what: impl fmt::Display,
+		env: AssumptionEnvIdx,
+		(subject, constant): (TypeIndex, ConstIdx),
+		members: MemberValues,
 		ty: TypeIndex,
-		at: SourceSpan,
-	) -> Diagnostic<FileId> {
-		Diagnostic::error()
-			.with_code(DiagnosticCode::IntegerLiteralOutOfRange.code())
-			.with_message(format!(
-				"{what} cannot be represented as `{}`",
-				self.type_formatter(strings).display_type(ty)
-			))
-			.with_label(at.primary_label())
+	) -> Result<Option<RejectedValue>, SolverError> {
+		let rejected = match members {
+			MemberValues::Unknown => RejectedValue::Unknown,
+			MemberValues::Closed(None) => return Ok(None),
+			MemberValues::Closed(Some(MemberExtremes { least, greatest })) => {
+				let range = self.concrete_types(env, ty).integer_range();
+				let held = |member: MemberValue| {
+					range.is_some_and(|range| range.contains(member.value))
+				};
+				match (held(least), held(greatest)) {
+					(true, true) => return Ok(None),
+					(false, _) => RejectedValue::ForMember(least),
+					(true, false) => RejectedValue::ForMember(greatest),
+				}
+			}
+		};
+		if self.assumed_representable(strings, env, subject, constant, ty)? {
+			return Ok(None);
+		}
+		Ok(Some(rejected))
 	}
 
-	/// E2033: `what` is not representable as `member`, one of the members of
-	/// `typeset` an abstract target may be.
+	/// Whether `value` is representable as `target`: as `target`, or as every
+	/// member the typesets an abstract `target` is bounded by share. The first
+	/// type that cannot represent it is reported, `value` named as `what`
+	/// says, the same wherever a constant meets a type, written as its value
+	/// or by its name: in a body, as an array's length, as a constant
+	/// argument, as a pattern. A concrete type of another kind (a `Bool` for
+	/// an integer), or an open `target`, is `WrongKind`, for the caller to
+	/// report as its own mismatch.
+	pub(super) fn check_representable(
+		&self,
+		strings: &StringInterner,
+		env: AssumptionEnvIdx,
+		target: TypeIndex,
+		value: ExactValue,
+		what: Represented<'_>,
+		at: SourceSpan,
+	) -> Result<(), NotRepresentable> {
+		match self.concrete_types(env, target) {
+			ConcreteTypes::Target(ty) => match self.holds(ty, value) {
+				Ok(()) => Ok(()),
+				Err(UnrepresentableValue::WrongKind) => {
+					Err(NotRepresentable::WrongKind)
+				}
+				Err(reason) => {
+					Err(NotRepresentable::Report(self.report_unrepresentable(
+						strings, env, value, what, ty, reason, at,
+					)))
+				}
+			},
+			ConcreteTypes::Open => Err(NotRepresentable::WrongKind),
+			ConcreteTypes::Closed(members) => {
+				let Some(&member) = members
+					.iter()
+					.find(|member| self.holds(member.ty.inner, value).is_err())
+				else {
+					return Ok(());
+				};
+				Err(NotRepresentable::Report(self.report_typeset_member(
+					strings,
+					env,
+					self.describe_constant(value, what),
+					target,
+					member,
+					at,
+				)))
+			}
+		}
+	}
+
+	/// "constant `300`", "constant `BIG = 300`": `value`, named as `what`
+	/// says.
+	fn describe_constant(
+		&self,
+		value: ExactValue,
+		what: Represented<'_>,
+	) -> String {
+		let mut message = String::from("constant `");
+		if let Represented::Named(name) = what {
+			message.push_str(name);
+			message.push_str(" = ");
+		}
+		match value {
+			ExactValue::Integer(value) => write!(message, "{value}"),
+			ExactValue::Char(value) => write!(message, "{value:?}"),
+			ExactValue::Float(value) => {
+				message.push_str(&self.numbers.decimal_text(value));
+				Ok(())
+			}
+		}
+		.expect("writing to a String cannot fail");
+		message.push('`');
+		message
+	}
+
+	/// E2005, E2007, E2061, or E2062: `value`, named as `what` says, is not
+	/// held by the concrete `ty`, for `reason`.
+	fn report_unrepresentable(
+		&self,
+		strings: &StringInterner,
+		env: AssumptionEnvIdx,
+		value: ExactValue,
+		what: Represented<'_>,
+		ty: TypeIndex,
+		reason: UnrepresentableValue,
+		at: SourceSpan,
+	) -> Diagnostic<FileId> {
+		let mut message = self.describe_constant(value, what);
+		let ty = self.type_formatter_in(strings, env).display_type(ty);
+		let (code, predicate, label) = match reason {
+			UnrepresentableValue::OutOfRange => (
+				DiagnosticCode::ConstantOutOfRange,
+				"cannot be represented as",
+				Some(format!("out of range for `{ty}`")),
+			),
+			UnrepresentableValue::Inexact => (
+				DiagnosticCode::ConstantNotExact,
+				"cannot be represented exactly as",
+				None,
+			),
+			UnrepresentableValue::TooLarge => {
+				(DiagnosticCode::ConstantTooLarge, "is too large for", None)
+			}
+			UnrepresentableValue::TooSmall => (
+				DiagnosticCode::ConstantTooSmall,
+				"is too small to represent in",
+				None,
+			),
+			UnrepresentableValue::WrongKind => {
+				unreachable!("a value of another kind is its caller's mismatch")
+			}
+		};
+		write!(message, " {predicate} `{ty}`")
+			.expect("writing to a String cannot fail");
+		let label = match label {
+			Some(label) => at.primary_label().with_message(label),
+			None => at.primary_label(),
+		};
+		Diagnostic::error()
+			.with_code(code.code())
+			.with_message(message)
+			.with_label(label)
+	}
+
+	/// Why the concrete `ty` cannot represent `value`, of whichever kind it
+	/// is.
+	fn holds(
+		&self,
+		ty: TypeIndex,
+		value: ExactValue,
+	) -> Result<(), UnrepresentableValue> {
+		match value {
+			ExactValue::Integer(value) => {
+				holds_integer(ty, value).map_err(|reason| match reason {
+					UnrepresentableInteger::OutOfRange => {
+						UnrepresentableValue::OutOfRange
+					}
+					UnrepresentableInteger::Inexact => {
+						UnrepresentableValue::Inexact
+					}
+					UnrepresentableInteger::WrongKind => {
+						UnrepresentableValue::WrongKind
+					}
+				})
+			}
+			ExactValue::Char(value) => holds_char(ty, u32::from(value))
+				.map_err(|reason| match reason {
+					UnrepresentableChar::OutOfRange => {
+						UnrepresentableValue::OutOfRange
+					}
+					UnrepresentableChar::WrongKind => {
+						UnrepresentableValue::WrongKind
+					}
+				}),
+			ExactValue::Float(value) => self
+				.read_float_literal(value, ty)
+				.map(|_| ())
+				.map_err(|reason| match reason {
+					UnrepresentableFloat::TooLarge => {
+						UnrepresentableValue::TooLarge
+					}
+					UnrepresentableFloat::TooSmall => {
+						UnrepresentableValue::TooSmall
+					}
+					UnrepresentableFloat::WrongKind => {
+						UnrepresentableValue::WrongKind
+					}
+				}),
+		}
+	}
+
+	/// E2002: a value of type `found` is given at `at`, where `expected` is.
+	pub(super) fn report_mismatch(
+		&self,
+		strings: &StringInterner,
+		env: AssumptionEnvIdx,
+		at: SourceSpan,
+		expected: TypeIndex,
+		found: TypeIndex,
+	) -> Diagnostic<FileId> {
+		let formatter = self.type_formatter_in(strings, env);
+		Diagnostic::error()
+			.with_code(DiagnosticCode::TypeMistmatch.code())
+			.with_message("type mismatch")
+			.with_label(at.primary_label().with_message(format!(
+				"expected `{}`, found `{}`",
+				formatter.display_type(expected),
+				formatter.display_type(found)
+			)))
+	}
+
+	/// E2033: `what` is not representable as `member` of `typeset`, one of
+	/// the types the abstract `target` may be.
 	pub(super) fn report_typeset_member(
 		&self,
 		strings: &StringInterner,
-		what: impl fmt::Display,
-		typeset: TypesetIdx,
-		member: Spanned<TypeIndex>,
+		env: AssumptionEnvIdx,
+		mut what: String,
+		target: TypeIndex,
+		member: TypesetMember,
 		at: SourceSpan,
 	) -> Diagnostic<FileId> {
-		let decl = &self.decls.typesets[usize::from(typeset)];
-		let name = strings
-			.resolve(self.decls.item(decl.loc).name.inner)
-			.unwrap();
-		let member_name =
-			self.type_formatter(strings).display_type(member.inner);
+		let formatter = self.type_formatter_in(strings, env);
+		let member_name = formatter.display_type(member.ty.inner);
+		write!(
+			what,
+			" is not representable by every type `{}` may be",
+			formatter.display_type(target)
+		)
+		.expect("writing to a String cannot fail");
 		Diagnostic::error()
 			.with_code(DiagnosticCode::TypesetBoundViolation.code())
-			.with_message(format!(
-				"{what} is not representable by every member of typeset \
-				 `{name}`"
-			))
+			.with_message(what)
 			.with_label(at.primary_label().with_message(format!(
 				"cannot be represented as `{member_name}`"
 			)))
-			.with_label(
-				SourceSpan::new(self.decls.file_id(decl.loc), member.span)
-					.secondary_label()
-					.with_message(format!("`{member_name}` is a member here")),
-			)
+			.with_label(self.typeset_member_label(strings, env, member))
+	}
+
+	/// "`u8` is a member of `Integer` here", where the typeset lists it.
+	fn typeset_member_label(
+		&self,
+		strings: &StringInterner,
+		env: AssumptionEnvIdx,
+		member: TypesetMember,
+	) -> Label<FileId> {
+		let decl = &self.decls.typesets[usize::from(member.typeset)];
+		let typeset_name = strings
+			.resolve(self.decls.item(decl.loc).name.inner)
+			.unwrap();
+		let member_name = self
+			.type_formatter_in(strings, env)
+			.display_type(member.ty.inner);
+		SourceSpan::new(self.decls.file_id(decl.loc), member.ty.span)
+			.secondary_label()
+			.with_message(format!(
+				"`{member_name}` is a member of `{typeset_name}` here"
+			))
 	}
 
 	/// E2102: a bound states what `constant` is representable as, but the
@@ -770,28 +1285,34 @@ impl Semantics {
 	}
 
 	/// `subject`'s `constant` is not representable as `ty`, which the entry
-	/// `source` requires: `value` is its value, or `None` when it has none
-	/// here and no representability clause in scope says it is.
+	/// `source` requires; `value` is what is known of its value here.
 	pub(super) fn report_unrepresentable_constant(
 		&mut self,
 		strings: &StringInterner,
+		env: AssumptionEnvIdx,
 		reference: SourceSpan,
 		(subject, constant): (TypeIndex, ConstIdx),
 		ty: TypeIndex,
-		value: Option<i128>,
-		source: Option<(BindingRef, GenericEnvOwner)>,
+		value: RejectedValue,
+		source: Option<(BindingRef, GenericFrameOwner)>,
 	) -> Diagnostic<FileId> {
 		let read = self.types.intern_const_ref(constant, &[subject]);
-		let formatter = self.type_formatter(strings);
+		let formatter = self.type_formatter_in(strings, env);
 		let (read, ty) =
 			(formatter.display_type(read), formatter.display_type(ty));
 		let name = self.decls.name(constant).inner;
 		let name = strings.resolve(name).unwrap();
 		let label = match value {
-			Some(value) => {
+			RejectedValue::Unknown => "its value is not known here".to_owned(),
+			RejectedValue::Known(value) => {
 				format!("its value `{value}` is out of range for `{ty}`")
 			}
-			None => "its value is not known here".to_owned(),
+			RejectedValue::ForMember(MemberValue { member, value }) => {
+				format!(
+					"its value `{value}` for `{}` is out of range for `{ty}`",
+					formatter.display_type(member.ty.inner)
+				)
+			}
 		};
 		let mut diagnostic = Diagnostic::error()
 			.with_code(DiagnosticCode::UnrepresentableConstant.code())
@@ -799,6 +1320,10 @@ impl Semantics {
 				"constant `{read}` cannot be represented as `{ty}`"
 			))
 			.with_label(reference.primary_label().with_message(label));
+		if let RejectedValue::ForMember(MemberValue { member, .. }) = value {
+			diagnostic = diagnostic
+				.with_label(self.typeset_member_label(strings, env, member));
+		}
 		if let Some((source, owner)) = source {
 			diagnostic = diagnostic.with_label(
 				self.binding_span(source).secondary_label().with_message(
@@ -812,9 +1337,10 @@ impl Semantics {
 				),
 			);
 		}
-		if value.is_none() {
+		// A bound narrows the members a caller may pass, too.
+		if !matches!(value, RejectedValue::Known(_)) {
 			diagnostic = diagnostic.with_note(format!(
-				"state it in a bound: `where {{ const {name}: {ty} }}`"
+				"state it in a bound: `Trait::{{ const {name}: {ty} }}`"
 			));
 		}
 		diagnostic

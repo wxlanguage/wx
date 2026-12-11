@@ -86,8 +86,13 @@ within the availability of every input. Structured region ancestry alone
 is insufficient for loops and nonlocal exits; see the concrete algorithm
 below. Do not move an input's producer merely to hide an invalid candidate.
 
-Do not move a value outside a loop when all its readers are inside that
-loop. Broader loop-invariant hoisting is a separate optimization.
+Superseded 2026-12-10 by [loop-invariant placement](opt-loop-invariant-placement.md):
+between earliest availability and that common dominator, a computation
+takes the point the fewest loops enclose, so one that does not read a
+loop's variables leaves the loop. The rule it replaces: "Do not move a
+value outside a loop when all its readers are inside that loop. Broader
+loop-invariant hoisting is a separate optimization."
+
 
 Loop phis are anchored local reads, rather than ordinary computations to
 schedule recursively. This distinction breaks the loop dependency cycle

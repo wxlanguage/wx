@@ -1,0 +1,154 @@
+// WX port of `peeriot/myrmic/examples/site-control/controller`.
+//
+// Polls the `"temperature"` Signal Layer tap every second and publishes
+// `"temperature"` events, and drives the `"heat_relay"` DigitalState outlet
+// in response to `command_set_heating`.
+
+use package("myrmic")::<M = heap> as myrmic;
+
+use ptr::RawPtr;
+use myrmic::{HandlerResult, Metadata, Option, Outlet, Tap};
+use myrmic::postcard::{Decoder, Encoder};
+use myrmic::tap::fnv1a_32;
+
+#[memory_limits{ min_pages: 1, max_pages: 1 }]
+memory heap: u32;
+
+const TEMPERATURE_TAP: heap::&[u8] = "temperature";
+const HEAT_OUTLET: heap::&[u8] = "heat_relay";
+const EVT_TEMPERATURE: heap::&[u8] = "temperature";
+const EVT_HEATING_STATE: heap::&[u8] = "heating_state";
+
+struct Scratch(
+    ts_slot: heap::*u64,
+    id_slot: heap::*u32,
+    req_buf: heap::*[u8],
+    val_buf: heap::*[u8],
+    arg_buf: heap::*[u8],
+);
+
+func scratch() -> Scratch {
+    local end = RawPtr::from_ptr(heap::DATA_END).addr();
+    local start = if (end == 0) { 8 } else { end };
+    local base = RawPtr::<Mem = heap, T = u8>::from_addr(start).align_up(8);
+    Scratch{
+        ts_slot: base.cast::<U = u64>().as_ptr(),
+        id_slot: base.add(8).cast::<U = u32>().as_ptr(),
+        req_buf: ptr::slice_from_parts_mut(base.add(16).as_ptr(), 128),
+        val_buf: ptr::slice_from_parts_mut(base.add(144).as_ptr(), 32),
+        arg_buf: ptr::slice_from_parts_mut(base.add(176).as_ptr(), 32),
+    }
+}
+
+func init_cell(meta: Metadata, arg_size: u32) -> HandlerResult {
+    _ = meta;
+    _ = arg_size;
+    local sc = scratch();
+    local timer = myrmic::cell::create_interval(
+        "command_sample",
+        1000,
+        1000,
+        Option::none(0),
+        False,
+        sc.req_buf,
+    );
+    if (timer.is_err()) { return myrmic::fail("timer failed") };
+    HandlerResult::Ok
+}
+
+func command_sample(meta: Metadata, arg_size: u32) -> HandlerResult {
+    _ = meta;
+    _ = arg_size;
+    local sc = scratch();
+    local resolved = Tap::resolve(TEMPERATURE_TAP, sc.id_slot);
+    if (resolved.is_err()) {
+        _ = myrmic::logging::error("tap 'temperature': resolve failed");
+        return myrmic::fail("tap resolve failed");
+    }
+    local tap_opt = resolved.unwrap();
+    if (tap_opt.is_none()) {
+        _ = myrmic::warn("tap 'temperature' is not registered on this node");
+        return HandlerResult::Ok;
+    }
+    local reading = tap_opt.unwrap().read_f32(sc.val_buf, sc.ts_slot);
+    if (reading.is_err()) {
+        _ = myrmic::logging::error("tap 'temperature': read failed");
+        return myrmic::fail("tap read failed");
+    }
+    local reading_opt = reading.unwrap();
+    if (reading_opt.is_none()) { return HandlerResult::Ok };
+    local enc =
+        Encoder::new(sc.val_buf).write_f32(reading_opt.unwrap()).finish();
+    if (enc.is_err()) { return myrmic::fail("encode failed") };
+    if (myrmic::publish_event(
+        EVT_TEMPERATURE,
+        Option::some(enc.unwrap()),
+        sc.req_buf,
+    )
+        .is_err()) {
+        return myrmic::fail("publish failed");
+    }
+    HandlerResult::Ok
+}
+
+func command_set_heating(meta: Metadata, arg_size: u32) -> HandlerResult {
+    _ = meta;
+    _ = arg_size;
+    local sc = scratch();
+    local raw = myrmic::get_arguments(sc.arg_buf);
+    if (raw.is_err()) { return myrmic::fail("read args failed") };
+    local dec = Decoder::new(raw.unwrap()).read_bool();
+    if (dec.is_err() || !dec.next.is_eof()) {
+        return myrmic::fail("invalid bool");
+    }
+    local on = dec.value;
+
+    local mut applied: Bool = False;
+    local resolved = Outlet::resolve(HEAT_OUTLET, sc.id_slot);
+    if (resolved.is_err()) {
+        _ = myrmic::logging::error("outlet 'heat_relay': resolve failed");
+    } else {
+        local opt = resolved.unwrap();
+        if (opt.is_none()) {
+            _ = myrmic::logging::error(
+                "outlet 'heat_relay': not registered on this node",
+            );
+        } else {
+            local outlet = opt.unwrap();
+            if (outlet.wire_type_id() != fnv1a_32("DigitalState")) {
+                _ = myrmic::logging::error(
+                    "outlet 'heat_relay': type mismatch",
+                );
+            } else {
+                local payload =
+                    Encoder::new(sc.val_buf).write_bool(on).finish();
+                if (payload.is_ok() && outlet.write(payload.unwrap()).is_ok()) {
+                    applied = True;
+                } else {
+                    _ = myrmic::logging::error(
+                        "outlet 'heat_relay': write failed",
+                    );
+                }
+            }
+        }
+    }
+
+    local enc = Encoder::new(sc.val_buf).write_bool(applied && on).finish();
+    if (enc.is_err()) { return myrmic::fail("encode failed") };
+    if (myrmic::publish_event(
+        EVT_HEATING_STATE,
+        Option::some(enc.unwrap()),
+        sc.req_buf,
+    )
+        .is_err()) {
+        return myrmic::fail("publish failed");
+    }
+    HandlerResult::Ok
+}
+
+export {
+    heap as "memory",
+    init_cell,
+    command_sample,
+    command_set_heating,
+}

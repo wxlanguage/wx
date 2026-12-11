@@ -1,0 +1,34 @@
+// Host runtime metadata (`runtime` namespace): runtime id and effective tags.
+use super::{M, host};
+use super::host::Result;
+use super::postcard::Decoder;
+
+/// Recommended scratch size for `id()` (Zenoh ids are <= 32 hex chars + varint).
+pub const RUNTIME_ID_BUFFER_LEN: u32 = 64;
+
+/// Queries the byte length of the postcard-serialized `Vec<String>` runtime tag list.
+pub func tags_len() -> Result<u32> {
+    host::runtime::runtime_tags_len_host().into_result()
+}
+
+/// Fetches the raw postcard-serialized `Vec<String>` runtime tag list into `buffer`.
+///
+/// Query `tags_len()` first to size `buffer`. Returns `Status::ENOMEM` if the
+/// tag set grew concurrently between `tags_len()` and `tags_raw()`.
+/// Iterate the returned slice with `postcard::Decoder`: first `read_u32()` for
+/// the tag count, then `read_str()` for each tag.
+pub func tags_raw(buffer: M::*[u8]) -> Result<M::&[u8]> {
+    local status = host::runtime::runtime_tags_host(buffer);
+    if (status.is_err()) { return Result::err(status, "") };
+    Result::ok(buffer.subslice(0, buffer.len()))
+}
+
+/// Fetches the hosting runtime's Zenoh id as a UTF-8 slice borrowing `buffer`.
+/// `buffer` should be at least `RUNTIME_ID_BUFFER_LEN` (64) bytes.
+pub func id(buffer: M::*[u8]) -> Result<M::&[u8]> {
+    local status = host::runtime::runtime_id_host(buffer);
+    if (status.is_err()) { return Result::err(status, "") };
+    local decoded = Decoder::new(buffer.subslice(0, buffer.len())).read_str();
+    if (decoded.is_err()) { return Result::err(decoded.status, "") };
+    Result::ok(decoded.value)
+}

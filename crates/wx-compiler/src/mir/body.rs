@@ -89,32 +89,21 @@ pub struct Case {
 // nothing after lowering reads a type to choose an instruction
 // (`notes/mir-pipeline.md`, "MIR's vocabulary").
 
-/// Which operand types an opcode takes.
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(any(debug_assertions, test), derive(Debug))]
-pub enum Operands {
-	Integer,
-	Float,
-	Any,
-}
-
-impl Operands {
-	pub fn admit(self, ty: ValueType) -> bool {
-		match self {
-			Self::Integer => ty.is_integer(),
-			Self::Float => ty.is_float(),
-			Self::Any => ty.is_scalar(),
-		}
-	}
-}
-
 /// An operator on one operand, of the node's type; `Eqz` compares an
 /// integer with zero and gives an `I32`. Wasm has no integer negation or
-/// bitwise not: lowering writes `0 - x` and `x ^ -1`.
+/// bitwise not: lowering writes `0 - x` and `x ^ -1`. `Clz`, `Ctz` and
+/// `Popcnt` count bits; `SignExtendN` extends the operand's low N bits, a
+/// width narrower than its type, over the rest.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
 pub enum UnaryOp {
 	Eqz,
+	Clz,
+	Ctz,
+	Popcnt,
+	SignExtend8,
+	SignExtend16,
+	SignExtend32,
 	Neg,
 	Abs,
 	Sqrt,
@@ -125,10 +114,23 @@ pub enum UnaryOp {
 }
 
 impl UnaryOp {
-	pub fn operands(self) -> Operands {
+	/// Whether the instruction exists for an operand of `ty`.
+	pub fn exists_at(self, ty: ValueType) -> bool {
 		match self {
-			Self::Eqz => Operands::Integer,
-			_ => Operands::Float,
+			Self::Eqz
+			| Self::Clz
+			| Self::Ctz
+			| Self::Popcnt
+			| Self::SignExtend8
+			| Self::SignExtend16 => ty.is_integer(),
+			Self::SignExtend32 => ty == ValueType::I64,
+			Self::Neg
+			| Self::Abs
+			| Self::Sqrt
+			| Self::Floor
+			| Self::Ceil
+			| Self::Trunc
+			| Self::Nearest => ty.is_float(),
 		}
 	}
 }
@@ -146,6 +148,8 @@ pub enum BinaryOp {
 	Shl,
 	ShrS,
 	ShrU,
+	Rotl,
+	Rotr,
 	DivS,
 	DivU,
 	RemS,
@@ -157,22 +161,25 @@ pub enum BinaryOp {
 }
 
 impl BinaryOp {
-	pub fn operands(self) -> Operands {
+	/// Whether the instruction exists for operands of `ty`.
+	pub fn exists_at(self, ty: ValueType) -> bool {
 		match self {
-			Self::Add | Self::Sub | Self::Mul => Operands::Any,
+			Self::Add | Self::Sub | Self::Mul => {
+				ty.is_integer() || ty.is_float()
+			}
 			Self::And
 			| Self::Or
 			| Self::Xor
 			| Self::Shl
 			| Self::ShrS
 			| Self::ShrU
+			| Self::Rotl
+			| Self::Rotr
 			| Self::DivS
 			| Self::DivU
 			| Self::RemS
-			| Self::RemU => Operands::Integer,
-			Self::Div | Self::Min | Self::Max | Self::Copysign => {
-				Operands::Float
-			}
+			| Self::RemU => ty.is_integer(),
+			Self::Div | Self::Min | Self::Max | Self::Copysign => ty.is_float(),
 		}
 	}
 
@@ -203,9 +210,10 @@ pub enum CompareOp {
 }
 
 impl CompareOp {
-	pub fn operands(self) -> Operands {
+	/// Whether the instruction exists for operands of `ty`.
+	pub fn exists_at(self, ty: ValueType) -> bool {
 		match self {
-			Self::Eq | Self::Ne => Operands::Any,
+			Self::Eq | Self::Ne => ty.is_integer() || ty.is_float(),
 			Self::LtS
 			| Self::LtU
 			| Self::LeS
@@ -213,8 +221,8 @@ impl CompareOp {
 			| Self::GtS
 			| Self::GtU
 			| Self::GeS
-			| Self::GeU => Operands::Integer,
-			Self::Lt | Self::Le | Self::Gt | Self::Ge => Operands::Float,
+			| Self::GeU => ty.is_integer(),
+			Self::Lt | Self::Le | Self::Gt | Self::Ge => ty.is_float(),
 		}
 	}
 }
@@ -232,6 +240,10 @@ pub enum ConvertOp {
 	/// fit.
 	TruncS,
 	TruncU,
+	/// A float to an integer, rounded toward zero; saturates to the
+	/// type's bounds when it does not fit, and gives 0 for `NaN`.
+	TruncSatS,
+	TruncSatU,
 	/// An integer to a float, read signed or unsigned.
 	ConvertS,
 	ConvertU,
@@ -249,7 +261,9 @@ impl ConvertOp {
 		match self {
 			Self::ExtendS | Self::ExtendU => (from, to) == (I32, I64),
 			Self::Wrap => (from, to) == (I64, I32),
-			Self::TruncS | Self::TruncU => from.is_float() && to.is_integer(),
+			Self::TruncS | Self::TruncU | Self::TruncSatS | Self::TruncSatU => {
+				from.is_float() && to.is_integer()
+			}
 			Self::ConvertS | Self::ConvertU => {
 				from.is_integer() && to.is_float()
 			}
@@ -268,6 +282,133 @@ impl ConvertOp {
 	}
 }
 
+/// The lanes a SIMD instruction reads a `V128` as. Signedness is each
+/// operation's, not the shape's: `i32x4.add` serves `i32x4` and `u32x4`.
+// `Debug` in every build: a core intrinsic (`tir::Intrinsic`) carries it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
+pub enum Shape {
+	I8x16,
+	I16x8,
+	I32x4,
+	I64x2,
+	F32x4,
+	F64x2,
+}
+
+impl Shape {
+	pub fn lanes(self) -> u8 {
+		match self {
+			Self::I8x16 => 16,
+			Self::I16x8 => 8,
+			Self::I32x4 | Self::F32x4 => 4,
+			Self::I64x2 | Self::F64x2 => 2,
+		}
+	}
+
+	/// The bytes of one lane.
+	pub fn lane_size(self) -> u8 {
+		16 / self.lanes()
+	}
+
+	/// The type a lane is on the stack: a narrow integer lane is an `I32`.
+	pub fn lane_type(self) -> ValueType {
+		match self {
+			Self::I8x16 | Self::I16x8 | Self::I32x4 => ValueType::I32,
+			Self::I64x2 => ValueType::I64,
+			Self::F32x4 => ValueType::F32,
+			Self::F64x2 => ValueType::F64,
+		}
+	}
+
+	pub fn is_float(self) -> bool {
+		matches!(self, Self::F32x4 | Self::F64x2)
+	}
+}
+
+/// A SIMD instruction on one `V128`. `Not` is `v128.not`, of any shape.
+// `Debug` in every build: a core intrinsic (`tir::Intrinsic`) carries it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
+pub enum SimdUnaryOp {
+	Not,
+	Neg(Shape),
+	Abs(Shape),
+	/// A float shape's only.
+	Sqrt(Shape),
+}
+
+/// A SIMD instruction on two `V128`s. `And`, `Or` and `Xor` are `v128`'s,
+/// of any shape; `Mul` has no `I8x16`, `Div`, `Min` and `Max` are a float
+/// shape's.
+// `Debug` in every build: a core intrinsic (`tir::Intrinsic`) carries it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
+pub enum SimdBinaryOp {
+	And,
+	Or,
+	Xor,
+	Add(Shape),
+	Sub(Shape),
+	Mul(Shape),
+	Div(Shape),
+	Min(Shape),
+	Max(Shape),
+}
+
+impl SimdBinaryOp {
+	/// Whether the instruction exists.
+	pub fn is_instruction(self) -> bool {
+		match self {
+			Self::And | Self::Or | Self::Xor | Self::Add(_) | Self::Sub(_) => {
+				true
+			}
+			Self::Mul(shape) => shape != Shape::I8x16,
+			Self::Div(shape) | Self::Min(shape) | Self::Max(shape) => {
+				shape.is_float()
+			}
+		}
+	}
+}
+
+impl SimdUnaryOp {
+	/// Whether the instruction exists.
+	pub fn is_instruction(self) -> bool {
+		match self {
+			Self::Not | Self::Neg(_) | Self::Abs(_) => true,
+			Self::Sqrt(shape) => shape.is_float(),
+		}
+	}
+}
+
+/// How `extract_lane` reads a lane: a narrow integer lane extended to an
+/// `I32` as its signedness says.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
+pub enum LaneRead {
+	I8x16S,
+	I8x16U,
+	I16x8S,
+	I16x8U,
+	I32x4,
+	I64x2,
+	F32x4,
+	F64x2,
+}
+
+impl LaneRead {
+	pub fn shape(self) -> Shape {
+		match self {
+			Self::I8x16S | Self::I8x16U => Shape::I8x16,
+			Self::I16x8S | Self::I16x8U => Shape::I16x8,
+			Self::I32x4 => Shape::I32x4,
+			Self::I64x2 => Shape::I64x2,
+			Self::F32x4 => Shape::F32x4,
+			Self::F64x2 => Shape::F64x2,
+		}
+	}
+}
+
 /// How a load reads memory: its width, and for a narrow one how it is
 /// extended to an `I32`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -281,16 +422,22 @@ pub enum LoadAccess {
 	I64,
 	F32,
 	F64,
+	/// `v128.load`, aligned as the vector's lane.
+	V128 {
+		align_log2: u8,
+	},
 }
 
 impl LoadAccess {
-	/// Its natural alignment, as a power of two: its width in bytes.
+	/// Its alignment, as a power of two: its width in bytes, a vector's
+	/// lane's.
 	pub fn align_log2(self) -> u32 {
 		match self {
 			Self::I8S | Self::I8U => 0,
 			Self::I16S | Self::I16U => 1,
 			Self::I32 | Self::F32 => 2,
 			Self::I64 | Self::F64 => 3,
+			Self::V128 { align_log2 } => u32::from(align_log2),
 		}
 	}
 
@@ -303,6 +450,7 @@ impl LoadAccess {
 			Self::I64 => ValueType::I64,
 			Self::F32 => ValueType::F32,
 			Self::F64 => ValueType::F64,
+			Self::V128 { .. } => ValueType::V128,
 		}
 	}
 }
@@ -317,16 +465,22 @@ pub enum StoreAccess {
 	I64,
 	F32,
 	F64,
+	/// `v128.store`, aligned as the vector's lane.
+	V128 {
+		align_log2: u8,
+	},
 }
 
 impl StoreAccess {
-	/// Its natural alignment, as a power of two: its width in bytes.
+	/// Its alignment, as a power of two: its width in bytes, a vector's
+	/// lane's.
 	pub fn align_log2(self) -> u32 {
 		match self {
 			Self::I8 => 0,
 			Self::I16 => 1,
 			Self::I32 | Self::F32 => 2,
 			Self::I64 | Self::F64 => 3,
+			Self::V128 { align_log2 } => u32::from(align_log2),
 		}
 	}
 
@@ -337,6 +491,7 @@ impl StoreAccess {
 			Self::I64 => ValueType::I64,
 			Self::F32 => ValueType::F32,
 			Self::F64 => ValueType::F64,
+			Self::V128 { .. } => ValueType::V128,
 		}
 	}
 }
@@ -498,6 +653,37 @@ pub enum ExprKind {
 		src: ExprId,
 		len: ExprId,
 	},
+	/// A SIMD operation on one `V128`, of the node's type.
+	SimdUnary {
+		op: SimdUnaryOp,
+		value: ExprId,
+	},
+	/// A SIMD operation on two `V128`s, giving a `V128`.
+	SimdBinary {
+		op: SimdBinaryOp,
+		lhs: ExprId,
+		rhs: ExprId,
+	},
+	/// A `V128` with `value`, of `shape`'s lane type, in every lane.
+	Splat {
+		shape: Shape,
+		value: ExprId,
+	},
+	/// Lane `lane` of `vector`, as `read` reads it.
+	ExtractLane {
+		read: LaneRead,
+		lane: u8,
+		vector: ExprId,
+	},
+	/// A `V128` whose lane `i` is `lanes[i]`, each of `shape`'s lane type.
+	/// One node, since how to build it (a constant, a splat, lanes replaced
+	/// in a base) depends on which lanes are constant, which optimization
+	/// may only find out later; codegen chooses.
+	VectorNew {
+		shape: Shape,
+		lanes: ExprList,
+	},
+
 	/// Load the node's type from `pointer + offset`, as `access` reads it.
 	PointerLoad {
 		pointer: ExprId,
@@ -586,7 +772,12 @@ impl ExprKind {
 			| Self::Return { .. }
 			| Self::IfElse { .. }
 			| Self::Switch { .. }
-			| Self::Drop { .. } => {}
+			| Self::Drop { .. }
+			| Self::SimdUnary { .. }
+			| Self::SimdBinary { .. }
+			| Self::Splat { .. }
+			| Self::ExtractLane { .. }
+			| Self::VectorNew { .. } => {}
 		}
 	}
 
@@ -616,13 +807,19 @@ impl ExprKind {
 			}
 			Self::Values { values: list }
 			| Self::Sequence { statements: list }
+			| Self::VectorNew { lanes: list, .. }
 			| Self::Call { args: list, .. } => f(BodyId::List(list)),
 			Self::GlobalSet { value, .. }
+			| Self::SimdUnary { value, .. }
+			| Self::Splat { value, .. }
+			| Self::ExtractLane { vector: value, .. }
 			| Self::Unary { value, .. }
 			| Self::Convert { value, .. }
 			| Self::Drop { value }
 			| Self::MemoryGrow { delta: value, .. } => f(BodyId::Expr(value)),
-			Self::Binary { lhs, rhs, .. } | Self::Compare { lhs, rhs, .. } => {
+			Self::Binary { lhs, rhs, .. }
+			| Self::Compare { lhs, rhs, .. }
+			| Self::SimdBinary { lhs, rhs, .. } => {
 				f(BodyId::Expr(lhs));
 				f(BodyId::Expr(rhs));
 			}
@@ -747,6 +944,15 @@ impl ExprKind {
 			| Self::MemoryCopy { .. }
 			| Self::PointerLoad { .. }
 			| Self::PointerStore { .. } => 3,
+			// The `0xFD` prefix and an opcode of one or two bytes.
+			Self::SimdUnary { .. }
+			| Self::SimdBinary { .. }
+			| Self::Splat { .. } => 3,
+			// And the lane.
+			Self::ExtractLane { .. } => 4,
+			// At worst a splat and a `replace_lane` per other lane; at best
+			// a 16-byte constant.
+			Self::VectorNew { shape, .. } => 4 * u32::from(shape.lanes()),
 		}
 	}
 }
@@ -1152,7 +1358,7 @@ fn operation_types_fit(body: &Body, expr: ExprId) -> bool {
 		ExprKind::Unary { op, value } => {
 			let from = operand(value);
 			from == ValueType::Never
-				|| op.operands().admit(from)
+				|| op.exists_at(from)
 					&& ty
 						== if op == UnaryOp::Eqz {
 							ValueType::I32
@@ -1164,15 +1370,13 @@ fn operation_types_fit(body: &Body, expr: ExprId) -> bool {
 			let (lhs, rhs) = (operand(lhs), operand(rhs));
 			lhs == ValueType::Never
 				|| rhs == ValueType::Never
-				|| op.operands().admit(ty) && lhs == ty && rhs == ty
+				|| op.exists_at(ty) && lhs == ty && rhs == ty
 		}
 		ExprKind::Compare { op, lhs, rhs } => {
 			let (lhs, rhs) = (operand(lhs), operand(rhs));
 			lhs == ValueType::Never
 				|| rhs == ValueType::Never
-				|| op.operands().admit(lhs)
-					&& rhs == lhs
-					&& ty == ValueType::I32
+				|| op.exists_at(lhs) && rhs == lhs && ty == ValueType::I32
 		}
 		ExprKind::Convert { op, value } => {
 			let from = operand(value);
@@ -1394,6 +1598,28 @@ mod tests {
 		assert!(matches!(
 			verify(&body, root, &[], 1, &Signatures::default()),
 			Err(VerifyError::LabelOwnedTwice { .. })
+		));
+	}
+
+	/// A sign extension exists only from a width narrower than its type:
+	/// `extend32_s` is an `I64` instruction, and has no `I32` form.
+	#[test]
+	fn a_sign_extension_from_its_type_s_own_width_does_not_exist() {
+		let extend = |ty, op| {
+			let mut body = Body::default();
+			let value = body.push(ExprKind::Int { value: -1 }, ty);
+			let root = body.push(ExprKind::Unary { op, value }, ty);
+			verify(&body, root, &[], 0, &Signatures::default())
+		};
+		assert!(extend(ValueType::I32, UnaryOp::SignExtend16).is_ok());
+		assert!(extend(ValueType::I64, UnaryOp::SignExtend32).is_ok());
+		assert!(matches!(
+			extend(ValueType::I32, UnaryOp::SignExtend32),
+			Err(VerifyError::OpcodeType { .. })
+		));
+		assert!(matches!(
+			extend(ValueType::F64, UnaryOp::SignExtend8),
+			Err(VerifyError::OpcodeType { .. })
 		));
 	}
 

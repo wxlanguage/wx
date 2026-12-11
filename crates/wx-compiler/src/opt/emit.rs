@@ -616,16 +616,28 @@ impl Emitter<'_> {
 						.push(ComputationTask::Finish(node));
 					match self.graph.kind(node) {
 						NodeKind::Unary(_, input)
-						| NodeKind::Convert(_, input) => {
+						| NodeKind::Convert(_, input)
+						| NodeKind::SimdUnary(_, input)
+						| NodeKind::Splat(_, input)
+						| NodeKind::ExtractLane(_, _, input) => {
 							self.pending_computations
 								.push(ComputationTask::Read(input));
 						}
 						NodeKind::Binary(_, lhs, rhs)
-						| NodeKind::Compare(_, lhs, rhs) => {
+						| NodeKind::Compare(_, lhs, rhs)
+						| NodeKind::SimdBinary(_, lhs, rhs) => {
 							self.pending_computations
 								.push(ComputationTask::Read(rhs));
 							self.pending_computations
 								.push(ComputationTask::Read(lhs));
+						}
+						NodeKind::VectorNew(_, lanes) => {
+							for &lane in
+								self.graph.operands[lanes.range()].iter().rev()
+							{
+								self.pending_computations
+									.push(ComputationTask::Read(lane));
+							}
 						}
 						_ => {
 							unreachable!("only pure computations can be nested")
@@ -653,6 +665,31 @@ impl Emitter<'_> {
 					let rhs = self.computation_inputs.pop().unwrap();
 					let lhs = self.computation_inputs.pop().unwrap();
 					ExprKind::Compare { op, lhs, rhs }
+				}
+				NodeKind::SimdUnary(op, _) => ExprKind::SimdUnary {
+					op,
+					value: self.computation_inputs.pop().unwrap(),
+				},
+				NodeKind::SimdBinary(op, ..) => {
+					let rhs = self.computation_inputs.pop().unwrap();
+					let lhs = self.computation_inputs.pop().unwrap();
+					ExprKind::SimdBinary { op, lhs, rhs }
+				}
+				NodeKind::Splat(shape, _) => ExprKind::Splat {
+					shape,
+					value: self.computation_inputs.pop().unwrap(),
+				},
+				NodeKind::ExtractLane(read, lane, _) => ExprKind::ExtractLane {
+					read,
+					lane,
+					vector: self.computation_inputs.pop().unwrap(),
+				},
+				NodeKind::VectorNew(shape, lanes) => {
+					let start = self.computation_inputs.len() - lanes.len();
+					let lanes = self
+						.body
+						.push_list(self.computation_inputs.drain(start..));
+					ExprKind::VectorNew { shape, lanes }
 				}
 				_ => {
 					unreachable!("only pure computations are constructed here")
@@ -876,5 +913,6 @@ fn value_type(ty: ScalarType) -> ValueType {
 		ScalarType::I64 => ValueType::I64,
 		ScalarType::F32 => ValueType::F32,
 		ScalarType::F64 => ValueType::F64,
+		ScalarType::V128 => ValueType::V128,
 	}
 }

@@ -115,8 +115,7 @@ impl<'a> Printer<'a> {
 	/// The file's items, in written order.
 	pub(super) fn file(&self) -> Vec<Sexp> {
 		self.ast
-			.list(self.ast.root)
-			.iter()
+			.ids(self.ast.root)
 			.map(|item| self.item(item))
 			.collect()
 	}
@@ -141,62 +140,68 @@ impl<'a> Printer<'a> {
 
 	// ── Items ───────────────────────────────────────────────────────────────
 
-	fn item(&self, item: &Item) -> Sexp {
-		match *item {
-			Item::Function {
-				pub_at,
-				attributes,
-				signature,
-				block,
-			} => self.function(
+	fn item(&self, id: ItemId) -> Sexp {
+		let mut item = self.item_without_where(id);
+		if let (Sexp::List(items), Some(clause)) =
+			(&mut item, self.where_clause(self.ast.item_scope(id)))
+		{
+			items.push(clause);
+		}
+		item
+	}
+
+	/// `(where (T Bound) ...)`, when a `where (...)` is written.
+	fn where_clause(&self, scope: Option<ItemScope>) -> Option<Sexp> {
+		let predicates = scope?.predicates?;
+		Some(Sexp::head(
+			"where",
+			self.ast.list(predicates.list).iter().map(|predicate| {
+				match *predicate {
+					WherePredicate::Bound { subject, bound } => {
+						Sexp::List(vec![
+							Sexp::atom(self.ty(subject)),
+							Sexp::atom(self.bound(bound)),
+						])
+					}
+				}
+			}),
+		))
+	}
+
+	fn item_without_where(&self, id: ItemId) -> Sexp {
+		let ItemPrefix {
+			attributes, pub_at, ..
+		} = self.ast.item_prefix(id);
+		let generic_params = self.ast.generic_params(id);
+		match self.ast.item(id) {
+			Item::Function { header, body } => self.function(
 				"func",
 				pub_at,
 				attributes,
-				self.ast.signature(signature),
-				Some(block),
-			),
-			Item::FunctionDeclaration {
-				pub_at,
-				attributes,
-				signature,
-			} => self.function(
-				"func",
-				pub_at,
-				attributes,
-				self.ast.signature(signature),
-				None,
-			),
-			Item::PackageFunction {
-				pub_at,
-				attributes,
-				signature,
-				..
-			} => self.function(
-				"package-func",
-				pub_at,
-				attributes,
-				self.ast.signature(signature),
-				None,
+				generic_params,
+				&header,
+				body,
 			),
 			Item::PackageConst {
-				pub_at,
-				attributes,
-				name,
-				ty,
-				..
+				name, ty, default, ..
 			} => Sexp::head(
 				"package-const",
 				self.visibility(pub_at)
 					.into_iter()
 					.chain([Sexp::atom(self.name(name.inner))])
 					.chain(self.attributes(attributes))
-					.chain([Sexp::head("type", [Sexp::atom(self.ty(ty))])]),
+					.chain([Sexp::head("type", [Sexp::atom(self.ty(ty))])])
+					.chain(default.map(|default| {
+						Sexp::head(
+							"default",
+							[Sexp::atom(self.constant(default))],
+						)
+					})),
 			),
 			Item::PackageType {
-				pub_at,
-				attributes,
 				name,
-				type_params,
+				bounds,
+				default,
 				..
 			} => Sexp::head(
 				"package-type",
@@ -204,15 +209,17 @@ impl<'a> Printer<'a> {
 					.into_iter()
 					.chain([Sexp::atom(self.name(name.inner))])
 					.chain(self.attributes(attributes))
-					.chain(self.type_params(type_params)),
+					.chain(self.generic_params(generic_params))
+					.chain(self.declared_bounds(bounds))
+					.chain(default.map(|default| {
+						Sexp::head("default", [Sexp::atom(self.ty(default))])
+					})),
 			),
 			Item::Global {
-				pub_at,
 				mut_at,
 				name,
 				ty,
 				value,
-				attributes,
 			} => Sexp::head(
 				"global",
 				self.visibility(pub_at)
@@ -221,9 +228,9 @@ impl<'a> Printer<'a> {
 					.chain([Sexp::atom(self.name(name.inner))])
 					.chain(self.attributes(attributes))
 					.chain(self.annotation(ty))
-					.chain([self.expr(value)]),
+					.chain(value.map(|value| self.expr(value))),
 			),
-			Item::Export { entry } => {
+			Item::Export { entry, .. } => {
 				Sexp::head("export", [self.export_entry(&entry)])
 			}
 			Item::ExportBlock { entries, .. } => Sexp::head(
@@ -240,24 +247,23 @@ impl<'a> Printer<'a> {
 				..
 			} => Sexp::head(
 				"import",
-				[
-					Sexp::atom(self.text(external_name)),
-					Sexp::atom(self.name(internal_name.inner)),
-				]
-				.into_iter()
-				.chain(
-					self.ast
-						.list(entries)
-						.iter()
-						.map(|entry| self.import_entry(entry)),
-				),
+				self.visibility(pub_at)
+					.into_iter()
+					.chain([
+						Sexp::atom(self.text(external_name)),
+						Sexp::atom(self.name(internal_name.inner)),
+					])
+					.chain(
+						self.ast
+							.list(entries)
+							.iter()
+							.map(|entry| self.import_entry(entry)),
+					),
 			),
 			Item::Enum {
-				pub_at,
 				repr,
 				name,
 				variants,
-				attributes,
 			} => Sexp::head(
 				"enum",
 				self.visibility(pub_at)
@@ -290,25 +296,14 @@ impl<'a> Printer<'a> {
 						}
 					})),
 			),
-			Item::InherentImpl {
-				type_params,
-				target,
-				items,
-				..
-			} => Sexp::head(
+			Item::InherentImpl { target, items, .. } => Sexp::head(
 				"impl",
 				[Sexp::atom(self.type_path(target.segments))]
 					.into_iter()
-					.chain(self.type_params(type_params))
-					.chain(
-						self.ast
-							.list(items)
-							.iter()
-							.map(|item| self.impl_item(item)),
-					),
+					.chain(self.generic_params(generic_params))
+					.chain(self.ast.ids(items).map(|item| self.item(item))),
 			),
 			Item::TraitImpl {
-				type_params,
 				trait_name,
 				target,
 				items,
@@ -316,33 +311,21 @@ impl<'a> Printer<'a> {
 			} => Sexp::head(
 				"impl",
 				[
-					Sexp::atom(self.type_path(trait_name.segments)),
-					Sexp::atom("for"),
 					Sexp::atom(self.type_path(target.segments)),
+					Sexp::atom(":"),
+					Sexp::atom(self.type_path(trait_name.segments)),
 				]
 				.into_iter()
-				.chain(self.type_params(type_params))
-				.chain(
-					self.ast
-						.list(items)
-						.iter()
-						.map(|item| self.impl_item(item)),
-				),
+				.chain(self.generic_params(generic_params))
+				.chain(self.ast.ids(items).map(|item| self.item(item))),
 			),
-			Item::Struct {
-				pub_at,
-				attributes,
-				name,
-				type_params,
-				fields,
-				..
-			} => Sexp::head(
+			Item::Struct { name, fields, .. } => Sexp::head(
 				"struct",
 				self.visibility(pub_at)
 					.into_iter()
 					.chain([Sexp::atom(self.name(name.inner))])
 					.chain(self.attributes(attributes))
-					.chain(self.type_params(type_params))
+					.chain(self.generic_params(generic_params))
 					.chain(self.ast.list(fields).iter().map(|field| {
 						Sexp::head(
 							"field",
@@ -352,12 +335,7 @@ impl<'a> Printer<'a> {
 						)
 					})),
 			),
-			Item::Memory {
-				pub_at,
-				attributes,
-				name,
-				size,
-			} => Sexp::head(
+			Item::Memory { name, size } => Sexp::head(
 				"memory",
 				self.visibility(pub_at)
 					.into_iter()
@@ -365,55 +343,29 @@ impl<'a> Printer<'a> {
 					.chain(self.attributes(attributes))
 					.chain([Sexp::atom(self.ty(size))]),
 			),
-			Item::Const {
-				pub_at,
-				name,
-				ty,
-				value,
-				attributes,
-			} => Sexp::head(
+			Item::Const { name, ty, value } => Sexp::head(
 				"const",
 				self.visibility(pub_at)
 					.into_iter()
 					.chain([Sexp::atom(self.name(name.inner))])
 					.chain(self.attributes(attributes))
 					.chain(self.annotation(ty))
-					.chain([self.expr(value)]),
+					.chain(value.map(|value| self.expr(value))),
 			),
-			Item::Module {
-				pub_at,
-				name,
-				items,
-				..
-			} => Sexp::head(
+			Item::Module { name, items, .. } => Sexp::head(
 				"mod",
 				self.visibility(pub_at)
 					.into_iter()
 					.chain([Sexp::atom(self.name(name.inner))])
-					.chain(
-						self.ast.list(items).iter().map(|item| self.item(item)),
-					),
+					.chain(self.ast.ids(items).map(|item| self.item(item))),
 			),
-			Item::ModuleDeclaration { pub_at, name } => Sexp::head(
+			Item::ModuleDeclaration { name } => Sexp::head(
 				"mod-decl",
 				self.visibility(pub_at)
 					.into_iter()
 					.chain([Sexp::atom(self.name(name.inner))]),
 			),
-			Item::PackageInstance {
-				pub_at,
-				package,
-				alias,
-			} => Sexp::head(
-				"package",
-				self.visibility(pub_at).into_iter().chain([
-					Sexp::atom(self.text(package)),
-					Sexp::atom(self.name(alias.inner)),
-				]),
-			),
 			Item::Trait {
-				pub_at,
-				attributes,
 				name,
 				supertraits,
 				items,
@@ -429,16 +381,9 @@ impl<'a> Printer<'a> {
 							[Sexp::atom(self.bound(bound))],
 						)
 					}))
-					.chain(
-						self.ast
-							.list(items)
-							.iter()
-							.map(|item| self.trait_item(item)),
-					),
+					.chain(self.ast.ids(items).map(|item| self.item(item))),
 			),
 			Item::TypeSet {
-				pub_at,
-				attributes,
 				name,
 				bounds,
 				members,
@@ -455,120 +400,31 @@ impl<'a> Printer<'a> {
 						Sexp::atom(self.type_path(member.segments))
 					})),
 			),
-			Item::Use { pub_at, tree } => Sexp::head(
+			Item::Use { tree } => Sexp::head(
 				"use",
 				self.visibility(pub_at)
 					.into_iter()
 					.chain([self.use_tree(String::new(), tree)]),
 			),
 			Item::TypeAlias {
-				pub_at,
-				name,
-				type_params,
-				body,
-				attributes,
-				..
+				name, bounds, body, ..
 			} => Sexp::head(
 				"type",
 				self.visibility(pub_at)
 					.into_iter()
 					.chain([Sexp::atom(self.name(name.inner))])
 					.chain(self.attributes(attributes))
-					.chain(self.type_params(type_params))
+					.chain(self.generic_params(generic_params))
+					.chain(self.declared_bounds(bounds))
 					.chain(body.map(|body| Sexp::atom(self.ty(body)))),
 			),
 		}
 	}
 
-	fn impl_item(&self, item: &ImplItem) -> Sexp {
-		match *item {
-			ImplItem::Function {
-				pub_at,
-				attributes,
-				signature,
-				block,
-			} => self.function(
-				"func",
-				pub_at,
-				attributes,
-				self.ast.signature(signature),
-				Some(block),
-			),
-			ImplItem::Constant {
-				pub_at,
-				name,
-				ty,
-				value,
-				attributes,
-			} => Sexp::head(
-				"const",
-				self.visibility(pub_at)
-					.into_iter()
-					.chain([Sexp::atom(self.name(name.inner))])
-					.chain(self.attributes(attributes))
-					.chain(self.annotation(ty))
-					.chain([self.expr(value)]),
-			),
-			ImplItem::AssocType {
-				pub_at,
-				name,
-				ty,
-				attributes,
-			} => Sexp::head(
-				"type",
-				self.visibility(pub_at)
-					.into_iter()
-					.chain([Sexp::atom(self.name(name.inner))])
-					.chain(self.attributes(attributes))
-					.chain([Sexp::atom(self.ty(ty))]),
-			),
-		}
-	}
-
-	fn trait_item(&self, item: &TraitItem) -> Sexp {
-		match *item {
-			TraitItem::Function {
-				attributes,
-				signature,
-				body,
-			} => self.function(
-				"func",
-				None,
-				attributes,
-				self.ast.signature(signature),
-				body,
-			),
-			TraitItem::Const {
-				name,
-				attributes,
-				ty,
-				value,
-			} => Sexp::head(
-				"const",
-				[Sexp::atom(self.name(name.inner))]
-					.into_iter()
-					.chain(self.attributes(attributes))
-					.chain(self.annotation(Some(ty)))
-					.chain(value.map(|value| self.expr(value))),
-			),
-			TraitItem::AssociatedType {
-				name,
-				attributes,
-				bounds,
-				value,
-			} => Sexp::head(
-				"type",
-				[Sexp::atom(self.name(name.inner))]
-					.into_iter()
-					.chain(self.attributes(attributes))
-					.chain(bounds.map(|bound| {
-						Sexp::head("bounds", [Sexp::atom(self.bound(bound))])
-					}))
-					.chain(value.map(|value| {
-						Sexp::head("default", [Sexp::atom(self.ty(value))])
-					})),
-			),
-		}
+	/// `(bounds ..)` for what a declared type satisfies, when written.
+	fn declared_bounds(&self, bounds: Option<BoundId>) -> Option<Sexp> {
+		bounds
+			.map(|bound| Sexp::head("bounds", [Sexp::atom(self.bound(bound))]))
 	}
 
 	/// `(head pub name (attr ..) (type-params ..) (params ..) (result ..)
@@ -578,34 +434,36 @@ impl<'a> Printer<'a> {
 		head: &str,
 		pub_at: Option<TextOffset>,
 		attributes: List<Attribute>,
-		signature: &FunctionSignature,
+		generic_params: List<GenericParam>,
+		header: &FunctionHeader,
 		block: Option<BlockId>,
 	) -> Sexp {
 		Sexp::head(
 			head,
 			self.visibility(pub_at)
 				.into_iter()
-				.chain(self.signature(signature, attributes))
+				.chain(self.header(header, attributes, generic_params))
 				.chain(block.map(|block| self.block("block", None, block))),
 		)
 	}
 
-	/// A signature's name and parts, with the attributes after the name.
-	fn signature(
+	/// A header's name and parts, with the attributes after the name.
+	fn header(
 		&self,
-		signature: &FunctionSignature,
+		header: &FunctionHeader,
 		attributes: List<Attribute>,
+		generic_params: List<GenericParam>,
 	) -> impl Iterator<Item = Sexp> + use<'_, 'a> {
 		let params =
-			self.ast.list(signature.params).iter().map(|param| {
+			self.ast.list(header.params).iter().map(|param| {
 				Sexp::List(self.bound_to(param.binding, param.ty))
 			});
-		[Sexp::atom(self.name(signature.name.inner))]
+		[Sexp::atom(self.name(header.name.inner))]
 			.into_iter()
 			.chain(self.attributes(attributes))
-			.chain(self.type_params(signature.type_params))
+			.chain(self.generic_params(generic_params))
 			.chain([Sexp::head("params", params)])
-			.chain(signature.result.map(|result| {
+			.chain(header.result.map(|result| {
 				Sexp::head("result", [Sexp::atom(self.ty(result))])
 			}))
 	}
@@ -644,23 +502,23 @@ impl<'a> Printer<'a> {
 	}
 
 	/// `(type-params T (U Bound) (const N u32))`, when any is written.
-	fn type_params(&self, params: List<TypeParam>) -> Option<Sexp> {
+	fn generic_params(&self, params: List<GenericParam>) -> Option<Sexp> {
 		let params = self.ast.list(params);
 		(!params.is_empty()).then(|| {
 			Sexp::head(
-				"type-params",
+				"generic-params",
 				params.iter().map(|param| match *param {
-					TypeParam::Type { name, bounds: None } => {
+					GenericParam::Type { name, bounds: None } => {
 						Sexp::atom(self.name(name.inner))
 					}
-					TypeParam::Type {
+					GenericParam::Type {
 						name,
 						bounds: Some(bounds),
 					} => Sexp::List(vec![
 						Sexp::atom(self.name(name.inner)),
 						Sexp::atom(self.bound(bounds)),
 					]),
-					TypeParam::Const { name, ty, .. } => Sexp::head(
+					GenericParam::Const { name, ty, .. } => Sexp::head(
 						"const",
 						[
 							Sexp::atom(self.name(name.inner)),
@@ -685,17 +543,31 @@ impl<'a> Printer<'a> {
 			ImportEntry::Declaration {
 				external_name,
 				declaration,
+				..
 			} => {
 				let external =
 					external_name.map(|name| Sexp::atom(self.text(name)));
 				match declaration {
-					ImportDeclaration::Function { signature } => Sexp::head(
-						"func",
-						external.into_iter().chain(self.signature(
-							self.ast.signature(signature),
-							List::EMPTY,
-						)),
-					),
+					ImportDeclaration::Function { header, scope, .. } => {
+						let scope = scope.map(|scope| self.ast.scope(scope));
+						Sexp::head(
+							"func",
+							external
+								.into_iter()
+								.chain(
+									self.header(
+										&header,
+										List::EMPTY,
+										scope
+											.and_then(|scope| scope.params)
+											.map_or(List::EMPTY, |params| {
+												params.list
+											}),
+									),
+								)
+								.chain(self.where_clause(scope)),
+						)
+					}
 					ImportDeclaration::Global { mut_at, name, ty } => {
 						Sexp::head(
 							"global",
@@ -773,6 +645,67 @@ impl<'a> Printer<'a> {
 							.map(|branch| self.use_tree(String::new(), branch)),
 					),
 				)
+			}
+			UseTree::Package {
+				package,
+				type_args,
+				rest,
+			} => {
+				prefix.push_str("package(");
+				prefix.push_str(self.text(package));
+				prefix.push(')');
+				if let Some(args) = type_args {
+					let args = self.ast.type_args(args);
+					prefix.push_str("::<");
+					if let Some(labels) = args.labels {
+						let values = self.ast.list(args.values);
+						let entries: Vec<String> = self
+							.ast
+							.list(labels)
+							.iter()
+							.zip(values)
+							.enumerate()
+							.map(|(at, (label, &argument))| {
+								let label = self.name(label.inner);
+								if self.ast.is_shorthand(args, at) {
+									label.to_string()
+								} else {
+									format!(
+										"{label} = {}",
+										self.type_argument(argument)
+									)
+								}
+							})
+							.collect();
+						prefix.push_str(&entries.join(", "));
+					}
+					prefix.push('>');
+				}
+				match rest {
+					UsePackageRest::Alias(alias) => Sexp::head(
+						"as",
+						[
+							Sexp::Atom(prefix),
+							Sexp::atom(self.name(alias.inner)),
+						],
+					),
+					UsePackageRest::Path(rest) => {
+						prefix.push_str("::");
+						self.use_tree(prefix, rest)
+					}
+					UsePackageRest::Group { branches, .. } => Sexp::head(
+						"group",
+						[Sexp::Atom(prefix)].into_iter().chain(
+							self.ast.ids(branches).map(|branch| {
+								self.use_tree(String::new(), branch)
+							}),
+						),
+					),
+					UsePackageRest::Glob => {
+						prefix.push_str("::*");
+						Sexp::Atom(prefix)
+					}
+				}
 			}
 		}
 	}
@@ -943,6 +876,7 @@ impl<'a> Printer<'a> {
 				header,
 				block,
 			} => self.headed_block("loop", label, header, block),
+			Expression::Ident(name) => Sexp::atom(self.name(name)),
 			Expression::Path(segments) => {
 				Sexp::Atom(self.path(self.ast.list(segments), "::"))
 			}
@@ -1001,15 +935,21 @@ impl<'a> Printer<'a> {
 
 	fn named(
 		&self,
-		arguments: List<NamedArgument>,
+		arguments: NamedList,
 	) -> impl Iterator<Item = Sexp> + use<'_, 'a> {
-		self.ast.list(arguments).iter().map(|argument| {
-			let name = Sexp::atom(self.name(argument.name.inner));
-			match argument.value {
-				None => name,
-				Some(value) => Sexp::List(vec![name, self.expr(value)]),
-			}
-		})
+		self.ast
+			.list(arguments.labels)
+			.iter()
+			.zip(self.ast.list(arguments.values))
+			.enumerate()
+			.map(move |(at, (label, &value))| {
+				let name = Sexp::atom(self.name(label.inner));
+				if self.ast.is_shorthand(arguments, at) {
+					name
+				} else {
+					Sexp::List(vec![name, self.expr(value)])
+				}
+			})
 	}
 
 	// ── Patterns ────────────────────────────────────────────────────────────
@@ -1111,6 +1051,7 @@ impl<'a> Printer<'a> {
 			TypeExpression::Error => "<error>".to_string(),
 			TypeExpression::Infer => "_".to_string(),
 			TypeExpression::Never => "!".to_string(),
+			TypeExpression::Ident(name) => self.name(name).to_string(),
 			TypeExpression::Path(segments) => self.type_path(segments),
 			TypeExpression::Tuple { elements } => {
 				match self.ast.list(elements) {
@@ -1187,31 +1128,10 @@ impl<'a> Printer<'a> {
 					.ast
 					.list(bindings)
 					.iter()
-					.map(|binding| {
-						let name = self.name(binding.name.inner);
-						match binding.kind {
-							AssocBindingKind::Equals(ty) => {
-								format!("{name} = {}", self.ty(ty))
-							}
-							AssocBindingKind::Bound(bound) => {
-								format!("{name}: {}", self.bound(bound))
-							}
-							AssocBindingKind::ConstRepresentable {
-								ty, ..
-							} => {
-								format!("const {name}: {}", self.ty(ty))
-							}
-							AssocBindingKind::ConstEquals { value, .. } => {
-								format!(
-									"const {name} = {}",
-									self.constant(value)
-								)
-							}
-						}
-					})
+					.map(|&binding| self.generic_binding(binding))
 					.collect::<Vec<_>>()
 					.join(", ");
-				format!("{} where {{ {bindings} }}", self.type_path(path))
+				format!("{}::{{ {bindings} }}", self.type_path(path))
 			}
 			BoundExpression::BoundList(bounds) => self
 				.ast
@@ -1242,18 +1162,39 @@ impl<'a> Printer<'a> {
 		}
 	}
 
-	/// A type argument; a constant named by a path is marked `const`, which
-	/// is what tells it from a type.
-	fn type_argument(&self, argument: TypeArgument) -> String {
+	/// A generic argument.
+	fn type_argument(&self, argument: GenericArgument) -> String {
 		match argument {
-			TypeArgument::Type(ty) => self.ty(ty),
-			TypeArgument::Const(constant) => {
-				match self.ast.constant(constant) {
-					ConstArgument::Path(_) => {
-						format!("const {}", self.constant(constant))
-					}
-					_ => self.constant(constant),
-				}
+			GenericArgument::Type(ty) => self.ty(ty),
+			GenericArgument::Const(constant) => self.constant(constant),
+		}
+	}
+
+	/// One entry of a type-level `{ .. }` binding block.
+	fn generic_binding(&self, binding: GenericBinding) -> String {
+		let name = self.name(binding.name.inner);
+		match binding.kind {
+			GenericBindingKind::TypeBound(bound) => {
+				format!("{name}: {}", self.bound(bound))
+			}
+			GenericBindingKind::TypeEquals(ty) => {
+				format!("{name} == {}", self.ty(ty))
+			}
+			GenericBindingKind::TypeBoundEquals(bound, ty) => {
+				format!("{name}: {} == {}", self.bound(bound), self.ty(ty))
+			}
+			GenericBindingKind::ConstType(ty) => {
+				format!("const {name}: {}", self.ty(ty))
+			}
+			GenericBindingKind::ConstEquals(value) => {
+				format!("const {name} == {}", self.constant(value))
+			}
+			GenericBindingKind::ConstTypeEquals(ty, value) => {
+				format!(
+					"const {name}: {} == {}",
+					self.ty(ty),
+					self.constant(value)
+				)
 			}
 		}
 	}
@@ -1298,17 +1239,43 @@ impl<'a> Printer<'a> {
 			.join("::")
 	}
 
+	/// A segment and its arguments: positional ones after `turbofish`,
+	/// named ones always after `::`.
 	fn segment(&self, segment: &PathSegment, turbofish: &str) -> String {
 		let name = self.name(segment.ident.inner);
-		let arguments = self.ast.list(segment.type_args);
-		if arguments.is_empty() {
+		let Some(args) = self.ast.segment_type_args(segment) else {
 			return name.to_string();
-		}
-		let arguments = arguments
-			.iter()
-			.map(|&argument| self.type_argument(argument))
-			.collect::<Vec<_>>()
-			.join(", ");
-		format!("{name}{turbofish}<{arguments}>")
+		};
+		let values = self.ast.list(args.values);
+		let (open, arguments): (_, Vec<String>) = match args.labels {
+			None => (
+				turbofish,
+				values
+					.iter()
+					.map(|&argument| self.type_argument(argument))
+					.collect(),
+			),
+			Some(labels) => (
+				"::",
+				self.ast
+					.list(labels)
+					.iter()
+					.zip(values)
+					.enumerate()
+					.map(|(at, (label, &argument))| {
+						let label = self.name(label.inner);
+						if self.ast.is_shorthand(args, at) {
+							label.to_string()
+						} else {
+							format!(
+								"{label} = {}",
+								self.type_argument(argument)
+							)
+						}
+					})
+					.collect(),
+			),
+		};
+		format!("{name}{open}<{}>", arguments.join(", "))
 	}
 }

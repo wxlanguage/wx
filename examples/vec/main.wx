@@ -10,6 +10,8 @@
 //   └──────────────┴───────────┴─────────────┴─────────────────┴──── ·· ─┘
 //   0          DATA_END                                     next    heap end
 
+use ptr::RawPtr;
+
 #[memory_limits{ min_pages: 1 }]
 memory heap: u32;
 
@@ -24,7 +26,7 @@ impl BumpAllocator {
     }
 }
 
-impl Allocator for BumpAllocator {
+impl BumpAllocator: Allocator {
     type Mem = heap;
 
     func allocate(self: heap::*Self, layout: Layout<heap>) -> heap::*u8 {
@@ -41,7 +43,9 @@ pub struct Vec<T>(
     alloc: heap::*BumpAllocator,
 );
 
-impl<T: StackValue> Vec<T> {
+impl<
+    T: StackValue + Sized::{ const SIZE: heap::Size, const ALIGN: heap::Size },
+> Vec<T> {
     #[inline]
     pub func new(alloc: heap::*BumpAllocator) -> Self {
         Self{ buf: RawPtr::null(), len: 0, cap: 0, alloc }
@@ -59,12 +63,12 @@ impl<T: StackValue> Vec<T> {
         if (self.len == self.cap) {
             local new_cap = if (self.cap == 0) { 4 } else { self.cap * 2 };
             local new_buf = self.alloc.allocate(Layout::array::<T>(new_cap));
-            memory_copy(
+            intrinsics::memory_copy(
                 new_buf,
-                self.buf.cast::<u8>().as_ref(),
-                self.len * size_of::<T, heap>(),
+                self.buf.cast::<U = u8>().as_ref(),
+                self.len * T::SIZE,
             );
-            self.buf = RawPtr::from_ptr(transmute(new_buf));
+            self.buf = RawPtr::from_ptr(intrinsics::transmute(new_buf));
             self.cap = new_cap;
         }
 
@@ -89,16 +93,18 @@ impl<T: StackValue> Vec<T> {
 
     #[inline]
     pub func as_slice(self: heap::*Self) -> heap::&[T] {
-        slice_from_parts(self.buf.as_ref(), self.len)
+        ptr::slice_from_parts(self.buf.as_ref(), self.len)
     }
 }
 
 // Places a `BumpAllocator` at `DATA_END` and points it just past itself, so
 // every later allocation lands in the free region that follows.
 func bootstrap_allocator() -> heap::*BumpAllocator {
-    local self_ptr: heap::*BumpAllocator = transmute(heap::DATA_END);
+    local self_ptr: heap::*BumpAllocator =
+        intrinsics::transmute(heap::DATA_END);
     self_ptr.* = BumpAllocator::from_addr(
-        transmute::<_, u32>(heap::DATA_END) + size_of::<BumpAllocator, heap>(),
+        intrinsics::transmute::<Into = u32>(heap::DATA_END)
+            + <BumpAllocator as Sized>::SIZE,
     );
     self_ptr
 }
@@ -106,7 +112,7 @@ func bootstrap_allocator() -> heap::*BumpAllocator {
 // Pushes 1..=10 through three reallocations and returns their sum (55).
 pub func demo() -> i32 {
     local alloc = bootstrap_allocator();
-    local v = Vec::<i32>::new_in(alloc);
+    local v = Vec::new_in(alloc);
 
     loop (n: i32 = 1) {
         if (n > 10) { break };

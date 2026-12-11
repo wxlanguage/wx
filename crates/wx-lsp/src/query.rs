@@ -27,11 +27,10 @@ pub(crate) fn references(sema: &Semantics) -> References {
 }
 
 /// Which of the entries at one name is the one it means where it is used:
-/// the value, then the type, then the label.
+/// the resolved name, then the label.
 fn priority(site: Site) -> u8 {
 	match site {
-		Site::Value(_) => 2,
-		Site::Type(_) => 1,
+		Site::Name(_) => 1,
 		Site::Label(_) => 0,
 	}
 }
@@ -84,7 +83,7 @@ pub(crate) fn resolutions_in(
 ) -> impl Iterator<Item = (SourceSpan, Reference)> + '_ {
 	// The least site of `file`: the empty span at its start, first role.
 	let start =
-		Site::Type(SourceSpan::new(file, TextSpan::empty_at(TextOffset::ZERO)));
+		Site::Name(SourceSpan::new(file, TextSpan::empty_at(TextOffset::ZERO)));
 	let mut entries = references
 		.range(start..)
 		.take_while(move |(site, _)| site.span().file_id == file)
@@ -107,15 +106,15 @@ pub(crate) fn resolutions_in(
 	})
 }
 
-/// Every resolved meaning of the name written at exactly `span`: one per
-/// role it plays there (a shorthand argument is a label and a value).
+/// Every resolved meaning of the name written at exactly `span`, with the
+/// role it plays there: a shorthand argument is a label and a value.
 pub(crate) fn references_at(
 	references: &References,
 	span: SourceSpan,
-) -> impl Iterator<Item = Reference> + '_ {
+) -> impl Iterator<Item = (Site, Reference)> + '_ {
 	references
-		.range(Site::Type(span)..=Site::Label(span))
-		.map(|(_, &reference)| reference)
+		.range(Site::Name(span)..=Site::Label(span))
+		.map(|(&site, &reference)| (site, reference))
 }
 
 /// Every resolved name referring to `definition`, in source order and
@@ -224,9 +223,8 @@ pub(crate) fn definition_target(
 }
 
 /// Whether the compiler provides `definition`, with no wx definition behind
-/// it: a function core leaves to the compiler (a package function of core's,
-/// as `transmute` or an intrinsic, and `Slice`'s bodiless `len` and
-/// `as_ref`), a primitive type or a literal kind. A function core writes a
+/// it: a function core leaves to the compiler (an `#[intrinsic]`, as
+/// `transmute`, and `Slice`'s bodiless `len`), a primitive type or a literal kind. A function core writes a
 /// body for is an ordinary function, even when that body calls one of these.
 pub(crate) fn is_compiler_provided(
 	sema: &Semantics,
@@ -246,9 +244,7 @@ pub(crate) fn is_compiler_provided(
 		) => function,
 		_ => return false,
 	};
-	decls.is_core_package_function(function)
-		|| [decls.intrinsics.slice_len, decls.intrinsics.slice_as_ref]
-			.contains(&Some(function))
+	decls.is_intrinsic(function) || decls.intrinsics.slice_len == Some(function)
 }
 
 /// Every declared name that has a written name, with where it is written. A
@@ -285,10 +281,10 @@ pub(crate) fn definitions(
 			});
 		}
 	}
-	for env in sema.generic_envs.frames() {
-		for index in 0..sema.generic_envs.param_names(env).len() {
-			add(Definition::TypeParam {
-				env,
+	for frame in sema.generic_frames.frames() {
+		for index in 0..sema.generic_frames.params(frame).len() {
+			add(Definition::GenericParam {
+				frame,
 				index: index as u32,
 			});
 		}
@@ -469,14 +465,14 @@ mod tests {
 		}
 
 		fn ty(&self, context: &str, name: &str) -> Reference {
-			self.get(Site::Type(self.span(context, name)))
+			self.get(Site::Name(self.span(context, name)))
 				.unwrap_or_else(|| {
 					panic!("type `{name}` in `{context}` was not recorded")
 				})
 		}
 
 		fn value(&self, context: &str, name: &str) -> Reference {
-			self.get(Site::Value(self.span(context, name)))
+			self.get(Site::Name(self.span(context, name)))
 				.unwrap_or_else(|| {
 					panic!("`{name}` in `{context}` was not recorded")
 				})
@@ -783,8 +779,9 @@ mod tests {
 				take{ x };
 			}
 		"});
-		let found: Vec<_> =
-			references_at(&a.references, a.span("{ x }", "x")).collect();
+		let found: Vec<_> = references_at(&a.references, a.span("{ x }", "x"))
+			.map(|(_, reference)| reference)
+			.collect();
 		// The parameter it labels, and the local it supplies.
 		assert_eq!(found.len(), 2, "{found:?}");
 		assert!(found.contains(&a.label("{ x }", "x")));
@@ -842,7 +839,7 @@ mod tests {
 			}))
 		};
 		let provided = |definition| is_compiler_provided(&a.sema, definition);
-		// A package function of core's is supplied by the compiler; a core
+		// An intrinsic is supplied by the compiler; a core
 		// function with a body, even one calling it, is an ordinary one.
 		assert!(provided(function("transmute")));
 		assert!(!provided(function("slice_from_parts")));

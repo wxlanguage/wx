@@ -1,0 +1,32 @@
+---
+source: crates/wx-compiler/src/ast/tests.rs
+expression: case.tree()
+---
+(func f
+  (generic-params T)
+  (params (x T))
+  (result T)
+  (block x)
+  (where (T Eq + Hash)))
+
+(func g (params) (where (Self Eq)))
+
+(struct Pair (generic-params T) (field a T) (field b T) (where (T Eq)))
+
+(trait Show
+  (supertraits Format)
+  (func shown
+    (generic-params (M Memory))
+    (params (self M::&Self))
+    (where (Self Slice::{ Value: Sized })))
+  (where (Self StackValue)))
+
+(impl Pair<T> : Show (generic-params T) (where (T Show)))
+
+(impl Pair<T> (generic-params T) (where (T Eq)))
+
+(type Same (generic-params T) Pair<T> (where (T Eq)))
+
+(package-type Item (where (Item Eq)))
+
+(import "env" env (func log (params (x i32)) (where (Self Eq))))

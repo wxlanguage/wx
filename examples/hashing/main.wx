@@ -23,7 +23,7 @@ trait Hasher: StackValue {
     /// Absorb a 32-bit word as its four little-endian bytes.
     #[inline]
     func write_u32(self: Self, word: u32) -> Self {
-        loop (state = self, rest = u64_extend_u32(word), i: u64 = 0) {
+        loop (state = self, rest = word.extend_u64(), i: u64 = 0) {
             if (i == 4) { break state };
             (state.write_byte(low_byte(rest)), rest >> 8, i + 1)
         }
@@ -65,7 +65,7 @@ trait Hash: StackValue {
 /// The low byte of a word, used by the trait's derived word methods.
 #[inline]
 func low_byte(word: u64) -> u8 {
-    transmute::<i32, u8>(i32_wrap_i64(transmute::<u64, i64>(word & 0xff)))
+    word.wrap_u8()
 }
 
 // FNV-1a: https://en.wikipedia.org/wiki/Fowler%E2%80%93Noll%E2%80%93Vo_hash_function
@@ -89,15 +89,10 @@ impl Fnv {
 // `write_bytes` and `hash` are derived in the trait; a hasher may override the
 // word/byte-run methods as fast paths, as long as it computes the same hash the
 // default would.
-impl Hasher for Fnv {
+impl Fnv: Hasher {
     #[inline]
     func write_byte(self: Self, byte: u8) -> Self {
-        Self{
-            value: fnv_byte(
-                self.value,
-                u64_extend_u32(transmute::<u8, u32>(byte)),
-            ),
-        }
+        Self{ value: fnv_byte(self.value, byte.extend_u64()) }
     }
 
     func finish(self: Self) -> u64 {
@@ -105,21 +100,21 @@ impl Hasher for Fnv {
     }
 }
 
-impl Hash for i32 {
+impl i32: Hash {
     #[inline]
     func hash<H: Hasher>(self: Self, state: H) -> H {
-        state.write_u32(transmute::<i32, u32>(self))
+        state.write_u32(intrinsics::transmute::<Into = u32>(self))
     }
 }
 
-impl Hash for u32 {
+impl u32: Hash {
     #[inline]
     func hash<H: Hasher>(self: Self, state: H) -> H {
         state.write_u32(self)
     }
 }
 
-impl Hash for u64 {
+impl u64: Hash {
     #[inline]
     func hash<H: Hasher>(self: Self, state: H) -> H {
         state.write_u64(self)
@@ -130,11 +125,11 @@ impl Hash for u64 {
 /// is not part of the value and may be uninitialized.
 struct Point(x: i32, y: i32);
 
-impl Hash for Point {
+impl Point: Hash {
     #[inline]
     func hash<H: Hasher>(self: Self, state: H) -> H {
-        local s = state.write_u32(transmute::<i32, u32>(self.x));
-        s.write_u32(transmute::<i32, u32>(self.y))
+        local s = state.write_u32(intrinsics::transmute::<Into = u32>(self.x));
+        s.write_u32(intrinsics::transmute::<Into = u32>(self.y))
     }
 }
 
@@ -145,7 +140,7 @@ memory heap: u32;
 /// `Str` is a `StackValue` and hashing one allocates nothing.
 struct Str(bytes: heap::&[u8]);
 
-impl Hash for Str {
+impl Str: Hash {
     func hash<H: Hasher>(self: Self, state: H) -> H {
         // Length-prefix variable-length data, so nested values stay distinct.
         local s = state.write_u32(self.bytes.len());

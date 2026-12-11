@@ -1,14 +1,19 @@
 // cat: copies standard input to standard output until it ends.
-package "wasi" as wasi;
-use wasi::{Fd, heap};
+
+#[memory_limits{ min_pages: 1 }]
+memory heap: u32;
+
+use package("wasi")::<M = heap>::{Fd, IoScratch};
+use package("alloc")::BumpAllocator;
 
 func main() {
-    local arena = wasi::arena();
-    local buffer = arena.allocate_slice_uninit::<u8>(4096);
+    local arena = BumpAllocator::<Mem = heap>::bootstrap(heap);
+    local scratch = IoScratch::new_in(arena);
+    local buffer = arena.allocate_slice_uninit::<T = u8>(4096);
     loop {
-        local chunk = Fd::STDIN.read(arena, buffer);
+        local chunk = Fd::STDIN.read(scratch, buffer).or_exit();
         if (chunk.len() == 0) { break };
-        Fd::STDOUT.write(arena, chunk);
+        Fd::STDOUT.write_all(scratch, chunk).or_exit();
     }
 }
 

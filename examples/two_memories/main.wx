@@ -47,15 +47,15 @@ const RULES: policy::&[u8] = [
 // memory's own address type, so the same code serves a 32-bit and a 64-bit
 // memory.
 func be16<M: Memory>(bytes: M::&[u8], at: M::Size) -> u32 {
-    transmute::<u8, u32>(bytes[at]) * 256 + transmute::<u8, u32>(bytes[at + 1])
+    bytes[at].extend_u32() * 256 + bytes[at + 1].extend_u32()
 }
 
 func decide(packet: host::io::&[u8]) -> Verdict {
     // Check lengths explicitly so a bad packet is a verdict, not a trap.
     if (packet.len() < HEADER_LEN) { return Verdict::Malformed };
     if (packet[0] != 1) { return Verdict::Malformed };
-    if (HEADER_LEN + transmute::<u8, u32>(packet[4]) != packet.len()) {
-        return Verdict::Malformed
+    if (HEADER_LEN + packet[4].extend_u32() != packet.len()) {
+        return Verdict::Malformed;
     }
 
     local protocol = packet[1];

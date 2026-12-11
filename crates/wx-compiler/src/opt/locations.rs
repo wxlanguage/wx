@@ -28,6 +28,9 @@ pub struct Locations<'a> {
 	effects: Vec<Location>,
 	/// The enclosing construct's position; only the root has no entry.
 	entries: Vec<Option<Location>>,
+	/// Per region, how many loops enclose its gaps: a loop body counts
+	/// itself; an arm shares its construct's depth.
+	loop_depths: Vec<u32>,
 	joins: Vec<JoinLocation>,
 	row_starts: Vec<usize>,
 	rows: Vec<Location>,
@@ -57,6 +60,7 @@ impl<'a> Locations<'a> {
 			function,
 			effects: vec![initial; function.effects.len()],
 			entries: vec![None; function.regions.len()],
+			loop_depths: vec![0; function.regions.len()],
 			joins: vec![
 				JoinLocation::Exit { owner: root };
 				function.joins.len()
@@ -68,6 +72,12 @@ impl<'a> Locations<'a> {
 		while let Some((id, entry)) = pending.pop() {
 			locations.entries[usize::from(id)] = entry;
 			let region = &function.regions[usize::from(id)];
+			// A region is reached from its entry's region, already walked.
+			let enclosing = entry.map_or(0, |entry| {
+				locations.loop_depths[usize::from(entry.region)]
+			});
+			locations.loop_depths[usize::from(id)] = enclosing
+				+ u32::from(matches!(region.kind, RegionKind::Loop { .. }));
 			match region.kind {
 				RegionKind::Block { exit } => locations.exit(exit, id),
 				RegionKind::Loop { header, exit } => {
@@ -149,6 +159,12 @@ impl<'a> Locations<'a> {
 		self.entries[usize::from(region)]
 	}
 
+	/// How many loops enclose `location`: 0 outside any loop, 1 in a loop's
+	/// body or in an arm or block inside it, and so on.
+	pub fn loop_depth(&self, location: Location) -> u32 {
+		self.loop_depths[usize::from(location.region)]
+	}
+
 	/// If/switch wrappers own arms but do not have an executable sequence.
 	pub fn is_executable(&self, region: RegionId) -> bool {
 		!matches!(
@@ -201,6 +217,88 @@ mod tests {
 				effect
 			);
 		}
+	}
+
+	/// Loop depth counts the loops on a region's chain of entries: a loop
+	/// in an arm outside any loop is at depth 1, an arm inside a loop shares
+	/// the loop's depth, and a loop inside a loop is one deeper.
+	#[test]
+	fn loop_depth_counts_the_enclosing_loops() {
+		let graph = graph_of(
+			r#"
+			func f(n: i32, c: Bool) -> i32 {
+				local mut total: i32 = 0;
+				if (c) {
+					loop (i: i32 = 0) {
+						if (i == n) { break };
+						total = total + i;
+						continue i + 1;
+					};
+				};
+				loop (i: i32 = 0) {
+					if (i == n) { break };
+					loop (j: i32 = 0) {
+						if (j == i) { break };
+						total = total + j;
+						continue j + 1;
+					};
+					continue i + 1;
+				};
+				total
+			}
+			export { f as "f" }
+		"#,
+			"f",
+		);
+		let locations = Locations::build(&graph);
+		let at = |region: RegionId| Location {
+			region,
+			position: 0,
+		};
+		// The same count, walked up each region's entries.
+		let enclosing_loops = |mut region: RegionId| {
+			let mut loops = 0;
+			loop {
+				if matches!(
+					graph.regions[usize::from(region)].kind,
+					RegionKind::Loop { .. }
+				) {
+					loops += 1;
+				}
+				match locations.entry(region) {
+					Some(entry) => region = entry.region,
+					None => return loops,
+				}
+			}
+		};
+		let mut loop_depths = Vec::new();
+		for index in 0..graph.regions.len() {
+			let region = RegionId::new(index as u32);
+			if !locations.is_executable(region) {
+				continue;
+			}
+			assert_eq!(
+				locations.loop_depth(at(region)),
+				enclosing_loops(region)
+			);
+			if matches!(graph.regions[index].kind, RegionKind::Loop { .. }) {
+				loop_depths.push(locations.loop_depth(at(region)));
+			}
+		}
+		assert_eq!(locations.loop_depth(at(graph.root)), 0);
+		loop_depths.sort_unstable();
+		assert_eq!(loop_depths, [1, 1, 2]);
+		// An arm of an exit test inside a loop is at the loop's depth.
+		let arm_in_loop = (0..graph.regions.len())
+			.map(|index| RegionId::new(index as u32))
+			.find(|&region| {
+				matches!(
+					graph.regions[usize::from(region)].kind,
+					RegionKind::Arm
+				) && enclosing_loops(region) == 1
+			})
+			.expect("each loop's exit test is an `if` in it");
+		assert_eq!(locations.loop_depth(at(arm_in_loop)), 1);
 	}
 
 	#[test]

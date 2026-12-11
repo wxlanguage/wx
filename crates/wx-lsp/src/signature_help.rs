@@ -38,34 +38,40 @@ pub(crate) fn signature_help(
 	// A child is stored before its parent. Choosing the narrowest argument
 	// list finds the innermost call, even when the surrounding file is broken.
 	let (call, arguments) = (0..ast.exprs.kinds.len())
-		.map(|index| ExprId(index as u32))
+		.map(|index| ExprId::new(index as u32))
 		.filter_map(|expr| match ast.expr(expr) {
 			Expression::Call { arguments, .. } => Some((expr, arguments)),
 			_ => None,
 		})
 		.filter(|&(_, arguments)| {
+			let span = ast.arguments_span(arguments);
+			if offset <= span.start || span.end < offset {
+				return false;
+			}
+			// Only the cursor at the very end needs to distinguish an
+			// incomplete argument list from one whose delimiter is closed.
+			// In particular, do not inspect comments for unrelated calls.
+			if offset < span.end {
+				return true;
+			}
 			let (close, last) = match ast.argument_list(arguments) {
 				ArgumentList::Positional(values) => {
 					(')', values.last().map(|&arg| ast.expr_span(arg).end))
 				}
 				ArgumentList::Named(named) => (
 					'}',
-					named.last().map(|arg| {
-						arg.value.map_or(arg.name.span.end, |value| {
-							ast.expr_span(value).end
-						})
-					}),
+					ast.list(named.values)
+						.last()
+						.map(|&value| ast.expr_span(value).end),
 				),
 			};
-			let span = ast.arguments_span(arguments);
 			let closed = source[..usize::from(span.end)].ends_with(close)
 				&& last.is_none_or(|last| last < span.end)
 				&& !comments.iter().any(|comment| {
 					comment.span.start < span.end
 						&& span.end <= comment.span.end
 				});
-			span.start < offset
-				&& (offset < span.end || (!closed && offset == span.end))
+			!closed
 		})
 		.min_by_key(|&(_, arguments)| {
 			let span = ast.arguments_span(arguments);
@@ -83,6 +89,7 @@ pub(crate) fn signature_help(
 		unreachable!()
 	};
 	let name = match ast.expr(callee) {
+		Expression::Ident(name) => snapshot.strings.resolve(name)?.to_owned(),
 		Expression::Path(segments)
 		| Expression::QualifiedPath { segments, .. } => {
 			let name = ast.list(segments).last()?.ident.inner;
@@ -95,20 +102,18 @@ pub(crate) fn signature_help(
 		_ => ast.expr_span(callee).extract_str(source).trim().to_owned(),
 	};
 	let active = match ast.argument_list(arguments) {
-		ArgumentList::Named(arguments) => arguments
+		ArgumentList::Named(arguments) => ast
+			.list(arguments.labels)
 			.iter()
-			.find(|arg| {
-				arg.name.span.start <= offset
-					&& offset
-						<= arg.value.map_or(arg.name.span.end, |value| {
-							ast.expr_span(value).end
-						})
+			.zip(ast.list(arguments.values))
+			.find(|&(label, &value)| {
+				label.span.start <= offset && offset <= ast.expr_span(value).end
 			})
-			.and_then(|arg| {
+			.and_then(|(label, _)| {
 				signature
 					.parameters
 					.iter()
-					.position(|(name, _)| *name == Some(arg.name.inner))
+					.position(|(name, _)| *name == Some(label.inner))
 			}),
 		ArgumentList::Positional(arguments) => {
 			if signature.parameters.len() > 1 && signature.whole_argument {
@@ -145,7 +150,9 @@ pub(crate) fn signature_help(
 			}
 		}
 	};
-	let formatter = snapshot.sema.type_formatter(&snapshot.strings);
+	let formatter = snapshot
+		.sema
+		.type_formatter_in_body(&snapshot.strings, owner);
 	let prefix = match signature.definition {
 		Some(Definition::Item(loc))
 			if matches!(
@@ -190,7 +197,7 @@ pub(crate) fn signature_help(
 		.and_then(|definition| {
 			hover::documentation(
 				&snapshot.sema,
-				&snapshot.compilation.files,
+				&snapshot.compilation,
 				definition,
 			)
 		})

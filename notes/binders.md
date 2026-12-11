@@ -81,7 +81,7 @@ Whether anything can is decided where the slot is checked:
 - **A loop header** infers it from its initializer (`notes/loop-bindings.md`).
 - **A signature** (a parameter, a field, a repr) has nothing to infer it
   from: no type is read from a body or a use. The slot is reported, E2036
-  (`InferInSignature`, the code `_` in a signature already has), at the name
+  (`InferOutsideBody`, the code `_` in a signature already has), at the name
   for an omitted type and at the `_` for a written one, and keeps an `ERROR`
   type, so everything after it is silent. `func log(i32)` is such a slot: a
   parameter named `i32` whose type is missing. No hint guesses that `i32`

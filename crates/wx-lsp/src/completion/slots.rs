@@ -1,13 +1,15 @@
 //! Names a declaration lists, to be filled in: the arguments of a call or a
 //! loop's next state by name, a struct pattern's fields, and the entries of
-//! a bound's `where { .. }` block. Each is offered in the order its
+//! a bound's `::{ .. }` block. Each is offered in the order its
 //! declaration lists it, and is never a call. A name written already is
 //! not offered again: written twice, it is reported.
 
 use string_interner::symbol::SymbolU32;
 use tower_lsp_server::ls_types::{CompletionItem, CompletionItemLabelDetails};
 use wx_compiler::symbols::Keyword;
-use wx_compiler::tir::{Definition, MemberKind, TypeIndex};
+use wx_compiler::tir::{
+	BodyOwner, DeclKind, Definition, MemberKind, TypeFormatter, TypeIndex,
+};
 
 use super::{
 	ArgumentTarget, Entry, Order, Request, SlotSite, as_trait, candidate,
@@ -58,13 +60,16 @@ pub(super) fn complete(
 					}
 				}
 			}
-			Some(slot_items(
-				snapshot,
-				fields,
-				&written,
-				&types,
-				label_details,
-			))
+			let types = checked
+				.map(|(owner, _)| SlotTypes::new(snapshot, owner, &types));
+			Some(slot_items(snapshot, fields, &written, types, label_details))
+		}
+		SlotSite::TypeArgument { target, written } => {
+			let (_, reference) =
+				query::symbol_at(references, file, target.start)?;
+			let names =
+				snapshot.sema.type_argument_names(reference.definition());
+			Some(slot_items(snapshot, names, &written, None, label_details))
 		}
 		SlotSite::Argument {
 			target: ArgumentTarget::Loop { jump },
@@ -85,7 +90,14 @@ pub(super) fn complete(
 					names.push((name, Definition::Local { owner, local }));
 				}
 			}
-			Some(slot_items(snapshot, names, &written, &types, label_details))
+			let types = SlotTypes::new(snapshot, owner, &types);
+			Some(slot_items(
+				snapshot,
+				names,
+				&written,
+				Some(types),
+				label_details,
+			))
 		}
 		SlotSite::Argument {
 			target: ArgumentTarget::Call {
@@ -102,13 +114,21 @@ pub(super) fn complete(
 			let names = sema.argument_names(reference.definition(), given);
 			// Names and visibility still come from the checker's contract.
 			// Only their displayed types use this call's inferred arguments.
-			let types = query::body_of(sema, declaration?)
-				.and_then(|owner| {
-					call::signature(sema, &snapshot.strings, owner, ast, call)
-				})
-				.map(|signature| signature.parameters)
-				.unwrap_or_default();
-			Some(slot_items(snapshot, names, &written, &types, label_details))
+			let signature =
+				query::body_of(sema, declaration?).and_then(|owner| {
+					let signature = call::signature(
+						sema,
+						&snapshot.strings,
+						owner,
+						ast,
+						call,
+					)?;
+					Some((owner, signature.parameters))
+				});
+			let types = signature.as_ref().map(|(owner, parameters)| {
+				SlotTypes::new(snapshot, *owner, parameters)
+			});
+			Some(slot_items(snapshot, names, &written, types, label_details))
 		}
 		// An inherited member names its trait, as a method does; a constant
 		// in an entry not marked yet inserts its `const`.
@@ -122,10 +142,20 @@ pub(super) fn complete(
 			let Definition::Item(bound) = reference.definition() else {
 				return None;
 			};
-			let bindings = snapshot.sema.binding_names(bound, entry.tiers());
+			let bindings = snapshot.sema.binding_names(bound);
 			let items = (bindings.into_iter())
 				.filter(|binding| {
-					!written.contains(&(binding.member.tier(), binding.name))
+					let allowed = match entry {
+						Entry::Unmarked => true,
+						Entry::Type => matches!(
+							binding.member,
+							MemberKind::AssociatedType(_)
+						),
+						Entry::Constant => {
+							matches!(binding.member, MemberKind::Constant(_))
+						}
+					};
+					allowed && !written.contains(&binding.name)
 				})
 				.enumerate()
 				.map(|(at, binding)| {
@@ -157,6 +187,87 @@ pub(super) fn complete(
 				.collect();
 			Some(items)
 		}
+		SlotSite::PackageParam {
+			key,
+			entry,
+			written,
+		} => {
+			let (_, reference) =
+				query::symbol_at(&snapshot.references, file, key.start)?;
+			let Definition::Item(loc) = reference.definition() else {
+				return None;
+			};
+			let DeclKind::PackageInstance(instance) =
+				snapshot.sema.declaration_kind(loc)
+			else {
+				return None;
+			};
+			let target = snapshot.sema.decls.namespaces.package_instances()
+				[usize::from(instance)]
+			.package()?;
+			let params =
+				&snapshot.sema.decls.package_param_lists[target.as_usize()];
+			let items = params
+				.iter()
+				.filter_map(|&param_idx| {
+					let param = &snapshot.sema.decls.package_params
+						[usize::from(param_idx)];
+					let is_const = matches!(
+						snapshot.sema.declaration_kind(param.loc),
+						DeclKind::PackageConst(_)
+					);
+					let allowed = match entry {
+						Entry::Unmarked => true,
+						Entry::Type => !is_const,
+						Entry::Constant => is_const,
+					};
+					let name = snapshot.sema.decls.item(param.loc).name.inner;
+					(allowed && !written.contains(&name))
+						.then_some((name, param.loc, is_const))
+				})
+				.enumerate()
+				.map(|(at, (name, loc, _is_const))| {
+					slot_item(
+						snapshot,
+						name,
+						Definition::Item(loc),
+						at,
+						None,
+						label_details,
+					)
+				})
+				.collect();
+			Some(items)
+		}
+	}
+}
+
+/// The types a slot's names take in the body at the cursor, written as that
+/// body reads them.
+struct SlotTypes<'a> {
+	formatter: TypeFormatter<'a>,
+	listed: &'a [(Option<SymbolU32>, TypeIndex)],
+}
+
+impl<'a> SlotTypes<'a> {
+	fn new(
+		snapshot: &'a Snapshot,
+		owner: BodyOwner,
+		listed: &'a [(Option<SymbolU32>, TypeIndex)],
+	) -> Self {
+		let formatter = snapshot
+			.sema
+			.type_formatter_in_body(&snapshot.strings, owner);
+		Self { formatter, listed }
+	}
+
+	/// The type listed for `name`, written.
+	fn shown(&self, name: SymbolU32) -> Option<String> {
+		let &(_, ty) = self
+			.listed
+			.iter()
+			.find(|&&(listed, _)| listed == Some(name))?;
+		Some(self.formatter.display_type(ty))
 	}
 }
 
@@ -166,18 +277,15 @@ fn slot_items(
 	snapshot: &Snapshot,
 	names: Vec<(SymbolU32, Definition)>,
 	written: &[SymbolU32],
-	types: &[(Option<SymbolU32>, TypeIndex)],
+	types: Option<SlotTypes<'_>>,
 	label_details: bool,
 ) -> Vec<CompletionItem> {
 	(names.into_iter())
 		.filter(|(name, _)| !written.contains(name))
 		.enumerate()
 		.map(|(at, (name, definition))| {
-			let ty = types
-				.iter()
-				.find(|&&(listed, _)| listed == Some(name))
-				.map(|&(_, ty)| ty);
-			slot_item(snapshot, name, definition, at, ty, label_details)
+			let shown = types.as_ref().and_then(|types| types.shown(name));
+			slot_item(snapshot, name, definition, at, shown, label_details)
 		})
 		.collect()
 }
@@ -190,12 +298,12 @@ fn slot_item(
 	name: SymbolU32,
 	definition: Definition,
 	at: usize,
-	ty: Option<TypeIndex>,
+	shown: Option<String>,
 	label_details: bool,
 ) -> CompletionItem {
 	let mut item = candidate(snapshot, name, definition, Order::Listed(at));
-	if let Some(ty) = ty {
-		with_type(snapshot, &mut item, ty, label_details);
+	if let Some(shown) = shown {
+		with_type(&mut item, shown, label_details);
 	}
 	item
 }

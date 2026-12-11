@@ -5,7 +5,8 @@
 use string_interner::symbol::SymbolU32;
 use wx_compiler::ast::{AST, ArgumentList, ExprId, Expression, StringInterner};
 use wx_compiler::tir::{
-	BodyOwner, Call, Definition, Operand, Semantics, Type, TypeIndex,
+	BodyOwner, Call, Definition, FrameType, Operand, Semantics, StructIdx,
+	Type, TypeIndex,
 };
 
 /// Call-site types and the definition used to present a signature. Receiver
@@ -17,6 +18,13 @@ pub(crate) struct CallSignature {
 	pub(crate) definition: Option<Definition>,
 	/// A single written tuple supplies the complete parameter list.
 	pub(crate) whole_argument: bool,
+}
+
+/// What a call gives back: its function's declared result, or the struct it
+/// constructs, applied to the call's arguments.
+enum CallResult {
+	Returned(FrameType),
+	Constructed(StructIdx),
 }
 
 pub(crate) fn signature(
@@ -49,8 +57,7 @@ pub(crate) fn signature(
 		}
 		_ => false,
 	};
-	let (definition, env, names, params, args, skipped, result) = match checked
-	{
+	let (definition, names, params, args, skipped, result) = match checked {
 		Call::Function {
 			function,
 			type_args,
@@ -85,12 +92,11 @@ pub(crate) fn signature(
 			let names = sema.decls.params.names(decl.params).to_vec();
 			(
 				Some(Definition::Item(decl.loc)),
-				signature.type_params,
 				names,
-				sema.types.list(signature.param_types).to_vec(),
+				signature.param_types(),
 				args,
 				skipped,
-				signature.return_type,
+				CallResult::Returned(signature.return_type()),
 			)
 		}
 		Call::Constructor { structure, .. } => {
@@ -102,16 +108,21 @@ pub(crate) fn signature(
 					sema.types.list(type_args).to_vec()
 				}
 				_ => sema
-					.generic_envs
-					.identity_args(signature.type_params)
+					.generic_frames
+					.identity_args(signature.generic_params)
 					.to_vec(),
 			};
 			let names = sema.decls.fields.names(decl.fields).to_vec();
-			let params = sema.types.list(signature.field_types).to_vec();
 			let definition = Definition::Item(decl.loc);
-			let env = signature.type_params;
-			let result = sema.types.intern_struct(structure, &args);
-			(Some(definition), env, names, params, args, 0, result)
+			let result = CallResult::Constructed(structure);
+			(
+				Some(definition),
+				names,
+				signature.field_types(),
+				args,
+				0,
+				result,
+			)
 		}
 		Call::Reference { callee, .. } => {
 			let Type::TypedFuncref { param, result } =
@@ -136,28 +147,34 @@ pub(crate) fn signature(
 			});
 		}
 	};
-	let identity = sema.generic_envs.identity_args(env);
+	let identity = sema.generic_frames.identity_args(params.frame());
 	let args: Vec<_> = args
 		.iter()
 		.enumerate()
 		.map(|(at, &arg)| {
-			if sema.types.has_error(arg) || arg == TypeIndex::INFER {
+			if sema.types.has_error(arg) {
 				identity[at]
 			} else {
 				arg
 			}
 		})
 		.collect();
+	let result = match result {
+		CallResult::Returned(ty) => sema.instantiate(ty, &args),
+		CallResult::Constructed(structure) => {
+			sema.types.intern_struct(structure, &args)
+		}
+	};
+	let shown = |sema: &mut Semantics, ty: TypeIndex| {
+		sema.normalize_in_body(strings, owner, ty).unwrap_or(ty)
+	};
 	let mut types = Vec::new();
-	for ty in params
-		.into_iter()
-		.skip(skipped)
-		.chain(std::iter::once(result))
-	{
-		let ty = sema.substitute_type(ty, env, &args);
-		types.push(sema.normalize_in_body(strings, owner, ty).unwrap_or(ty));
+	for at in skipped..params.len() {
+		let ty = params.get(&sema.types, at);
+		let ty = sema.instantiate(ty, &args);
+		types.push(shown(sema, ty));
 	}
-	let result = types.pop()?;
+	let result = shown(sema, result);
 	Some(CallSignature {
 		parameters: names.into_iter().skip(skipped).zip(types).collect(),
 		result,

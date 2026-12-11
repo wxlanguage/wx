@@ -4,7 +4,7 @@
 // command table, and a handler. There is no framework edit and no command
 // hardcoded in the library.
 
-package "telegram" as telegram;
+use package("telegram") as telegram;
 
 use telegram::{Command, Input, Response};
 
@@ -48,13 +48,7 @@ func start_message(res: Response) -> Response {
 func ascii_upper(res: Response, text: Input) -> Response {
     loop (out = res, i: u32 = 0) {
         if (i == text.len()) { break out };
-        local byte = text[i];
-        local next = if (byte >= 'a' && byte <= 'z') {
-            out.push(byte - 32)
-        } else {
-            out.push(byte)
-        };
-        (next, i + 1)
+        (out.push(text[i].to_ascii_uppercase()), i + 1)
     }
 }
 
@@ -68,9 +62,9 @@ func quack(index: u32) -> telegram::Text {
 
 func show_repeat(res: Response, args: Input) -> Response {
     local (count_word, text) = telegram::split_word(telegram::trim(args));
-    local (ok, count) = telegram::parse_u32(count_word);
-    if (!ok || count < 1 || count > 20 || text.len() == 0) {
-        return res.text("Usage: /repeat <n> <text>, with 1<=n<=20.")
+    local count = telegram::parse_u32(count_word).unwrap_or(0);
+    if (count < 1 || count > 20 || text.len() == 0) {
+        return res.text("Usage: /repeat <n> <text>, with 1<=n<=20.");
     }
     loop (out = res, i: u32 = 0) {
         if (i == count) { break out };
@@ -83,7 +77,7 @@ func show_repeat(res: Response, args: Input) -> Response {
     }
 }
 
-impl telegram::Bot for Duck {
+impl Duck: telegram::Bot {
     type Action = Action;
 
     func command(
@@ -136,8 +130,7 @@ impl telegram::Bot for Duck {
         ctx: telegram::Context,
         name: Input,
     ) -> Response {
-        _ = ctx;
-        _ = name;
+        _ = (ctx, name);
         res.text("No such command. Try /help.")
     }
 }

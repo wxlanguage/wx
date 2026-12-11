@@ -1,0 +1,562 @@
+// Datalayer host wrappers (`db` namespace): KV, Table, Blob, Semantic, and Time-Series.
+use super::{M, host};
+use super::host::{Option, Result, Status};
+use super::postcard::{Decoder, Encoder};
+
+// ── Scope ────────────────────────────────────────────────────────────────────
+
+/// Addresses a datalayer namespace, database, and schema.
+///
+/// `Scope::private()` targets the calling cell's own isolated slice (the host
+/// pins namespace and database to the cell's identity). `Scope::public(ns)`
+/// targets a shared namespace accessible by every cell naming it.
+pub struct Scope(
+    pub is_public: Bool,
+    pub namespace: M::&[u8],
+    pub database: Option<M::&[u8]>,
+    pub schema: Option<M::&[u8]>,
+);
+
+impl Scope {
+    pub func private() -> Self {
+        Self{
+            is_public: False,
+            namespace: "",
+            database: Option::none(""),
+            schema: Option::none(""),
+        }
+    }
+
+    pub func private_in(schema: M::&[u8]) -> Self {
+        Self{
+            is_public: False,
+            namespace: "",
+            database: Option::none(""),
+            schema: Option::some(schema),
+        }
+    }
+
+    pub func public(namespace: M::&[u8]) -> Self {
+        Self{
+            is_public: True,
+            namespace,
+            database: Option::none(""),
+            schema: Option::none(""),
+        }
+    }
+
+    pub func public_in(
+        namespace: M::&[u8],
+        database: Option<M::&[u8]>,
+        schema: Option<M::&[u8]>,
+    ) -> Self {
+        Self{ is_public: True, namespace, database, schema }
+    }
+
+    /// Encodes `Scope` matching `myrmic_common::db::Scope`'s Postcard layout.
+    pub func encode(self: Self, enc: Encoder) -> Encoder {
+        local ns = if (self.is_public) {
+            enc.write_variant(1).write_str(self.namespace)
+        } else {
+            enc.write_variant(0)
+        };
+        ns.write_opt_str(self.database).write_opt_str(self.schema)
+    }
+}
+
+func skip_scope(dec: Decoder) -> Result<Decoder> {
+    local ns = dec.read_variant();
+    if (ns.is_err()) { return Result::err(ns.status, dec) };
+    local after_ns = if (ns.value == 0) {
+        ns.next
+    } else if (ns.value == 1) {
+        local s = ns.next.read_str();
+        if (s.is_err()) { return Result::err(s.status, dec) };
+        s.next
+    } else {
+        return Result::err(Status::ERR_SERIALISATION, dec);
+    };
+    local db_opt = after_ns.read_opt_bytes();
+    if (db_opt.is_err()) { return Result::err(db_opt.status, dec) };
+    local schema_opt = db_opt.next.read_opt_bytes();
+    if (schema_opt.is_err()) { return Result::err(schema_opt.status, dec) };
+    Result::ok(schema_opt.next)
+}
+
+// ── Key-Value API ────────────────────────────────────────────────────────────
+
+/// Stores raw `value` bytes under `key` in `scope`, replacing any prior value.
+pub func kv_put(
+    scope: Scope,
+    key: M::&[u8],
+    value: M::&[u8],
+    req_scratch: M::*[u8],
+) -> Status {
+    local enc = scope.encode(Encoder::new(req_scratch))
+        .write_str(key)
+        .write_bytes(value)
+        .finish();
+    if (enc.is_err()) { return enc.status() };
+    host::db::key_put(enc.unwrap())
+}
+
+/// Fetches the raw bytes stored under `key` in `scope`, or `Option::none` if absent.
+/// The returned slice borrows directly from `rsp_scratch`.
+pub func kv_get(
+    scope: Scope,
+    key: M::&[u8],
+    req_scratch: M::*[u8],
+    rsp_scratch: M::*[u8],
+) -> Result<Option<M::&[u8]>> {
+    local enc = scope.encode(Encoder::new(req_scratch)).write_str(key).finish();
+    if (enc.is_err()) { return Result::err(enc.status(), Option::none("")) };
+    local status = host::db::key_get(enc.unwrap(), rsp_scratch);
+    if (status.is_err()) { return Result::err(status, Option::none("")) };
+    local rsp = Decoder::new(rsp_scratch.subslice(0, rsp_scratch.len()))
+        .read_opt_bytes();
+    if (rsp.is_err()) { return Result::err(rsp.status, Option::none("")) };
+    Result::ok(rsp.value)
+}
+
+/// Deletes `key` in `scope`, if present.
+pub func kv_delete(
+    scope: Scope,
+    key: M::&[u8],
+    req_scratch: M::*[u8],
+) -> Status {
+    local enc = scope.encode(Encoder::new(req_scratch)).write_str(key).finish();
+    if (enc.is_err()) { return enc.status() };
+    host::db::key_delete(enc.unwrap())
+}
+
+/// Lists keys stored under `prefix` in `scope`, returning the raw postcard
+/// `PrefixResponse` (`Vec<String>`) inside `rsp_scratch`.
+pub func kv_prefix_raw(
+    scope: Scope,
+    prefix: M::&[u8],
+    req_scratch: M::*[u8],
+    rsp_scratch: M::*[u8],
+) -> Result<M::&[u8]> {
+    local enc =
+        scope.encode(Encoder::new(req_scratch)).write_str(prefix).finish();
+    if (enc.is_err()) { return Result::err(enc.status(), "") };
+    local status = host::db::key_prefix(enc.unwrap(), rsp_scratch);
+    if (status.is_err()) { return Result::err(status, "") };
+    Result::ok(rsp_scratch.subslice(0, rsp_scratch.len()))
+}
+
+/// Scoped key-value store handle, mirroring `myrmic_sdk::db::tree::Kv`.
+pub struct Kv(pub scope: Scope);
+
+impl Kv {
+    /// Handle over the cell's private datalayer slice.
+    pub func private() -> Self {
+        Self{ scope: Scope::private() }
+    }
+
+    /// Handle over an explicit `Scope`.
+    pub func new_in(scope: Scope) -> Self {
+        Self{ scope }
+    }
+
+    pub func put(
+        self: Self,
+        key: M::&[u8],
+        value: M::&[u8],
+        req_scratch: M::*[u8],
+    ) -> Status {
+        kv_put(self.scope, key, value, req_scratch)
+    }
+
+    pub func get(
+        self: Self,
+        key: M::&[u8],
+        req_scratch: M::*[u8],
+        rsp_scratch: M::*[u8],
+    ) -> Result<Option<M::&[u8]>> {
+        kv_get(self.scope, key, req_scratch, rsp_scratch)
+    }
+
+    pub func delete(
+        self: Self,
+        key: M::&[u8],
+        req_scratch: M::*[u8],
+    ) -> Status {
+        kv_delete(self.scope, key, req_scratch)
+    }
+
+    /// Convenience: stores a postcard-encoded `i32` under `key`.
+    pub func put_i32(
+        self: Self,
+        key: M::&[u8],
+        value: i32,
+        val_scratch: M::*[u8],
+        req_scratch: M::*[u8],
+    ) -> Status {
+        local v = Encoder::new(val_scratch).write_i32(value).finish();
+        if (v.is_err()) { return v.status() };
+        self.put(key, v.unwrap(), req_scratch)
+    }
+
+    /// Convenience: fetches a postcard-encoded `i32` stored under `key`.
+    pub func get_i32(
+        self: Self,
+        key: M::&[u8],
+        req_scratch: M::*[u8],
+        rsp_scratch: M::*[u8],
+    ) -> Result<Option<i32>> {
+        local raw_val = self.get(key, req_scratch, rsp_scratch);
+        if (raw_val.is_err()) {
+            return Result::err(raw_val.status(), Option::none(0));
+        }
+        local opt = raw_val.unwrap();
+        if (opt.is_none()) { return Result::ok(Option::none(0)) };
+        local dec = Decoder::new(opt.unwrap()).read_i32();
+        if (dec.is_err()) { return Result::err(dec.status, Option::none(0)) };
+        Result::ok(Option::some(dec.value))
+    }
+}
+
+// ── Table API ────────────────────────────────────────────────────────────────
+
+/// Row ordering for table queries (`myrmic_common::db::TbOrderBy`).
+pub enum TbOrderBy(pub value: u32) {
+    KeyAsc = 0,
+    KeyDesc = 1,
+}
+
+/// Inserts a row into `table` in `scope`, returning the entity id assigned/used
+/// (borrowing `rsp_scratch`). Pass `Option::none("")` for `eid` to let the host
+/// allocate an id.
+pub func tb_insert(
+    scope: Scope,
+    table: M::&[u8],
+    eid: Option<M::&[u8]>,
+    value: M::&[u8],
+    req_scratch: M::*[u8],
+    rsp_scratch: M::*[u8],
+) -> Result<M::&[u8]> {
+    local enc = scope.encode(Encoder::new(req_scratch))
+        .write_str(table)
+        .write_opt_bytes(eid)
+        .write_bytes(value)
+        .finish();
+    if (enc.is_err()) { return Result::err(enc.status(), "") };
+    local status = host::db::tb_insert(enc.unwrap(), rsp_scratch);
+    if (status.is_err()) { return Result::err(status, "") };
+    local rsp =
+        Decoder::new(rsp_scratch.subslice(0, rsp_scratch.len())).read_bytes();
+    if (rsp.is_err()) { return Result::err(rsp.status, "") };
+    Result::ok(rsp.value)
+}
+
+/// Inserts a row without requesting the generated id back (batched into the
+/// handler's transaction without a round trip).
+pub func tb_append(
+    scope: Scope,
+    table: M::&[u8],
+    eid: Option<M::&[u8]>,
+    value: M::&[u8],
+    req_scratch: M::*[u8],
+) -> Status {
+    local enc = scope.encode(Encoder::new(req_scratch))
+        .write_str(table)
+        .write_opt_bytes(eid)
+        .write_bytes(value)
+        .finish();
+    if (enc.is_err()) { return enc.status() };
+    host::db::tb_append(enc.unwrap())
+}
+
+/// Returns the number of rows in `table` in `scope`.
+pub func tb_count(
+    scope: Scope,
+    table: M::&[u8],
+    req_scratch: M::*[u8],
+    rsp_scratch: M::*[u8],
+) -> Result<u64> {
+    local enc =
+        scope.encode(Encoder::new(req_scratch)).write_str(table).finish();
+    if (enc.is_err()) { return Result::err(enc.status(), 0) };
+    local status = host::db::tb_count(enc.unwrap(), rsp_scratch);
+    if (status.is_err()) { return Result::err(status, 0) };
+    local rsp =
+        Decoder::new(rsp_scratch.subslice(0, rsp_scratch.len())).read_u64();
+    if (rsp.is_err()) { return Result::err(rsp.status, 0) };
+    Result::ok(rsp.value)
+}
+
+/// Fetches the row keyed by `eid` in `table`, or `Option::none` if absent.
+pub func tb_get(
+    scope: Scope,
+    table: M::&[u8],
+    eid: M::&[u8],
+    req_scratch: M::*[u8],
+    rsp_scratch: M::*[u8],
+) -> Result<Option<M::&[u8]>> {
+    local enc = scope.encode(Encoder::new(req_scratch))
+        .write_str(table)
+        .write_bytes(eid)
+        .finish();
+    if (enc.is_err()) { return Result::err(enc.status(), Option::none("")) };
+    local status = host::db::tb_get(enc.unwrap(), rsp_scratch);
+    if (status.is_err()) { return Result::err(status, Option::none("")) };
+    local rsp = Decoder::new(rsp_scratch.subslice(0, rsp_scratch.len()))
+        .read_opt_bytes();
+    if (rsp.is_err()) { return Result::err(rsp.status, Option::none("")) };
+    Result::ok(rsp.value)
+}
+
+/// Deletes the row keyed by `eid` in `table`, if present.
+pub func tb_delete(
+    scope: Scope,
+    table: M::&[u8],
+    eid: M::&[u8],
+    req_scratch: M::*[u8],
+) -> Status {
+    local enc = scope.encode(Encoder::new(req_scratch))
+        .write_str(table)
+        .write_bytes(eid)
+        .finish();
+    if (enc.is_err()) { return enc.status() };
+    host::db::tb_delete(enc.unwrap())
+}
+
+/// Lists rows in `table` (no cursor) with optional `limit` and `order`.
+/// Returns the raw postcard `TbListResponse` (`Vec<(Vec<u8>, Vec<u8>)>`) in `rsp_scratch`.
+pub func tb_list_raw(
+    scope: Scope,
+    table: M::&[u8],
+    limit: Option<u32>,
+    order: Option<TbOrderBy>,
+    req_scratch: M::*[u8],
+    rsp_scratch: M::*[u8],
+) -> Result<M::&[u8]> {
+    local e1 = scope.encode(Encoder::new(req_scratch))
+        .write_str(table)
+        .write_none()
+        .write_opt_u32(limit);
+    local e2 = if (order.is_some()) {
+        e1.write_some_tag().write_variant(order.unwrap().value)
+    } else {
+        e1.write_none()
+    };
+    local enc = e2.finish();
+    if (enc.is_err()) { return Result::err(enc.status(), "") };
+    local status = host::db::tb_list(enc.unwrap(), rsp_scratch);
+    if (status.is_err()) { return Result::err(status, "") };
+    Result::ok(rsp_scratch.subslice(0, rsp_scratch.len()))
+}
+
+// ── Blob API ─────────────────────────────────────────────────────────────────
+
+/// Byte range for partial blob reads (`myrmic_common::db::ChunkRange`).
+pub struct ChunkRange(pub offset: u64, pub length: u64);
+
+/// Stores `blob` bytes in `scope` without copying them into the request buffer.
+/// Returns the exact postcard-encoded `BlobId` slice inside `rsp_scratch`,
+/// ready to pass directly to `blob_link_raw`.
+pub func blob_store_raw(
+    scope: Scope,
+    blob: M::&[u8],
+    req_scratch: M::*[u8],
+    rsp_scratch: M::*[u8],
+) -> Result<M::&[u8]> {
+    local enc = scope.encode(Encoder::new(req_scratch)).finish();
+    if (enc.is_err()) { return Result::err(enc.status(), "") };
+    local status = host::db::blob_store(enc.unwrap(), blob, rsp_scratch);
+    if (status.is_err()) { return Result::err(status, "") };
+    local full = rsp_scratch.subslice(0, rsp_scratch.len());
+    local after_scope = skip_scope(Decoder::new(full));
+    if (after_scope.is_err()) { return Result::err(after_scope.status(), "") };
+    local hash_tag = after_scope.unwrap().read_variant();
+    if (hash_tag.is_err() || hash_tag.value != 0) {
+        return Result::err(Status::ERR_SERIALISATION, "");
+    }
+    local hash_bytes = hash_tag.next.read_raw_bytes(32);
+    if (hash_bytes.is_err()) { return Result::err(hash_bytes.status, "") };
+    Result::ok(rsp_scratch.subslice(0, hash_bytes.next.position()))
+}
+
+/// Links a pre-encoded `BlobId` (e.g. returned by `blob_store_raw`) to `path`.
+pub func blob_link_raw(
+    encoded_blob_id: M::&[u8],
+    path: M::&[u8],
+    req_scratch: M::*[u8],
+) -> Status {
+    local enc = Encoder::new(req_scratch)
+        .write_raw_bytes(encoded_blob_id)
+        .write_str(path)
+        .finish();
+    if (enc.is_err()) { return enc.status() };
+    host::db::blob_link(enc.unwrap())
+}
+
+/// Removes `path` from `scope`.
+pub func blob_unlink(
+    scope: Scope,
+    path: M::&[u8],
+    req_scratch: M::*[u8],
+) -> Status {
+    local enc =
+        scope.encode(Encoder::new(req_scratch)).write_str(path).finish();
+    if (enc.is_err()) { return enc.status() };
+    host::db::blob_unlink(enc.unwrap())
+}
+
+/// Moves a blob link from `old_path` to `new_path` within `scope`.
+pub func blob_move(
+    scope: Scope,
+    old_path: M::&[u8],
+    new_path: M::&[u8],
+    req_scratch: M::*[u8],
+) -> Status {
+    local enc = scope.encode(Encoder::new(req_scratch))
+        .write_str(old_path)
+        .write_str(new_path)
+        .finish();
+    if (enc.is_err()) { return enc.status() };
+    host::db::blob_move(enc.unwrap())
+}
+
+/// Resolves the blob at `path` in `scope`, writing the postcard `ResolveResponse`
+/// into `rsp_scratch`.
+pub func path_resolve_raw(
+    scope: Scope,
+    path: M::&[u8],
+    range: Option<ChunkRange>,
+    req_scratch: M::*[u8],
+    rsp_scratch: M::*[u8],
+) -> Result<M::&[u8]> {
+    local e1 = scope.encode(Encoder::new(req_scratch)).write_str(path);
+    local e2 = if (range.is_some()) {
+        local r = range.unwrap();
+        e1.write_some_tag().write_u64(r.offset).write_u64(r.length)
+    } else {
+        e1.write_none()
+    };
+    local enc = e2.finish();
+    if (enc.is_err()) { return Result::err(enc.status(), "") };
+    local status = host::db::path_resolve(enc.unwrap(), rsp_scratch);
+    if (status.is_err()) { return Result::err(status, "") };
+    Result::ok(rsp_scratch.subslice(0, rsp_scratch.len()))
+}
+
+/// Lists blob paths linked in `scope`, writing the postcard `PathsListResponse`
+/// into `rsp_scratch`.
+pub func paths_list_raw(
+    scope: Scope,
+    limit: Option<u32>,
+    req_scratch: M::*[u8],
+    rsp_scratch: M::*[u8],
+) -> Result<M::&[u8]> {
+    local enc =
+        scope.encode(Encoder::new(req_scratch)).write_opt_u32(limit).finish();
+    if (enc.is_err()) { return Result::err(enc.status(), "") };
+    local status = host::db::paths_list(enc.unwrap(), rsp_scratch);
+    if (status.is_err()) { return Result::err(status, "") };
+    Result::ok(rsp_scratch.subslice(0, rsp_scratch.len()))
+}
+
+// ── Semantic Store API ───────────────────────────────────────────────────────
+
+/// Executes a SPARQL update query against the semantic store in `scope`.
+pub func sem_update(
+    scope: Scope,
+    query: M::&[u8],
+    base_iri: Option<M::&[u8]>,
+    req_scratch: M::*[u8],
+) -> Status {
+    local enc = scope.encode(Encoder::new(req_scratch))
+        .write_str(query)
+        .write_opt_str(base_iri)
+        .finish();
+    if (enc.is_err()) { return enc.status() };
+    host::db::sem_update(enc.unwrap())
+}
+
+/// Executes a SPARQL select query against the semantic store in `scope`.
+/// Writes the postcard `SelectResponse` into `rsp_scratch`.
+pub func sem_select_raw(
+    scope: Scope,
+    query: M::&[u8],
+    base_iri: Option<M::&[u8]>,
+    limit: Option<u32>,
+    skip: Option<u32>,
+    req_scratch: M::*[u8],
+    rsp_scratch: M::*[u8],
+) -> Result<M::&[u8]> {
+    local enc = scope.encode(Encoder::new(req_scratch))
+        .write_str(query)
+        .write_opt_str(base_iri)
+        .write_opt_u32(limit)
+        .write_opt_u32(skip)
+        .finish();
+    if (enc.is_err()) { return Result::err(enc.status(), "") };
+    local status = host::db::sem_select(enc.unwrap(), rsp_scratch);
+    if (status.is_err()) { return Result::err(status, "") };
+    Result::ok(rsp_scratch.subslice(0, rsp_scratch.len()))
+}
+
+// ── Time-Series API ──────────────────────────────────────────────────────────
+
+/// Sample ordering for time-series queries (`myrmic_common::db::TsOrderBy`).
+pub enum TsOrderBy(pub value: u32) {
+    TimestampAsc = 0,
+    TimestampDesc = 1,
+}
+
+/// Publishes a pre-encoded postcard `PublishRequest` into the time-series store.
+pub func publish_measurement_raw(encoded_request: M::&[u8]) -> Status {
+    host::db::publish_measurement(encoded_request)
+}
+
+/// Publishes a single-field `f64` measurement with no tags and host-assigned timestamp.
+pub func publish_f64(
+    scope: Scope,
+    measurement_name: M::&[u8],
+    field_name: M::&[u8],
+    value: f64,
+    req_scratch: M::*[u8],
+) -> Status {
+    local enc = scope.encode(Encoder::new(req_scratch))
+        .write_str(measurement_name)
+        .write_u32(0)
+        .write_u32(1)
+        .write_str(field_name)
+        .write_variant(2)
+        .write_f64(value)
+        .write_none()
+        .finish();
+    if (enc.is_err()) { return enc.status() };
+    host::db::publish_measurement(enc.unwrap())
+}
+
+/// Queries samples of `measurement_name` in `scope`, writing the postcard
+/// `FindResponse` into `rsp_scratch`.
+pub func find_measurement_raw(
+    scope: Scope,
+    measurement_name: M::&[u8],
+    limit: Option<u32>,
+    start: Option<u64>,
+    end: Option<u64>,
+    order: Option<TsOrderBy>,
+    req_scratch: M::*[u8],
+    rsp_scratch: M::*[u8],
+) -> Result<M::&[u8]> {
+    local e1 = scope.encode(Encoder::new(req_scratch))
+        .write_str(measurement_name)
+        .write_opt_u32(limit)
+        .write_opt_u64(start)
+        .write_opt_u64(end);
+    local e2 = if (order.is_some()) {
+        e1.write_some_tag().write_variant(order.unwrap().value)
+    } else {
+        e1.write_none()
+    };
+    local enc = e2.finish();
+    if (enc.is_err()) { return Result::err(enc.status(), "") };
+    local status = host::db::find_measurement(enc.unwrap(), rsp_scratch);
+    if (status.is_err()) { return Result::err(status, "") };
+    Result::ok(rsp_scratch.subslice(0, rsp_scratch.len()))
+}

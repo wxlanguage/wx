@@ -15,16 +15,17 @@ use crate::{
 };
 
 use super::{
-	bounds::report_not_a_trait_bound,
+	clauses::report_not_a_trait_bound,
 	decls::{
-		AstEntry, AstNodeRef, BindingKey, DeclKind, Declarations,
-		DuplicateDefinitionDiagnostic, InherentImplIdx, IntrinsicDefs,
-		MemberIdx, Scope, Tier, TraitIdx, TraitImplIdx, TypeAliasIdx,
+		AliasIdx, AstEntry, AstNodeRef, DeclKind, Declarations,
+		DuplicateDefinitionDiagnostic, InherentImplIdx, IntrinsicDefs, ItemLoc,
+		Scope, TraitIdx, TraitImplIdx,
 	},
-	paths::PathResolver,
+	imports::{report_cannot_use_as_namespace, report_private_identifier},
+	paths::{PathResolver, PathTarget},
 	resolutions::NameResolutions,
 	signatures::Semantics,
-	types::{Type, TypeIndex},
+	types::{Primitive, Type, TypeIndex},
 };
 
 /// The outer, injective part of a resolved type. Type arguments and array
@@ -44,6 +45,8 @@ pub(super) enum ImplTarget {
 	F64,
 	Funcref,
 	TypedFuncref,
+	V128,
+	Vector(Primitive),
 	Array,
 	Slice,
 	Struct(StructIdx),
@@ -54,6 +57,54 @@ pub(super) enum ImplTarget {
 }
 
 impl ImplTarget {
+	/// The bucket of the impls written for `target`, or generated for it: a
+	/// struct, an enum, one of core's primitive aliases, a memory, a global
+	/// or a function. `None` for any other declaration.
+	pub(super) fn of_declaration(
+		decls: &Declarations,
+		target: ItemLoc,
+	) -> Option<Self> {
+		Some(match target.symbol_kind(decls) {
+			DeclKind::Struct(index) => Self::Struct(index),
+			DeclKind::Enum(index) => Self::Enum(index),
+			DeclKind::Memory(index) => Self::Memory(index),
+			DeclKind::Global(index) => Self::Global(index),
+			DeclKind::Function(index) => Self::Function(index),
+			// A user-written alias (`type Foo = Bar;`) has no identity of its
+			// own to dispatch on, only the closed set of core's own bodiless
+			// `#[intrinsic]` aliases (`u8`, `funcref`, ...) does.
+			DeclKind::TypeAlias(index) => {
+				Self::primitive(&decls.intrinsics, index)?
+			}
+			_ => return None,
+		})
+	}
+
+	/// The bucket of `alias`, if it's one of core's own `#[intrinsic]`
+	/// primitive aliases. The literal kinds have no bucket: nothing can be
+	/// implemented on them.
+	fn primitive(intrinsics: &IntrinsicDefs, alias: AliasIdx) -> Option<Self> {
+		[
+			(intrinsics.u8, Self::U8),
+			(intrinsics.i8, Self::I8),
+			(intrinsics.u16, Self::U16),
+			(intrinsics.i16, Self::I16),
+			(intrinsics.u32, Self::U32),
+			(intrinsics.i32, Self::I32),
+			(intrinsics.u64, Self::U64),
+			(intrinsics.i64, Self::I64),
+			(intrinsics.f32, Self::F32),
+			(intrinsics.f64, Self::F64),
+			(intrinsics.funcref, Self::Funcref),
+			(intrinsics.v128, Self::V128),
+		]
+		.into_iter()
+		.chain(Primitive::ALL.into_iter().map(|lane| {
+			(intrinsics.vectors[lane as usize], Self::Vector(lane))
+		}))
+		.find_map(|(slot, target)| (slot == Some(alias)).then_some(target))
+	}
+
 	pub(super) fn from_type(ty: &Type) -> Option<Self> {
 		Some(match ty {
 			Type::U8 => Self::U8,
@@ -68,23 +119,25 @@ impl ImplTarget {
 			Type::F64 => Self::F64,
 			Type::Funcref => Self::Funcref,
 			Type::TypedFuncref { .. } => Self::TypedFuncref,
+			Type::V128 => Self::V128,
+			Type::Vector { lane } => Self::Vector(*lane),
 			Type::Array { .. } => Self::Array,
 			Type::Slice { .. } => Self::Slice,
 			Type::Struct { struct_index, .. } => Self::Struct(*struct_index),
-			Type::Enum { enum_index } => Self::Enum(*enum_index),
-			Type::Memory { memory_index } => Self::Memory(*memory_index),
-			Type::Global { global_index } => Self::Global(*global_index),
+			Type::Enum { enum_index, .. } => Self::Enum(*enum_index),
+			Type::Memory { memory_index, .. } => Self::Memory(*memory_index),
+			Type::Global { global_index, .. } => Self::Global(*global_index),
 			Type::Function { func_index, .. } => Self::Function(*func_index),
 			Type::Error
-			| Type::Infer
+			| Type::InferVar(_)
 			| Type::Never
 			| Type::ConstInt
 			| Type::ConstFloat
 			| Type::ConstChar
 			| Type::Tuple { .. }
 			| Type::Pointer { .. }
-			| Type::TypeParam { .. }
-			| Type::TypeProjection { .. }
+			| Type::GenericParam { .. }
+			| Type::Alias { .. }
 			| Type::Value { .. }
 			| Type::ConstRef { .. } => return None,
 		})
@@ -94,13 +147,14 @@ impl ImplTarget {
 #[derive(Clone, Copy)]
 pub(super) struct TraitImplHead {
 	pub(super) trait_decl: Option<Spanned<TraitIdx>>,
-	pub(super) target: Option<Spanned<ImplTarget>>,
+	/// The declaration the impl is for, when its written target resolved.
+	pub(super) target: Option<Spanned<ItemLoc>>,
 }
 
 pub(super) struct ImplDispatch {
 	inherent: FxHashMap<ImplTarget, Vec<InherentImplIdx>>,
 	traits: FxHashMap<ImplTarget, Vec<(TraitIdx, TraitImplIdx)>>,
-	inherent_targets: Vec<Option<Spanned<ImplTarget>>>,
+	inherent_targets: Vec<Option<Spanned<ItemLoc>>>,
 	trait_headers: Vec<TraitImplHead>,
 }
 
@@ -113,7 +167,7 @@ struct ImplDispatchBuilder<'a, 'ast> {
 	asts: &'ast [ast::AST],
 	inherent: FxHashMap<ImplTarget, Vec<InherentImplIdx>>,
 	traits: FxHashMap<ImplTarget, Vec<(TraitIdx, TraitImplIdx)>>,
-	inherent_targets: Vec<Option<Spanned<ImplTarget>>>,
+	inherent_targets: Vec<Option<Spanned<ItemLoc>>>,
 	trait_headers: Vec<TraitImplHead>,
 }
 
@@ -121,9 +175,9 @@ impl IntrinsicDefs {
 	/// Whether `ty` has `trait_index` by the compiler's rule: a typed
 	/// function reference is a `Call`; every pointer is a `Pointer`; every
 	/// slice and array (`[T]`, `[T; N]`) is a `Slice`, and an array an
-	/// `Array`; every enum is `Eq` and `PartialEq` because its repr is an
-	/// `Integer` typeset member. `None` when the rule says nothing about the
-	/// pair.
+	/// `Array`. `None` when the rule says nothing about the pair. `Eq` and
+	/// `PartialEq` are the solver's (`structural_equality`), since a tuple's
+	/// answer depends on its elements'.
 	pub(super) fn implements_structurally(
 		&self,
 		ty: &Type,
@@ -133,10 +187,6 @@ impl IntrinsicDefs {
 		let is_array = match *ty {
 			Type::TypedFuncref { .. } => {
 				return (this == self.call).then_some(true);
-			}
-			Type::Enum { .. } => {
-				return (this == self.eq || this == self.partial_eq)
-					.then_some(true);
 			}
 			Type::Pointer { .. } => {
 				return (this == self.pointer).then_some(true);
@@ -178,7 +228,7 @@ impl ImplDispatch {
 	pub(super) fn inherent_target(
 		&self,
 		index: InherentImplIdx,
-	) -> Option<Spanned<ImplTarget>> {
+	) -> Option<Spanned<ItemLoc>> {
 		self.inherent_targets[usize::from(index)]
 	}
 
@@ -244,24 +294,23 @@ impl<'a, 'ast> ImplDispatchBuilder<'a, 'ast> {
 			match &entry.node {
 				AstNodeRef::InherentImplBlock { item, block_index } => {
 					let ast::Item::InherentImpl {
-						type_params,
 						target: target_path,
 						..
 					} = &ast.item(*item)
 					else {
 						unreachable!()
 					};
-					let Ok(target) = self.resolve_target(
+					let Ok((target, bucket)) = self.resolve_target(
 						entry.file_id,
 						entry.namespace,
 						target_path,
-						*type_params,
+						ast.generic_params(*item),
 					) else {
 						continue;
 					};
 					let target = Spanned {
 						inner: target,
-						span: target_path.span,
+						span: target_path.span(ast),
 					};
 					self.inherent_targets[usize::from(*block_index)] =
 						Some(target);
@@ -270,11 +319,10 @@ impl<'a, 'ast> ImplDispatchBuilder<'a, 'ast> {
 						entry.namespace,
 						target,
 					);
-					self.register_inherent(target, *block_index, entry.file_id);
+					self.register_inherent(bucket, *block_index, entry.file_id);
 				}
 				AstNodeRef::TraitImplBlock { item, block_index } => {
 					let ast::Item::TraitImpl {
-						type_params,
 						trait_name,
 						target: target_path,
 						..
@@ -287,12 +335,12 @@ impl<'a, 'ast> ImplDispatchBuilder<'a, 'ast> {
 							entry.file_id,
 							entry.namespace,
 							target_path,
-							*type_params,
+							ast.generic_params(*item),
 						)
 						.ok()
-						.map(|inner| Spanned {
-							inner,
-							span: target_path.span,
+						.map(|(inner, bucket)| {
+							let span = target_path.span(ast);
+							(Spanned { inner, span }, bucket)
 						});
 					let trait_idx = self.resolve_trait(
 						entry.file_id,
@@ -303,14 +351,25 @@ impl<'a, 'ast> ImplDispatchBuilder<'a, 'ast> {
 						TraitImplHead {
 							trait_decl: trait_idx.map(|idx| Spanned {
 								inner: idx,
-								span: trait_name.span,
+								span: trait_name.span(ast),
 							}),
-							target,
+							target: target.map(|(target, _)| target),
 						};
-					if let (Some(trait_idx), Some(target)) = (trait_idx, target)
+					if let (Some(trait_idx), Some((target, bucket))) =
+						(trait_idx, target)
 					{
+						self.check_trait_impl_locality(
+							entry.file_id,
+							entry.namespace,
+							Spanned {
+								inner: trait_idx,
+								span: trait_name.span(ast),
+							},
+							target,
+						);
 						self.register_trait(
 							target,
+							bucket,
 							trait_idx,
 							ast.list(trait_name.segments)
 								.last()
@@ -344,21 +403,22 @@ impl<'a, 'ast> ImplDispatchBuilder<'a, 'ast> {
 								ast::List::EMPTY,
 							)
 							.ok()
-							.map(|inner| Spanned {
-								inner,
-								span: member.span,
+							.map(|(inner, bucket)| {
+								let span = member.span(ast);
+								(Spanned { inner, span }, bucket)
 							});
 						self.trait_headers[usize::from(impl_index)] =
 							TraitImplHead {
 								trait_decl: Some(Spanned {
 									inner: decl.trait_index,
-									span: member.span,
+									span: member.span(ast),
 								}),
-								target,
+								target: target.map(|(target, _)| target),
 							};
-						if let Some(target) = target {
+						if let Some((target, bucket)) = target {
 							self.register_trait(
 								target,
+								bucket,
 								decl.trait_index,
 								name.inner,
 								impl_index,
@@ -454,13 +514,14 @@ impl<'a, 'ast> ImplDispatchBuilder<'a, 'ast> {
 
 	fn register_trait(
 		&mut self,
-		target: Spanned<ImplTarget>,
+		target: Spanned<ItemLoc>,
+		bucket: ImplTarget,
 		trait_idx: TraitIdx,
 		trait_name: SymbolU32,
 		trait_impl_idx: TraitImplIdx,
 		file_id: FileId,
 	) {
-		let bucket = self.traits.entry(target.inner).or_default();
+		let bucket = self.traits.entry(bucket).or_default();
 		if let Some(&(_, earlier)) =
 			bucket.iter().find(|(idx, _)| *idx == trait_idx)
 		{
@@ -516,15 +577,16 @@ impl<'a, 'ast> ImplDispatchBuilder<'a, 'ast> {
 					span: name_span,
 				}),
 				target: Some(Spanned {
-					inner: ImplTarget::Memory(memory_index),
+					inner: memory_decl.loc,
 					span: name_span,
 				}),
 			};
 		self.register_trait(
 			Spanned {
-				inner: ImplTarget::Memory(memory_index),
+				inner: memory_decl.loc,
 				span: name_span,
 			},
+			ImplTarget::Memory(memory_index),
 			trait_idx,
 			decls.name(trait_idx).inner,
 			memory_decl.trait_impl_index,
@@ -557,15 +619,16 @@ impl<'a, 'ast> ImplDispatchBuilder<'a, 'ast> {
 					span: name_span,
 				}),
 				target: Some(Spanned {
-					inner: ImplTarget::Global(global_index),
+					inner: global_decl.loc,
 					span: name_span,
 				}),
 			};
 		self.register_trait(
 			Spanned {
-				inner: ImplTarget::Global(global_index),
+				inner: global_decl.loc,
 				span: name_span,
 			},
+			ImplTarget::Global(global_index),
 			global_trait_idx,
 			decls.name(global_trait_idx).inner,
 			global_decl.trait_impl_index,
@@ -586,15 +649,16 @@ impl<'a, 'ast> ImplDispatchBuilder<'a, 'ast> {
 						span: name_span,
 					}),
 					target: Some(Spanned {
-						inner: ImplTarget::Global(global_index),
+						inner: global_decl.loc,
 						span: name_span,
 					}),
 				};
 			self.register_trait(
 				Spanned {
-					inner: ImplTarget::Global(global_index),
+					inner: global_decl.loc,
 					span: name_span,
 				},
+				ImplTarget::Global(global_index),
 				global_mut_trait_idx,
 				decls.name(global_mut_trait_idx).inner,
 				mut_trait_impl_index,
@@ -635,15 +699,16 @@ impl<'a, 'ast> ImplDispatchBuilder<'a, 'ast> {
 					span: name_span,
 				}),
 				target: Some(Spanned {
-					inner: ImplTarget::Function(func_index),
+					inner: function_decl.loc,
 					span: name_span,
 				}),
 			};
 			self.register_trait(
 				Spanned {
-					inner: ImplTarget::Function(func_index),
+					inner: function_decl.loc,
 					span: name_span,
 				},
+				ImplTarget::Function(func_index),
 				trait_idx,
 				decls.name(trait_idx).inner,
 				trait_impl_index,
@@ -663,54 +728,60 @@ impl<'a, 'ast> ImplDispatchBuilder<'a, 'ast> {
 	/// keeping a second copy of this data just for the check.
 	fn register_inherent(
 		&mut self,
-		target: Spanned<ImplTarget>,
+		bucket: ImplTarget,
 		index: InherentImplIdx,
 		file_id: FileId,
 	) {
 		let decls = self.decls;
 		let new_impl = &decls.inherent_impls[usize::from(index)];
-		let earlier_in_bucket = self
-			.inherent
-			.get(&target.inner)
-			.map(Vec::as_slice)
-			.unwrap_or(&[]);
+		let earlier_in_bucket =
+			self.inherent.get(&bucket).map(Vec::as_slice).unwrap_or(&[]);
 
 		// Sorted by source position so a diagnostic here can't depend on
-		// `HashMap` iteration order. A function is bound in both tiers but is
-		// one definition: its value key comes first, and it is reported once.
-		let mut new_members: Vec<(BindingKey, MemberIdx, TextSpan)> = new_impl
+		// `HashMap` iteration order.
+		let mut new_members: Vec<(SymbolU32, TextSpan)> = new_impl
 			.bindings
 			.iter()
-			.map(|(&key, &member)| {
-				(key, member, new_impl.members[usize::from(member)].span)
+			.map(|(&name, &member)| {
+				(name, new_impl.members[usize::from(member)].span)
 			})
 			.collect();
-		new_members.sort_by_key(|&(key, _, span)| {
-			(span.start, key.tier == Tier::Type)
-		});
-		let mut reported: Vec<MemberIdx> = Vec::new();
+		new_members.sort_by_key(|&(_, span)| span.start);
 
-		for (key, member, span) in new_members {
-			if reported.contains(&member) {
-				continue;
-			}
-			let collision = earlier_in_bucket.iter().find_map(|&earlier| {
-				let earlier_impl = &decls.inherent_impls[usize::from(earlier)];
-				earlier_impl.bindings.get(&key).map(|&member| {
-					(
-						earlier_impl.file_id,
-						earlier_impl.members[usize::from(member)].span,
-					)
-				})
-			});
-			if let Some((earlier_file, earlier_span)) = collision {
-				reported.push(member);
+		let enum_variants = match bucket {
+			ImplTarget::Enum(enum_index) => Some(
+				&decls
+					.namespaces
+					.symbols(decls.enums[usize::from(enum_index)].namespace)
+					.bindings,
+			),
+			_ => None,
+		};
+
+		for (name, span) in new_members {
+			let collision = enum_variants
+				.and_then(|variants| variants.get(&name))
+				.and_then(|binding| binding.target.loc())
+				.map(|loc| loc.source_span(&decls.namespaces))
+				.or_else(|| {
+					earlier_in_bucket.iter().find_map(|&earlier| {
+						let earlier_impl =
+							&decls.inherent_impls[usize::from(earlier)];
+						earlier_impl.bindings.get(&name).map(|&member| {
+							SourceSpan::new(
+								earlier_impl.file_id,
+								earlier_impl.members[usize::from(member)].span,
+							)
+						})
+					})
+				});
+			if let Some(earlier_span) = collision {
 				self.diagnostics.push(
 					DuplicateDefinitionDiagnostic {
 						strings: self.strings,
-						key,
+						name,
 						definitions: (
-							SourceSpan::new(earlier_file, earlier_span),
+							earlier_span,
 							SourceSpan::new(file_id, span),
 						),
 					}
@@ -718,51 +789,21 @@ impl<'a, 'ast> ImplDispatchBuilder<'a, 'ast> {
 				);
 			}
 		}
-		self.inherent.entry(target.inner).or_default().push(index);
+		self.inherent.entry(bucket).or_default().push(index);
 	}
 
 	/// Inherent members belong to the package defining their target. Builtin
 	/// constructors belong to core; named targets keep their declaration's
 	/// owner even when reached through an import or a package instance.
-	/// Trait impls deliberately have no such restriction.
+	/// Trait impls instead require either their trait or target to be local.
 	fn check_inherent_impl_locality(
 		&mut self,
 		file_id: FileId,
 		namespace: Scope,
-		target: Spanned<ImplTarget>,
+		target: Spanned<ItemLoc>,
 	) {
 		let decls = self.decls;
-		let target_scope = match target.inner {
-			ImplTarget::Struct(index) => {
-				decls.scope(decls.structs[usize::from(index)].loc)
-			}
-			ImplTarget::Enum(index) => {
-				decls.scope(decls.enums[usize::from(index)].loc)
-			}
-			ImplTarget::Memory(index) => {
-				decls.scope(decls.memories[usize::from(index)].loc)
-			}
-			ImplTarget::Global(index) => {
-				decls.scope(decls.globals[usize::from(index)].loc)
-			}
-			ImplTarget::Function(index) => {
-				decls.scope(decls.functions[usize::from(index)].loc)
-			}
-			ImplTarget::U8
-			| ImplTarget::I8
-			| ImplTarget::U16
-			| ImplTarget::I16
-			| ImplTarget::U32
-			| ImplTarget::I32
-			| ImplTarget::U64
-			| ImplTarget::I64
-			| ImplTarget::F32
-			| ImplTarget::F64
-			| ImplTarget::Funcref
-			| ImplTarget::TypedFuncref
-			| ImplTarget::Array
-			| ImplTarget::Slice => Scope::Package(decls.namespaces.core_package()),
-		};
+		let target_scope = decls.scope(target.inner);
 		if decls.namespaces.scope(target_scope).package_id
 			== decls.namespaces.scope(namespace).package_id
 		{
@@ -790,13 +831,78 @@ impl<'a, 'ast> ImplDispatchBuilder<'a, 'ast> {
 		);
 	}
 
+	/// A written trait impl must be anchored in its package by its trait or
+	/// its target's outer constructor. Imports and re-exports preserve the
+	/// declaration's owner; arguments beneath a foreign head do not make it
+	/// local. Generated impls have a local trait (typesets) or target (items).
+	fn check_trait_impl_locality(
+		&mut self,
+		file_id: FileId,
+		namespace: Scope,
+		trait_decl: Spanned<TraitIdx>,
+		target: Spanned<ItemLoc>,
+	) {
+		let decls = self.decls;
+		// The compiler compares every field of an `Eq` type, private ones
+		// included, so only the module that declares the type may ask for
+		// it.
+		if Some(trait_decl.inner) == decls.intrinsics.eq
+			&& decls.scope(target.inner) != namespace
+		{
+			self.diagnostics.push(
+				Diagnostic::error()
+					.with_code(DiagnosticCode::ForeignTraitImpl.code())
+					.with_message(
+						"`Eq` must be implemented in the module that declares the type",
+					)
+					.with_label(
+						SourceSpan::new(file_id, target.span)
+							.primary_label()
+							.with_message("type declared in another module"),
+					)
+					.with_note(
+						"the compiler compares every field, private ones \
+						 included; move the impl next to the type",
+					),
+			);
+			return;
+		}
+		let package = decls.namespaces.scope(namespace).package_id;
+		let trait_loc = decls.traits[usize::from(trait_decl.inner)].loc;
+		if decls.package_id(trait_loc) == package
+			|| decls.package_id(target.inner) == package
+		{
+			return;
+		}
+		// As for inherent locality errors, keep the resolved header and
+		// candidate for subsequent checking and editor queries.
+		self.diagnostics.push(
+			Diagnostic::error()
+				.with_code(DiagnosticCode::ForeignTraitImpl.code())
+				.with_message("cannot implement a foreign trait for a foreign type")
+				.with_label(
+					SourceSpan::new(file_id, target.span)
+						.primary_label()
+						.with_message("type constructor defined outside this package"),
+				)
+				.with_label(
+					SourceSpan::new(file_id, trait_decl.span)
+						.secondary_label()
+						.with_message("trait defined outside this package"),
+				)
+				.with_note(
+					"define the trait or the type constructor in this package, or wrap the type in a local struct",
+				),
+		);
+	}
+
 	fn resolve_target(
 		&mut self,
 		file_id: FileId,
 		namespace: Scope,
 		path: &ast::Path,
-		params: ast::List<ast::TypeParam>,
-	) -> Result<ImplTarget, ()> {
+		params: ast::List<ast::GenericParam>,
+	) -> Result<(ItemLoc, ImplTarget), ()> {
 		let ast = &self.asts[file_id.as_usize()];
 		let segments = ast.list(path.segments);
 		if ast
@@ -811,32 +917,76 @@ impl<'a, 'ast> ImplDispatchBuilder<'a, 'ast> {
 						"cannot use a type parameter as an impl target",
 					)
 					.with_label(
-						SourceSpan::new(file_id, path.span).primary_label(),
+						SourceSpan::new(file_id, path.span(ast))
+							.primary_label(),
 					),
 			);
 			return Err(());
 		}
-		let definition = PathResolver::new(
+		let walk = PathResolver::new(
 			self.diagnostics,
 			self.resolutions,
 			self.strings,
 			self.decls,
 			self.asts,
 		)
-		.resolve_definition(file_id, namespace, segments, Tier::Type);
-		let kind = definition?.symbol_kind(self.decls);
-		let target = match kind {
-			DeclKind::Struct(idx) => Some(ImplTarget::Struct(idx)),
-			DeclKind::Enum(idx) => Some(ImplTarget::Enum(idx)),
-			// A user-written alias (`type Foo = Bar;`) has no identity of
-			// its own to dispatch on — only the closed set of core's own
-			// bodiless `#[intrinsic]` aliases (`u8`, `funcref`, ...) do, via
-			// their pre-interned `TypeIndex`. `intrinsic_target` returns
-			// `None` for every other alias, same as any non-namespace kind.
-			DeclKind::TypeAlias(idx) => self.intrinsic_target(idx),
+		.walk_path(file_id, namespace, segments);
+		if !walk.is_complete(segments) {
+			if let Some(loc) = walk.target.loc() {
+				if matches!(
+					loc.symbol_kind(self.decls),
+					DeclKind::Struct(_)
+						| DeclKind::Enum(_)
+						| DeclKind::TypeAlias(_)
+				) {
+					self.diagnostics.push(
+						Diagnostic::error()
+							.with_code(DiagnosticCode::InvalidImplTarget.code())
+							.with_message(
+								"cannot use an associated type as an impl target",
+							)
+							.with_label(
+								SourceSpan::new(file_id, path.span(ast))
+									.primary_label(),
+							)
+							.with_note("write the underlying type directly"),
+					);
+				} else {
+					let stopped = &segments[walk.stopped_at as usize];
+					self.diagnostics.push(report_cannot_use_as_namespace(
+						&self.decls.namespaces,
+						self.strings,
+						stopped.ident.inner,
+						SourceSpan::new(file_id, stopped.ident.span),
+						loc,
+					));
+				}
+			}
+			return Err(());
+		}
+		if let PathTarget::Inaccessible(loc) = walk.target {
+			let segment = segments.last().unwrap();
+			self.diagnostics.push(report_private_identifier(
+				&self.decls.namespaces,
+				self.strings,
+				segment.ident.inner,
+				SourceSpan::new(file_id, segment.ident.span),
+				Some(loc),
+			));
+		}
+		let definition = walk.target.loc().ok_or(())?;
+		let kind = definition.symbol_kind(self.decls);
+		// Only a type is written as an impl target; a memory, a global or a
+		// function has its impls generated with it.
+		let bucket = match kind {
+			DeclKind::Struct(_)
+			| DeclKind::Enum(_)
+			| DeclKind::TypeAlias(_) => {
+				ImplTarget::of_declaration(self.decls, definition)
+			}
 			_ => None,
 		};
-		target.ok_or_else(|| {
+		let bucket = bucket.ok_or_else(|| {
 			self.diagnostics.push(
 				Diagnostic::error()
 					.with_code(DiagnosticCode::InvalidImplTarget.code())
@@ -845,10 +995,12 @@ impl<'a, 'ast> ImplDispatchBuilder<'a, 'ast> {
 						kind.noun()
 					))
 					.with_label(
-						SourceSpan::new(file_id, path.span).primary_label(),
+						SourceSpan::new(file_id, path.span(ast))
+							.primary_label(),
 					),
 			);
-		})
+		})?;
+		Ok((definition, bucket))
 	}
 
 	fn resolve_trait(
@@ -865,42 +1017,22 @@ impl<'a, 'ast> ImplDispatchBuilder<'a, 'ast> {
 			self.decls,
 			self.asts,
 		)
-		.resolve_definition(file_id, namespace, segments, Tier::Type);
-		match definition.ok()?.symbol_kind(self.decls) {
+		.resolve_definition(file_id, namespace, segments);
+		let loc = definition.ok()?;
+		match loc.symbol_kind(self.decls) {
 			DeclKind::Trait(idx) => Some(idx),
 			other => {
 				self.diagnostics.push(report_not_a_trait_bound(
+					&self.decls.namespaces,
 					file_id,
 					self.strings,
 					segments.last().unwrap().ident,
+					loc,
 					other,
 				));
 				None
 			}
 		}
-	}
-
-	/// The dispatch bucket for `idx`, if it's one of core's own
-	/// `#[intrinsic]` primitive aliases — `None` for an ordinary alias.
-	/// `never` has no bucket here (nothing can be implemented on it), so
-	/// it's the one `IntrinsicDefs` type slot this deliberately excludes.
-	fn intrinsic_target(&self, idx: TypeAliasIdx) -> Option<ImplTarget> {
-		let intrinsics = &self.decls.intrinsics;
-		[
-			(intrinsics.u8, ImplTarget::U8),
-			(intrinsics.i8, ImplTarget::I8),
-			(intrinsics.u16, ImplTarget::U16),
-			(intrinsics.i16, ImplTarget::I16),
-			(intrinsics.u32, ImplTarget::U32),
-			(intrinsics.i32, ImplTarget::I32),
-			(intrinsics.u64, ImplTarget::U64),
-			(intrinsics.i64, ImplTarget::I64),
-			(intrinsics.f32, ImplTarget::F32),
-			(intrinsics.f64, ImplTarget::F64),
-			(intrinsics.funcref, ImplTarget::Funcref),
-		]
-		.into_iter()
-		.find_map(|(slot, target)| (slot == Some(idx)).then_some(target))
 	}
 }
 
@@ -918,11 +1050,24 @@ impl Semantics {
 			ImplTarget::F32 => TypeIndex::F32,
 			ImplTarget::F64 => TypeIndex::F64,
 			ImplTarget::Funcref => TypeIndex::FUNCREF,
+			ImplTarget::V128 => TypeIndex::V128,
+			ImplTarget::Vector(lane) => TypeIndex::vector(lane),
 			ImplTarget::Struct(struct_index) => {
-				self.types.intern_struct(struct_index, &[])
+				let pkg_frame = self.package_frame(self.decls.package_id(
+					self.decls.structs[usize::from(struct_index)].loc,
+				));
+				let pkg_args =
+					self.generic_frames.identity_args(pkg_frame).to_vec();
+				self.types.intern_struct(struct_index, &pkg_args)
 			}
 			ImplTarget::Enum(enum_index) => {
-				self.types.intern(Type::Enum { enum_index })
+				let pkg_frame =
+					self.package_frame(self.decls.package_id(
+						self.decls.enums[usize::from(enum_index)].loc,
+					));
+				let pkg_args =
+					self.generic_frames.identity_args(pkg_frame).to_vec();
+				self.types.intern_enum(enum_index, &pkg_args)
 			}
 			ImplTarget::TypedFuncref
 			| ImplTarget::Array
@@ -1016,20 +1161,221 @@ mod tests {
 		fn diagnostics(&self) -> DiagnosticView<'_> {
 			DiagnosticView::new("impl dispatch", &self.diagnostics, &self.files)
 		}
+
+		fn with_dependency(source: &str, dependency: &str) -> Self {
+			let mut strings = Keyword::create_interner();
+			let name = strings.get_or_intern("dep");
+			let mut builder = vfs::CompilationUnitBuilder::new(&mut strings);
+			builder.load_core();
+			let workspace =
+				vfs::VirtualFileSource::from_relative(HashMap::from([
+					("main.wx".to_string(), source.to_string()),
+					("dep.wx".to_string(), dependency.to_string()),
+				]));
+			let dep = builder
+				.load_package(vfs::AbsolutePath::new("/dep.wx"), &workspace)
+				.unwrap();
+			let root = builder
+				.load_package(vfs::AbsolutePath::new("/main.wx"), &workspace)
+				.unwrap();
+			builder.add_dependency(root, name, dep);
+			Self::from_graph(builder.build(root), strings)
+		}
+	}
+
+	/// The compiler compares every field of an `Eq` type, so only the
+	/// module declaring the type implements it, private fields or not.
+	#[test]
+	fn an_eq_impl_is_written_in_the_types_module() {
+		let source = indoc! {"
+			mod inner {
+				pub struct Token(pub id: u32);
+				pub struct Local(pub id: u32);
+				impl Local: Eq {}
+			}
+			impl inner::Token: Eq {}
+		"};
+		let case = TestCase::new(source);
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::ForeignTraitImpl]);
+		case.diagnostics().assert_error_saying(
+			"`Eq` must be implemented in the module that declares the type",
+		);
+	}
+
+	#[test]
+	fn trait_impl_locality_requires_a_local_trait_or_outer_constructor() {
+		const DEPENDENCY: &str = indoc! {"
+			pub trait Foreign {}
+			pub struct Wrap<T>(value: T);
+			pub enum Kind(value: u8) { A = 0 }
+		"};
+		for implementation in [
+			"impl i32: dep::Foreign {}",
+			"impl dep::Kind: dep::Foreign {}",
+			"impl dep::Wrap<Local>: dep::Foreign {}",
+			"use dep::Foreign as ImportedTrait; use dep::Kind as ImportedType;
+			 impl ImportedType: ImportedTrait {}",
+			"pub use dep::Foreign as ReexportedTrait;
+			 pub use dep::Kind as ReexportedType;
+			 impl ReexportedType: ReexportedTrait {}",
+			"mod nested { impl super::dep::Kind: super::dep::Foreign {} }",
+		] {
+			let source = format!(
+				"use package(\"dep\") as dep; struct Local(); {implementation}"
+			);
+			let case = TestCase::with_dependency(&source, DEPENDENCY);
+			case.diagnostics()
+				.assert_codes(&[DiagnosticCode::ForeignTraitImpl]);
+		}
+	}
+
+	#[test]
+	fn trait_impl_locality_allows_either_local_declaration() {
+		const DEPENDENCY: &str = indoc! {"
+			pub trait Foreign {}
+			pub struct Wrap<T>(value: T);
+			pub enum Kind(value: u8) { A = 0 }
+		"};
+		for implementation in [
+			"impl i32: Ours {}",
+			"impl dep::Kind: Ours {}",
+			"impl dep::Wrap<Local<()>>: Ours {}",
+			"impl Local<dep::Kind>: dep::Foreign {}",
+			"impl Kind: dep::Foreign {}",
+			"impl<T> Local<T>: dep::Foreign {}",
+			"impl<T> Local<T>: Ours {}",
+			"mod nested {
+				use super::Ours as ImportedTrait;
+				impl i32: ImportedTrait {}
+			}",
+			"mod nested { impl super::Kind: super::dep::Foreign {} }",
+		] {
+			let source = format!(
+				"use package(\"dep\") as dep;
+				 trait Ours {{}} struct Local<T>(value: T);
+				 enum Kind(value: u8) {{ A = 0 }}
+				 {implementation}"
+			);
+			let case = TestCase::with_dependency(&source, DEPENDENCY);
+			case.diagnostics().assert_none();
+		}
+	}
+
+	#[test]
+	fn trait_impl_locality_diagnostic_labels_both_foreign_declarations() {
+		let source = r#"use package("dep") as dep; impl i32: dep::Foreign {}"#;
+		let case = TestCase::with_dependency(source, "pub trait Foreign {}");
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::ForeignTraitImpl]);
+		let diagnostic = &case.diagnostics[0];
+		assert_eq!(
+			diagnostic.message,
+			"cannot implement a foreign trait for a foreign type"
+		);
+		assert_eq!(diagnostic.labels.len(), 2);
+		for (label, text, message) in [
+			(
+				&diagnostic.labels[0],
+				"i32",
+				"type constructor defined outside this package",
+			),
+			(
+				&diagnostic.labels[1],
+				"dep::Foreign",
+				"trait defined outside this package",
+			),
+		] {
+			let file = case.files.get(label.file_id).unwrap();
+			assert_eq!(&file.source[label.range.clone()], text);
+			assert_eq!(label.message, message);
+		}
+	}
+
+	#[test]
+	fn trait_impl_locality_preserves_shallow_duplicate_checking() {
+		let case = TestCase::new(
+			"trait Ours {} struct Wrap<T>(value: T);
+			 impl Wrap<u8>: Ours {}
+			 impl Wrap<u16>: Ours {}",
+		);
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::DuplicateTraitImpl]);
+	}
+
+	#[test]
+	fn trait_impl_locality_treats_primitives_and_core_types_as_foreign() {
+		for target in [
+			"u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "f32", "f64",
+			"funcref", "Bool", "Char",
+		] {
+			let source = format!(
+				"use package(\"dep\") as dep;
+				 use core::{target} as Imported;
+				 impl Imported: dep::Foreign {{}}"
+			);
+			let case =
+				TestCase::with_dependency(&source, "pub trait Foreign {}");
+			case.diagnostics()
+				.assert_codes(&[DiagnosticCode::ForeignTraitImpl]);
+		}
+	}
+
+	#[test]
+	fn trait_impl_locality_is_package_wide_not_file_local() {
+		let mut strings = Keyword::create_interner();
+		let mut builder = vfs::CompilationUnitBuilder::new(&mut strings);
+		builder.load_core();
+		let workspace = vfs::VirtualFileSource::from_relative(HashMap::from([
+			(
+				"main.wx".to_string(),
+				"mod definitions;
+					 use definitions::LocalTrait as Imported;
+					 impl i32: Imported {}
+					 impl definitions::LocalType: core::PartialEq {
+						 func eq(self: Self, other: Self) -> Bool { Bool::True }
+					 }"
+				.to_string(),
+			),
+			(
+				"definitions.wx".to_string(),
+				"pub trait LocalTrait {} pub struct LocalType();".to_string(),
+			),
+		]));
+		let root = builder
+			.load_package(vfs::AbsolutePath::new("/main.wx"), &workspace)
+			.unwrap();
+		let case = TestCase::from_graph(builder.build(root), strings);
+		case.diagnostics().assert_none();
+	}
+
+	#[test]
+	fn trait_impl_locality_does_not_add_errors_for_invalid_targets() {
+		for implementation in [
+			"impl<T> T: dep::Foreign {}",
+			"type Alias = i32; impl Alias: dep::Foreign {}",
+		] {
+			let source =
+				format!("use package(\"dep\") as dep; {implementation}");
+			let case =
+				TestCase::with_dependency(&source, "pub trait Foreign {}");
+			case.diagnostics()
+				.assert_codes(&[DiagnosticCode::InvalidImplTarget]);
+		}
 	}
 
 	#[test]
 	fn inherent_impl_locality_rejects_foreign_targets_through_imports() {
 		const SOURCE: &str = indoc! {r#"
-			package "dep" as dep;
+			use package("dep") as dep;
 			use dep::Point as Imported;
 			impl Imported {}
 			mod nested {
 				impl super::dep::Kind {}
 			}
 			trait Extension {}
-			impl Extension for Imported {}
-			impl Extension for dep::Kind {}
+			impl Imported: Extension {}
+			impl dep::Kind: Extension {}
 		"#};
 		let mut strings = Keyword::create_interner();
 		let name = strings.get_or_intern("dep");
@@ -1134,7 +1480,7 @@ mod tests {
 		] {
 			let case = TestCase::new(&format!(
 				"use core::{target} as Imported; impl Imported {{}} \
-				 trait Extension {{}} impl Extension for Imported {{}}"
+				 trait Extension {{}} impl Imported: Extension {{}}"
 			));
 			case.diagnostics()
 				.assert_codes(&[DiagnosticCode::ForeignImplTarget]);
@@ -1166,5 +1512,18 @@ mod tests {
 		builder.set_core(root);
 		let case = TestCase::from_graph(builder.build(root), strings);
 		case.diagnostics().assert_none();
+	}
+
+	#[test]
+	fn inherent_member_clashing_with_enum_variant_is_duplicate() {
+		for member in
+			["const A: u8 = 7;", "func A() -> u8 { 7 }", "type A = u8;"]
+		{
+			let source =
+				format!("enum E(u8) {{ A = 1 }} impl E {{ {member} }}");
+			TestCase::new(&source)
+				.diagnostics()
+				.assert_codes(&[DiagnosticCode::DuplicateDefinition]);
+		}
 	}
 }
