@@ -760,6 +760,14 @@ impl Builder {
 			SI::Unary(op, ty) => sink.push(unary_opcode(op, ty) as u8),
 			SI::Binary(op, ty) => sink.push(binary_opcode(op, ty) as u8),
 			SI::Compare(op, ty) => sink.push(compare_opcode(op, ty) as u8),
+			SI::Convert {
+				op: op @ (mir::ConvertOp::TruncSatS | mir::ConvertOp::TruncSatU),
+				from,
+				to,
+			} => {
+				sink.push(Opcode::MiscPrefix as u8);
+				trunc_sat_opcode(op, from, to).encode(sink);
+			}
 			SI::Convert { op, from, to } => {
 				sink.push(convert_opcode(op, from, to) as u8)
 			}
@@ -877,14 +885,14 @@ impl Builder {
 			}
 			SI::MemoryFill(id) => {
 				let mi = self.memories[&id].wasm_index;
-				sink.push(Opcode::BulkMemoryPrefix as u8);
+				sink.push(Opcode::MiscPrefix as u8);
 				0x0Bu32.encode(sink); // memory.fill secondary opcode
 				mi.encode(sink);
 			}
 			SI::MemoryCopy { dst, src } => {
 				let dst_mi = self.memories[&dst].wasm_index;
 				let src_mi = self.memories[&src].wasm_index;
-				sink.push(Opcode::BulkMemoryPrefix as u8);
+				sink.push(Opcode::MiscPrefix as u8);
 				0x0Au32.encode(sink); // memory.copy secondary opcode
 				dst_mi.encode(sink);
 				src_mi.encode(sink);
@@ -1175,9 +1183,15 @@ enum Opcode {
 	I64ReinterpretF64 = 0xBD,
 	F32ReinterpretI32 = 0xBE,
 	F64ReinterpretI64 = 0xBF,
-	// Bulk memory extension prefix (memory.copy, memory.fill, etc.).
-	// Secondary opcode is a separate LEB128 u32 immediately following.
-	BulkMemoryPrefix = 0xFC,
+	// - Sign extension
+	I32Extend8S = 0xC0,
+	I32Extend16S = 0xC1,
+	I64Extend8S = 0xC2,
+	I64Extend16S = 0xC3,
+	I64Extend32S = 0xC4,
+	// The prefix of bulk memory (memory.copy, memory.fill) and saturating
+	// truncation; the secondary opcode, a LEB128 u32, follows it.
+	MiscPrefix = 0xFC,
 	SimdPrefix = 0xFD,
 }
 
@@ -1360,83 +1374,89 @@ fn encode_memory_access(
 	encode_memarg(align, offset, memory_index, sink);
 }
 
-// An operation's opcode is a row indexed by its operand type: one entry per
-// type its opcode takes (`Operands`), in `ScalarType` order.
-
-fn column(operands: mir::Operands, ty: ScalarType) -> usize {
-	use ScalarType::*;
-	match (operands, ty) {
-		(mir::Operands::Any, I32) => 0,
-		(mir::Operands::Any, I64) => 1,
-		(mir::Operands::Any, F32) => 2,
-		(mir::Operands::Any, F64) => 3,
-		(mir::Operands::Integer, I32) | (mir::Operands::Float, F32) => 0,
-		(mir::Operands::Integer, I64) | (mir::Operands::Float, F64) => 1,
-		_ => unreachable!("an opcode given a type it does not take"),
-	}
+/// An operation's opcode at `ty`, from its row: one entry per scalar type,
+/// in `ScalarType` order, `None` where the instruction does not exist.
+/// MIR admits an operation only where it exists (`exists_at`).
+fn scalar_opcode(row: [Option<Opcode>; 4], ty: ScalarType) -> Opcode {
+	let column = match ty {
+		ScalarType::I32 => 0,
+		ScalarType::I64 => 1,
+		ScalarType::F32 => 2,
+		ScalarType::F64 => 3,
+		ScalarType::V128 => unreachable!("a scalar operation on a vector"),
+	};
+	row[column].expect("an operation at a type it exists at")
 }
 
 fn unary_opcode(op: mir::UnaryOp, ty: ScalarType) -> Opcode {
 	use Opcode::*;
 	use mir::UnaryOp as U;
-	let row: &[Opcode] = match op {
-		U::Eqz => &[I32Eqz, I64Eqz],
-		U::Neg => &[F32Neg, F64Neg],
-		U::Abs => &[F32Abs, F64Abs],
-		U::Sqrt => &[F32Sqrt, F64Sqrt],
-		U::Floor => &[F32Floor, F64Floor],
-		U::Ceil => &[F32Ceil, F64Ceil],
-		U::Trunc => &[F32Trunc, F64Trunc],
-		U::Nearest => &[F32Nearest, F64Nearest],
+	let row = match op {
+		U::Eqz => [Some(I32Eqz), Some(I64Eqz), None, None],
+		U::Clz => [Some(I32Clz), Some(I64Clz), None, None],
+		U::Ctz => [Some(I32Ctz), Some(I64Ctz), None, None],
+		U::Popcnt => [Some(I32Popcnt), Some(I64Popcnt), None, None],
+		U::SignExtend8 => [Some(I32Extend8S), Some(I64Extend8S), None, None],
+		U::SignExtend16 => [Some(I32Extend16S), Some(I64Extend16S), None, None],
+		U::SignExtend32 => [None, Some(I64Extend32S), None, None],
+		U::Neg => [None, None, Some(F32Neg), Some(F64Neg)],
+		U::Abs => [None, None, Some(F32Abs), Some(F64Abs)],
+		U::Sqrt => [None, None, Some(F32Sqrt), Some(F64Sqrt)],
+		U::Floor => [None, None, Some(F32Floor), Some(F64Floor)],
+		U::Ceil => [None, None, Some(F32Ceil), Some(F64Ceil)],
+		U::Trunc => [None, None, Some(F32Trunc), Some(F64Trunc)],
+		U::Nearest => [None, None, Some(F32Nearest), Some(F64Nearest)],
 	};
-	row[column(op.operands(), ty)]
+	scalar_opcode(row, ty)
 }
 
 fn binary_opcode(op: mir::BinaryOp, ty: ScalarType) -> Opcode {
 	use Opcode::*;
 	use mir::BinaryOp as B;
-	let row: &[Opcode] = match op {
-		B::Add => &[I32Add, I64Add, F32Add, F64Add],
-		B::Sub => &[I32Sub, I64Sub, F32Sub, F64Sub],
-		B::Mul => &[I32Mul, I64Mul, F32Mul, F64Mul],
-		B::And => &[I32And, I64And],
-		B::Or => &[I32Or, I64Or],
-		B::Xor => &[I32Xor, I64Xor],
-		B::Shl => &[I32Shl, I64Shl],
-		B::ShrS => &[I32ShrS, I64ShrS],
-		B::ShrU => &[I32ShrU, I64ShrU],
-		B::DivS => &[I32DivS, I64DivS],
-		B::DivU => &[I32DivU, I64DivU],
-		B::RemS => &[I32RemS, I64RemS],
-		B::RemU => &[I32RemU, I64RemU],
-		B::Div => &[F32Div, F64Div],
-		B::Min => &[F32Min, F64Min],
-		B::Max => &[F32Max, F64Max],
-		B::Copysign => &[F32Copysign, F64Copysign],
+	let row = match op {
+		B::Add => [Some(I32Add), Some(I64Add), Some(F32Add), Some(F64Add)],
+		B::Sub => [Some(I32Sub), Some(I64Sub), Some(F32Sub), Some(F64Sub)],
+		B::Mul => [Some(I32Mul), Some(I64Mul), Some(F32Mul), Some(F64Mul)],
+		B::And => [Some(I32And), Some(I64And), None, None],
+		B::Or => [Some(I32Or), Some(I64Or), None, None],
+		B::Xor => [Some(I32Xor), Some(I64Xor), None, None],
+		B::Shl => [Some(I32Shl), Some(I64Shl), None, None],
+		B::ShrS => [Some(I32ShrS), Some(I64ShrS), None, None],
+		B::ShrU => [Some(I32ShrU), Some(I64ShrU), None, None],
+		B::Rotl => [Some(I32Rotl), Some(I64Rotl), None, None],
+		B::Rotr => [Some(I32Rotr), Some(I64Rotr), None, None],
+		B::DivS => [Some(I32DivS), Some(I64DivS), None, None],
+		B::DivU => [Some(I32DivU), Some(I64DivU), None, None],
+		B::RemS => [Some(I32RemS), Some(I64RemS), None, None],
+		B::RemU => [Some(I32RemU), Some(I64RemU), None, None],
+		B::Div => [None, None, Some(F32Div), Some(F64Div)],
+		B::Min => [None, None, Some(F32Min), Some(F64Min)],
+		B::Max => [None, None, Some(F32Max), Some(F64Max)],
+		B::Copysign => [None, None, Some(F32Copysign), Some(F64Copysign)],
 	};
-	row[column(op.operands(), ty)]
+	scalar_opcode(row, ty)
 }
 
 fn compare_opcode(op: mir::CompareOp, ty: ScalarType) -> Opcode {
 	use Opcode::*;
 	use mir::CompareOp as C;
-	let row: &[Opcode] = match op {
-		C::Eq => &[I32Eq, I64Eq, F32Eq, F64Eq],
-		C::Ne => &[I32Ne, I64Ne, F32Ne, F64Ne],
-		C::LtS => &[I32LtS, I64LtS],
-		C::LtU => &[I32LtU, I64LtU],
-		C::LeS => &[I32LeS, I64LeS],
-		C::LeU => &[I32LeU, I64LeU],
-		C::GtS => &[I32GtS, I64GtS],
-		C::GtU => &[I32GtU, I64GtU],
-		C::GeS => &[I32GeS, I64GeS],
-		C::GeU => &[I32GeU, I64GeU],
-		C::Lt => &[F32Lt, F64Lt],
-		C::Le => &[F32Le, F64Le],
-		C::Gt => &[F32Gt, F64Gt],
-		C::Ge => &[F32Ge, F64Ge],
+	let row = match op {
+		C::Eq => [Some(I32Eq), Some(I64Eq), Some(F32Eq), Some(F64Eq)],
+		C::Ne => [Some(I32Ne), Some(I64Ne), Some(F32Ne), Some(F64Ne)],
+		C::LtS => [Some(I32LtS), Some(I64LtS), None, None],
+		C::LtU => [Some(I32LtU), Some(I64LtU), None, None],
+		C::LeS => [Some(I32LeS), Some(I64LeS), None, None],
+		C::LeU => [Some(I32LeU), Some(I64LeU), None, None],
+		C::GtS => [Some(I32GtS), Some(I64GtS), None, None],
+		C::GtU => [Some(I32GtU), Some(I64GtU), None, None],
+		C::GeS => [Some(I32GeS), Some(I64GeS), None, None],
+		C::GeU => [Some(I32GeU), Some(I64GeU), None, None],
+		C::Lt => [None, None, Some(F32Lt), Some(F64Lt)],
+		C::Le => [None, None, Some(F32Le), Some(F64Le)],
+		C::Gt => [None, None, Some(F32Gt), Some(F64Gt)],
+		C::Ge => [None, None, Some(F32Ge), Some(F64Ge)],
 	};
-	row[column(op.operands(), ty)]
+	scalar_opcode(row, ty)
 }
 
 fn convert_opcode(
@@ -1474,6 +1494,27 @@ fn convert_opcode(
 		(V::Reinterpret, F64, I64) => I64ReinterpretF64,
 		(V::Reinterpret, I64, F64) => F64ReinterpretI64,
 		_ => unreachable!("a conversion between types it does not convert"),
+	}
+}
+
+/// A saturating truncation's secondary opcode, after the `0xFC` prefix.
+fn trunc_sat_opcode(
+	op: mir::ConvertOp,
+	from: ScalarType,
+	to: ScalarType,
+) -> u32 {
+	use ScalarType::{F32, F64, I32, I64};
+	use mir::ConvertOp::{TruncSatS, TruncSatU};
+	match (op, from, to) {
+		(TruncSatS, F32, I32) => 0x00,
+		(TruncSatU, F32, I32) => 0x01,
+		(TruncSatS, F64, I32) => 0x02,
+		(TruncSatU, F64, I32) => 0x03,
+		(TruncSatS, F32, I64) => 0x04,
+		(TruncSatU, F32, I64) => 0x05,
+		(TruncSatS, F64, I64) => 0x06,
+		(TruncSatU, F64, I64) => 0x07,
+		_ => unreachable!("a saturating truncation from a float to an integer"),
 	}
 }
 

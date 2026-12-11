@@ -1,8 +1,9 @@
 //! Wasm's 128-bit SIMD: `v128`, and the vector types that read it as lanes
 //! (`f32x4`, `u8x16`, ...), as `u32` and `i32` read an `i32`. A vector type's
-//! `Repr` is `v128`, so `transmute` moves between them for free; it is laid
-//! out as its lanes' array (`f32x4` as `[f32; 4]`), so a slice of scalars is
-//! read as vectors in place (`as_vectors`).
+//! `Repr` is `v128`, so `transmute` moves between them for free, and soundly,
+//! since each accepts every 128 bits. It is laid out as its lanes' array
+//! (`f32x4` as `[f32; 4]`), so a slice of scalars is read as vectors in place
+//! (`as_vectors`).
 //!
 //! An operation exists where Wasm has its instruction: `u8x16` has no `*`,
 //! and nothing is emulated behind one. The prelude names them all; a

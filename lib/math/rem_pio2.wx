@@ -45,7 +45,7 @@ func medium(x: f64, ix: u64) -> (i32, f64, f64) {
     // only mode wasm has.
     local tmp = x * INV_PIO2 + TO_INT;
     local f_n = tmp - TO_INT;
-    local n = f_n.to_i32();
+    local n = f_n.trunc_i32();
 
     // 1st round, good to 85 bits.
     local mut r = x - f_n * PIO2_1;
@@ -54,8 +54,9 @@ func medium(x: f64, ix: u64) -> (i32, f64, f64) {
 
     // Compare `x`'s exponent against the remainder's: a large drop means the subtraction
     // cancelled away most of the significand, and the next piece of pi/2 is needed.
-    local ex = transmute::<Into = i64>(ix >> 20);
-    local ey = transmute::<Into = i64>((y0.to_bits() >> 52) & 0x7ff);
+    local ex = intrinsics::transmute::<Into = i64>(ix >> 20);
+    local ey =
+        intrinsics::transmute::<Into = i64>((y0.to_bits() >> 52) & 0x7ff);
 
     if (ex - ey > 16) {
         // 2nd round, good to 118 bits.
@@ -65,7 +66,8 @@ func medium(x: f64, ix: u64) -> (i32, f64, f64) {
         w = f_n * PIO2_2T - ((t - r) - w);
         y0 = r - w;
 
-        local ey = transmute::<Into = i64>((y0.to_bits() >> 52) & 0x7ff);
+        local ey =
+            intrinsics::transmute::<Into = i64>((y0.to_bits() >> 52) & 0x7ff);
         if (ex - ey > 49) {
             // 3rd round, good to 151 bits — covers all cases.
             local t = r;
@@ -82,7 +84,7 @@ func medium(x: f64, ix: u64) -> (i32, f64, f64) {
 pub func rem_pio2(x: f64) -> (i32, f64, f64) {
     // The top 32 bits of `x`: sign, exponent, and the high 20 bits of the significand. Kept as
     // a `u64` rather than narrowed to `u32` — every test below is against a literal, so the
-    // extra width costs nothing and saves a `i32_wrap_i64` at each use.
+    // extra width costs nothing and saves a `wrap_u32` at each use.
     local hx = x.to_bits() >> 32;
     local sign = (hx >> 31) != 0;
     local ix = hx & 0x7fffffff;

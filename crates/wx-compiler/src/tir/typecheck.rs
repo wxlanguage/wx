@@ -8958,7 +8958,7 @@ mod tests {
 				struct P<M: Memory, T>(addr: M::Size);
 				impl<M: Memory, T: Sized> P<M, T> {
 					pub func at(addr: M::Size) -> Self { Self{ addr } }
-					pub func get(self: Self) -> M::*T { transmute(self.addr) }
+					pub func get(self: Self) -> M::*T { intrinsics::transmute(self.addr) }
 					pub func peek(self: heap::&Self) -> M::&T { loop {} }
 				}
 				func by_value(n: u32) -> heap::*u8 { P::at(n).get() }
@@ -10686,7 +10686,7 @@ mod tests {
 				func mutual<
 					T: Tr::{ Item == [U::Item] },
 					U: Tr::{ Item == [T::Item] },
-				>(p: heap::*T::Item) -> heap::&T::Item { transmute(p) }
+				>(p: heap::*T::Item) -> heap::&T::Item { intrinsics::transmute(p) }
 				func nested<T: Tr::{ Item == [[T::Item]] }>(
 					p: heap::&[T::Item],
 				) -> <heap::&[T::Item] as ptr::Pointer>::Metadata {
@@ -10694,7 +10694,7 @@ mod tests {
 				}
 				func not_thin<T: Tr::{ Item == [T::Item] }>(
 					p: heap::&T::Item,
-				) -> u32 { transmute(p) }
+				) -> u32 { intrinsics::transmute(p) }
 			"});
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::AssocTypeEqualityMismatch]);
@@ -10821,12 +10821,12 @@ mod tests {
 				memory heap: u32;
 				struct String(bytes: [u8]);
 				struct Message(header: u32, payload: [u8]);
-				func into_bytes<M: Memory>(s: M::*String) -> M::*[u8] { transmute(s) }
-				func held(s: heap::&Message) -> (u32, u32) { transmute(s) }
+				func into_bytes<M: Memory>(s: M::*String) -> M::*[u8] { intrinsics::transmute(s) }
+				func held(s: heap::&Message) -> (u32, u32) { intrinsics::transmute(s) }
 				func counts(
 					m: <heap::&Message as ptr::Pointer>::Metadata,
 				) -> <<heap::&Message as ptr::Pointer>::Metadata as StackValue>::Flat {
-					transmute(m)
+					intrinsics::transmute(m)
 				}
 			"});
 		case.diagnostics().assert_none();
@@ -10837,10 +10837,10 @@ mod tests {
 		let case = TestCase::new(indoc! {"
 				memory heap: u32;
 				struct Needs<V: StackValue>();
-				func nested(p: heap::&[[u8]]) -> (u32, u32, u32) { transmute(p) }
-				func shared<M: Memory, S: Slice>(p: M::*S) -> M::&S { transmute(p) }
+				func nested(p: heap::&[[u8]]) -> (u32, u32, u32) { intrinsics::transmute(p) }
+				func shared<M: Memory, S: Slice>(p: M::*S) -> M::&S { intrinsics::transmute(p) }
 				func held<M: Memory, S: Slice>(a: Needs<M::&S>, b: Needs<(M::*S, u8)>) {}
-				func not_thin<M: Memory, S: Slice>(p: M::&S) -> M::Size { transmute(p) }
+				func not_thin<M: Memory, S: Slice>(p: M::&S) -> M::Size { intrinsics::transmute(p) }
 			"});
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::AssocTypeEqualityMismatch]);
@@ -10877,7 +10877,7 @@ mod tests {
 					ptr::from_raw_parts::<P>(at, ptr::metadata(p))
 				}
 				func round_trip<P: ptr::Pointer>(p: P) -> P { ptr::from_raw_parts(ptr::address(p), ptr::metadata(p)) }
-				func passed<P: ptr::Pointer>(p: P) -> P { transmute(p) }
+				func passed<P: ptr::Pointer>(p: P) -> P { intrinsics::transmute(p) }
 				func no_length(address: u32) -> heap::&[u8] { ptr::from_raw_parts(address, ()) }
 			"});
 		// A generic element's metadata has no flat form yet: whether it is
@@ -10899,7 +10899,7 @@ mod tests {
 				struct Words(); impl Words: Container { type Item = u16; }
 				func same<A: Container, B: Container::{ Item == A::Item }>() {}
 				func pair() { same::<A = Bytes, B = Words>(); }
-				func widen(x: u32) -> u64 { transmute(x) }
+				func widen(x: u32) -> u64 { intrinsics::transmute(x) }
 			"});
 		let diagnostics = case.diagnostics();
 		diagnostics.assert_codes(&[
@@ -11027,7 +11027,7 @@ mod tests {
 	}
 
 	#[test]
-	fn slice_as_mut_and_subslice_typecheck() {
+	fn slice_subslice_typecheck() {
 		let case = TestCase::new(indoc! {"
 				memory heap: u32;
 				func ok(
@@ -11036,25 +11036,19 @@ mod tests {
 					arr_ro: heap::&[u16; 4],
 					arr_rw: heap::*[u16; 4],
 				) {
-					local p: heap::*u32 = rw.as_mut();
-					local ap: heap::*u16 = arr_rw.as_mut();
 					local s1: heap::&[u32] = ro.subslice(1, 2);
 					local s2: heap::&[u32] = rw.subslice(0, 1);
 					local s3: heap::*[u32] = rw.subslice_mut(1, 2);
 					local a1: heap::&[u16] = arr_ro.subslice(1, 2);
 					local a2: heap::*[u16] = arr_rw.subslice_mut(1, 2);
-					_ = (p, ap, s1, s2, s3, a1, a2);
+					_ = (s1, s2, s3, a1, a2);
 				}
 				func bad(ro: heap::&[u32], arr_ro: heap::&[u16; 4]) {
-					_ = ro.as_mut();
 					_ = ro.subslice_mut(0, 1);
-					_ = arr_ro.as_mut();
 					_ = arr_ro.subslice_mut(0, 1);
 				}
 			"});
 		case.diagnostics().assert_codes(&[
-			DiagnosticCode::TypeMistmatch,
-			DiagnosticCode::TypeMistmatch,
 			DiagnosticCode::TypeMistmatch,
 			DiagnosticCode::TypeMistmatch,
 		]);
@@ -11080,9 +11074,9 @@ mod tests {
 	fn a_pointer_to_an_unbounded_parameter_may_be_fat() {
 		let case = TestCase::new(indoc! {"
 				func thin<M: Memory, T: Sized>(p: M::&T) -> M::Size {
-					transmute(p)
+					intrinsics::transmute(p)
 				}
-				func fat<M: Memory, T>(p: M::&T) -> M::Size { transmute(p) }
+				func fat<M: Memory, T>(p: M::&T) -> M::Size { intrinsics::transmute(p) }
 				func any<M: Memory, T>(p: M::&T) -> M::&T { p }
 			"});
 		case.diagnostics()

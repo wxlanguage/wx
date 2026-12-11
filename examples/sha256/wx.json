@@ -1,1 +1,6 @@
-{ "entry": "main.wx" }
+{
+    "entry": "main.wx",
+    "dependencies": {
+        "crypto": { "type": "local", "path": "../../lib/crypto" }
+    }
+}

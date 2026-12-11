@@ -267,11 +267,11 @@ try {
         {
             const bad = join(temporary, "bad_descriptor");
             await mkdir(bad);
-            const dependency = relative(bad, join(root, "examples/wasi"));
+            const dependency = relative(bad, join(root, "lib/wasi"));
             await writeFile(join(bad, "wx.json"), JSON.stringify({
                 entry: "main.wx", dependencies: {
                     wasi: { type: "local", path: dependency },
-                    alloc: { type: "local", path: relative(bad, join(root, "examples/alloc")) },
+                    alloc: { type: "local", path: relative(bad, join(root, "lib/alloc")) },
                 },
             }));
             await writeFile(join(bad, "main.wx"), [
@@ -309,9 +309,8 @@ try {
                 await writeFile(join(dir, "wx.json"), JSON.stringify({
                     entry: "main.wx",
                     dependencies: {
-                        wasi: { type: "local", path: relative(dir, join(root, "examples/wasi")) },
-                        fmt: { type: "local", path: relative(dir, join(root, "examples/fmt")) },
-                        alloc: { type: "local", path: relative(dir, join(root, "examples/alloc")) },
+                        wasi: { type: "local", path: relative(dir, join(root, "lib/wasi")) },
+                        alloc: { type: "local", path: relative(dir, join(root, "lib/alloc")) },
                     },
                 }));
                 await writeFile(join(dir, "main.wx"), source);
@@ -349,21 +348,24 @@ try {
 
             const numbers = await buildLocal("numbers", [
                 'use package("wasi")::<M = heap> as wasi;',
-                'use package("fmt") as fmt;',
                 'use package("alloc") as alloc;',
+                "use fmt::WriteStr;",
                 "use wasi::Fd;",
                 "#[memory_limits{ min_pages: 1 }]",
                 "memory heap: u32;",
                 "func line(scratch: wasi::IoScratch, buffer: heap::*[u8], value: i32) {",
-                "    Fd::STDOUT.write_all(scratch, fmt::signed::<heap>(buffer, value)).or_exit();",
-                '    Fd::STDOUT.write_all(scratch, " ").or_exit();',
-                "    Fd::STDOUT.write_all(scratch, fmt::hex::<heap>(buffer, transmute(value))).or_exit();",
-                '    Fd::STDOUT.write_all(scratch, "\\n").or_exit();',
+                "    local text = string::Builder::new(buffer)",
+                "        .write(value)",
+                "        .write_char(' ')",
+                "        .write(fmt::Hex(intrinsics::transmute::<Into = u32>(value)))",
+                "        .write_char('\\n')",
+                "        .finish();",
+                "    Fd::STDOUT.write_all(scratch, text.as_bytes()).or_exit();",
                 "}",
                 "func main() {",
-                "    local arena = alloc::BumpAllocator::<heap>::bootstrap(heap);",
+                "    local arena = alloc::BumpAllocator::<Mem = heap>::bootstrap(heap);",
                 "    local scratch = wasi::IoScratch::new_in(arena);",
-                "    local buffer = arena.allocate_slice_uninit::<u8>(fmt::SIGNED_LEN);",
+                "    local buffer = arena.allocate_slice_uninit::<T = u8>(32);",
                 "    line(scratch, buffer, 0); line(scratch, buffer, 7); line(scratch, buffer, -1);",
                 "    line(scratch, buffer, 255); line(scratch, buffer, -2147483648);",
                 "    line(scratch, buffer, 2147483647);",
@@ -385,7 +387,7 @@ try {
         await mkdir(adapter);
         await writeFile(join(adapter, "wx.json"), JSON.stringify({
             entry: "main.wx",
-            dependencies: { wasi: { type: "local", path: relative(adapter, join(root, "examples/wasi")) } },
+            dependencies: { wasi: { type: "local", path: relative(adapter, join(root, "lib/wasi")) } },
         }));
         await writeFile(join(adapter, "main.wx"), [
             "pub package type M: Memory where { Size = u32 };",
@@ -400,7 +402,7 @@ try {
         await writeFile(join(app, "wx.json"), JSON.stringify({
             entry: "main.wx",
             dependencies: {
-                wasi: { type: "local", path: relative(app, join(root, "examples/wasi")) },
+                wasi: { type: "local", path: relative(app, join(root, "lib/wasi")) },
                 adapter: { type: "local", path: relative(app, adapter) },
             },
         }));

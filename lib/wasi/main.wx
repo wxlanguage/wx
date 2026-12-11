@@ -9,7 +9,6 @@
 use ptr::RawPtr;
 
 pub mod raw;
-use package("slices") as slices;
 
 /// Preview 1 uses 32-bit addresses.
 pub package type M: Memory::{ Size == u32 };
@@ -28,7 +27,7 @@ impl Errno {
 
     /// Explicit command-line policy: terminate on error.
     pub func or_exit(self: Self) {
-        if (self != Self::SUCCESS) { exit(transmute(self.code)) };
+        if (self != Self::SUCCESS) { exit(intrinsics::transmute(self.code)) };
     }
 }
 
@@ -122,7 +121,7 @@ impl Fd {
             return Result{ error: Errno::SUCCESS, value: 0 };
         }
         scratch.iovec.* = raw::Iovec{
-            address: RawPtr::from_ref(bytes.as_ref()).addr(),
+            address: ptr::address(bytes),
             length: bytes.len(),
         };
         local error = raw::fd_write(self.raw, scratch.iovec, 1, scratch.count);
@@ -155,7 +154,7 @@ impl Fd {
             if (error != Errno::SUCCESS) { return error };
             local count = result.unwrap();
             if (count == 0) { return Errno::IO };
-            continue slices::slice_at(rest, count, rest.len() - count);
+            continue rest.subslice(count, rest.len() - count);
         }
     }
 
@@ -173,7 +172,7 @@ impl Fd {
             return Result{ error: Errno::SUCCESS, value: "" };
         }
         scratch.iovec.* = raw::Iovec{
-            address: RawPtr::from_ref(buffer.as_ref()).addr(),
+            address: ptr::address(buffer),
             length: buffer.len(),
         };
         local error = raw::fd_read(self.raw, scratch.iovec, 1, scratch.count);
@@ -187,7 +186,7 @@ impl Fd {
         if (count > buffer.len()) {
             return Result{ error: Errno::IO, value: "" };
         }
-        Result{ error, value: slices::slice_at(buffer, 0, count) }
+        Result{ error, value: buffer.subslice(0, count) }
     }
 }
 
@@ -261,7 +260,7 @@ impl ArgsScratch {
         local error =
             raw::args_get(slice_start_mut(pointers), slice_start_mut(text));
         if (error != Errno::SUCCESS) { return Result{ error, value: [] } };
-        local base = RawPtr::from_ref(text.as_ref()).addr();
+        local base = ptr::address(text);
         loop (i: u32 = 0) {
             if (i == required.count) { break };
             local address = pointers[i];
@@ -276,12 +275,17 @@ impl ArgsScratch {
                 if (text[at] == '\0') { break at };
                 continue at + 1;
             };
-            views[i] = slices::slice_at(text, start, end - start);
+            views[i] = text.subslice(start, end - start);
             continue i + 1;
         }
+        // `subslice` would need `M::&[u8]`'s size as an `M::Size`, which a
+        // generic memory cannot show yet.
+        // SAFETY: `views` holds at least `required.count` values (checked
+        // above), each written by the loop.
+        local start = RawPtr::from_slice(views).as_ref();
         Result{
             error: Errno::SUCCESS,
-            value: ptr::slice_from_parts(views.as_ref(), required.count),
+            value: ptr::slice_from_parts(start, required.count),
         }
     }
 }
@@ -291,10 +295,11 @@ pub func exit(code: u32) -> ! {
     raw::proc_exit(code)
 }
 
-// WX currently exposes only Slice::as_ref, even for a mutable slice. This raw
-// projection is restricted to an already-writable slice, never an arbitrary
-// readonly reference. With borrowing it must preserve that slice's exclusive
-// borrow; replace with the typed mutable-slice projection when available.
+// Where an already-writable slice starts, for a host call that writes there;
+// never an arbitrary readonly reference. With borrowing it must preserve that
+// slice's exclusive borrow.
 func slice_start_mut<T: Sized>(slice: M::*[T]) -> M::*T {
-    RawPtr::from_ref(slice.as_ref()).as_ptr()
+    // SAFETY: callers pass a non-empty slice, so a `T` is there, and the
+    // pointer is that exclusive slice's own.
+    RawPtr::from_slice(slice).as_ptr()
 }

@@ -669,7 +669,7 @@ func write_decimal(fd: Fd, value: u32) {
     local buf = alloc.allocate_slice_uninit::<T = u8>(10);
     local i = loop (mut i: u32 = 10, value = value) {
         i -= 1;
-        buf[i] = '0' + transmute::<Into = u8>(value % 10);
+        buf[i] = '0' + intrinsics::transmute::<Into = u8>(value % 10);
         local rest = value / 10;
         if (rest == 0) { break i };
         (i, rest)
@@ -699,7 +699,7 @@ func main() {
     });
     if (wasi::fd_fdstat_get(Fd::Stdout, stat_ptr) != Errno::Success) { trap() };
     write_all(Fd::Stdout, "fd_fdstat_get: fs_filetype=");
-    write_decimal(Fd::Stdout, transmute(stat_ptr.fs_filetype));
+    write_decimal(Fd::Stdout, intrinsics::transmute(stat_ptr.fs_filetype));
     write_all(Fd::Stdout, "\n");
 
     // poll_oneoff: one clock subscription (relative 5ms timeout), read back
@@ -729,7 +729,7 @@ func main() {
     local nevents_ptr = alloc.allocate_value::<T = u32>(0);
     local poll_result = wasi::poll_oneoff(sub_ptr, event_ptr, 1, nevents_ptr);
     write_all(Fd::Stdout, "poll_oneoff: errno=");
-    write_decimal(Fd::Stdout, transmute(poll_result));
+    write_decimal(Fd::Stdout, intrinsics::transmute(poll_result));
     write_all(Fd::Stdout, " nevents=");
     write_decimal(Fd::Stdout, nevents_ptr.*);
     write_all(Fd::Stdout, "\n");
@@ -749,7 +749,7 @@ func main() {
     });
     local recovered = subscription_u_as_fd_readwrite(scratch).file_descriptor;
     write_all(Fd::Stdout, "union round-trip: file_descriptor=");
-    write_decimal(Fd::Stdout, transmute(recovered));
+    write_decimal(Fd::Stdout, intrinsics::transmute(recovered));
     write_all(Fd::Stdout, "\n");
 }
 

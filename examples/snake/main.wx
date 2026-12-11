@@ -87,7 +87,7 @@ func contains(x: i32, y: i32) -> Bool {
 }
 
 func place_food() {
-    local t = i32_wrap_i64(host::get_time_ms());
+    local t = host::get_time_ms().wrap_i32();
     local mut fx = (t % GRID_W + GRID_W) % GRID_W;
     local fy = ((t / 13) % GRID_H + GRID_H) % GRID_H;
     if (contains(fx, fy)) {

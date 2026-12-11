@@ -16,6 +16,11 @@ pub struct String(bytes: [u8]);
 impl String {
     /// `bytes` as a string, which they must already be: a literal, or text
     /// some other layer has validated.
+    ///
+    /// # Safety
+    ///
+    /// `bytes` must be well-formed UTF-8 and stay unchanged while the string
+    /// is used.
     #[inline]
     pub func from_utf8_unchecked<M: Memory>(bytes: M::&[u8]) -> M::&Self {
         transmute(bytes)
@@ -25,6 +30,7 @@ impl String {
     #[inline]
     pub func from_utf8<M: Memory>(bytes: M::&[u8]) -> M::&Self {
         if (!String::is_utf8(bytes)) { trap() };
+        // SAFETY: checked just above.
         transmute(bytes)
     }
 
@@ -115,6 +121,8 @@ impl String {
         local bytes = self.bytes.&.subslice(start, length);
         if (!self.is_char_boundary(start)) { trap() };
         if (!self.is_char_boundary(start + length)) { trap() };
+        // SAFETY: the bytes of valid UTF-8 between two character boundaries
+        // are valid UTF-8.
         transmute(bytes)
     }
 
@@ -227,13 +235,16 @@ func bytes_match<M: Memory>(
     }
 }
 
-/// The characters of a string not yet passed, from the first.
+/// The characters of a string not yet passed, from the first. `rest` is
+/// always whole characters of a valid string: `next` and `next_back` remove
+/// one character at a time.
 pub struct Chars<M: Memory>(rest: M::&[u8]);
 
 impl<M: Memory> Chars<M> {
     /// The text not yet passed.
     #[inline]
     pub func rest(self: Self) -> M::&String {
+        // SAFETY: `rest` is whole characters of a valid string.
         String::from_utf8_unchecked(self.rest)
     }
 }
@@ -245,6 +256,7 @@ impl<M: Memory> Chars<M>: Iterator {
     func next(self: Self) -> (Self, Option<Char>) {
         local len = self.rest.len();
         if (len == 0) { return (self, None()) };
+        // SAFETY: `rest` is valid UTF-8 and starts with a character.
         local (value, width) = utf8::decode(self.rest, 0);
         (Chars{ rest: self.rest.subslice(width, len - width) }, Some(value))
     }
@@ -260,6 +272,8 @@ impl<M: Memory> Chars<M>: DoubleEndedIterator {
             if (at == 0 || !utf8::is_continuation(self.rest[at])) { break at };
             continue at - 1;
         };
+        // SAFETY: `start` is a byte that continues no sequence, so a
+        // character of valid UTF-8 starts there.
         local (value, _) = utf8::decode(self.rest, start);
         (Chars{ rest: self.rest.subslice(0, start) }, Some(value))
     }
@@ -273,6 +287,10 @@ impl<M: Memory> Chars<M>: DoubleEndedIterator {
 /// use fmt::WriteStr;
 /// local text = Builder::new(buffer).write_char('[').write_str(name).finish();
 /// ```
+// SAFETY: the first `len` bytes of `buffer` are valid UTF-8, since every
+// write appends whole characters. This relies on `buffer` being exclusive:
+// two copies of one builder writing to its buffer could leave half a
+// character inside the other's `len`, and nothing prevents copies yet.
 pub struct Builder<M: Memory>(buffer: M::*[u8], len: M::Size);
 
 impl<M: Memory> Builder<M> {
@@ -297,6 +315,7 @@ impl<M: Memory> Builder<M> {
     /// The string written so far.
     #[inline]
     pub func finish(self: Self) -> M::&String {
+        // SAFETY: the first `len` bytes are valid UTF-8 (see `Builder`).
         String::from_utf8_unchecked(self.buffer.subslice(0, self.len))
     }
 
@@ -326,6 +345,8 @@ impl<M: Memory> Builder<M> {
         loop (at: M::Size = 0) {
             if (at == len) { break };
             local b = bytes[at];
+            // SAFETY: only ASCII letters change, to ASCII letters; no byte of
+            // a longer sequence is ASCII, so the text stays valid.
             free[at] = if (b >= first && b <= last) { b ^ 0x20 } else { b };
             continue at + 1;
         }

@@ -87,8 +87,8 @@ size to handwritten offset-based parsing.
 ## Validation
 
 ```sh
-wx check examples/binary
-node examples/binary/test.mjs
+wx check lib/binary
+node lib/binary/test.mjs
 node examples/qoi/test.mjs
 ```
 

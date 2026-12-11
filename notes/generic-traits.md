@@ -293,12 +293,71 @@ filled from method syntax; the state trait is the idiom.
   `Allocator<M>` keyed `(Allocator, Bump, heap)` lets one allocator type serve
   several memories, where `type Mem` ties it to one. Load/store or host
   boundary traits over a memory follow the same shape.
-- **Not conversions in general:** core's `to_f32`, `to_i64`, `promote`,
-  `demote`, `to_bits` name distinct Wasm instructions (truncating or
-  saturating, signed or unsigned). A generic `From` would hide which runs;
-  it fits lossless widening only.
+- **Memory sizes (found 2026-12-11):** code generic over a memory's
+  address width mixes `M::Size` with fixed-width counters. Every
+  `PointerSize` holds any `u32` and fits in a `u64`, so both directions are
+  exact, which is the lossless widening `From` is for. See "Use: memory
+  sizes" below.
+- **Not conversions in general:** core's `convert_f32`, `trunc_i64`,
+  `promote`, `demote`, `to_bits` name distinct Wasm instructions
+  (truncating or saturating, signed or unsigned). A generic `From` would
+  hide which runs; it fits lossless widening only.
 - **Not pointer arithmetic yet:** pointers have no head, so no trait has an
   impl for them.
+
+## Use: memory sizes
+
+Found while reworking `examples/sha256` (2026-12-11). The package declares
+its own bridge trait, `SizeExt: PointerSize`, with `as_u64`, `from_u32`,
+`from_u64` and `as_u32`, implemented for `u32` and `u64`. No other example
+needs one yet, but any library generic over memories does as soon as it
+stores a size in a fixed-width field, sums lengths, or compares lengths
+from two memories.
+
+Its four methods split by whether they lose bits:
+
+| Conversion | `u32` memory | `u64` memory |
+| --- | --- | --- |
+| `u32` into the size | identity | widens |
+| the size into `u64` | widens | identity |
+| `u64` into the size | truncates | identity |
+| the size into `u32` | identity | truncates |
+
+The first two hold for every memory, because `PointerSize` is `{ u32, u64 }`
+and so `u32 ⊆ Size ⊆ u64`. They belong in core. The last two silently
+truncate for one member; the package's pbkdf2 uses `out.len().as_u32()`,
+wrong for an output above 4 GiB in a 64-bit memory. They do not belong in
+core as silent conversions.
+
+The shape, with generic traits:
+
+```wx
+impl u32: From<u32>;            // identity
+impl u64: From<u32> { .. }      // i64.extend_i32_u
+impl u64: From<u64>;            // identity
+
+pub typeset PointerSize: .. where (Self: From<u32>, u64: From<Self>) {
+    u32,
+    u64,
+}
+
+// in a body generic over `M: Memory`
+self.total += u64::from(len);
+self.chunk[Buf::Size::from(self.buffered)] = 0x80;
+```
+
+- No `Into` ("No `Into`" above): the target names the conversion, so the
+  size-to-`u64` direction is `u64::from(len)`, a clause on another subject.
+- Users never name a trait: `Memory::Size: PointerSize` already brings both
+  facts to every `M::Size`.
+- Each impl is one key: `(From, u64, u32)`, `(From, u64, u64)`,
+  `(From, u32, u32)`.
+
+Without generic traits the stand-in is a one-input trait with the two exact
+methods, `from_u32` and `into_u64`, required by `PointerSize`. It was
+considered and not added (2026-12-11), so as not to ship a trait that
+generic traits would replace. With `Allocator<M>`, this is the second
+concrete user for stage 4.
 
 ## Termination
 

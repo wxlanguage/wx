@@ -2046,7 +2046,7 @@ mod tests {
 		"});
 		let names = analysis.names("here", NameUse::Value);
 		assert_eq!(names[..2], ["b (local)", "a (local)"]);
-		for item in ["LIMIT", "f", "shared", "True", "transmute"] {
+		for item in ["LIMIT", "f", "shared", "True", "trap"] {
 			assert_eq!(listed(&names, item), 1, "`{item}` in {names:?}");
 		}
 		// A module is a type-tier name, which a value path can start with.

@@ -27,7 +27,7 @@ async function buildWx(name, source) {
         entry: `${name}.wx`,
         dependencies: {
             myrmic: { type: "local", path: relative(temporary, join(root, "examples/myrmic")) },
-            alloc: { type: "local", path: relative(temporary, join(root, "examples/alloc")) },
+            alloc: { type: "local", path: relative(temporary, join(root, "lib/alloc")) },
         },
     };
     await writeFile(join(temporary, "wx.json"), JSON.stringify(manifest));

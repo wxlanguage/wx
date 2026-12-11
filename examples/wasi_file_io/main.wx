@@ -96,7 +96,7 @@ func main() {
     };
     if (create_result != Errno::Success) { trap() };
 
-    local created_fd: FileDescriptor = transmute(created_fd_ptr.*);
+    local created_fd: FileDescriptor = intrinsics::transmute(created_fd_ptr.*);
     write_all(created_fd, "Hello from wx, written straight to disk!\n");
     if (wasi::fd_close(created_fd) != Errno::Success) { trap() };
 
@@ -113,7 +113,7 @@ func main() {
     };
     if (open_result != Errno::Success) { trap() };
 
-    local read_fd: FileDescriptor = transmute(read_fd_ptr.*);
+    local read_fd: FileDescriptor = intrinsics::transmute(read_fd_ptr.*);
     local buf = alloc.allocate_slice_uninit::<T = u8>(256);
     local io_vecs = alloc.allocate_slice_uninit::<T = heap::*[u8]>(1);
     io_vecs[0] = buf;
@@ -121,10 +121,7 @@ func main() {
     if (wasi::fd_read(read_fd, io_vecs, nread) != Errno::Success) { trap() };
     if (wasi::fd_close(read_fd) != Errno::Success) { trap() };
 
-    write_all(
-        FileDescriptor::Stdout,
-        ptr::slice_from_parts(buf.as_ref(), nread.*),
-    );
+    write_all(FileDescriptor::Stdout, buf.subslice(0, nread.*));
 }
 
 export {

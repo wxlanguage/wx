@@ -23,7 +23,7 @@ trait Hasher: StackValue {
     /// Absorb a 32-bit word as its four little-endian bytes.
     #[inline]
     func write_u32(self: Self, word: u32) -> Self {
-        loop (state = self, rest = u64_extend_u32(word), i: u64 = 0) {
+        loop (state = self, rest = word.extend_u64(), i: u64 = 0) {
             if (i == 4) { break state };
             (state.write_byte(low_byte(rest)), rest >> 8, i + 1)
         }
@@ -65,7 +65,7 @@ trait Hash: StackValue {
 /// The low byte of a word, used by the trait's derived word methods.
 #[inline]
 func low_byte(word: u64) -> u8 {
-    transmute::<Into = u8>(i32_wrap_i64(transmute::<Into = i64>(word & 0xff)))
+    word.wrap_u8()
 }
 
 // FNV-1a: https://en.wikipedia.org/wiki/Fowler%E2%80%93Noll%E2%80%93Vo_hash_function
@@ -92,12 +92,7 @@ impl Fnv {
 impl Fnv: Hasher {
     #[inline]
     func write_byte(self: Self, byte: u8) -> Self {
-        Self{
-            value: fnv_byte(
-                self.value,
-                u64_extend_u32(transmute::<Into = u32>(byte)),
-            ),
-        }
+        Self{ value: fnv_byte(self.value, byte.extend_u64()) }
     }
 
     func finish(self: Self) -> u64 {
@@ -108,7 +103,7 @@ impl Fnv: Hasher {
 impl i32: Hash {
     #[inline]
     func hash<H: Hasher>(self: Self, state: H) -> H {
-        state.write_u32(transmute::<Into = u32>(self))
+        state.write_u32(intrinsics::transmute::<Into = u32>(self))
     }
 }
 
@@ -133,8 +128,8 @@ struct Point(x: i32, y: i32);
 impl Point: Hash {
     #[inline]
     func hash<H: Hasher>(self: Self, state: H) -> H {
-        local s = state.write_u32(transmute::<Into = u32>(self.x));
-        s.write_u32(transmute::<Into = u32>(self.y))
+        local s = state.write_u32(intrinsics::transmute::<Into = u32>(self.x));
+        s.write_u32(intrinsics::transmute::<Into = u32>(self.y))
     }
 }
 

@@ -18,7 +18,7 @@ func hash_u64(mut x: u64) -> u32 {
     x = (x ^ (x >> 30)) * 0xbf58_476d_1ce4_e5b9;
     x = (x ^ (x >> 27)) * 0x94d0_49bb_1331_11eb;
     x ^= x >> 31;
-    transmute(i32_wrap_i64(transmute::<Into = i64>(x)))
+    x.wrap_u32()
 }
 
 // Iterator over unsigned decimal integers in an ASCII byte slice.
@@ -46,8 +46,7 @@ impl Numbers: Iterator {
         local mut value: u64 = 0;
         loop {
             if (pos == data.len() || !data[pos].is_ascii_digit()) { break };
-            local digit =
-                u64_extend_u32(transmute::<Into = u32>(data[pos] - '0'));
+            local digit = (data[pos] - '0').extend_u64();
             value = value * 10 + digit;
             pos += 1;
         }

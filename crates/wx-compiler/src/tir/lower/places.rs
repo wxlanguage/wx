@@ -9,9 +9,9 @@
 //! field takes its own run. An element (`s[i]`) moves the address: it is
 //! checked against the length, the slice's first count or the array's, and
 //! scaled by the element's size, and the fields after it are the constant
-//! offset. `Slice::len` and `Slice::as_ref`, which the compiler supplies,
-//! read the same two parts of a pointer to a slice or an array
-//! (`sequence_length`, `sequence_base`). A write evaluates its value first and
+//! offset. `Slice::len`, which the compiler supplies, reads the same length
+//! (`sequence_length`); the address is the pointer's first part
+//! (`sequence_base`). A write evaluates its value first and
 //! the place's address after it, as an assignment to a local does; a
 //! compound write then reads the place, applies the operation, and writes
 //! it back through the same address.

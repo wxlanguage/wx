@@ -77,11 +77,15 @@ pub trait Ascii: AsciiScalar + PartialOrd {
 impl Char: Ascii {
     #[inline]
     func to_ascii_uppercase(self: Self) -> Self {
+        // SAFETY: clearing bit 5 of an ASCII lowercase letter gives its
+        // uppercase letter.
         if (self.is_ascii_lowercase()) { Char(self.value ^ 0x20) } else { self }
     }
 
     #[inline]
     func to_ascii_lowercase(self: Self) -> Self {
+        // SAFETY: setting bit 5 of an ASCII uppercase letter gives its
+        // lowercase letter.
         if (self.is_ascii_uppercase()) { Char(self.value ^ 0x20) } else { self }
     }
 }

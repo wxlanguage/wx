@@ -29,11 +29,11 @@ func dot<M: Memory>(a: M::&[f32], b: M::&[f32]) -> f32 {
 func dot_data(a: u32, b: u32, len: u32) -> f32 {
     dot(
         ptr::slice_from_parts(
-            transmute::<From = u32, Into = data::&f32>(a),
+            intrinsics::transmute::<From = u32, Into = data::&f32>(a),
             len,
         ),
         ptr::slice_from_parts(
-            transmute::<From = u32, Into = data::&f32>(b),
+            intrinsics::transmute::<From = u32, Into = data::&f32>(b),
             len,
         ),
     )

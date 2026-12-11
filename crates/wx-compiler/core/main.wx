@@ -3,16 +3,14 @@
 pub use package as core;
 
 /// The operations the compiler implements, one per Wasm instruction or
-/// compiler query. Most are reached through operators and trait methods;
-/// those with no other surface are re-exported here.
+/// compiler query. Most are reached through operators and methods; those
+/// with no other surface are named by path, as `intrinsics::transmute`.
 pub mod intrinsics;
+/// Aborting is common and has no contract to keep, so it needs no path.
+pub use intrinsics::trap;
 pub mod ascii;
 pub use ascii::Ascii;
 use intrinsics::*;
-pub use intrinsics::{
-    i32_wrap_i64, i64_extend_i32, memory_copy, memory_fill, transmute, trap,
-    u64_extend_u32,
-};
 
 /// Pointers and the functions over them, reached as `ptr::address(p)`.
 pub mod ptr;
@@ -44,6 +42,10 @@ pub type i8;
 pub type u8;
 pub type i16;
 pub type u16;
+// SAFETY, for the whole core: `u32` and `i32` are both held as a Wasm `i32`,
+// `u64` and `i64` as an `i64`, and each accepts every bit pattern, so a
+// `transmute` between the two of a pair always holds. The unsigned
+// operations reinterpret this way without a comment at each.
 pub type i32;
 pub type u32;
 pub type i64;
@@ -60,7 +62,9 @@ pub enum Bool(pub value: u8) {
 
 pub use Bool::*;
 
-/// A Unicode scalar value.
+/// A Unicode scalar value: `value` is at most `0x10FFFF` and not a
+/// surrogate (`0xD800..=0xDFFF`). Code in core that builds one directly says
+/// why its value is one.
 pub struct Char(value: u32);
 
 /// A reference to a function of any signature: a Wasm `funcref`.
@@ -163,6 +167,8 @@ pub enum Ordering(pub value: i8) {
 impl Ordering {
     #[inline]
     pub func of<T: PartialOrd>(a: T, b: T) -> Ordering {
+        // SAFETY: a `Bool` is 0 or 1, both valid `i8`s, so the difference is
+        // -1, 0 or 1: one of `Ordering`'s cases.
         transmute::<Into = Ordering>(
             transmute::<Into = i8>(a > b) - transmute::<Into = i8>(a < b),
         )
@@ -389,22 +395,6 @@ pub trait Slice {
 
     func len<M: Memory>(self: M::&Self) -> M::Size;
 
-    /// The first value's address: a slice's pointer and an array's both
-    /// start with it.
-    #[inline]
-    func as_ref<M: Memory>(self: M::&Self) -> M::&Self::Value where (
-        Self: Slice::{ Value: Sized },
-    ) {
-        transmute(address(self))
-    }
-
-    #[inline]
-    func as_mut<M: Memory>(self: M::*Self) -> M::*Self::Value where (
-        Self: Slice::{ Value: Sized },
-    ) {
-        transmute(address(self))
-    }
-
     #[inline]
     func first<M: Memory>(self: M::&Self) -> M::&Self::Value {
         if (self.len() == 0) { trap() };
@@ -427,7 +417,10 @@ pub trait Slice {
         Self: Slice::{ Value: Sized::{ const SIZE: M::Size } },
     ) {
         if (start > self.len() || length > self.len() - start) { trap() };
-        local ptr = RawPtr::from_ref(self.as_ref()).add(start);
+        // SAFETY: the check keeps the run inside `self`, which starts at its
+        // address even when empty.
+        local ptr = RawPtr::<Mem = M, T = Self::Value>::from_addr(address(self))
+            .add(start);
         slice_from_parts(ptr.as_ref(), length)
     }
 
@@ -441,7 +434,10 @@ pub trait Slice {
         Self: Slice::{ Value: Sized::{ const SIZE: M::Size } },
     ) {
         if (start > self.len() || length > self.len() - start) { trap() };
-        local ptr = RawPtr::from_ptr(self.as_mut()).add(start);
+        // SAFETY: as in `subslice`; the run is part of `self`, which is
+        // exclusive, so the result is too.
+        local ptr = RawPtr::<Mem = M, T = Self::Value>::from_addr(address(self))
+            .add(start);
         slice_from_parts_mut(ptr.as_ptr(), length)
     }
 
@@ -466,6 +462,8 @@ pub trait Slice {
         src: Src::&[Self::Value],
     ) where (Self: Slice::{ Value: Sized::{ const SIZE: M::Size } }) {
         if (self.len() != src.len()) { trap() };
+        // SAFETY: both runs are `self.len()` values of one type, and `self`
+        // is exclusive, so each value written over is replaced by a valid one.
         memory_copy(
             RawPtr::<Mem = M, T = u8>::from_addr(address(self)).as_ptr(),
             RawPtr::<Mem = Src, T = u8>::from_addr(address(src)).as_ref(),
@@ -483,6 +481,7 @@ pub trait Slice {
         if (len == 0) { trap() };
         local count = self.len() / len;
         local chunked = count * len;
+        // SAFETY: the chunks cover `count * len` values, at most `self`'s.
         (
             from_flat_parts::<P = M::&[[Self::Value]]>(
                 address(self),
@@ -502,9 +501,10 @@ pub trait Slice {
     ) where (Self: Slice::{ Value: Lane + Sized::{ const SIZE: M::Size } }) {
         local lanes: M::Size = 16 / <Self::Value as Sized>::SIZE;
         local count = self.len() / lanes;
-        // Both parts lie inside `self` by construction (`count * lanes` is
-        // at most its length), so neither is checked: the tail starts past
-        // the vectors' `count * 16` bytes.
+        // SAFETY: both parts lie inside `self` by construction (`count *
+        // lanes` is at most its length), so neither is checked: the tail
+        // starts past the vectors' `count * 16` bytes. Any 16 bytes of lanes
+        // are a valid vector.
         (
             from_flat_parts::<P = M::&[Self::Value::Vector]>(
                 address(self),
@@ -525,9 +525,10 @@ pub trait Slice {
     ) where (Self: Slice::{ Value: Lane + Sized::{ const SIZE: M::Size } }) {
         local lanes: M::Size = 16 / <Self::Value as Sized>::SIZE;
         local count = self.len() / lanes;
-        // Both parts lie inside `self` by construction (`count * lanes` is
-        // at most its length), so neither is checked: the tail starts past
-        // the vectors' `count * 16` bytes.
+        // SAFETY: both parts lie inside `self` by construction (`count *
+        // lanes` is at most its length), so neither is checked: the tail
+        // starts past the vectors' `count * 16` bytes. Any 16 bytes of lanes
+        // are a valid vector.
         (
             from_flat_parts::<P = M::*[Self::Value::Vector]>(
                 address(self),
@@ -549,6 +550,8 @@ pub trait Slice {
         if (len == 0) { trap() };
         local count = self.len() / len;
         local chunked = count * len;
+        // SAFETY: as in `as_chunks`; the chunks are part of `self`, which is
+        // exclusive.
         (
             from_flat_parts::<P = M::*[[Self::Value]]>(
                 address(self),
@@ -596,6 +599,8 @@ pub trait Array: Slice {
     func as_slice<Mem: Memory>(self: Mem::&Self) -> Mem::&[Self::Value] where (
         Self: Sized + Array::{ const LEN: Mem::Size, Value: Sized },
     ) {
+        // SAFETY: an array's pointer is its first value's address, and `LEN`
+        // values follow it.
         slice_from_parts(transmute(self), Self::LEN)
     }
 
@@ -604,6 +609,7 @@ pub trait Array: Slice {
     ) -> Mem::*[Self::Value] where (
         Self: Sized + Array::{ const LEN: Mem::Size, Value: Sized },
     ) {
+        // SAFETY: as in `as_slice`; the slice is the exclusive array's.
         slice_from_parts_mut(transmute(self), Self::LEN)
     }
 }
@@ -678,23 +684,47 @@ impl f32 {
     }
 
     #[inline]
-    pub func to_i32(self: Self) -> i32 {
+    pub func trunc_i32(self: Self) -> i32 {
         i32_trunc_f32(self)
     }
 
     #[inline]
-    pub func to_u32(self: Self) -> u32 {
+    pub func trunc_u32(self: Self) -> u32 {
         u32_trunc_f32(self)
     }
 
     #[inline]
-    pub func to_i64(self: Self) -> i64 {
+    pub func trunc_i64(self: Self) -> i64 {
         i64_trunc_f32(self)
     }
 
     #[inline]
-    pub func to_u64(self: Self) -> u64 {
+    pub func trunc_u64(self: Self) -> u64 {
         u64_trunc_f32(self)
+    }
+
+    /// Truncated toward zero to `i32`, clamped to its range; `NaN` gives `0`.
+    #[inline]
+    pub func trunc_sat_i32(self: Self) -> i32 {
+        i32_trunc_sat_f32(self)
+    }
+
+    /// Truncated toward zero to `u32`, clamped to its range; `NaN` gives `0`.
+    #[inline]
+    pub func trunc_sat_u32(self: Self) -> u32 {
+        u32_trunc_sat_f32(self)
+    }
+
+    /// Truncated toward zero to `i64`, clamped to its range; `NaN` gives `0`.
+    #[inline]
+    pub func trunc_sat_i64(self: Self) -> i64 {
+        i64_trunc_sat_f32(self)
+    }
+
+    /// Truncated toward zero to `u64`, clamped to its range; `NaN` gives `0`.
+    #[inline]
+    pub func trunc_sat_u64(self: Self) -> u64 {
+        u64_trunc_sat_f32(self)
     }
 }
 
@@ -768,35 +798,127 @@ impl f64 {
     }
 
     #[inline]
-    pub func to_i32(self: Self) -> i32 {
+    pub func trunc_i32(self: Self) -> i32 {
         i32_trunc_f64(self)
     }
 
     #[inline]
-    pub func to_u32(self: Self) -> u32 {
+    pub func trunc_u32(self: Self) -> u32 {
         u32_trunc_f64(self)
     }
 
     #[inline]
-    pub func to_i64(self: Self) -> i64 {
+    pub func trunc_i64(self: Self) -> i64 {
         i64_trunc_f64(self)
     }
 
     #[inline]
-    pub func to_u64(self: Self) -> u64 {
+    pub func trunc_u64(self: Self) -> u64 {
         u64_trunc_f64(self)
+    }
+
+    /// Truncated toward zero to `i32`, clamped to its range; `NaN` gives `0`.
+    #[inline]
+    pub func trunc_sat_i32(self: Self) -> i32 {
+        i32_trunc_sat_f64(self)
+    }
+
+    /// Truncated toward zero to `u32`, clamped to its range; `NaN` gives `0`.
+    #[inline]
+    pub func trunc_sat_u32(self: Self) -> u32 {
+        u32_trunc_sat_f64(self)
+    }
+
+    /// Truncated toward zero to `i64`, clamped to its range; `NaN` gives `0`.
+    #[inline]
+    pub func trunc_sat_i64(self: Self) -> i64 {
+        i64_trunc_sat_f64(self)
+    }
+
+    /// Truncated toward zero to `u64`, clamped to its range; `NaN` gives `0`.
+    #[inline]
+    pub func trunc_sat_u64(self: Self) -> u64 {
+        u64_trunc_sat_f64(self)
     }
 }
 
 impl i32 {
+    /// `self` as an `i64`, sign-extended. Compiles to `i64.extend_i32_s`,
+    /// see `intrinsics::i64_extend_i32`.
     #[inline]
-    pub func to_f32(self: Self) -> f32 {
+    pub func extend_i64(self: Self) -> i64 {
+        i64_extend_i32(self)
+    }
+
+    /// The low 8 bits of `self`, as an `i8` (for example, `0x1FF` becomes
+    /// `-1`). Compiles to `i32.extend8_s`, see `intrinsics::i32_extend8`,
+    /// which keeps an `i8` in the `-128..=127` it is held in.
+    #[inline]
+    pub func wrap_i8(self: Self) -> i8 {
+        // SAFETY: `i32_extend8` leaves a value in `-128..=127`, `i8`'s range.
+        transmute(i32_extend8(self))
+    }
+
+    /// The low 16 bits of `self`, as an `i16` (for example, `0x1FFFF`
+    /// becomes `-1`). Compiles to `i32.extend16_s`, see
+    /// `intrinsics::i32_extend16`, which keeps an `i16` in the
+    /// `-32768..=32767` it is held in.
+    #[inline]
+    pub func wrap_i16(self: Self) -> i16 {
+        // SAFETY: `i32_extend16` leaves a value in `i16`'s range.
+        transmute(i32_extend16(self))
+    }
+
+    #[inline]
+    pub func convert_f32(self: Self) -> f32 {
         f32_convert_i32(self)
     }
 
     #[inline]
-    pub func to_f64(self: Self) -> f64 {
+    pub func convert_f64(self: Self) -> f64 {
         f64_convert_i32(self)
+    }
+
+    /// `self`'s bits rotated left by `rhs & 31`.
+    #[inline]
+    pub func rotl(self: Self, rhs: Self) -> Self {
+        i32_rotl(self, rhs)
+    }
+
+    /// `self`'s bits rotated right by `rhs & 31`.
+    #[inline]
+    pub func rotr(self: Self, rhs: Self) -> Self {
+        i32_rotr(self, rhs)
+    }
+
+    /// The number of leading zero bits.
+    #[inline]
+    pub func clz(self: Self) -> Self {
+        i32_clz(self)
+    }
+
+    /// The number of trailing zero bits.
+    #[inline]
+    pub func ctz(self: Self) -> Self {
+        i32_ctz(self)
+    }
+
+    /// The number of one bits.
+    #[inline]
+    pub func popcnt(self: Self) -> Self {
+        i32_popcnt(self)
+    }
+
+    /// The low 8 bits, sign-extended.
+    #[inline]
+    pub func extend8(self: Self) -> Self {
+        i32_extend8(self)
+    }
+
+    /// The low 16 bits, sign-extended.
+    #[inline]
+    pub func extend16(self: Self) -> Self {
+        i32_extend16(self)
     }
 }
 
@@ -885,14 +1007,78 @@ impl i32: BitNot {
 }
 
 impl u32 {
+    /// `self` as a `u64`, zero-extended. Compiles to `i64.extend_i32_u`,
+    /// see `intrinsics::u64_extend_u32`.
     #[inline]
-    pub func to_f32(self: Self) -> f32 {
+    pub func extend_u64(self: Self) -> u64 {
+        u64_extend_u32(self)
+    }
+
+    /// The low 8 bits of `self`, as a `u8` (for example, `0x1FF` becomes
+    /// `255`). Compiles to `i32.and` with `0xFF`, which keeps a `u8` in the
+    /// `0..=255` it is held in.
+    #[inline]
+    pub func wrap_u8(self: Self) -> u8 {
+        // SAFETY: the mask leaves `0..=255`, `u8`'s range.
+        transmute(self & 0xFF)
+    }
+
+    /// The low 16 bits of `self`, as a `u16` (for example, `0x1FFFF` becomes
+    /// `65535`). Compiles to `i32.and` with `0xFFFF`, which keeps a `u16` in
+    /// the `0..=65535` it is held in.
+    #[inline]
+    pub func wrap_u16(self: Self) -> u16 {
+        // SAFETY: the mask leaves `0..=0xFFFF`, `u16`'s range.
+        transmute(self & 0xFFFF)
+    }
+
+    #[inline]
+    pub func convert_f32(self: Self) -> f32 {
         f32_convert_u32(self)
     }
 
     #[inline]
-    pub func to_f64(self: Self) -> f64 {
+    pub func convert_f64(self: Self) -> f64 {
         f64_convert_u32(self)
+    }
+
+    /// `self`'s bits rotated left by `rhs & 31`.
+    #[inline]
+    pub func rotl(self: Self, rhs: Self) -> Self {
+        transmute(i32_rotl(transmute(self), transmute(rhs)))
+    }
+
+    /// `self`'s bits rotated right by `rhs & 31`.
+    #[inline]
+    pub func rotr(self: Self, rhs: Self) -> Self {
+        transmute(i32_rotr(transmute(self), transmute(rhs)))
+    }
+
+    /// `self` with its bytes in reverse order, to read or write big-endian
+    /// data: Wasm memory is little-endian. Wasm has no instruction for it.
+    #[inline]
+    pub func swap_bytes(self: Self) -> Self {
+        // Rotating by 8 puts bytes 0 and 2 in place one way, 1 and 3 the
+        // other; the masks keep the half each rotation got right.
+        (self.rotl(8) & 0x00FF00FF) | (self.rotr(8) & 0xFF00FF00)
+    }
+
+    /// The number of leading zero bits.
+    #[inline]
+    pub func clz(self: Self) -> Self {
+        transmute(i32_clz(transmute(self)))
+    }
+
+    /// The number of trailing zero bits.
+    #[inline]
+    pub func ctz(self: Self) -> Self {
+        transmute(i32_ctz(transmute(self)))
+    }
+
+    /// The number of one bits.
+    #[inline]
+    pub func popcnt(self: Self) -> Self {
+        transmute(i32_popcnt(transmute(self)))
     }
 }
 
@@ -974,14 +1160,84 @@ impl u32: BitNot {
 }
 
 impl i64 {
+    /// The low 32 bits of `self`, as an `i32` (for example, `0x1_FFFF_FFFF`
+    /// becomes `-1`). Compiles to `i32.wrap_i64`, see
+    /// `intrinsics::i32_wrap_i64`.
     #[inline]
-    pub func to_f32(self: Self) -> f32 {
+    pub func wrap_i32(self: Self) -> i32 {
+        i32_wrap_i64(self)
+    }
+
+    /// The low 8 bits of `self`, as an `i8` (for example, `0x1FF`
+    /// becomes `-1`). Compiles to `i32.wrap_i64` and `i32.extend8_s`.
+    #[inline]
+    pub func wrap_i8(self: Self) -> i8 {
+        self.wrap_i32().wrap_i8()
+    }
+
+    /// The low 16 bits of `self`, as an `i16` (for example, `0x1FFFF`
+    /// becomes `-1`). Compiles to `i32.wrap_i64` and `i32.extend16_s`.
+    #[inline]
+    pub func wrap_i16(self: Self) -> i16 {
+        self.wrap_i32().wrap_i16()
+    }
+
+    #[inline]
+    pub func convert_f32(self: Self) -> f32 {
         f32_convert_i64(self)
     }
 
     #[inline]
-    pub func to_f64(self: Self) -> f64 {
+    pub func convert_f64(self: Self) -> f64 {
         f64_convert_i64(self)
+    }
+
+    /// `self`'s bits rotated left by `rhs & 63`.
+    #[inline]
+    pub func rotl(self: Self, rhs: Self) -> Self {
+        i64_rotl(self, rhs)
+    }
+
+    /// `self`'s bits rotated right by `rhs & 63`.
+    #[inline]
+    pub func rotr(self: Self, rhs: Self) -> Self {
+        i64_rotr(self, rhs)
+    }
+
+    /// The number of leading zero bits.
+    #[inline]
+    pub func clz(self: Self) -> Self {
+        i64_clz(self)
+    }
+
+    /// The number of trailing zero bits.
+    #[inline]
+    pub func ctz(self: Self) -> Self {
+        i64_ctz(self)
+    }
+
+    /// The number of one bits.
+    #[inline]
+    pub func popcnt(self: Self) -> Self {
+        i64_popcnt(self)
+    }
+
+    /// The low 8 bits, sign-extended.
+    #[inline]
+    pub func extend8(self: Self) -> Self {
+        i64_extend8(self)
+    }
+
+    /// The low 16 bits, sign-extended.
+    #[inline]
+    pub func extend16(self: Self) -> Self {
+        i64_extend16(self)
+    }
+
+    /// The low 32 bits, sign-extended.
+    #[inline]
+    pub func extend32(self: Self) -> Self {
+        i64_extend32(self)
     }
 }
 
@@ -1070,14 +1326,76 @@ impl i64: BitNot {
 }
 
 impl u64 {
+    /// The low 32 bits of `self`, as a `u32` (for example, `0x1_FFFF_FFFF`
+    /// becomes `0xFFFF_FFFF`). Compiles to `i32.wrap_i64`, see
+    /// `intrinsics::i32_wrap_i64`.
     #[inline]
-    pub func to_f32(self: Self) -> f32 {
+    pub func wrap_u32(self: Self) -> u32 {
+        // `i64` and `i32` hold every bit pattern of `u64` and `u32`.
+        transmute(i32_wrap_i64(transmute(self)))
+    }
+
+    /// The low 8 bits of `self`, as a `u8` (for example, `0x1FF`
+    /// becomes `255`). Compiles to `i32.wrap_i64` and `i32.and` with `0xFF`.
+    #[inline]
+    pub func wrap_u8(self: Self) -> u8 {
+        self.wrap_u32().wrap_u8()
+    }
+
+    /// The low 16 bits of `self`, as a `u16` (for example, `0x1FFFF`
+    /// becomes `65535`). Compiles to `i32.wrap_i64` and `i32.and` with
+    /// `0xFFFF`.
+    #[inline]
+    pub func wrap_u16(self: Self) -> u16 {
+        self.wrap_u32().wrap_u16()
+    }
+
+    #[inline]
+    pub func convert_f32(self: Self) -> f32 {
         f32_convert_u64(self)
     }
 
     #[inline]
-    pub func to_f64(self: Self) -> f64 {
+    pub func convert_f64(self: Self) -> f64 {
         f64_convert_u64(self)
+    }
+
+    /// `self`'s bits rotated left by `rhs & 63`.
+    #[inline]
+    pub func rotl(self: Self, rhs: Self) -> Self {
+        transmute(i64_rotl(transmute(self), transmute(rhs)))
+    }
+
+    /// `self`'s bits rotated right by `rhs & 63`.
+    #[inline]
+    pub func rotr(self: Self, rhs: Self) -> Self {
+        transmute(i64_rotr(transmute(self), transmute(rhs)))
+    }
+
+    /// `self` with its bytes in reverse order, as `u32::swap_bytes`.
+    #[inline]
+    pub func swap_bytes(self: Self) -> Self {
+        // Each half reversed, and the halves exchanged.
+        (self.wrap_u32().swap_bytes().extend_u64() << 32)
+            | (self >> 32).wrap_u32().swap_bytes().extend_u64()
+    }
+
+    /// The number of leading zero bits.
+    #[inline]
+    pub func clz(self: Self) -> Self {
+        transmute(i64_clz(transmute(self)))
+    }
+
+    /// The number of trailing zero bits.
+    #[inline]
+    pub func ctz(self: Self) -> Self {
+        transmute(i64_ctz(transmute(self)))
+    }
+
+    /// The number of one bits.
+    #[inline]
+    pub func popcnt(self: Self) -> Self {
+        transmute(i64_popcnt(transmute(self)))
     }
 }
 
@@ -1228,425 +1546,411 @@ impl f64: Neg {
     }
 }
 
+impl i8 {
+    /// `self` as an `i32`, the type its arithmetic runs in. Free:
+    /// an `i8` is held as an `i32` in `-128..=127` already, the
+    /// representation `i32::wrap_i8` restores.
+    #[inline]
+    pub func extend_i32(self: Self) -> i32 {
+        // SAFETY: every narrow integer is held as an `i32` in its range.
+        transmute(self)
+    }
+
+    /// `self` as an `i64`, sign-extended. Compiles to `i64.extend_i32_s`, as
+    /// `i32::extend_i64` does.
+    #[inline]
+    pub func extend_i64(self: Self) -> i64 {
+        self.extend_i32().extend_i64()
+    }
+}
+
 impl i8: Add {
     #[inline]
     func add(self: Self, rhs: Self) -> Self {
-        transmute(
-            i32_shr(i32_shl(i32_add(transmute(self), transmute(rhs)), 24), 24),
-        )
+        (self.extend_i32() + rhs.extend_i32()).wrap_i8()
     }
 }
 
 impl i8: Sub {
     #[inline]
     func sub(self: Self, rhs: Self) -> Self {
-        transmute(
-            i32_shr(i32_shl(i32_sub(transmute(self), transmute(rhs)), 24), 24),
-        )
+        (self.extend_i32() - rhs.extend_i32()).wrap_i8()
     }
 }
 
 impl i8: Mul {
     #[inline]
     func mul(self: Self, rhs: Self) -> Self {
-        transmute(
-            i32_shr(i32_shl(i32_mul(transmute(self), transmute(rhs)), 24), 24),
-        )
+        (self.extend_i32() * rhs.extend_i32()).wrap_i8()
     }
 }
 
 impl i8: Div {
     #[inline]
     func div(self: Self, rhs: Self) -> Self {
-        transmute(
-            i32_shr(i32_shl(i32_div(transmute(self), transmute(rhs)), 24), 24),
-        )
+        (self.extend_i32() / rhs.extend_i32()).wrap_i8()
     }
 }
 
 impl i8: Rem {
     #[inline]
     func rem(self: Self, rhs: Self) -> Self {
-        transmute(
-            i32_shr(i32_shl(i32_rem(transmute(self), transmute(rhs)), 24), 24),
-        )
+        (self.extend_i32() % rhs.extend_i32()).wrap_i8()
     }
 }
 
 impl i8: Neg {
     #[inline]
     func neg(self: Self) -> Self {
-        transmute(i32_shr(i32_shl(i32_sub(0, transmute(self)), 24), 24))
+        self.extend_i32().neg().wrap_i8()
     }
 }
 
 impl i8: BitAnd {
     #[inline]
     func bitand(self: Self, rhs: Self) -> Self {
-        transmute(
-            i32_shr(
-                i32_shl(i32_bitand(transmute(self), transmute(rhs)), 24),
-                24,
-            ),
-        )
+        (self.extend_i32() & rhs.extend_i32()).wrap_i8()
     }
 }
 
 impl i8: BitOr {
     #[inline]
     func bitor(self: Self, rhs: Self) -> Self {
-        transmute(
-            i32_shr(
-                i32_shl(i32_bitor(transmute(self), transmute(rhs)), 24),
-                24,
-            ),
-        )
+        (self.extend_i32() | rhs.extend_i32()).wrap_i8()
     }
 }
 
 impl i8: BitXor {
     #[inline]
     func bitxor(self: Self, rhs: Self) -> Self {
-        transmute(
-            i32_shr(
-                i32_shl(i32_bitxor(transmute(self), transmute(rhs)), 24),
-                24,
-            ),
-        )
+        (self.extend_i32() ^ rhs.extend_i32()).wrap_i8()
     }
 }
 
 impl i8: Shl {
     #[inline]
     func shl(self: Self, rhs: Self) -> Self {
-        transmute(
-            i32_shr(i32_shl(i32_shl(transmute(self), transmute(rhs)), 24), 24),
-        )
+        (self.extend_i32() << rhs.extend_i32()).wrap_i8()
     }
 }
 
 impl i8: Shr {
     #[inline]
     func shr(self: Self, rhs: Self) -> Self {
-        transmute(
-            i32_shr(i32_shl(i32_shr(transmute(self), transmute(rhs)), 24), 24),
-        )
+        (self.extend_i32() >> rhs.extend_i32()).wrap_i8()
     }
 }
 
 impl i8: BitNot {
     #[inline]
     func bitnot(self: Self) -> Self {
-        transmute(i32_shr(i32_shl(i32_bitxor(transmute(self), -1), 24), 24))
+        self.extend_i32().bitnot().wrap_i8()
+    }
+}
+
+impl u8 {
+    /// `self` as a `u32`, the type its arithmetic runs in. Free:
+    /// a `u8` is held as a `u32` in `0..=255` already, the
+    /// representation `u32::wrap_u8` restores.
+    #[inline]
+    pub func extend_u32(self: Self) -> u32 {
+        // SAFETY: every narrow integer is held as an `i32` in its range.
+        transmute(self)
+    }
+
+    /// `self` as a `u64`, zero-extended. Compiles to `i64.extend_i32_u`, as
+    /// `u32::extend_u64` does.
+    #[inline]
+    pub func extend_u64(self: Self) -> u64 {
+        self.extend_u32().extend_u64()
     }
 }
 
 impl u8: Add {
     #[inline]
     func add(self: Self, rhs: Self) -> Self {
-        transmute(i32_bitand(i32_add(transmute(self), transmute(rhs)), 0xFF))
+        (self.extend_u32() + rhs.extend_u32()).wrap_u8()
     }
 }
 
 impl u8: Sub {
     #[inline]
     func sub(self: Self, rhs: Self) -> Self {
-        transmute(i32_bitand(i32_sub(transmute(self), transmute(rhs)), 0xFF))
+        (self.extend_u32() - rhs.extend_u32()).wrap_u8()
     }
 }
 
 impl u8: Mul {
     #[inline]
     func mul(self: Self, rhs: Self) -> Self {
-        transmute(i32_bitand(i32_mul(transmute(self), transmute(rhs)), 0xFF))
+        (self.extend_u32() * rhs.extend_u32()).wrap_u8()
     }
 }
 
 impl u8: Div {
     #[inline]
     func div(self: Self, rhs: Self) -> Self {
-        transmute(
-            i32_bitand(
-                transmute(u32_div(transmute(self), transmute(rhs))),
-                0xFF,
-            ),
-        )
+        (self.extend_u32() / rhs.extend_u32()).wrap_u8()
     }
 }
 
 impl u8: Rem {
     #[inline]
     func rem(self: Self, rhs: Self) -> Self {
-        transmute(
-            i32_bitand(
-                transmute(u32_rem(transmute(self), transmute(rhs))),
-                0xFF,
-            ),
-        )
+        (self.extend_u32() % rhs.extend_u32()).wrap_u8()
     }
 }
 
 impl u8: BitAnd {
     #[inline]
     func bitand(self: Self, rhs: Self) -> Self {
-        transmute(i32_bitand(i32_bitand(transmute(self), transmute(rhs)), 0xFF))
+        (self.extend_u32() & rhs.extend_u32()).wrap_u8()
     }
 }
 
 impl u8: BitOr {
     #[inline]
     func bitor(self: Self, rhs: Self) -> Self {
-        transmute(i32_bitand(i32_bitor(transmute(self), transmute(rhs)), 0xFF))
+        (self.extend_u32() | rhs.extend_u32()).wrap_u8()
     }
 }
 
 impl u8: BitXor {
     #[inline]
     func bitxor(self: Self, rhs: Self) -> Self {
-        transmute(i32_bitand(i32_bitxor(transmute(self), transmute(rhs)), 0xFF))
+        (self.extend_u32() ^ rhs.extend_u32()).wrap_u8()
     }
 }
 
 impl u8: Shl {
     #[inline]
     func shl(self: Self, rhs: Self) -> Self {
-        transmute(i32_bitand(i32_shl(transmute(self), transmute(rhs)), 0xFF))
+        (self.extend_u32() << rhs.extend_u32()).wrap_u8()
     }
 }
 
 impl u8: Shr {
     #[inline]
     func shr(self: Self, rhs: Self) -> Self {
-        transmute(
-            i32_bitand(
-                transmute(u32_shr(transmute(self), transmute(rhs))),
-                0xFF,
-            ),
-        )
+        (self.extend_u32() >> rhs.extend_u32()).wrap_u8()
     }
 }
 
 impl u8: BitNot {
     #[inline]
     func bitnot(self: Self) -> Self {
-        transmute(i32_bitand(i32_bitxor(transmute(self), -1), 0xFF))
+        self.extend_u32().bitnot().wrap_u8()
+    }
+}
+
+impl i16 {
+    /// `self` as an `i32`, the type its arithmetic runs in. Free:
+    /// an `i16` is held as an `i32` in `-32768..=32767` already, the
+    /// representation `i32::wrap_i16` restores.
+    #[inline]
+    pub func extend_i32(self: Self) -> i32 {
+        // SAFETY: every narrow integer is held as an `i32` in its range.
+        transmute(self)
+    }
+
+    /// `self` as an `i64`, sign-extended. Compiles to `i64.extend_i32_s`, as
+    /// `i32::extend_i64` does.
+    #[inline]
+    pub func extend_i64(self: Self) -> i64 {
+        self.extend_i32().extend_i64()
     }
 }
 
 impl i16: Add {
     #[inline]
     func add(self: Self, rhs: Self) -> Self {
-        transmute(
-            i32_shr(i32_shl(i32_add(transmute(self), transmute(rhs)), 16), 16),
-        )
+        (self.extend_i32() + rhs.extend_i32()).wrap_i16()
     }
 }
 
 impl i16: Sub {
     #[inline]
     func sub(self: Self, rhs: Self) -> Self {
-        transmute(
-            i32_shr(i32_shl(i32_sub(transmute(self), transmute(rhs)), 16), 16),
-        )
+        (self.extend_i32() - rhs.extend_i32()).wrap_i16()
     }
 }
 
 impl i16: Mul {
     #[inline]
     func mul(self: Self, rhs: Self) -> Self {
-        transmute(
-            i32_shr(i32_shl(i32_mul(transmute(self), transmute(rhs)), 16), 16),
-        )
+        (self.extend_i32() * rhs.extend_i32()).wrap_i16()
     }
 }
 
 impl i16: Div {
     #[inline]
     func div(self: Self, rhs: Self) -> Self {
-        transmute(
-            i32_shr(i32_shl(i32_div(transmute(self), transmute(rhs)), 16), 16),
-        )
+        (self.extend_i32() / rhs.extend_i32()).wrap_i16()
     }
 }
 
 impl i16: Rem {
     #[inline]
     func rem(self: Self, rhs: Self) -> Self {
-        transmute(
-            i32_shr(i32_shl(i32_rem(transmute(self), transmute(rhs)), 16), 16),
-        )
+        (self.extend_i32() % rhs.extend_i32()).wrap_i16()
     }
 }
 
 impl i16: Neg {
     #[inline]
     func neg(self: Self) -> Self {
-        transmute(i32_shr(i32_shl(i32_sub(0, transmute(self)), 16), 16))
+        self.extend_i32().neg().wrap_i16()
     }
 }
 
 impl i16: BitAnd {
     #[inline]
     func bitand(self: Self, rhs: Self) -> Self {
-        transmute(
-            i32_shr(
-                i32_shl(i32_bitand(transmute(self), transmute(rhs)), 16),
-                16,
-            ),
-        )
+        (self.extend_i32() & rhs.extend_i32()).wrap_i16()
     }
 }
 
 impl i16: BitOr {
     #[inline]
     func bitor(self: Self, rhs: Self) -> Self {
-        transmute(
-            i32_shr(
-                i32_shl(i32_bitor(transmute(self), transmute(rhs)), 16),
-                16,
-            ),
-        )
+        (self.extend_i32() | rhs.extend_i32()).wrap_i16()
     }
 }
 
 impl i16: BitXor {
     #[inline]
     func bitxor(self: Self, rhs: Self) -> Self {
-        transmute(
-            i32_shr(
-                i32_shl(i32_bitxor(transmute(self), transmute(rhs)), 16),
-                16,
-            ),
-        )
+        (self.extend_i32() ^ rhs.extend_i32()).wrap_i16()
     }
 }
 
 impl i16: Shl {
     #[inline]
     func shl(self: Self, rhs: Self) -> Self {
-        transmute(
-            i32_shr(i32_shl(i32_shl(transmute(self), transmute(rhs)), 16), 16),
-        )
+        (self.extend_i32() << rhs.extend_i32()).wrap_i16()
     }
 }
 
 impl i16: Shr {
     #[inline]
     func shr(self: Self, rhs: Self) -> Self {
-        transmute(
-            i32_shr(i32_shl(i32_shr(transmute(self), transmute(rhs)), 16), 16),
-        )
+        (self.extend_i32() >> rhs.extend_i32()).wrap_i16()
     }
 }
 
 impl i16: BitNot {
     #[inline]
     func bitnot(self: Self) -> Self {
-        transmute(i32_shr(i32_shl(i32_bitxor(transmute(self), -1), 16), 16))
+        self.extend_i32().bitnot().wrap_i16()
+    }
+}
+
+impl u16 {
+    /// `self` as a `u32`, the type its arithmetic runs in. Free:
+    /// a `u16` is held as a `u32` in `0..=65535` already, the
+    /// representation `u32::wrap_u16` restores.
+    #[inline]
+    pub func extend_u32(self: Self) -> u32 {
+        // SAFETY: every narrow integer is held as an `i32` in its range.
+        transmute(self)
+    }
+
+    /// `self` as a `u64`, zero-extended. Compiles to `i64.extend_i32_u`, as
+    /// `u32::extend_u64` does.
+    #[inline]
+    pub func extend_u64(self: Self) -> u64 {
+        self.extend_u32().extend_u64()
+    }
+
+    /// `self` with its two bytes exchanged, as `u32::swap_bytes`.
+    #[inline]
+    pub func swap_bytes(self: Self) -> Self {
+        local value = self.extend_u32();
+        ((value << 8) | (value >> 8)).wrap_u16()
     }
 }
 
 impl u16: Add {
     #[inline]
     func add(self: Self, rhs: Self) -> Self {
-        transmute(i32_bitand(i32_add(transmute(self), transmute(rhs)), 0xFFFF))
+        (self.extend_u32() + rhs.extend_u32()).wrap_u16()
     }
 }
 
 impl u16: Sub {
     #[inline]
     func sub(self: Self, rhs: Self) -> Self {
-        transmute(i32_bitand(i32_sub(transmute(self), transmute(rhs)), 0xFFFF))
+        (self.extend_u32() - rhs.extend_u32()).wrap_u16()
     }
 }
 
 impl u16: Mul {
     #[inline]
     func mul(self: Self, rhs: Self) -> Self {
-        transmute(i32_bitand(i32_mul(transmute(self), transmute(rhs)), 0xFFFF))
+        (self.extend_u32() * rhs.extend_u32()).wrap_u16()
     }
 }
 
 impl u16: Div {
     #[inline]
     func div(self: Self, rhs: Self) -> Self {
-        transmute(
-            i32_bitand(
-                transmute(u32_div(transmute(self), transmute(rhs))),
-                0xFFFF,
-            ),
-        )
+        (self.extend_u32() / rhs.extend_u32()).wrap_u16()
     }
 }
 
 impl u16: Rem {
     #[inline]
     func rem(self: Self, rhs: Self) -> Self {
-        transmute(
-            i32_bitand(
-                transmute(u32_rem(transmute(self), transmute(rhs))),
-                0xFFFF,
-            ),
-        )
+        (self.extend_u32() % rhs.extend_u32()).wrap_u16()
     }
 }
 
 impl u16: BitAnd {
     #[inline]
     func bitand(self: Self, rhs: Self) -> Self {
-        transmute(
-            i32_bitand(i32_bitand(transmute(self), transmute(rhs)), 0xFFFF),
-        )
+        (self.extend_u32() & rhs.extend_u32()).wrap_u16()
     }
 }
 
 impl u16: BitOr {
     #[inline]
     func bitor(self: Self, rhs: Self) -> Self {
-        transmute(
-            i32_bitand(i32_bitor(transmute(self), transmute(rhs)), 0xFFFF),
-        )
+        (self.extend_u32() | rhs.extend_u32()).wrap_u16()
     }
 }
 
 impl u16: BitXor {
     #[inline]
     func bitxor(self: Self, rhs: Self) -> Self {
-        transmute(
-            i32_bitand(i32_bitxor(transmute(self), transmute(rhs)), 0xFFFF),
-        )
+        (self.extend_u32() ^ rhs.extend_u32()).wrap_u16()
     }
 }
 
 impl u16: Shl {
     #[inline]
     func shl(self: Self, rhs: Self) -> Self {
-        transmute(i32_bitand(i32_shl(transmute(self), transmute(rhs)), 0xFFFF))
+        (self.extend_u32() << rhs.extend_u32()).wrap_u16()
     }
 }
 
 impl u16: Shr {
     #[inline]
     func shr(self: Self, rhs: Self) -> Self {
-        transmute(
-            i32_bitand(
-                transmute(u32_shr(transmute(self), transmute(rhs))),
-                0xFFFF,
-            ),
-        )
+        (self.extend_u32() >> rhs.extend_u32()).wrap_u16()
     }
 }
 
 impl u16: BitNot {
     #[inline]
     func bitnot(self: Self) -> Self {
-        transmute(i32_bitand(i32_bitxor(transmute(self), -1), 0xFFFF))
+        self.extend_u32().bitnot().wrap_u16()
     }
 }
 
 impl Bool: BitAnd {
     #[inline]
     func bitand(self: Self, rhs: Self) -> Self {
+        // SAFETY: the `and` of two values that are each 0 or 1 is 0 or 1.
         transmute(i32_bitand(transmute(self), transmute(rhs)))
     }
 }
@@ -1654,6 +1958,7 @@ impl Bool: BitAnd {
 impl Bool: BitOr {
     #[inline]
     func bitor(self: Self, rhs: Self) -> Self {
+        // SAFETY: the `or` of two values that are each 0 or 1 is 0 or 1.
         transmute(i32_bitor(transmute(self), transmute(rhs)))
     }
 }
@@ -1661,14 +1966,18 @@ impl Bool: BitOr {
 impl Bool: BitXor {
     #[inline]
     func bitxor(self: Self, rhs: Self) -> Self {
-        transmute(i32_bitxor(transmute(self), transmute(rhs)))
+        // Xor of two bools is inequality, and a comparison already yields a
+        // `Bool` (0 or 1), so no `transmute` has to claim it.
+        self.value != rhs.value
     }
 }
 
 impl Bool: Not {
     #[inline]
     func not(self: Self) -> Self {
-        i32_eqz(transmute(self))
+        // A comparison yields a `Bool` without a `transmute`; comparing with
+        // 0 compiles to `i32.eqz`.
+        self.value == 0
     }
 }
 
@@ -1787,88 +2096,88 @@ impl u64: PartialOrd {
 impl i8: PartialOrd {
     #[inline]
     func lt(self: Self, other: Self) -> Bool {
-        i32_lt(transmute(self), transmute(other))
+        self.extend_i32() < other.extend_i32()
     }
 
     #[inline]
     func le(self: Self, other: Self) -> Bool {
-        i32_le(transmute(self), transmute(other))
+        self.extend_i32() <= other.extend_i32()
     }
 
     #[inline]
     func gt(self: Self, other: Self) -> Bool {
-        i32_gt(transmute(self), transmute(other))
+        self.extend_i32() > other.extend_i32()
     }
 
     #[inline]
     func ge(self: Self, other: Self) -> Bool {
-        i32_ge(transmute(self), transmute(other))
+        self.extend_i32() >= other.extend_i32()
     }
 }
 
 impl u8: PartialOrd {
     #[inline]
     func lt(self: Self, other: Self) -> Bool {
-        u32_lt(transmute(self), transmute(other))
+        self.extend_u32() < other.extend_u32()
     }
 
     #[inline]
     func le(self: Self, other: Self) -> Bool {
-        u32_le(transmute(self), transmute(other))
+        self.extend_u32() <= other.extend_u32()
     }
 
     #[inline]
     func gt(self: Self, other: Self) -> Bool {
-        u32_gt(transmute(self), transmute(other))
+        self.extend_u32() > other.extend_u32()
     }
 
     #[inline]
     func ge(self: Self, other: Self) -> Bool {
-        u32_ge(transmute(self), transmute(other))
+        self.extend_u32() >= other.extend_u32()
     }
 }
 
 impl i16: PartialOrd {
     #[inline]
     func lt(self: Self, other: Self) -> Bool {
-        i32_lt(transmute(self), transmute(other))
+        self.extend_i32() < other.extend_i32()
     }
 
     #[inline]
     func le(self: Self, other: Self) -> Bool {
-        i32_le(transmute(self), transmute(other))
+        self.extend_i32() <= other.extend_i32()
     }
 
     #[inline]
     func gt(self: Self, other: Self) -> Bool {
-        i32_gt(transmute(self), transmute(other))
+        self.extend_i32() > other.extend_i32()
     }
 
     #[inline]
     func ge(self: Self, other: Self) -> Bool {
-        i32_ge(transmute(self), transmute(other))
+        self.extend_i32() >= other.extend_i32()
     }
 }
 
 impl u16: PartialOrd {
     #[inline]
     func lt(self: Self, other: Self) -> Bool {
-        u32_lt(transmute(self), transmute(other))
+        self.extend_u32() < other.extend_u32()
     }
 
     #[inline]
     func le(self: Self, other: Self) -> Bool {
-        u32_le(transmute(self), transmute(other))
+        self.extend_u32() <= other.extend_u32()
     }
 
     #[inline]
     func gt(self: Self, other: Self) -> Bool {
-        u32_gt(transmute(self), transmute(other))
+        self.extend_u32() > other.extend_u32()
     }
 
     #[inline]
     func ge(self: Self, other: Self) -> Bool {
-        u32_ge(transmute(self), transmute(other))
+        self.extend_u32() >= other.extend_u32()
     }
 }
 
@@ -1919,22 +2228,22 @@ impl f64: PartialOrd {
 impl Bool: PartialOrd {
     #[inline]
     func lt(self: Self, other: Self) -> Bool {
-        u32_lt(transmute(self), transmute(other))
+        self.value < other.value
     }
 
     #[inline]
     func le(self: Self, other: Self) -> Bool {
-        u32_le(transmute(self), transmute(other))
+        self.value <= other.value
     }
 
     #[inline]
     func gt(self: Self, other: Self) -> Bool {
-        u32_gt(transmute(self), transmute(other))
+        self.value > other.value
     }
 
     #[inline]
     func ge(self: Self, other: Self) -> Bool {
-        u32_ge(transmute(self), transmute(other))
+        self.value >= other.value
     }
 }
 
@@ -2243,6 +2552,13 @@ impl<Mem: Memory> Layout<Mem> {
 pub trait Allocator {
     type Mem: Memory;
 
+    /// A run of memory for one value of `layout`.
+    ///
+    /// # Safety
+    ///
+    /// An implementation must return `layout.size()` bytes aligned to
+    /// `layout.align()` that no live value uses, and give none of them out
+    /// again while they are in use: callers store values there as their own.
     func allocate(
         self: Self::Mem::*Self,
         layout: Layout<Self::Mem>,
@@ -2257,11 +2573,21 @@ pub trait Allocator {
                 const ALIGN: Self::Mem::Size,
             },
     >(self: Self::Mem::*Self, value: T) -> Self::Mem::*T {
+        // SAFETY: `allocate` gives `T::SIZE` bytes no one else uses, and they
+        // hold `value` before the pointer is returned.
         local ptr: Self::Mem::*T = transmute(self.allocate(Layout::of::<T>()));
         ptr.* = value;
         ptr
     }
 
+    /// `len` values of `T`, holding whatever bytes the memory already has.
+    ///
+    /// # Safety
+    ///
+    /// The values are not initialized: unless any bytes are a valid `T`,
+    /// each must be written before it is read. `len * T::SIZE` must fit in
+    /// `Self::Mem::Size`; `Layout::array` wraps otherwise, and the slice
+    /// would outgrow its allocation.
     #[inline]
     func allocate_slice_uninit<
         T: Sized::{ const SIZE: Self::Mem::Size, const ALIGN: Self::Mem::Size },
@@ -2277,6 +2603,12 @@ pub trait Allocator {
 
 impl Char {
     #[inline]
+    /// `value` as a character, unchecked.
+    ///
+    /// # Safety
+    ///
+    /// `value` must be a Unicode scalar value: at most `0x10FFFF`, and not a
+    /// surrogate (`0xD800..=0xDFFF`).
     pub func from_u32_unchecked(value: u32) -> Char {
         Char(value)
     }

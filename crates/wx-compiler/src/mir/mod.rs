@@ -12,8 +12,8 @@ mod signatures;
 
 pub use body::{
 	BinaryOp, Body, Case, CaseList, CompareOp, ConvertOp, ExprId, ExprKind,
-	ExprList, LabelId, LaneRead, LoadAccess, Operands, Shape, SimdBinaryOp,
-	SimdUnaryOp, StoreAccess, TargetList, UnaryOp,
+	ExprList, LabelId, LaneRead, LoadAccess, Shape, SimdBinaryOp, SimdUnaryOp,
+	StoreAccess, TargetList, UnaryOp,
 };
 pub use signatures::Signatures;
 

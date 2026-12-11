@@ -68,17 +68,17 @@ impl<T: Integer> Matrix<T> {
     pub func from_flat<M: Memory>(flat: M::*[T], cols: M::Size) -> M::*Self {
         local (rows, rest) = flat.as_chunks_mut(cols);
         if (rest.len() != 0) { trap() };
-        transmute(rows)
+        intrinsics::transmute(rows)
     }
 
     /// Every value, row after row.
     pub func as_flat<M: Memory>(self: M::&Self) -> M::&[T] {
-        transmute::<Into = M::&[[T]]>(self).as_flattened()
+        intrinsics::transmute::<Into = M::&[[T]]>(self).as_flattened()
     }
 
     /// Every value, row after row, writable.
     pub func as_flat_mut<M: Memory>(self: M::*Self) -> M::*[T] {
-        transmute::<Into = M::*[[T]]>(self).as_flattened_mut()
+        intrinsics::transmute::<Into = M::*[[T]]>(self).as_flattened_mut()
     }
 
     pub func rows<M: Memory>(self: M::&Self) -> M::Size {

@@ -146,6 +146,6 @@ Borrowing contracts are documented, not yet enforced:
 The raw host boundary assumes a conforming WASI implementation. Output checks
 do not sandbox a malicious host that can already write the application's memory.
 
-Run the controllable-host regressions with `node examples/wasi/test.mjs`.
+Run the controllable-host regressions with `node lib/wasi/test.mjs`.
 They exercise partial I/O, host failures and malformed output, scratch reuse,
 caller-provided storage, and the API's visibility/type boundaries.

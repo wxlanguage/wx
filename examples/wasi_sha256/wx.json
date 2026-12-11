@@ -1,8 +1,17 @@
 {
     "entry": "main.wx",
     "dependencies": {
-        "alloc": { "type": "local", "path": "../alloc" },
-        "wasi": { "type": "local", "path": "../wasi" },
-        "sha256": { "type": "local", "path": "../sha256" }
+        "alloc": {
+            "type": "local",
+            "path": "../../lib/alloc"
+        },
+        "wasi": {
+            "type": "local",
+            "path": "../../lib/wasi"
+        },
+        "crypto": {
+            "type": "local",
+            "path": "../../lib/crypto"
+        }
     }
 }

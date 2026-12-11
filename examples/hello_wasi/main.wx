@@ -55,7 +55,7 @@ func main() {
     match (wasi::fd_write(
         FileDescriptor::StdOut,
         io_vecs,
-        transmute(written),
+        intrinsics::transmute(written),
     )) {
         Errno::SUCCESS => (),
         _ => trap(),

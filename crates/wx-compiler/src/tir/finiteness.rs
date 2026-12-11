@@ -1180,10 +1180,10 @@ mod tests {
 			struct State(value: u32, h: Handler);
 			struct Holder(g: G<u32>);
 			func node(value: u32) -> u32 {
-				Node(value, W(transmute((0: u32)))).value
+				Node(value, W(intrinsics::transmute((0: u32)))).value
 			}
 			func state(value: u32) -> u32 {
-				State(value, Handler(transmute((0: u32)))).value
+				State(value, Handler(intrinsics::transmute((0: u32)))).value
 			}
 			func holder(value: u32) -> u32 {
 				Holder(G(W(value))).g.w.v
@@ -1316,7 +1316,7 @@ mod tests {
 			 	s.x.x\n\
 			 }}\n\
 			 func table(at: u32) -> u32 {{\n\
-			 	local p: heap::*Table<u32> = transmute(at);\n\
+			 	local p: heap::*Table<u32> = intrinsics::transmute(at);\n\
 			 	p.entries[1].entries[2]\n\
 			 }}\n\
 			 export {{ instance as \"instance\", table as \"table\" }}"

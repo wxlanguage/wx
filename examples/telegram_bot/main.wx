@@ -101,7 +101,7 @@ func chats() -> quiz::*[ChatSlot] {
     local base = RawPtr::<Mem = quiz, T = u8>::from_ptr(quiz::DATA_END)
         .align_up(<ChatSlot as Sized>::ALIGN);
     ptr::slice_from_parts_mut(
-        transmute::<Into = quiz::*ChatSlot>(base.as_ptr()),
+        intrinsics::transmute::<Into = quiz::*ChatSlot>(base.as_ptr()),
         MAX_CHATS,
     )
 }
@@ -204,7 +204,7 @@ func show_codepoints(res: Response, text: Input) -> Response {
     local o = loop (o = res, it = message.chars(), shown: u32 = 0) {
         if (shown == limit) { break o };
         local (it, step) = it.next();
-        local value: u32 = transmute(step.unwrap());
+        local value: u32 = intrinsics::transmute(step.unwrap());
         local next = o.text("U+").hex_width(value, codepoint_width(value));
         local spaced = if (shown + 1 == limit) { next } else { next.space() };
         (spaced, it, shown + 1)
@@ -248,7 +248,7 @@ func show_roll(res: Response, args: Input) -> Response {
         } else {
             o.text(" + ").decimal(value)
         };
-        (next_o, i + 1, total + u64_extend_u32(value))
+        (next_o, i + 1, total + value.extend_u64())
     };
     if (roll.count > 1) { o.text(" = ").decimal64(total) } else { o }
 }
@@ -426,14 +426,14 @@ func answer_quiz(res: Response, chat_id: i64, answer: Input) -> Response {
     local choice = telegram::parse_u32(telegram::trim(answer)).unwrap_or(0);
     if (choice < 1 || choice > 3) { return res.text("Reply with 1, 2 or 3.") };
     local q = question_at(slots[index].question);
-    local correct = choice == transmute::<Into = u32>(q.answer);
+    local correct = choice == q.answer.extend_u32();
     if (correct) { slots[index].score = slots[index].score + 1 };
     slots[index].answered = slots[index].answered + 1;
     local o = if (correct) {
         res.text("Correct!")
     } else {
         res.text("Nope. The answer was ")
-            .decimal(transmute::<Into = u32>(q.answer))
+            .decimal(q.answer.extend_u32())
             .text(".")
     };
     local o = o.text(" Score: ")
@@ -456,7 +456,7 @@ func skip_question(res: Response, chat_id: i64) -> Response {
     }
     local q = question_at(slots[index].question);
     local o = res.text("Skipped. The answer was ")
-        .decimal(transmute::<Into = u32>(q.answer))
+        .decimal(q.answer.extend_u32())
         .text(".\n\n");
     slots[index].question = next_question(slots[index].question);
     ask(o, index)

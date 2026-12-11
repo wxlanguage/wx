@@ -55,7 +55,7 @@ impl Encoder {
     }
 
     pub func write_i8(self: Self, value: i8) -> Self {
-        self.write_u8(transmute::<Into = u8>(value))
+        self.write_u8(intrinsics::transmute::<Into = u8>(value))
     }
 
     pub func write_bool(self: Self, value: Bool) -> Self {
@@ -75,11 +75,11 @@ impl Encoder {
     }
 
     pub func write_u16(self: Self, value: u16) -> Self {
-        self.write_varint_u64(u64_extend_u32(transmute::<Into = u32>(value)))
+        self.write_varint_u64(value.extend_u64())
     }
 
     pub func write_u32(self: Self, value: u32) -> Self {
-        self.write_varint_u64(u64_extend_u32(value))
+        self.write_varint_u64(value.extend_u64())
     }
 
     pub func write_u64(self: Self, value: u64) -> Self {
@@ -87,31 +87,35 @@ impl Encoder {
     }
 
     pub func write_i16(self: Self, value: i16) -> Self {
-        local widened = transmute::<Into = i32>(value);
-        local zz =
-            transmute::<Into = u32>((widened << 1) ^ (widened >> 15)) & 0xFFFF;
-        self.write_varint_u64(u64_extend_u32(zz))
+        local widened = value.extend_i32();
+        local zz = intrinsics::transmute::<Into = u32>(
+            (widened << 1) ^ (widened >> 15),
+        )
+            & 0xFFFF;
+        self.write_varint_u64(zz.extend_u64())
     }
 
     pub func write_i32(self: Self, value: i32) -> Self {
-        local zz = transmute::<Into = u32>((value << 1) ^ (value >> 31));
-        self.write_varint_u64(u64_extend_u32(zz))
+        local zz =
+            intrinsics::transmute::<Into = u32>((value << 1) ^ (value >> 31));
+        self.write_varint_u64(zz.extend_u64())
     }
 
     pub func write_i64(self: Self, value: i64) -> Self {
-        local zz = transmute::<Into = u64>((value << 1) ^ (value >> 63));
+        local zz =
+            intrinsics::transmute::<Into = u64>((value << 1) ^ (value >> 63));
         self.write_varint_u64(zz)
     }
 
     pub func write_f32(self: Self, value: f32) -> Self {
-        local bits = transmute::<Into = u32>(
+        local bits = intrinsics::transmute::<Into = u32>(
             core::intrinsics::i32_reinterpret_f32(value),
         );
         self.write_u32_le_fixed(bits)
     }
 
     pub func write_f64(self: Self, value: f64) -> Self {
-        local bits = transmute::<Into = u64>(
+        local bits = intrinsics::transmute::<Into = u64>(
             core::intrinsics::i64_reinterpret_f64(value),
         );
         self.write_u64_le_fixed(bits)
@@ -125,11 +129,7 @@ impl Encoder {
         }
         if (bytes.len() > 0) {
             local dst = self.buffer.subslice_mut(self.pos, bytes.len());
-            memory_copy{
-                dst: dst.as_mut(),
-                src: bytes.as_ref(),
-                len: bytes.len(),
-            };
+            dst.copy_from(bytes);
         }
         Self{
             buffer: self.buffer,
@@ -187,9 +187,7 @@ impl Encoder {
     func write_varint_u64(self: Self, value: u64) -> Self {
         if (self.status.is_err()) { return self };
         loop (enc = self, rest = value) {
-            local low = transmute::<Into = u8>(
-                i32_wrap_i64(transmute::<Into = i64>(rest & 0x7F)),
-            );
+            local low = (rest & 0x7F).wrap_u8();
             local next_rest = rest >> 7;
             if (next_rest == 0) { break enc.write_u8(low) };
             local next_enc = enc.write_u8(low | 0x80);
@@ -201,22 +199,16 @@ impl Encoder {
     func write_u32_le_fixed(self: Self, value: u32) -> Self {
         if (self.status.is_err()) { return self };
         if (self.remaining() < 4) { return self.fail(Status::ENOMEM) };
-        self.buffer[self.pos] = transmute::<Into = u8>(value & 0xFF);
-        self.buffer[self.pos + 1] = transmute::<Into = u8>((value >> 8) & 0xFF);
-        self.buffer[self.pos + 2] =
-            transmute::<Into = u8>((value >> 16) & 0xFF);
-        self.buffer[self.pos + 3] =
-            transmute::<Into = u8>((value >> 24) & 0xFF);
+        self.buffer[self.pos] = value.wrap_u8();
+        self.buffer[self.pos + 1] = (value >> 8).wrap_u8();
+        self.buffer[self.pos + 2] = (value >> 16).wrap_u8();
+        self.buffer[self.pos + 3] = (value >> 24).wrap_u8();
         Self{ buffer: self.buffer, pos: self.pos + 4, status: Status::SUCCESS }
     }
 
     func write_u64_le_fixed(self: Self, value: u64) -> Self {
-        local lo = transmute::<Into = u32>(
-            i32_wrap_i64(transmute::<Into = i64>(value)),
-        );
-        local hi = transmute::<Into = u32>(
-            i32_wrap_i64(transmute::<Into = i64>(value >> 32)),
-        );
+        local lo = value.wrap_u32();
+        local hi = (value >> 32).wrap_u32();
         self.write_u32_le_fixed(lo).write_u32_le_fixed(hi)
     }
 }
@@ -279,7 +271,7 @@ impl Decoder {
         Decoded{
             status: r.status,
             next: r.next,
-            value: transmute::<Into = i8>(r.value),
+            value: intrinsics::transmute::<Into = i8>(r.value),
         }
     }
 
@@ -326,9 +318,7 @@ impl Decoder {
         Decoded{
             status: Status::SUCCESS,
             next: r.next,
-            value: transmute::<Into = u16>(
-                i32_wrap_i64(transmute::<Into = i64>(r.value)),
-            ),
+            value: r.value.wrap_u16(),
         }
     }
 
@@ -344,9 +334,7 @@ impl Decoder {
         Decoded{
             status: Status::SUCCESS,
             next: r.next,
-            value: transmute::<Into = u32>(
-                i32_wrap_i64(transmute::<Into = i64>(r.value)),
-            ),
+            value: r.value.wrap_u32(),
         }
     }
 
@@ -360,7 +348,8 @@ impl Decoder {
             return Decoded{ status: r.status, next: self, value: 0 };
         }
         local u = r.value;
-        local signed = transmute::<Into = i32>((u >> 1) ^ (0 - (u & 1)));
+        local signed =
+            intrinsics::transmute::<Into = i32>((u >> 1) ^ (0 - (u & 1)));
         Decoded{ status: Status::SUCCESS, next: r.next, value: signed }
     }
 
@@ -370,7 +359,8 @@ impl Decoder {
             return Decoded{ status: r.status, next: self, value: 0 };
         }
         local u = r.value;
-        local signed = transmute::<Into = i64>((u >> 1) ^ (0 - (u & 1)));
+        local signed =
+            intrinsics::transmute::<Into = i64>((u >> 1) ^ (0 - (u & 1)));
         Decoded{ status: Status::SUCCESS, next: r.next, value: signed }
     }
 
@@ -383,7 +373,7 @@ impl Decoder {
             status: Status::SUCCESS,
             next: r.next,
             value: core::intrinsics::f32_reinterpret_i32(
-                transmute::<Into = i32>(r.value),
+                intrinsics::transmute::<Into = i32>(r.value),
             ),
         }
     }
@@ -397,7 +387,7 @@ impl Decoder {
             status: Status::SUCCESS,
             next: r.next,
             value: core::intrinsics::f64_reinterpret_i64(
-                transmute::<Into = i64>(r.value),
+                intrinsics::transmute::<Into = i64>(r.value),
             ),
         }
     }
@@ -494,7 +484,7 @@ impl Decoder {
                     value: 0,
                 };
             }
-            local part = u64_extend_u32(transmute::<Into = u32>(byte & 0x7F));
+            local part = (byte & 0x7F).extend_u64();
             local next_acc = acc | (part << shift);
             if ((byte & 0x80) == 0) {
                 break Decoded{
@@ -515,10 +505,10 @@ impl Decoder {
                 value: 0,
             };
         }
-        local b0 = transmute::<Into = u32>(self.bytes[self.pos]);
-        local b1 = transmute::<Into = u32>(self.bytes[self.pos + 1]);
-        local b2 = transmute::<Into = u32>(self.bytes[self.pos + 2]);
-        local b3 = transmute::<Into = u32>(self.bytes[self.pos + 3]);
+        local b0 = self.bytes[self.pos].extend_u32();
+        local b1 = self.bytes[self.pos + 1].extend_u32();
+        local b2 = self.bytes[self.pos + 2].extend_u32();
+        local b3 = self.bytes[self.pos + 3].extend_u32();
         Decoded{
             status: Status::SUCCESS,
             next: Self{ bytes: self.bytes, pos: self.pos + 4 },
@@ -538,7 +528,7 @@ impl Decoder {
         Decoded{
             status: Status::SUCCESS,
             next: hi.next,
-            value: u64_extend_u32(lo.value) | (u64_extend_u32(hi.value) << 32),
+            value: lo.value.extend_u64() | (hi.value.extend_u64() << 32),
         }
     }
 }

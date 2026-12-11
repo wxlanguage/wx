@@ -341,7 +341,7 @@ pub(super) enum ResolvedFunction {
 		args: SmallVec<[TypeIndex; 4]>,
 	},
 	/// A function the compiler supplies for `Self` (`Call` of a function
-	/// reference, a slice's or an array's `len` and `as_ref`;
+	/// reference, a slice's or an array's `len`;
 	/// `IntrinsicDefs::supplies`). No function provides it.
 	Builtin { args: SmallVec<[TypeIndex; 4]> },
 	/// A trait's declaration whose `Self` is not known here.

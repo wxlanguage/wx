@@ -3068,29 +3068,10 @@ impl<'ast> SemanticsBuilder<'ast> {
 				},
 			}),
 		);
-		for (index, param) in params.iter().enumerate() {
-			if let ast::GenericParam::Const { ty, .. } = *param {
-				let ty = self.resolve_const_param_type(
-					sema,
-					obligations,
-					LexicalScope {
-						file_id,
-						namespace,
-						generic_frame,
-					},
-					ty,
-				);
-				sema.generic_frames.resolve_const_kind(
-					&mut sema.types,
-					generic_frame,
-					u32::try_from(index).unwrap(),
-					ty,
-				);
-			}
-		}
 		// Only an item that writes a bound states clauses, in an env of its
 		// own; any other shares its parent's. The frame is bound before a
-		// predicate's subject is resolved, which reads its env.
+		// constant parameter's type or a predicate's subject is resolved,
+		// which read its env (`const N: M::Size`).
 		let states_clauses = !predicates.is_empty()
 			|| params.iter().any(|param| param_bound(param).is_some());
 		let parent_env = sema.assumption_envs.written(parent);
@@ -3187,6 +3168,30 @@ impl<'ast> SemanticsBuilder<'ast> {
 			let provisional =
 				sema.clauses.push_traits(&required_traits, &own_traits);
 			sema.assumption_envs.publish(generic_frame, provisional);
+		}
+
+		// Constant parameters' types, once every subject's memberships are
+		// published: `const N: M::Size` selects `Size` from `M: Memory`.
+		// The values of bindings, resolved next, may name these constants.
+		for (index, param) in params.iter().enumerate() {
+			if let ast::GenericParam::Const { ty, .. } = *param {
+				let ty = self.resolve_const_param_type(
+					sema,
+					obligations,
+					LexicalScope {
+						file_id,
+						namespace,
+						generic_frame,
+					},
+					ty,
+				);
+				sema.generic_frames.resolve_const_kind(
+					&mut sema.types,
+					generic_frame,
+					u32::try_from(index).unwrap(),
+					ty,
+				);
+			}
 		}
 
 		// Resolve source bounds now that every sibling has provisional
@@ -11980,6 +11985,20 @@ pub(super) mod tests {
 	}
 
 	#[test]
+	fn a_constant_typed_by_a_sibling_parameters_member_resolves() {
+		// The shorthand selects `Size` from `M: Memory`, published before
+		// constant types are resolved, and reaches the same answer as
+		// `<M as Memory>::Size`: only "not supported yet", which this
+		// harness drops (`from_graph`). Resolving it before panicked.
+		for source in [
+			"func f<M: Memory, const N: M::Size>() {}",
+			"func f<M: Memory, const N: <M as Memory>::Size>() {}",
+		] {
+			TestCase::checked(source).diagnostics().assert_none();
+		}
+	}
+
+	#[test]
 	fn package_type_non_trait_bound_and_cross_param_where_clause() {
 		let case = TestCase::new(indoc! {"
 			trait Pair {
@@ -15072,7 +15091,7 @@ pub(super) mod tests {
 	fn memory_tag_accepts_struct_impls_and_concrete_associated_types() {
 		let mut case = TestCase::new(indoc! {"
             struct Heap();
-            impl Heap: Memory { type Size = u32; const SELF: Self = Heap(); const DATA_END: Self::*u8 = transmute::<From = u32, Into = Self::*u8>(0); }
+            impl Heap: Memory { type Size = u32; const SELF: Self = Heap(); const DATA_END: Self::*u8 = intrinsics::transmute::<From = u32, Into = Self::*u8>(0); }
 
             trait Container {
                 type Mem: Memory;
@@ -15110,7 +15129,7 @@ pub(super) mod tests {
 	fn memory_tag_resolves_generic_arguments_and_checks_impl_requirements() {
 		let case = TestCase::new(indoc! {"
             struct Heap<M>();
-            impl<M: Memory> Heap<M>: Memory { type Size = u32; const SELF: Self = Heap(); const DATA_END: Self::*u8 = transmute::<From = u32, Into = Self::*u8>(0); }
+            impl<M: Memory> Heap<M>: Memory { type Size = u32; const SELF: Self = Heap(); const DATA_END: Self::*u8 = intrinsics::transmute::<From = u32, Into = Self::*u8>(0); }
 
             func bounded<M: Memory>(value: Heap<M>, ptr: Heap<M>::*u8) {}
 

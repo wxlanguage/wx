@@ -90,7 +90,7 @@ impl Response {
         local start = self.len;
         local res = loop (res = self, rest = value) {
             local digit = rest % 10;
-            local next = res.push(transmute('0' + digit));
+            local next = res.push(intrinsics::transmute('0' + digit));
             local more = rest / 10;
             if (more == 0) { break next };
             (next, more)
@@ -102,10 +102,8 @@ impl Response {
         if (value == 0) { return self.push('0') };
         local start = self.len;
         local res = loop (res = self, rest = value) {
-            local digit = transmute::<Into = u32>(
-                i32_wrap_i64(transmute::<Into = i64>(rest % 10)),
-            );
-            local next = res.push(transmute('0' + digit));
+            local digit = (rest % 10).wrap_u32();
+            local next = res.push(intrinsics::transmute('0' + digit));
             local more = rest / 10;
             if (more == 0) { break next };
             (next, more)
@@ -117,9 +115,9 @@ impl Response {
     /// fits in a `u64`.
     pub func signed64(self: Self, value: i64) -> Self {
         local (negative, magnitude) = if (value < 0) {
-            (True, 0 - transmute::<Into = u64>(value))
+            (True, 0 - intrinsics::transmute::<Into = u64>(value))
         } else {
-            (False, transmute::<Into = u64>(value))
+            (False, intrinsics::transmute::<Into = u64>(value))
         };
         local res = if (negative) { self.push('-') } else { self };
         res.decimal64(magnitude)
@@ -159,9 +157,9 @@ impl Response {
 
 func hex_digit(nibble: u32) -> u8 {
     if (nibble < 10) {
-        transmute('0' + nibble)
+        intrinsics::transmute('0' + nibble)
     } else {
-        transmute('a' + nibble - 10)
+        intrinsics::transmute('a' + nibble - 10)
     }
 }
 
@@ -195,7 +193,7 @@ pub func tail(text: Input, at: u32) -> Input {
 
 pub func prefix(text: Input, end: u32) -> Input {
     if (end >= text.len()) { return text };
-    ptr::slice_from_parts(text.as_ref(), end)
+    text.subslice(0, end)
 }
 
 pub func trim_start(text: Input) -> Input {
@@ -210,7 +208,7 @@ pub func trim_end(text: Input) -> Input {
     loop (end: u32 = text.len()) {
         if (end == 0) { break "" };
         if (!is_space(text[end - 1])) {
-            break ptr::slice_from_parts(text.as_ref(), end);
+            break text.subslice(0, end);
         }
         continue end - 1;
     }
@@ -267,7 +265,7 @@ pub func parse_u32(text: Input) -> Option<u32> {
         if (i == text.len()) { break Some(value) };
         local byte = text[i];
         if (!byte.is_ascii_digit()) { break None() };
-        local digit = transmute::<Into = u32>(byte - '0');
+        local digit = (byte - '0').extend_u32();
         if (value > (0xFFFFFFFF - digit) / 10) { break None() };
         continue (i + 1, value * 10 + digit);
     }

@@ -11,7 +11,8 @@ pub enum Utf8Len(value: u32) {
 }
 
 /// The code unit sequence of one character, as one value: its `len`
-/// bytes, the first in the lowest eight bits of `bytes`.
+/// bytes, the first in the lowest eight bits of `bytes`. Made only by
+/// encoding a `Char`, so they are always valid UTF-8.
 pub struct Utf8Char(bytes: u32, len: Utf8Len);
 
 impl Utf8Char {
@@ -26,7 +27,7 @@ impl Utf8Char {
     #[inline]
     pub func byte(self: Self, index: u32) -> u8 {
         if (index >= self.len()) { trap() };
-        transmute((self.bytes >> (index * 8)) & 0xFF)
+        (self.bytes >> (index * 8)).wrap_u8()
     }
 }
 
@@ -93,8 +94,15 @@ pub func valid_up_to<M: Memory>(bytes: M::&[u8]) -> M::Size {
 }
 
 /// The character starting at byte `at` of valid UTF-8, and its length.
+///
+/// # Safety
+///
+/// `bytes` must be valid UTF-8 and `at` the start of a character;
+/// otherwise the result may be no Unicode scalar value.
 pub func decode<M: Memory>(bytes: M::&[u8], at: M::Size) -> (Char, M::Size) {
-    local b = byte(bytes[at]);
+    // SAFETY: valid UTF-8 encodes only scalar values, so each
+    // `from_u32_unchecked` below gets one.
+    local b = bytes[at].extend_u32();
     if (b < 0x80) { return (Char::from_u32_unchecked(b), 1) };
     local one = continuation_bits(bytes, at + 1);
     if (b < 0xE0) {
@@ -126,13 +134,8 @@ func sequence<M: Memory>(b: u8) -> (u8, u8, M::Size) {
     (0, 0, 0)
 }
 
-#[inline]
-func byte(b: u8) -> u32 {
-    transmute(b)
-}
-
 /// The six bits of the continuation byte at `at`.
 #[inline]
 func continuation_bits<M: Memory>(bytes: M::&[u8], at: M::Size) -> u32 {
-    byte(bytes[at]) & 0x3F
+    bytes[at].extend_u32() & 0x3F
 }

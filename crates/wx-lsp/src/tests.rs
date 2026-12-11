@@ -2135,7 +2135,7 @@ fn semantic_tokens_mark_only_what_the_compiler_provides() {
 		func main() -> i32 {
 		    local same = (1: u32).ne(2);
 		    _ = same;
-		    transmute(7: u32)
+		    intrinsics::transmute(7: u32)
 		}
 		export { main }
 	"};
@@ -2157,6 +2157,7 @@ fn semantic_tokens_mark_only_what_the_compiler_provides() {
 			"u32:type.defaultLibrary",
 			"ne:method",
 			"same:variable",
+			"intrinsics:namespace",
 			"transmute:function.defaultLibrary",
 			"u32:type.defaultLibrary",
 			"main:function",

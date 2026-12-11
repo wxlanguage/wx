@@ -1,19 +1,22 @@
 // args: prints each command-line argument on its own line, numbered from 0.
 // With no argument besides the program's name it prints a usage message to
 // standard error and fails.
+use fmt::Format;
 use package("wasi")::<M = heap> as wasi;
 
-use package("fmt") as fmt;
 use wasi::Fd;
 use package("alloc") as alloc;
 
 #[memory_limits{ min_pages: 1 }]
 memory heap: u32;
 
+/// The room any `u32` takes in decimal.
+const DECIMAL_LEN: u32 = 10;
+
 func main() {
-    local arena = alloc::BumpAllocator::<Mem = heap>::bootstrap(heap);
+    local arena = alloc::BumpAllocator::bootstrap(heap);
     local scratch = wasi::IoScratch::new_in(arena);
-    local digits = arena.allocate_slice_uninit::<T = u8>(fmt::DECIMAL_LEN);
+    local digits = arena.allocate_slice_uninit::<T = u8>(DECIMAL_LEN);
     local args = wasi::ArgsScratch::new_in(arena);
     local sizes = args.sizes().or_exit();
     local pointers = arena.allocate_slice_uninit::<T = u32>(sizes.count);
@@ -27,7 +30,10 @@ func main() {
     loop (i: u32 = 0) {
         if (i == arguments.len()) { break };
         Fd::STDOUT
-            .write_all(scratch, fmt::decimal::<M = heap>(digits, i))
+            .write_all(
+                scratch,
+                i.format(string::Builder::new(digits)).finish().as_bytes(),
+            )
             .or_exit();
         Fd::STDOUT.write_all(scratch, ": ").or_exit();
         Fd::STDOUT.write_all(scratch, arguments[i]).or_exit();

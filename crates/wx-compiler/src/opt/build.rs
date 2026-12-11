@@ -8,7 +8,7 @@ use std::ops::Range;
 
 use smallvec::SmallVec;
 
-use super::fold::invert_compare;
+use super::fold::{invert_compare, swap_compare};
 use super::{
 	Case, Column, Effect, Function, JoinId, NodeId, NodeKind, RegionId,
 	RegionKind, Run, TrappingOp,
@@ -1967,25 +1967,6 @@ fn to_unsigned(value: i64, ty: ScalarType) -> u64 {
 	}
 }
 
-fn swap_compare(op: CompareOp) -> CompareOp {
-	match op {
-		CompareOp::Eq => CompareOp::Eq,
-		CompareOp::Ne => CompareOp::Ne,
-		CompareOp::LtS => CompareOp::GtS,
-		CompareOp::GtS => CompareOp::LtS,
-		CompareOp::LeS => CompareOp::GeS,
-		CompareOp::GeS => CompareOp::LeS,
-		CompareOp::LtU => CompareOp::GtU,
-		CompareOp::GtU => CompareOp::LtU,
-		CompareOp::LeU => CompareOp::GeU,
-		CompareOp::GeU => CompareOp::LeU,
-		CompareOp::Lt => CompareOp::Gt,
-		CompareOp::Gt => CompareOp::Lt,
-		CompareOp::Le => CompareOp::Ge,
-		CompareOp::Ge => CompareOp::Le,
-	}
-}
-
 /// Given that `a <known> b` holds, determine whether `a <query> b` is provably
 /// `true` or `false`. Signed and unsigned integer orders are kept disjoint,
 /// and ordered float implications only trigger when `known` is true (which
@@ -2267,7 +2248,7 @@ mod tests {
 			memory heap: u32;
 			func get(at: u32, len: u32, i: u32) -> u8 {
 				local bytes: heap::&[u8] = ptr::slice_from_parts(
-					transmute::<From = u32, Into = heap::&u8>(at),
+					intrinsics::transmute::<From = u32, Into = heap::&u8>(at),
 					len,
 				);
 				if (i > 2 && i < bytes.len()) { bytes[i] } else { 0 }
@@ -2275,7 +2256,7 @@ mod tests {
 			// A false `||` makes both sides false: `i >= len` is not.
 			func get_else(at: u32, len: u32, i: u32) -> u8 {
 				local bytes: heap::&[u8] = ptr::slice_from_parts(
-					transmute::<From = u32, Into = heap::&u8>(at),
+					intrinsics::transmute::<From = u32, Into = heap::&u8>(at),
 					len,
 				);
 				if (i <= 2 || i >= bytes.len()) { 0 } else { bytes[i] }
@@ -2546,7 +2527,7 @@ mod tests {
 					if (x >= 10) { return -1 };
 					// `x < 10` signed includes negative numbers, whose unsigned
 					// bit patterns are >= 2^31. This unsigned check must NOT fold!
-					local u: u32 = transmute(x);
+					local u: u32 = intrinsics::transmute(x);
 					if (u < 10) { 1 } else { 2 }
 				}
 				export { signed_vs_unsigned as "signed_vs_unsigned" }

@@ -63,12 +63,12 @@ impl<
         if (self.len == self.cap) {
             local new_cap = if (self.cap == 0) { 4 } else { self.cap * 2 };
             local new_buf = self.alloc.allocate(Layout::array::<T>(new_cap));
-            memory_copy(
+            intrinsics::memory_copy(
                 new_buf,
                 self.buf.cast::<U = u8>().as_ref(),
                 self.len * T::SIZE,
             );
-            self.buf = RawPtr::from_ptr(transmute(new_buf));
+            self.buf = RawPtr::from_ptr(intrinsics::transmute(new_buf));
             self.cap = new_cap;
         }
 
@@ -100,9 +100,10 @@ impl<
 // Places a `BumpAllocator` at `DATA_END` and points it just past itself, so
 // every later allocation lands in the free region that follows.
 func bootstrap_allocator() -> heap::*BumpAllocator {
-    local self_ptr: heap::*BumpAllocator = transmute(heap::DATA_END);
+    local self_ptr: heap::*BumpAllocator =
+        intrinsics::transmute(heap::DATA_END);
     self_ptr.* = BumpAllocator::from_addr(
-        transmute::<Into = u32>(heap::DATA_END)
+        intrinsics::transmute::<Into = u32>(heap::DATA_END)
             + <BumpAllocator as Sized>::SIZE,
     );
     self_ptr

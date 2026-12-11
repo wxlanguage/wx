@@ -112,7 +112,17 @@ impl Lowerer<'_> {
 		let kind = match intrinsic {
 			Intrinsic::Trap => mir::ExprKind::Unreachable,
 			Intrinsic::F32Neg | Intrinsic::F64Neg => unary!(Neg),
-			Intrinsic::I32Eqz => unary!(Eqz),
+			Intrinsic::I32Eqz | Intrinsic::I64Eqz => unary!(Eqz),
+			Intrinsic::I32Clz | Intrinsic::I64Clz => unary!(Clz),
+			Intrinsic::I32Ctz | Intrinsic::I64Ctz => unary!(Ctz),
+			Intrinsic::I32Popcnt | Intrinsic::I64Popcnt => unary!(Popcnt),
+			Intrinsic::I32Extend8S | Intrinsic::I64Extend8S => {
+				unary!(SignExtend8)
+			}
+			Intrinsic::I32Extend16S | Intrinsic::I64Extend16S => {
+				unary!(SignExtend16)
+			}
+			Intrinsic::I64Extend32S => unary!(SignExtend32),
 			Intrinsic::F32Sqrt | Intrinsic::F64Sqrt => unary!(Sqrt),
 			Intrinsic::F32Abs | Intrinsic::F64Abs => unary!(Abs),
 			Intrinsic::F32Floor | Intrinsic::F64Floor => unary!(Floor),
@@ -142,6 +152,8 @@ impl Lowerer<'_> {
 			Intrinsic::I32Shl | Intrinsic::I64Shl => binary!(Shl),
 			Intrinsic::I32ShrS | Intrinsic::I64ShrS => binary!(ShrS),
 			Intrinsic::I32ShrU | Intrinsic::I64ShrU => binary!(ShrU),
+			Intrinsic::I32Rotl | Intrinsic::I64Rotl => binary!(Rotl),
+			Intrinsic::I32Rotr | Intrinsic::I64Rotr => binary!(Rotr),
 			Intrinsic::I32Eq
 			| Intrinsic::I64Eq
 			| Intrinsic::F32Eq
@@ -186,6 +198,14 @@ impl Lowerer<'_> {
 			| Intrinsic::U32TruncF64
 			| Intrinsic::U64TruncF32
 			| Intrinsic::U64TruncF64 => convert!(TruncU),
+			Intrinsic::I32TruncSatF32
+			| Intrinsic::I32TruncSatF64
+			| Intrinsic::I64TruncSatF32
+			| Intrinsic::I64TruncSatF64 => convert!(TruncSatS),
+			Intrinsic::U32TruncSatF32
+			| Intrinsic::U32TruncSatF64
+			| Intrinsic::U64TruncSatF32
+			| Intrinsic::U64TruncSatF64 => convert!(TruncSatU),
 			Intrinsic::F64PromoteF32 => convert!(Promote),
 			Intrinsic::F32DemoteF64 => convert!(Demote),
 			Intrinsic::I32ReinterpretF32

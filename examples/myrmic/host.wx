@@ -269,7 +269,7 @@ pub struct RawLen(raw: i32);
 impl RawLen {
     pub func into_result(self: Self) -> Result<u32> {
         if (self.raw < 0) { return Result::err(Status(self.raw), 0) };
-        Result::ok(transmute::<Into = u32>(self.raw))
+        Result::ok(intrinsics::transmute::<Into = u32>(self.raw))
     }
 
     pub func raw_code(self: Self) -> i32 {
@@ -287,7 +287,7 @@ impl RawNonEmptyLen {
         if (self.raw < 0) {
             return Result::err(Status(self.raw), Option::none(0));
         }
-        Result::ok(Option::some(transmute::<Into = u32>(self.raw)))
+        Result::ok(Option::some(intrinsics::transmute::<Into = u32>(self.raw)))
     }
 
     pub func raw_code(self: Self) -> i32 {
@@ -305,7 +305,7 @@ impl RawOptLen {
         if (self.raw < 0) {
             return Result::err(Status(self.raw), Option::none(0));
         }
-        Result::ok(Option::some(transmute::<Into = u32>(self.raw)))
+        Result::ok(Option::some(intrinsics::transmute::<Into = u32>(self.raw)))
     }
 
     pub func raw_code(self: Self) -> i32 {
@@ -353,10 +353,10 @@ impl<H: StackValue::{ Repr == i32 }> RawHandle<H> {
         if (self.raw < 0) {
             return Result::err(
                 Status(self.raw),
-                transmute::<From = i32, Into = H>(0),
+                intrinsics::transmute::<From = i32, Into = H>(0),
             );
         }
-        Result::ok(transmute::<Into = H>(self.raw))
+        Result::ok(intrinsics::transmute::<Into = H>(self.raw))
     }
 
     pub func raw_code(self: Self) -> i32 {
@@ -370,12 +370,12 @@ pub struct RawOptHandle<H: StackValue::{ Repr == i32 }>(raw: i32);
 
 impl<H: StackValue::{ Repr == i32 }> RawOptHandle<H> {
     pub func into_result(self: Self) -> Result<Option<H>> {
-        local zero = transmute::<From = i32, Into = H>(0);
+        local zero = intrinsics::transmute::<From = i32, Into = H>(0);
         if (self.raw == -1) { return Result::ok(Option::none(zero)) };
         if (self.raw < 0) {
             return Result::err(Status(self.raw), Option::none(zero));
         }
-        Result::ok(Option::some(transmute::<Into = H>(self.raw)))
+        Result::ok(Option::some(intrinsics::transmute::<Into = H>(self.raw)))
     }
 
     pub func raw_code(self: Self) -> i32 {

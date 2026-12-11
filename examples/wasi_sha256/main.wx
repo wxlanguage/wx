@@ -9,7 +9,8 @@
 // only moves bytes and formats the result.
 use package("wasi")::<M = heap> as wasi;
 
-use package("sha256") as sha256;
+use package("crypto") as crypto;
+use crypto::sha256;
 use wasi::{Errno, Fd};
 use package("alloc") as alloc;
 type Arena = alloc::BumpAllocator<heap>;
@@ -49,24 +50,26 @@ func hash_stream(
         arena.allocate(Layout::array::<T = u8>(CHUNK)),
         CHUNK,
     );
-    // The hash stream owns its partial-chunk buffer; it is not hidden in a
-    // global, so the caller decides where this state lives.
-    local buffer =
-        sha256::buffer_from_ptr(arena.allocate(Layout::array::<T = u8>(64)));
-    local mut hasher = sha256::Sha256::<Buf = heap>::new(buffer);
+    // The hasher is not hidden in a global, so the caller decides where its
+    // state lives.
+    local hasher =
+        sha256::hasher_at(arena.allocate(Layout::of::<T = sha256::Sha256>()));
+    hasher.reset();
     loop {
         local read = fd.read(scratch, chunk).or_exit();
         if (read.len() == 0) { break };
-        hasher = hasher.update(read);
+        hasher.update(read);
     }
 
-    local digest = arena.allocate_slice_uninit::<T = u8>(32);
-    hasher.digest().write(digest);
+    local digest: heap::*sha256::Digest = intrinsics::transmute(
+        arena.allocate(Layout::of::<T = sha256::Digest>()),
+    );
+    hasher.finish(digest);
 
     local line = arena.allocate_slice_uninit::<T = u8>(64 + 2 + name.len() + 1);
     loop (i: u32 = 0) {
         if (i == 32) { break };
-        local byte = digest[i];
+        local byte = digest.as_bytes()[i];
         line[i * 2] = hex_digit(byte / 16);
         line[i * 2 + 1] = hex_digit(byte % 16);
         continue i + 1;

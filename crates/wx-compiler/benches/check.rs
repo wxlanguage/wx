@@ -119,12 +119,13 @@ fn fastest(mut run: impl FnMut() -> tir::Semantics) -> Duration {
 	best
 }
 
-/// The stress packages beside this bench, then every example.
+/// The stress packages beside this bench, then every example and library.
 fn packages(filter: Option<&str>) -> Vec<(String, vfs::AbsolutePath)> {
 	let root = Path::new(env!("CARGO_MANIFEST_DIR"));
 	[
 		("stress/", root.join("benches/check")),
 		("", root.join("../../examples")),
+		("lib/", root.join("../../lib")),
 	]
 	.into_iter()
 	.flat_map(|(prefix, directory)| {

@@ -89,32 +89,21 @@ pub struct Case {
 // nothing after lowering reads a type to choose an instruction
 // (`notes/mir-pipeline.md`, "MIR's vocabulary").
 
-/// Which operand types an opcode takes.
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(any(debug_assertions, test), derive(Debug))]
-pub enum Operands {
-	Integer,
-	Float,
-	Any,
-}
-
-impl Operands {
-	pub fn admit(self, ty: ValueType) -> bool {
-		match self {
-			Self::Integer => ty.is_integer(),
-			Self::Float => ty.is_float(),
-			Self::Any => ty.is_integer() || ty.is_float(),
-		}
-	}
-}
-
 /// An operator on one operand, of the node's type; `Eqz` compares an
 /// integer with zero and gives an `I32`. Wasm has no integer negation or
-/// bitwise not: lowering writes `0 - x` and `x ^ -1`.
+/// bitwise not: lowering writes `0 - x` and `x ^ -1`. `Clz`, `Ctz` and
+/// `Popcnt` count bits; `SignExtendN` extends the operand's low N bits, a
+/// width narrower than its type, over the rest.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
 pub enum UnaryOp {
 	Eqz,
+	Clz,
+	Ctz,
+	Popcnt,
+	SignExtend8,
+	SignExtend16,
+	SignExtend32,
 	Neg,
 	Abs,
 	Sqrt,
@@ -125,10 +114,23 @@ pub enum UnaryOp {
 }
 
 impl UnaryOp {
-	pub fn operands(self) -> Operands {
+	/// Whether the instruction exists for an operand of `ty`.
+	pub fn exists_at(self, ty: ValueType) -> bool {
 		match self {
-			Self::Eqz => Operands::Integer,
-			_ => Operands::Float,
+			Self::Eqz
+			| Self::Clz
+			| Self::Ctz
+			| Self::Popcnt
+			| Self::SignExtend8
+			| Self::SignExtend16 => ty.is_integer(),
+			Self::SignExtend32 => ty == ValueType::I64,
+			Self::Neg
+			| Self::Abs
+			| Self::Sqrt
+			| Self::Floor
+			| Self::Ceil
+			| Self::Trunc
+			| Self::Nearest => ty.is_float(),
 		}
 	}
 }
@@ -146,6 +148,8 @@ pub enum BinaryOp {
 	Shl,
 	ShrS,
 	ShrU,
+	Rotl,
+	Rotr,
 	DivS,
 	DivU,
 	RemS,
@@ -157,22 +161,25 @@ pub enum BinaryOp {
 }
 
 impl BinaryOp {
-	pub fn operands(self) -> Operands {
+	/// Whether the instruction exists for operands of `ty`.
+	pub fn exists_at(self, ty: ValueType) -> bool {
 		match self {
-			Self::Add | Self::Sub | Self::Mul => Operands::Any,
+			Self::Add | Self::Sub | Self::Mul => {
+				ty.is_integer() || ty.is_float()
+			}
 			Self::And
 			| Self::Or
 			| Self::Xor
 			| Self::Shl
 			| Self::ShrS
 			| Self::ShrU
+			| Self::Rotl
+			| Self::Rotr
 			| Self::DivS
 			| Self::DivU
 			| Self::RemS
-			| Self::RemU => Operands::Integer,
-			Self::Div | Self::Min | Self::Max | Self::Copysign => {
-				Operands::Float
-			}
+			| Self::RemU => ty.is_integer(),
+			Self::Div | Self::Min | Self::Max | Self::Copysign => ty.is_float(),
 		}
 	}
 
@@ -203,9 +210,10 @@ pub enum CompareOp {
 }
 
 impl CompareOp {
-	pub fn operands(self) -> Operands {
+	/// Whether the instruction exists for operands of `ty`.
+	pub fn exists_at(self, ty: ValueType) -> bool {
 		match self {
-			Self::Eq | Self::Ne => Operands::Any,
+			Self::Eq | Self::Ne => ty.is_integer() || ty.is_float(),
 			Self::LtS
 			| Self::LtU
 			| Self::LeS
@@ -213,8 +221,8 @@ impl CompareOp {
 			| Self::GtS
 			| Self::GtU
 			| Self::GeS
-			| Self::GeU => Operands::Integer,
-			Self::Lt | Self::Le | Self::Gt | Self::Ge => Operands::Float,
+			| Self::GeU => ty.is_integer(),
+			Self::Lt | Self::Le | Self::Gt | Self::Ge => ty.is_float(),
 		}
 	}
 }
@@ -232,6 +240,10 @@ pub enum ConvertOp {
 	/// fit.
 	TruncS,
 	TruncU,
+	/// A float to an integer, rounded toward zero; saturates to the
+	/// type's bounds when it does not fit, and gives 0 for `NaN`.
+	TruncSatS,
+	TruncSatU,
 	/// An integer to a float, read signed or unsigned.
 	ConvertS,
 	ConvertU,
@@ -249,7 +261,9 @@ impl ConvertOp {
 		match self {
 			Self::ExtendS | Self::ExtendU => (from, to) == (I32, I64),
 			Self::Wrap => (from, to) == (I64, I32),
-			Self::TruncS | Self::TruncU => from.is_float() && to.is_integer(),
+			Self::TruncS | Self::TruncU | Self::TruncSatS | Self::TruncSatU => {
+				from.is_float() && to.is_integer()
+			}
 			Self::ConvertS | Self::ConvertU => {
 				from.is_integer() && to.is_float()
 			}
@@ -1344,7 +1358,7 @@ fn operation_types_fit(body: &Body, expr: ExprId) -> bool {
 		ExprKind::Unary { op, value } => {
 			let from = operand(value);
 			from == ValueType::Never
-				|| op.operands().admit(from)
+				|| op.exists_at(from)
 					&& ty
 						== if op == UnaryOp::Eqz {
 							ValueType::I32
@@ -1356,15 +1370,13 @@ fn operation_types_fit(body: &Body, expr: ExprId) -> bool {
 			let (lhs, rhs) = (operand(lhs), operand(rhs));
 			lhs == ValueType::Never
 				|| rhs == ValueType::Never
-				|| op.operands().admit(ty) && lhs == ty && rhs == ty
+				|| op.exists_at(ty) && lhs == ty && rhs == ty
 		}
 		ExprKind::Compare { op, lhs, rhs } => {
 			let (lhs, rhs) = (operand(lhs), operand(rhs));
 			lhs == ValueType::Never
 				|| rhs == ValueType::Never
-				|| op.operands().admit(lhs)
-					&& rhs == lhs
-					&& ty == ValueType::I32
+				|| op.exists_at(lhs) && rhs == lhs && ty == ValueType::I32
 		}
 		ExprKind::Convert { op, value } => {
 			let from = operand(value);
@@ -1586,6 +1598,28 @@ mod tests {
 		assert!(matches!(
 			verify(&body, root, &[], 1, &Signatures::default()),
 			Err(VerifyError::LabelOwnedTwice { .. })
+		));
+	}
+
+	/// A sign extension exists only from a width narrower than its type:
+	/// `extend32_s` is an `I64` instruction, and has no `I32` form.
+	#[test]
+	fn a_sign_extension_from_its_type_s_own_width_does_not_exist() {
+		let extend = |ty, op| {
+			let mut body = Body::default();
+			let value = body.push(ExprKind::Int { value: -1 }, ty);
+			let root = body.push(ExprKind::Unary { op, value }, ty);
+			verify(&body, root, &[], 0, &Signatures::default())
+		};
+		assert!(extend(ValueType::I32, UnaryOp::SignExtend16).is_ok());
+		assert!(extend(ValueType::I64, UnaryOp::SignExtend32).is_ok());
+		assert!(matches!(
+			extend(ValueType::I32, UnaryOp::SignExtend32),
+			Err(VerifyError::OpcodeType { .. })
+		));
+		assert!(matches!(
+			extend(ValueType::F64, UnaryOp::SignExtend8),
+			Err(VerifyError::OpcodeType { .. })
 		));
 	}
 

@@ -28,12 +28,13 @@ impl Bump: Allocator {
 
 // Places a `Bump` at `DATA_END`, pointing just past itself.
 func bootstrap() -> heap::*Bump {
-    local bump: heap::*Bump = transmute(heap::DATA_END);
+    local bump: heap::*Bump = intrinsics::transmute(heap::DATA_END);
     // `from_addr` names neither the memory nor the pointee: both come from
     // the field this value is stored in.
     bump.* = Bump(
         RawPtr::from_addr(
-            transmute::<Into = u32>(heap::DATA_END) + <Bump as Sized>::SIZE,
+            intrinsics::transmute::<Into = u32>(heap::DATA_END)
+                + <Bump as Sized>::SIZE,
         ),
     );
     bump
@@ -108,12 +109,12 @@ impl<
     func grow(self: heap::*Self) {
         local cap = if (self.cap == 0) { 8 } else { self.cap * 2 };
         local items = self.alloc.allocate(Layout::array::<T>(cap));
-        memory_copy(
+        intrinsics::memory_copy(
             items,
             self.items.cast::<U = u8>().as_ref(),
             self.len * T::SIZE,
         );
-        self.items = RawPtr::from_ptr(transmute(items));
+        self.items = RawPtr::from_ptr(intrinsics::transmute(items));
         self.cap = cap;
     }
 
@@ -135,11 +136,11 @@ const UNREACHED: u32 = 0xFFFF_FFFF;
 // A route key orders by distance first: the distance in the high half, the
 // town in the low half.
 func key(km: u32, town: u32) -> u64 {
-    u64_extend_u32(km) << 32 | u64_extend_u32(town)
+    km.extend_u64() << 32 | town.extend_u64()
 }
 
 func low_half(word: u64) -> u32 {
-    transmute(i32_wrap_i64(transmute::<Into = i64>(word)))
+    word.wrap_u32()
 }
 
 // The length of the shortest route from `start` to `goal`, or `UNREACHED`.

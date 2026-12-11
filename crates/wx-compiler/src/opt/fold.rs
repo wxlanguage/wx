@@ -41,6 +41,17 @@ impl Function {
 			{
 				return self.resolve(inner);
 			}
+			(
+				UnaryOp::Clz
+				| UnaryOp::Ctz
+				| UnaryOp::Popcnt
+				| UnaryOp::SignExtend8
+				| UnaryOp::SignExtend16
+				| UnaryOp::SignExtend32,
+				NodeKind::Int(v),
+			) => {
+				return self.node(NodeKind::Int(eval_int_unary(op, ty, v)), ty);
+			}
 			(UnaryOp::Neg, NodeKind::Float(bits)) => {
 				return self.node(NodeKind::Float(bits ^ sign_bit(ty)), ty);
 			}
@@ -180,6 +191,15 @@ impl Function {
 			_ => {}
 		}
 
+		// A constant operand goes on the right, so the rules below see one
+		// order: `0 < x` is `x > 0`.
+		let (op, lhs, rhs) = match (self.kind(lhs), self.kind(rhs)) {
+			(NodeKind::Int(_) | NodeKind::Float(_), _) => {
+				(swap_compare(op), rhs, lhs)
+			}
+			_ => (op, lhs, rhs),
+		};
+
 		if is_integer(operand_ty) && lhs == rhs {
 			let result = matches!(
 				op,
@@ -193,27 +213,44 @@ impl Function {
 				.node(NodeKind::Int(i64::from(result)), ScalarType::I32);
 		}
 
-		// Simplify comparisons of known 0/1 boolean results against 0 or 1.
-		if operand_ty == ScalarType::I32
-			&& matches!(op, CompareOp::Eq | CompareOp::Ne)
+		// Integer comparisons with a constant that reduce to something
+		// cheaper. An `Eqz` node is `i32`; codegen picks `i32.eqz` or
+		// `i64.eqz` from the operand.
+		if is_integer(operand_ty)
+			&& let NodeKind::Int(constant) = self.kind(rhs)
 		{
-			let bool_const = match (self.kind(lhs), self.kind(rhs)) {
-				(_, NodeKind::Int(c @ (0 | 1))) if self.is_bool(lhs) => {
-					Some((lhs, c))
+			use CompareOp::*;
+			let x_is_bool = self.is_bool(lhs);
+			match (op, constant) {
+				// No unsigned value is below 0, and every one is at least 0.
+				(LtU, 0) | (GeU, 0) => {
+					let result = op == GeU;
+					return self.node(
+						NodeKind::Int(i64::from(result)),
+						ScalarType::I32,
+					);
 				}
-				(NodeKind::Int(c @ (0 | 1)), _) if self.is_bool(rhs) => {
-					Some((rhs, c))
+				// The only unsigned value at most 0, or below 1, is 0.
+				(Eq, 0) | (LeU, 0) | (LtU, 1) => {
+					return self.fold_unary(UnaryOp::Eqz, lhs, ScalarType::I32);
 				}
-				_ => None,
-			};
-			if let Some((b, c)) = bool_const {
-				let keep = (op == CompareOp::Ne && c == 0)
-					|| (op == CompareOp::Eq && c == 1);
-				return if keep {
-					b
-				} else {
-					self.fold_unary(UnaryOp::Eqz, b, ScalarType::I32)
-				};
+				// A boolean is nonzero exactly when it is 1.
+				(Ne, 0) | (GtU, 0) | (GeU, 1) | (Eq, 1) if x_is_bool => {
+					return lhs;
+				}
+				(Ne, 1) if x_is_bool => {
+					return self.fold_unary(UnaryOp::Eqz, lhs, ScalarType::I32);
+				}
+				// "Nonzero" in one form, `x != 0`, so later rules (a branch
+				// on it, a boolean known through it) see one shape.
+				(GtU, 0) | (GeU, 1) => {
+					let zero = self.node(NodeKind::Int(0), operand_ty);
+					return self.node(
+						NodeKind::Compare(Ne, lhs, zero),
+						ScalarType::I32,
+					);
+				}
+				_ => {}
 			}
 		}
 
@@ -506,7 +543,11 @@ impl Function {
 					return Some(self.node(NodeKind::Int(0), ty));
 				}
 			}
-			BinaryOp::Shl | BinaryOp::ShrS | BinaryOp::ShrU => {
+			BinaryOp::Shl
+			| BinaryOp::ShrS
+			| BinaryOp::ShrU
+			| BinaryOp::Rotl
+			| BinaryOp::Rotr => {
 				if let Some(b) = rhs_const
 					&& (b as u32 & shift_mask) == 0
 				{
@@ -573,6 +614,27 @@ pub(super) fn invert_compare(
 	}
 }
 
+/// `op` with its operands swapped: `a < b` is `b > a`. Exact for every
+/// comparison, floats included.
+pub(super) fn swap_compare(op: CompareOp) -> CompareOp {
+	match op {
+		CompareOp::Eq => CompareOp::Eq,
+		CompareOp::Ne => CompareOp::Ne,
+		CompareOp::LtS => CompareOp::GtS,
+		CompareOp::GtS => CompareOp::LtS,
+		CompareOp::LeS => CompareOp::GeS,
+		CompareOp::GeS => CompareOp::LeS,
+		CompareOp::LtU => CompareOp::GtU,
+		CompareOp::GtU => CompareOp::LtU,
+		CompareOp::LeU => CompareOp::GeU,
+		CompareOp::GeU => CompareOp::LeU,
+		CompareOp::Lt => CompareOp::Gt,
+		CompareOp::Gt => CompareOp::Lt,
+		CompareOp::Le => CompareOp::Ge,
+		CompareOp::Ge => CompareOp::Le,
+	}
+}
+
 fn eval_int_binary(op: BinaryOp, ty: ScalarType, a: i64, b: i64) -> i64 {
 	match ty {
 		ScalarType::I32 => {
@@ -587,6 +649,8 @@ fn eval_int_binary(op: BinaryOp, ty: ScalarType, a: i64, b: i64) -> i64 {
 				BinaryOp::Shl => a.wrapping_shl(b as u32),
 				BinaryOp::ShrS => a.wrapping_shr(b as u32),
 				BinaryOp::ShrU => (a as u32).wrapping_shr(b as u32) as i32,
+				BinaryOp::Rotl => a.rotate_left(b as u32 & 31),
+				BinaryOp::Rotr => a.rotate_right(b as u32 & 31),
 				_ => unreachable!("non-integer or trapping binary op"),
 			};
 			i64::from(result)
@@ -601,9 +665,39 @@ fn eval_int_binary(op: BinaryOp, ty: ScalarType, a: i64, b: i64) -> i64 {
 			BinaryOp::Shl => a.wrapping_shl(b as u32),
 			BinaryOp::ShrS => a.wrapping_shr(b as u32),
 			BinaryOp::ShrU => (a as u64).wrapping_shr(b as u32) as i64,
+			BinaryOp::Rotl => a.rotate_left(b as u32 & 63),
+			BinaryOp::Rotr => a.rotate_right(b as u32 & 63),
 			_ => unreachable!("non-integer or trapping binary op"),
 		},
 		_ => unreachable!("integer binary op requires integer scalar type"),
+	}
+}
+
+/// An integer unary op on a constant: bit counts as the op's type counts
+/// them, sign extension of the low bits.
+fn eval_int_unary(op: UnaryOp, ty: ScalarType, v: i64) -> i64 {
+	match ty {
+		ScalarType::I32 => {
+			let v = v as i32;
+			i64::from(match op {
+				UnaryOp::Clz => v.leading_zeros() as i32,
+				UnaryOp::Ctz => v.trailing_zeros() as i32,
+				UnaryOp::Popcnt => v.count_ones() as i32,
+				UnaryOp::SignExtend8 => i32::from(v as i8),
+				UnaryOp::SignExtend16 => i32::from(v as i16),
+				_ => unreachable!("an integer unary op of `I32`"),
+			})
+		}
+		ScalarType::I64 => match op {
+			UnaryOp::Clz => i64::from(v.leading_zeros()),
+			UnaryOp::Ctz => i64::from(v.trailing_zeros()),
+			UnaryOp::Popcnt => i64::from(v.count_ones()),
+			UnaryOp::SignExtend8 => i64::from(v as i8),
+			UnaryOp::SignExtend16 => i64::from(v as i16),
+			UnaryOp::SignExtend32 => i64::from(v as i32),
+			_ => unreachable!("an integer unary op of `I64`"),
+		},
+		_ => unreachable!("an integer unary op requires an integer type"),
 	}
 }
 
@@ -969,6 +1063,30 @@ fn eval_convert(
 			ScalarType::I64,
 			NodeKind::Float(b),
 		) => Some(NodeKind::Int(b as i64)),
+		// Rust's float-to-integer `as` is Wasm's saturating truncation:
+		// toward zero, clamped to the type's bounds, `NaN` to 0. An `I32`
+		// result is kept sign-extended.
+		(
+			op @ (ConvertOp::TruncSatS | ConvertOp::TruncSatU),
+			from,
+			to,
+			NodeKind::Float(b),
+		) => {
+			let f = match from {
+				ScalarType::F32 => f64::from(f32::from_bits(b as u32)),
+				ScalarType::F64 => f64::from_bits(b),
+				_ => unreachable!("a truncation from a float"),
+			};
+			Some(NodeKind::Int(match (op, to) {
+				(ConvertOp::TruncSatS, ScalarType::I32) => i64::from(f as i32),
+				(ConvertOp::TruncSatU, ScalarType::I32) => {
+					i64::from(f as u32 as i32)
+				}
+				(ConvertOp::TruncSatS, ScalarType::I64) => f as i64,
+				(ConvertOp::TruncSatU, ScalarType::I64) => f as u64 as i64,
+				_ => unreachable!("a truncation to an integer"),
+			}))
+		}
 		_ => None,
 	}
 }
@@ -1032,7 +1150,7 @@ mod tests {
 	use super::super::{Effect, NodeKind, RegionKind, build};
 	use crate::ast::StringInterner;
 	use crate::backend;
-	use crate::mir::{BinaryOp, CompareOp, MIR, Shape};
+	use crate::mir::{BinaryOp, CompareOp, MIR, Shape, UnaryOp};
 	use crate::opt::inline::Policy;
 	use crate::testing::DiagnosticView;
 	use crate::vfs;
@@ -1106,7 +1224,7 @@ mod tests {
 				local a: i32 = (10 + 32) * 2 - 4;
 				local b: i32 = a / 4;
 				local u: u32 = 0x8000_0000;
-				local c: i32 = (1 << 33) + transmute::<From = u32, Into = i32>(u >> 31);
+				local c: i32 = (1 << 33) + intrinsics::transmute::<From = u32, Into = i32>(u >> 31);
 				b + c
 			}
 			func rem_min_neg1() -> i32 {
@@ -1181,7 +1299,7 @@ mod tests {
 				local a: f32 = 2.5;
 				local b: f32 = 3.5;
 				(core::intrinsics::f32_nearest(a)
-					+ core::intrinsics::f32_nearest(b)).to_i32()
+					+ core::intrinsics::f32_nearest(b)).trunc_i32()
 			}
 			func trunc_u_neg_frac() -> u32 {
 				local a: f32 = -0.5;
@@ -1189,7 +1307,7 @@ mod tests {
 			}
 			func trunc_overflow() -> i32 {
 				local a: f32 = 2147483648.0;
-				a.to_i32()
+				a.trunc_i32()
 			}
 			export {
 				min_neg_zero,
@@ -1295,6 +1413,112 @@ mod tests {
 	}
 
 	#[test]
+	fn comparisons_with_a_constant_reduce_by_the_table() {
+		let source = r#"
+			func is_zero(x: i32) -> Bool { x == 0 }
+			func zero_is(x: i32) -> Bool { 0 == x }
+			func not(x: Bool) -> Bool { !x }
+			func below_zero(x: u32) -> Bool { x < 0 }
+			func at_least_zero(x: u32) -> Bool { x >= 0 }
+			func at_most_zero(x: u32) -> Bool { x <= 0 }
+			func below_one(x: u32) -> Bool { x < 1 }
+			func above_zero(x: u32) -> Bool { x > 0 }
+			func zero_below(x: u32) -> Bool { 0 < x }
+			func at_least_one(x: u32) -> Bool { x >= 1 }
+			func is_zero_64(x: i64) -> Bool { x == 0 }
+			export {
+				is_zero, zero_is, not, below_zero, at_least_zero, at_most_zero,
+				below_one, above_zero, zero_below, at_least_one, is_zero_64,
+			}
+		"#;
+		let eqz =
+			|kind: NodeKind| matches!(kind, NodeKind::Unary(UnaryOp::Eqz, _));
+		let nonzero = |kind: NodeKind| {
+			matches!(kind, NodeKind::Compare(CompareOp::Ne, _, _))
+		};
+		// Each case: the reduced node it returns, and its result on an input.
+		let cases: [(&str, &dyn Fn(NodeKind) -> bool, fn(u32) -> bool); 10] = [
+			("is_zero", &eqz, |x| x == 0),
+			("zero_is", &eqz, |x| x == 0),
+			("not", &eqz, |x| x == 0),
+			("below_zero", &|k| k == NodeKind::Int(0), |_| false),
+			("at_least_zero", &|k| k == NodeKind::Int(1), |_| true),
+			("at_most_zero", &eqz, |x| x == 0),
+			("below_one", &eqz, |x| x == 0),
+			("above_zero", &nonzero, |x| x != 0),
+			("zero_below", &nonzero, |x| x != 0),
+			("at_least_one", &nonzero, |x| x != 0),
+		];
+		let returned = |graph: &super::super::Function| {
+			let node = graph.effects.iter().find_map(|e| match *e {
+				Effect::Return { values } => {
+					Some(graph.resolve(graph.operands[values.range()][0]))
+				}
+				_ => None,
+			});
+			graph.kind(node.unwrap())
+		};
+		let (_, mut store, inst) = emit_and_instantiate(source);
+		for (name, reduced, expected) in cases {
+			let kind = returned(&graph_of(source, name));
+			assert!(reduced(kind), "`{name}` reduced to {kind:?}");
+			let f = inst.get_typed_func::<i32, i32>(&mut store, name).unwrap();
+			// `not` takes a `Bool`, so only 0 and 1 are its inputs.
+			let inputs: &[u32] = if name == "not" {
+				&[0, 1]
+			} else {
+				&[0, 1, 5, u32::MAX]
+			};
+			for &x in inputs {
+				assert_eq!(
+					f.call(&mut store, x as i32).unwrap(),
+					i32::from(expected(x)),
+					"`{name}({x})`"
+				);
+			}
+		}
+		assert!(eqz(returned(&graph_of(source, "is_zero_64"))));
+		let f = inst
+			.get_typed_func::<i64, i32>(&mut store, "is_zero_64")
+			.unwrap();
+		assert_eq!(f.call(&mut store, 0).unwrap(), 1);
+		assert_eq!(f.call(&mut store, 1 << 40).unwrap(), 0);
+	}
+
+	#[test]
+	fn a_boolean_compared_with_zero_or_one_is_itself_or_its_inverse() {
+		let source = r#"
+			func is_true(a: i32, b: i32) -> Bool { (a < b).value == 1 }
+			func above_zero(a: i32, b: i32) -> Bool { (a < b).value > 0 }
+			func is_false(a: i32, b: i32) -> Bool { (a < b).value != 1 }
+			export { is_true, above_zero, is_false }
+		"#;
+		let returned = |name: &str| {
+			let graph = graph_of(source, name);
+			let node = graph.effects.iter().find_map(|e| match *e {
+				Effect::Return { values } => {
+					Some(graph.resolve(graph.operands[values.range()][0]))
+				}
+				_ => None,
+			});
+			graph.kind(node.unwrap())
+		};
+		assert!(matches!(
+			returned("is_true"),
+			NodeKind::Compare(CompareOp::LtS, _, _)
+		));
+		assert!(matches!(
+			returned("above_zero"),
+			NodeKind::Compare(CompareOp::LtS, _, _)
+		));
+		// The inverse of `a < b` on integers is `a >= b`.
+		assert!(matches!(
+			returned("is_false"),
+			NodeKind::Compare(CompareOp::GeS, _, _)
+		));
+	}
+
+	#[test]
 	fn constant_if_and_switch_fold_dead_arms_and_drop_dead_imports() {
 		let source = r#"
 			import "host" as host {
@@ -1373,6 +1597,203 @@ mod tests {
 			.collect()
 	}
 
+	/// The bit counts, rotations, sign extensions and saturating
+	/// truncations run as Wasm runs them, and fold to the same values: each
+	/// `folded_*` export applies its operations to constants and must keep
+	/// none of it.
+	#[test]
+	fn scalar_bit_ops_and_saturating_truncations_fold_as_they_run() {
+		let source = r#"
+			func ops32(x: i32, n: i32) -> (i32, i32, i32, i32, i32, i32, i32) {
+				(x.rotl(n), x.rotr(n), x.clz(), x.ctz(), x.popcnt(),
+					x.extend8(), x.extend16())
+			}
+			func ops64(x: i64, n: i64) -> (i64, i64, i64, i64, i64, i64, i64, i64, Bool) {
+				(x.rotl(n), x.rotr(n), x.clz(), x.ctz(), x.popcnt(),
+					x.extend8(), x.extend16(), x.extend32(),
+					core::intrinsics::i64_eqz(x))
+			}
+			func unsigned(x: u32, y: u64) -> (u32, u32, u64, u64) {
+				(x.rotl(4), x.clz(), y.rotr(8), y.popcnt())
+			}
+			func sat(a: f32, b: f64) -> (i32, u32, i64, u64, i32, u32, i64, u64) {
+				(a.trunc_sat_i32(), a.trunc_sat_u32(), a.trunc_sat_i64(), a.trunc_sat_u64(),
+					b.trunc_sat_i32(), b.trunc_sat_u32(), b.trunc_sat_i64(), b.trunc_sat_u64())
+			}
+			func folded_ops32() -> (i32, i32, i32, i32, i32, i32, i32) {
+				local x: i32 = 0x1234_80F0;
+				local n: i32 = 36;
+				(x.rotl(n), x.rotr(n), x.clz(), x.ctz(), x.popcnt(),
+					x.extend8(), x.extend16())
+			}
+			func folded_ops64() -> (i64, i64, i64, i64, i64, i64, i64, i64, Bool) {
+				local x: i64 = 0x0123_4567_89AB_CDEF;
+				local n: i64 = 68;
+				(x.rotl(n), x.rotr(n), x.clz(), x.ctz(), x.popcnt(),
+					x.extend8(), x.extend16(), x.extend32(),
+					core::intrinsics::i64_eqz(x))
+			}
+			func folded_sat_nan() -> (i32, u32, i64, u64, i32, u32, i64, u64) {
+				local a = f32::from_bits(0x7FC0_0000);
+				local b = f64::from_bits(0x7FF8_0000_0000_0000);
+				(a.trunc_sat_i32(), a.trunc_sat_u32(), a.trunc_sat_i64(), a.trunc_sat_u64(),
+					b.trunc_sat_i32(), b.trunc_sat_u32(), b.trunc_sat_i64(), b.trunc_sat_u64())
+			}
+			func folded_sat_big() -> (i32, u32, i64, u64, i32, u32, i64, u64) {
+				local a: f32 = -3.0e10;
+				local b: f64 = 1.0e30;
+				(a.trunc_sat_i32(), a.trunc_sat_u32(), a.trunc_sat_i64(), a.trunc_sat_u64(),
+					b.trunc_sat_i32(), b.trunc_sat_u32(), b.trunc_sat_i64(), b.trunc_sat_u64())
+			}
+			export {
+				ops32, ops64, unsigned, sat,
+				folded_ops32, folded_ops64, folded_sat_nan, folded_sat_big,
+			}
+		"#;
+		for name in [
+			"folded_ops32",
+			"folded_ops64",
+			"folded_sat_nan",
+			"folded_sat_big",
+		] {
+			let graph = graph_of(source, name);
+			assert!(
+				!graph
+					.effects
+					.iter()
+					.any(|e| matches!(e, Effect::Call { .. })),
+				"{name} calls nothing"
+			);
+			let uses = crate::opt::Uses::collect(&graph);
+			let kept: Vec<_> = uses
+				.used_nodes()
+				.iter()
+				.map(|&node| graph.kind(node))
+				.filter(|kind| {
+					matches!(
+						kind,
+						NodeKind::Unary(..)
+							| NodeKind::Binary(..)
+							| NodeKind::Convert(..)
+					)
+				})
+				.collect();
+			assert!(kept.is_empty(), "{name} keeps {kept:?}");
+		}
+
+		type Ops32 = (i32, i32, i32, i32, i32, i32, i32);
+		type Ops64 = (i64, i64, i64, i64, i64, i64, i64, i64, i32);
+		type Sat = (i32, u32, i64, u64, i32, u32, i64, u64);
+		let ops32 = |x: i32, n: i32| -> Ops32 {
+			(
+				x.rotate_left(n as u32 & 31),
+				x.rotate_right(n as u32 & 31),
+				x.leading_zeros() as i32,
+				x.trailing_zeros() as i32,
+				x.count_ones() as i32,
+				i32::from(x as i8),
+				i32::from(x as i16),
+			)
+		};
+		let ops64 = |x: i64, n: i64| -> Ops64 {
+			(
+				x.rotate_left(n as u32 & 63),
+				x.rotate_right(n as u32 & 63),
+				i64::from(x.leading_zeros()),
+				i64::from(x.trailing_zeros()),
+				i64::from(x.count_ones()),
+				i64::from(x as i8),
+				i64::from(x as i16),
+				i64::from(x as i32),
+				i32::from(x == 0),
+			)
+		};
+		// Rust's float-to-integer `as` saturates and takes `NaN` to 0.
+		let sat = |a: f32, b: f64| -> Sat {
+			(
+				a as i32, a as u32, a as i64, a as u64, b as i32, b as u32,
+				b as i64, b as u64,
+			)
+		};
+
+		let (_, mut store, instance) = emit_and_instantiate(source);
+		let run32 = instance
+			.get_typed_func::<(i32, i32), Ops32>(&mut store, "ops32")
+			.unwrap();
+		for (x, n) in [
+			(0x1234_80F0, 36),
+			(0, 0),
+			(-1, 31),
+			(i32::MIN, -1),
+			(0x7F, 1),
+		] {
+			assert_eq!(run32.call(&mut store, (x, n)).unwrap(), ops32(x, n));
+		}
+		let run64 = instance
+			.get_typed_func::<(i64, i64), Ops64>(&mut store, "ops64")
+			.unwrap();
+		for (x, n) in [
+			(0x0123_4567_89AB_CDEF, 68),
+			(0, 0),
+			(-1, 63),
+			(i64::MIN, -1),
+			(0x8000_0000, 1),
+		] {
+			assert_eq!(run64.call(&mut store, (x, n)).unwrap(), ops64(x, n));
+		}
+		let unsigned = instance
+			.get_typed_func::<(u32, u64), (u32, u32, u64, u64)>(
+				&mut store, "unsigned",
+			)
+			.unwrap();
+		assert_eq!(
+			unsigned
+				.call(&mut store, (0xF000_0001, u64::MAX - 1))
+				.unwrap(),
+			(0x0000_001F, 0, (u64::MAX - 1).rotate_right(8), 63)
+		);
+		let run_sat = instance
+			.get_typed_func::<(f32, f64), Sat>(&mut store, "sat")
+			.unwrap();
+		for (a, b) in [
+			(f32::NAN, f64::NAN),
+			(f32::INFINITY, f64::NEG_INFINITY),
+			(-1.75, 2.5),
+			(-3.0e10, 1.0e30),
+			(3.0e9, -3.0e9),
+		] {
+			assert_eq!(run_sat.call(&mut store, (a, b)).unwrap(), sat(a, b));
+		}
+
+		let folded32 = instance
+			.get_typed_func::<(), Ops32>(&mut store, "folded_ops32")
+			.unwrap();
+		assert_eq!(
+			folded32.call(&mut store, ()).unwrap(),
+			ops32(0x1234_80F0, 36)
+		);
+		let folded64 = instance
+			.get_typed_func::<(), Ops64>(&mut store, "folded_ops64")
+			.unwrap();
+		assert_eq!(
+			folded64.call(&mut store, ()).unwrap(),
+			ops64(0x0123_4567_89AB_CDEF, 68)
+		);
+		for (name, a, b) in [
+			("folded_sat_nan", f32::NAN, f64::NAN),
+			("folded_sat_big", -3.0e10, 1.0e30),
+		] {
+			let folded = instance
+				.get_typed_func::<(), Sat>(&mut store, name)
+				.unwrap();
+			assert_eq!(
+				folded.call(&mut store, ()).unwrap(),
+				sat(a, b),
+				"{name}"
+			);
+		}
+	}
+
 	/// Lanes read from a vector built from lanes are those lanes, as the
 	/// instructions would give them back: a narrow lane keeps its low bits,
 	/// extended as the read says, however it was put in; a lane of the same
@@ -1390,18 +1811,18 @@ mod tests {
 			// `transmute` leaves a `u8` as it is: 300 is put in, 44 is in
 			// the lane.
 			func narrow(x: i32) -> (u8, i8) {
-				local byte = transmute::<From = i32, Into = u8>(x);
+				local byte = intrinsics::transmute::<From = i32, Into = u8>(x);
 				local (u, ..) = u8x16::splat(byte).extract_lanes();
-				local signed: i8x16 = transmute(u8x16::splat(byte));
+				local signed: i8x16 = intrinsics::transmute(u8x16::splat(byte));
 				local (i, ..) = signed.extract_lanes();
 				(u, i)
 			}
 			func bits(a: f32) -> (i32, u8) {
 				local (x, ..) =
-					transmute::<Into = i32x4>(f32x4::new(a, 1.0, 2.0, 3.0))
+					intrinsics::transmute::<Into = i32x4>(f32x4::new(a, 1.0, 2.0, 3.0))
 						.extract_lanes();
 				local (_, b, ..) =
-					transmute::<Into = u8x16>(u32x4::new(0x04030201, 0, 0, 0))
+					intrinsics::transmute::<Into = u8x16>(u32x4::new(0x04030201, 0, 0, 0))
 						.extract_lanes();
 				(x, b)
 			}
@@ -1484,7 +1905,7 @@ mod tests {
 		let source = r#"
 			func byte(a: u32) -> u8 {
 				local (_, b, ..) =
-					transmute::<Into = u8x16>(u32x4::new(a, 0, 0, 0)).extract_lanes();
+					intrinsics::transmute::<Into = u8x16>(u32x4::new(a, 0, 0, 0)).extract_lanes();
 				b
 			}
 			export { byte as "byte" }

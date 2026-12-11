@@ -64,7 +64,7 @@ fn new_and_lanes_round_trip_every_shape() {
 		func narrow(x: u8) -> (u8, i8) {
 			local (a, ..) =
 				u8x16::splat(x).extract_lanes();
-			local s: i8x16 = transmute(u8x16::splat(x));
+			local s: i8x16 = intrinsics::transmute(u8x16::splat(x));
 			local (b, ..) = s.extract_lanes();
 			(a, b)
 		}
@@ -221,7 +221,7 @@ fn vectors_are_loaded_and_stored_in_place() {
 		// tail one at a time.
 		func double(at: u64, len: u64) {
 			local values: wide::*[f32] = ptr::slice_from_parts_mut(
-				transmute::<From = u64, Into = wide::*f32>(at),
+				intrinsics::transmute::<From = u64, Into = wide::*f32>(at),
 				len,
 			);
 			local (vectors, tail) = values.as_vectors_mut();
@@ -335,7 +335,7 @@ fn as_vectors_splits_without_a_bounds_check() {
 		memory heap: u32;
 		func split(at: u32, len: u32) -> (u32, u32) {
 			local values = ptr::slice_from_parts(
-				transmute::<From = u32, Into = heap::&u16>(at),
+				intrinsics::transmute::<From = u32, Into = heap::&u16>(at),
 				len,
 			);
 			local (vectors, tail) = values.as_vectors();

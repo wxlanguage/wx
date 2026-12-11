@@ -44,14 +44,13 @@ impl<M: Memory> Reader<M> {
             return Read{
                 status: Status::Insufficient,
                 next: self,
-                value: ptr::slice_from_parts(self.bytes.as_ref(), 0),
+                value: self.bytes.subslice(0, 0),
             };
         }
-        local ptr = RawPtr::from_ref(self.bytes.as_ref()).add(self.at);
         Read{
             status: Status::Ok,
             next: Self{ bytes: self.bytes, at: self.at + length },
-            value: ptr::slice_from_parts(ptr.as_ref(), length),
+            value: self.bytes.subslice(self.at, length),
         }
     }
 
@@ -78,10 +77,8 @@ impl<M: Memory> Reader<M> {
         Read{
             status: Status::Ok,
             next: Self{ bytes: self.bytes, at: self.at + 2 },
-            value: transmute::<Into = u16>(
-                byte(self.bytes, self.at)
-                    | (byte(self.bytes, self.at + 1) << 8),
-            ),
+            value: (self.bytes[self.at].extend_u32()
+                | (self.bytes[self.at + 1].extend_u32() << 8)).wrap_u16(),
         }
     }
 
@@ -93,10 +90,8 @@ impl<M: Memory> Reader<M> {
         Read{
             status: Status::Ok,
             next: Self{ bytes: self.bytes, at: self.at + 2 },
-            value: transmute::<Into = u16>(
-                (byte(self.bytes, self.at) << 8)
-                    | byte(self.bytes, self.at + 1),
-            ),
+            value: ((self.bytes[self.at].extend_u32() << 8)
+                | self.bytes[self.at + 1].extend_u32()).wrap_u16(),
         }
     }
 
@@ -132,8 +127,8 @@ impl<M: Memory> Reader<M> {
         Read{
             status: Status::Ok,
             next: Self{ bytes: self.bytes, at: self.at + 8 },
-            value: u64_extend_u32(le32(self.bytes, self.at))
-                | (u64_extend_u32(le32(self.bytes, self.at + 4)) << 32),
+            value: le32(self.bytes, self.at).extend_u64()
+                | (le32(self.bytes, self.at + 4).extend_u64() << 32),
         }
     }
 
@@ -145,41 +140,31 @@ impl<M: Memory> Reader<M> {
         Read{
             status: Status::Ok,
             next: Self{ bytes: self.bytes, at: self.at + 8 },
-            value: (u64_extend_u32(be32(self.bytes, self.at)) << 32)
-                | u64_extend_u32(be32(self.bytes, self.at + 4)),
+            value: (be32(self.bytes, self.at).extend_u64() << 32)
+                | be32(self.bytes, self.at + 4).extend_u64(),
         }
     }
 }
 
 #[inline]
-func byte<M: Memory>(bytes: M::&[u8], at: M::Size) -> u32 {
-    transmute::<Into = u32>(bytes[at])
-}
-
-#[inline]
 func le32<M: Memory>(bytes: M::&[u8], at: M::Size) -> u32 {
-    byte(bytes, at)
-        | (byte(bytes, at + 1) << 8)
-        | (byte(bytes, at + 2) << 16)
-        | (byte(bytes, at + 3) << 24)
+    bytes[at].extend_u32()
+        | (bytes[at + 1].extend_u32() << 8)
+        | (bytes[at + 2].extend_u32() << 16)
+        | (bytes[at + 3].extend_u32() << 24)
 }
 
 #[inline]
 func be32<M: Memory>(bytes: M::&[u8], at: M::Size) -> u32 {
-    (byte(bytes, at) << 24)
-        | (byte(bytes, at + 1) << 16)
-        | (byte(bytes, at + 2) << 8)
-        | byte(bytes, at + 3)
+    (bytes[at].extend_u32() << 24)
+        | (bytes[at + 1].extend_u32() << 16)
+        | (bytes[at + 2].extend_u32() << 8)
+        | bytes[at + 3].extend_u32()
 }
 
 enum Endian(value: u32) {
     Little = 0,
     Big = 1,
-}
-
-#[inline]
-func low_byte(value: u64) -> u8 {
-    transmute::<Into = u8>(i32_wrap_i64(transmute::<Into = i64>(value & 255)))
 }
 
 impl<M: Memory> Writer<M> {
@@ -209,14 +194,15 @@ impl<M: Memory> Writer<M> {
         if (bytes.len() > self.remaining()) {
             return Write{ status: Status::Insufficient, next: self };
         }
-        local ptr = RawPtr::from_ref(self.bytes.as_ref()).add(self.at);
-        memory_copy{ dst: ptr.as_ptr(), src: bytes.as_ref(), len: bytes.len() };
+        self.bytes.subslice_mut(self.at, bytes.len()).copy_from(bytes);
         Write{
             status: Status::Ok,
             next: Self{ bytes: self.bytes, at: self.at + bytes.len() },
         }
     }
 
+    /// Stores the low `length` bytes of `value` in byte order `endian`, or
+    /// writes nothing.
     #[inline]
     func word(
         self: Self,
@@ -233,7 +219,7 @@ impl<M: Memory> Writer<M> {
                 Endian::Little => i,
                 Endian::Big => length - i - 1,
             };
-            self.bytes[self.at + at] = low_byte(rest);
+            self.bytes[self.at + at] = rest.wrap_u8();
             (i + 1, rest >> 8)
         }
         Write{
@@ -244,39 +230,27 @@ impl<M: Memory> Writer<M> {
 
     #[inline]
     pub func write_u8(self: Self, value: u8) -> Write<M> {
-        self.word(
-            u64_extend_u32(transmute::<Into = u32>(value)),
-            1,
-            Endian::Little,
-        )
+        self.word(value.extend_u64(), 1, Endian::Little)
     }
 
     #[inline]
     pub func write_u16_le(self: Self, value: u16) -> Write<M> {
-        self.word(
-            u64_extend_u32(transmute::<Into = u32>(value)),
-            2,
-            Endian::Little,
-        )
+        self.word(value.extend_u64(), 2, Endian::Little)
     }
 
     #[inline]
     pub func write_u16_be(self: Self, value: u16) -> Write<M> {
-        self.word(
-            u64_extend_u32(transmute::<Into = u32>(value)),
-            2,
-            Endian::Big,
-        )
+        self.word(value.extend_u64(), 2, Endian::Big)
     }
 
     #[inline]
     pub func write_u32_le(self: Self, value: u32) -> Write<M> {
-        self.word(u64_extend_u32(value), 4, Endian::Little)
+        self.word(value.extend_u64(), 4, Endian::Little)
     }
 
     #[inline]
     pub func write_u32_be(self: Self, value: u32) -> Write<M> {
-        self.word(u64_extend_u32(value), 4, Endian::Big)
+        self.word(value.extend_u64(), 4, Endian::Big)
     }
 
     #[inline]

@@ -2672,7 +2672,7 @@ mod tests {
 
 	#[test]
 	fn math_coefficients_keep_their_documented_float_bits() {
-		// Spellings and reference bits from examples/math/{k_sin,k_cos,lib}.wx.
+		// Spellings and reference bits from lib/math/{k_sin,k_cos,lib}.wx.
 		let source = r#"
 			const S1: f64 = -1.66666666666666324348e-01;
 			const S2: f64 = 8.33333333332248946124e-03;
@@ -2932,7 +2932,7 @@ mod tests {
 				match (Errno(x)) {
 					Errno::SUCCESS => 10,
 					Errno::BADF => 20,
-					Errno(code) => 100 + transmute::<From = u16, Into = u32>(code),
+					Errno(code) => 100 + intrinsics::transmute::<From = u16, Into = u32>(code),
 				}
 			}
 			export { f as "f" }
@@ -2970,7 +2970,7 @@ mod tests {
 				};
 				match (o) {
 					Ordering2::Equal => 100,
-					Ordering2(n) => transmute::<From = i8, Into = i32>(n),
+					Ordering2(n) => intrinsics::transmute::<From = i8, Into = i32>(n),
 				}
 			}
 			export {
@@ -3002,7 +3002,7 @@ mod tests {
 			r#"
 			func sign(a: u32, b: u32) -> i32 {
 				local Ordering(n) = Ordering::of(a, b);
-				transmute::<From = i8, Into = i32>(n)
+				intrinsics::transmute::<From = i8, Into = i32>(n)
 			}
 			export { sign as "sign" }
 		"#,
@@ -3023,7 +3023,7 @@ mod tests {
 			r#"
 			enum E(value: u8) { A = 0, B = 1 }
 			func f(x: u8) -> u32 {
-				match (transmute::<From = u8, Into = E>(x)) { E::A => 10, E::B => 20 }
+				match (intrinsics::transmute::<From = u8, Into = E>(x)) { E::A => 10, E::B => 20 }
 			}
 			export { f as "f" }
 		"#,
@@ -3677,9 +3677,9 @@ mod tests {
 		// an `i32`; the transmuted operand of `/ 2` and `>> 1` divides and
 		// shifts as the target type.
 		let source = r#"
-			func quotient(a: u32, b: u32) -> i32 { transmute::<From = u32, Into = i32>(a / b) }
-			func signed_half(a: u32) -> i32 { transmute::<From = u32, Into = i32>(a) / 2 }
-			func unsigned_shift(x: i32) -> u32 { transmute::<From = i32, Into = u32>(x) >> 1 }
+			func quotient(a: u32, b: u32) -> i32 { intrinsics::transmute::<From = u32, Into = i32>(a / b) }
+			func signed_half(a: u32) -> i32 { intrinsics::transmute::<From = u32, Into = i32>(a) / 2 }
+			func unsigned_shift(x: i32) -> u32 { intrinsics::transmute::<From = i32, Into = u32>(x) >> 1 }
 			export {
 				quotient as "quotient",
 				signed_half as "signed_half",
@@ -3708,10 +3708,10 @@ mod tests {
 	fn transmute_converts_between_a_scalar_and_a_one_slot_aggregate() {
 		let source = r#"
 			func round_trip(c: u32) -> u32 {
-				local ch: Char = transmute(c);
-				transmute(ch)
+				local ch: Char = intrinsics::transmute(c);
+				intrinsics::transmute(ch)
 			}
-			func codepoint() -> u32 { transmute::<From = Char, Into = u32>('a') }
+			func codepoint() -> u32 { intrinsics::transmute::<From = Char, Into = u32>('a') }
 			export { round_trip as "round_trip", codepoint as "codepoint" }
 		"#;
 		let (mut store, instance) = instantiate(source);
@@ -3733,10 +3733,10 @@ mod tests {
 			struct Meters(m: u32);
 			struct Pair(a: Meters, unit: (), b: u32);
 			func regroup(x: u32, y: u32) -> u32 {
-				local Pair{ a: Meters(a), b, .. } = transmute::<From = (u32, u32), Into = Pair>((x, y));
+				local Pair{ a: Meters(a), b, .. } = intrinsics::transmute::<From = (u32, u32), Into = Pair>((x, y));
 				a * 10 + b
 			}
-			func flatten(p: Pair) -> (u32, u32) { transmute(p) }
+			func flatten(p: Pair) -> (u32, u32) { intrinsics::transmute(p) }
 			func make() -> (u32, u32) { flatten(Pair(Meters(5), (), 6)) }
 			export { regroup as "regroup", make as "make" }
 		"#;
@@ -3896,6 +3896,168 @@ mod tests {
 	}
 
 	#[test]
+	fn wrap_keeps_the_low_bits_in_the_narrow_representation() {
+		// A wrapped value compares as the narrow type's value, so its
+		// representation is the canonical one; extending it back is free.
+		let source = r#"
+			func signed(a: i32) -> (i8, i16, Bool, i32) {
+				(a.wrap_i8(), a.wrap_i16(), a.wrap_i8() < 0, a.wrap_i8().extend_i32())
+			}
+			func unsigned(a: u32) -> (u8, u16, Bool, u32) {
+				(a.wrap_u8(), a.wrap_u16(), a.wrap_u8() == 255, a.wrap_u8().extend_u32())
+			}
+			export { signed, unsigned }
+		"#;
+		for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
+			let (mut store, instance) = instantiate_with_policy(source, policy);
+			let signed = instance
+				.get_typed_func::<i32, (i32, i32, i32, i32)>(
+					&mut store, "signed",
+				)
+				.unwrap();
+			assert_eq!(
+				signed.call(&mut store, 0x1FFFF).unwrap(),
+				(-1, -1, 1, -1)
+			);
+			assert_eq!(
+				signed.call(&mut store, 0x17F).unwrap(),
+				(127, 383, 0, 127)
+			);
+			let unsigned = instance
+				.get_typed_func::<i32, (i32, i32, i32, i32)>(
+					&mut store, "unsigned",
+				)
+				.unwrap();
+			assert_eq!(
+				unsigned.call(&mut store, 0x1FFFF).unwrap(),
+				(255, 65535, 1, 255)
+			);
+			assert_eq!(
+				unsigned.call(&mut store, 0x100).unwrap(),
+				(0, 256, 0, 0)
+			);
+		}
+	}
+
+	#[test]
+	fn wrap_and_extend_between_32_and_64_bits() {
+		let source = r#"
+			func signed(a: i64) -> (i32, i64) {
+				(a.wrap_i32(), a.wrap_i32().extend_i64())
+			}
+			func unsigned(a: u64) -> (u32, u64) {
+				(a.wrap_u32(), a.wrap_u32().extend_u64())
+			}
+			export { signed, unsigned }
+		"#;
+		let (mut store, instance) = instantiate_with_policy(source, None);
+		let signed = instance
+			.get_typed_func::<i64, (i32, i64)>(&mut store, "signed")
+			.unwrap();
+		assert_eq!(signed.call(&mut store, 0x1_FFFF_FFFF).unwrap(), (-1, -1));
+		// `u64` crosses as `i64`: zero-extending keeps the high half clear.
+		let unsigned = instance
+			.get_typed_func::<i64, (i32, i64)>(&mut store, "unsigned")
+			.unwrap();
+		assert_eq!(
+			unsigned.call(&mut store, 0x1_FFFF_FFFF).unwrap(),
+			(-1, 0xFFFF_FFFF)
+		);
+	}
+
+	#[test]
+	fn a_narrow_integer_extends_to_64_bits_by_its_signedness() {
+		let source = r#"
+			func signed(a: i8, b: i16) -> (i64, i64) { (a.extend_i64(), b.extend_i64()) }
+			func unsigned(a: u8, b: u16) -> (u64, u64) { (a.extend_u64(), b.extend_u64()) }
+			export { signed, unsigned }
+		"#;
+		let (mut store, instance) = instantiate_with_policy(source, None);
+		let signed = instance
+			.get_typed_func::<(i32, i32), (i64, i64)>(&mut store, "signed")
+			.unwrap();
+		assert_eq!(signed.call(&mut store, (-1, -2)).unwrap(), (-1, -2));
+		let unsigned = instance
+			.get_typed_func::<(i32, i32), (i64, i64)>(&mut store, "unsigned")
+			.unwrap();
+		assert_eq!(
+			unsigned.call(&mut store, (255, 65535)).unwrap(),
+			(255, 65535)
+		);
+	}
+
+	#[test]
+	fn a_64_bit_integer_wraps_to_a_narrow_one_by_its_signedness() {
+		let source = r#"
+			func signed(a: i64) -> (i8, i16, Bool) { (a.wrap_i8(), a.wrap_i16(), a.wrap_i8() < 0) }
+			func unsigned(a: u64) -> (u8, u16) { (a.wrap_u8(), a.wrap_u16()) }
+			export { signed, unsigned }
+		"#;
+		let (mut store, instance) = instantiate_with_policy(source, None);
+		let signed = instance
+			.get_typed_func::<i64, (i32, i32, i32)>(&mut store, "signed")
+			.unwrap();
+		assert_eq!(
+			signed.call(&mut store, 0x1_0000_FFFF).unwrap(),
+			(-1, -1, 1)
+		);
+		let unsigned = instance
+			.get_typed_func::<i64, (i32, i32)>(&mut store, "unsigned")
+			.unwrap();
+		assert_eq!(
+			unsigned.call(&mut store, 0x1_0000_FFFF).unwrap(),
+			(255, 65535)
+		);
+	}
+
+	#[test]
+	fn a_values_bytes_are_read_as_memory_holds_them() {
+		let source = r#"
+			#[memory_limits{ min_pages: 1 }]
+			memory heap: u32;
+			struct Pair(mut low: u16, mut high: u32);
+			func bytes(at: u32) -> u32 {
+				local pair: heap::*Pair = intrinsics::transmute::<From = u32>(16);
+				pair.low = 0x1122;
+				pair.high = 0x33445566;
+				local view: heap::&Pair = intrinsics::transmute(pair);
+				local bytes = ptr::bytes_of(view);
+				(bytes.len() << 8) | bytes[at].extend_u32()
+			}
+			func swapped(a: u16, b: u32, c: u64) -> (u16, u32, u64) {
+				(a.swap_bytes(), b.swap_bytes(), c.swap_bytes())
+			}
+			export { bytes, swapped, heap as "heap" }
+		"#;
+		each_policy(source, |store, instance, _| {
+			let bytes = instance
+				.get_typed_func::<i32, i32>(&mut *store, "bytes")
+				.unwrap();
+			// `high` first: layout places fields by descending alignment.
+			// Eight bytes, `low` padded to `high`'s alignment.
+			assert_eq!(bytes.call(&mut *store, 0).unwrap(), (8 << 8) | 0x66);
+			assert_eq!(bytes.call(&mut *store, 3).unwrap(), (8 << 8) | 0x33);
+			assert_eq!(bytes.call(&mut *store, 4).unwrap(), (8 << 8) | 0x22);
+			assert!(bytes.call(&mut *store, 8).is_err());
+			let swapped = instance
+				.get_typed_func::<(i32, i32, i64), (i32, i32, i64)>(
+					&mut *store,
+					"swapped",
+				)
+				.unwrap();
+			assert_eq!(
+				swapped
+					.call(
+						&mut *store,
+						(0x1122, 0x1122_3344, 0x1122_3344_5566_7788)
+					)
+					.unwrap(),
+				(0x2211, 0x4433_2211, 0x8877_6655_4433_2211_u64 as i64)
+			);
+		});
+	}
+
+	#[test]
 	fn unavailable_function_implementations_are_explicit_diagnostics() {
 		let source = r#"func trap() -> !; func run() -> ! { trap() } export { run as "run" }"#;
 		let message = "without an implementation";
@@ -3946,7 +4108,7 @@ mod tests {
 			func run() -> i32 {
 				env::log(1);
 				env::flush();
-				local p: env::heap::&u8 = transmute(0: u32);
+				local p: env::heap::&u8 = intrinsics::transmute(0: u32);
 				local _byte: u8 = p.*;
 				env::base.get()
 			}
@@ -3999,7 +4161,7 @@ mod tests {
 				env::foo_i32(1);
 				env::foo_i64(2);
 				again::foo_i32(3);
-				local p: env::foo_memory::&u8 = transmute(0: u32);
+				local p: env::foo_memory::&u8 = intrinsics::transmute(0: u32);
 				local _byte: u8 = p.*;
 				env::foo_global.get()
 			}
@@ -4379,7 +4541,7 @@ mod tests {
 				if (read(flag)) { read(total) } else { 0 }
 			}
 			// A narrow signed value is held sign-extended in its `i32`.
-			func widen(x: i8) -> i32 { transmute(x) }
+			func widen(x: i8) -> i32 { intrinsics::transmute(x) }
 			export { run as "run" }
 		"#;
 		let (mut store, instance) = instantiate(source);
@@ -4612,9 +4774,9 @@ mod tests {
 			#[fixed_order]
 			struct Fixed(a: u8, b: i64, c: u8);
 			func write(sorted: u32, fixed: u32) {
-				local s: heap::*Sorted = transmute(sorted);
+				local s: heap::*Sorted = intrinsics::transmute(sorted);
 				s.* = Sorted(1, 2, 3);
-				local f: heap::*Fixed = transmute(fixed);
+				local f: heap::*Fixed = intrinsics::transmute(fixed);
 				f.* = Fixed(1, 2, 3);
 			}
 			export { write as "write", heap as "heap" }
@@ -4896,7 +5058,7 @@ mod tests {
 		let source = r#"
 			#[memory_limits{ min_pages: 1 }]
 			memory heap: u32;
-			func code(c: Char) -> u32 { transmute(c) }
+			func code(c: Char) -> u32 { intrinsics::transmute(c) }
 			func valid_up_to(bytes: heap::&[u8]) -> u32 { String::valid_up_to(bytes) }
 			/// The code points of `bytes` from the end, folded as
 			/// `sum * 31 + c`, and how many there were.
@@ -5037,6 +5199,54 @@ mod tests {
 		});
 	}
 
+	/// `Hex` writes an unsigned integer of any width in lowercase
+	/// hexadecimal without leading zeros, and a signed one as its bits.
+	#[test]
+	fn hex_writes_an_integer_in_lowercase_without_leading_zeros() {
+		let source = r#"
+			use fmt::WriteStr;
+			#[memory_limits{ min_pages: 1 }]
+			memory heap: u32;
+			func write(at: u32) -> u32 {
+				local zero: u32 = 0;
+				local nine: u8 = 9;
+				local ten: u16 = 10;
+				local word: u32 = 0xDEAD_BEEF;
+				local max: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+				local high: u64 = 0x1000_0000_0000_0000;
+				local negative: i32 = -1;
+				string::Builder::new(ptr::from_flat_parts::<P = heap::*[u8]>(at, 128))
+					.write(fmt::Hex(zero))
+					.write_char(' ')
+					.write(fmt::Hex(nine))
+					.write_char(' ')
+					.write(fmt::Hex(ten))
+					.write_char(' ')
+					.write(fmt::Hex(word))
+					.write_char(' ')
+					.write(fmt::Hex(max))
+					.write_char(' ')
+					.write(fmt::Hex(high))
+					.write_char(' ')
+					.write(fmt::Hex(intrinsics::transmute::<Into = u32>(negative)))
+					.len()
+			}
+			export { write, heap as "heap" }
+		"#;
+		let expected =
+			"0 9 a deadbeef ffffffffffffffff 1000000000000000 ffffffff";
+		each_policy(source, |store, instance, memory| {
+			let write = instance
+				.get_typed_func::<u32, u32>(&mut *store, "write")
+				.unwrap();
+			let len = write.call(&mut *store, 64).unwrap();
+			assert_eq!(
+				&memory.data(&*store)[64..64 + len as usize],
+				expected.as_bytes()
+			);
+		});
+	}
+
 	/// `encode_utf8` packs a character's bytes into one value, the first
 	/// lowest, across each length's boundaries; `byte` past them traps.
 	#[test]
@@ -5053,7 +5263,7 @@ mod tests {
 				)
 			}
 			func byte(sequence: string::Utf8Char, i: u32) -> u32 {
-				if (i < sequence.len()) { transmute(sequence.byte(i)) } else { 0 }
+				if (i < sequence.len()) { intrinsics::transmute(sequence.byte(i)) } else { 0 }
 			}
 			func past_the_end() -> u8 {
 				local a: Char = 'a';
@@ -5106,7 +5316,7 @@ mod tests {
 					GREETING.char_count(),
 					count::<M = heap>(),
 					count::<M = wide>(),
-					transmute(last.unwrap()),
+					intrinsics::transmute(last.unwrap()),
 				)
 			}
 			func greeting() -> heap::&String { GREETING }
@@ -5176,7 +5386,7 @@ mod tests {
 					u64::default(),
 					f64::default(),
 					if (Bool::default()) { 1 } else { 0 },
-					transmute(Char::default()),
+					intrinsics::transmute(Char::default()),
 				)
 			}
 			export { run }
@@ -5200,7 +5410,7 @@ mod tests {
 				String::from_utf8(bytes)
 			}
 			func n(b: Bool) -> u32 { if (b) { 1 } else { 0 } }
-			func code(c: Char) -> u32 { transmute(c) }
+			func code(c: Char) -> u32 { intrinsics::transmute(c) }
 			func measures() -> (u32, u32, u32, u32, u32, u32, u32) {
 				local s = text(" héllo wörld ");
 				local emoji = text("a😀");
@@ -5290,7 +5500,7 @@ mod tests {
 				String::from_utf8(bytes)
 			}
 			use fmt::WriteStr;
-			func code(c: Char) -> u32 { transmute(c) }
+			func code(c: Char) -> u32 { intrinsics::transmute(c) }
 			func walk() -> (u32, u32, u32, u32) {
 				local first = text("hé😀!").chars();
 				local (count, sum) = loop (
@@ -5366,7 +5576,7 @@ mod tests {
 			#[memory_limits{ min_pages: 1 }]
 			memory heap: u32;
 			struct String(bytes: [u8]);
-			func as_bytes<M: Memory>(s: M::&String) -> M::&[u8] { transmute(s) }
+			func as_bytes<M: Memory>(s: M::&String) -> M::&[u8] { intrinsics::transmute(s) }
 			func run() -> (u32, u8) {
 				local data: heap::&[u8] = "hello";
 				local s = ptr::from_raw_parts::<P = heap::&String>(ptr::address(data), ptr::metadata(data));
@@ -5640,7 +5850,7 @@ mod tests {
 			func run(a: u8, b: u32) -> u32 {
 				local (c, d) = pair(a);
 				local (Wrap(e), Wrap(f)) = pair(Wrap(b));
-				transmute::<From = u8, Into = u32>(c) + transmute::<From = u8, Into = u32>(d) + e * f
+				intrinsics::transmute::<From = u8, Into = u32>(c) + intrinsics::transmute::<From = u8, Into = u32>(d) + e * f
 			}
 			export { run as "run" }
 		"#;
@@ -9739,7 +9949,7 @@ mod tests {
 			func sum() -> u32 { add::<N = 3>(4) * 100 + add::<N = 10>(0) }
 			func wide() -> i64 { neg::<N = -5>() }
 			func picked() -> i32 { pick::<F = True>(1, 2) * 10 + pick::<F = False>(1, 2) }
-			func code() -> u32 { transmute(letter::<C = 'a'>()) }
+			func code() -> u32 { intrinsics::transmute(letter::<C = 'a'>()) }
 			func named() -> i32 { narrow::<N = -1>() * 10 + narrow::<N = NEG>() }
 			export { sum, wide, picked, code, named }
 		"#;
@@ -9802,12 +10012,12 @@ mod tests {
 			}
 			func len_of<const N: u32>(p: heap::&[u8; N]) -> u32 { N }
 			func inferred() -> u32 {
-				local p: heap::&[u8; 5] = transmute::<From = u32>(16);
+				local p: heap::&[u8; 5] = intrinsics::transmute::<From = u32>(16);
 				local b = Buf(p);
 				len_of(p) * 100000 + b.count() * 1000 + b.capacity()
 			}
 			func explicit() -> u32 {
-				local p: heap::&[u8; 3] = transmute::<From = u32>(16);
+				local p: heap::&[u8; 3] = intrinsics::transmute::<From = u32>(16);
 				len_of::<N = 3>(p)
 			}
 			export { inferred, explicit, heap as "heap" }
@@ -9834,7 +10044,7 @@ mod tests {
 			memory wide: u64;
 			const TYPED: u32 = 4;
 			func typed() -> u64 {
-				local p: wide::&[u8; TYPED] = transmute::<From = u64>(16);
+				local p: wide::&[u8; TYPED] = intrinsics::transmute::<From = u64>(16);
 				p.len()
 			}
 			func typed_repeat() -> u64 {
@@ -9892,7 +10102,7 @@ mod tests {
 			#[memory_limits{ min_pages: 1 }]
 			memory heap: u32;
 			func run(address: u32, value: i32) -> i32 {
-				local p: heap::*i32 = transmute(address);
+				local p: heap::*i32 = intrinsics::transmute(address);
 				p.* = value;
 				p.*
 			}
@@ -9916,17 +10126,17 @@ mod tests {
 			memory heap: u32;
 			struct Pixel(mut flag: Bool, value: u32, tag: u8);
 			func write(address: u32) {
-				local p: heap::*Pixel = transmute(address);
+				local p: heap::*Pixel = intrinsics::transmute(address);
 				p.* = Pixel(True, 0x01020304, 7);
 			}
 			func clear(address: u32) {
-				local p: heap::*Pixel = transmute(address);
+				local p: heap::*Pixel = intrinsics::transmute(address);
 				p.flag = False;
 			}
 			func read(address: u32) -> u32 {
-				local p: heap::*Pixel = transmute(address);
+				local p: heap::*Pixel = intrinsics::transmute(address);
 				local Pixel{ value, tag, flag } = p.*;
-				if (flag) { value + transmute::<Into = u32>(tag) } else { 0 }
+				if (flag) { value + intrinsics::transmute::<Into = u32>(tag) } else { 0 }
 			}
 			export {
 				write as "write",
@@ -9974,21 +10184,21 @@ mod tests {
 			enum Signal(number: i16) { Hangup = 1, Interrupt = 258 }
 			struct Slot(tag: u8, signal: Signal);
 			func write(address: u32) {
-				local p: heap::*Slot = transmute(address);
+				local p: heap::*Slot = intrinsics::transmute(address);
 				p.* = Slot(7, Signal::Interrupt);
 			}
 			func read(address: u32) -> i32 {
-				local p: heap::*Slot = transmute(address);
-				transmute::<From = i16, Into = i32>(p.signal.number)
+				local p: heap::*Slot = intrinsics::transmute(address);
+				intrinsics::transmute::<From = i16, Into = i32>(p.signal.number)
 			}
 			func through_address(address: u32) -> i32 {
-				local p: heap::*Slot = transmute(address);
+				local p: heap::*Slot = intrinsics::transmute(address);
 				local number: heap::&i16 = p.signal.number.&;
-				transmute::<From = i16, Into = i32>(number.*)
+				intrinsics::transmute::<From = i16, Into = i32>(number.*)
 			}
 			func address(address: u32) -> u32 {
-				local p: heap::*Slot = transmute(address);
-				transmute(p.signal.number.&)
+				local p: heap::*Slot = intrinsics::transmute(address);
+				intrinsics::transmute(p.signal.number.&)
 			}
 			export {
 				write as "write",
@@ -10027,14 +10237,14 @@ mod tests {
 			memory heap: u32;
 			struct Pair(mut a: u32, b: u64);
 			func bump(address: u32, by: u32) -> u32 {
-				local p: heap::*Pair = transmute(address);
+				local p: heap::*Pair = intrinsics::transmute(address);
 				p.a += by;
 				p.a *= 2;
 				p.a
 			}
 			func offset_of_a(address: u32) -> u32 {
-				local p: heap::*Pair = transmute(address);
-				transmute::<Into = u32>(p.a.&) - address
+				local p: heap::*Pair = intrinsics::transmute(address);
+				intrinsics::transmute::<Into = u32>(p.a.&) - address
 			}
 			export {
 				bump as "bump",
@@ -10065,7 +10275,7 @@ mod tests {
 			global mut trace: u32 = 0;
 			func address(at: u32) -> heap::*u32 {
 				trace.set(trace.get() * 10 + 1);
-				transmute(at)
+				intrinsics::transmute(at)
 			}
 			func value() -> u32 {
 				trace.set(trace.get() * 10 + 2);
@@ -10106,13 +10316,13 @@ mod tests {
 			func grow() -> i32 { heap.grow(1) }
 			func pages() -> u32 { heap.size_pages() }
 			func fill_and_copy() -> u32 {
-				memory_fill(transmute::<From = u32, Into = heap::*u8>(0), 7, 4);
-				memory_copy(
-					transmute::<From = u32, Into = heap::*u8>(16),
-					transmute::<From = u32, Into = heap::&u8>(0),
+				intrinsics::memory_fill(intrinsics::transmute::<From = u32, Into = heap::*u8>(0), 7, 4);
+				intrinsics::memory_copy(
+					intrinsics::transmute::<From = u32, Into = heap::*u8>(16),
+					intrinsics::transmute::<From = u32, Into = heap::&u8>(0),
 					4: u32,
 				);
-				local p: heap::&u32 = transmute(16: u32);
+				local p: heap::&u32 = intrinsics::transmute(16: u32);
 				p.*
 			}
 			func sizes() -> u32 {
@@ -10176,10 +10386,10 @@ mod tests {
 			memory heap: u64;
 			struct Pair(a: u32, mut b: u64);
 			func run(address: u64, value: u64) -> u64 {
-				local p: heap::*Pair = transmute(address);
+				local p: heap::*Pair = intrinsics::transmute(address);
 				p.* = Pair(1, value);
 				p.b += 1;
-				p.b + transmute::<Into = u64>(p.a.&) - address
+				p.b + intrinsics::transmute::<Into = u64>(p.a.&) - address
 			}
 			export { run as "run", heap as "heap" }
 		"#;
@@ -10197,7 +10407,7 @@ mod tests {
 		let source = r#"
 			import "env" as env { memory mem: u32; }
 			func read(address: u32) -> u8 {
-				local p: env::mem::&u8 = transmute(address);
+				local p: env::mem::&u8 = intrinsics::transmute(address);
 				p.*
 			}
 			export { read as "read" }
@@ -10598,7 +10808,7 @@ mod tests {
 			global mut calls: u32 = 0;
 			func words() -> heap::*[u32; 4] {
 				calls.set(calls.get() * 10 + 1);
-				transmute(heap::DATA_END)
+				intrinsics::transmute(heap::DATA_END)
 			}
 			func at(i: u32) -> u32 {
 				calls.set(calls.get() * 10 + 2);
@@ -10611,7 +10821,7 @@ mod tests {
 			func read(i: u32) -> u32 { words()[i] }
 			func trace() -> u32 { calls.get() }
 			func slice(n: u32) -> heap::*[u32] {
-				transmute((transmute::<Into = u32>(heap::DATA_END), n))
+				intrinsics::transmute((intrinsics::transmute::<Into = u32>(heap::DATA_END), n))
 			}
 			func write_slice(n: u32, i: u32, v: u32) { slice(n)[i] = v; }
 			export {
@@ -10674,26 +10884,20 @@ mod tests {
 		});
 	}
 
-	/// `len` and `as_ref` are supplied from the receiver's type: a slice's
-	/// length and address are its two halves, an array's length is its
-	/// type's. The methods with bodies (`first`, `last`, `as_slice`,
-	/// `as_slice_mut`) are their defaults, instantiated with the slice or
-	/// array as `Self`.
+	/// `len` is supplied from the receiver's type: a slice's length is its
+	/// pointer's second half, an array's length is its type's. The methods
+	/// with bodies (`first`, `last`, `as_slice`, `as_slice_mut`) are their
+	/// defaults, instantiated with the slice or array as `Self`.
 	#[test]
 	fn slice_and_array_methods_lower() {
 		let source = r#"
 			#[memory_limits{ min_pages: 1 }]
 			memory heap: u32;
 			func slice_len(s: heap::&[u32]) -> u32 { s.len() }
-			func slice_ref(s: heap::&[u32]) -> u32 { s.as_ref().* }
 			func by_path(s: heap::&[u32]) -> u32 { <[u32] as Slice>::len(s) }
 			func array_len() -> u32 {
 				local a: heap::&[u16; 3] = [1, 2, 3];
 				a.len()
-			}
-			func array_ref() -> u16 {
-				local a: heap::&[u16; 3] = [7, 8, 9];
-				a.as_ref().*
 			}
 			func first(s: heap::&[u32]) -> u32 { s.first().* }
 			func last(s: heap::&[u32]) -> u32 { s.last().* }
@@ -10706,13 +10910,12 @@ mod tests {
 				a.as_slice().len()
 			}
 			func overwrite(address: u32, v: u8) {
-				local a: heap::*[u8; 2] = transmute(address);
+				local a: heap::*[u8; 2] = intrinsics::transmute(address);
 				a.as_slice_mut()[1] = v;
 			}
 			export {
-				slice_len as "slice_len", slice_ref as "slice_ref",
-				by_path as "by_path", array_len as "array_len",
-				array_ref as "array_ref", first as "first", last as "last",
+				slice_len as "slice_len", by_path as "by_path",
+				array_len as "array_len", first as "first", last as "last",
 				second as "second", slice_of_array_len as "slice_of_array_len",
 				overwrite as "overwrite", heap as "heap"
 			}
@@ -10736,14 +10939,12 @@ mod tests {
 			};
 			assert_eq!(slice(store, "slice_len", 3).unwrap(), 3);
 			assert_eq!(slice(store, "by_path", 3).unwrap(), 3);
-			assert_eq!(slice(store, "slice_ref", 3).unwrap(), 5);
 			assert_eq!(slice(store, "first", 3).unwrap(), 5);
 			assert_eq!(slice(store, "last", 3).unwrap(), 7);
 			assert_eq!(slice(store, "last", 2).unwrap(), 6);
 			assert!(slice(store, "first", 0).is_err());
 			assert!(slice(store, "last", 0).is_err());
 			assert_eq!(nullary(store, "array_len"), 3);
-			assert_eq!(nullary(store, "array_ref"), 7);
 			assert_eq!(nullary(store, "second"), 5);
 			assert_eq!(nullary(store, "slice_of_array_len"), 3);
 			instance
@@ -10755,7 +10956,7 @@ mod tests {
 		});
 	}
 
-	/// `as_mut`, `subslice` and `subslice_mut` compute element-strided
+	/// `RawPtr::from_slice`, `subslice` and `subslice_mut` compute element-strided
 	/// pointers, accept empty subslices at the end without indexing past it,
 	/// and trap on out-of-bounds or overflowing ranges.
 	#[test]
@@ -10764,11 +10965,11 @@ mod tests {
 			#[memory_limits{ min_pages: 1 }]
 			memory heap: u32;
 			func write_first(s: heap::*[u32], v: u32) {
-				s.as_mut().* = v;
+				ptr::RawPtr::from_slice(s).as_ptr().* = v;
 			}
 			func write_array_first(address: u32, v: u16) {
-				local a: heap::*[u16; 3] = transmute(address);
-				a.as_mut().* = v;
+				local a: heap::*[u16; 3] = intrinsics::transmute(address);
+				ptr::RawPtr::from_slice(a.as_slice_mut()).as_ptr().* = v;
 			}
 			func sub_get(s: heap::&[u32], start: u32, len: u32, idx: u32) -> u32 {
 				s.subslice(start, len)[idx]
@@ -10792,7 +10993,7 @@ mod tests {
 				sub[0] + sub[1]
 			}
 			func arr_sub_mut(address: u32, v: u16) {
-				local a: heap::*[u16; 3] = transmute(address);
+				local a: heap::*[u16; 3] = intrinsics::transmute(address);
 				a.subslice_mut(1, 2)[1] = v;
 			}
 			export {
@@ -10910,7 +11111,7 @@ mod tests {
 			#[memory_limits{ min_pages: 1 }]
 			memory other: u32;
 			func at<M: Memory>(address: M::Size, len: M::Size) -> M::*[u32] {
-				ptr::slice_from_parts_mut(transmute(address), len)
+				ptr::slice_from_parts_mut(intrinsics::transmute(address), len)
 			}
 			func fill(value: u32) { at::<M = heap>(64, 3).fill(value); }
 			func copy_across() {
@@ -10981,14 +11182,14 @@ mod tests {
 			memory wide: u64;
 			func chunks(len: u32, chunk: u32) -> (u32, u32, u32) {
 				local flat: heap::&[u16] =
-					ptr::slice_from_parts(transmute::<From = u32, Into = heap::&u16>(64), len);
+					ptr::slice_from_parts(intrinsics::transmute::<From = u32, Into = heap::&u16>(64), len);
 				local (m, rest) = flat.as_chunks(chunk);
 				(m.len(), rest.len(), m.as_flattened().len())
 			}
 			// Writes through the chunks and the rest land in the flat slice.
 			func write(chunk: u32) -> (u16, u16) {
 				local flat: heap::*[u16] =
-					ptr::slice_from_parts_mut(transmute::<From = u32, Into = heap::*u16>(64), 12);
+					ptr::slice_from_parts_mut(intrinsics::transmute::<From = u32, Into = heap::*u16>(64), 12);
 				flat.fill(0);
 				local (m, rest) = flat.as_chunks_mut(chunk);
 				m[1][2] = 100;
@@ -11003,7 +11204,7 @@ mod tests {
 			}
 			func wide_rows() -> (u64, u64, i64) {
 				local flat: wide::*[i64] =
-					ptr::slice_from_parts_mut(transmute::<From = u64, Into = wide::*i64>(64), 6);
+					ptr::slice_from_parts_mut(intrinsics::transmute::<From = u64, Into = wide::*i64>(64), 6);
 				flat.fill(3);
 				local (m, _) = flat.as_chunks_mut(3);
 				m[1][0] = 10;
@@ -11545,12 +11746,12 @@ mod tests {
 				}
 
 				pub func store(v: u32) {
-					local p: scratch::*u32 = transmute(0: u32);
+					local p: scratch::*u32 = intrinsics::transmute(0: u32);
 					p.* = v;
 				}
 
 				pub func load() -> u32 {
-					local p: scratch::&u32 = transmute(0: u32);
+					local p: scratch::&u32 = intrinsics::transmute(0: u32);
 					p.*
 				}
 				"#,
@@ -11636,8 +11837,8 @@ mod tests {
 				}
 
 				pub func data_end_matches_global() -> u32 {
-					local a: u32 = transmute(M::DATA_END);
-					local b: u32 = transmute(end_ptr.get());
+					local a: u32 = intrinsics::transmute(M::DATA_END);
+					local b: u32 = intrinsics::transmute(end_ptr.get());
 					if (a == b && a >= 2) { 1 } else { 0 }
 				}
 				"#,
@@ -11798,7 +11999,7 @@ mod tests {
 					}
 				}
 				func run() -> u32 {
-					local p: a::heap::*u32 = transmute(0: u32);
+					local p: a::heap::*u32 = intrinsics::transmute(0: u32);
 					p.* = 42;
 					read(p, a::state, a::Flag::On)
 				}
@@ -12074,7 +12275,7 @@ mod tests {
 				local Wrap::<T = i32>::Twin(e, f) = t;
 				local CodeAlias(c1) = Code::Ok;
 				local Scale::CodeTy(c2) = CodeAlias::Ok;
-				e + f + Scale::build(4) + transmute(c1 + c2)
+				e + f + Scale::build(4) + intrinsics::transmute(c1 + c2)
 			}
 
 			func run_consts() -> i32 {

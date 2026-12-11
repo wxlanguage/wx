@@ -160,8 +160,9 @@ reason for the feature: the compiler supplies the facts (`SIZE`, `ALIGN`,
 `LANES`) and core states the rules.
 
 - `transmute`: `where (const <From as Sized>::SIZE == <Into as Sized>::SIZE)`.
-- Casts that keep alignment valid, `M::&[u32]` viewed as `M::&[u8]` but not
-  back: `where (const <From as Sized>::ALIGN >= <Into as Sized>::ALIGN)`.
+- ~~Casts that keep alignment valid, `M::&[u32]` viewed as `M::&[u8]` but not
+  back: `where (const <From as Sized>::ALIGN >= <Into as Sized>::ALIGN)`.~~
+  Superseded: references do not promise alignment ([alignment.md](alignment.md)).
 - The array-length rule of `notes/constant-parameters.md` ("Lengths"):
   `where (const N: M::Size)`.
 

@@ -42,7 +42,7 @@ impl<Mem: Memory> BumpAllocator<Mem> {
         // static data the first usable address is 1, which aligns up to `align`.
         local start = if (end == 0) { 1 } else { end };
         local base = RawPtr::<Mem, T = u8>::from_addr(start).align_up(align);
-        local this: Mem::*Self = transmute(base.addr());
+        local this: Mem::*Self = intrinsics::transmute(base.addr());
         // Wasm memory is zero-initialized and a live `next` is never 0, so a
         // null `next` means "not bootstrapped yet".
         if (this.next.is_null()) {

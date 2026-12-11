@@ -66,3 +66,62 @@ may select through a sibling's bounds.
     remain before deciding.
 13. `as_chunks` in core has the same never-failing bounds check that
     `as_vectors` had (fixed in 9a911a01).
+
+## Wasm target (`notes/wasm-target.md`)
+
+14. **`target` in `wx.json`**: a release preset with per-extension
+    `"native"`/`"absent"` overrides, resolved into the set of native
+    extensions the backend reads. Settle the open points (dependent
+    extensions first).
+15. **Sign extension through legalization**: core writes `i8`/`i16`
+    arithmetic with `i32_extend8`/`i32_extend16`; codegen expands them to
+    the shift pairs unless `sign-ext` is native. Needs no target
+    to start: with none, output should not change.
+
+## Found while reworking the examples (2026-12-11)
+
+Needs that came up in `sha256`, `binary` and `postcard`, each with what was
+done meanwhile.
+
+16. **Generic traits for memory sizes** (`notes/generic-traits.md`, "Use:
+    memory sizes"): `Self: From<u32>` and `u64: From<Self>` on
+    `PointerSize` replace `sha256`'s own `SizeExt`. The lossy directions
+    stay out of core; `sha256`'s pbkdf2 truncates `out.len()` to `u32`.
+17. **Exclusive field borrows** (`.&mut`, `notes/borrow-bindings.md`):
+    passing a field of a `M::*S` exclusively, as `self.chunk.&mut`, is
+    designed but not parsed. Meanwhile a `mut` field is written in place
+    (`out.words[0] = …`), and only a function taking the field needs the
+    borrow.
+18. **Uninitialized typed allocation**: core's allocator has
+    `allocate_value` (needs a value) and `allocate_slice_uninit` (slices
+    only); nothing returns a `Mem::*T` for a sized `T` that cannot be a
+    stack value. `wasi_sha256` writes
+    `transmute(arena.allocate(Layout::of::<T = Digest>()))`, and
+    `sha256::hasher_at` exists for the same reason.
+19. **Bytes into values.** Reading integers at runtime offsets is still
+    byte by byte (`binary`, `postcard`). Settled direction: a value's bytes
+    are a view (`ptr::bytes_of`, landed: any byte is a valid `u8`); bytes
+    into a value are each type's own conversion (`u32::from_le_bytes`),
+    not a generic operation. Open: that conversion's input, a fixed-length
+    subslice (`M::&[u8; 4]`, which needs a constant length from a slice)
+    or a slice and an offset. Tried and dropped: a generic
+    `view::<T>(at) -> M::&T` gated by a `Plain` marker trait, whose impls
+    were unchecked claims about every type; `alignment.md` still holds.
+20. **A constant parameter typed by a sibling's member**
+    (`const N: M::Size`): the type now resolves (memberships are
+    published first); the constant is still "not fixed by its
+    declaration". Proposed meaning: shorthand for `const N: const_int`
+    with `where (const N: M::Size)` (`notes/constant-clauses.md`,
+    "Untyped parameters").
+21. **Optimizer idioms seen in the examples** (see "Optimizer" above):
+    - `(x >> n) | (x << (32 - n))` is not recognized as a rotate;
+      `sha256` shrank 489 bytes when it switched to `u32::rotr`.
+    - An `& 0xFF` whose operand already fits in 8 bits stays; needs value
+      ranges.
+    - A caller's own length check followed by the callee's identical one
+      (a reader checks `remaining() < 4`, then indexes) is not merged.
+22. **Monomorphization over memories repeats memory-independent work.**
+    `sha256`'s `finish<Out>` was copied once per output memory together
+    with the final compression until that part moved into a function
+    without `Out`. Worth a lint or a note in the guidance before an
+    optimization: the fix was a better split, not a compiler change.

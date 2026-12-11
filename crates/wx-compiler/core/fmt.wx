@@ -56,10 +56,9 @@ impl u64: Format {
             continue power * 10;
         };
         loop (w = w, power = start) {
-            local digit = i32_wrap_i64(transmute(self / power % 10));
-            local w = w.write_char(
-                Char::from_u32_unchecked(0x30 + transmute::<Into = u32>(digit)),
-            );
+            local digit = (self / power % 10).wrap_u32();
+            // SAFETY: `digit` is below 10, so this is an ASCII digit.
+            local w = w.write_char(Char::from_u32_unchecked(0x30 + digit));
             if (power == 1) { break w };
             continue (w, power / 10);
         }
@@ -69,21 +68,21 @@ impl u64: Format {
 impl u32: Format {
     #[inline]
     func format<W: WriteStr>(self: Self, w: W) -> W {
-        u64_extend_u32(self).format(w)
+        self.extend_u64().format(w)
     }
 }
 
 impl u16: Format {
     #[inline]
     func format<W: WriteStr>(self: Self, w: W) -> W {
-        transmute::<Into = u32>(self).format(w)
+        self.extend_u32().format(w)
     }
 }
 
 impl u8: Format {
     #[inline]
     func format<W: WriteStr>(self: Self, w: W) -> W {
-        transmute::<Into = u32>(self).format(w)
+        self.extend_u32().format(w)
     }
 }
 
@@ -101,6 +100,63 @@ impl i64: Format {
 impl i32: Format {
     #[inline]
     func format<W: WriteStr>(self: Self, w: W) -> W {
-        i64_extend_i32(self).format(w)
+        self.extend_i64().format(w)
+    }
+}
+
+/// An integer that writes itself in hexadecimal. Write one through `Hex`,
+/// which makes it a `Format` value: `w.write(fmt::Hex(address))`.
+pub trait FormatHex: StackValue {
+    func format_hex<W: WriteStr>(self: Self, w: W) -> W;
+}
+
+/// `value` as `Format` writes it in hexadecimal: lowercase, without leading
+/// zeros or a prefix (`255` is `ff`). A signed value is written as its bits
+/// after a `transmute` to the unsigned type of its width.
+pub struct Hex<T: FormatHex>(pub value: T);
+
+impl<T: FormatHex> Hex<T>: Format {
+    #[inline]
+    func format<W: WriteStr>(self: Self, w: W) -> W {
+        self.value.format_hex(w)
+    }
+}
+
+impl u64: FormatHex {
+    func format_hex<W: WriteStr>(self: Self, w: W) -> W {
+        // The shift of the highest nonzero digit, then each digit from it.
+        local start = loop (shift: u64 = 60) {
+            if (shift == 0 || self >> shift != 0) { break shift };
+            continue shift - 4;
+        };
+        loop (w = w, shift = start) {
+            local digit = (self >> shift & 0xF).wrap_u32();
+            local code = if (digit < 10) { 0x30 + digit } else { 0x57 + digit };
+            // SAFETY: `code` is an ASCII digit or a letter from `a` to `f`.
+            local w = w.write_char(Char::from_u32_unchecked(code));
+            if (shift == 0) { break w };
+            continue (w, shift - 4);
+        }
+    }
+}
+
+impl u32: FormatHex {
+    #[inline]
+    func format_hex<W: WriteStr>(self: Self, w: W) -> W {
+        self.extend_u64().format_hex(w)
+    }
+}
+
+impl u16: FormatHex {
+    #[inline]
+    func format_hex<W: WriteStr>(self: Self, w: W) -> W {
+        self.extend_u64().format_hex(w)
+    }
+}
+
+impl u8: FormatHex {
+    #[inline]
+    func format_hex<W: WriteStr>(self: Self, w: W) -> W {
+        self.extend_u64().format_hex(w)
     }
 }

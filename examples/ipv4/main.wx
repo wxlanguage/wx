@@ -20,7 +20,7 @@ func parse<M: Memory>(text: M::&[u8]) -> Parsed<M> {
             if (!byte.is_ascii_digit()) { return failure(at) };
             if (at - start == 3) { return failure(at) };
             if (at > start && text[start] == '0') { return failure(at) };
-            local digit: u32 = transmute(byte - '0');
+            local digit: u32 = intrinsics::transmute(byte - '0');
             local octet = octet * 10 + digit;
             if (octet > 255) { return failure(at) };
             (at + 1, octet)
@@ -38,13 +38,13 @@ func parse<M: Memory>(text: M::&[u8]) -> Parsed<M> {
 
 // Host-facing ABI: bytes in heap, and a flattened result tuple.
 func parse_bytes(address: u32, length: u32) -> (Bool, u32, u32) {
-    local text: heap::&[u8] = transmute(address, length);
+    local text: heap::&[u8] = intrinsics::transmute(address, length);
     local Parsed(ok, address, error_at) = parse(text);
     (ok, address, error_at)
 }
 
 func parse_bytes64(address: u64, length: u64) -> (Bool, u32, u64) {
-    local text: wide::&[u8] = transmute(address, length);
+    local text: wide::&[u8] = intrinsics::transmute(address, length);
     local Parsed(ok, address, error_at) = parse(text);
     (ok, address, error_at)
 }
@@ -60,26 +60,28 @@ func format<M: Memory>(address: u32, output: M::*[u8; 15]) -> M::&[u8] {
             count = count + 1;
         }
         if (octet >= 100) {
-            output[count] = transmute::<Into = u8>(octet / 100 + '0');
+            output[count] =
+                intrinsics::transmute::<Into = u8>(octet / 100 + '0');
             count = count + 1;
         }
         if (octet >= 10) {
-            output[count] = transmute::<Into = u8>((octet / 10) % 10 + '0');
+            output[count] =
+                intrinsics::transmute::<Into = u8>((octet / 10) % 10 + '0');
             count = count + 1;
         }
-        output[count] = transmute::<Into = u8>(octet % 10 + '0');
+        output[count] = intrinsics::transmute::<Into = u8>(octet % 10 + '0');
         (part + 1, count + 1)
     };
-    ptr::slice_from_parts(output.as_ref(), count)
+    output.subslice(0, count)
 }
 
 func format_bytes(value: u32, address: u32) -> u32 {
-    local output: heap::*[u8; 15] = transmute(address);
+    local output: heap::*[u8; 15] = intrinsics::transmute(address);
     format(value, output).len()
 }
 
 func format_bytes64(value: u32, address: u64) -> u64 {
-    local output: wide::*[u8; 15] = transmute(address);
+    local output: wide::*[u8; 15] = intrinsics::transmute(address);
     format(value, output).len()
 }
 
