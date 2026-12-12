@@ -22,9 +22,8 @@ use super::{Arguments, BodyBuilder};
 use crate::ast::{self, Ownership};
 use crate::diagnostics::{DiagnosticCode, SourceSpan, TextSpan};
 use crate::tir::body::{ExprIdx, ExprKind, Place, PlaceKind};
-use crate::tir::decls::{
-	AliasIdx, ConstIdx, DeclKind, Declared, MemberKind, TraitIdx,
-};
+use crate::tir::clauses::TraitRef;
+use crate::tir::decls::{AliasIdx, ConstIdx, DeclKind, Declared, MemberKind};
 use crate::tir::impls::ImplTarget;
 use crate::tir::members::{
 	ApplicableMember, MemberLookup, MemberMode, MemberProvider, ReceiverFit,
@@ -39,7 +38,7 @@ use crate::tir::signatures::InferPolicy;
 use crate::tir::solver::SolverError;
 use crate::tir::types::{
 	GenericFrameOwner, INLINE_GENERIC_ARGS, ImplArgs, ImplKind, Substitution,
-	Type, TypeIndex, TypeList,
+	Type, TypeIndex,
 };
 
 /// Where a selected inherent member's impl bounds are proved: recorded at
@@ -57,7 +56,7 @@ pub(super) struct MemberPath<'s> {
 	receiver: TypeIndex,
 	member: &'s ast::PathSegment,
 	/// The trait a `<T as Trait>::member` root names, the only one searched.
-	qualified: Option<(TraitIdx, TypeList)>,
+	qualified: Option<TraitRef>,
 }
 
 impl<'s> MemberPath<'s> {
@@ -211,24 +210,15 @@ impl BodyBuilder<'_, '_> {
 						span,
 					));
 				};
-				let trait_pkg =
-					self.sema.decls.package_id(qualified.loc(&self.sema.decls));
-				let trait_args = {
-					let composed = self.sema.compose_path_package_args(
-						self.scope.namespace,
-						trait_segments,
-						trait_pkg,
-					);
-					if composed.is_empty() {
-						TypeList::EMPTY
-					} else {
-						self.sema.types.push_list(&composed)
-					}
-				};
+				let qualified = self.sema.qualified_trait_ref(
+					self.scope.namespace,
+					trait_segments,
+					qualified,
+				);
 				return Ok(MemberPath {
 					receiver,
 					member,
-					qualified: Some((qualified, trait_args)),
+					qualified: Some(qualified),
 				});
 			}
 			// `<T as Trait>::Assoc::member`: the segments before the member
@@ -664,14 +654,14 @@ impl BodyBuilder<'_, '_> {
 		let lookup = match qualified {
 			// The named trait alone is searched; that the receiver implements
 			// it is checked, and reported, here.
-			Some((trait_index, trait_args)) => {
+			Some(qualified) => {
 				let found = self.sema.resolve_trait_qualified_value(
 					self.builder.strings,
 					&mut self.obligations.types,
 					self.scope.generic_frame,
 					receiver,
-					trait_index,
-					trait_args,
+					qualified.trait_index,
+					qualified.args,
 					member.ident,
 					self.scope.file_id,
 				);
@@ -857,52 +847,15 @@ impl BodyBuilder<'_, '_> {
 				}
 			}
 			ApplicableMember::AbstractTraitMember {
-				trait_index,
+				trait_ref,
 				declaration,
 			} => {
 				let trait_assoc = match declaration {
 					MemberKind::AssociatedType(alias) => Some(alias),
 					_ => None,
 				};
-				let found_args = qualified
-					.and_then(|(q_trait, q_args)| {
-						(q_trait == trait_index).then_some(q_args)
-					})
-					.or_else(|| {
-						self.sema
-							.assumption_envs
-							.chain(self.assumption_env)
-							.find_map(|env| {
-								self.sema
-									.clauses
-									.traits(env.clauses.range())
-									.find(|c| {
-										c.trait_index == trait_index
-											&& c.subject == receiver
-									})
-									.map(|c| c.trait_args)
-							})
-					});
-				let mut leading = match found_args {
-					Some(args) => {
-						ImplArgs::from_slice(self.sema.types.list(args))
-					}
-					None => {
-						let trait_pkg = self
-							.sema
-							.decls
-							.package_id(trait_index.loc(&self.sema.decls));
-						ImplArgs::from_slice(
-							self.sema.generic_frames.identity_args(
-								self.sema.package_frame(trait_pkg),
-							),
-						)
-					}
-				};
-				let leading = (!leading.is_empty()).then(|| {
-					leading.push(receiver);
-					leading
-				});
+				let leading = (!trait_ref.args.is_empty())
+					.then(|| trait_ref.member_args(&self.sema.types, receiver));
 				(declaration, leading, true, trait_assoc)
 			}
 		};

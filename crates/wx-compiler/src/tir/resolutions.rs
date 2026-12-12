@@ -30,6 +30,7 @@
 //! at all.
 
 use super::body::{BodyOwner, LocalIdx, ParamIdx, TargetIdx};
+use super::clauses::TraitRef;
 use super::decls::Declared;
 use super::decls::{
 	AliasIdx, BindingLookup, DeclKind, FieldIdx, FieldOwner, FunctionIdx,
@@ -755,10 +756,11 @@ impl Semantics {
 					)
 				})
 		};
-		let traits = self.written_supertraits(trait_index);
-		let supertraits = &traits[1..];
+		let supertraits = self.written_supertraits(trait_index);
+		let owners = std::iter::once(trait_index)
+			.chain(supertraits.iter().map(|supertrait| supertrait.trait_index));
 		let mut found: Vec<BindingName> = Vec::new();
-		for &owner in &traits {
+		for owner in owners {
 			for member in &decls.traits[usize::from(owner)].members {
 				let name = decls.member_name(member.kind);
 				if found.iter().any(|found| found.name == name) {
@@ -768,7 +770,9 @@ impl Semantics {
 					Some(member) => Some((member, None)),
 					None => {
 						let declaring = (supertraits.iter().copied()).filter(
-							|&supertrait| declared(supertrait, name).is_some(),
+							|supertrait| {
+								declared(supertrait.trait_index, name).is_some()
+							},
 						);
 						match Semantics::select_declared_member(
 							decls, declaring, name,
@@ -824,28 +828,32 @@ impl Semantics {
 		found
 	}
 
-	/// `trait_index` and every trait it inherits, nearest first: the ones
-	/// it writes itself, then theirs, breadth-first. A trait's env holds
+	/// Every trait `trait_index` inherits, nearest first: the ones it writes
+	/// itself, then theirs, breadth-first, each as its clause names it. A
+	/// trait's env holds
 	/// every supertrait; the ones it writes itself are those brought in by
 	/// their own bound.
-	fn written_supertraits(&self, trait_index: TraitIdx) -> Vec<TraitIdx> {
-		let mut traits = vec![trait_index];
+	fn written_supertraits(&self, trait_index: TraitIdx) -> Vec<TraitRef> {
+		let mut supertraits: Vec<TraitRef> = Vec::new();
+		let mut current = Some(trait_index);
 		let mut next = 0;
-		while let Some(&current) = traits.get(next) {
-			next += 1;
-			let frame = self.traits[usize::from(current)].generic_params;
+		while let Some(owner) = current {
+			let frame = self.traits[usize::from(owner)].generic_params;
 			let own_self = self.generic_frames.param_types(frame)[0];
 			let range = self.assumption_envs.requirements(frame).range();
 			for clause in self.clauses.traits(range) {
 				if clause.subject == own_self
 					&& clause.source == clause.origin
-					&& !traits.contains(&clause.trait_index)
+					&& clause.trait_index != trait_index
+					&& !supertraits.contains(&clause.trait_ref())
 				{
-					traits.push(clause.trait_index);
+					supertraits.push(clause.trait_ref());
 				}
 			}
+			current = supertraits.get(next).map(|found| found.trait_index);
+			next += 1;
 		}
-		traits
+		supertraits
 	}
 
 	/// The scope `declaration` is written in, where a path in its signature

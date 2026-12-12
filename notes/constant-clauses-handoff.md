@@ -88,19 +88,55 @@ longer E2042 at its definition. This is "option A" in
     (two package instances).
   - Parser, in `ast/tests.rs`, and formatter, in `wx-fmt`.
 
+### Working tree (uncommitted): trait references name their instance
+
+Fixes the two trait-member bugs that broke packages with parameters. A
+trait is now a `TraitRef` (`tir/clauses/mod.rs:97`): its declaration plus
+the package arguments of the instance it is read from (`[package args…]`,
+empty when its package has none). The same `TraitIdx` in two instances is
+two `TraitRef`s. In such a package every item takes the package's
+parameters as hidden leading arguments, so inside `package type M`,
+`Count` is `Count<M>` and `<C as Count>::N` is `N[M, C]`.
+
+- **`TypeList` is interned.** `push_list` finds an equal list instead of
+  storing a new copy (`tir/types.rs:1159`), so `TypeList::==` compares
+  contents wherever a list identifies a fact. `suffix` is gone;
+  `FrameTypeList::tuple_after` replaces `suffix` + `tuple`.
+- **Every trait fact carries its `TraitRef`:** assumption envs' reflexive
+  entry, `assumed_traits`, `declared_traits`, clause deduplication
+  (`trait_ref()`), and member selection (`ApplicableMember::AbstractTraitMember`).
+  `select_declared_member` treats two instances of one trait as two
+  candidates.
+- **`Semantics::packages: Vec<PackageSignature>`** (`tir/signatures.rs:176`)
+  replaces `package_frames`, keeping a package's frame and its own arguments
+  in one record. `own_trait_ref` is a plain `&self` lookup with no
+  allocation; `qualified_trait_ref` composes a written path's instance.
+  The own arguments are recorded only after constant parameters' declared
+  types are resolved (`resolve_const_kind` re-interns them): recorded
+  earlier, they would name the parameter's placeholder, while nested
+  frames copy the final one.
+- **A trait constant's reference is built from its `TraitRef`**
+  (`member_args`, `[package args…, Self]`), by path resolution, the clause
+  builder, and the assumption lookup. `<C as Count>::N` as a length no
+  longer panics and matches clauses about `C::N`.
+- **A supertrait's constant** is read with the package arguments the bound
+  gives the supertrait's package, substituted from the bound
+  (`trait_constant`, `tir/clauses/mod.rs:1188`), not with the supertrait
+  package's own parameters.
+
+Tests: `equal_lists_share_one_handle`; the length panic case
+(`a_trait_constant_as_a_length_takes_the_package_arguments`); the qualified
+member case (`a_trait_qualified_member_is_selected_in_a_package_with_parameters`);
+both clause spellings (`a_trait_constant_clause_holds_in_a_package_with_parameters`,
+which also records that a package-frame constant stays opaque and is stated
+by a clause, not proved by value); and the cross-package supertrait constant
+(`a_supertraits_constant_uses_the_package_arguments_of_the_bound`).
+
+Validated with the workspace tests, clippy, fmt, and every `examples/*` and
+`lib/*` package building.
+
 ## Known gaps and bugs
 
-- **`<C as Count>` in a package with parameters.**
-  `func h<C: Count>() -> u32 { <C as Count>::N }` is E2046 "the trait bound
-  `C: Count` is not satisfied". The written trait in a qualified path does
-  not get the package's arguments; the bound `C: Count` does. It predates
-  this work. Paths resolved as `<…>::N` build `intern_const_ref(constant,
-  &[receiver])` without the package arguments (`tir/members.rs:2271`), while
-  the clause builder now includes them, so the two disagree.
-- **A supertrait's constant from another package.** Its trait package
-  arguments in a clause fall back to the supertrait's own package
-  parameters (`trait_constant`, `tir/clauses/mod.rs:1144`). That is right
-  within one package and a best effort across packages.
 - **Hover** does not show `where` predicates on their own: bounds on
   parameters are folded into `<T: …>`, so a function's `const` clause is not
   visible in hover.
@@ -109,24 +145,32 @@ longer E2042 at its definition. This is "option A" in
   in a mismatch. The planned full path is
   `package("myrmic")::<M = heap>::Wrap<u8>` (`notes/package-instantiation.md`,
   "Tooling"), and hover should show it as a context line above the item.
-- **`cargo clippy --all-targets`** fails on two lints in code this work did
-  not touch: `opt/locations.rs:275` and `tir/lower.rs:11228`. CI's
-  `cargo clippy --workspace --no-deps` is clean.
+- **E2127 is provisional.** A `:` clause about a constant parameter is an
+  error today. Once untyped constant parameters land ("Next", 1),
+  `where (const N: u64)` on `const N: const_int` is exactly the intended
+  form, and E2127 should only reject typed parameters.
+
+Unrelated to this work: `cargo clippy --all-targets` fails on two lints,
+`opt/locations.rs:275` and `tir/lower.rs:11228`. CI's
+`cargo clippy --workspace --no-deps` is clean.
 
 ## Next
 
 In the order of `constant-clauses.md`, "Order of work", step 3 on:
 
-1. **Item-level `where (…)`** with constant clauses beyond `:`, and constant
-   clauses inside `Trait::{ … }` bindings. Also **untyped constant
-   parameters** (`const N: const_int`), with the same representability check
-   at each use.
+1. **Untyped constant parameters** (`const N: const_int`), with the same
+   representability check at each use and `where (const N: T)` as their
+   `:` clause (see E2127 above). Item-level `where (…)` already parses
+   type bounds and `:` clauses, and a `Trait::{ const N: T }` entry already
+   lowers to the same clause; what remains of step 3 is these parameters
+   and `:` clauses in a trait's own `where`.
 2. **The comparison clauses** `const L >= 0`, `const L < Self::LANES` and
    `const N == 4`, the interval and difference-constraint solver, and the
-   compiler-supplied facts (`LANES`, `SIZE`, `ALIGN`). The clause model is
-   ready: a comparison is another relation about the same constant
-   reference. The parser path is ready too: the clause starts at `const`,
-   and the subject is `parse_const_path`.
+   compiler-supplied facts (`LANES`, `SIZE`, `ALIGN`). The clause model
+   fits: a comparison is another relation about the same constant
+   reference, and every path now builds that reference the same way. The
+   parser path is ready too: the clause starts at `const`, and the subject
+   is `parse_const_path`.
 3. **`extract_lane` and `replace_lane`** on `Vector` (`notes/simd.md`), the
    first users of the comparison clauses.
 4. **Move `transmute`'s size rule and the array-length rule** into core's

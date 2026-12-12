@@ -624,8 +624,7 @@ impl BodyBuilder<'_, '_> {
 	) -> FrameType {
 		target
 			.param_types
-			.suffix(skipped)
-			.tuple(&mut self.sema.types)
+			.tuple_after(&mut self.sema.types, skipped)
 	}
 
 	/// The arguments of a call of `target`, appended to `given` after the

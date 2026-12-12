@@ -12662,4 +12662,19 @@ mod tests {
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::AssocTypeEqualityMismatch]);
 	}
+
+	/// In a package with parameters, every trait takes them as hidden
+	/// leading arguments (`Count` is `Count[M]`). A trait-qualified member
+	/// is still selected through the bound that names the same trait.
+	#[test]
+	fn a_trait_qualified_member_is_selected_in_a_package_with_parameters() {
+		let case = TestCase::new(indoc! {"
+			package type M: Sized;
+			trait Count { const N: u32; func make() -> u32; }
+			func constant<C: Count>() -> u32 { <C as Count>::N }
+			func call<C: Count>() -> u32 { <C as Count>::make() }
+			func unqualified<C: Count>() -> u32 { C::N + C::make() }
+		"});
+		case.diagnostics().assert_no_errors();
+	}
 }

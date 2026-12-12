@@ -18,7 +18,7 @@ use crate::vfs::FileId;
 use smallvec::SmallVec;
 
 use super::body::BodyOwner;
-use super::clauses::{AssumptionEnvIdx, Readiness};
+use super::clauses::{AssumptionEnvIdx, Readiness, TraitRef};
 use super::decls::{
 	AliasIdx, AstNodeRef, ConstIdx, DeclKind, Declarations, Declared, FieldIdx,
 	FieldOwner, FunctionIdx, InherentImplIdx, MemberKind, MemberOwner, NameUse,
@@ -144,9 +144,10 @@ pub(super) enum ApplicableMember {
 		kind: MemberKind,
 		args: ImplArgs,
 	},
-	/// The receiver has trait membership through a bound or assumption.
+	/// The receiver has trait membership through a bound or assumption,
+	/// which names the trait's instance.
 	AbstractTraitMember {
-		trait_index: TraitIdx,
+		trait_ref: TraitRef,
 		declaration: MemberKind,
 	},
 	/// A concrete trait impl applies, at `args`; its member may use the trait
@@ -176,8 +177,10 @@ impl ApplicableMember {
 			Self::Inherent {
 				impl_index, kind, ..
 			} => MemberProvider::Inherent { impl_index, kind },
-			Self::AbstractTraitMember { trait_index, .. }
-			| Self::TraitImplMember { trait_index, .. } => {
+			Self::AbstractTraitMember { trait_ref, .. } => {
+				MemberProvider::Trait(trait_ref.trait_index)
+			}
+			Self::TraitImplMember { trait_index, .. } => {
 				MemberProvider::Trait(trait_index)
 			}
 		}
@@ -188,10 +191,13 @@ impl ApplicableMember {
 	pub(super) fn constant_declaration(&self) -> Option<ConstantTarget> {
 		match *self {
 			Self::AbstractTraitMember {
-				trait_index,
+				trait_ref,
 				declaration: MemberKind::Constant(constant),
-			}
-			| Self::TraitImplMember {
+			} => Some(ConstantTarget {
+				trait_index: trait_ref.trait_index,
+				constant,
+			}),
+			Self::TraitImplMember {
 				trait_index,
 				declaration: MemberKind::Constant(constant),
 				..
@@ -207,10 +213,13 @@ impl ApplicableMember {
 	pub(super) fn type_declaration(&self) -> Option<TypeProjectionTarget> {
 		match *self {
 			Self::AbstractTraitMember {
-				trait_index,
+				trait_ref,
 				declaration: MemberKind::AssociatedType(assoc_type_index),
-			}
-			| Self::TraitImplMember {
+			} => Some(TypeProjectionTarget {
+				trait_index: trait_ref.trait_index,
+				assoc_type_index,
+			}),
+			Self::TraitImplMember {
 				trait_index,
 				declaration: MemberKind::AssociatedType(assoc_type_index),
 				..
@@ -711,7 +720,10 @@ impl Semantics {
 			// what it provides.
 			TraitImplLookup::Abstract | TraitImplLookup::Builtin => {
 				ApplicableMember::AbstractTraitMember {
-					trait_index: required_trait,
+					trait_ref: TraitRef {
+						trait_index: required_trait,
+						args: trait_args,
+					},
 					declaration,
 				}
 			}
@@ -871,18 +883,20 @@ impl Semantics {
 		// Only impls and the compiler's rules give a concrete receiver a
 		// trait, so no assumption in scope can add a candidate
 		// (`Solver::find_trait_impl_query`).
-		let mut traits = SmallVec::<[TraitIdx; 1]>::new();
 		let lexical_traits = self.trait_scopes.get(namespace);
-		for trait_index in self.trait_candidates(target) {
-			if lexical_traits.contains(&trait_index)
-				&& self
-					.decls
-					.declared_trait_member(trait_index, name)
-					.is_some()
-			{
-				traits.push(trait_index);
-			}
-		}
+		// A trait in scope is its own package's: instances of one package
+		// share one namespace (`notes/package-instantiation.md`).
+		let traits: SmallVec<[TraitRef; 1]> = self
+			.trait_candidates(target)
+			.filter(|&trait_index| {
+				lexical_traits.contains(&trait_index)
+					&& self
+						.decls
+						.declared_trait_member(trait_index, name)
+						.is_some()
+			})
+			.map(|trait_index| self.own_trait_ref(trait_index))
+			.collect();
 		self.resolve_trait_member_candidates(
 			strings,
 			assumption_context,
@@ -899,17 +913,17 @@ impl Semantics {
 		&mut self,
 		assumption_context: AssumptionEnvIdx,
 		name: SymbolU32,
-	) -> Result<(Vec<TraitIdx>, Readiness), MemberLookup> {
+	) -> Result<(Vec<TraitRef>, Readiness), MemberLookup> {
 		let tables = self.clause_tables();
 		let readiness = tables.assumptions_readiness(assumption_context);
 		let mut traits = Vec::new();
-		for (_, trait_index) in tables.assumed_traits(assumption_context) {
-			if self.decls.traits[usize::from(trait_index)]
+		for (_, trait_ref) in tables.assumed_traits(assumption_context) {
+			if self.decls.traits[usize::from(trait_ref.trait_index)]
 				.bindings
 				.contains_key(&name)
-				&& !traits.contains(&trait_index)
+				&& !traits.contains(&trait_ref)
 			{
-				traits.push(trait_index);
+				traits.push(trait_ref);
 			}
 		}
 		if readiness == Readiness::Overflowed {
@@ -924,11 +938,12 @@ impl Semantics {
 		assumption_context: AssumptionEnvIdx,
 		receiver: TypeIndex,
 		name: SymbolU32,
-		traits: impl IntoIterator<Item = TraitIdx>,
+		traits: impl IntoIterator<Item = TraitRef>,
 		mut readiness: Readiness,
 	) -> MemberLookup {
 		let mut candidates = Candidates::new();
-		for trait_index in traits {
+		for trait_ref in traits {
+			let trait_index = trait_ref.trait_index;
 			let Some(declaration) =
 				self.decls.declared_trait_member(trait_index, name)
 			else {
@@ -952,7 +967,7 @@ impl Semantics {
 					TraitImplLookup::Abstract | TraitImplLookup::Builtin,
 				)) => {
 					candidates.push(ApplicableMember::AbstractTraitMember {
-						trait_index,
+						trait_ref,
 						declaration,
 					});
 				}
@@ -975,23 +990,24 @@ impl Semantics {
 	/// The members named `name` among the traits `bounds` supply.
 	pub(super) fn select_declared_member(
 		decls: &Declarations,
-		traits: impl IntoIterator<Item = TraitIdx>,
+		traits: impl IntoIterator<Item = TraitRef>,
 		name: SymbolU32,
 	) -> MemberLookup {
 		let mut candidates = Candidates::new();
-		for trait_index in traits {
+		for trait_ref in traits {
 			// The same trait can be supplied by a declaration and a nested
 			// receiver constraint; that does not make its member ambiguous.
+			// Two instances of one trait are two traits.
 			if candidates.iter().any(|candidate| {
-				matches!(candidate, ApplicableMember::AbstractTraitMember { trait_index: index, .. } if *index == trait_index)
+				matches!(candidate, ApplicableMember::AbstractTraitMember { trait_ref: known, .. } if *known == trait_ref)
 			}) {
 				continue;
 			}
 			if let Some(declaration) =
-				decls.declared_trait_member(trait_index, name)
+				decls.declared_trait_member(trait_ref.trait_index, name)
 			{
 				candidates.push(ApplicableMember::AbstractTraitMember {
-					trait_index,
+					trait_ref,
 					declaration,
 				});
 			}
@@ -1091,8 +1107,12 @@ pub(super) fn report_ambiguous_type_member(
 		.with_label(SourceSpan::new(file_id, name.span).primary_label());
 	for candidate in candidates {
 		let trait_index = match candidate {
-			ApplicableMember::AbstractTraitMember { trait_index, .. }
-			| ApplicableMember::TraitImplMember { trait_index, .. } => trait_index,
+			ApplicableMember::AbstractTraitMember { trait_ref, .. } => {
+				&trait_ref.trait_index
+			}
+			ApplicableMember::TraitImplMember { trait_index, .. } => {
+				trait_index
+			}
 			ApplicableMember::Inherent { .. } => {
 				unreachable!("inherent members cannot be ambiguous")
 			}
@@ -1693,16 +1713,20 @@ impl Semantics {
 				traits.extend(self.trait_candidates(target));
 			} else {
 				let tables = self.clause_tables();
-				traits.extend(tables.declared_traits(
-					&self.types,
-					assumption_context,
-					ty,
-					self.solver.state.recursion_budget,
-				));
+				traits.extend(
+					tables
+						.declared_traits(
+							&self.types,
+							assumption_context,
+							ty,
+							self.solver.state.recursion_budget,
+						)
+						.map(|trait_ref| trait_ref.trait_index),
+				);
 				traits.extend(
 					tables
 						.assumed_traits(assumption_context)
-						.map(|(_, trait_index)| trait_index),
+						.map(|(_, trait_ref)| trait_ref.trait_index),
 				);
 			}
 		}
@@ -1992,7 +2016,10 @@ impl<'ast> SemanticsBuilder<'ast> {
 							.declared_trait_member(trait_index, name)
 							.is_some()
 					{
-						traits.push(trait_index);
+						// A trait in scope is its own package's: instances
+						// of one package share one namespace
+						// (`notes/package-instantiation.md`).
+						traits.push(sema.own_trait_ref(trait_index));
 					}
 				}
 			}
@@ -2005,13 +2032,13 @@ impl<'ast> SemanticsBuilder<'ast> {
 					Ok(traits) => traits,
 					Err(lookup) => return lookup,
 				};
-			for trait_index in scoped {
+			for trait_ref in scoped {
 				match sema.states_trait(
 					assumption_context,
 					receiver,
-					trait_index,
+					trait_ref.trait_index,
 				) {
-					Ok(Assumption::Holds) => traits.push(trait_index),
+					Ok(Assumption::Holds) => traits.push(trait_ref),
 					Ok(Assumption::Unproven) => {}
 					Ok(Assumption::Pending) => {
 						readiness = readiness.and(Readiness::Pending)
@@ -2021,13 +2048,13 @@ impl<'ast> SemanticsBuilder<'ast> {
 			}
 		}
 		let mut candidates = Candidates::new();
-		for trait_index in traits {
+		for trait_ref in traits {
 			let declaration = sema
 				.decls
-				.declared_trait_member(trait_index, name)
+				.declared_trait_member(trait_ref.trait_index, name)
 				.expect("candidate traits declare the member");
 			candidates.push(ApplicableMember::AbstractTraitMember {
-				trait_index,
+				trait_ref,
 				declaration,
 			});
 		}
@@ -2186,7 +2213,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				return TypeIndex::ERROR;
 			};
 			let ApplicableMember::AbstractTraitMember {
-				trait_index,
+				trait_ref,
 				declaration,
 			} = member
 			else {
@@ -2201,7 +2228,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				obligations,
 				scope,
 				current,
-				trait_index,
+				trait_ref,
 				segment,
 				declaration,
 				infer_policy,
@@ -2218,7 +2245,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			obligations.push(TypeObligation::TraitMembership {
 				frame: scope.generic_frame,
 				subject: current,
-				required: trait_index,
+				required: trait_ref.trait_index,
 				reference,
 			});
 			current = resolved;
@@ -2226,7 +2253,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		current
 	}
 
-	/// Lowers a selected trait member (`declaration` of `trait_index` on
+	/// Lowers a selected trait member (`declaration` of `trait_ref` on
 	/// `receiver`) according to `mode`, reporting kind mismatches and
 	/// disallowed generic arguments.
 	#[allow(clippy::too_many_arguments)]
@@ -2236,7 +2263,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		obligations: &mut Vec<TypeObligation>,
 		scope: LexicalScope,
 		receiver: TypeIndex,
-		trait_index: TraitIdx,
+		trait_ref: TraitRef,
 		segment: &ast::PathSegment,
 		declaration: MemberKind,
 		infer_policy: &mut InferPolicy<'_>,
@@ -2268,7 +2295,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 					));
 					return TypeIndex::ERROR;
 				}
-				sema.types.intern_const_ref(constant, &[receiver])
+				let args = trait_ref.member_args(&sema.types, receiver);
+				sema.types.intern_const_ref(constant, &args)
 			}
 			(MemberKind::Constant(_), MemberMode::TypeOnly) => {
 				sema.diagnostics.push(report_member_not_a_type(
@@ -2325,7 +2353,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				sema.project_assoc_type(
 					receiver,
 					TypeProjectionTarget {
-						trait_index,
+						trait_index: trait_ref.trait_index,
 						assoc_type_index,
 					},
 				)
@@ -2336,16 +2364,18 @@ impl<'ast> SemanticsBuilder<'ast> {
 				MemberKind::Function(function) | MemberKind::Method(function),
 				_,
 			) => {
-				let mut type_args = self.member_function_type_args(
+				let mut type_args =
+					trait_ref.member_args(&sema.types, receiver);
+				let own = self.member_function_type_args(
 					sema,
 					obligations,
 					scope,
 					function,
-					&[receiver],
+					&type_args,
 					segment,
 					infer_policy,
 				);
-				type_args.insert(0, receiver);
+				type_args.extend(own);
 				sema.types.intern_function(function, &type_args)
 			}
 		}
@@ -3064,5 +3094,19 @@ mod tests {
 		assert_eq!(names(&mut case, "W::wrap"), ["wrap"]);
 		// An enum is `PartialEq` by the compiler's rule.
 		assert_eq!(names(&mut case, "Kind::of"), ["of", "eq", "ne"]);
+	}
+
+	/// A trait constant as a length is read with the package's arguments
+	/// ahead of its `Self`, as everywhere else: `<C as Count>::N` is
+	/// `N[M, C]`, however it is written.
+	#[test]
+	fn a_trait_constant_as_a_length_takes_the_package_arguments() {
+		Case::new(indoc! {"
+			package type M: Sized;
+			memory heap: u32;
+			trait Count { const N: u32; }
+			func unqualified<C: Count>(p: heap::&[u8; C::N]) {}
+			func qualified<C: Count>(p: heap::&[u8; <C as Count>::N]) {}
+		"});
 	}
 }

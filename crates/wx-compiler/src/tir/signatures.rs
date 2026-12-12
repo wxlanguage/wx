@@ -41,9 +41,9 @@ use super::clauses::{
 	AssumptionEnvArena, AssumptionEnvIdx, BindingRequirement, Clause,
 	ClauseArena, ConstantClause, PartitionedClauses, PublishedRuns,
 	RepresentableClause, RepresentableSource, SourceBinding, SourceClause,
-	SourceClauseArena, SourceClauseId, TraitClause, is_abstract_constant,
-	report_duplicate_assoc_type_binding, report_not_a_binding_member,
-	report_not_a_trait_bound,
+	SourceClauseArena, SourceClauseId, TraitClause, TraitRef,
+	is_abstract_constant, report_duplicate_assoc_type_binding,
+	report_not_a_binding_member, report_not_a_trait_bound,
 };
 use super::decls::{
 	AliasIdx, AstEntry, AstNodeRef, ConstIdx, DeclKind, Declarations, Declared,
@@ -172,6 +172,24 @@ impl AliasSignature {
 /// queries, same as an impl's; identity already lives in `decls.rs`.
 pub struct TraitSignature {
 	pub generic_params: GenericFrameIdx,
+}
+
+/// A package's parameters, as its items read them.
+#[derive(Clone, Copy)]
+pub struct PackageSignature {
+	/// Its parameter frame (`GenericFrameOwner::Package`), or
+	/// `GenericFrameIdx::ROOT` when it declares none.
+	pub generic_params: GenericFrameIdx,
+	/// That frame's own parameters as arguments: the leading arguments of
+	/// every item it declares, read inside it. `EMPTY` when it declares none.
+	pub own_args: TypeList,
+}
+
+impl PackageSignature {
+	const UNPARAMETERIZED: Self = Self {
+		generic_params: GenericFrameIdx::ROOT,
+		own_args: TypeList::EMPTY,
+	};
 }
 
 /// A resolved `func name<...>(params) -> Result { ... }` — covers an
@@ -325,7 +343,25 @@ impl Semantics {
 	/// `GenericFrameIdx::ROOT` when `package` declares no parameters.
 	#[inline]
 	pub fn package_frame(&self, package: PackageId) -> GenericFrameIdx {
-		self.package_frames[package.as_usize()]
+		self.packages[package.as_usize()].generic_params
+	}
+
+	/// `package`'s own parameters as its items' leading arguments, read
+	/// inside it; empty when it declares none.
+	#[inline]
+	pub(super) fn package_args(&self, package: PackageId) -> TypeList {
+		self.packages[package.as_usize()].own_args
+	}
+
+	/// `trait_index` read in its own package, with that package's own
+	/// parameters: the trait as its declaration and that package's bodies
+	/// name it.
+	pub(super) fn own_trait_ref(&self, trait_index: TraitIdx) -> TraitRef {
+		let package = self.decls.package_id(trait_index.loc(&self.decls));
+		TraitRef {
+			trait_index,
+			args: self.package_args(package),
+		}
 	}
 
 	/// Composes the package arguments for an item in `target_pkg` reached
@@ -382,6 +418,23 @@ impl Semantics {
 
 	/// Convenience wrapper around [`collect_package_instances`] +
 	/// [`Self::compose_package_args`] for a written path.
+	/// The trait `segments` name in a qualified path's `<T as Trait>`, as
+	/// that path reaches it: with the package arguments of the instance it
+	/// goes through.
+	pub(super) fn qualified_trait_ref(
+		&mut self,
+		accessor: Scope,
+		segments: &[ast::PathSegment],
+		trait_index: TraitIdx,
+	) -> TraitRef {
+		let package = self.decls.package_id(trait_index.loc(&self.decls));
+		let args = self.compose_path_package_args(accessor, segments, package);
+		TraitRef {
+			trait_index,
+			args: self.types.push_list(&args),
+		}
+	}
+
 	pub(super) fn compose_path_package_args(
 		&mut self,
 		accessor: Scope,
@@ -727,9 +780,8 @@ pub struct Semantics {
 	pub(super) global_values: Vec<Option<super::eval::ConstValue>>,
 	pub inherent_impls: Vec<Option<InherentImplSignature>>,
 	pub trait_impls: Vec<Option<TraitImplSignature>>,
-	/// Each package's parameter frame (`GenericFrameOwner::Package`), indexed
-	/// by `PackageId`, or `GenericFrameIdx::ROOT` when unparameterized.
-	pub package_frames: Vec<GenericFrameIdx>,
+	/// Each package's parameters, indexed by `PackageId`.
+	pub packages: Vec<PackageSignature>,
 	/// Resolved default for each `PackageParamIdx` (`None` when the parameter
 	/// has no default, or `Some(TypeIndex)` resolved in the parameter's own
 	/// package frame).
@@ -979,10 +1031,10 @@ impl Semantics {
 			global_values: decls.globals.iter().map(|_| None).collect(),
 			inherent_impls: decls.inherent_impls.iter().map(|_| None).collect(),
 			trait_impls: decls.trait_impls.iter().map(|_| None).collect(),
-			package_frames: decls
+			packages: decls
 				.package_param_lists
 				.iter()
-				.map(|_| GenericFrameIdx::ROOT)
+				.map(|_| PackageSignature::UNPARAMETERIZED)
 				.collect(),
 			package_param_defaults: decls
 				.package_params
@@ -2018,7 +2070,13 @@ impl<'ast> SemanticsBuilder<'ast> {
 				env.unwrap_or(AssumptionEnvIdx::ROOT),
 				any_bounded,
 			);
-			sema.package_frames[pkg_idx] = frame;
+			// `own_args` is filled once every constant parameter's declared
+			// type is resolved (after step 2): until then its identity is not
+			// final.
+			sema.packages[pkg_idx] = PackageSignature {
+				generic_params: frame,
+				own_args: TypeList::EMPTY,
+			};
 			pkg_envs[pkg_idx] = env;
 		}
 
@@ -2030,7 +2088,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		let mut pkg_obligations: Vec<Vec<TypeObligation>> =
 			(0..pkg_count).map(|_| Vec::new()).collect();
 		for pkg_idx in 0..pkg_count {
-			let frame = sema.package_frames[pkg_idx];
+			let frame = sema.packages[pkg_idx].generic_params;
 			if frame == GenericFrameIdx::ROOT {
 				continue;
 			}
@@ -2104,10 +2162,26 @@ impl<'ast> SemanticsBuilder<'ast> {
 			}
 		}
 
+		// A constant parameter's own type is re-interned once resolved
+		// (`resolve_const_kind`), so record each package's own arguments only
+		// now, when every parameter's identity is final. Recorded earlier,
+		// they would name a constant parameter by the placeholder it had
+		// before its declared type was known, while nested frames copy the
+		// final one.
+		for pkg_idx in 0..pkg_count {
+			let frame = sema.packages[pkg_idx].generic_params;
+			if frame == GenericFrameIdx::ROOT {
+				continue;
+			}
+			sema.packages[pkg_idx].own_args = sema
+				.types
+				.push_list(sema.generic_frames.identity_args(frame));
+		}
+
 		// 3. Resolve equality RHSs (`::{ Assoc == ... }`) in each parameter's
 		// own module scope and publish the frame's final clauses.
 		for pkg_idx in 0..pkg_count {
-			let frame = sema.package_frames[pkg_idx];
+			let frame = sema.packages[pkg_idx].generic_params;
 			if frame == GenericFrameIdx::ROOT {
 				continue;
 			}
@@ -4179,9 +4253,10 @@ impl<'ast> SemanticsBuilder<'ast> {
 				);
 				let self_type = sema.generic_frames.param_types(self_frame)[0];
 				let parent_env = sema.assumption_envs.written(pkg_frame);
+				let own = sema.own_trait_ref(trait_index);
 				let env = sema
 					.assumption_envs
-					.push_pending(parent_env, Some((self_type, trait_index)));
+					.push_pending(parent_env, Some((self_type, own)));
 				sema.assumption_envs.bind_frame(self_frame, env, true);
 
 				// The Self identity is available while its facts are collected;
@@ -5271,9 +5346,10 @@ impl<'ast> SemanticsBuilder<'ast> {
 					}],
 				);
 				let self_type = sema.generic_frames.param_types(self_frame)[0];
+				let own = sema.own_trait_ref(trait_index);
 				let env = sema.assumption_envs.push_pending(
 					sema.assumption_envs.written(pkg_frame),
-					Some((self_type, trait_index)),
+					Some((self_type, own)),
 				);
 				sema.assumption_envs.bind_frame(self_frame, env, true);
 
@@ -6120,15 +6196,21 @@ impl<'ast> SemanticsBuilder<'ast> {
 		if base_ty == TypeIndex::ERROR {
 			return TypeIndex::ERROR;
 		}
+		let trait_path = ast.list(root.trait_path);
 		let Some(required_trait) = sema.resolve_trait_bound_path(
 			self.strings,
 			self.asts,
 			scope.file_id,
 			scope.namespace,
-			ast.list(root.trait_path),
+			trait_path,
 		) else {
 			return TypeIndex::ERROR;
 		};
+		let trait_ref = sema.qualified_trait_ref(
+			scope.namespace,
+			trait_path,
+			required_trait,
+		);
 
 		let first = &segments[0];
 		let Ok(declaration) = sema.resolve_trait_qualified_type_member(
@@ -6152,7 +6234,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			obligations,
 			scope,
 			base_ty,
-			required_trait,
+			trait_ref,
 			first,
 			declaration,
 			infer_policy,
@@ -7514,7 +7596,10 @@ impl<'ast> SemanticsBuilder<'ast> {
 			};
 			let member = match self.binding_target(
 				sema,
-				trait_index,
+				TraitRef {
+					trait_index,
+					args: trait_args,
+				},
 				binding.name.inner,
 				span,
 			) {
@@ -7782,17 +7867,18 @@ impl<'ast> SemanticsBuilder<'ast> {
 	}
 
 	/// The associated type a binding named `name` in a bound of
-	/// `trait_index` constrains: the trait's own, or else the one its
+	/// `trait_ref` constrains: the trait's own, or else the one its
 	/// supertraits declare, as `T::Name` selects it (a trait reached twice is
 	/// one candidate). Only an associated type is a binding's target, so a
 	/// function of the same name is passed over.
 	fn binding_target(
 		&mut self,
 		sema: &mut Semantics,
-		trait_index: TraitIdx,
+		trait_ref: TraitRef,
 		name: SymbolU32,
 		reference: SourceSpan,
 	) -> MemberLookup {
+		let trait_index = trait_ref.trait_index;
 		let declared = |decls: &Declarations, trait_index| {
 			decls
 				.declared_trait_member(trait_index, name)
@@ -7806,7 +7892,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		if let Some(declaration) = declared(&sema.decls, trait_index) {
 			return MemberLookup::Found(
 				ApplicableMember::AbstractTraitMember {
-					trait_index,
+					trait_ref,
 					declaration,
 				},
 			);
@@ -7826,8 +7912,10 @@ impl<'ast> SemanticsBuilder<'ast> {
 			.clauses
 			.traits(range)
 			.filter(|clause| clause.subject == own_self)
-			.map(|clause| clause.trait_index)
-			.filter(|&supertrait| declared(&sema.decls, supertrait).is_some());
+			.map(|clause| clause.trait_ref())
+			.filter(|supertrait| {
+				declared(&sema.decls, supertrait.trait_index).is_some()
+			});
 		Semantics::select_declared_member(&sema.decls, supertraits, name)
 	}
 }
@@ -9135,7 +9223,12 @@ pub(super) mod tests {
 			let env = signatures.assumption_envs.written(frame);
 			(
 				tables.assumptions_readiness(env),
-				tables.assumed_traits(env).collect(),
+				tables
+					.assumed_traits(env)
+					.map(|(subject, trait_ref)| {
+						(subject, trait_ref.trait_index)
+					})
+					.collect(),
 			)
 		}
 
@@ -9549,7 +9642,10 @@ pub(super) mod tests {
 						128,
 					);
 					assert_eq!(traits.readiness, Readiness::Pending);
-					assert_eq!(traits.collect::<Vec<_>>(), [TraitIdx::new(0)]);
+					assert_eq!(
+						traits.map(|t| t.trait_index).collect::<Vec<_>>(),
+						[TraitIdx::new(0)]
+					);
 					assert_eq!(
 						tables
 							.declared_traits(
@@ -9587,7 +9683,10 @@ pub(super) mod tests {
 					128,
 				);
 				assert_eq!(traits.readiness, Readiness::Ready);
-				assert_eq!(traits.collect::<Vec<_>>(), [TraitIdx::new(0)]);
+				assert_eq!(
+					traits.map(|t| t.trait_index).collect::<Vec<_>>(),
+					[TraitIdx::new(0)]
+				);
 			}
 			assert_eq!(
 				tables
@@ -19568,7 +19667,10 @@ pub(super) mod tests {
 				tables.assumptions_readiness(assumption_context),
 				Readiness::Ready
 			);
-			tables.assumed_traits(assumption_context).collect()
+			tables
+				.assumed_traits(assumption_context)
+				.map(|(subject, trait_ref)| (subject, trait_ref.trait_index))
+				.collect()
 		}
 
 		#[test]

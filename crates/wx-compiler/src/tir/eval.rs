@@ -4279,4 +4279,34 @@ mod tests {
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::Unsupported]);
 	}
+
+	/// In a package with parameters, a clause about a trait constant is
+	/// found under either spelling, as a value and as a length. A constant
+	/// declared in such a package's frame stays opaque (its arguments still
+	/// name the package parameter), so a use states the clause rather than
+	/// proving it by a value.
+	#[test]
+	fn a_trait_constant_clause_holds_in_a_package_with_parameters() {
+		let case = TestCase::new(indoc! {r#"
+				package type M: Sized;
+				memory heap: u32;
+				trait Count { const N: const_int; }
+				func value<C: Count>() -> u8 where (const <C as Count>::N: u8) {
+					C::N
+				}
+				func qualified<C: Count>() -> u8 where (const <C as Count>::N: u8) {
+					<C as Count>::N
+				}
+				func length<C: Count>(p: heap::&[u8; C::N])
+					where (const <C as Count>::N: u32) {}
+				func bound<C: Count::{ const N: u8 }>() -> u8 { <C as Count>::N }
+				struct Big();
+				impl Big: Count { const N: const_int = 300; }
+				func call() -> u8 { value::<C = Big>() }
+			"#});
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::UnrepresentableConstant]);
+		case.diagnostics()
+			.assert_error_labeled("its value is not known here");
+	}
 }

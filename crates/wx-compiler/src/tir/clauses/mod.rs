@@ -94,6 +94,30 @@ pub(super) struct BindingRef {
 	pub(super) index: u32,
 }
 
+/// A trait as a use names it: its declaration, with the package arguments
+/// of the instance it is read from (empty when its package has none). Two
+/// instances of one package declare one `TraitIdx`; they are two `TraitRef`s.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(any(debug_assertions, test), derive(Debug))]
+pub(super) struct TraitRef {
+	pub(super) trait_index: TraitIdx,
+	pub(super) args: TypeList,
+}
+
+impl TraitRef {
+	/// The arguments a member of this trait is read with on `receiver`: the
+	/// trait frame's chain, `[package args…, Self]`.
+	pub(super) fn member_args(
+		self,
+		types: &TypeInterner,
+		receiver: TypeIndex,
+	) -> ImplArgs {
+		let mut args = ImplArgs::from_slice(types.list(self.args));
+		args.push(receiver);
+		args
+	}
+}
+
 /// One source clause: a trait as written about a subject, names resolved,
 /// with its bindings and its source location.
 #[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
@@ -103,6 +127,15 @@ pub(super) struct SourceClause {
 	pub(super) trait_args: TypeList,
 	pub(super) span: SourceSpan,
 	pub(super) bindings: Box<[SourceBinding]>,
+}
+
+impl SourceClause {
+	pub(super) fn trait_ref(&self) -> TraitRef {
+		TraitRef {
+			trait_index: self.trait_index,
+			args: self.trait_args,
+		}
+	}
 }
 
 /// One source binding, an entry of a source clause's binding block: `Assoc =
@@ -138,6 +171,15 @@ pub(super) struct TraitClause {
 	pub(super) trait_args: TypeList,
 	pub(super) source: SourceClauseId,
 	pub(super) origin: SourceClauseId,
+}
+
+impl TraitClause {
+	pub(super) fn trait_ref(&self) -> TraitRef {
+		TraitRef {
+			trait_index: self.trait_index,
+			args: self.trait_args,
+		}
+	}
 }
 
 /// The clause that the value of `constant`, a constant's reference
@@ -597,8 +639,9 @@ fn count(len: usize) -> u32 {
 pub(super) struct AssumptionEnv {
 	pub(super) parent: Option<AssumptionEnvIdx>,
 	pub(super) clauses: PublishedClauses,
-	/// A trait's own `Self: Trait`, which no clause states.
-	pub(super) reflexive: Option<(TypeIndex, TraitIdx)>,
+	/// A trait's own `Self: Trait`, which no clause states, the trait read
+	/// with its package's own parameters.
+	pub(super) reflexive: Option<(TypeIndex, TraitRef)>,
 }
 
 /// What a frame's item states (rustc's `predicates_of` and `param_env`,
@@ -664,7 +707,7 @@ impl AssumptionEnvArena {
 	fn push(
 		&mut self,
 		parent: AssumptionEnvIdx,
-		reflexive: Option<(TypeIndex, TraitIdx)>,
+		reflexive: Option<(TypeIndex, TraitRef)>,
 		clauses: PublishedClauses,
 	) -> AssumptionEnvIdx {
 		let env = AssumptionEnvIdx::new(
@@ -684,7 +727,7 @@ impl AssumptionEnvArena {
 	pub(super) fn push_pending(
 		&mut self,
 		parent: AssumptionEnvIdx,
-		reflexive: Option<(TypeIndex, TraitIdx)>,
+		reflexive: Option<(TypeIndex, TraitRef)>,
 	) -> AssumptionEnvIdx {
 		self.push(parent, reflexive, PublishedClauses::PENDING)
 	}
@@ -693,7 +736,7 @@ impl AssumptionEnvArena {
 	pub(super) fn push_final(
 		&mut self,
 		parent: AssumptionEnvIdx,
-		reflexive: Option<(TypeIndex, TraitIdx)>,
+		reflexive: Option<(TypeIndex, TraitRef)>,
 		clauses: ClauseRange,
 	) -> AssumptionEnvIdx {
 		self.push(parent, reflexive, PublishedClauses::Final(clauses))
@@ -1139,27 +1182,45 @@ impl ValueClauseBuilder<'_> {
 	}
 
 	/// The reference `<subject as Trait>::NAME` to `target`, a constant of
-	/// `bound`'s trait or of one of its supertraits, read with the package
-	/// arguments `bound` gives its trait when the two share a package.
+	/// `bound`'s trait or of one of its supertraits. A supertrait is read as
+	/// the bound's trait names it, with the bound's arguments substituted, as
+	/// `inherit_trait_clauses` reads its clause.
 	fn trait_constant(
 		&mut self,
 		bound: &SourceClause,
 		target: ConstantTarget,
 		subject: TypeIndex,
 	) -> TypeIndex {
-		let frame = self.traits[usize::from(target.trait_index)].generic_params;
-		let bound_frame =
-			self.traits[usize::from(bound.trait_index)].generic_params;
-		let args = if self.generic_frames.package_frame(frame)
-			== self.generic_frames.package_frame(bound_frame)
-		{
-			let mut args =
-				ImplArgs::from_slice(self.types.list(bound.trait_args));
-			args.push(subject);
-			args
+		let trait_ref = if target.trait_index == bound.trait_index {
+			bound.trait_ref()
 		} else {
-			self.generic_frames.trait_args(frame, subject)
+			let frame =
+				self.traits[usize::from(bound.trait_index)].generic_params;
+			let own_self = self.generic_frames.param_types(frame)[0];
+			let range = self.assumption_envs.assumed(frame).range();
+			let written = self
+				.clauses
+				.traits(range)
+				.find(|clause| {
+					clause.subject == own_self
+						&& clause.trait_index == target.trait_index
+				})
+				.expect(
+					"a binding's target is its bound's trait's or a supertrait's",
+				)
+				.trait_args;
+			let bound_args = bound.trait_ref().member_args(self.types, subject);
+			let substitution = Substitution {
+				frames: self.generic_frames,
+				frame,
+				args: &bound_args,
+			};
+			TraitRef {
+				trait_index: target.trait_index,
+				args: self.types.substitute_type_list(written, substitution),
+			}
 		};
+		let args = trait_ref.member_args(self.types, subject);
 		self.types.intern_const_ref(target.constant, &args)
 	}
 
@@ -1186,7 +1247,7 @@ impl ValueClauseBuilder<'_> {
 			return;
 		};
 		let inherited_since = self.equalities.len();
-		let args = self.generic_frames.trait_args(frame, subject);
+		let args = bound.trait_ref().member_args(self.types, subject);
 		let substitution = Substitution {
 			frames: self.generic_frames,
 			frame,
@@ -1234,13 +1295,13 @@ impl PartitionedClauses<TraitClause> {
 	pub(super) fn push_written(&mut self, clause: TraitClause) {
 		if self.written.iter().any(|existing| {
 			existing.subject == clause.subject
-				&& existing.trait_index == clause.trait_index
+				&& existing.trait_ref() == clause.trait_ref()
 		}) {
 			return;
 		}
 		self.inherited.retain(|existing| {
 			!(existing.subject == clause.subject
-				&& existing.trait_index == clause.trait_index)
+				&& existing.trait_ref() == clause.trait_ref())
 		});
 		self.written.push(clause);
 	}
@@ -1250,7 +1311,7 @@ impl PartitionedClauses<TraitClause> {
 	pub(super) fn push_inherited(&mut self, clause: TraitClause) {
 		if self.written.iter().chain(&self.inherited).any(|existing| {
 			existing.subject == clause.subject
-				&& existing.trait_index == clause.trait_index
+				&& existing.trait_ref() == clause.trait_ref()
 		}) {
 			return;
 		}
@@ -1335,7 +1396,7 @@ impl<'a> ClauseTables<'a> {
 	pub(super) fn assumed_traits(
 		&self,
 		assumption_context: AssumptionEnvIdx,
-	) -> impl Iterator<Item = (TypeIndex, TraitIdx)> + 'a {
+	) -> impl Iterator<Item = (TypeIndex, TraitRef)> + 'a {
 		let Self {
 			assumption_envs,
 			clauses,
@@ -1347,7 +1408,7 @@ impl<'a> ClauseTables<'a> {
 				env.reflexive.into_iter().chain(
 					clauses
 						.traits(env.clauses.range())
-						.map(|clause| (clause.subject, clause.trait_index)),
+						.map(|clause| (clause.subject, clause.trait_ref())),
 				)
 			})
 	}
@@ -1359,7 +1420,7 @@ impl<'a> ClauseTables<'a> {
 		trait_index: TraitIdx,
 	) -> impl Iterator<Item = TypeIndex> + 'a {
 		self.assumed_traits(assumption_context)
-			.filter(move |&(_, assumed)| assumed == trait_index)
+			.filter(move |&(_, assumed)| assumed.trait_index == trait_index)
 			.map(|(subject, _)| subject)
 	}
 
@@ -1392,8 +1453,8 @@ impl<'a> ClauseTables<'a> {
 			.assumption_envs
 			.chain(assumption_context)
 			.find_map(|env| env.reflexive)
-			.and_then(|(self_type, trait_index)| {
-				(self_type == receiver).then_some(trait_index)
+			.and_then(|(self_type, trait_ref)| {
+				(self_type == receiver).then_some(trait_ref)
 			});
 		let mut sources = DeclarationSources {
 			tables: *self,
@@ -1497,7 +1558,7 @@ pub(super) struct DeclarationSources<'a, 't> {
 	remaining: usize,
 	pub(super) readiness: Readiness,
 	/// `Self: Trait` for a trait's own `Self`, which no clause states.
-	pub(super) reflexive_trait: Option<TraitIdx>,
+	pub(super) reflexive_trait: Option<TraitRef>,
 }
 
 impl Iterator for DeclarationSources<'_, '_> {
@@ -1551,20 +1612,24 @@ impl Iterator for DeclarationSources<'_, '_> {
 	}
 }
 
-/// The traits assumed of a receiver itself (`declared_traits`).
+/// The traits assumed of a receiver itself (`declared_traits`), each with
+/// the package arguments its clause gives it. An associated declaration's
+/// clauses give them in the terms of the declaration's package, which are
+/// the reader's own only when both are one package: a projection does not
+/// record which instance of its trait it reads.
 pub(super) struct DeclaredTraits<'a, 't> {
 	pub(super) readiness: Readiness,
-	reflexive: Option<TraitIdx>,
+	reflexive: Option<TraitRef>,
 	sources: DeclarationSources<'a, 't>,
 	current: Option<(DeclarationSource, std::slice::Iter<'a, Clause>)>,
 }
 
 impl Iterator for DeclaredTraits<'_, '_> {
-	type Item = TraitIdx;
+	type Item = TraitRef;
 
-	fn next(&mut self) -> Option<TraitIdx> {
-		if let Some(trait_index) = self.reflexive.take() {
-			return Some(trait_index);
+	fn next(&mut self) -> Option<TraitRef> {
+		if let Some(trait_ref) = self.reflexive.take() {
+			return Some(trait_ref);
 		}
 		loop {
 			if let Some((source, clauses)) = &mut self.current {
@@ -1583,7 +1648,7 @@ impl Iterator for DeclaredTraits<'_, '_> {
 					}
 					_ => None,
 				}) {
-					return Some(clause.trait_index);
+					return Some(clause.trait_ref());
 				}
 			}
 			let source = self.sources.next()?;

@@ -12096,6 +12096,55 @@ mod tests {
 		assert_eq!(call(&mut store, "local_a"), 19);
 	}
 
+	/// A constant of a supertrait from another package is read with the
+	/// package arguments the bound gives that package, not the package's own
+	/// parameters, which name nothing in the caller's scope.
+	#[test]
+	fn a_supertraits_constant_uses_the_package_arguments_of_the_bound() {
+		let (_, bytes) = emit_manifest_wasm(&[
+			(
+				"/app/wx.json",
+				r#"{ "entry": "main.wx", "dependencies": {
+					"base": { "type": "local", "path": "../base" }
+				} }"#,
+			),
+			("/base/wx.json", r#"{ "entry": "main.wx" }"#),
+			(
+				"/base/main.wx",
+				r#"
+				package type M: Sized;
+				pub trait Base { const N: const_int; }
+				"#,
+			),
+			(
+				"/app/main.wx",
+				r#"
+				use package("base")::<M = u32> as b;
+
+				trait Sub: b::Base {}
+				struct S();
+				impl S: b::Base { const N: const_int = 5; }
+				impl S: Sub {}
+
+				func get<C: Sub::{ const N: u32 }>() -> u32 { C::N }
+				func run() -> u32 { get::<C = S>() }
+				export run;
+				"#,
+			),
+		]);
+
+		let engine = wasmtime::Engine::default();
+		let module = wasmtime::Module::new(&engine, &bytes)
+			.expect("lowered module must be valid Wasm");
+		let mut store = wasmtime::Store::new(&engine, ());
+		let instance = wasmtime::Instance::new(&mut store, &module, &[])
+			.expect("module must instantiate");
+		let run = instance
+			.get_typed_func::<(), u32>(&mut store, "run")
+			.unwrap();
+		assert_eq!(run.call(&mut store, ()).unwrap(), 5);
+	}
+
 	#[test]
 	fn parameterized_package_equal_named_arguments_share_nominal_types() {
 		let (mir, bytes) = emit_manifest_wasm(&[

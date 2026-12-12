@@ -18,11 +18,12 @@ use crate::diagnostics::SourceSpan;
 
 use super::clauses::{
 	AssumptionEnvIdx, BindingRef, Clause, PublishedClauses, Readiness,
-	RepresentableSource, SelfSubstitution, SourceClauseId, known_distinct,
+	RepresentableSource, SelfSubstitution, SourceClauseId, TraitRef,
+	known_distinct,
 };
 use super::decls::{
-	AliasIdx, ConstIdx, Declarations, Declared, MemberKind, MemberOwner,
-	TraitIdx, TraitImplIdx,
+	AliasIdx, ConstIdx, Declarations, MemberKind, MemberOwner, TraitIdx,
+	TraitImplIdx,
 };
 use super::eval::{
 	Allocation, ConstValue, ConstValueState, GlobalInstance, Instance,
@@ -3073,7 +3074,7 @@ impl Semantics {
 			self.solver.state.recursion_budget,
 		);
 		if required_args.is_empty()
-			&& declared.any(|trait_index| trait_index == required)
+			&& declared.any(|declared| declared.trait_index == required)
 		{
 			return Ok(Assumption::Holds);
 		}
@@ -3089,23 +3090,16 @@ impl Semantics {
 					return Ok(Assumption::Holds);
 				}
 			} else {
-				let trait_pkg =
-					self.decls.package_id(required.loc(&self.decls));
-				let identity = self
-					.generic_frames
-					.identity_args(self.package_frame(trait_pkg));
-				let reflexive_matches =
-					self.types.list(required_args) == identity;
+				let required = TraitRef {
+					trait_index: required,
+					args: required_args,
+				};
 				for env in self.assumption_envs.chain(assumption_context) {
-					if reflexive_matches
-						&& env.reflexive == Some((ty, required))
-					{
+					if env.reflexive == Some((ty, required)) {
 						return Ok(Assumption::Holds);
 					}
 					if self.clauses.traits(env.clauses.range()).any(|clause| {
-						clause.subject == ty
-							&& clause.trait_index == required
-							&& clause.trait_args == required_args
+						clause.subject == ty && clause.trait_ref() == required
 					}) {
 						return Ok(Assumption::Holds);
 					}

@@ -598,9 +598,9 @@ impl<'a> TypeFormatter<'a> {
 			&& matches!(
 				self.sema.declared_bound_member(self.env, receiver, name),
 				MemberLookup::Found(ApplicableMember::AbstractTraitMember {
-					trait_index: found,
+					trait_ref: found,
 					..
-				}) if found == trait_index
+				}) if found.trait_index == trait_index
 			);
 		if selected {
 			self.write_part(f, limit, receiver);

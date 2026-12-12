@@ -226,9 +226,10 @@ pub(super) type ImplArgs = SmallVec<[TypeIndex; INLINE_GENERIC_ARGS]>;
 /// to the heap: most items take few parameters.
 pub(super) const INLINE_GENERIC_ARGS: usize = 4;
 
-/// A list of types inside a `Type`: a run of `TypeInterner::lists`. Not
-/// interned on its own; the type holding it is, by the list's contents, so
-/// equal types still share one `TypeIndex`. Built only by the interner.
+/// A list of types: a run of `TypeInterner::lists`, interned by its
+/// elements, so equal lists share one handle and `==` compares contents,
+/// whether the list is inside a type or held on its own (a trait clause's
+/// arguments, an instance's). Built only by the interner.
 #[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TypeList {
@@ -245,16 +246,6 @@ impl TypeList {
 
 	pub fn is_empty(self) -> bool {
 		self.len == 0
-	}
-
-	/// The elements after the first `skip`, sharing this list's storage: a
-	/// method's parameters after its receiver.
-	pub(super) fn suffix(self, skip: usize) -> TypeList {
-		assert!(skip <= self.len(), "a suffix past its list");
-		TypeList {
-			start: self.start + skip as u32,
-			len: self.len - skip as u32,
-		}
 	}
 
 	/// This list's elements, out of the interner's `lists`.
@@ -559,6 +550,9 @@ pub struct TypeInterner {
 	/// and its list's elements, never where the list is stored.
 	#[cfg_attr(any(debug_assertions, test), serde(skip))]
 	index_lookup: HashTable<TypeIndex>,
+	/// Every list but the empty one, found by its elements.
+	#[cfg_attr(any(debug_assertions, test), serde(skip))]
+	list_lookup: HashTable<TypeList>,
 	#[cfg_attr(any(debug_assertions, test), serde(skip))]
 	hasher: FxBuildHasher,
 }
@@ -902,6 +896,7 @@ impl TypeInterner {
 			flags: Vec::new(),
 			lists: Vec::new(),
 			index_lookup: HashTable::new(),
+			list_lookup: HashTable::new(),
 			hasher: FxBuildHasher,
 		};
 		// Order must match the `TypeIndex` constants below.
@@ -1161,23 +1156,44 @@ impl TypeInterner {
 		)
 	}
 
-	/// Stores `elements` as a list of their own, not shared with an equal one:
-	/// a type's list is shared through the type, which is interned.
+	/// The list of `elements`: an equal one if it is stored already, else
+	/// a new one.
 	pub(super) fn push_list<'e>(
 		&mut self,
 		elements: impl IntoIterator<Item = &'e TypeIndex>,
 	) -> TypeList {
+		// Appended first, to be hashed and compared as a slice; dropped
+		// again if an equal list is stored already.
 		let start = self.lists.len();
 		self.lists.extend(elements);
-		let len = self.lists.len() - start;
-		if len == 0 {
-			return TypeList::EMPTY;
-		}
-		TypeList {
+		let pushed = TypeList {
 			start: u32::try_from(start)
 				.expect("type interner exceeded u32 list capacity"),
-			len: u32::try_from(len).unwrap(),
+			len: u32::try_from(self.lists.len() - start).unwrap(),
+		};
+		if pushed.is_empty() {
+			return TypeList::EMPTY;
 		}
+		let Self {
+			lists,
+			list_lookup,
+			hasher,
+			..
+		} = self;
+		let elements = pushed.slice(lists);
+		let hash = hasher.hash_one(elements);
+		let list = *list_lookup
+			.entry(
+				hash,
+				|&known| known.slice(lists) == elements,
+				|&known| hasher.hash_one(known.slice(lists)),
+			)
+			.or_insert(pushed)
+			.get();
+		if list != pushed {
+			self.lists.truncate(start);
+		}
+		list
 	}
 
 	fn find(
@@ -1207,6 +1223,7 @@ impl TypeInterner {
 			flags: _,
 			lists,
 			index_lookup,
+			list_lookup: _,
 			hasher,
 		} = self;
 		// Growing the table rehashes what it holds, from the same contents.
@@ -1908,19 +1925,15 @@ impl FrameTypeList {
 		FrameType::new(self.frame, types.list(self.list)[at])
 	}
 
-	/// The types after the first `skip`.
-	pub(super) fn suffix(self, skip: usize) -> Self {
-		Self::new(self.frame, self.list.suffix(skip))
-	}
-
-	/// Their tuple, in the same frame.
-	pub(super) fn tuple(self, types: &mut TypeInterner) -> FrameType {
-		FrameType::new(
-			self.frame,
-			types.intern(Type::Tuple {
-				elements: self.list,
-			}),
-		)
+	/// The tuple of the types after the first `skip`, in the same frame: a
+	/// lone one's own type.
+	pub(super) fn tuple_after(
+		self,
+		types: &mut TypeInterner,
+		skip: usize,
+	) -> FrameType {
+		let elements = ImplArgs::from_slice(&types.list(self.list)[skip..]);
+		FrameType::new(self.frame, types.intern_tuple(&elements))
 	}
 
 	/// The list read in `reader`, which is `frame` or nested inside it.
@@ -3038,5 +3051,17 @@ mod tests {
 				args: &[TypeIndex::I32],
 			},
 		);
+	}
+
+	/// Equal lists share one handle, so a list held on its own, as a trait
+	/// clause holds its trait's arguments, compares by its contents.
+	#[test]
+	fn equal_lists_share_one_handle() {
+		let mut types = TypeInterner::for_tests();
+		let first = types.push_list(&[TypeIndex::U8, TypeIndex::U32]);
+		let second = types.push_list(&[TypeIndex::U8, TypeIndex::U32]);
+		let swapped = types.push_list(&[TypeIndex::U32, TypeIndex::U8]);
+		assert_eq!(first, second);
+		assert_ne!(first, swapped);
 	}
 }

@@ -843,8 +843,8 @@ impl Semantics {
 				ty,
 				self.solver.state.recursion_budget,
 			)
-			.filter_map(|trait_index| {
-				self.decls.traits[usize::from(trait_index)].typeset
+			.filter_map(|trait_ref| {
+				self.decls.traits[usize::from(trait_ref.trait_index)].typeset
 			});
 		let Some(first) = typesets.next() else {
 			return ConcreteTypes::Open;
