@@ -317,12 +317,12 @@ impl<'a> DefinitionFormatter<'a> {
 				let header =
 					sema.inherent_impls[usize::from(index)].as_ref()?;
 				f.push_str("type Self = ");
-				self.write_type(f, header.target().inner.as_written());
+				self.write_type(f, header.target().as_written());
 			}
 			Definition::TraitImplTarget(index) => {
 				let header = sema.trait_impls[usize::from(index)].as_ref()?;
 				f.push_str("type Self = ");
-				self.write_type(f, header.target().inner.as_written());
+				self.write_type(f, header.target().as_written());
 			}
 			Definition::Label { .. } => return None,
 			Definition::JumpTarget { owner, target } => {
@@ -704,7 +704,7 @@ impl<'a> DefinitionFormatter<'a> {
 		f.push_str(" { ");
 		let members = (decl.member_impls.iter()).filter_map(|&member| {
 			let header = self.sema.trait_impls[usize::from(member)].as_ref()?;
-			Some(header.target().inner.as_written())
+			Some(header.target().as_written())
 		});
 		write_separated(f, members, |f, ty| self.write_type(f, ty));
 		f.push_str(" }");
@@ -774,7 +774,7 @@ impl<'a> DefinitionFormatter<'a> {
 					),
 				);
 				f.push(' ');
-				this.write_type(f, header.target().inner.as_written());
+				this.write_type(f, header.target().as_written());
 			}
 			MemberOwner::TraitImpl(index) => {
 				let header = sema.trait_impls[usize::from(index)].as_ref()?;
@@ -790,7 +790,7 @@ impl<'a> DefinitionFormatter<'a> {
 					),
 				);
 				f.push(' ');
-				this.write_type(f, header.target().inner.as_written());
+				this.write_type(f, header.target().as_written());
 				f.push_str(": ");
 				f.push_str(self.name(sema.decls.item(decl.loc).name));
 			}

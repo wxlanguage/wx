@@ -1023,13 +1023,10 @@ impl<'ast> SemanticsBuilder<'ast> {
 			.expect("every signature exists when declarations are checked");
 		let (frame, header_trait_args) =
 			(header.generic_params, header.trait_args);
-		let written = header.target();
-		let target = Spanned {
-			inner: written.inner.in_own_frame(),
-			span: written.span,
-		};
-		let file_id = sema.decls.trait_impls[usize::from(impl_index)].file_id;
-		let at_target = SourceSpan::new(file_id, target.span);
+		let target = header.target().in_own_frame();
+		let impl_decl = &sema.decls.trait_impls[usize::from(impl_index)];
+		let target_span = impl_decl.target_span;
+		let at_target = SourceSpan::new(impl_decl.file_id, target_span);
 		let owner = GenericFrameOwner::Trait(trait_index);
 
 		self.check_members(
@@ -1038,11 +1035,11 @@ impl<'ast> SemanticsBuilder<'ast> {
 			impl_index,
 			trait_index,
 			header_trait_args,
-			target.inner,
+			target,
 			at_target,
 		)?;
 		if Some(trait_index) == sema.decls.intrinsics.eq {
-			self.check_structural_eq(sema, target.inner, frame, at_target)?;
+			self.check_structural_eq(sema, target, frame, at_target)?;
 		}
 
 		// The supertraits are the clauses on the trait's `Self`; the target
@@ -1051,10 +1048,10 @@ impl<'ast> SemanticsBuilder<'ast> {
 		let trait_frame = sema.traits[usize::from(trait_index)].generic_params;
 		let mut trait_args: Vec<TypeIndex> =
 			sema.types.list(header_trait_args).to_vec();
-		trait_args.push(target.inner);
+		trait_args.push(target);
 		let args = sema
 			.generic_args
-			.push(trait_args.into_iter().map(|ty| (ty, target.span)));
+			.push(trait_args.into_iter().map(|ty| (ty, target_span)));
 		let normalized_env = sema.normalize_env(self.strings, frame);
 		let result = sema.check_bound_requirements(
 			self.strings,
@@ -1145,7 +1142,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				BoundRequirements::AssociatedType {
 					declaration: declaration_index,
 					trait_index,
-					receiver: target.inner,
+					receiver: target,
 					value,
 				},
 				reference,
@@ -1183,12 +1180,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 					},
 				)
 			}) {
-			let file_id = sema.decls.trait_impls[usize::from(written)].file_id;
-			let span = sema.trait_impls[usize::from(written)]
-				.as_ref()
-				.expect("every signature exists when declarations are checked")
-				.target()
-				.span;
+			let impl_decl = &sema.decls.trait_impls[usize::from(written)];
+			let (file_id, span) = (impl_decl.file_id, impl_decl.target_span);
 			let ty = sema
 				.type_formatter_in(
 					self.strings,

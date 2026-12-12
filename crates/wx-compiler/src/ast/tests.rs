@@ -1,3 +1,4 @@
+use codespan_reporting::diagnostic::Diagnostic;
 use indoc::indoc;
 
 use super::lexer::*;
@@ -6,7 +7,7 @@ use super::printer::Printer;
 use super::*;
 use crate::diagnostics::DiagnosticCode;
 use crate::testing::DiagnosticView;
-use crate::vfs::{FileOrigin, Files};
+use crate::vfs::{FileId, FileOrigin, Files};
 
 /// A single parsed file, kept together with the [`Files`] its spans point
 /// into so diagnostics can be rendered with source context.
@@ -32,13 +33,17 @@ impl TestCase {
 		let file_id = files
 			.add("main.wx".to_string(), source.to_string(), FileOrigin::Local)
 			.unwrap();
-		let parsed = Parser::parse(file_id, &files, &mut strings);
+		let parsed = Parser::parse(source, &mut strings);
 		TestCase {
 			strings,
 			files,
 			file_id,
 			ast: parsed.ast,
-			diagnostics: parsed.diagnostics,
+			diagnostics: parsed
+				.diagnostics
+				.into_iter()
+				.map(|diagnostic| diagnostic.diagnostic(file_id, source))
+				.collect(),
 		}
 	}
 
@@ -2441,11 +2446,7 @@ fn test_line_comments_end_before_crlf() {
 /// `source`.
 fn documentation(source: &str, name: &str) -> Option<String> {
 	let mut strings = Keyword::create_interner();
-	let mut files = Files::new();
-	let file_id = files
-		.add("main.wx".to_string(), source.to_string(), FileOrigin::Local)
-		.unwrap();
-	let parsed = Parser::parse(file_id, &files, &mut strings);
+	let parsed = Parser::parse(source, &mut strings);
 	let at = source.find(name).expect("the name is in the source");
 	parsed
 		.comments

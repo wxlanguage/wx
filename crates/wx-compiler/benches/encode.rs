@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use wx_compiler::codegen::WasmModule;
 use wx_compiler::diagnostics::Diagnostics as _;
-use wx_compiler::{backend, mir, symbols, tir, vfs};
+use wx_compiler::{backend, opt, symbols, tir, vfs};
 
 struct Counting;
 static COUNTING: AtomicBool = AtomicBool::new(false);
@@ -55,7 +55,7 @@ fn compile(
 	let mut sema = tir::check(&unit, &mut strings);
 	assert!(!sema.diagnostics().has_errors());
 	let mut mir = tir::lower(&mut sema, &strings).unwrap();
-	backend::emit(&mut mir, &strings, Some(mir::inline::Policy::DEFAULT))
+	backend::emit(&mut mir, &strings, Some(opt::inline::Policy::DEFAULT))
 		.unwrap()
 }
 

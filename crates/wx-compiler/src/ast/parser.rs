@@ -3,456 +3,19 @@
 
 use std::borrow::Cow;
 
-use codespan_reporting::diagnostic::{Diagnostic, Label};
 use smallvec::{SmallVec, smallvec};
 use string_interner::symbol::SymbolU32;
 
 use super::lexer::{Lexer, Token};
+use super::syntax_diagnostic::{BindingFound, BlockLike, SyntaxDiagnostic};
 use super::*;
-use crate::{
-	diagnostics::{DiagnosticCode, SourceSpan, TextOffset, TextSpan},
-	vfs::{self, FileId},
-};
-
-fn report_unexpected_token(
-	file_id: FileId,
-	received: Spanned<Token>,
-	expected: Token,
-) -> Diagnostic<FileId> {
-	Diagnostic::error()
-		.with_code(DiagnosticCode::UnexpectedToken.code())
-		.with_message(format!(
-			"expected `{}`, found `{}`",
-			expected, received.inner
-		))
-		.with_label(
-			Label::primary(file_id, received.span)
-				.with_message(format!("expected `{}`", expected)),
-		)
-}
-
-/// A `.` with no member after it. A keyword is named by its text, since it
-/// is lexed as an identifier: `x.` on a line of its own is followed by the
-/// next statement's `local`.
-fn report_missing_member(
-	file_id: FileId,
-	received: Spanned<Token>,
-	source: &str,
-) -> Diagnostic<FileId> {
-	let found = match received.inner {
-		Token::Identifier => received.span.extract_str(source).to_string(),
-		token => token.to_string(),
-	};
-	Diagnostic::error()
-		.with_code(DiagnosticCode::UnexpectedToken.code())
-		.with_message(format!(
-			"expected a member name after `.`, found `{found}`"
-		))
-		.with_label(
-			Label::primary(file_id, received.span)
-				.with_message("expected a field or method name"),
-		)
-}
-
-/// `report_unexpected_token` only ever names one expected token; right
-/// after a path's `::`, the actual expected set is "another path segment,
-/// or a pointer/slice/array sigil starting a memory tag" — reusing the same
-/// code (this is still the same class of diagnostic, just with more than
-/// one token that would have been accepted) rather than naming just `*`
-/// and leaving out `&` and plain continuation.
-fn report_expected_path_segment_or_memory_tag(
-	file_id: FileId,
-	received: Spanned<Token>,
-) -> Diagnostic<FileId> {
-	Diagnostic::error()
-		.with_code(DiagnosticCode::UnexpectedToken.code())
-		.with_message(format!(
-			"expected a path segment or a pointer type after `::`, found `{}`",
-			received.inner
-		))
-		.with_label(
-			Label::primary(file_id, received.span)
-				.with_message("expected an identifier, `*`, or `&` here"),
-		)
-}
-
-/// A `use` followed by no path.
-fn report_expected_use_path(
-	file_id: FileId,
-	received: Spanned<Token>,
-) -> Diagnostic<FileId> {
-	Diagnostic::error()
-		.with_code(DiagnosticCode::UnexpectedToken.code())
-		.with_message(format!(
-			"expected a path after `use`, found `{}`",
-			received.inner
-		))
-		.with_label(
-			Label::primary(file_id, received.span)
-				.with_message("expected a name here"),
-		)
-}
-
-/// A `use` path's `::` followed by none of a name, `*` or `{`.
-fn report_expected_use_segment(
-	file_id: FileId,
-	received: Spanned<Token>,
-) -> Diagnostic<FileId> {
-	Diagnostic::error()
-		.with_code(DiagnosticCode::UnexpectedToken.code())
-		.with_message(format!(
-			"expected a name, `*` or `{{` after `::`, found `{}`",
-			received.inner
-		))
-		.with_label(
-			Label::primary(file_id, received.span)
-				.with_message("expected a name, `*` or `{` here"),
-		)
-}
-
-/// A missing `,` is an error; a missing `;` only a warning, since the
-/// item after it starts unambiguously.
-fn report_missing_separator(
-	file_id: FileId,
-	span: TextSpan,
-	separator: Separator,
-) -> Diagnostic<FileId> {
-	let diagnostic = match separator {
-		Separator::Comma => {
-			Diagnostic::error().with_code(DiagnosticCode::MissingComma.code())
-		}
-		Separator::Semicolon => Diagnostic::warning()
-			.with_code(DiagnosticCode::MissingSemicolon.code()),
-	};
-	diagnostic
-		.with_message(format!("missing `{}`", separator.token()))
-		.with_label(
-			Label::primary(file_id, span)
-				.with_message(format!("add `{}` here", separator.token())),
-		)
-}
-
-fn report_unexpected_closer(
-	file_id: FileId,
-	closer: Spanned<Token>,
-) -> Diagnostic<FileId> {
-	Diagnostic::error()
-		.with_code(DiagnosticCode::UnexpectedToken.code())
-		.with_message(format!(
-			"unexpected closing delimiter `{}`",
-			closer.inner
-		))
-		.with_label(
-			Label::primary(file_id, closer.span)
-				.with_message("no matching opening delimiter"),
-		)
-}
+use crate::diagnostics::{TextOffset, TextSpan};
 
 /// Whether `token` closes a list with `close`: a `>>` closes an angle list,
 /// the one around it closing at its second `>`.
 fn closes(token: Token, close: Token) -> bool {
 	token == close
 		|| (close == Token::RightArrow && token == Token::DoubleRightArrow)
-}
-
-fn report_invalid_integer_literal(
-	file_id: FileId,
-	span: TextSpan,
-) -> Diagnostic<FileId> {
-	Diagnostic::error()
-		.with_code(DiagnosticCode::InvalidNumericLiteral.code())
-		.with_message("invalid integer literal")
-		.with_label(Label::primary(file_id, span))
-}
-
-fn report_invalid_float_literal(
-	file_id: FileId,
-	span: TextSpan,
-) -> Diagnostic<FileId> {
-	Diagnostic::error()
-		.with_code(DiagnosticCode::InvalidNumericLiteral.code())
-		.with_message("invalid float literal")
-		.with_label(Label::primary(file_id, span))
-}
-
-fn report_incomplete_binary_expression(
-	file_id: FileId,
-	span: TextSpan,
-) -> Diagnostic<FileId> {
-	Diagnostic::error()
-		.with_code(DiagnosticCode::IncompleteExpression.code())
-		.with_message("incomplete binary expression")
-		.with_label(Label::primary(file_id, span))
-		.with_label(
-			Label::secondary(file_id, span)
-				.with_message("consider adding a right-hand side operand"),
-		)
-}
-
-fn report_incomplete_unary_expression(
-	file_id: FileId,
-	span: TextSpan,
-) -> Diagnostic<FileId> {
-	Diagnostic::error()
-		.with_code(DiagnosticCode::IncompleteExpression.code())
-		.with_message("incomplete unary expression")
-		.with_label(Label::primary(file_id, span))
-		.with_label(
-			Label::secondary(file_id, span)
-				.with_message("consider adding an operand"),
-		)
-}
-
-/// A block-like expression (`if`, `match`, `loop`, `block`) met as an
-/// operand: `operator` is the token that would take it, or `None` when it
-/// is itself the operand an operator before it parsed.
-fn report_block_like_operand(
-	file_id: FileId,
-	expression: Expression,
-	span: TextSpan,
-	operator: Option<TextSpan>,
-) -> Diagnostic<FileId> {
-	let keyword = match expression {
-		Expression::IfElse { .. } => "if",
-		Expression::Match { .. } => "match",
-		Expression::Loop { .. } => "loop",
-		_ => "block",
-	};
-	let diagnostic = Diagnostic::error()
-		.with_code(DiagnosticCode::BlockLikeOperand.code())
-		.with_message(format!("`{keyword}` cannot be an operand"));
-	let diagnostic = match operator {
-		Some(operator) => diagnostic
-			.with_label(Label::primary(file_id, operator).with_message(
-				format!("this operator would take the `{keyword}`"),
-			))
-			.with_label(
-				Label::secondary(file_id, span)
-					.with_message(format!("the `{keyword}` ends here")),
-			),
-		None => diagnostic.with_label(
-			Label::primary(file_id, span)
-				.with_message(format!("this `{keyword}` is an operand")),
-		),
-	};
-	diagnostic
-		.with_note(format!(
-			"a block-like expression ends at its closing `}}`; wrap it in parentheses: `({keyword} ..)`"
-		))
-}
-
-fn report_chained_comparisons(
-	file_id: FileId,
-	first_operator_span: TextSpan,
-	second_operator_span: TextSpan,
-) -> Diagnostic<FileId> {
-	Diagnostic::error()
-        .with_code(DiagnosticCode::ChainedComparison.code())
-        .with_message("comparison operators cannot be chained")
-        .with_label(Label::primary(file_id, first_operator_span))
-        .with_label(Label::primary(file_id, second_operator_span))
-        .with_note("consider using logical operator like `&&` or `||` to split the comparisons or use parentheses to group them")
-}
-
-fn report_chained_assignments(
-	file_id: FileId,
-	first_operator_span: TextSpan,
-	second_operator_span: TextSpan,
-) -> Diagnostic<FileId> {
-	Diagnostic::error()
-		.with_code(DiagnosticCode::ChainedAssignment.code())
-		.with_message("assignments cannot be chained")
-		.with_label(Label::primary(file_id, first_operator_span))
-		.with_label(Label::primary(file_id, second_operator_span))
-		.with_note(
-			"an assignment's value is `()`; write each assignment as its own statement",
-		)
-}
-
-/// `local` in a pattern: a name binds by default, so the marker says
-/// nothing.
-fn report_redundant_local(
-	file_id: FileId,
-	span: TextSpan,
-) -> Diagnostic<FileId> {
-	Diagnostic::error()
-		.with_code(DiagnosticCode::InvalidBindingPattern.code())
-		.with_message("`local` is not needed in a pattern")
-		.with_label(Label::primary(file_id, span))
-		.with_note("a name binds by default")
-}
-
-fn report_missing_binding(
-	file_id: FileId,
-	span: TextSpan,
-	message: &str,
-) -> Diagnostic<FileId> {
-	Diagnostic::error()
-		.with_code(DiagnosticCode::UnexpectedToken.code())
-		.with_message(message)
-		.with_label(
-			Label::primary(file_id, span).with_message(
-				"a parameter, a field or a loop state needs a name",
-			),
-		)
-		.with_note("write `name: Type`")
-}
-
-fn report_reserved_identifier(
-	file_id: FileId,
-	span: TextSpan,
-) -> Diagnostic<FileId> {
-	Diagnostic::error()
-		.with_code(DiagnosticCode::ReservedIdentifier.code())
-		.with_message("cannot use keyword as identifier")
-		.with_label(Label::primary(file_id, span))
-}
-
-fn report_self_path_root(
-	file_id: FileId,
-	span: TextSpan,
-) -> Diagnostic<FileId> {
-	Diagnostic::error()
-		.with_code(DiagnosticCode::ReservedIdentifier.code())
-		.with_message("`self` cannot be used as a path root")
-		.with_label(
-			Label::primary(file_id, span)
-				.with_message("`self` only names a method's receiver"),
-		)
-		.with_note("use `mod` to refer to the current module")
-}
-
-fn report_invalid_namespace(
-	file_id: FileId,
-	span: TextSpan,
-) -> Diagnostic<FileId> {
-	Diagnostic::error()
-		.with_code(DiagnosticCode::InvalidNamespace.code())
-		.with_message("invalid namespace")
-		.with_label(
-			Label::primary(file_id, span)
-				.with_message("namespace must be a valid identifier"),
-		)
-}
-
-/// A second list of type arguments on one segment (`Box<u8>::<T = u8>`).
-fn report_type_args_given_twice(
-	file_id: FileId,
-	span: TextSpan,
-) -> Diagnostic<FileId> {
-	Diagnostic::error()
-		.with_code(DiagnosticCode::UnexpectedToken.code())
-		.with_message("type arguments are already written on this name")
-		.with_label(
-			Label::primary(file_id, span)
-				.with_message("a name takes one list of type arguments"),
-		)
-}
-
-fn report_type_args_not_allowed(
-	file_id: FileId,
-	span: TextSpan,
-) -> Diagnostic<FileId> {
-	Diagnostic::error()
-		.with_code(DiagnosticCode::TypeArgumentsNotAllowed.code())
-		.with_message("type arguments are not allowed here")
-		.with_label(
-			Label::primary(file_id, span).with_message(
-				"only a path or a method name takes type arguments",
-			),
-		)
-}
-
-fn report_unknown_token(file_id: FileId, span: TextSpan) -> Diagnostic<FileId> {
-	Diagnostic::error()
-		.with_code(DiagnosticCode::UnknownToken.code())
-		.with_message("unknown token")
-		.with_label(
-			Label::primary(file_id, span)
-				.with_message("not valid in wx source"),
-		)
-}
-
-/// A token in an impl header that the bound syntax `Target: Trait` invites
-/// but an impl does not take: Rust's `impl Trait for Target`, or a second
-/// trait (`+`).
-fn report_impl_header_token(
-	file_id: FileId,
-	token: Spanned<Token>,
-) -> Diagnostic<FileId> {
-	let (message, note) = match token.inner {
-		Token::Keyword(Keyword::For) => {
-			("an impl names its type first", "write `impl Target: Trait`")
-		}
-		_ => (
-			"an impl implements one trait",
-			"write a separate impl for each trait",
-		),
-	};
-	Diagnostic::error()
-		.with_code(DiagnosticCode::UnexpectedToken.code())
-		.with_message(message)
-		.with_label(Label::primary(file_id, token.span))
-		.with_note(note)
-}
-
-fn report_invalid_item(file_id: FileId, span: TextSpan) -> Diagnostic<FileId> {
-	Diagnostic::error()
-		.with_code(DiagnosticCode::InvalidItem.code())
-		.with_message("invalid item")
-		.with_label(Label::primary(file_id, span))
-}
-
-/// `<...>` on an imported item: the host provides one item per import, so
-/// there is nothing to instantiate.
-fn report_imported_generics(
-	file_id: FileId,
-	params: TextSpan,
-) -> Diagnostic<FileId> {
-	Diagnostic::error()
-		.with_code(DiagnosticCode::UnexpectedToken.code())
-		.with_message("imported items cannot be generic")
-		.with_label(Label::primary(file_id, params))
-}
-
-fn report_expected_expression(
-	file_id: FileId,
-	token: Spanned<Token>,
-) -> Diagnostic<FileId> {
-	Diagnostic::error()
-		.with_code(DiagnosticCode::UnexpectedToken.code())
-		.with_message(format!(
-			"expected an expression, found `{}`",
-			token.inner
-		))
-		.with_label(
-			Label::primary(file_id, token.span)
-				.with_message("expected an expression"),
-		)
-}
-
-fn report_missing_local_initializer(
-	file_id: FileId,
-	span: TextSpan,
-) -> Diagnostic<FileId> {
-	Diagnostic::error()
-		.with_code(DiagnosticCode::MissingLocalInitializer.code())
-		.with_message("missing initial value for local variable")
-		.with_note("example syntax: local x: i32 = 0")
-		.with_label(Label::primary(file_id, span))
-}
-
-fn report_invalid_attribute(
-	file_id: FileId,
-	span: TextSpan,
-) -> Diagnostic<FileId> {
-	Diagnostic::error()
-		.with_code(DiagnosticCode::InvalidAttribute.code())
-		.with_message("invalid attribute")
-		.with_label(
-			Label::primary(file_id, span)
-				.with_message("expected attribute name here"),
-		)
 }
 
 impl TryFrom<Token> for BinaryOp {
@@ -583,9 +146,8 @@ pub struct Parser<'input> {
 	source: &'input str,
 	lexer: Lexer<'input>,
 	strings: &'input mut StringInterner,
-	file_id: FileId,
 	ast: AstBuilder,
-	diagnostics: Vec<Diagnostic<FileId>>,
+	diagnostics: Vec<SyntaxDiagnostic>,
 	open_delimiters: OpenDelimiters,
 }
 
@@ -615,7 +177,7 @@ impl OpenDelimiters {
 
 /// A paired single-character delimiter.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Delimiter {
+pub enum Delimiter {
 	Paren,
 	Brace,
 	Bracket,
@@ -623,7 +185,7 @@ enum Delimiter {
 }
 
 impl Delimiter {
-	fn open(self) -> Token {
+	pub(super) fn open(self) -> Token {
 		match self {
 			Delimiter::Paren => Token::OpenParen,
 			Delimiter::Brace => Token::OpenBrace,
@@ -632,7 +194,7 @@ impl Delimiter {
 		}
 	}
 
-	fn close(self) -> Token {
+	pub(super) fn close(self) -> Token {
 		match self {
 			Delimiter::Paren => Token::CloseParen,
 			Delimiter::Brace => Token::CloseBrace,
@@ -669,13 +231,13 @@ struct Delimiters {
 
 /// What separates the items of a delimited list.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Separator {
+pub enum Separator {
 	Comma,
 	Semicolon,
 }
 
 impl Separator {
-	fn token(self) -> Token {
+	pub(super) fn token(self) -> Token {
 		match self {
 			Separator::Comma => Token::Comma,
 			Separator::Semicolon => Token::SemiColon,
@@ -835,16 +397,13 @@ struct NamedTypeArgument {
 
 impl<'ctx> Parser<'ctx> {
 	pub fn parse(
-		file_id: FileId,
-		files: &'ctx vfs::Files,
+		source: &'ctx str,
 		strings: &'ctx mut StringInterner,
 	) -> Parsed {
-		let source = &files.get(file_id).unwrap().source;
 		let mut parser = Self {
 			source,
 			lexer: Lexer::new(source),
 			strings,
-			file_id,
 			ast: AstBuilder::default(),
 			diagnostics: Vec::new(),
 			open_delimiters: OpenDelimiters::default(),
@@ -894,14 +453,11 @@ impl<'ctx> Parser<'ctx> {
 		} = parser;
 		// Appended, in whatever position they land: nothing downstream reads
 		// diagnostics positionally, and each one carries its own span.
-		// `extend` over an exact-size iterator reserves once and moves each
-		// `Diagnostic` — not a cheap thing to shuffle, holding an owned
-		// message and two `Vec`s — exactly once.
 		diagnostics.extend(
 			lexer
 				.unknown_spans
 				.iter()
-				.map(|span| report_unknown_token(file_id, *span)),
+				.map(|span| SyntaxDiagnostic::UnknownToken { span: *span }),
 		);
 		Parsed {
 			ast: ast.finish(root),
@@ -926,15 +482,14 @@ impl<'ctx> Parser<'ctx> {
 			end_token = Some(self.lexer.next());
 		};
 
-		self.diagnostics.push(report_invalid_item(
-			self.file_id,
-			match end_token {
+		self.diagnostics.push(SyntaxDiagnostic::InvalidItem {
+			span: match end_token {
 				Some(end_token) => {
 					TextSpan::new(start_token.span.start, end_token.span.end)
 				}
 				None => start_token.span,
 			},
-		));
+		});
 
 		found
 	}
@@ -959,7 +514,7 @@ impl<'ctx> Parser<'ctx> {
 		let token = self.lexer.peek();
 		let Some(handler) = Self::item_handler(token) else {
 			self.diagnostics
-				.push(report_invalid_item(self.file_id, token.span));
+				.push(SyntaxDiagnostic::InvalidItem { span: token.span });
 			return Err(());
 		};
 		let item = handler(self)?;
@@ -1041,7 +596,7 @@ impl<'ctx> Parser<'ctx> {
 		{
 			let stray = self.lexer.next();
 			self.diagnostics
-				.push(report_unexpected_closer(self.file_id, stray));
+				.push(SyntaxDiagnostic::UnexpectedCloser { closer: stray });
 			consumed = true;
 		}
 		consumed
@@ -1101,11 +656,10 @@ impl<'ctx> Parser<'ctx> {
 			} else if self.ends_enclosing(next, delimiters) {
 				break self.report_unclosed(delimiters, open);
 			} else if needs && !had_stray {
-				self.diagnostics.push(report_missing_separator(
-					self.file_id,
-					TextSpan::new(end, end),
-					delimiters.separator,
-				));
+				self.diagnostics.push(SyntaxDiagnostic::MissingSeparator {
+					span: TextSpan::new(end, end),
+					separator: delimiters.separator,
+				});
 			}
 		};
 		self.open_delimiters.close(delimiters.pair);
@@ -1179,42 +733,6 @@ impl<'ctx> Parser<'ctx> {
 		}
 	}
 
-	fn push_unclosed_delimiter(
-		&mut self,
-		delimiter: Delimiter,
-		open: TextOffset,
-		next: Spanned<Token>,
-	) {
-		let open_span = TextSpan::new(open, open + 1);
-		let diagnostic = Diagnostic::error()
-			.with_code(DiagnosticCode::UnclosedDelimiter.code())
-			.with_message(format!("unclosed delimiter `{}`", delimiter.open()));
-		let diagnostic = if next.inner == Token::Eof {
-			diagnostic.with_label(
-				Label::primary(self.file_id, open_span).with_message(format!(
-					"expected matching `{}`",
-					delimiter.close()
-				)),
-			)
-		} else {
-			diagnostic
-				.with_label(
-					Label::primary(self.file_id, open_span)
-						.with_message("opened here"),
-				)
-				.with_label(
-					Label::secondary(self.file_id, next.span).with_message(
-						format!(
-							"expected `{}` before `{}`",
-							delimiter.close(),
-							next.inner
-						),
-					),
-				)
-		};
-		self.diagnostics.push(diagnostic);
-	}
-
 	/// A list missing its closing delimiter: reported against its opener (and
 	/// any mismatched closing delimiter), while the recovered AST span extends
 	/// to the next token without consuming it so an editor cursor in trailing
@@ -1225,7 +743,11 @@ impl<'ctx> Parser<'ctx> {
 		open: TextSpan,
 	) -> TextSpan {
 		let next = self.lexer.peek();
-		self.push_unclosed_delimiter(delimiters.pair, open.start, next);
+		self.diagnostics.push(SyntaxDiagnostic::UnclosedDelimiter {
+			delimiter: delimiters.pair,
+			open: open.start,
+			next,
+		});
 		TextSpan::empty_at(next.span.start)
 	}
 
@@ -1282,11 +804,10 @@ impl<'ctx> Parser<'ctx> {
 		if token.inner == expected_token {
 			Ok(self.lexer.next())
 		} else {
-			self.diagnostics.push(report_unexpected_token(
-				self.file_id,
-				token,
-				expected_token,
-			));
+			self.diagnostics.push(SyntaxDiagnostic::UnexpectedToken {
+				received: token,
+				expected: expected_token,
+			});
 			Err(())
 		}
 	}
@@ -1336,16 +857,16 @@ impl<'ctx> Parser<'ctx> {
 				.strings
 				.get_or_intern(token.span.extract_str(self.source)),
 			Token::Keyword(_) => {
-				self.diagnostics
-					.push(report_reserved_identifier(self.file_id, token.span));
+				self.diagnostics.push(SyntaxDiagnostic::ReservedIdentifier {
+					span: token.span,
+				});
 				Keyword::Error.symbol()
 			}
 			_ => {
-				self.diagnostics.push(report_unexpected_token(
-					self.file_id,
-					token,
-					Token::Identifier,
-				));
+				self.diagnostics.push(SyntaxDiagnostic::UnexpectedToken {
+					received: token,
+					expected: Token::Identifier,
+				});
 				return Err(());
 			}
 		};
@@ -1371,14 +892,14 @@ impl<'ctx> Parser<'ctx> {
 			let span = self.lexer.next().span;
 			if self.lexer.peek().inner == Token::ColonColon {
 				self.diagnostics
-					.push(report_self_path_root(self.file_id, span));
+					.push(SyntaxDiagnostic::SelfPathRoot { span });
 				return Ok(Spanned {
 					inner: Keyword::Mod.symbol(),
 					span,
 				});
 			}
 			self.diagnostics
-				.push(report_reserved_identifier(self.file_id, span));
+				.push(SyntaxDiagnostic::ReservedIdentifier { span });
 			return Ok(Spanned {
 				inner: Keyword::SelfLower.symbol(),
 				span,
@@ -1400,10 +921,9 @@ impl<'ctx> Parser<'ctx> {
 				name_token.inner,
 				Token::Identifier | Token::Keyword(_)
 			) {
-				parser.diagnostics.push(report_invalid_attribute(
-					parser.file_id,
-					name_token.span,
-				));
+				parser.diagnostics.push(SyntaxDiagnostic::InvalidAttribute {
+					span: name_token.span,
+				});
 				return Err(());
 			}
 			let name_span = parser.lexer.next().span;
@@ -1422,11 +942,13 @@ impl<'ctx> Parser<'ctx> {
 
 			let close_token = parser.lexer.peek();
 			if close_token.inner != Token::CloseBracket {
-				parser.push_unclosed_delimiter(
-					Delimiter::Bracket,
-					open_bracket.span.start,
-					close_token,
-				);
+				parser
+					.diagnostics
+					.push(SyntaxDiagnostic::UnclosedDelimiter {
+						delimiter: Delimiter::Bracket,
+						open: open_bracket.span.start,
+						next: close_token,
+					});
 				return Err(());
 			}
 			let close = parser.lexer.next().span;
@@ -1491,11 +1013,10 @@ impl<'ctx> Parser<'ctx> {
 			// dropped with the `_` pattern instead (`_ = name;`).
 			Token::Keyword(Keyword::Underscore) => {
 				parser.lexer.next();
-				parser.diagnostics.push(report_missing_binding(
-					parser.file_id,
-					token.span,
-					"expected a name, found `_`",
-				));
+				parser.diagnostics.push(SyntaxDiagnostic::MissingBinding {
+					span: token.span,
+					found: BindingFound::Token(token.inner),
+				});
 				Binding::missing(mut_at, token.span.start)
 			}
 			// A type alone: kept, with its name missing.
@@ -1508,11 +1029,10 @@ impl<'ctx> Parser<'ctx> {
 			| Token::DoubleLeftArrow
 			| Token::Keyword(Keyword::Func | Keyword::SelfPascal) => {
 				let ty = parser.parse_type_expression()?;
-				parser.diagnostics.push(report_missing_binding(
-					parser.file_id,
-					parser.ast.types.spans[usize::from(ty)],
-					"expected a name before this type",
-				));
+				parser.diagnostics.push(SyntaxDiagnostic::MissingBinding {
+					span: parser.ast.types.spans[usize::from(ty)],
+					found: BindingFound::Type,
+				});
 				let end = parser.ast.types.spans[usize::from(ty)].end;
 				return Ok((
 					Binding::missing(mut_at, token.span.start),
@@ -1521,22 +1041,20 @@ impl<'ctx> Parser<'ctx> {
 				));
 			}
 			_ => {
-				parser.diagnostics.push(report_missing_binding(
-					parser.file_id,
-					token.span,
-					&format!("expected a name, found `{}`", token.inner),
-				));
+				parser.diagnostics.push(SyntaxDiagnostic::MissingBinding {
+					span: token.span,
+					found: BindingFound::Token(token.inner),
+				});
 				return Err(());
 			}
 		};
 		let Some(colon) = parser.lexer.next_if(Token::Colon) else {
 			let next = parser.lexer.peek();
 			if !ends_slot(next.inner) {
-				parser.diagnostics.push(report_unexpected_token(
-					parser.file_id,
-					next,
-					Token::Colon,
-				));
+				parser.diagnostics.push(SyntaxDiagnostic::UnexpectedToken {
+					received: next,
+					expected: Token::Colon,
+				});
 				return Err(());
 			}
 			return Ok((binding, None, token.span.end));
@@ -1638,11 +1156,12 @@ impl<'ctx> Parser<'ctx> {
 					Token::Float => Literal::Float,
 					// `-` must be followed by the number it negates.
 					_ => {
-						self.diagnostics.push(report_unexpected_token(
-							self.file_id,
-							number,
-							Token::Int,
-						));
+						self.diagnostics.push(
+							SyntaxDiagnostic::UnexpectedToken {
+								received: number,
+								expected: Token::Int,
+							},
+						);
 						return Err(());
 					}
 				};
@@ -1781,7 +1300,11 @@ impl<'ctx> Parser<'ctx> {
 		if peeked.inner == Token::DoubleRightArrow {
 			return self.lexer.split_double_right_arrow();
 		}
-		self.push_unclosed_delimiter(Delimiter::Angle, open_span.start, peeked);
+		self.diagnostics.push(SyntaxDiagnostic::UnclosedDelimiter {
+			delimiter: Delimiter::Angle,
+			open: open_span.start,
+			next: peeked,
+		});
 		peeked.span
 	}
 
@@ -1879,8 +1402,9 @@ impl<'ctx> Parser<'ctx> {
 				self.parse_value_path()?
 			} else {
 				let bad = self.lexer.peek();
-				self.diagnostics
-					.push(report_invalid_namespace(self.file_id, bad.span));
+				self.diagnostics.push(SyntaxDiagnostic::InvalidNamespace {
+					span: bad.span,
+				});
 				self.push_path(smallvec![PathSegment::missing(after)])
 			};
 			let span =
@@ -1920,11 +1444,10 @@ impl<'ctx> Parser<'ctx> {
 	fn parse_length(&mut self, after: TextOffset) -> Result<ConstId, ()> {
 		let token = self.lexer.peek();
 		if token.inner == Token::CloseBracket {
-			self.diagnostics.push(report_unexpected_token(
-				self.file_id,
-				token,
-				Token::Identifier,
-			));
+			self.diagnostics.push(SyntaxDiagnostic::UnexpectedToken {
+				received: token,
+				expected: Token::Identifier,
+			});
 			return Ok(self.ast.push_const(
 				ConstArgument::Error,
 				TextSpan::new(after, token.span.start),
@@ -1945,11 +1468,10 @@ impl<'ctx> Parser<'ctx> {
 			Token::EqEq => self.lexer.next_if(Token::EqEq),
 			Token::Eq => {
 				let token = self.lexer.next();
-				self.diagnostics.push(report_unexpected_token(
-					self.file_id,
-					token,
-					Token::EqEq,
-				));
+				self.diagnostics.push(SyntaxDiagnostic::UnexpectedToken {
+					received: token,
+					expected: Token::EqEq,
+				});
 				Some(token)
 			}
 			_ => None,
@@ -2025,11 +1547,10 @@ impl<'ctx> Parser<'ctx> {
 		let name = match const_span {
 			Some(const_span) if ends_entry(parser) => {
 				let token = parser.lexer.peek();
-				parser.diagnostics.push(report_unexpected_token(
-					parser.file_id,
-					token,
-					Token::Identifier,
-				));
+				parser.diagnostics.push(SyntaxDiagnostic::UnexpectedToken {
+					received: token,
+					expected: Token::Identifier,
+				});
 				Spanned {
 					inner: Keyword::Error.symbol(),
 					span: TextSpan::new(const_span.end, token.span.start),
@@ -2043,11 +1564,10 @@ impl<'ctx> Parser<'ctx> {
 			// Reported once: a missing name already is.
 			if name.inner != Keyword::Error.symbol() {
 				let token = parser.lexer.peek();
-				parser.diagnostics.push(report_unexpected_token(
-					parser.file_id,
-					token,
-					Token::EqEq,
-				));
+				parser.diagnostics.push(SyntaxDiagnostic::UnexpectedToken {
+					received: token,
+					expected: Token::EqEq,
+				});
 			}
 			let ty = missing_type(parser, name.span.end);
 			let end = parser.ast.types.spans[usize::from(ty)].end;
@@ -2120,11 +1640,10 @@ impl<'ctx> Parser<'ctx> {
 				| Token::CloseBrace
 				| Token::Eof
 		) {
-			self.diagnostics.push(report_unexpected_token(
-				self.file_id,
-				token,
-				Token::Identifier,
-			));
+			self.diagnostics.push(SyntaxDiagnostic::UnexpectedToken {
+				received: token,
+				expected: Token::Identifier,
+			});
 			self.ast.push_type(
 				TypeExpression::Error,
 				TextSpan::new(arrow.span.end, token.span.start),
@@ -2276,7 +1795,7 @@ impl<'ctx> Parser<'ctx> {
 			last.type_args = Some(self.ast.push_type_args(args));
 		} else {
 			self.diagnostics
-				.push(report_type_args_given_twice(self.file_id, span));
+				.push(SyntaxDiagnostic::TypeArgsGivenTwice { span });
 		}
 		Ok(span.end)
 	}
@@ -2291,7 +1810,7 @@ impl<'ctx> Parser<'ctx> {
 	) -> PathSegments {
 		let bad = self.lexer.peek();
 		self.diagnostics
-			.push(report_invalid_namespace(self.file_id, bad.span));
+			.push(SyntaxDiagnostic::InvalidNamespace { span: bad.span });
 		segments.push(PathSegment::missing(colons.end));
 		segments
 	}
@@ -2366,11 +1885,10 @@ impl<'ctx> Parser<'ctx> {
 				| Token::SemiColon
 				| Token::Eq
 		) {
-			self.diagnostics.push(report_unexpected_token(
-				self.file_id,
-				token,
-				Token::Identifier,
-			));
+			self.diagnostics.push(SyntaxDiagnostic::UnexpectedToken {
+				received: token,
+				expected: Token::Identifier,
+			});
 			return Ok(self.ast.push_bound(
 				BoundExpression::Error,
 				TextSpan::new(after, token.span.start),
@@ -2426,11 +1944,10 @@ impl<'ctx> Parser<'ctx> {
 			// No type starts here: reported, and the token is left for
 			// whatever it closes or starts.
 			_ => {
-				self.diagnostics.push(report_unexpected_token(
-					self.file_id,
-					token,
-					Token::Identifier,
-				));
+				self.diagnostics.push(SyntaxDiagnostic::UnexpectedToken {
+					received: token,
+					expected: Token::Identifier,
+				});
 				Err(())
 			}
 		}
@@ -2491,10 +2008,9 @@ impl<'ctx> Parser<'ctx> {
 				_ => {
 					let token = self.lexer.peek();
 					self.diagnostics.push(
-						report_expected_path_segment_or_memory_tag(
-							self.file_id,
-							token,
-						),
+						SyntaxDiagnostic::ExpectedPathSegmentOrMemoryTag {
+							received: token,
+						},
 					);
 					segments.push(PathSegment::missing(colons.span.end));
 					break colons.span.end;
@@ -2524,7 +2040,7 @@ impl<'ctx> Parser<'ctx> {
 		} else {
 			let bad = self.lexer.peek();
 			self.diagnostics
-				.push(report_invalid_namespace(self.file_id, bad.span));
+				.push(SyntaxDiagnostic::InvalidNamespace { span: bad.span });
 			self.push_path(smallvec![PathSegment::missing(after)])
 		};
 		let span = TextSpan::new(open_span.start, self.ast.path_span(path).end);
@@ -2625,11 +2141,10 @@ impl<'ctx> Parser<'ctx> {
 				))
 			}
 			_ => {
-				self.diagnostics.push(report_unexpected_token(
-					self.file_id,
-					next,
-					Token::CloseBracket,
-				));
+				self.diagnostics.push(SyntaxDiagnostic::UnexpectedToken {
+					received: next,
+					expected: Token::CloseBracket,
+				});
 				Err(())
 			}
 		}
@@ -2835,7 +2350,7 @@ impl<'ctx> Parser<'ctx> {
 		let token = self.lexer.peek();
 		if !Self::starts_expression(token.inner) {
 			self.diagnostics
-				.push(report_expected_expression(self.file_id, token));
+				.push(SyntaxDiagnostic::ExpectedExpression { token });
 			return Err(());
 		}
 		let mut left = self.parse_prefix()?;
@@ -2854,12 +2369,11 @@ impl<'ctx> Parser<'ctx> {
 			let token = self.lexer.peek();
 			let span = self.ast.exprs.spans[usize::from(left)];
 			if limit_bp > BindingPower::Assignment {
-				self.diagnostics.push(report_block_like_operand(
-					self.file_id,
-					kind,
+				self.diagnostics.push(SyntaxDiagnostic::BlockLikeOperand {
+					block: BlockLike::of(kind),
 					span,
-					None,
-				));
+					operator: None,
+				});
 			} else if Self::infix_power(token.inner)
 				.is_some_and(|bp| bp > limit_bp)
 				&& !Self::starts_expression(token.inner)
@@ -2868,12 +2382,11 @@ impl<'ctx> Parser<'ctx> {
 				// can also start one (`(`, `[`, `-`) starts whatever comes
 				// next, and one that binds no tighter than `limit_bp`
 				// continues an enclosing expression instead.
-				self.diagnostics.push(report_block_like_operand(
-					self.file_id,
-					kind,
+				self.diagnostics.push(SyntaxDiagnostic::BlockLikeOperand {
+					block: BlockLike::of(kind),
 					span,
-					Some(token.span),
-				));
+					operator: Some(token.span),
+				});
 			} else {
 				return Ok(left);
 			}
@@ -2918,7 +2431,7 @@ impl<'ctx> Parser<'ctx> {
 		} else {
 			let bad = self.lexer.peek();
 			self.diagnostics
-				.push(report_invalid_namespace(self.file_id, bad.span));
+				.push(SyntaxDiagnostic::InvalidNamespace { span: bad.span });
 			self.push_path(smallvec![PathSegment::missing(after)])
 		};
 		let span = TextSpan::new(open_span.start, self.ast.path_span(path).end);
@@ -2982,8 +2495,9 @@ impl<'ctx> Parser<'ctx> {
 				// and kept, so the path up to it is still resolved.
 				_ => {
 					let bad = self.lexer.peek();
-					self.diagnostics
-						.push(report_invalid_namespace(self.file_id, bad.span));
+					self.diagnostics.push(SyntaxDiagnostic::InvalidNamespace {
+						span: bad.span,
+					});
 					segments.push(PathSegment::missing(colons.span.end));
 					break;
 				}
@@ -2992,7 +2506,7 @@ impl<'ctx> Parser<'ctx> {
 
 		if first.inner == Keyword::SelfLower.symbol() && segments.len() > 1 {
 			self.diagnostics
-				.push(report_self_path_root(self.file_id, first.span));
+				.push(SyntaxDiagnostic::SelfPathRoot { span: first.span });
 			segments[0].ident.inner = Keyword::Mod.symbol();
 		}
 
@@ -3035,11 +2549,10 @@ impl<'ctx> Parser<'ctx> {
 		if matches!(token.inner, Token::Keyword(_))
 			&& !Self::starts_expression(token.inner)
 		{
-			parser.diagnostics.push(report_unexpected_token(
-				parser.file_id,
-				token,
-				Token::Identifier,
-			));
+			parser.diagnostics.push(SyntaxDiagnostic::UnexpectedToken {
+				received: token,
+				expected: Token::Identifier,
+			});
 			return Err(());
 		}
 		let name = match parser.peek_keyword() {
@@ -3064,7 +2577,7 @@ impl<'ctx> Parser<'ctx> {
 		} else {
 			parser
 				.diagnostics
-				.push(report_expected_expression(parser.file_id, token));
+				.push(SyntaxDiagnostic::ExpectedExpression { token });
 			parser.ast.push_expr(
 				Expression::Error,
 				TextSpan::new(colon.span.end, token.span.start),
@@ -3124,11 +2637,8 @@ impl<'ctx> Parser<'ctx> {
 			// missing one, so the object is still checked, and the token
 			// after the dot is left to close or start whatever it does.
 			_ => {
-				self.diagnostics.push(report_missing_member(
-					self.file_id,
-					token,
-					self.source,
-				));
+				self.diagnostics
+					.push(SyntaxDiagnostic::MissingMember { received: token });
 				let member =
 					self.ast.push_segment(PathSegment::missing(dot.span.end));
 				(
@@ -3153,10 +2663,11 @@ impl<'ctx> Parser<'ctx> {
 
 		let token = self.lexer.peek();
 		if !Self::starts_expression(token.inner) {
-			self.diagnostics.push(report_incomplete_binary_expression(
-				self.file_id,
-				operator_token.span,
-			));
+			self.diagnostics.push(
+				SyntaxDiagnostic::IncompleteBinaryExpression {
+					span: operator_token.span,
+				},
+			);
 			return Err(());
 		}
 		let right = self.parse_expression(bp)?;
@@ -3179,18 +2690,20 @@ impl<'ctx> Parser<'ctx> {
 			);
 			match bp {
 				BindingPower::Comparison => {
-					self.diagnostics.push(report_chained_comparisons(
-						self.file_id,
-						left_operator,
-						operator_token.span,
-					));
+					self.diagnostics.push(
+						SyntaxDiagnostic::ChainedComparisons {
+							first_operator: left_operator,
+							second_operator: operator_token.span,
+						},
+					);
 				}
 				BindingPower::Assignment => {
-					self.diagnostics.push(report_chained_assignments(
-						self.file_id,
-						left_operator,
-						operator_token.span,
-					));
+					self.diagnostics.push(
+						SyntaxDiagnostic::ChainedAssignments {
+							first_operator: left_operator,
+							second_operator: operator_token.span,
+						},
+					);
 				}
 				_ => {}
 			}
@@ -3233,7 +2746,7 @@ impl<'ctx> Parser<'ctx> {
 		};
 		value.unwrap_or_else(|| {
 			self.diagnostics
-				.push(report_invalid_integer_literal(self.file_id, span));
+				.push(SyntaxDiagnostic::InvalidIntegerLiteral { span });
 			0
 		})
 	}
@@ -3256,7 +2769,9 @@ impl<'ctx> Parser<'ctx> {
 		// evaluation and lowering convert at the concrete target width.
 		if token.span.extract_str(self.source).parse::<f64>().is_err() {
 			self.diagnostics
-				.push(report_invalid_float_literal(self.file_id, token.span));
+				.push(SyntaxDiagnostic::InvalidFloatLiteral {
+					span: token.span,
+				});
 		}
 		Ok(self.ast.push_expr(Expression::Float, token.span))
 	}
@@ -3366,10 +2881,11 @@ impl<'ctx> Parser<'ctx> {
 
 		let token = self.lexer.peek();
 		if !Self::starts_expression(token.inner) {
-			self.diagnostics.push(report_incomplete_unary_expression(
-				self.file_id,
-				operator_token.span,
-			));
+			self.diagnostics.push(
+				SyntaxDiagnostic::IncompleteUnaryExpression {
+					span: operator_token.span,
+				},
+			);
 			return Err(());
 		}
 		let operand = self.parse_expression(BindingPower::Unary)?;
@@ -3405,11 +2921,10 @@ impl<'ctx> Parser<'ctx> {
 		let colon = self.lexer.next_if(Token::Colon)?;
 		let token = self.lexer.peek();
 		if token.inner != Token::Identifier {
-			self.diagnostics.push(report_unexpected_token(
-				self.file_id,
-				token,
-				Token::Identifier,
-			));
+			self.diagnostics.push(SyntaxDiagnostic::UnexpectedToken {
+				received: token,
+				expected: Token::Identifier,
+			});
 			return Some(Spanned {
 				inner: Keyword::Error.symbol(),
 				span: TextSpan::new(colon.span.end, colon.span.end),
@@ -3523,25 +3038,20 @@ impl<'ctx> Parser<'ctx> {
 			end = eq.span.end;
 		}
 		let token = parser.lexer.peek();
-		let initial = if assigned.is_some()
-			&& Self::starts_expression(token.inner)
-		{
-			parser.parse_expression(BindingPower::Default)?
-		} else {
-			parser.diagnostics.push(
-				Diagnostic::error()
-					.with_code(DiagnosticCode::MissingLocalInitializer.code())
-					.with_message(
-						"missing initial value of the loop's parameter",
-					)
-					.with_note("example syntax: loop (i: u32 = 0) { .. }")
-					.with_label(Label::primary(parser.file_id, token.span)),
-			);
-			parser.ast.push_expr(
-				Expression::Error,
-				TextSpan::new(end, token.span.start),
-			)
-		};
+		let initial =
+			if assigned.is_some() && Self::starts_expression(token.inner) {
+				parser.parse_expression(BindingPower::Default)?
+			} else {
+				parser.diagnostics.push(
+					SyntaxDiagnostic::MissingLoopParameterInitializer {
+						span: token.span,
+					},
+				);
+				parser.ast.push_expr(
+					Expression::Error,
+					TextSpan::new(end, token.span.start),
+				)
+			};
 		let end = parser.ast.exprs.spans[usize::from(initial)].end;
 		Ok(Spanned {
 			span: TextSpan::new(param.span.start, end),
@@ -3580,19 +3090,8 @@ impl<'ctx> Parser<'ctx> {
 		// An `if` is no jump target: a label on it is reported, and the `if`
 		// read without it.
 		if let Some(label) = label {
-			self.diagnostics.push(
-				Diagnostic::error()
-					.with_code(DiagnosticCode::LabelOnIf.code())
-					.with_message("an `if` cannot be labelled")
-					.with_label(
-						Label::primary(self.file_id, label.span).with_message(
-							"a label names a `block` or a `loop`",
-						),
-					)
-					.with_note(
-						"write it on a block around the `if`: `block :label { if .. }`",
-					),
-			);
+			self.diagnostics
+				.push(SyntaxDiagnostic::LabelOnIf { label: label.span });
 		}
 		Ok(self.ast.push_expr(
 			Expression::IfElse {
@@ -3635,11 +3134,10 @@ impl<'ctx> Parser<'ctx> {
 		let arrow = parser.lexer.next_if(Token::FatArrow);
 		let token = parser.lexer.peek();
 		if arrow.is_none() {
-			parser.diagnostics.push(report_unexpected_token(
-				parser.file_id,
-				token,
-				Token::FatArrow,
-			));
+			parser.diagnostics.push(SyntaxDiagnostic::UnexpectedToken {
+				received: token,
+				expected: Token::FatArrow,
+			});
 		}
 		// A braced body is the arm's own block; a bare expression must be
 		// separated by a comma like a statement.
@@ -3664,7 +3162,7 @@ impl<'ctx> Parser<'ctx> {
 			if arrow.is_some() {
 				parser
 					.diagnostics
-					.push(report_expected_expression(parser.file_id, token));
+					.push(SyntaxDiagnostic::ExpectedExpression { token });
 			}
 			let start = arrow.map_or(pattern_span.end, |arrow| arrow.span.end);
 			let expr = parser.ast.push_expr(
@@ -3704,10 +3202,14 @@ impl<'ctx> Parser<'ctx> {
 					Ok(left)
 				}
 				_ => {
-					self.diagnostics.push(report_type_args_not_allowed(
-						self.file_id,
-						TextSpan::new(colons.span.start, args.span.end),
-					));
+					self.diagnostics.push(
+						SyntaxDiagnostic::TypeArgsNotAllowed {
+							span: TextSpan::new(
+								colons.span.start,
+								args.span.end,
+							),
+						},
+					);
 					Err(())
 				}
 			};
@@ -3718,7 +3220,7 @@ impl<'ctx> Parser<'ctx> {
 		// (`x.` then `host::f()`) still reads `x`'s member.
 		let bad = self.lexer.peek();
 		self.diagnostics
-			.push(report_invalid_namespace(self.file_id, bad.span));
+			.push(SyntaxDiagnostic::InvalidNamespace { span: bad.span });
 		Ok(left)
 	}
 
@@ -3790,11 +3292,11 @@ impl<'ctx> Parser<'ctx> {
 			Some(close) => close.span,
 			None => {
 				let next = self.lexer.peek();
-				self.push_unclosed_delimiter(
-					Delimiter::Bracket,
-					open_span.start,
+				self.diagnostics.push(SyntaxDiagnostic::UnclosedDelimiter {
+					delimiter: Delimiter::Bracket,
+					open: open_span.start,
 					next,
-				);
+				});
 				TextSpan::empty_at(next.span.start)
 			}
 		};
@@ -3953,10 +3455,9 @@ impl<'ctx> Parser<'ctx> {
 				// expression's path.
 				_ => {
 					let bad = parser.lexer.peek();
-					parser.diagnostics.push(report_invalid_namespace(
-						parser.file_id,
-						bad.span,
-					));
+					parser.diagnostics.push(
+						SyntaxDiagnostic::InvalidNamespace { span: bad.span },
+					);
 					segments.push(PathSegment::missing(colons.span.end));
 					break;
 				}
@@ -4072,7 +3573,7 @@ impl<'ctx> Parser<'ctx> {
 				let span = parser.lexer.next().span;
 				parser
 					.diagnostics
-					.push(report_redundant_local(parser.file_id, span));
+					.push(SyntaxDiagnostic::RedundantLocal { span });
 				Err(())
 			}
 			Token::Identifier | Token::Keyword(_) => {
@@ -4080,11 +3581,10 @@ impl<'ctx> Parser<'ctx> {
 			}
 			_ => {
 				let token = parser.lexer.next();
-				parser.diagnostics.push(report_unexpected_token(
-					parser.file_id,
-					token,
-					Token::Identifier,
-				));
+				parser.diagnostics.push(SyntaxDiagnostic::UnexpectedToken {
+					received: token,
+					expected: Token::Identifier,
+				});
 				Err(())
 			}
 		}
@@ -4127,19 +3627,19 @@ impl<'ctx> Parser<'ctx> {
 			end = eq.span.end;
 		}
 		let token = parser.lexer.peek();
-		let value =
-			if assigned.is_some() && Self::starts_expression(token.inner) {
-				parser.parse_expression(BindingPower::Default)?
-			} else {
-				parser.diagnostics.push(report_missing_local_initializer(
-					parser.file_id,
-					token.span,
-				));
-				parser.ast.push_expr(
-					Expression::Error,
-					TextSpan::new(end, token.span.start),
-				)
-			};
+		let value = if assigned.is_some()
+			&& Self::starts_expression(token.inner)
+		{
+			parser.parse_expression(BindingPower::Default)?
+		} else {
+			parser.diagnostics.push(
+				SyntaxDiagnostic::MissingLocalInitializer { span: token.span },
+			);
+			parser.ast.push_expr(
+				Expression::Error,
+				TextSpan::new(end, token.span.start),
+			)
+		};
 
 		let span = TextSpan::new(
 			local_keyword.span.start,
@@ -4318,23 +3818,9 @@ impl<'ctx> Parser<'ctx> {
 			Delimiters::BRACES,
 			|parser: &mut Parser| -> Result<Spanned<EnumVariant>, ()> {
 				if let Some(dots) = parser.lexer.next_if(Token::DotDot) {
-					parser.diagnostics.push(
-						Diagnostic::error()
-							.with_code(DiagnosticCode::RestInEnumBody.code())
-							.with_message("an enum body lists variants only")
-							.with_label(
-								Label::primary(parser.file_id, dots.span)
-									.with_message(
-										"an enum's variants are all its values",
-									),
-							)
-							.with_note(
-								"for named values of a wider type, write a struct \
-								 holding it with constants in its impl: \
-								 `struct Name(pub value: Type);` and \
-								 `impl Name { pub const A: Self = Self(0); }`",
-							),
-					);
+					parser.diagnostics.push(SyntaxDiagnostic::RestInEnumBody {
+						span: dots.span,
+					});
 					return Err(());
 				}
 				let Spanned {
@@ -4462,11 +3948,10 @@ impl<'ctx> Parser<'ctx> {
 		{
 			return self.parse_type_path_ending();
 		}
-		self.diagnostics.push(report_unexpected_token(
-			self.file_id,
-			token,
-			Token::Identifier,
-		));
+		self.diagnostics.push(SyntaxDiagnostic::UnexpectedToken {
+			received: token,
+			expected: Token::Identifier,
+		});
 		let gap = TextSpan::new(after, token.span.start);
 		Ok((
 			self.push_path(smallvec![PathSegment::missing_in(gap)]),
@@ -4475,14 +3960,14 @@ impl<'ctx> Parser<'ctx> {
 	}
 
 	/// Reports the next token if it is one of `rejected`, the tokens a bound
-	/// takes there and an impl header does not ([`report_impl_header_token`]).
+	/// takes there and an impl header does not ([`SyntaxDiagnostic::ImplHeaderToken`]).
 	fn reject_in_impl_header(&mut self, rejected: &[Token]) -> Result<(), ()> {
 		if !rejected.contains(&self.lexer.peek().inner) {
 			return Ok(());
 		}
 		let token = self.lexer.next();
 		self.diagnostics
-			.push(report_impl_header_token(self.file_id, token));
+			.push(SyntaxDiagnostic::ImplHeaderToken { token });
 		Err(())
 	}
 
@@ -4580,16 +4065,9 @@ impl<'ctx> Parser<'ctx> {
 		let delimiters = if parser.lexer.peek().inner == Token::OpenBrace {
 			let brace = parser.lexer.peek();
 			parser.diagnostics.push(
-				Diagnostic::error()
-					.with_code(
-						DiagnosticCode::StructFieldsNeedParentheses.code(),
-					)
-					.with_message("struct fields are written in parentheses")
-					.with_label(
-						Label::primary(parser.file_id, brace.span)
-							.with_message("expected `(`"),
-					)
-					.with_note("write `struct Name(field: Type, ...);`"),
+				SyntaxDiagnostic::StructFieldsNeedParentheses {
+					brace: brace.span,
+				},
 			);
 			Delimiters::BRACES
 		} else {
@@ -4777,9 +4255,7 @@ impl<'ctx> Parser<'ctx> {
 				// A `use` imports nothing from the host, so no field names it.
 				if let Some(name) = external_name {
 					parser.diagnostics.push(
-						report_invalid_item(parser.file_id, name).with_message(
-							"a `use` item has no host field name",
-						),
+						SyntaxDiagnostic::HostFieldNameOnUse { span: name },
 					);
 				}
 				let use_span = parser.lexer.next().span;
@@ -4796,10 +4272,11 @@ impl<'ctx> Parser<'ctx> {
 			Some(Keyword::Func) => {
 				let (header, scope) = parser.parse_function_header()?;
 				if let Some(params) = scope.and_then(|scope| scope.params) {
-					parser.diagnostics.push(report_imported_generics(
-						parser.file_id,
-						params.span,
-					));
+					parser.diagnostics.push(
+						SyntaxDiagnostic::ImportedGenerics {
+							params: params.span,
+						},
+					);
 				}
 				Ok(Spanned {
 					inner: ImportEntry::Declaration {
@@ -4838,7 +4315,7 @@ impl<'ctx> Parser<'ctx> {
 			_ => {
 				parser
 					.diagnostics
-					.push(report_invalid_item(parser.file_id, token.span));
+					.push(SyntaxDiagnostic::InvalidItem { span: token.span });
 				Err(())
 			}
 		}
@@ -4945,7 +4422,7 @@ impl<'ctx> Parser<'ctx> {
 		}
 		parser
 			.diagnostics
-			.push(report_expected_use_path(parser.file_id, token));
+			.push(SyntaxDiagnostic::ExpectedUsePath { received: token });
 		let missing = Spanned {
 			inner: Keyword::Error.symbol(),
 			span: TextSpan::new(use_span.end, token.span.start),
@@ -5028,10 +4505,11 @@ impl<'ctx> Parser<'ctx> {
 					(UsePackageRest::Path(rest), end)
 				}
 				_ => {
-					parser.diagnostics.push(report_expected_use_segment(
-						parser.file_id,
-						token,
-					));
+					parser.diagnostics.push(
+						SyntaxDiagnostic::ExpectedUseSegment {
+							received: token,
+						},
+					);
 					let at = colons.span.end;
 					let missing = Spanned {
 						inner: Keyword::Error.symbol(),
@@ -5071,18 +4549,9 @@ impl<'ctx> Parser<'ctx> {
 			});
 		}
 
-		parser.diagnostics.push(
-			Diagnostic::error()
-				.with_code(DiagnosticCode::MissingPackageAlias.code())
-				.with_message(
-					"a package import requires an `as` alias or a `::` path",
-				)
-				.with_label(
-					SourceSpan::new(parser.file_id, token.span)
-						.primary_label()
-						.with_message("expected `as <name>` or `::` here"),
-				),
-		);
+		parser
+			.diagnostics
+			.push(SyntaxDiagnostic::MissingPackageAlias { span: token.span });
 		let missing = Spanned {
 			inner: Keyword::Error.symbol(),
 			span: TextSpan::new(head_end, head_end),
@@ -5170,10 +4639,11 @@ impl<'ctx> Parser<'ctx> {
 				// A missing name: reported, and kept as the error symbol, so
 				// the prefix is still resolved. The token is left alone.
 				_ => {
-					parser.diagnostics.push(report_expected_use_segment(
-						parser.file_id,
-						token,
-					));
+					parser.diagnostics.push(
+						SyntaxDiagnostic::ExpectedUseSegment {
+							received: token,
+						},
+					);
 					let at = colons.span.end;
 					let missing = Spanned {
 						inner: Keyword::Error.symbol(),
@@ -5282,7 +4752,7 @@ impl<'ctx> Parser<'ctx> {
 				let token = parser.lexer.peek();
 				parser
 					.diagnostics
-					.push(report_invalid_item(parser.file_id, token.span));
+					.push(SyntaxDiagnostic::InvalidItem { span: token.span });
 				return Err(());
 			}
 		};
@@ -5306,16 +4776,11 @@ impl<'ctx> Parser<'ctx> {
 				parser.expect_identifier()?
 			}
 			_ => {
-				parser.diagnostics.push(
-					Diagnostic::error()
-						.with_code(DiagnosticCode::MissingImportAlias.code())
-						.with_message("import requires an `as` alias")
-						.with_label(
-							SourceSpan::new(parser.file_id, token.span)
-								.primary_label()
-								.with_message("expected `as <name>` here"),
-						),
-				);
+				parser
+					.diagnostics
+					.push(SyntaxDiagnostic::MissingImportAlias {
+						span: token.span,
+					});
 
 				let recovery_point = token.span.start;
 				Spanned {

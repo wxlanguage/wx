@@ -2,7 +2,6 @@
 //! checker and the formatter read. The lexer and the parser are its two
 //! submodules.
 
-use codespan_reporting::diagnostic::Diagnostic;
 use string_interner::symbol::SymbolU32;
 
 // Compatibility exports for existing compiler consumers.
@@ -13,13 +12,13 @@ use std::marker::PhantomData;
 use crate::{
 	diagnostics::{TextOffset, TextSpan},
 	index::index_newtype,
-	vfs::FileId,
 };
 
 mod lexer;
 mod parser;
 #[cfg(test)]
 mod printer;
+mod syntax_diagnostic;
 #[cfg(test)]
 mod tests;
 
@@ -27,6 +26,7 @@ mod tests;
 #[doc(hidden)]
 pub use lexer::bench_lex_to_eof;
 pub use parser::Parser;
+pub use syntax_diagnostic::SyntaxDiagnostic;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CommentKind {
@@ -48,7 +48,7 @@ pub struct CommentMap(pub Box<[Comment]>);
 pub struct Parsed {
 	pub ast: AST,
 	pub comments: CommentMap,
-	pub diagnostics: Vec<Diagnostic<FileId>>,
+	pub diagnostics: Vec<SyntaxDiagnostic>,
 }
 
 impl CommentMap {

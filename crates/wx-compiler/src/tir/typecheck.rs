@@ -3296,7 +3296,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 					}
 					ConcreteTypes::Closed(members) => members
 						.iter()
-						.find(|member| !allows_unary(member.ty.inner, op))
+						.find(|member| !allows_unary(member.ty, op))
 						.map(|&member| {
 							let at = self.context().source_span(expr);
 							self.sema.report_typeset_member(
@@ -6922,7 +6922,7 @@ mod tests {
 		// Every `Integer` is at most 8 bytes, so its size fits `u8` and any
 		// `M::Size` without a bound saying so. `Wide` has a 300-byte member,
 		// which `u8` cannot count; an unbounded `T`'s size is unknown.
-		let case = TestCase::new(indoc! {r#"
+		let source = indoc! {r#"
 				struct Block(bytes: [u8; 300]);
 				typeset Wide: Sized { u8, Block }
 				func size<T: Integer>() -> u8 { T::SIZE }
@@ -6932,7 +6932,8 @@ mod tests {
 				func wide<T: Wide>() -> u16 { T::SIZE }
 				func narrow<T: Wide>() -> u8 { T::SIZE }
 				func unbounded<T: Sized>() -> u8 { T::SIZE }
-			"#});
+			"#};
+		let case = TestCase::new(source);
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::UnrepresentableConstant,
 			DiagnosticCode::UnrepresentableConstant,
@@ -6967,6 +6968,14 @@ mod tests {
 			)
 		);
 		assert_eq!(labels[1], (vec!["its value is not known here"], 1));
+		// The member label points where the typeset lists it.
+		let member = case.sema.diagnostics[0]
+			.labels
+			.iter()
+			.find(|label| label.message == "`Block` is a member of `Wide` here")
+			.unwrap();
+		let at = source.find("Block }").unwrap();
+		assert_eq!(member.range, at..at + "Block".len());
 	}
 
 	#[test]

@@ -239,7 +239,7 @@ pub struct EnumSignature {
 /// legal `impl` target) still gets a slot here, carrying `TypeIndex::ERROR`,
 /// same reasoning as a duplicate struct field still getting its own slot.
 pub struct TypeSetSignature {
-	pub(super) members: Box<[Spanned<TypeIndex>]>,
+	pub(super) members: Box<[TypeIndex]>,
 }
 
 /// A `const`'s resolved type — covers both a free top-level `const` and a
@@ -266,15 +266,12 @@ impl ConstantSignature {
 pub struct InherentImplSignature {
 	/// See `AliasSignature::generic_params`.
 	pub generic_params: GenericFrameIdx,
-	target: Spanned<TypeIndex>,
+	target: TypeIndex,
 }
 
 impl InherentImplSignature {
-	pub fn target(&self) -> Spanned<FrameType> {
-		Spanned {
-			inner: FrameType::new(self.generic_params, self.target.inner),
-			span: self.target.span,
-		}
+	pub fn target(&self) -> FrameType {
+		FrameType::new(self.generic_params, self.target)
 	}
 }
 
@@ -285,15 +282,12 @@ pub struct TraitImplSignature {
 	/// Applied package arguments of the implemented trait (empty when the trait
 	/// is in an unparameterized package).
 	pub trait_args: TypeList,
-	target: Spanned<TypeIndex>,
+	target: TypeIndex,
 }
 
 impl TraitImplSignature {
-	pub fn target(&self) -> Spanned<FrameType> {
-		Spanned {
-			inner: FrameType::new(self.generic_params, self.target.inner),
-			span: self.target.span,
-		}
+	pub fn target(&self) -> FrameType {
+		FrameType::new(self.generic_params, self.target)
 	}
 }
 
@@ -1023,7 +1017,7 @@ impl Semantics {
 				self.trait_impls[usize::from(index)].as_ref()?.target
 			}
 		};
-		Some((impl_kind, target.inner))
+		Some((impl_kind, target))
 	}
 
 	/// Type arguments written on an impl's `Self`, which already names the
@@ -1038,21 +1032,29 @@ impl Semantics {
 		impl_kind: ImplKind,
 	) -> Diagnostic<FileId> {
 		// `Self` resolves only past the impl's header.
-		let (impl_file, target) = match impl_kind {
-			ImplKind::Inherent(index) => (
-				self.decls.inherent_impls[usize::from(index)].file_id,
-				self.inherent_impls[usize::from(index)]
-					.as_ref()
-					.unwrap()
-					.target,
-			),
-			ImplKind::Trait(index) => (
-				self.decls.trait_impls[usize::from(index)].file_id,
-				self.trait_impls[usize::from(index)]
-					.as_ref()
-					.unwrap()
-					.target,
-			),
+		let (impl_file, target_span, target) = match impl_kind {
+			ImplKind::Inherent(index) => {
+				let decl = &self.decls.inherent_impls[usize::from(index)];
+				(
+					decl.file_id,
+					decl.target_span,
+					self.inherent_impls[usize::from(index)]
+						.as_ref()
+						.unwrap()
+						.target,
+				)
+			}
+			ImplKind::Trait(index) => {
+				let decl = &self.decls.trait_impls[usize::from(index)];
+				(
+					decl.file_id,
+					decl.target_span,
+					self.trait_impls[usize::from(index)]
+						.as_ref()
+						.unwrap()
+						.target,
+				)
+			}
 		};
 		let impl_frame = self
 			.impl_frame(impl_kind)
@@ -1062,7 +1064,7 @@ impl Semantics {
 				strings,
 				self.assumption_envs.written(impl_frame),
 			)
-			.display_type(target.inner);
+			.display_type(target);
 		let diagnostic = Diagnostic::error()
 			.with_code(DiagnosticCode::TypeArgumentsNotAllowed.code())
 			.with_message("type arguments are not allowed on `Self`")
@@ -1080,13 +1082,13 @@ impl Semantics {
 				SourceSpan::new(file_id, segment.ident.span)
 					.secondary_label()
 					.with_message("not allowed on `Self`"),
-				SourceSpan::new(impl_file, target.span)
+				SourceSpan::new(impl_file, target_span)
 					.secondary_label()
 					.with_message(format!(
 						"`Self` is `{target_name}` in this impl"
 					)),
 			]);
-		match self.types.resolve(target.inner) {
+		match self.types.resolve(target) {
 			Type::Struct { struct_index, .. } => {
 				let name = self.decls.name(*struct_index);
 				diagnostic.with_note(format!(
@@ -1110,7 +1112,7 @@ impl Semantics {
 			.as_ref()
 			.ok_or(SolverError::Pending)?;
 		Ok(self.types.match_impl_target(
-			header.target().inner,
+			header.target(),
 			receiver,
 			&self.generic_frames,
 		))
@@ -1145,7 +1147,7 @@ impl Semantics {
 	pub(super) fn typeset_members(
 		&self,
 		typeset_index: TypesetIdx,
-	) -> &[Spanned<TypeIndex>] {
+	) -> &[TypeIndex] {
 		&self.typesets[usize::from(typeset_index)].members
 	}
 
@@ -1223,10 +1225,7 @@ impl Semantics {
 				Some(TraitImplSignature {
 					generic_params: generic_frame,
 					trait_args: TypeList::EMPTY,
-					target: Spanned {
-						inner: function_type,
-						span: name_span,
-					},
+					target: function_type,
 				});
 		}
 	}
@@ -1348,7 +1347,6 @@ impl Semantics {
 		obligations: &mut Vec<TypeObligation>,
 		file_id: FileId,
 		global_index: GlobalIdx,
-		name: Spanned<SymbolU32>,
 		mut_at: Option<TextOffset>,
 		value: Spanned<TypeIndex>,
 	) -> SignatureLocation {
@@ -1397,10 +1395,7 @@ impl Semantics {
 			Some(TraitImplSignature {
 				generic_params: pkg_frame,
 				trait_args: TypeList::EMPTY,
-				target: Spanned {
-					inner: global_type,
-					span: name.span,
-				},
+				target: global_type,
 			});
 		if let Some(mut_trait_impl_index) = mut_trait_impl_index {
 			debug_assert!(mut_at.is_some());
@@ -1408,10 +1403,7 @@ impl Semantics {
 				Some(TraitImplSignature {
 					generic_params: pkg_frame,
 					trait_args: TypeList::EMPTY,
-					target: Spanned {
-						inner: global_type,
-						span: name.span,
-					},
+					target: global_type,
 				});
 		}
 		SignatureLocation::Global(global_index)
@@ -3811,7 +3803,6 @@ impl<'ast> SemanticsBuilder<'ast> {
 		file_id: FileId,
 		namespace: Scope,
 		memory_index: MemoryIdx,
-		name: Spanned<SymbolU32>,
 		size: ast::TypeId,
 	) -> SignatureLocation {
 		let memory_decl = &sema.decls.memories[usize::from(memory_index)];
@@ -3878,10 +3869,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			Some(TraitImplSignature {
 				generic_params: pkg_frame,
 				trait_args: TypeList::EMPTY,
-				target: Spanned {
-					inner: memory_type,
-					span: name.span,
-				},
+				target: memory_type,
 			});
 		SignatureLocation::Memory(memory_index)
 	}
@@ -4428,7 +4416,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			}
 			AstNodeRef::Memory { memory_index, item } => {
 				let item = &ast.item(item);
-				let ast::Item::Memory { name, size, .. } = item else {
+				let ast::Item::Memory { size, .. } = item else {
 					unreachable!()
 				};
 				self.resolve_memory_signature(
@@ -4437,7 +4425,6 @@ impl<'ast> SemanticsBuilder<'ast> {
 					file_id,
 					namespace,
 					memory_index,
-					*name,
 					*size,
 				)
 			}
@@ -4453,8 +4440,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				else {
 					unreachable!("an imported declaration's entry")
 				};
-				let ast::ImportDeclaration::Memory { name, size, .. } =
-					import_block
+				let ast::ImportDeclaration::Memory { size, .. } = import_block
 				else {
 					unreachable!()
 				};
@@ -4464,7 +4450,6 @@ impl<'ast> SemanticsBuilder<'ast> {
 					file_id,
 					namespace,
 					memory_index,
-					*name,
 					*size,
 				)
 			}
@@ -4516,7 +4501,6 @@ impl<'ast> SemanticsBuilder<'ast> {
 					obligations,
 					file_id,
 					global_index,
-					*name,
 					*mut_at,
 					value,
 				)
@@ -4533,9 +4517,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 				else {
 					unreachable!("an imported declaration's entry")
 				};
-				let ast::ImportDeclaration::Global {
-					name, ty, mut_at, ..
-				} = import_block
+				let ast::ImportDeclaration::Global { ty, mut_at, .. } =
+					import_block
 				else {
 					unreachable!()
 				};
@@ -4565,7 +4548,6 @@ impl<'ast> SemanticsBuilder<'ast> {
 					obligations,
 					file_id,
 					global_index,
-					*name,
 					*mut_at,
 					value,
 				)
@@ -4725,10 +4707,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				sema.inherent_impls[usize::from(block_index)] =
 					Some(InherentImplSignature {
 						generic_params: frame,
-						target: Spanned {
-							inner: target_type,
-							span: target.span(self.ast(file_id)),
-						},
+						target: target_type,
 					});
 				if !sema.generic_frames.param_types(frame).is_empty() {
 					obligations.push(TypeObligation::ImplRequirements {
@@ -4952,10 +4931,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					Some(TraitImplSignature {
 						generic_params: frame,
 						trait_args,
-						target: Spanned {
-							inner: target_type,
-							span: target.span(self.ast(file_id)),
-						},
+						target: target_type,
 					});
 				if !sema.generic_frames.param_types(frame).is_empty() {
 					obligations.push(TypeObligation::ImplRequirements {
@@ -5209,10 +5185,6 @@ impl<'ast> SemanticsBuilder<'ast> {
 						m,
 						sema.impl_dispatch.trait_header(impl_index).target,
 					);
-					let target_spanned = Spanned {
-						inner: member_ty,
-						span: m.span(self.ast(file_id)),
-					};
 					// No frame of its own: a typeset member is a concrete type
 					// (or depends only on enclosing package parameters), and the
 					// synthetic impl has no members of its own to write a `Self`
@@ -5224,9 +5196,9 @@ impl<'ast> SemanticsBuilder<'ast> {
 						Some(TraitImplSignature {
 							generic_params: pkg_frame,
 							trait_args,
-							target: target_spanned,
+							target: member_ty,
 						});
-					resolved_members.push(target_spanned);
+					resolved_members.push(member_ty);
 				}
 
 				sema.typesets[usize::from(typeset_index)] = TypeSetSignature {
@@ -10516,8 +10488,8 @@ pub(super) mod tests {
 				.inner,
 			case.trait_index("Tr"),
 		);
-		assert_eq!(trait_header.target.inner, TypeIndex::ERROR);
-		assert_eq!(inherent_header.target.inner, trait_header.target.inner);
+		assert_eq!(trait_header.target, TypeIndex::ERROR);
+		assert_eq!(inherent_header.target, trait_header.target);
 		assert!(case.sema.impl_dispatch.is_empty());
 	}
 
@@ -10651,11 +10623,12 @@ pub(super) mod tests {
 			enum Bool(value: u8) { False = 0, True = 1 }
 			struct Char(value: u32);
 		"});
-		let target =
-			ImplTarget::from_type(case.sema.types.resolve(
-				case.sema.trait_impls[0].as_ref().unwrap().target.inner,
-			))
-			.unwrap();
+		let target = ImplTarget::from_type(
+			case.sema
+				.types
+				.resolve(case.sema.trait_impls[0].as_ref().unwrap().target),
+		)
+		.unwrap();
 		assert_eq!(case.sema.impl_dispatch.trait_candidates(target).len(), 1);
 		assert_eq!(
 			case.sema.diagnostics.len(),
@@ -10747,7 +10720,7 @@ pub(super) mod tests {
 				.is_none()
 		);
 		assert!(matches!(
-			case.sema.types.resolve(header.target.inner),
+			case.sema.types.resolve(header.target),
 			Type::Struct { .. }
 		));
 	}
@@ -15574,9 +15547,9 @@ pub(super) mod tests {
 				case.trait_impl_function_signature("S", "Service", name);
 			assert_eq!(
 				case.sema.types.list(signature.param_types),
-				[header.target.inner]
+				[header.target]
 			);
-			assert_eq!(signature.return_type, header.target.inner);
+			assert_eq!(signature.return_type, header.target);
 			assert_eq!(signature.generic_params, header.generic_params);
 		}
 	}
@@ -15611,16 +15584,13 @@ pub(super) mod tests {
 		let outer =
 			case.sema.generic_frames.param_types(header.generic_params)[0];
 		let get = case.trait_impl_function_signature("Wrap", "Service", "get");
-		assert_eq!(
-			case.sema.types.list(get.param_types)[0],
-			header.target.inner
-		);
+		assert_eq!(case.sema.types.list(get.param_types)[0], header.target);
 		assert_eq!(case.sema.types.list(get.param_types)[1], outer);
 		assert_eq!(
 			case.sema.types.list(get.param_types)[2],
 			case.sema.generic_frames.param_types(get.generic_params)[0]
 		);
-		assert_eq!(get.return_type, header.target.inner);
+		assert_eq!(get.return_type, header.target);
 		assert_eq!(
 			case.sema.generic_frames.parent(get.generic_params),
 			Some(header.generic_params)
@@ -15628,11 +15598,8 @@ pub(super) mod tests {
 		let shadow =
 			case.trait_impl_function_signature("Wrap", "Service", "shadow");
 		assert_ne!(case.sema.types.list(shadow.param_types)[1], outer);
-		assert_eq!(
-			case.sema.types.list(shadow.param_types)[0],
-			header.target.inner
-		);
-		assert_eq!(shadow.return_type, header.target.inner);
+		assert_eq!(case.sema.types.list(shadow.param_types)[0], header.target);
+		assert_eq!(shadow.return_type, header.target);
 		assert_eq!(
 			case.trait_impl_const_signature("Wrap", "Service", "VALUE")
 				.ty,
@@ -16632,10 +16599,7 @@ pub(super) mod tests {
 			"{:?}",
 			case.sema.diagnostics
 		);
-		assert_eq!(
-			case.typeset_signature("Int").members[0].inner,
-			TypeIndex::U32
-		);
+		assert_eq!(case.typeset_signature("Int").members[0], TypeIndex::U32);
 		let target =
 			ImplTarget::from_type(case.sema.types.resolve(TypeIndex::U32))
 				.unwrap();
@@ -22359,7 +22323,7 @@ pub(super) mod tests {
 				.unwrap();
 			assert_ne!(header.generic_params, GenericFrameIdx::ROOT, "{path}");
 			let get = case.inherent_function_signature(path, "get");
-			assert_eq!(get.return_type, header.target.inner, "{path}");
+			assert_eq!(get.return_type, header.target, "{path}");
 			assert_eq!(get.generic_params, header.generic_params, "{path}");
 		}
 		let plain = case.sema.inherent_impls
@@ -22378,7 +22342,7 @@ pub(super) mod tests {
 			[usize::from(case.trait_impl_index("Plain", "Service"))]
 		.as_ref()
 		.unwrap();
-		assert_eq!(make.return_type, header.target.inner);
+		assert_eq!(make.return_type, header.target);
 		// Each written `Self`, in source order: the trait's is its parameter,
 		// every impl's names that impl.
 		let referents: Vec<_> = SOURCE

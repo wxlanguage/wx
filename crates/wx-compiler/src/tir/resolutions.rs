@@ -307,13 +307,11 @@ impl Semantics {
 				[usize::from(index)]
 			.as_ref()?
 			.target()
-			.inner
 			.as_written(),
 			Definition::TraitImplTarget(index) => self.trait_impls
 				[usize::from(index)]
 			.as_ref()?
 			.target()
-			.inner
 			.as_written(),
 			_ => return None,
 		};
@@ -374,15 +372,14 @@ impl Semantics {
 				self.field_definition(owner, field)
 			}
 			Definition::InherentImplTarget(index) => {
-				let header =
-					self.inherent_impls[usize::from(index)].as_ref()?;
-				let file = decls.inherent_impls[usize::from(index)].file_id;
-				Some(SourceSpan::new(file, header.target().span))
+				self.inherent_impls[usize::from(index)].as_ref()?;
+				let decl = &decls.inherent_impls[usize::from(index)];
+				Some(SourceSpan::new(decl.file_id, decl.target_span))
 			}
 			Definition::TraitImplTarget(index) => {
-				let header = self.trait_impls[usize::from(index)].as_ref()?;
-				let file = decls.trait_impls[usize::from(index)].file_id;
-				Some(SourceSpan::new(file, header.target().span))
+				self.trait_impls[usize::from(index)].as_ref()?;
+				let decl = &decls.trait_impls[usize::from(index)];
+				Some(SourceSpan::new(decl.file_id, decl.target_span))
 			}
 			Definition::Parameter {
 				function,

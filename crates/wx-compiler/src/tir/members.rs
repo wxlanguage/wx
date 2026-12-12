@@ -1438,7 +1438,7 @@ impl Semantics {
 			else {
 				continue;
 			};
-			let pattern = header.target().inner;
+			let pattern = header.target();
 			let count = self.generic_frames.generic_count(pattern.frame());
 			let mut slots =
 				SmallVec::<[Option<TypeIndex>; INLINE_GENERIC_ARGS]>::from_elem(
@@ -1617,13 +1617,11 @@ impl Semantics {
 				[usize::from(index)]
 			.as_ref()?
 			.target()
-			.inner
 			.in_own_frame(),
 			Definition::TraitImplTarget(index) => self.trait_impls
 				[usize::from(index)]
 			.as_ref()?
 			.target()
-			.inner
 			.in_own_frame(),
 			Definition::Member(MemberKind::AssociatedType(index)) => {
 				if !matches!(
@@ -2574,7 +2572,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			};
 			let frame = header.generic_params;
 			let Some(impl_args) = sema.types.match_impl_target(
-				header.target().inner,
+				header.target(),
 				receiver,
 				&sema.generic_frames,
 			) else {

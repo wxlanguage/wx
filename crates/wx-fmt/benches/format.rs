@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use wx_compiler::ast::{Keyword, Parser};
-use wx_compiler::vfs::{FileOrigin, Files};
 use wx_fmt::{RendererConfig, format};
 
 struct Counting;
@@ -68,19 +67,11 @@ fn main() {
 		}
 	}
 	sources.sort();
-	let mut files = Files::new();
 	let mut strings = Keyword::create_interner();
 	let inputs: Vec<_> = sources
 		.iter()
 		.filter_map(|(path, source)| {
-			let id = files
-				.add(
-					path.display().to_string(),
-					source.clone(),
-					FileOrigin::Local,
-				)
-				.unwrap();
-			let parsed = Parser::parse(id, &files, &mut strings);
+			let parsed = Parser::parse(source, &mut strings);
 			if !parsed.diagnostics.is_empty() {
 				eprintln!(
 					"skipping source with parse diagnostics: {}",

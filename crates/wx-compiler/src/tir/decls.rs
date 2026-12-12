@@ -350,6 +350,9 @@ pub struct TraitDecl {
 #[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
 pub struct TraitImplDecl {
 	pub file_id: FileId,
+	/// Where the target type is written; a synthetic impl's is the name of
+	/// the item it is synthesized for.
+	pub target_span: TextSpan,
 	pub namespace: Scope,
 	pub members: Vec<TraitMemberDecl>,
 	#[cfg_attr(
@@ -362,6 +365,8 @@ pub struct TraitImplDecl {
 #[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
 pub struct InherentImplDecl {
 	pub file_id: FileId,
+	/// Where the target type is written.
+	pub target_span: TextSpan,
 	pub namespace: Scope,
 	#[cfg_attr(
 		test,
@@ -3718,6 +3723,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 		);
 		self.push_trait_impl(TraitImplDecl {
 			file_id,
+			target_span: name_span,
 			namespace,
 			members: vec![TraitMemberDecl {
 				kind: MemberKind::AssociatedType(size_assoc_type_index),
@@ -3748,6 +3754,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 		);
 		self.push_trait_impl(TraitImplDecl {
 			file_id,
+			target_span: name_span,
 			namespace,
 			members: vec![TraitMemberDecl {
 				kind: MemberKind::AssociatedType(value_assoc_type_index),
@@ -3761,6 +3768,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 		let mut_trait_impl_index = mutable.then(|| {
 			self.push_trait_impl(TraitImplDecl {
 				file_id,
+				target_span: name_span,
 				namespace,
 				members: Vec::new(),
 				bindings: FxHashMap::default(),
@@ -3798,6 +3806,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 		);
 		self.push_trait_impl(TraitImplDecl {
 			file_id,
+			target_span: name_span,
 			namespace,
 			members: vec![
 				TraitMemberDecl {
@@ -3816,6 +3825,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 		});
 		let function_impl_index = self.push_trait_impl(TraitImplDecl {
 			file_id,
+			target_span: name_span,
 			namespace,
 			members: Vec::new(),
 			bindings: FxHashMap::default(),
@@ -5177,7 +5187,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				});
 				debug_assert_eq!(trait_index, actual_index);
 			}
-			ast::Item::InherentImpl { items, .. } => {
+			ast::Item::InherentImpl { target, items, .. } => {
 				if let Some(pub_at) = pub_at {
 					self.diagnostics.push(
 						report_visibility_not_permitted(file_id, pub_at)
@@ -5371,6 +5381,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 
 				let actual_index = self.push_inherent_impl(InherentImplDecl {
 					file_id,
+					target_span: target.span(ast),
 					namespace,
 					members,
 					bindings,
@@ -5688,9 +5699,10 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				let member_impls: Box<[TraitImplIdx]> = ast
 					.list(*members)
 					.iter()
-					.map(|_| {
+					.map(|member| {
 						self.push_trait_impl(TraitImplDecl {
 							file_id,
+							target_span: member.span(ast),
 							namespace,
 							members: Vec::new(),
 							bindings: FxHashMap::default(),
@@ -5712,7 +5724,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					},
 				});
 			}
-			ast::Item::TraitImpl { items, .. } => {
+			ast::Item::TraitImpl { target, items, .. } => {
 				// A trait impl and its members are reachable exactly where the
 				// trait is, so a `pub` on either decides nothing.
 				let member_pubs = ast
@@ -5734,6 +5746,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				// function's `Call` and `Function`) take slots after it.
 				let block_index = self.push_trait_impl(TraitImplDecl {
 					file_id,
+					target_span: target.span(ast),
 					namespace,
 					members: Vec::new(),
 					bindings: FxHashMap::default(),
@@ -5938,6 +5951,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 
 				self.trait_impls[usize::from(block_index)] = TraitImplDecl {
 					file_id,
+					target_span: target.span(ast),
 					namespace,
 					bindings,
 					members,

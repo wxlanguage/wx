@@ -4,13 +4,13 @@ use std::fmt::Write as _;
 use codespan_reporting::diagnostic::{Diagnostic, Label};
 
 use super::clauses::{AssumptionEnvIdx, BindingRef, Readiness};
-use super::decls::{ConstIdx, MemberOwner, TypesetIdx};
+use super::decls::{ConstIdx, MemberOwner, TraitImplIdx, TypesetIdx};
 use super::eval::{EvaluatedConst, ResolvedConstant};
 use super::numbers::{DecimalFloat, FloatRangeError};
 use super::signatures::Semantics;
 use super::solver::{NormalizationDepth, RewriteMode, SolverError};
 use super::types::{GenericFrameOwner, Substitution, Type, TypeIndex};
-use crate::ast::{Spanned, StringInterner, UnaryOp};
+use crate::ast::{StringInterner, UnaryOp};
 use crate::{
 	diagnostics::{DiagnosticCode, SourceSpan, TextOffset, TextSpan},
 	vfs::FileId,
@@ -409,11 +409,13 @@ impl Float {
 	}
 }
 
-/// A member of a typeset, `ty` spanned where the typeset lists it.
+/// A member of a typeset: its type, and the synthetic impl that makes it
+/// one, which records where the typeset lists it.
 #[derive(Clone, Copy)]
 pub(super) struct TypesetMember {
 	pub(super) typeset: TypesetIdx,
-	pub(super) ty: Spanned<TypeIndex>,
+	pub(super) impl_index: TraitImplIdx,
+	pub(super) ty: TypeIndex,
 }
 
 /// The concrete types a type may be. An untyped value given the type must be
@@ -437,7 +439,7 @@ impl ConcreteTypes {
 			ConcreteTypes::Target(ty) => f(*ty),
 			ConcreteTypes::Open => false,
 			ConcreteTypes::Closed(members) => {
-				members.iter().all(|member| f(member.ty.inner))
+				members.iter().all(|member| f(member.ty))
 			}
 		}
 	}
@@ -451,7 +453,7 @@ impl ConcreteTypes {
 			ConcreteTypes::Open => None,
 			ConcreteTypes::Closed(members) => {
 				members.iter().try_fold(IntegerRange::ALL, |held, member| {
-					Some(held.intersection(range(member.ty.inner)?))
+					Some(held.intersection(range(member.ty)?))
 				})
 			}
 		}
@@ -463,7 +465,7 @@ impl ConcreteTypes {
 			ConcreteTypes::Target(ty) => f(*ty),
 			ConcreteTypes::Open => false,
 			ConcreteTypes::Closed(members) => {
-				members.iter().any(|member| f(member.ty.inner))
+				members.iter().any(|member| f(member.ty))
 			}
 		}
 	}
@@ -791,7 +793,7 @@ impl Semantics {
 		let mut member_args = args.to_vec();
 		let mut extremes: Option<MemberExtremes> = None;
 		for member in members {
-			member_args[position] = member.ty.inner;
+			member_args[position] = member.ty;
 			let UntypedValue::Known(value) =
 				self.untyped_value(strings, env, constant, &member_args)?
 			else {
@@ -846,13 +848,16 @@ impl Semantics {
 		let mut members: Vec<TypesetMember> = self
 			.typeset_members(first)
 			.iter()
-			.map(|&ty| TypesetMember { typeset: first, ty })
+			.zip(&self.decls.typesets[usize::from(first)].member_impls)
+			.map(|(&ty, &impl_index)| TypesetMember {
+				typeset: first,
+				impl_index,
+				ty,
+			})
 			.collect();
 		for typeset in typesets {
 			let others = self.typeset_members(typeset);
-			members.retain(|member| {
-				others.iter().any(|other| other.inner == member.ty.inner)
-			});
+			members.retain(|member| others.contains(&member.ty));
 		}
 		ConcreteTypes::Closed(members)
 	}
@@ -1043,7 +1048,7 @@ impl Semantics {
 			ConcreteTypes::Closed(members) => {
 				let Some(&member) = members
 					.iter()
-					.find(|member| self.holds(member.ty.inner, value).is_err())
+					.find(|member| self.holds(member.ty, value).is_err())
 				else {
 					return Ok(());
 				};
@@ -1212,7 +1217,7 @@ impl Semantics {
 		at: SourceSpan,
 	) -> Diagnostic<FileId> {
 		let formatter = self.type_formatter_in(strings, env);
-		let member_name = formatter.display_type(member.ty.inner);
+		let member_name = formatter.display_type(member.ty);
 		write!(
 			what,
 			" is not representable by every type `{}` may be",
@@ -1239,10 +1244,10 @@ impl Semantics {
 		let typeset_name = strings
 			.resolve(self.decls.item(decl.loc).name.inner)
 			.unwrap();
-		let member_name = self
-			.type_formatter_in(strings, env)
-			.display_type(member.ty.inner);
-		SourceSpan::new(self.decls.file_id(decl.loc), member.ty.span)
+		let member_name =
+			self.type_formatter_in(strings, env).display_type(member.ty);
+		let impl_decl = &self.decls.trait_impls[usize::from(member.impl_index)];
+		SourceSpan::new(impl_decl.file_id, impl_decl.target_span)
 			.secondary_label()
 			.with_message(format!(
 				"`{member_name}` is a member of `{typeset_name}` here"
@@ -1310,7 +1315,7 @@ impl Semantics {
 			RejectedValue::ForMember(MemberValue { member, value }) => {
 				format!(
 					"its value `{value}` for `{}` is out of range for `{ty}`",
-					formatter.display_type(member.ty.inner)
+					formatter.display_type(member.ty)
 				)
 			}
 		};

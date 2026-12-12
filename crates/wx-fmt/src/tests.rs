@@ -25,7 +25,7 @@ impl TestCase {
 				vfs::FileOrigin::Local,
 			)
 			.unwrap();
-		let parsed = ast::Parser::parse(file_id, &files, &mut interner);
+		let parsed = ast::Parser::parse(source, &mut interner);
 
 		TestCase {
 			interner,
@@ -33,7 +33,11 @@ impl TestCase {
 			file_id,
 			ast: parsed.ast,
 			comments: parsed.comments,
-			diagnostics: parsed.diagnostics,
+			diagnostics: parsed
+				.diagnostics
+				.into_iter()
+				.map(|diagnostic| diagnostic.diagnostic(file_id, source))
+				.collect(),
 		}
 	}
 }

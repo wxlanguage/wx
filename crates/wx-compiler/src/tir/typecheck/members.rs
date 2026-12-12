@@ -1026,7 +1026,7 @@ impl BodyBuilder<'_, '_> {
 				&& let Some(header) =
 					&self.sema.inherent_impls[usize::from(impl_index)]
 			{
-				let pattern = header.target().inner;
+				let pattern = header.target();
 				let frame = pattern.frame();
 				let count = self.sema.generic_frames.generic_count(frame);
 				let mut args: ImplArgs = self.fill_infer_vars(
@@ -1086,7 +1086,7 @@ impl BodyBuilder<'_, '_> {
 			&& let Some(header) =
 				&self.sema.trait_impls[usize::from(impl_index)]
 		{
-			let pattern = header.target().inner;
+			let pattern = header.target();
 			let frame = pattern.frame();
 			let count = self.sema.generic_frames.generic_count(frame);
 			let mut impl_args: ImplArgs = self.fill_infer_vars(

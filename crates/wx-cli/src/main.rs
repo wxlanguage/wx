@@ -506,7 +506,10 @@ fn cmd_format(project_path: &str, files: Option<&[String]>, check: bool) {
 		// `check`, which only report and abort; `format` overwrites the
 		// file in place, so rendering and writing a recovered, error-laden
 		// AST back over the original would silently corrupt it instead.
-		if selection.parse_diagnostics[index].has_errors() {
+		if selection.parse_diagnostics[index]
+			.iter()
+			.any(ast::SyntaxDiagnostic::is_error)
+		{
 			eprintln!(
 				"error: '{}' has syntax errors, skipping (run `wx check \
 				 {}` for details)",

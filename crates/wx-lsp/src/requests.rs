@@ -11,7 +11,7 @@ use tower_lsp_server::ls_types::{
 	SemanticTokensRangeParams, SemanticTokensRangeResult, SemanticTokensResult,
 	TextEdit, Uri,
 };
-use wx_compiler::diagnostics::Diagnostics as _;
+use wx_compiler::ast::SyntaxDiagnostic;
 use wx_compiler::symbols::Keyword;
 
 use crate::convert::{
@@ -184,7 +184,11 @@ pub(crate) fn format(
 			Path::new(module.file_path.as_str()) == path.as_path()
 		})?;
 	let ast = compilation.ast(module.file_id);
-	if compilation.parse_diagnostics(module.file_id).has_errors() {
+	if compilation
+		.parse_diagnostics(module.file_id)
+		.iter()
+		.any(SyntaxDiagnostic::is_error)
+	{
 		return None;
 	}
 	let file = compilation.files.get(module.file_id).ok()?;

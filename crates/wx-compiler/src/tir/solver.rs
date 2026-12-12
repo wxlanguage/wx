@@ -905,7 +905,6 @@ impl Semantics {
 			.as_ref()
 			.expect("a member with a value has a resolved impl header")
 			.target()
-			.inner
 			.in_own_frame();
 		let trait_frame = self.traits[usize::from(trait_index)].generic_params;
 		let root = self.types.intern_projection(
@@ -1219,7 +1218,7 @@ impl Semantics {
 		else {
 			return Err(SolverError::Pending);
 		};
-		let target = header.target().inner.in_own_frame();
+		let target = header.target().in_own_frame();
 		match self.decls.select_trait_member(
 			member.impl_index,
 			MemberKind::AssociatedType(member.declaration),
@@ -3123,8 +3122,7 @@ impl Semantics {
 		else {
 			return Err(SolverError::Pending);
 		};
-		let (header_trait_args, target) =
-			(header.trait_args, header.target().inner);
+		let (header_trait_args, target) = (header.trait_args, header.target());
 		self.match_impl_target_and_bounds(
 			strings,
 			assumption_context,

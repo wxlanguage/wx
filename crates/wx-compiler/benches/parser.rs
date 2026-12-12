@@ -138,12 +138,12 @@ fn main() {
 	// One parse of the corpus, counted. The interner is warmed first, so its
 	// own growth is not counted as the tree's.
 	for &id in &ids {
-		drop(Parser::parse(id, &files, &mut strings));
+		drop(Parser::parse(&files.get(id).unwrap().source, &mut strings));
 	}
 	COUNTING.store(true, Relaxed);
 	let trees: Vec<_> = ids
 		.iter()
-		.map(|&id| Parser::parse(id, &files, &mut strings))
+		.map(|&id| Parser::parse(&files.get(id).unwrap().source, &mut strings))
 		.collect();
 	let retained = LIVE.load(Relaxed);
 	COUNTING.store(false, Relaxed);
@@ -177,7 +177,10 @@ fn main() {
 	let parse = fastest(iterations, || {
 		let start = Instant::now();
 		for &id in &ids {
-			trees.push(Parser::parse(id, &files, &mut strings));
+			trees.push(Parser::parse(
+				&files.get(id).unwrap().source,
+				&mut strings,
+			));
 		}
 		let parse = start.elapsed();
 		let start = Instant::now();
