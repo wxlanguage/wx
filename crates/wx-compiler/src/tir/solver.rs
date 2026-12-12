@@ -3728,10 +3728,13 @@ impl Semantics {
 							RejectedValue::Unknown
 						}
 						UntypedValue::Abstract(members) => {
+							let read = self
+								.types
+								.intern_const_ref(constant, &[subject]);
 							match self.abstract_constant_rejection(
 								strings,
 								assumption_context,
-								(subject, constant),
+								read,
 								members,
 								ty,
 							)? {

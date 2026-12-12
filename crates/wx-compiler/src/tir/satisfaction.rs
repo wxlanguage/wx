@@ -731,21 +731,14 @@ impl Semantics {
 					..
 				} => {
 					let at = self.binding_span(source);
+					let read =
+						self.types.intern_const_ref(constant, &[subject]);
 					match value {
 						RejectedValue::Known(_)
 						| RejectedValue::ForMember(_) => self.report_unrepresentable_constant(
-							strings,
-							env,
-							at,
-							(subject, constant),
-							ty,
-							value,
-							None,
+							strings, env, at, read, ty, value, None,
 						),
 						RejectedValue::Unknown => {
-							let read = self
-								.types
-								.intern_const_ref(constant, &[subject]);
 							let formatter =
 								self.type_formatter_in(strings, env);
 							let clause = format!(
@@ -941,15 +934,19 @@ impl Semantics {
 					value,
 					source,
 					..
-				} => self.report_unrepresentable_constant(
-					strings,
-					assumption_context,
-					SourceSpan::new(reference.file_id, at),
-					(subject, constant),
-					ty,
-					value,
-					Some((source, owner)),
-				),
+				} => {
+					let read =
+						self.types.intern_const_ref(constant, &[subject]);
+					self.report_unrepresentable_constant(
+						strings,
+						assumption_context,
+						SourceSpan::new(reference.file_id, at),
+						read,
+						ty,
+						value,
+						Some((source, owner)),
+					)
+				}
 			};
 			self.diagnostics.push(diagnostic);
 		}

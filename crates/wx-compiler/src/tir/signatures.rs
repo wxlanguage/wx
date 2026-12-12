@@ -11843,6 +11843,24 @@ pub(super) mod tests {
 		));
 	}
 
+	/// A package's constant is generic over the package's parameters: inside
+	/// it, where they are not known, an untyped one has no value.
+	#[test]
+	fn a_package_constant_has_no_value_where_its_parameters_are_not_known() {
+		let case = TestCase::new(indoc! {"
+			pub package type M: Memory::{ Size == u32 };
+			const PAGE: const_int = 4;
+			const TYPED: u32 = 4;
+			func page() -> u32 { PAGE }
+			func typed() -> u32 { TYPED }
+		"});
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::UnrepresentableConstant]);
+		case.diagnostics().assert_error_saying(
+			"constant `PAGE<M>` cannot be represented as `u32`",
+		);
+	}
+
 	#[test]
 	fn package_params_work_across_modules_bounds_items_and_bodies() {
 		let case = TestCase::new(indoc! {"
@@ -11856,7 +11874,6 @@ pub(super) mod tests {
 			struct Buf(ptr: M::&[u8; CAP]);
 			struct Wrap<T>(val: T, ptr: M::&u8, fixed: Fixed<CAP>);
 			type Ptr = M::&u8;
-			const K: const_int = 4;
 			const LEN: u32 = CAP;
 			global G: u32 = CAP;
 			memory heap: u32;
@@ -11886,7 +11903,6 @@ pub(super) mod tests {
 			func use_buf(b: Buf, w: Wrap<Ptr>) -> (M::Size, Flag) {
 				local _ = G;
 				local _ = heap;
-				local _: i32 = K;
 				local _ = LEN;
 				local _ = b.read();
 				local _ = Buf::cap();

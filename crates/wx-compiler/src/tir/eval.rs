@@ -383,7 +383,8 @@ pub(super) enum ResolvedConstant {
 	/// The `SELF` of a function, global or memory: the item's own value,
 	/// which is zero-sized.
 	Item,
-	/// A trait's declaration whose `Self` is not known here.
+	/// Not known here: a trait's declaration over a `Self` that is not, or
+	/// another constant read with arguments that are still parameters.
 	Abstract,
 }
 
@@ -2155,6 +2156,11 @@ impl Semantics {
 		let MemberOwner::Trait(trait_index) =
 			self.decls.constants[usize::from(constant)].owner
 		else {
+			// Generic over its frame's parameters: not evaluated before they
+			// are known.
+			if args.iter().any(|&arg| self.types.has_param(arg)) {
+				return Ok(ResolvedConstant::Abstract);
+			}
 			return Ok(ResolvedConstant::Instance(
 				self.instance(constant, args),
 			));
@@ -4165,5 +4171,32 @@ mod tests {
 			"constant `<Wrap<u8> as Count>::N` cannot be represented as `u8`",
 		);
 		assert_eq!(case.value("FITS"), [ConstScalar::u32(6)]);
+	}
+
+	/// An impl's constant is generic over the impl's parameters, whether its
+	/// value reads them or not: a generic body reads it without a value, and
+	/// the use is reported, not the constant's definition.
+	#[test]
+	fn an_impl_constant_has_no_value_where_its_parameters_are_not_known() {
+		let case = TestCase::new(indoc! {r#"
+				struct Wrap<T>(value: T);
+				impl<T: Sized> Wrap<T> {
+					const FIXED: const_int = 7;
+					const SIZED: const_int = T::SIZE * 2;
+				}
+				func fixed<T: Sized>() -> u32 { Wrap::<T = T>::FIXED }
+				func sized<T: Sized>() -> u32 { Wrap::<T = T>::SIZED }
+				func known() -> u32 { Wrap::<T = u16>::SIZED }
+			"#});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::UnrepresentableConstant,
+			DiagnosticCode::UnrepresentableConstant,
+		]);
+		case.diagnostics().assert_error_saying(
+			"constant `FIXED<T>` cannot be represented as `u32`",
+		);
+		case.diagnostics().assert_error_saying(
+			"constant `SIZED<T>` cannot be represented as `u32`",
+		);
 	}
 }

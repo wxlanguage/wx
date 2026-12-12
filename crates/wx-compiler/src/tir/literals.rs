@@ -637,9 +637,9 @@ pub(super) fn allows_unary(ty: TypeIndex, op: UnaryOp) -> bool {
 pub(super) enum UntypedValue {
 	Known(i128),
 	KnownFloat(DecimalFloat),
-	/// A trait's constant over a `Self` not known here: a representability
-	/// clause says what it is representable as, or the values the typeset
-	/// members `Self` may be give it.
+	/// Not known here (`ResolvedConstant::Abstract`): a representability
+	/// clause says what it is representable as, or, for a trait's constant,
+	/// the values the typeset members its `Self` may be give it.
 	Abstract(MemberValues),
 	/// It has no value; why was reported where it is.
 	Failed,
@@ -764,9 +764,9 @@ impl Semantics {
 		})
 	}
 
-	/// `constant`, a trait's, read for each typeset member its `Self` in
-	/// `args` may be, when it is an integer constant and each member gives it
-	/// a value; no values otherwise.
+	/// `constant` read for each typeset member its `Self` in `args` may be,
+	/// when it is a trait's integer constant and each member gives it a value;
+	/// no values otherwise.
 	fn member_values(
 		&mut self,
 		strings: &StringInterner,
@@ -777,7 +777,7 @@ impl Semantics {
 		let MemberOwner::Trait(trait_index) =
 			self.decls.constants[usize::from(constant)].owner
 		else {
-			unreachable!("only a trait's constant resolves to `Abstract`")
+			return Ok(UntypedValue::Abstract(MemberValues::Unknown));
 		};
 		if self.constants[usize::from(constant)].ty().as_written()
 			!= TypeIndex::CONST_INT
@@ -918,16 +918,29 @@ impl Semantics {
 	}
 
 	/// Whether a representability clause in `env`, or on a declaration along
-	/// `subject`'s projection path, says `subject`'s `constant` is
+	/// its `Self`'s projection path, says the constant `reference` names is
 	/// representable as `ty` (normalized).
 	pub(super) fn assumed_representable(
 		&mut self,
 		strings: &StringInterner,
 		env: AssumptionEnvIdx,
-		subject: TypeIndex,
-		constant: ConstIdx,
+		reference: TypeIndex,
 		ty: TypeIndex,
 	) -> Result<bool, SolverError> {
+		let Type::ConstRef {
+			constant,
+			type_args,
+		} = *self.types.resolve(reference)
+		else {
+			unreachable!("an abstract constant is read through a reference")
+		};
+		let MemberOwner::Trait(trait_index) =
+			self.decls.constants[usize::from(constant)].owner
+		else {
+			return Ok(false);
+		};
+		let subject = self.types.list(type_args)
+			[self.trait_receiver_position(trait_index)];
 		let tables = self.clause_tables();
 		let sources = tables.declarations_of(
 			&self.types,
@@ -982,15 +995,16 @@ impl Semantics {
 		Ok(false)
 	}
 
-	/// Why `subject`'s abstract `constant`, of the typeset member values
-	/// `members`, is not representable as `ty`; `None` when it is: every
-	/// member's value is, or a representability clause in scope says so. A
-	/// clause takes precedence, as it narrows the members a caller may pass.
+	/// Why the abstract constant `reference` names, of the typeset member
+	/// values `members`, is not representable as `ty`; `None` when it is:
+	/// every member's value is, or a representability clause in scope says
+	/// so. A clause takes precedence, as it narrows the members a caller may
+	/// pass.
 	pub(super) fn abstract_constant_rejection(
 		&mut self,
 		strings: &StringInterner,
 		env: AssumptionEnvIdx,
-		(subject, constant): (TypeIndex, ConstIdx),
+		reference: TypeIndex,
 		members: MemberValues,
 		ty: TypeIndex,
 	) -> Result<Option<RejectedValue>, SolverError> {
@@ -1009,7 +1023,7 @@ impl Semantics {
 				}
 			}
 		};
-		if self.assumed_representable(strings, env, subject, constant, ty)? {
+		if self.assumed_representable(strings, env, reference, ty)? {
 			return Ok(None);
 		}
 		Ok(Some(rejected))
@@ -1289,19 +1303,21 @@ impl Semantics {
 			)
 	}
 
-	/// `subject`'s `constant` is not representable as `ty`, which the entry
-	/// `source` requires; `value` is what is known of its value here.
+	/// The constant `read` names is not representable as `ty`, which the
+	/// entry `source` requires; `value` is what is known of its value here.
 	pub(super) fn report_unrepresentable_constant(
 		&mut self,
 		strings: &StringInterner,
 		env: AssumptionEnvIdx,
 		reference: SourceSpan,
-		(subject, constant): (TypeIndex, ConstIdx),
+		read: TypeIndex,
 		ty: TypeIndex,
 		value: RejectedValue,
 		source: Option<(BindingRef, GenericFrameOwner)>,
 	) -> Diagnostic<FileId> {
-		let read = self.types.intern_const_ref(constant, &[subject]);
+		let Type::ConstRef { constant, .. } = *self.types.resolve(read) else {
+			unreachable!("an unrepresentable constant is read by a reference")
+		};
 		let formatter = self.type_formatter_in(strings, env);
 		let (read, ty) =
 			(formatter.display_type(read), formatter.display_type(ty));
@@ -1344,9 +1360,18 @@ impl Semantics {
 		}
 		// A bound narrows the members a caller may pass, too.
 		if !matches!(value, RejectedValue::Known(_)) {
-			diagnostic = diagnostic.with_note(format!(
-				"state it in a bound: `Trait::{{ const {name}: {ty} }}`"
-			));
+			diagnostic = diagnostic.with_note(
+				match self.decls.constants[usize::from(constant)].owner {
+					MemberOwner::Trait(_) => format!(
+						"state it in a bound: `Trait::{{ const {name}: {ty} }}`"
+					),
+					_ => format!(
+						"`{name}` is generic over the parameters of the impl or \
+						 package declaring it, and is not evaluated before they \
+						 are known"
+					),
+				},
+			);
 		}
 		diagnostic
 	}

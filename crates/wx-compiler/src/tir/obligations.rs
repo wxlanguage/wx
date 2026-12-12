@@ -786,15 +786,11 @@ impl Semantics {
 				));
 				Err(SolverError::Poisoned)
 			}
-			NamedLength::Abstract {
-				subject,
-				constant,
-				members,
-			} => {
+			NamedLength::Abstract { read, members } => {
 				let Some(rejected) = self.abstract_constant_rejection(
 					strings,
 					assumption_context,
-					(subject, constant),
+					read,
 					members,
 					size,
 				)?
@@ -805,7 +801,7 @@ impl Semantics {
 					strings,
 					assumption_context,
 					reference,
-					(subject, constant),
+					read,
 					size,
 					rejected,
 					None,
@@ -956,8 +952,7 @@ impl Semantics {
 				)? {
 					UntypedValue::Known(value) => NamedLength::Known(value),
 					UntypedValue::Abstract(members) => NamedLength::Abstract {
-						subject: args[0],
-						constant,
+						read: length,
 						members,
 					},
 					UntypedValue::KnownFloat(_) => {
@@ -1115,7 +1110,7 @@ impl Semantics {
 					let Some(rejected) = self.abstract_constant_rejection(
 						strings,
 						assumption_context,
-						(args[0], const_index),
+						constant,
 						members,
 						expected,
 					)?
@@ -1126,7 +1121,7 @@ impl Semantics {
 						strings,
 						assumption_context,
 						reference,
-						(args[0], const_index),
+						constant,
 						expected,
 						rejected,
 						None,
@@ -1155,12 +1150,11 @@ enum NamedLength {
 	/// A typed constant or a constant parameter, of this integer type: any of
 	/// its values.
 	Range(TypeIndex),
-	/// An untyped trait constant over a `Self` not known here: a
-	/// representability clause, or its value for each typeset member that
-	/// `Self` may be, says what it fits.
+	/// An untyped constant not known here, `read`: a representability
+	/// clause, or a trait constant's value for each typeset member its `Self`
+	/// may be, says what it fits.
 	Abstract {
-		subject: TypeIndex,
-		constant: ConstIdx,
+		read: TypeIndex,
 		members: MemberValues,
 	},
 	/// Not an integer: no length.

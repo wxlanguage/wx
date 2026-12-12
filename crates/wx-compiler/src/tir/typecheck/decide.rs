@@ -268,13 +268,15 @@ impl BodyContext<'_> {
 			}
 			UntypedValue::Failed => None,
 			UntypedValue::Abstract(members) => {
-				let subject = self.normalized(args[0]);
+				let args: ImplArgs =
+					args.iter().map(|&arg| self.normalized(arg)).collect();
+				let read = self.sema.types.intern_const_ref(constant, &args);
 				let Some(rejected) = self
 					.sema
 					.abstract_constant_rejection(
 						self.strings,
 						env,
-						(subject, constant),
+						read,
 						members,
 						target,
 					)
@@ -286,7 +288,7 @@ impl BodyContext<'_> {
 					self.strings,
 					self.assumption_env,
 					self.source_span(expr),
-					(subject, constant),
+					read,
 					target,
 					rejected,
 					None,
