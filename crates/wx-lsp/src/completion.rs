@@ -23,13 +23,13 @@ use tower_lsp_server::ls_types::{
 };
 use wx_compiler::ast::{
 	AST, Block, BlockId, BoundExpression, BoundId, Branch, Comment, CommentMap,
-	ConstArgument, ConstId, Destructure, EnumVariant, ExprId, Expression,
-	FunctionHeader, FunctionTypeParam, GenericArgument, GenericBinding,
-	GenericBindingKind, GenericParam, ImportDeclaration, ImportEntry, InColumn,
-	Item, ItemId, ItemScope, List, NamedList, PatId, Path, PathSegment,
-	Pattern, PatternElement, PatternFieldItem, QualifiedPathRoot, Spanned,
-	Statement, TypeExpression, TypeId, UsePackageRest, UseTree, WherePredicate,
-	rest_span,
+	ConstArgument, ConstId, ConstPath, Destructure, EnumVariant, ExprId,
+	Expression, FunctionHeader, FunctionTypeParam, GenericArgument,
+	GenericBinding, GenericBindingKind, GenericParam, ImportDeclaration,
+	ImportEntry, InColumn, Item, ItemId, ItemScope, List, NamedList, PatId,
+	Path, PathSegment, Pattern, PatternElement, PatternFieldItem,
+	QualifiedPathRoot, Spanned, Statement, TypeExpression, TypeId,
+	UsePackageRest, UseTree, WherePredicate, rest_span,
 };
 use wx_compiler::diagnostics::{SourceSpan, TextOffset, TextSpan};
 use wx_compiler::tir::{
@@ -677,7 +677,8 @@ impl Cursor<'_> {
 				default,
 				..
 			} => Within::Signature(Anchor::Name(name.span)).position(
-				self.scope(item_scope)
+				item_scope
+					.and_then(|scope| self.scope(scope))
 					.or_else(|| self.bound((*bounds)?))
 					.or_else(|| self.ty((*default)?)),
 			),
@@ -701,14 +702,16 @@ impl Cursor<'_> {
 				}),
 			Item::Struct { name, fields, .. } => {
 				Within::Signature(Anchor::Name(name.span)).position(
-					self.scope(item_scope)
+					item_scope
+						.and_then(|scope| self.scope(scope))
 						.or_else(|| self.ty(self.node(*fields)?.ty?)),
 				)
 			}
 			Item::TypeAlias {
 				name, bounds, body, ..
 			} => Within::Signature(Anchor::Name(name.span)).position(
-				self.scope(item_scope)
+				item_scope
+					.and_then(|scope| self.scope(scope))
 					.or_else(|| self.bound((*bounds)?))
 					.or_else(|| self.ty((*body)?)),
 			),
@@ -741,7 +744,9 @@ impl Cursor<'_> {
 						supertraits
 							.as_ref()
 							.and_then(|bounds| self.bound(*bounds))
-							.or_else(|| self.scope(item_scope)),
+							.or_else(|| {
+								item_scope.and_then(|scope| self.scope(scope))
+							}),
 					)
 					// An associated type is read in the trait's scope, where
 					// `Self` is the trait's.
@@ -969,8 +974,8 @@ impl Cursor<'_> {
 		body: Option<BlockId>,
 	) -> Option<Position> {
 		let name = header.name.span;
-		let site = self
-			.scope(scope)
+		let site = scope
+			.and_then(|scope| self.scope(scope))
 			.or_else(|| self.ty(self.node(header.params)?.ty?))
 			.or_else(|| self.ty(header.result?));
 		Within::Signature(Anchor::Name(name))
@@ -1000,8 +1005,8 @@ impl Cursor<'_> {
 	) -> Option<Position> {
 		let header =
 			Within::Signature(Anchor::ImplTarget(target.span(self.ast)));
-		let site = self
-			.scope(scope)
+		let site = scope
+			.and_then(|scope| self.scope(scope))
 			.or_else(|| {
 				self.path(self.ast.list(trait_name?.segments), NameUse::Trait)
 			})
@@ -1035,19 +1040,21 @@ impl Cursor<'_> {
 	}
 
 	/// An item's scope: its `<...>` parameters, then its `where (...)`
-	/// predicates, each a subject type and its bound.
-	fn scope(&self, scope: Option<ItemScope>) -> Option<Site> {
-		let scope = scope?;
+	/// predicates, a bound's subject and bound or a constant's clause.
+	fn scope(&self, scope: ItemScope) -> Option<Site> {
 		scope
 			.params
 			.and_then(|params| match self.node(params.list)? {
 				GenericParam::Type { bounds, .. } => self.bound(bounds?),
 				GenericParam::Const { ty, .. } => self.ty(ty),
 			})
-			.or_else(|| {
-				let WherePredicate::Bound { subject, bound } =
-					self.node(scope.predicates?.list)?;
-				self.ty(subject).or_else(|| self.bound(bound))
+			.or_else(|| match self.node(scope.predicates?.list)? {
+				WherePredicate::Bound { subject, bound } => {
+					self.ty(subject).or_else(|| self.bound(bound))
+				}
+				WherePredicate::Representable { constant, ty } => {
+					self.const_argument(constant).or_else(|| self.ty(ty))
+				}
 			})
 	}
 
@@ -1806,16 +1813,27 @@ impl Cursor<'_> {
 			return None;
 		}
 		match ast.constant(constant) {
-			ConstArgument::Path(segments) => {
+			ConstArgument::Named(ConstPath::Ident(name)) => {
+				let segment = PathSegment::new(Spanned {
+					inner: name,
+					span: ast.const_span(constant),
+				});
+				self.path(&[segment], NameUse::Constant)
+			}
+			ConstArgument::Named(ConstPath::Path(segments)) => {
 				self.path(ast.list(segments), NameUse::Constant)
 			}
-			ConstArgument::QualifiedPath { root, segments } => self
-				.qualified_path(
-					ast.qualified_root(root),
-					ast.list(segments),
-					NameUse::Constant,
-				),
-			ConstArgument::Grouped { inner, .. } => self.ty(inner),
+			ConstArgument::Named(ConstPath::QualifiedPath {
+				root,
+				segments,
+			}) => self.qualified_path(
+				ast.qualified_root(root),
+				ast.list(segments),
+				NameUse::Constant,
+			),
+			ConstArgument::Named(ConstPath::Grouped { inner, .. }) => {
+				self.ty(inner)
+			}
 			// A length not written yet (`[u8; ]`).
 			ConstArgument::Error => {
 				Some(Site::Reference(ReferenceSite::Name(NameUse::Constant)))

@@ -1,6 +1,7 @@
 # Constant clauses
 
-Status: designed 2026-12-10, nothing implemented. Supersedes the `is`
+Status: designed 2026-12-10. The `:` clause in `where (…)` is implemented
+(2026-12-12, "Constants in a generic frame"); comparisons are not. Supersedes the `is`
 syntax of `notes/pattern-types.md` (sets of values stay possible through
 `:`, see "Sets") and settles the open section of
 `notes/constant-parameters.md` ("constants whose type is not fixed by the
@@ -137,7 +138,7 @@ used; no generic body is checked again per instance.
 
 ## Constants in a generic frame
 
-Decided 2026-12-12, not implemented. A constant declared in a frame with
+Decided and implemented 2026-12-12. A constant declared in a frame with
 parameters is generic over them, whether its body names them or not: an
 impl's (`impl<T> Wrap<T> { const K: const_int = … }` is `K<T>`) and a
 package's (`const PAGE: const_int` in a package with `package type M` is
@@ -146,8 +147,19 @@ has no value in a generic body; a use that needs one (an untyped constant
 as a value, any constant as a length or constant argument) needs a clause:
 
 ```wx
-func g<T: Sized>() -> u32 where (const Wrap<T>::K: u32) { Wrap::<T = T>::K }
+func g<T: Sized>() -> u32 where (const <Wrap<T>>::K: u32) { Wrap::<T = T>::K }
 ```
+
+The clause's constant is written as a constant argument is
+(`<Wrap<T>>::K`, `Wrap::<T = T>::K`, `PAGE`, `<T as Array>::LEN`), and
+diagnostics suggest it in the `<Target>::K` form. It is a
+`Clause::Representable` about the constant's reference (`Type::ConstRef`),
+the same clause a bound's `Trait::{ const N: u8 }` entry states: assumed in
+the body (a value use or a length), proved at each use, by a caller's own
+clause or by the value its arguments give. Its subject is an untyped
+constant: a literal or a constant parameter is E2127, a typed constant
+E2102. A trait's `where` cannot state one yet (its constants' ranges belong
+in their declarations, "Open"); a trait-bound entry still can.
 
 - Whether an item is generic is what it declares, as for trait constants
   over an abstract `Self` (`C: Count::{ const N: u32 }`). A constant's body
@@ -165,13 +177,10 @@ func g<T: Sized>() -> u32 where (const Wrap<T>::K: u32) { Wrap::<T = T>::K }
 - Typed constants used as values need no value at check time and are
   unaffected.
 
-Today (2026-12-12) the checker instead evaluates such an instance with its
-parameters abstract (`untyped_value` through `instance_value`): one that
-never reads them is accepted, one that does fails with E2042 at the
-constant's definition, not at the use. As a length the same constant is
-already opaque (`<[u8; TYPED<M>] as Array>::LEN` is E2101 "not known
-here"), so value uses and lengths disagree. The rule makes them agree and
-removes evaluation with abstract arguments.
+Before, the checker evaluated such an instance with its parameters
+abstract: one that never read them was accepted, one that did failed with
+E2042 at the constant's definition, not at the use, and lengths were
+already opaque, so value uses and lengths disagreed.
 
 Considered and not taken: genericity by the parameters the body refers to
 (the body leaks into the interface, and `DEPENDS` still needs a clause), and
@@ -259,11 +268,11 @@ as it is.
 ## Order of work
 
 1. Untyped constants in impls (done 2026-12-12): `Vector::LANES` is back.
-2. Constants in a generic frame are opaque ("Constants in a generic
-   frame"): E2101 at the use, without evaluating; then the
-   `const <constant>: <type>` clause in `where (…)`, lowered to
-   `Clause::Representable` with a constant that is no trait's as its
-   subject, assumed in the body and proved at each call.
+2. Constants in a generic frame are opaque (done 2026-12-12, "Constants
+   in a generic frame"): E2101 at the use, without evaluating, and the
+   `const <constant>: <type>` clause in `where (…)`, a
+   `Clause::Representable` about the constant's reference, assumed in the
+   body and proved at each call.
 3. Item-level `where (…)` with type bounds and constant clauses; constant
    clauses in `Trait::{ … }`; untyped constant parameters with the
    representability check above.

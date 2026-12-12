@@ -4193,10 +4193,90 @@ mod tests {
 			DiagnosticCode::UnrepresentableConstant,
 		]);
 		case.diagnostics().assert_error_saying(
-			"constant `FIXED<T>` cannot be represented as `u32`",
+			"constant `FIXED` cannot be represented as `u32`",
 		);
 		case.diagnostics().assert_error_saying(
-			"constant `SIZED<T>` cannot be represented as `u32`",
+			"constant `SIZED` cannot be represented as `u32`",
 		);
+	}
+
+	/// `where (const C: T)` is assumed in the body, a length's included, and
+	/// proved at each use: by a caller's own clause for a type that implies
+	/// it, by the value for concrete arguments.
+	#[test]
+	fn a_constant_clause_is_assumed_in_the_body_and_proved_at_each_use() {
+		let case = TestCase::new(indoc! {r#"
+				struct Wrap<T>(value: T);
+				impl<T: Sized> Wrap<T> { const SIZED: const_int = T::SIZE * 100; }
+				memory heap: u32;
+				func small<T: Sized>() -> u8 where (const <Wrap<T>>::SIZED: u8) {
+					Wrap::<T = T>::SIZED
+				}
+				func wide<T: Sized>() -> u64 where (const Wrap::<T = T>::SIZED: u32) {
+					Wrap::<T = T>::SIZED
+				}
+				func length<T: Sized>(p: heap::&[u8; Wrap::<T = T>::SIZED])
+					where (const <Wrap<T>>::SIZED: u32) {}
+				func narrower<T: Sized>() -> u64 where (const <Wrap<T>>::SIZED: u16) {
+					wide::<T = T>()
+				}
+				func wider<T: Sized>() -> u64 where (const <Wrap<T>>::SIZED: u64) {
+					wide::<T = T>()
+				}
+				func fits() -> u8 { small::<T = u16>() }
+				func overflows() -> u8 { small::<T = u64>() }
+			"#});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::UnrepresentableConstant,
+			DiagnosticCode::UnrepresentableConstant,
+		]);
+		case.diagnostics()
+			.assert_error_labeled("its value `800` is out of range for `u8`");
+		case.diagnostics().assert_error_saying(
+			"constant `SIZED` cannot be represented as `u32`",
+		);
+	}
+
+	/// A use without the clause is told the clause to write, its constant
+	/// named as a clause names it.
+	#[test]
+	fn a_constant_without_a_clause_suggests_one() {
+		let case = TestCase::new(indoc! {r#"
+				struct Wrap<T>(value: T);
+				impl<T: Sized> Wrap<T> { const SIZED: const_int = T::SIZE; }
+				func open<T: Sized>() -> u32 { Wrap::<T = T>::SIZED }
+			"#});
+		let diagnostics = case.diagnostics();
+		diagnostics.assert_codes(&[DiagnosticCode::UnrepresentableConstant]);
+		let note = &diagnostics.errors().next().unwrap().notes;
+		assert_eq!(
+			note,
+			&["state it in a clause: `where (const <Wrap<T>>::SIZED: u32)`"]
+		);
+	}
+
+	/// A `const` clause names an untyped constant: not a constant parameter,
+	/// not a typed constant.
+	#[test]
+	fn a_constant_clause_names_an_untyped_constant() {
+		let case = TestCase::new(indoc! {r#"
+				const TYPED: u32 = 4;
+				func parameter<const N: u32>() where (const N: u8) {}
+				func typed() where (const TYPED: u8) {}
+			"#});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::ConstantParameterPredicate,
+			DiagnosticCode::TypedConstantBound,
+		]);
+	}
+
+	/// A trait's own constants are not stated in its `where` yet.
+	#[test]
+	fn a_constant_clause_on_a_trait_is_not_supported_yet() {
+		let case = TestCase::new(indoc! {r#"
+				trait Count where (const Self::N: u8) { const N: const_int; }
+			"#});
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::Unsupported]);
 	}
 }

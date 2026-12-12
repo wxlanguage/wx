@@ -4,8 +4,8 @@
 //! A source clause is one clause as written, names resolved, spans kept:
 //! `T: Container::{ Item == U }` on a parameter, its trait with its
 //! bindings (`Item = U`, `Item: Marker`, `const LEN: u8`, each a source
-//! binding). It is what diagnostics point at, stored once in the
-//! `SourceClauseArena`.
+//! binding), or a constant's `where (const Wrap<T>::K: u8)`. It is what
+//! diagnostics point at, stored once in the `SourceClauseArena`.
 //!
 //! A clause is one statement about types, a source clause flattened: `T: Tr`
 //! (a `TraitClause`), `<T as Tr>::A == X` (an `EqualityClause`), or a
@@ -65,15 +65,17 @@ use crate::diagnostics::{DiagnosticCode, SourceSpan};
 use crate::index::index_newtype;
 use crate::vfs::FileId;
 
-use super::decls::{DeclKind, Declarations, SignatureQuery, TraitIdx};
+use super::decls::{
+	DeclKind, Declarations, MemberOwner, SignatureQuery, TraitIdx,
+};
 use super::members::{ConstantTarget, TypeProjectionTarget};
 use super::signatures::{
 	AliasSignature, QueryInfo, Semantics, SemanticsBuilder, SignatureStatus,
 	TraitSignature,
 };
 use super::types::{
-	GenericFrameArena, GenericFrameIdx, Projection, Substitution, Type,
-	TypeIndex, TypeInterner, TypeList,
+	GenericFrameArena, GenericFrameIdx, ImplArgs, Projection, Substitution,
+	Type, TypeIndex, TypeInterner, TypeList,
 };
 
 mod normalization;
@@ -138,18 +140,86 @@ pub(super) struct TraitClause {
 	pub(super) origin: SourceClauseId,
 }
 
-/// The clause that `subject`'s value of the trait constant `constant` is `ty`
-/// (`const LEN: u8` on `T: Array` is `<T as Array>::LEN` representable as
-/// `u8`), stated by a bound. `source` is the written entry; `origin` as for
-/// `TraitClause`.
+/// The clause that the value of `constant`, a constant's reference
+/// (`Type::ConstRef`), is representable as `ty`: `const LEN: u8` on
+/// `T: Array` is `<T as Array>::LEN` representable as `u8`, and
+/// `where (const Wrap<T>::K: u8)` is `K` of `impl<T> Wrap<T>` read with
+/// `T`. `source` is where it is written; `origin` as for `TraitClause`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug))]
 pub(super) struct RepresentableClause {
-	pub(super) subject: TypeIndex,
-	pub(super) target: ConstantTarget,
+	pub(super) constant: TypeIndex,
 	pub(super) ty: TypeIndex,
-	pub(super) source: BindingRef,
+	pub(super) source: RepresentableSource,
 	pub(super) origin: SourceClauseId,
+}
+
+impl RepresentableClause {
+	/// The `Self` a trait constant's clause is about, the subject a path
+	/// over a parameter reaches it by; `None` for another constant's, which
+	/// is about its reference alone.
+	pub(super) fn trait_subject(
+		self,
+		types: &TypeInterner,
+		decls: &Declarations,
+	) -> Option<TypeIndex> {
+		trait_constant_subject(types, decls, self.constant)
+	}
+}
+
+/// The `Self` of `constant`, a reference to a trait's constant: the last of
+/// its arguments, after the trait's package's. `None` for another constant's.
+pub(super) fn trait_constant_subject(
+	types: &TypeInterner,
+	decls: &Declarations,
+	constant: TypeIndex,
+) -> Option<TypeIndex> {
+	let Type::ConstRef {
+		constant,
+		type_args,
+	} = *types.resolve(constant)
+	else {
+		return None;
+	};
+	match decls.constants[usize::from(constant)].owner {
+		MemberOwner::Trait(_) => types.list(type_args).last().copied(),
+		_ => None,
+	}
+}
+
+/// Whether `constant`, normalized, is a reference with no value yet: a
+/// trait's constant over an abstract `Self`, or another constant read with
+/// arguments that are still parameters.
+pub(super) fn is_abstract_constant(
+	types: &TypeInterner,
+	decls: &Declarations,
+	constant: TypeIndex,
+) -> bool {
+	if !matches!(types.resolve(constant), Type::ConstRef { .. }) {
+		return false;
+	}
+	match trait_constant_subject(types, decls, constant) {
+		Some(subject) => types.is_abstract(subject),
+		None => types.has_param(constant),
+	}
+}
+
+/// Where a representability clause is written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(any(debug_assertions, test), derive(Debug))]
+pub(super) enum RepresentableSource {
+	/// An entry of a trait bound (`T: Array::{ const LEN: u8 }`).
+	Binding(BindingRef),
+	/// A `where (const CONSTANT: Type)` predicate.
+	Predicate(SourceClauseId),
+}
+
+/// A `where (const CONSTANT: Type)` predicate, as written: its type and
+/// span. What it states is its `RepresentableClause`.
+#[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
+pub(super) struct ConstantClause {
+	pub(super) ty: Spanned<TypeIndex>,
+	pub(super) span: SourceSpan,
 }
 
 /// The clause `projection == value`, stated by a bound.
@@ -187,7 +257,7 @@ impl Clause {
 				a.projection == b.projection && a.value == b.value
 			}
 			(Clause::Representable(a), Clause::Representable(b)) => {
-				a.subject == b.subject && a.target == b.target && a.ty == b.ty
+				a.constant == b.constant && a.ty == b.ty
 			}
 			_ => false,
 		}
@@ -778,6 +848,7 @@ enum SourceClauseEntry {
 		span: SourceSpan,
 	},
 	Resolved(SourceClause),
+	Constant(ConstantClause),
 }
 
 impl SourceClauseArena {
@@ -803,15 +874,41 @@ impl SourceClauseArena {
 		id
 	}
 
+	/// A `where (const CONSTANT: Type)` predicate, resolved as it is
+	/// written.
+	pub(super) fn push_constant(
+		&mut self,
+		clause: ConstantClause,
+	) -> SourceClauseId {
+		let id = self.next_id();
+		self.entries.push(SourceClauseEntry::Constant(clause));
+		id
+	}
+
+	pub(super) fn constant(&self, id: SourceClauseId) -> &ConstantClause {
+		match &self.entries[usize::from(id)] {
+			SourceClauseEntry::Constant(clause) => clause,
+			_ => unreachable!("a representability predicate is a constant's"),
+		}
+	}
+
+	/// The ids of the trait bounds, a constant's predicates left out.
 	#[cfg(test)]
-	pub(super) fn ids(&self) -> impl Iterator<Item = SourceClauseId> + '_ {
-		(0..self.entries.len()).map(|index| SourceClauseId::new(index as u32))
+	pub(super) fn bound_ids(
+		&self,
+	) -> impl Iterator<Item = SourceClauseId> + '_ {
+		(self.entries.iter().enumerate())
+			.filter(|(_, entry)| {
+				!matches!(entry, SourceClauseEntry::Constant(_))
+			})
+			.map(|(index, _)| SourceClauseId::new(index as u32))
 	}
 
 	pub(super) fn span(&self, id: SourceClauseId) -> SourceSpan {
 		match &self.entries[usize::from(id)] {
 			SourceClauseEntry::Reserved { span, .. } => *span,
 			SourceClauseEntry::Resolved(bound) => bound.span,
+			SourceClauseEntry::Constant(clause) => clause.span,
 		}
 	}
 
@@ -819,6 +916,9 @@ impl SourceClauseArena {
 		match &self.entries[usize::from(id)] {
 			SourceClauseEntry::Reserved { trait_index, .. } => *trait_index,
 			SourceClauseEntry::Resolved(bound) => bound.trait_index,
+			SourceClauseEntry::Constant(_) => {
+				unreachable!("a constant's predicate names no trait")
+			}
 		}
 	}
 
@@ -826,6 +926,9 @@ impl SourceClauseArena {
 		match &self.entries[usize::from(id)] {
 			SourceClauseEntry::Reserved { trait_args, .. } => *trait_args,
 			SourceClauseEntry::Resolved(bound) => bound.trait_args,
+			SourceClauseEntry::Constant(_) => {
+				unreachable!("a constant's predicate names no trait")
+			}
 		}
 	}
 
@@ -851,6 +954,9 @@ impl SourceClauseArena {
 			SourceClauseEntry::Reserved { .. } => {
 				panic!("source bound has not finished resolving")
 			}
+			SourceClauseEntry::Constant(_) => {
+				unreachable!("a constant's predicate names no trait")
+			}
 		}
 	}
 
@@ -860,6 +966,9 @@ impl SourceClauseArena {
 		match &self.entries[usize::from(id)] {
 			SourceClauseEntry::Resolved(bound) => Some(bound),
 			SourceClauseEntry::Reserved { .. } => None,
+			SourceClauseEntry::Constant(_) => {
+				unreachable!("a constant's predicate names no trait")
+			}
 		}
 	}
 
@@ -1017,16 +1126,41 @@ impl ValueClauseBuilder<'_> {
 					}
 				}
 				BindingRequirement::Representable(target, ty) => {
+					let constant = self.trait_constant(bound, *target, subject);
 					self.representable.push(RepresentableClause {
-						subject,
-						target: *target,
+						constant,
 						ty: ty.inner,
-						source,
+						source: RepresentableSource::Binding(source),
 						origin,
 					});
 				}
 			}
 		}
+	}
+
+	/// The reference `<subject as Trait>::NAME` to `target`, a constant of
+	/// `bound`'s trait or of one of its supertraits, read with the package
+	/// arguments `bound` gives its trait when the two share a package.
+	fn trait_constant(
+		&mut self,
+		bound: &SourceClause,
+		target: ConstantTarget,
+		subject: TypeIndex,
+	) -> TypeIndex {
+		let frame = self.traits[usize::from(target.trait_index)].generic_params;
+		let bound_frame =
+			self.traits[usize::from(bound.trait_index)].generic_params;
+		let args = if self.generic_frames.package_frame(frame)
+			== self.generic_frames.package_frame(bound_frame)
+		{
+			let mut args =
+				ImplArgs::from_slice(self.types.list(bound.trait_args));
+			args.push(subject);
+			args
+		} else {
+			self.generic_frames.trait_args(frame, subject)
+		};
+		self.types.intern_const_ref(target.constant, &args)
 	}
 
 	/// The equalities and representability clauses inherited from `id`'s
@@ -1081,9 +1215,9 @@ impl ValueClauseBuilder<'_> {
 				}
 				Clause::Representable(clause) => {
 					self.representable.push(RepresentableClause {
-						subject: self
+						constant: self
 							.types
-							.substitute(clause.subject, substitution),
+							.substitute(clause.constant, substitution),
 						ty: self.types.substitute(clause.ty, substitution),
 						origin,
 						..clause

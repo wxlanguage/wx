@@ -176,9 +176,9 @@ impl Semantics {
 				}),
 				Clause::Representable(clause) => {
 					Clause::Representable(RepresentableClause {
-						subject: self
+						constant: self
 							.types
-							.substitute(clause.subject, substitution),
+							.substitute(clause.constant, substitution),
 						ty: self.types.substitute(clause.ty, substitution),
 						..clause
 					})
@@ -394,12 +394,6 @@ impl Semantics {
 		origin: SourceClauseId,
 		failure: &UnsatisfiedClause,
 	) {
-		let read = match *failure {
-			UnsatisfiedClause::Representable {
-				subject, constant, ..
-			} => Some(self.types.intern_const_ref(constant, &[subject])),
-			_ => None,
-		};
 		let formatter = self.type_formatter_in(strings, env);
 		let requirement = match *failure {
 			UnsatisfiedClause::Trait {
@@ -423,11 +417,9 @@ impl Semantics {
 				formatter.display_type(projection),
 				formatter.display_type(required),
 			),
-			UnsatisfiedClause::Representable { ty, .. } => format!(
+			UnsatisfiedClause::Representable { read, ty, .. } => format!(
 				"{} is representable as {}",
-				formatter.display_type(
-					read.expect("a representability clause reads its constant")
-				),
+				formatter.display_type(read),
 				formatter.display_type(ty),
 			),
 		};

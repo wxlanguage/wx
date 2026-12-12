@@ -2025,6 +2025,13 @@ impl<'a> Builder<'a> {
 						let bound = self.build_bound_expression(bound);
 						self.arena.concat(&[subject, colon, bound])
 					}
+					ast::WherePredicate::Representable { constant, ty } => {
+						let marker = self.text(Text::Const);
+						let constant = self.build_const_argument(constant);
+						let colon = self.text(Text::ColonSp);
+						let ty = self.build_type_expression(ty);
+						self.arena.concat(&[marker, constant, colon, ty])
+					}
 				};
 				(predicate.span, node)
 			})
@@ -3452,10 +3459,16 @@ impl<'a> Builder<'a> {
 				self.source_text(ast.const_span(constant))
 			}
 			ast::ConstArgument::Error => unreachable!(),
-			ast::ConstArgument::Path(path) => {
+			ast::ConstArgument::Named(ast::ConstPath::Ident(name)) => {
+				self.symbol(name)
+			}
+			ast::ConstArgument::Named(ast::ConstPath::Path(path)) => {
 				self.build_value_path(ast.list(path))
 			}
-			ast::ConstArgument::QualifiedPath { root, segments } => {
+			ast::ConstArgument::Named(ast::ConstPath::QualifiedPath {
+				root,
+				segments,
+			}) => {
 				let root = ast.qualified_root(root);
 				let self_type = self.build_type_expression(root.self_type);
 				let segments = self.build_value_path(ast.list(segments));
@@ -3465,7 +3478,10 @@ impl<'a> Builder<'a> {
 					segments,
 				)
 			}
-			ast::ConstArgument::Grouped { inner, segments } => {
+			ast::ConstArgument::Named(ast::ConstPath::Grouped {
+				inner,
+				segments,
+			}) => {
 				let inner = self.build_type_expression(inner);
 				let segments = self.build_value_path(ast.list(segments));
 				self.build_qualified_path(inner, None, segments)

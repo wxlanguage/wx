@@ -163,6 +163,15 @@ impl<'a> Printer<'a> {
 							Sexp::atom(self.bound(bound)),
 						])
 					}
+					WherePredicate::Representable { constant, ty } => {
+						Sexp::head(
+							"const",
+							[
+								Sexp::atom(self.constant(constant)),
+								Sexp::atom(self.ty(ty)),
+							],
+						)
+					}
 				}
 			}),
 		))
@@ -1150,15 +1159,22 @@ impl<'a> Printer<'a> {
 			ConstArgument::Literal(literal) => {
 				self.literal(literal, self.ast.const_span(constant))
 			}
-			ConstArgument::Path(segments) => self.type_path(segments),
-			ConstArgument::QualifiedPath { root, segments } => {
-				self.rooted(&self.qualified_root(root), segments, "")
-			}
-			ConstArgument::Grouped { inner, segments } => {
-				self.rooted(&format!("<{}>", self.ty(inner)), segments, "")
-			}
+			ConstArgument::Named(path) => self.const_path(path),
 			ConstArgument::Infer => "_".to_string(),
 			ConstArgument::Error => "<error>".to_string(),
+		}
+	}
+
+	fn const_path(&self, path: ConstPath) -> String {
+		match path {
+			ConstPath::Ident(name) => self.name(name).to_string(),
+			ConstPath::Path(segments) => self.type_path(segments),
+			ConstPath::QualifiedPath { root, segments } => {
+				self.rooted(&self.qualified_root(root), segments, "")
+			}
+			ConstPath::Grouped { inner, segments } => {
+				self.rooted(&format!("<{}>", self.ty(inner)), segments, "")
+			}
 		}
 	}
 

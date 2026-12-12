@@ -18,11 +18,11 @@ use crate::diagnostics::SourceSpan;
 
 use super::clauses::{
 	AssumptionEnvIdx, BindingRef, Clause, PublishedClauses, Readiness,
-	SelfSubstitution, SourceClauseId, known_distinct,
+	RepresentableSource, SelfSubstitution, SourceClauseId, known_distinct,
 };
 use super::decls::{
-	AliasIdx, ConstIdx, Declarations, Declared, MemberKind, TraitIdx,
-	TraitImplIdx,
+	AliasIdx, ConstIdx, Declarations, Declared, MemberKind, MemberOwner,
+	TraitIdx, TraitImplIdx,
 };
 use super::eval::{
 	Allocation, ConstValue, ConstValueState, GlobalInstance, Instance,
@@ -134,16 +134,16 @@ pub(super) enum UnsatisfiedClause {
 		/// reported.
 		origin: SourceClauseId,
 	},
-	/// `subject`'s value of the trait constant `constant` is not representable
-	/// as `ty`, which the entry `source` requires; `value` is what is known of
-	/// it.
+	/// The constant `read` (the clause's, with the use's arguments) is not
+	/// representable as `ty`, which `source` requires; `value` is what is
+	/// known of it. `written` is what the clause is about as written: a
+	/// trait constant's `Self`, or the reference.
 	Representable {
 		written: TypeIndex,
-		subject: TypeIndex,
-		constant: ConstIdx,
+		read: TypeIndex,
 		ty: TypeIndex,
 		value: RejectedValue,
-		source: BindingRef,
+		source: RepresentableSource,
 		origin: SourceClauseId,
 	},
 	/// The projection the equality `source` names has another value.
@@ -3643,15 +3643,34 @@ impl Semantics {
 					satisfied = false;
 				}
 				Clause::Representable(clause) => {
-					if !subjects.reads(&self.types, clause.subject)
+					// A trait constant's clause is about its `Self`, which a
+					// failed membership of that trait leaves unproved.
+					let trait_subject =
+						clause.trait_subject(&self.types, &self.decls);
+					let written = trait_subject.unwrap_or(clause.constant);
+					let Type::ConstRef {
+						constant,
+						type_args,
+					} = *self.types.resolve(clause.constant)
+					else {
+						unreachable!(
+							"a representability clause names a constant"
+						)
+					};
+					if !subjects.reads(&self.types, written)
 						|| !failed.is_empty()
-							&& (failed.contains(&(
-								clause.subject,
-								clause.target.trait_index,
-							)) || reads_failed(
+							&& (match self.decls.constants
+								[usize::from(constant)]
+							.owner
+							{
+								MemberOwner::Trait(trait_index) => {
+									failed.contains(&(written, trait_index))
+								}
+								_ => false,
+							} || reads_failed(
 								&self.decls,
 								&self.types,
-								clause.subject,
+								written,
 								&failed,
 							) || reads_failed(
 								&self.decls,
@@ -3662,18 +3681,37 @@ impl Semantics {
 						continue;
 					}
 					self.solver.record_proving(judgement, clause.origin);
-					let stated = subjects.stated(
-						&mut self.types,
-						(&self.generic_frames, frame, arguments),
-						clause.subject,
-					);
-					let subject = self.normalize(
-						strings,
-						assumption_context,
-						stated,
-						NormalizationDepth::Deep,
-						RewriteMode::TypesAndValues,
-					)?;
+					let mut args: ImplArgs =
+						ImplArgs::from_slice(self.types.list(type_args));
+					for arg in &mut args {
+						*arg = self.types.substitute(
+							*arg,
+							Substitution {
+								frames: &self.generic_frames,
+								frame,
+								args: arguments,
+							},
+						);
+					}
+					if let Some(subject) = trait_subject {
+						*args
+							.last_mut()
+							.expect("a trait constant reads `Self`") = subjects
+							.stated(
+								&mut self.types,
+								(&self.generic_frames, frame, arguments),
+								subject,
+							);
+					}
+					for arg in &mut args {
+						*arg = self.normalize(
+							strings,
+							assumption_context,
+							*arg,
+							NormalizationDepth::Deep,
+							RewriteMode::TypesAndValues,
+						)?;
+					}
 					let ty = if subjects.reads(&self.types, clause.ty) {
 						subjects.stated(
 							&mut self.types,
@@ -3697,15 +3735,17 @@ impl Semantics {
 						NormalizationDepth::Deep,
 						RewriteMode::TypesAndValues,
 					)?;
-					if subject == TypeIndex::ERROR || ty == TypeIndex::ERROR {
+					if args.contains(&TypeIndex::ERROR)
+						|| ty == TypeIndex::ERROR
+					{
 						continue;
 					}
-					let constant = clause.target.constant;
+					let read = self.types.intern_const_ref(constant, &args);
 					let value = match self.untyped_value(
 						strings,
 						assumption_context,
 						constant,
-						&[subject],
+						&args,
 					)? {
 						UntypedValue::Known(value) => {
 							if self.value_representable(
@@ -3728,9 +3768,6 @@ impl Semantics {
 							RejectedValue::Unknown
 						}
 						UntypedValue::Abstract(members) => {
-							let read = self
-								.types
-								.intern_const_ref(constant, &[subject]);
 							match self.abstract_constant_rejection(
 								strings,
 								assumption_context,
@@ -3749,9 +3786,8 @@ impl Semantics {
 						return Ok(false);
 					};
 					failures.push(UnsatisfiedClause::Representable {
-						written: clause.subject,
-						subject,
-						constant,
+						written,
+						read,
 						ty,
 						value,
 						source: clause.source,

@@ -110,19 +110,20 @@ impl<'s> RootedPath<'s> {
 		})
 	}
 
-	/// `argument`'s, when it is one; `ast` is the tree it is written in.
+	/// `path`'s, when it has a bracketed root; `ast` is the tree it is
+	/// written in.
 	pub(super) fn of_constant(
 		ast: &'s ast::AST,
-		argument: ast::ConstArgument,
+		path: ast::ConstPath,
 	) -> Option<Self> {
-		Some(match argument {
-			ast::ConstArgument::QualifiedPath { root, segments } => {
+		Some(match path {
+			ast::ConstPath::QualifiedPath { root, segments } => {
 				Self::Qualified {
 					root: ast.qualified_root(root),
 					segments: ast.list(segments),
 				}
 			}
-			ast::ConstArgument::Grouped { inner, segments } => Self::Grouped {
+			ast::ConstPath::Grouped { inner, segments } => Self::Grouped {
 				inner,
 				segments: ast.list(segments),
 			},

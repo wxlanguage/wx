@@ -1219,10 +1219,27 @@ impl<'ctx> Parser<'ctx> {
 		Ok(Some(predicates.span.end))
 	}
 
-	/// `Subject: Bound`, the bound read as after a generic parameter.
+	/// `Subject: Bound`, the bound read as after a generic parameter, or
+	/// `const CONSTANT: Type`.
 	fn parse_where_predicate(
 		parser: &mut Parser,
 	) -> Result<Spanned<WherePredicate>, ()> {
+		if parser.peek_keyword() == Some(Keyword::Const) {
+			let const_at = parser.lexer.next().span.start;
+			let path = parser.parse_const_path()?;
+			let constant = parser
+				.ast
+				.push_const(ConstArgument::Named(path.inner), path.span);
+			parser.next_expect(Token::Colon)?;
+			let ty = parser.parse_type_expression()?;
+			return Ok(Spanned {
+				inner: WherePredicate::Representable { constant, ty },
+				span: TextSpan::new(
+					const_at,
+					parser.ast.types.spans[usize::from(ty)].end,
+				),
+			});
+		}
 		let subject = parser.parse_type_expression()?;
 		let colon = parser.next_expect(Token::Colon)?;
 		let bound = parser.parse_bounds_expression(colon.span.end)?;
@@ -1385,14 +1402,29 @@ impl<'ctx> Parser<'ctx> {
 		})
 	}
 
-	/// A constant: a literal, `_`, or a path naming one, written with a
-	/// bracketed root (`<T as Array>::LEN`, `<[u8; 4]>::LEN`) or
-	/// without.
+	/// A constant: a literal, `_`, or a constant's path.
 	fn parse_const_argument(&mut self) -> Result<ConstId, ()> {
 		if let Some(Keyword::Underscore) = self.peek_keyword() {
 			let span = self.lexer.next().span;
 			return Ok(self.ast.push_const(ConstArgument::Infer, span));
 		}
+		if self.at_literal() {
+			let literal = self.parse_literal()?;
+			return Ok(self.ast.push_const(
+				ConstArgument::Literal(literal.inner),
+				literal.span,
+			));
+		}
+		let path = self.parse_const_path()?;
+		Ok(self
+			.ast
+			.push_const(ConstArgument::Named(path.inner), path.span))
+	}
+
+	/// A constant's path, written with a bracketed root
+	/// (`<T as Array>::LEN`, `<[u8; 4]>::LEN`) or without (`N`,
+	/// `Wrap::<T = u8>::K`).
+	fn parse_const_path(&mut self) -> Result<Spanned<ConstPath>, ()> {
 		if self.at_open_angle() {
 			let open_span = self.expect_open_angle()?;
 			let (root, after) = self.parse_bracketed_root(open_span)?;
@@ -1410,30 +1442,31 @@ impl<'ctx> Parser<'ctx> {
 			let span =
 				TextSpan::new(open_span.start, self.ast.path_span(path).end);
 			let segments = path.segments;
-			let kind = match root {
-				BracketedRoot::Qualified(root) => {
-					ConstArgument::QualifiedPath {
-						root: self.ast.push_qualified_root(root),
-						segments,
-					}
-				}
+			let inner = match root {
+				BracketedRoot::Qualified(root) => ConstPath::QualifiedPath {
+					root: self.ast.push_qualified_root(root),
+					segments,
+				},
 				BracketedRoot::Grouped(inner) => {
-					ConstArgument::Grouped { inner, segments }
+					ConstPath::Grouped { inner, segments }
 				}
 			};
-			return Ok(self.ast.push_const(kind, span));
+			return Ok(Spanned { inner, span });
 		}
-		if self.at_literal() {
-			let literal = self.parse_literal()?;
-			return Ok(self.ast.push_const(
-				ConstArgument::Literal(literal.inner),
-				literal.span,
-			));
+		let first = self.expect_path_root()?;
+		if self.lexer.peek().inner != Token::ColonColon {
+			return Ok(Spanned {
+				inner: ConstPath::Ident(first.inner),
+				span: first.span,
+			});
 		}
-		let path = Parser::parse_path(self)?;
+		let path = self.parse_path_from(first)?;
 		let span = AST::path_span(&path);
 		let segments = self.ast.push_list(path);
-		Ok(self.ast.push_const(ConstArgument::Path(segments), span))
+		Ok(Spanned {
+			inner: ConstPath::Path(segments),
+			span,
+		})
 	}
 
 	/// An array's length, in a type or a repeat, after the `;` that ends at
@@ -3432,6 +3465,15 @@ impl<'ctx> Parser<'ctx> {
 	/// start at `Self`, `mod`, `package`, or `super`.
 	fn parse_path(parser: &mut Parser) -> Result<Box<[PathSegment]>, ()> {
 		let first = parser.expect_path_root()?;
+		parser.parse_path_from(first)
+	}
+
+	/// A path whose first segment, `first`, is read.
+	fn parse_path_from(
+		&mut self,
+		first: Spanned<SymbolU32>,
+	) -> Result<Box<[PathSegment]>, ()> {
+		let parser = self;
 		let mut segments = vec![PathSegment::new(first)];
 
 		while parser.lexer.peek().inner == Token::ColonColon {

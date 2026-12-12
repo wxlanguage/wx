@@ -633,12 +633,28 @@ pub enum GenericArgument {
 	Const(ConstId),
 }
 
-/// A constant argument: `5`, `-1`, `'a'`, or a path marked `const`. An
-/// array's length can also be `_`, left to its context.
+/// A constant argument: `5`, `-1`, `'a'`, or a constant's path. An array's
+/// length can also be `_`, left to its context.
 #[derive(Clone, Copy)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
 pub enum ConstArgument {
 	Literal(Literal),
+	/// A constant named by its path.
+	Named(ConstPath),
+	Infer,
+	/// A length the parser expected and did not find (`[u8; ]`), spanning
+	/// the gap up to the `]`.
+	Error,
+}
+
+/// The path naming a constant: `N`, `Wrap::<T = u8>::K`,
+/// `<T as Array>::LEN`, `<[u8; 4]>::LEN`. Its span is its argument's.
+#[derive(Clone, Copy)]
+#[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
+pub enum ConstPath {
+	/// A single bare name with no `::` or type arguments: `N`, `PAGE`,
+	/// avoiding a `PathSegment` allocation for the common case.
+	Ident(SymbolU32),
 	Path(List<PathSegment>),
 	/// `<Type as Trait>::NAME`.
 	QualifiedPath {
@@ -650,10 +666,6 @@ pub enum ConstArgument {
 		inner: TypeId,
 		segments: List<PathSegment>,
 	},
-	Infer,
-	/// A length the parser expected and did not find (`[u8; ]`), spanning
-	/// the gap up to the `]`.
-	Error,
 }
 
 /// A parameter of a function type, `func(i32, self: T)`, named or not.
@@ -1604,6 +1616,11 @@ pub struct Predicates {
 pub enum WherePredicate {
 	/// `Subject: Bound`, the bound written as after a parameter.
 	Bound { subject: TypeId, bound: BoundId },
+	/// `const CONSTANT: Type`: the constant's value is representable as the
+	/// type.
+	/// `constant` is always `ConstArgument::Named`: the parser reads a path
+	/// there.
+	Representable { constant: ConstId, ty: TypeId },
 }
 
 /// An item as the parser reads it, with its prefix.

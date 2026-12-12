@@ -38,9 +38,10 @@ use super::body::{
 	Body, BodyIdx, BodyOwner, ConstBody, FunctionImplementation, Obligations,
 };
 use super::clauses::{
-	AssumptionEnvArena, AssumptionEnvIdx, BindingRequirement, ClauseArena,
-	PartitionedClauses, PublishedRuns, SourceBinding, SourceClause,
-	SourceClauseArena, SourceClauseId, TraitClause,
+	AssumptionEnvArena, AssumptionEnvIdx, BindingRequirement, Clause,
+	ClauseArena, ConstantClause, PartitionedClauses, PublishedRuns,
+	RepresentableClause, RepresentableSource, SourceBinding, SourceClause,
+	SourceClauseArena, SourceClauseId, TraitClause, is_abstract_constant,
 	report_duplicate_assoc_type_binding, report_not_a_binding_member,
 	report_not_a_trait_bound,
 };
@@ -1667,6 +1668,18 @@ fn report_unsupported_where_subject(
 		.with_note(why.to_string())
 }
 
+/// A `where (const ...)` predicate about a constant parameter, whose type
+/// already says what it holds.
+fn report_constant_parameter_predicate(at: SourceSpan) -> Diagnostic<FileId> {
+	Diagnostic::error()
+		.with_code(DiagnosticCode::ConstantParameterPredicate.code())
+		.with_message("a constant parameter's type states what its values are")
+		.with_label(at.primary_label().with_message("a constant parameter"))
+		.with_note(
+			"a `const` clause narrows a named constant: an associated, impl or free one",
+		)
+}
+
 /// Each predicate of `item`'s `where` clause, for an item whose clause is
 /// not read yet: an associated type or a package type, which have no
 /// subject of their own it could bound.
@@ -1682,8 +1695,17 @@ fn report_where_on_unscoped_item(
 		return;
 	};
 	for predicate in ast.list(predicates.list) {
-		let ast::WherePredicate::Bound { subject, .. } = *predicate;
-		let span = SourceSpan::new(file_id, ast.type_span(subject));
+		let span = SourceSpan::new(
+			file_id,
+			match *predicate {
+				ast::WherePredicate::Bound { subject, .. } => {
+					ast.type_span(subject)
+				}
+				ast::WherePredicate::Representable { constant, .. } => {
+					ast.const_span(constant)
+				}
+			},
+		);
 		sema.diagnostics.push(report_unsupported_where_subject(
 			span,
 			"an associated type or a package type has no subject of its own \
@@ -3015,11 +3037,10 @@ impl<'ast> SemanticsBuilder<'ast> {
 				.and_then(|scope| scope.params)
 				.map_or(ast::List::EMPTY, |params| params.list),
 		);
-		let predicates = ast.list(
-			scope
-				.and_then(|scope| scope.predicates)
-				.map_or(ast::List::EMPTY, |predicates| predicates.list),
-		);
+		let predicate_list = scope
+			.and_then(|scope| scope.predicates)
+			.map_or(ast::List::EMPTY, |predicates| predicates.list);
+		let predicates = ast.list(predicate_list);
 		// An impl always owns a frame, even an empty one: it is where a `Self`
 		// written inside the impl finds the impl it means (`resolve_impl_self`).
 		let is_impl = matches!(
@@ -3096,8 +3117,21 @@ impl<'ast> SemanticsBuilder<'ast> {
 				bounds: param_bound(param).into_iter().collect(),
 			});
 		}
-		for predicate in predicates {
-			let ast::WherePredicate::Bound { subject, bound } = *predicate;
+		let mut constant_predicates = Vec::new();
+		for (predicate, &span) in
+			predicates.iter().zip(ast.spans(predicate_list))
+		{
+			let (subject, bound) = match *predicate {
+				ast::WherePredicate::Bound { subject, bound } => {
+					(subject, bound)
+				}
+				// Resolved once constant parameters have their types, which
+				// a constant's arguments and the type may name.
+				ast::WherePredicate::Representable { constant, ty } => {
+					constant_predicates.push((constant, ty, span));
+					continue;
+				}
+			};
 			let Some(subject) =
 				self.where_subject(sema, obligations, scope, subject)
 			else {
@@ -3211,6 +3245,27 @@ impl<'ast> SemanticsBuilder<'ast> {
 			};
 			sema.collect_value_clauses(self.strings, dst, *subject, &ids);
 		}
+		for (constant, ty, span) in constant_predicates {
+			let Some(clause) = self.constant_predicate(
+				sema,
+				obligations,
+				scope,
+				(constant, ty),
+				span,
+			) else {
+				continue;
+			};
+			let dst = if is_abstract_constant(
+				&sema.types,
+				&sema.decls,
+				clause.constant,
+			) {
+				&mut own_values
+			} else {
+				&mut required_values
+			};
+			dst.written.push(Clause::Representable(clause));
+		}
 		if states_clauses {
 			let bounds = sema.clauses.push_final(
 				(&required_traits, &required_values),
@@ -3219,6 +3274,86 @@ impl<'ast> SemanticsBuilder<'ast> {
 			sema.assumption_envs.publish(generic_frame, bounds);
 		}
 		generic_frame
+	}
+
+	/// The representability clause `where (const CONSTANT: Type)` states,
+	/// written at `span`: about an untyped constant, named by its reference.
+	/// `None` when it names a constant parameter or a typed constant,
+	/// reported.
+	fn constant_predicate(
+		&mut self,
+		sema: &mut Semantics,
+		obligations: &mut Vec<TypeObligation>,
+		scope: LexicalScope,
+		(constant, ty): (ast::ConstId, ast::TypeId),
+		span: TextSpan,
+	) -> Option<RepresentableClause> {
+		let ast = self.ast(scope.file_id);
+		let ast::ConstArgument::Named(path) = ast.constant(constant) else {
+			unreachable!("the parser reads a constant clause's path")
+		};
+		let at = SourceSpan::new(scope.file_id, ast.const_span(constant));
+		let reference = self.resolve_const_path(
+			sema,
+			obligations,
+			scope,
+			Spanned {
+				inner: path,
+				span: at.span,
+			},
+			&mut InferPolicy::Reject,
+		);
+		let named = match *sema.types.resolve(reference) {
+			_ if reference == TypeIndex::ERROR => return None,
+			Type::ConstRef { constant, .. } => constant,
+			_ => {
+				sema.diagnostics
+					.push(report_constant_parameter_predicate(at));
+				return None;
+			}
+		};
+		let status = self.ensure_signature(
+			sema,
+			QueryInfo {
+				query: SignatureQuery::Const(named),
+				requested_at: None,
+			},
+		);
+		// Without its signature (a cycle, reported where it closes) the
+		// clause is kept as written.
+		let declared = sema.constants[usize::from(named)].ty;
+		if matches!(status, SignatureStatus::Available(_))
+			&& !declared.is_const_kind()
+		{
+			let diagnostic = sema.report_typed_constant_bound(
+				self.strings,
+				at,
+				named,
+				declared,
+			);
+			sema.diagnostics.push(diagnostic);
+			return None;
+		}
+		let resolved = self.resolve_type_expression(
+			sema,
+			obligations,
+			scope,
+			ty,
+			&mut InferPolicy::Reject,
+		);
+		let id = sema.source_clauses.push_constant(ConstantClause {
+			ty: Spanned {
+				inner: resolved,
+				span: ast.type_span(ty),
+			},
+			span: SourceSpan::new(scope.file_id, span),
+		});
+		Some(RepresentableClause {
+			constant: reference,
+			ty: resolved,
+			source: RepresentableSource::Predicate(id),
+			origin: id,
+		})
 	}
 
 	/// Resolves a written impl target in the impl's own parameter frame. The
@@ -4065,10 +4200,27 @@ impl<'ast> SemanticsBuilder<'ast> {
 				let mut bounds: SmallVec<[ast::BoundId; 2]> =
 					supertraits.iter().copied().collect();
 				for predicate in predicates {
-					let ast::WherePredicate::Bound {
-						subject: written,
-						bound,
-					} = *predicate;
+					let (written, bound) = match *predicate {
+						ast::WherePredicate::Bound { subject, bound } => {
+							(subject, bound)
+						}
+						ast::WherePredicate::Representable {
+							constant, ..
+						} => {
+							sema.diagnostics.push(
+								report_unsupported_where_subject(
+									SourceSpan::new(
+										file_id,
+										ast.const_span(constant),
+									),
+									"a trait states what its constants are \
+									 representable as in their declarations, \
+									 which is not supported yet",
+								),
+							);
+							continue;
+						}
+					};
 					let ty = self.resolve_type(
 						sema,
 						obligations,
@@ -5436,17 +5588,55 @@ impl<'ast> SemanticsBuilder<'ast> {
 				.with_label(
 					site.primary_label().with_message("not an integer"),
 				),
-			ast::ConstArgument::Path(segments) => {
-				return self.resolve_type_path_in(
+			ast::ConstArgument::Named(path) => {
+				return self.resolve_const_path(
 					sema,
 					obligations,
 					scope,
-					ast.list(segments),
+					Spanned {
+						inner: path,
+						span: site.span,
+					},
 					infer_policy,
-					MemberMode::ConstOnly,
 				);
 			}
-			ast::ConstArgument::Grouped { inner, segments } => {
+		};
+		sema.diagnostics.push(diagnostic);
+		TypeIndex::ERROR
+	}
+
+	/// The constant `path` names (`N`, `<T as Array>::LEN`,
+	/// `Wrap::<T = u8>::K`), or a constant parameter.
+	fn resolve_const_path(
+		&mut self,
+		sema: &mut Semantics,
+		obligations: &mut Vec<TypeObligation>,
+		scope: LexicalScope,
+		path: Spanned<ast::ConstPath>,
+		infer_policy: &mut InferPolicy<'_>,
+	) -> TypeIndex {
+		let ast = self.ast(scope.file_id);
+		match path.inner {
+			ast::ConstPath::Ident(name) => self.resolve_type_path_in(
+				sema,
+				obligations,
+				scope,
+				&[ast::PathSegment::new(Spanned {
+					inner: name,
+					span: path.span,
+				})],
+				infer_policy,
+				MemberMode::ConstOnly,
+			),
+			ast::ConstPath::Path(segments) => self.resolve_type_path_in(
+				sema,
+				obligations,
+				scope,
+				ast.list(segments),
+				infer_policy,
+				MemberMode::ConstOnly,
+			),
+			ast::ConstPath::Grouped { inner, segments } => {
 				let root = self.resolve_type_expression(
 					sema,
 					obligations,
@@ -5454,7 +5644,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					inner,
 					infer_policy,
 				);
-				return self.resolve_type_member_path_in(
+				self.resolve_type_member_path_in(
 					sema,
 					obligations,
 					scope,
@@ -5462,10 +5652,10 @@ impl<'ast> SemanticsBuilder<'ast> {
 					ast.list(segments),
 					infer_policy,
 					MemberMode::ConstOnly,
-				);
+				)
 			}
-			ast::ConstArgument::QualifiedPath { root, segments } => {
-				return self.resolve_qualified_type_path_in(
+			ast::ConstPath::QualifiedPath { root, segments } => self
+				.resolve_qualified_type_path_in(
 					sema,
 					obligations,
 					scope,
@@ -5473,11 +5663,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 					ast.list(segments),
 					infer_policy,
 					MemberMode::ConstOnly,
-				);
-			}
-		};
-		sema.diagnostics.push(diagnostic);
-		TypeIndex::ERROR
+				),
+		}
 	}
 
 	/// Resolve a written type. `_` follows the caller's inference policy;
@@ -11857,8 +12044,28 @@ pub(super) mod tests {
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::UnrepresentableConstant]);
 		case.diagnostics().assert_error_saying(
-			"constant `PAGE<M>` cannot be represented as `u32`",
+			"constant `PAGE` cannot be represented as `u32`",
 		);
+	}
+
+	/// An item in a package with parameters is written with its own
+	/// arguments: the package's are its context, not its parameters.
+	#[test]
+	fn an_item_of_a_package_with_parameters_is_written_with_its_own_arguments()
+	{
+		let case = TestCase::new(indoc! {"
+			pub package type M: Memory::{ Size == u32 };
+			trait Count { const N: const_int; }
+			struct Buf(x: u32);
+			struct Wrap<T>(x: T);
+			func f(b: Buf) -> u32 { b }
+			func g(w: Wrap<u8>) -> u32 { w }
+			func h<C: Count>() -> u32 { C::N }
+		"});
+		case.diagnostics().assert_error_labeled("found `Buf`");
+		case.diagnostics().assert_error_labeled("found `Wrap<u8>`");
+		case.diagnostics()
+			.assert_error_saying("constant `<C as Count>::N` cannot be");
 	}
 
 	#[test]

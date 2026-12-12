@@ -296,15 +296,20 @@ fn call_type_args(case: &TestCase, index: usize) -> Vec<String> {
 					ConstArgument::Literal(_) => "literal".to_string(),
 					ConstArgument::Infer => "_".to_string(),
 					ConstArgument::Error => "<error>".to_string(),
-					ConstArgument::Path(path) => case
+					ConstArgument::Named(ConstPath::Ident(name)) => {
+						case.name(name).to_string()
+					}
+					ConstArgument::Named(ConstPath::Path(path)) => case
 						.ast
 						.list(path)
 						.iter()
 						.map(|segment| case.name(segment.ident.inner))
 						.collect::<Vec<_>>()
 						.join("::"),
-					ConstArgument::QualifiedPath { .. }
-					| ConstArgument::Grouped { .. } => "rooted".to_string(),
+					ConstArgument::Named(
+						ConstPath::QualifiedPath { .. }
+						| ConstPath::Grouped { .. },
+					) => "rooted".to_string(),
 				}
 			}
 		})
@@ -3596,6 +3601,46 @@ fn a_where_clause_ends_every_items_header() {
 	insta::assert_snapshot!(case.tree());
 }
 
+/// `const C: T` in a `where (...)` is a constant's clause, spanned from
+/// `const` through its type, beside a bound.
+#[test]
+fn a_constant_clause_is_a_where_predicate() {
+	let source = indoc! {"
+        func f<T>() where (const <Wrap<T>>::K: u8, T: Eq) {}
+    "};
+	let case = TestCase::new(source);
+	case.diagnostics().assert_none();
+	let text = |span: TextSpan| span.extract_str(source);
+	let id = case.ast.ids(case.ast.root).next().unwrap();
+	let predicates = case.ast.item_scope(id).unwrap().predicates.unwrap();
+	let spans: Vec<&str> = case
+		.ast
+		.spans(predicates.list)
+		.iter()
+		.map(|&s| text(s))
+		.collect();
+	assert_eq!(spans, ["const <Wrap<T>>::K: u8", "T: Eq"]);
+	let WherePredicate::Representable { constant, ty } =
+		case.ast.list(predicates.list)[0]
+	else {
+		panic!("a constant's clause");
+	};
+	assert_eq!(text(case.ast.const_span(constant)), "<Wrap<T>>::K");
+	assert_eq!(text(case.ast.type_span(ty)), "u8");
+}
+
+/// A constant's clause narrows a named constant, so only a path is read
+/// there: a literal or `_` is a syntax error.
+#[test]
+fn a_constant_clause_names_its_constant_by_a_path() {
+	TestCase::new("func f() where (const 4: u8) {}")
+		.diagnostics()
+		.assert_error(DiagnosticCode::UnexpectedToken);
+	TestCase::new("func f() where (const _: u8) {}")
+		.diagnostics()
+		.assert_error(DiagnosticCode::ReservedIdentifier);
+}
+
 /// A clause is kept apart from the parameters, each with its own span, and
 /// an item writing only the clause has a scope without parameters.
 #[test]
@@ -3629,7 +3674,10 @@ fn a_where_clause_and_parameters_are_each_spanned() {
 		.collect();
 	assert_eq!(spans, ["Self: Slice::{ Value: Sized }", "M: Eq"]);
 	let WherePredicate::Bound { subject, bound } =
-		case.ast.list(predicates.list)[0];
+		case.ast.list(predicates.list)[0]
+	else {
+		panic!("a bound predicate");
+	};
 	assert_eq!(text(case.ast.types.spans[usize::from(subject)]), "Self");
 	assert_eq!(
 		text(case.ast.bounds.spans[usize::from(bound)]),
@@ -3776,24 +3824,32 @@ fn an_array_length_is_a_literal_or_a_path() {
     "});
 	case.diagnostics().assert_none();
 	let params = case.ast.list(case.function_header(0).params);
-	for (param, length) in params.iter().zip([1, 2]) {
-		let TypeExpression::Array {
-			length: written, ..
-		} = pointee(&case.ast, case.ast.ty(param.ty.unwrap()))
+	let length = |param: &FunctionParam| {
+		let TypeExpression::Array { length, .. } =
+			pointee(&case.ast, case.ast.ty(param.ty.unwrap()))
 		else {
 			panic!("expected an array type")
 		};
-		assert!(matches!(
-			case.ast.constant(written),
-			ConstArgument::Path(path) if path.len() == length
-		));
-	}
+		case.ast.constant(length)
+	};
+	// A single name is kept as one, without a path.
+	assert!(matches!(
+		length(&params[0]),
+		ConstArgument::Named(ConstPath::Ident(_))
+	));
+	assert!(matches!(
+		length(&params[1]),
+		ConstArgument::Named(ConstPath::Path(path)) if path.len() == 2
+	));
 	let Expression::ArrayRepeat { count, .. } =
 		case.local_definition_value(&case.function_block(0), 0)
 	else {
 		panic!("expected an array repeat")
 	};
-	assert!(matches!(case.ast.constant(count), ConstArgument::Path(_)));
+	assert!(matches!(
+		case.ast.constant(count),
+		ConstArgument::Named(ConstPath::Ident(_))
+	));
 
 	// Only a constant can be a length, so a `const` marker is rejected; and a
 	// computation is not one.
@@ -3828,9 +3884,13 @@ fn a_constant_path_may_start_from_a_bracketed_type() {
 	};
 	assert!(matches!(
 		length(0),
-		ConstArgument::QualifiedPath { segments, .. } if segments.len() == 1
+		ConstArgument::Named(ConstPath::QualifiedPath { segments, .. })
+			if segments.len() == 1
 	));
-	assert!(matches!(length(1), ConstArgument::Grouped { .. }));
+	assert!(matches!(
+		length(1),
+		ConstArgument::Named(ConstPath::Grouped { .. })
+	));
 	let TypeExpression::Path(segments) = case.ast.ty(params[2].ty.unwrap())
 	else {
 		panic!("expected a path")
@@ -3850,7 +3910,7 @@ fn a_constant_path_may_start_from_a_bracketed_type() {
 	};
 	assert!(matches!(
 		case.ast.constant(count),
-		ConstArgument::QualifiedPath { .. }
+		ConstArgument::Named(ConstPath::QualifiedPath { .. })
 	));
 }
 

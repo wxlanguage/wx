@@ -30,7 +30,9 @@ use super::clauses::{
 	AssumptionEnvIdx, BindingRequirement, SourceClause, SourceClauseArena,
 	SourceClauseId,
 };
-use super::decls::{ConstIdx, DeclKind, MemberKind, MemberOwner, TraitIdx};
+use super::decls::{
+	ConstIdx, DeclKind, ItemLoc, MemberKind, MemberOwner, TraitIdx,
+};
 use super::members::{ApplicableMember, MemberLookup};
 use super::resolutions::Definition;
 use super::signatures::Semantics;
@@ -350,9 +352,12 @@ impl<'a> TypeFormatter<'a> {
 			} => {
 				let symbol = self.sema.decls.name(*struct_index).inner;
 				f.push_str(self.symbol(symbol));
-				self.write_type_args(
+				let loc =
+					self.sema.decls.structs[usize::from(*struct_index)].loc;
+				self.write_own_args(
 					f,
 					limit,
+					loc,
 					self.sema.types.list(*type_args),
 				);
 			}
@@ -362,9 +367,11 @@ impl<'a> TypeFormatter<'a> {
 			} => {
 				let symbol = self.sema.decls.name(*enum_index).inner;
 				f.push_str(self.symbol(symbol));
-				self.write_type_args(
+				let loc = self.sema.decls.enums[usize::from(*enum_index)].loc;
+				self.write_own_args(
 					f,
 					limit,
+					loc,
 					self.sema.types.list(*type_args),
 				);
 			}
@@ -374,9 +381,12 @@ impl<'a> TypeFormatter<'a> {
 			} => {
 				let symbol = self.sema.decls.name(*memory_index).inner;
 				f.push_str(self.symbol(symbol));
-				self.write_type_args(
+				let loc =
+					self.sema.decls.memories[usize::from(*memory_index)].loc;
+				self.write_own_args(
 					f,
 					limit,
+					loc,
 					self.sema.types.list(*type_args),
 				);
 			}
@@ -386,9 +396,12 @@ impl<'a> TypeFormatter<'a> {
 			} => {
 				let symbol = self.sema.decls.name(*global_index).inner;
 				f.push_str(self.symbol(symbol));
-				self.write_type_args(
+				let loc =
+					self.sema.decls.globals[usize::from(*global_index)].loc;
+				self.write_own_args(
 					f,
 					limit,
+					loc,
 					self.sema.types.list(*type_args),
 				);
 			}
@@ -474,7 +487,7 @@ impl<'a> TypeFormatter<'a> {
 					}
 					_ => {
 						f.push_str(self.symbol(name));
-						type_args
+						self.without_package_args(function.loc, type_args)
 					}
 				};
 				self.write_type_args(f, limit, own);
@@ -526,11 +539,33 @@ impl<'a> TypeFormatter<'a> {
 				};
 				self.write_trait_member(f, limit, path);
 			}
-			_ => {
-				f.push_str(self.symbol(name));
-				self.write_type_args(f, limit, args);
-			}
+			// It declares no parameters: those of the impl or package
+			// declaring it are its context, not its own.
+			_ => f.push_str(self.symbol(name)),
 		}
+	}
+
+	/// An item's arguments written as its own: its package's are the
+	/// context it is declared in, never written as its parameters.
+	fn write_own_args(
+		&self,
+		f: &mut String,
+		limit: usize,
+		loc: ItemLoc,
+		args: &[TypeIndex],
+	) {
+		self.write_type_args(f, limit, self.without_package_args(loc, args));
+	}
+
+	/// `args` of the item at `loc` past its package's.
+	fn without_package_args<'t>(
+		&self,
+		loc: ItemLoc,
+		args: &'t [TypeIndex],
+	) -> &'t [TypeIndex] {
+		let decls = &self.sema.decls;
+		&args[decls.package_param_lists[decls.package_id(loc).as_usize()]
+			.len()..]
 	}
 
 	/// How many package arguments `trait_index` takes, before its `Self`.
@@ -575,7 +610,6 @@ impl<'a> TypeFormatter<'a> {
 			f.push_str(" as ");
 			let symbol = self.sema.decls.name(trait_index).inner;
 			f.push_str(self.symbol(symbol));
-			self.write_type_args(f, limit, trait_args);
 			f.push('>');
 		}
 		f.push_str("::");
@@ -826,7 +860,7 @@ mod tests {
 			let written: Vec<SourceClauseId> = self
 				.sema
 				.source_clauses
-				.ids()
+				.bound_ids()
 				.filter(|&id| {
 					let span = self.sema.source_clauses.span(id);
 					span.file_id == file_id

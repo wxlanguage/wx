@@ -3,13 +3,17 @@ use std::fmt::Write as _;
 
 use codespan_reporting::diagnostic::{Diagnostic, Label};
 
-use super::clauses::{AssumptionEnvIdx, BindingRef, Readiness};
+use super::clauses::{
+	AssumptionEnvIdx, Readiness, RepresentableSource, trait_constant_subject,
+};
 use super::decls::{ConstIdx, MemberOwner, TraitImplIdx, TypesetIdx};
 use super::eval::{EvaluatedConst, ResolvedConstant};
 use super::numbers::{DecimalFloat, FloatRangeError};
 use super::signatures::Semantics;
 use super::solver::{NormalizationDepth, RewriteMode, SolverError};
-use super::types::{GenericFrameOwner, Substitution, Type, TypeIndex};
+use super::types::{
+	GenericFrameOwner, ImplArgs, Substitution, Type, TypeIndex,
+};
 use crate::ast::{StringInterner, UnaryOp};
 use crate::{
 	diagnostics::{DiagnosticCode, SourceSpan, TextOffset, TextSpan},
@@ -927,43 +931,67 @@ impl Semantics {
 		reference: TypeIndex,
 		ty: TypeIndex,
 	) -> Result<bool, SolverError> {
-		let Type::ConstRef {
-			constant,
-			type_args,
-		} = *self.types.resolve(reference)
+		let Type::ConstRef { constant, .. } = *self.types.resolve(reference)
 		else {
 			unreachable!("an abstract constant is read through a reference")
 		};
-		let MemberOwner::Trait(trait_index) =
-			self.decls.constants[usize::from(constant)].owner
-		else {
-			return Ok(false);
-		};
-		let subject = self.types.list(type_args)
-			[self.trait_receiver_position(trait_index)];
 		let tables = self.clause_tables();
-		let sources = tables.declarations_of(
-			&self.types,
-			env,
-			subject,
-			self.solver.state.recursion_budget,
-		);
-		match sources.readiness {
-			Readiness::Ready => {}
-			Readiness::Pending => return Err(SolverError::Pending),
-			Readiness::Overflowed => return Err(SolverError::Overflow),
-		}
 		let mut stated = Vec::new();
-		for source in sources {
-			for clause in tables.clauses.representable(source.clauses.range()) {
-				if clause.target.constant == constant
-					&& source.names(
-						&self.types,
-						&self.generic_frames,
-						clause.subject,
-						subject,
-					) {
-					stated.push((clause.ty, source.context));
+		match trait_constant_subject(&self.types, &self.decls, reference) {
+			// About its `Self`: the clauses along its projection path, then
+			// the scope's.
+			Some(subject) => {
+				let sources = tables.declarations_of(
+					&self.types,
+					env,
+					subject,
+					self.solver.state.recursion_budget,
+				);
+				match sources.readiness {
+					Readiness::Ready => {}
+					Readiness::Pending => return Err(SolverError::Pending),
+					Readiness::Overflowed => return Err(SolverError::Overflow),
+				}
+				for source in sources {
+					for clause in
+						tables.clauses.representable(source.clauses.range())
+					{
+						let Type::ConstRef {
+							constant: stated_constant,
+							..
+						} = *self.types.resolve(clause.constant)
+						else {
+							continue;
+						};
+						if stated_constant == constant
+							&& let Some(clause_subject) =
+								clause.trait_subject(&self.types, &self.decls)
+							&& source.names(
+								&self.types,
+								&self.generic_frames,
+								clause_subject,
+								subject,
+							) {
+							stated.push((clause.ty, source.context));
+						}
+					}
+				}
+			}
+			// About the reference itself, which only a scope's clause names.
+			None => {
+				match tables.assumptions_readiness(env) {
+					Readiness::Ready => {}
+					Readiness::Pending => return Err(SolverError::Pending),
+					Readiness::Overflowed => return Err(SolverError::Overflow),
+				}
+				for scope in tables.assumption_envs.chain(env) {
+					for clause in
+						tables.clauses.representable(scope.clauses.range())
+					{
+						if clause.constant == reference {
+							stated.push((clause.ty, None));
+						}
+					}
 				}
 			}
 		}
@@ -1303,6 +1331,43 @@ impl Semantics {
 			)
 	}
 
+	/// How a `const` clause names `read`, a reference to a constant that is
+	/// no trait's: an impl's through its target as a root (`<Wrap<T>>::K`),
+	/// a free one by its name.
+	fn constant_clause_subject(
+		&mut self,
+		strings: &StringInterner,
+		env: AssumptionEnvIdx,
+		read: TypeIndex,
+	) -> String {
+		let Type::ConstRef {
+			constant,
+			type_args,
+		} = *self.types.resolve(read)
+		else {
+			unreachable!("a constant's clause names a reference")
+		};
+		let name = strings.resolve(self.decls.name(constant).inner).unwrap();
+		let target = match self.decls.constants[usize::from(constant)].owner {
+			MemberOwner::InherentImpl(index) => self.inherent_impls
+				[usize::from(index)]
+			.as_ref()
+			.map(|signature| signature.target()),
+			MemberOwner::TraitImpl(index) => self.trait_impls
+				[usize::from(index)]
+			.as_ref()
+			.map(|signature| signature.target()),
+			MemberOwner::Free | MemberOwner::Trait(_) => None,
+		};
+		let Some(target) = target else {
+			return name.to_owned();
+		};
+		let args = ImplArgs::from_slice(self.types.list(type_args));
+		let target = self.instantiate(target, &args);
+		let target = self.type_formatter_in(strings, env).display_type(target);
+		format!("<{target}>::{name}")
+	}
+
 	/// The constant `read` names is not representable as `ty`, which the
 	/// entry `source` requires; `value` is what is known of its value here.
 	pub(super) fn report_unrepresentable_constant(
@@ -1313,11 +1378,16 @@ impl Semantics {
 		read: TypeIndex,
 		ty: TypeIndex,
 		value: RejectedValue,
-		source: Option<(BindingRef, GenericFrameOwner)>,
+		source: Option<(RepresentableSource, GenericFrameOwner)>,
 	) -> Diagnostic<FileId> {
 		let Type::ConstRef { constant, .. } = *self.types.resolve(read) else {
 			unreachable!("an unrepresentable constant is read by a reference")
 		};
+		let clause_subject =
+			match self.decls.constants[usize::from(constant)].owner {
+				MemberOwner::Trait(_) => None,
+				_ => Some(self.constant_clause_subject(strings, env, read)),
+			};
 		let formatter = self.type_formatter_in(strings, env);
 		let (read, ty) =
 			(formatter.display_type(read), formatter.display_type(ty));
@@ -1347,31 +1417,29 @@ impl Semantics {
 		}
 		if let Some((source, owner)) = source {
 			diagnostic = diagnostic.with_label(
-				self.binding_span(source).secondary_label().with_message(
-					match owner.name(&self.decls) {
+				self.representable_span(source)
+					.secondary_label()
+					.with_message(match owner.name(&self.decls) {
 						Some(owner) => format!(
 							"required by this bound in `{}`",
 							strings.resolve(owner.inner).unwrap()
 						),
 						None => "required by this bound".to_owned(),
-					},
-				),
+					}),
 			);
 		}
 		// A bound narrows the members a caller may pass, too.
 		if !matches!(value, RejectedValue::Known(_)) {
-			diagnostic = diagnostic.with_note(
-				match self.decls.constants[usize::from(constant)].owner {
-					MemberOwner::Trait(_) => format!(
-						"state it in a bound: `Trait::{{ const {name}: {ty} }}`"
-					),
-					_ => format!(
-						"`{name}` is generic over the parameters of the impl or \
-						 package declaring it, and is not evaluated before they \
-						 are known"
-					),
-				},
-			);
+			diagnostic = diagnostic.with_note(match clause_subject {
+				None => format!(
+					"state it in a bound: `Trait::{{ const {name}: {ty} }}`"
+				),
+				Some(subject) => {
+					format!(
+						"state it in a clause: `where (const {subject}: {ty})`"
+					)
+				}
+			});
 		}
 		diagnostic
 	}

@@ -6,7 +6,7 @@
 //! one. Conformance rewrites a trait function's contract the same way.
 use super::{
 	AssumptionEnvIdx, Clause, ClauseRange, EnvNormalization, EqualityClause,
-	PublishedClauses, RepresentableClause, TraitClause,
+	PublishedClauses, RepresentableClause, TraitClause, is_abstract_constant,
 };
 use crate::ast::StringInterner;
 use crate::diagnostics::SourceSpan;
@@ -254,10 +254,12 @@ impl Semantics {
 		in_scope
 			|| self.clauses.get(own).iter().any(|clause| match *clause {
 				Clause::Equality(_) => true,
-				Clause::Trait(TraitClause { subject, .. })
-				| Clause::Representable(RepresentableClause {
-					subject, ..
-				}) => self.root_param(subject).is_none(),
+				Clause::Trait(TraitClause { subject, .. }) => {
+					self.root_param(subject).is_none()
+				}
+				Clause::Representable(clause) => clause
+					.trait_subject(&self.types, &self.decls)
+					.is_none_or(|subject| self.root_param(subject).is_none()),
 			})
 	}
 
@@ -376,14 +378,14 @@ impl Semantics {
 				}))
 			}
 			Clause::Representable(written) => {
-				let subject =
-					normalize(self, scope.rewriting_env, written.subject);
-				if !self.types.is_abstract(subject) {
+				let constant =
+					normalize(self, scope.rewriting_env, written.constant);
+				if !is_abstract_constant(&self.types, &self.decls, constant) {
 					return Rewritten::Proved;
 				}
 				let ty = normalize(self, scope.rewriting_env, written.ty);
 				Rewritten::Assumed(Clause::Representable(RepresentableClause {
-					subject,
+					constant,
 					ty,
 					..written
 				}))
@@ -530,9 +532,11 @@ impl Semantics {
 	fn clause_span(&self, clause: Clause) -> SourceSpan {
 		match clause {
 			Clause::Trait(clause) => self.source_clauses.span(clause.source),
-			Clause::Equality(EqualityClause { source, .. })
-			| Clause::Representable(RepresentableClause { source, .. }) => {
+			Clause::Equality(EqualityClause { source, .. }) => {
 				self.binding_span(source)
+			}
+			Clause::Representable(RepresentableClause { source, .. }) => {
+				self.representable_span(source)
 			}
 		}
 	}

@@ -1250,13 +1250,20 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 				);
 				Some(self.body.push(ExprKind::Error, TypeIndex::ERROR, span))
 			}
-			ast::ConstArgument::Path(segments) => {
+			ast::ConstArgument::Named(ast::ConstPath::Ident(name)) => {
+				let segment =
+					ast::PathSegment::new(Spanned { inner: name, span });
+				Some(self.build_path(&[segment], None, span))
+			}
+			ast::ConstArgument::Named(ast::ConstPath::Path(segments)) => {
 				Some(self.build_path(ast.list(segments), None, span))
 			}
-			ast::ConstArgument::QualifiedPath { .. }
-			| ast::ConstArgument::Grouped { .. } => {
-				let rooted =
-					RootedPath::of_constant(ast, ast.constant(count)).unwrap();
+			ast::ConstArgument::Named(
+				path @ (ast::ConstPath::QualifiedPath { .. }
+				| ast::ConstPath::Grouped { .. }),
+			) => {
+				let rooted = RootedPath::of_constant(ast, path)
+					.expect("a bracketed constant path is rooted");
 				Some(match self.resolve_rooted_path(rooted, span) {
 					Ok(path) => self.build_member_value(path, None, span),
 					Err(error) => error,

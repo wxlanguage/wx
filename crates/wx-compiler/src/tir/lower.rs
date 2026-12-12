@@ -6139,6 +6139,28 @@ mod tests {
 		assert_eq!(signed.call(&mut store, ()).unwrap(), -1);
 	}
 
+	/// A constant clause's constant reads each instance's value.
+	#[test]
+	fn a_constant_under_a_clause_is_read_per_instance() {
+		let source = r#"
+			struct Wrap<T>(value: T);
+			impl<T: Sized> Wrap<T> { const SIZED: const_int = T::SIZE * 100; }
+			func sized<T: Sized>() -> u32 where (const <Wrap<T>>::SIZED: u32) {
+				Wrap::<T = T>::SIZED
+			}
+			func forwarded<T: Sized>() -> u32 where (const <Wrap<T>>::SIZED: u16) {
+				sized::<T = T>()
+			}
+			func run() -> u32 { sized::<T = u8>() + forwarded::<T = u64>() * 1000 }
+			export { run as "run" }
+		"#;
+		let (mut store, instance) = instantiate(source);
+		let run = instance
+			.get_typed_func::<(), u32>(&mut store, "run")
+			.unwrap();
+		assert_eq!(run.call(&mut store, ()).unwrap(), 100 + 800 * 1000);
+	}
+
 	#[test]
 	fn a_compound_assignment_on_a_type_parameter_runs_its_impl() {
 		let source = r#"
@@ -11780,6 +11802,49 @@ mod tests {
 			.expect("lowered MIR must encode")
 			.encode();
 		(mir, bytes)
+	}
+
+	/// A package's constant over its parameters, used under a clause, takes
+	/// each instance's value.
+	#[test]
+	fn a_package_constant_under_a_clause_is_read_per_instance() {
+		let (_, bytes) = emit_manifest_wasm(&[
+			(
+				"/app/wx.json",
+				r#"{
+					"entry": "main.wx",
+					"dependencies": { "sized": { "type": "local", "path": "../sized" } }
+				}"#,
+			),
+			("/sized/wx.json", r#"{ "entry": "main.wx" }"#),
+			(
+				"/sized/main.wx",
+				r#"
+				package type T: Sized;
+				pub const SCALED: const_int = T::SIZE * 100;
+				pub func scaled() -> u32 where (const SCALED: u32) { SCALED }
+				"#,
+			),
+			(
+				"/app/main.wx",
+				r#"
+				use package("sized")::<T = u8> as small;
+				use package("sized")::<T = u64> as large;
+				func run() -> u32 { small::scaled() + large::scaled() * 1000 }
+				export { run }
+				"#,
+			),
+		]);
+		let engine = wasmtime::Engine::default();
+		let module = wasmtime::Module::new(&engine, &bytes)
+			.expect("lowered module must be valid Wasm");
+		let mut store = wasmtime::Store::new(&engine, ());
+		let instance = wasmtime::Instance::new(&mut store, &module, &[])
+			.expect("module must instantiate");
+		let run = instance
+			.get_typed_func::<(), u32>(&mut store, "run")
+			.unwrap();
+		assert_eq!(run.call(&mut store, ()).unwrap(), 100 + 800 * 1000);
 	}
 
 	#[test]

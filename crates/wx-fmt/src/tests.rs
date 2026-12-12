@@ -3228,6 +3228,11 @@ fn where_clauses_end_item_headers() {
 			"package type Item where (Item: Eq);",
 			"package type Item where (Item: Eq);\n",
 		),
+		// A constant's clause keeps its `const` and its constant as written.
+		(
+			"func f<T>() where(const <Wrap<T>>::K:u8,const W::<T = T>::K :u8){}",
+			"func f<T>() where (const <Wrap<T>>::K: u8, const W::<T = T>::K: u8) {}\n",
+		),
 		(
 			"import \"env\" as env { func log(x: i32) where (Self: Eq); }",
 			"import \"env\" as env {\n    func log(x: i32) where (Self: Eq);\n}\n",

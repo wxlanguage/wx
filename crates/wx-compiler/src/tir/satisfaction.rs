@@ -36,7 +36,9 @@ use super::types::{
 };
 use crate::ast::{self, Keyword, Spanned, StringInterner};
 use crate::diagnostics::{DiagnosticCode, SourceSpan, TextSpan};
-use crate::tir::clauses::{BindingRef, BindingRequirement};
+use crate::tir::clauses::{
+	BindingRef, BindingRequirement, RepresentableSource,
+};
 use crate::tir::types::GenericFrameOwner;
 use crate::vfs::FileId;
 
@@ -723,16 +725,13 @@ impl Semantics {
 					}
 				}
 				UnsatisfiedClause::Representable {
-					subject,
-					constant,
+					read,
 					ty,
 					value,
 					source,
 					..
 				} => {
-					let at = self.binding_span(source);
-					let read =
-						self.types.intern_const_ref(constant, &[subject]);
+					let at = self.representable_span(source);
 					match value {
 						RejectedValue::Known(_)
 						| RejectedValue::ForMember(_) => self.report_unrepresentable_constant(
@@ -794,6 +793,20 @@ impl Semantics {
 
 	/// Where the equality or representability clause `source` is written: from
 	/// its name to its value or type (`Item = u8`, `LEN: u8`).
+	/// Where a representability clause is written: the type it names.
+	pub(super) fn representable_span(
+		&self,
+		source: RepresentableSource,
+	) -> SourceSpan {
+		match source {
+			RepresentableSource::Binding(binding) => self.binding_span(binding),
+			RepresentableSource::Predicate(id) => {
+				let clause = self.source_clauses.constant(id);
+				SourceSpan::new(clause.span.file_id, clause.ty.span)
+			}
+		}
+	}
+
 	pub(super) fn binding_span(&self, source: BindingRef) -> SourceSpan {
 		let binding = self.source_clauses.binding(source);
 		let (BindingRequirement::Equals(_, value)
@@ -928,25 +941,20 @@ impl Semantics {
 					owner,
 				),
 				UnsatisfiedClause::Representable {
-					subject,
-					constant,
+					read,
 					ty,
 					value,
 					source,
 					..
-				} => {
-					let read =
-						self.types.intern_const_ref(constant, &[subject]);
-					self.report_unrepresentable_constant(
-						strings,
-						assumption_context,
-						SourceSpan::new(reference.file_id, at),
-						read,
-						ty,
-						value,
-						Some((source, owner)),
-					)
-				}
+				} => self.report_unrepresentable_constant(
+					strings,
+					assumption_context,
+					SourceSpan::new(reference.file_id, at),
+					read,
+					ty,
+					value,
+					Some((source, owner)),
+				),
 			};
 			self.diagnostics.push(diagnostic);
 		}
