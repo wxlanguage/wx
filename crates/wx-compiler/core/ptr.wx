@@ -14,6 +14,7 @@
 /// struct or a tuple, `()` for a sized field (`((), (Size, ()), (Size, ()))`
 /// for `Message(header: u32, payload: [u8], checksum: [u8])`). `Flat` drops
 /// the `()` parts: `(Size, Size)` for that `Message`.
+#[intrinsic]
 pub trait Pointer:
     + Sized
     + StackValue::{

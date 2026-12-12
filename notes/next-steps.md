@@ -40,10 +40,15 @@ may select through a sibling's bounds.
    Planned together with 6, so the operator family is built once.
 6. **Constant predicates** (`notes/constant-clauses.md`): `const L >= 0`,
    `const L < Self::LANES`, `const N == 4`, in `where (…)` and in
-   `Trait::{ … }`. First fix E2085 (an untyped constant in an impl),
-   which also brings back `Vector::LANES`. Then `const_int` parameters,
-   the compiler-supplied facts (`LANES`, `SIZE`, `ALIGN`) and the
-   interval / difference-constraint solver.
+   `Trait::{ … }`. Untyped impl constants landed (`Vector::LANES`).
+   Next, constants in a generic frame (an impl's or a package's
+   parameters) become opaque in generic bodies, with
+   `where (const Wrap<T>::K: u32)` to state their range
+   (`notes/constant-clauses.md`, "Constants in a generic frame"); today
+   they are evaluated with abstract arguments and fail with E2042 at the
+   definition. Then `const_int` parameters, the compiler-supplied facts
+   (`LANES`, `SIZE`, `ALIGN`) and the interval / difference-constraint
+   solver.
 
 ## SIMD (`notes/simd.md`)
 

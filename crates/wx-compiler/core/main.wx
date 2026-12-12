@@ -390,6 +390,7 @@ pub trait Ord: PartialOrd + Eq {
 /// holds. The compiler implements it for every slice and array; a method
 /// takes the memory from its receiver, since one slice is what pointers into
 /// every memory point at.
+#[intrinsic]
 pub trait Slice {
     type Value;
 
@@ -498,8 +499,12 @@ pub trait Slice {
     func as_vectors<M: Memory>(self: M::&Self) -> (
         M::&[Self::Value::Vector],
         M::&[Self::Value],
-    ) where (Self: Slice::{ Value: Lane + Sized::{ const SIZE: M::Size } }) {
-        local lanes: M::Size = 16 / <Self::Value as Sized>::SIZE;
+    ) where (
+        Self: Slice::{
+            Value: Lane::{ Vector: Vector::{ const LANES: M::Size } },
+        },
+    ) {
+        local lanes: M::Size = Self::Value::Vector::LANES;
         local count = self.len() / lanes;
         // SAFETY: both parts lie inside `self` by construction (`count *
         // lanes` is at most its length), so neither is checked: the tail
@@ -522,8 +527,12 @@ pub trait Slice {
     func as_vectors_mut<M: Memory>(self: M::*Self) -> (
         M::*[Self::Value::Vector],
         M::*[Self::Value],
-    ) where (Self: Slice::{ Value: Lane + Sized::{ const SIZE: M::Size } }) {
-        local lanes: M::Size = 16 / <Self::Value as Sized>::SIZE;
+    ) where (
+        Self: Slice::{
+            Value: Lane::{ Vector: Vector::{ const LANES: M::Size } },
+        },
+    ) {
+        local lanes: M::Size = Self::Value::Vector::LANES;
         local count = self.len() / lanes;
         // SAFETY: both parts lie inside `self` by construction (`count *
         // lanes` is at most its length), so neither is checked: the tail
@@ -593,6 +602,7 @@ pub trait Slice {
 
 /// A slice whose length is part of its type, `[T; N]`: the compiler
 /// implements it for every array.
+#[intrinsic]
 pub trait Array: Slice {
     const LEN: const_int;
 
@@ -2440,6 +2450,7 @@ pub typeset PointerSize:
 /// `Flat` is the value with its tuples spliced in place and `()` dropped;
 /// any other type stays whole: `((), u32, (u32, Char))` is
 /// `(u32, u32, Char)`. It is held as the value is.
+#[intrinsic]
 pub trait StackValue {
     type Flat: StackValue::{ Repr == Self::Repr };
     type Repr;
@@ -2448,6 +2459,7 @@ pub trait StackValue {
 /// A type with a compile-time-known layout in linear memory: its byte size and
 /// the alignment it needs. `SIZE` is a multiple of `ALIGN`, so it is also the
 /// stride between elements of an array.
+#[intrinsic]
 pub trait Sized {
     const SIZE: const_int;
     const ALIGN: const_int;
@@ -2456,6 +2468,7 @@ pub trait Sized {
 /// The types of a single Wasm value.
 pub typeset StackScalar { i32, i64, f32, f64, v128, funcref }
 
+#[intrinsic]
 pub trait Global: StackValue + Sized {
     type Value: StackValue::{ Repr: StackScalar };
 
@@ -2468,12 +2481,14 @@ pub trait Global: StackValue + Sized {
     }
 }
 
+#[intrinsic]
 pub trait GlobalMut: Global {
     func set(self: Self, value: Self::Value) {
         global_set(self, value)
     }
 }
 
+#[intrinsic]
 pub trait Memory: StackValue + Sized {
     type Size: PointerSize;
 
@@ -2515,6 +2530,7 @@ pub trait Call: StackValue {
     func call(self: Self, args: Self::Args) -> Self::Result;
 }
 
+#[intrinsic]
 pub trait Function: Call + Sized {
     /// This function, as a value: a body generic over `F: Function` calls
     /// it with `F::SELF.call(args)`.

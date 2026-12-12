@@ -6073,6 +6073,72 @@ mod tests {
 		assert_eq!(run.call(&mut store, ()).unwrap(), 4 + 6400 + 64);
 	}
 
+	/// Segments past `<T as Trait>::Assoc` are members its bounds declare,
+	/// for a concrete receiver as for an abstract one.
+	#[test]
+	fn a_path_continues_past_a_trait_qualified_member() {
+		let source = r#"
+			trait Make: StackValue {
+				const START: u32;
+				func make() -> Self;
+				func get(self: Self) -> u32;
+			}
+			trait Container { type Item: Make; }
+			struct Counter(n: u32);
+			impl Counter: Make {
+				const START: u32 = 5;
+				func make() -> Self { Counter(40) }
+				func get(self: Self) -> u32 { local Counter(n) = self; n }
+			}
+			struct Bag();
+			impl Bag: Container { type Item = Counter; }
+			func build<C: Container>() -> u32 {
+				<C as Container>::Item::make().get() + <C as Container>::Item::START
+			}
+			func run() -> u32 {
+				<Bag as Container>::Item::make().get() + build::<C = Bag>()
+			}
+			export { run as "run" }
+		"#;
+		let (mut store, instance) = instantiate(source);
+		let run = instance
+			.get_typed_func::<(), u32>(&mut store, "run")
+			.unwrap();
+		assert_eq!(run.call(&mut store, ()).unwrap(), 40 + 40 + 5);
+	}
+
+	/// An impl's untyped constant takes each impl instance's value, read
+	/// directly and through a representability bound.
+	#[test]
+	fn an_untyped_impl_constant_is_read_per_instance() {
+		let source = r#"
+			trait Count { const N: const_int; }
+			struct One();
+			struct Wrap<T>(value: T);
+			impl One: Count { const N: const_int = 3; }
+			impl<T: Sized> Wrap<T>: Count { const N: const_int = T::SIZE * 2; }
+			impl<T: Sized> Wrap<T> { const K: const_int = T::SIZE - 2; }
+			func count<C: Count::{ const N: u32 }>() -> u32 { C::N }
+			func direct() -> u64 { <Wrap<u32> as Count>::N }
+			func bounded() -> u32 { count::<C = One>() + count::<C = Wrap<u64>>() * 100 }
+			func signed() -> i32 { Wrap::<T = u8>::K }
+			export { direct as "direct", bounded as "bounded", signed as "signed" }
+		"#;
+		let (mut store, instance) = instantiate(source);
+		let direct = instance
+			.get_typed_func::<(), u64>(&mut store, "direct")
+			.unwrap();
+		let bounded = instance
+			.get_typed_func::<(), u32>(&mut store, "bounded")
+			.unwrap();
+		let signed = instance
+			.get_typed_func::<(), i32>(&mut store, "signed")
+			.unwrap();
+		assert_eq!(direct.call(&mut store, ()).unwrap(), 8);
+		assert_eq!(bounded.call(&mut store, ()).unwrap(), 3 + 1600);
+		assert_eq!(signed.call(&mut store, ()).unwrap(), -1);
+	}
+
 	#[test]
 	fn a_compound_assignment_on_a_type_parameter_runs_its_impl() {
 		let source = r#"

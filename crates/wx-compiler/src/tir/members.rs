@@ -446,7 +446,8 @@ impl Semantics {
 
 	/// The traits some type of `target`'s may have: those its impls
 	/// implement, and those the compiler implements for typed function
-	/// references, slices and arrays, for enums (`Eq` and `PartialEq`), and
+	/// references, slices and arrays, vectors and their lanes, for enums
+	/// (`Eq` and `PartialEq`), and
 	/// `PartialEq` for a target with an `Eq` impl.
 	pub(super) fn trait_candidates(
 		&self,
@@ -458,6 +459,20 @@ impl Semantics {
 			(target == ImplTarget::TypedFuncref).then_some(intrinsics.call);
 		let sequence = matches!(target, ImplTarget::Slice | ImplTarget::Array)
 			.then_some([intrinsics.slice, intrinsics.array]);
+		let simd = match target {
+			ImplTarget::Vector(_) => intrinsics.vector,
+			ImplTarget::U8
+			| ImplTarget::I8
+			| ImplTarget::U16
+			| ImplTarget::I16
+			| ImplTarget::U32
+			| ImplTarget::I32
+			| ImplTarget::U64
+			| ImplTarget::I64
+			| ImplTarget::F32
+			| ImplTarget::F64 => intrinsics.lane,
+			_ => None,
+		};
 		let is_enum = matches!(target, ImplTarget::Enum(_));
 		let has_eq = written
 			.iter()
@@ -473,6 +488,7 @@ impl Semantics {
 			.map(|&(trait_index, _)| trait_index)
 			.chain(callable.flatten())
 			.chain(sequence.into_iter().flatten().flatten())
+			.chain(simd)
 			.chain(equality.into_iter().flatten())
 	}
 

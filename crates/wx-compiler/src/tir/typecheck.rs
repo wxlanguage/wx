@@ -1062,14 +1062,6 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		}
 	}
 
-	/// Reports a form the checker does not cover yet and stands in an error
-	/// node for it, so nothing around it reports again. Nothing inside it is
-	/// checked.
-	fn unsupported(&mut self, span: TextSpan, what: &str) -> ExprIdx {
-		self.report_unsupported(span, what);
-		self.body.push(ExprKind::Error, TypeIndex::ERROR, span)
-	}
-
 	/// Reports that `value`, untyped, needs a type from its context, and
 	/// leaves it at `ERROR`.
 	fn report_annotation_required(&mut self, value: ExprIdx) {
@@ -11811,6 +11803,36 @@ mod tests {
 		assert!(
 			rendered.contains("qualify it as `<Pair as StackValue>::Repr`"),
 			"expected StackValue qualification note, got:\n{rendered}"
+		);
+	}
+
+	/// Past `<T as Trait>::Assoc`, a member is selected through the bounds
+	/// `Assoc` declares, as in a type: not one only its value has, and each
+	/// segment before the last must be a type.
+	#[test]
+	fn a_path_past_a_trait_qualified_member_names_members_of_its_bounds() {
+		let case = TestCase::new(indoc! {"
+			trait Container { type Item; const N: u32; }
+			struct Counter();
+			impl Counter { func new() -> Self { Counter() } }
+			struct Bag();
+			impl Bag: Container { type Item = Counter; const N: u32 = 1; }
+			func missing() -> u32 { <Bag as Container>::Item::nope() }
+			func inherent() { <Bag as Container>::Item::new(); }
+			func past_constant() -> u32 { <Bag as Container>::N::more }
+		"});
+		let diagnostics = case.diagnostics();
+		diagnostics.assert_codes(&[
+			DiagnosticCode::NotATraitMember,
+			DiagnosticCode::TypeMemberNeedsQualification,
+			DiagnosticCode::NotAType,
+		]);
+		diagnostics.assert_error_saying(
+			"`new` is not selected through `<Bag as Container>::Item`",
+		);
+		diagnostics.assert_error_saying("no member named `nope`");
+		diagnostics.assert_error_saying(
+			"expected type, found associated constant `N`",
 		);
 	}
 

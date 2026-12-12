@@ -135,6 +135,49 @@ used; no generic body is checked again per instance.
   interval check against `T`'s range. A constant with no clauses is usable
   only where its type is untyped.
 
+## Constants in a generic frame
+
+Decided 2026-12-12, not implemented. A constant declared in a frame with
+parameters is generic over them, whether its body names them or not: an
+impl's (`impl<T> Wrap<T> { const K: const_int = … }` is `K<T>`) and a
+package's (`const PAGE: const_int` in a package with `package type M` is
+`PAGE<M>` inside it). Read with arguments that are still parameters, it
+has no value in a generic body; a use that needs one (an untyped constant
+as a value, any constant as a length or constant argument) needs a clause:
+
+```wx
+func g<T: Sized>() -> u32 where (const Wrap<T>::K: u32) { Wrap::<T = T>::K }
+```
+
+- Whether an item is generic is what it declares, as for trait constants
+  over an abstract `Self` (`C: Count::{ const N: u32 }`). A constant's body
+  never decides whether a generic caller checks, so changing `7` to
+  `T::SIZE` breaks no caller that did not state the clause.
+- A package without parameters is unaffected: its constants have no
+  arguments and are evaluated wherever they are used.
+- A constant that does not depend on the frame's parameters belongs
+  outside it: a free constant instead of an impl's, or a package without
+  parameters that the generic package imports and re-exports.
+- One that does (`const DEPENDS: const_int = <M::Size as Sized>::SIZE * 2`)
+  takes the clause at each use, or later a range on its declaration
+  (`const PAGE: const_int where (const PAGE: u32);`, assumed at every use;
+  "Open").
+- Typed constants used as values need no value at check time and are
+  unaffected.
+
+Today (2026-12-12) the checker instead evaluates such an instance with its
+parameters abstract (`untyped_value` through `instance_value`): one that
+never reads them is accepted, one that does fails with E2042 at the
+constant's definition, not at the use. As a length the same constant is
+already opaque (`<[u8; TYPED<M>] as Array>::LEN` is E2101 "not known
+here"), so value uses and lengths disagree. The rule makes them agree and
+removes evaluation with abstract arguments.
+
+Considered and not taken: genericity by the parameters the body refers to
+(the body leaks into the interface, and `DEPENDS` still needs a clause), and
+treating a package's parameters as fixed for its own constants (`DEPENDS`
+depends on `M`).
+
 ## Sets
 
 A set of separate values (power-of-two alignments, page sizes 1 and 65536)
@@ -215,22 +258,26 @@ as it is.
 
 ## Order of work
 
-1. Untyped constants in impls (E2085, "an untyped constant in an impl is
-   not supported by the checker yet", `tir/signatures.rs`). `Vector`'s
-   `LANES` needs it, and its loss was the prototype's workaround
-   (`notes/simd.md`, "Prototype").
-2. Item-level `where (…)` with type bounds and constant clauses; constant
+1. Untyped constants in impls (done 2026-12-12): `Vector::LANES` is back.
+2. Constants in a generic frame are opaque ("Constants in a generic
+   frame"): E2101 at the use, without evaluating; then the
+   `const <constant>: <type>` clause in `where (…)`, lowered to
+   `Clause::Representable` with a constant that is no trait's as its
+   subject, assumed in the body and proved at each call.
+3. Item-level `where (…)` with type bounds and constant clauses; constant
    clauses in `Trait::{ … }`; untyped constant parameters with the
    representability check above.
-3. Compiler facts (`LANES`, `SIZE`, `ALIGN`) and the solver.
-4. `extract_lane` and `replace_lane` on `Vector`.
-5. Move `transmute`'s size rule and the length rule into core's
+4. Compiler facts (`LANES`, `SIZE`, `ALIGN`) and the solver.
+5. `extract_lane` and `replace_lane` on `Vector`.
+6. Move `transmute`'s size rule and the length rule into core's
    declarations, and remove their special cases from the checker.
 
 ## Open
 
 - Whether `name ± literal` is admitted on the right side from the start.
 - How a type declared with clauses is written (shuffles, "Edges").
-- Whether associated constants can carry clauses in a trait declaration
-  (`const LANES: const_int where (const LANES >= 2)`) or only the compiler
-  supplies such facts for built-in traits.
+- Whether constants can carry clauses in their declaration: a trait's
+  (`const LANES: const_int where (const LANES >= 2)`), or only the compiler
+  supplies such facts for built-in traits; and a free or impl constant's
+  (`const PAGE: const_int where (const PAGE: u32);`), which would spare
+  every use in a generic frame its clause.

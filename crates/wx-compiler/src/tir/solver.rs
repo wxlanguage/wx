@@ -36,7 +36,7 @@ use super::members::{TraitImplLookup, TraitMemberSelection};
 use super::signatures::Semantics;
 use super::types::{
 	FrameType, GenericFrameArena, GenericFrameIdx, INLINE_GENERIC_ARGS,
-	ImplArgs, ImplKind, Projection, Substitution, Type, TypeIndex,
+	ImplArgs, ImplKind, Primitive, Projection, Substitution, Type, TypeIndex,
 	TypeInterner, TypeList,
 };
 
@@ -1775,6 +1775,19 @@ impl Semantics {
 				if member == intrinsics.call_result =>
 			{
 				result
+			}
+			Type::Vector { lane } if member == intrinsics.vector_lane => {
+				TypeIndex::primitive(lane)
+			}
+			Type::Vector { lane } if member == intrinsics.vector_lanes => {
+				// At most 16 lanes, `u8x16`'s.
+				let lanes = [TypeIndex::primitive(lane); 16];
+				self.types.intern_tuple(&lanes[..lane.lanes() as usize])
+			}
+			_ if member == intrinsics.lane_vector
+				&& let Some(lane) = Primitive::of(base) =>
+			{
+				TypeIndex::vector(lane)
 			}
 			// Call::Args and Call::Result on a callable struct, for example,
 			// come from its impl rather than the function-reference rule.

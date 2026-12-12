@@ -27,7 +27,7 @@ use crate::tir::decls::{
 };
 use crate::tir::impls::ImplTarget;
 use crate::tir::members::{
-	ApplicableMember, MemberLookup, MemberProvider, ReceiverFit,
+	ApplicableMember, MemberLookup, MemberMode, MemberProvider, ReceiverFit,
 	TraitMemberSelection, report_ambiguous_type_member,
 };
 use crate::tir::obligations::BoundRequirements;
@@ -154,8 +154,8 @@ pub(super) enum Member {
 
 impl BodyBuilder<'_, '_> {
 	/// `<T as Trait>::member` or `<T>::member`, written at `span`: a member
-	/// of the bracketed type. Only one segment may follow a trait-qualified
-	/// root.
+	/// of the bracketed type, searched only in `Trait` when it is the one
+	/// segment after a trait-qualified root.
 	pub(super) fn resolve_rooted_path<'s>(
 		&mut self,
 		path: RootedPath<'s>,
@@ -181,13 +181,13 @@ impl BodyBuilder<'_, '_> {
 				);
 				MemberPath::new(receiver, member)
 			}
-			RootedPath::Qualified { root, segments } => {
-				let [member] = segments else {
-					return Err(self.unsupported(
-						span,
-						"a path past a trait-qualified member",
-					));
-				};
+			RootedPath::Qualified { segments: [], .. } => {
+				unreachable!("a qualified path has at least one segment")
+			}
+			RootedPath::Qualified {
+				root,
+				segments: [member],
+			} => {
 				let receiver = self.builder.resolve_type(
 					self.sema,
 					&mut self.obligations.types,
@@ -229,6 +229,23 @@ impl BodyBuilder<'_, '_> {
 					member,
 					qualified: Some((qualified, trait_args)),
 				});
+			}
+			// `<T as Trait>::Assoc::member`: the segments before the member
+			// name a type, whose member is looked up as any type's is.
+			RootedPath::Qualified {
+				root,
+				segments: [prefix @ .., member],
+			} => {
+				let receiver = self.builder.resolve_qualified_type_path_in(
+					self.sema,
+					&mut self.obligations.types,
+					self.scope,
+					root,
+					prefix,
+					&mut InferPolicy::Infer(&mut self.infer),
+					MemberMode::TypeOnly,
+				);
+				MemberPath::new(receiver, member)
 			}
 		};
 		Ok(path)

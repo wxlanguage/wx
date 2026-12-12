@@ -112,6 +112,12 @@ impl TypeIndex {
 	pub fn vector(lane: Primitive) -> TypeIndex {
 		TypeIndex::new(20 + lane as u32)
 	}
+
+	/// The type of `primitive`, whose slots follow `Primitive::ALL`'s order
+	/// from `U8`.
+	pub fn primitive(primitive: Primitive) -> TypeIndex {
+		TypeIndex::new(5 + primitive as u32)
+	}
 }
 
 /// A primitive numeric type: what the builtin operators are defined on, what

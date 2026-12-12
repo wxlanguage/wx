@@ -68,12 +68,9 @@ pub trait Lane: StackValue + Sized {
     type Vector: Vector::{ Lane == Self };
 }
 
-impl f32: Lane { type Vector = f32x4; }
-impl f32x4: Vector {
-    type Lane = f32;
-    type Lanes = (f32, f32, f32, f32);
-    const LANES: const_int = 4;
-}
+// The compiler implements both (decided 2026-12-12): for `f32x4`, `Lane`
+// is `f32`, `Lanes` is `(f32, f32, f32, f32)` and `LANES` is 4, and
+// `f32`'s `Vector` is `f32x4`.
 ```
 
 `T::Vector` plays the part of `Simd<T>`: a kernel can be generic over the
@@ -324,17 +321,15 @@ Implemented 2026-12-10, `examples/simd_dot` and
   from one vector is that vector; one value in every lane is a `Splat`. Not
   done: lane-wise arithmetic on constants, and scalarizing a lane read of
   an operation, which costs more than it saves unless the operands fold.
-- Core: `Vector` (`Lane`, `Lanes`, `new`/`lanes`/`splat`) and `Lane`,
-  answered by core's impls; operators per the table; `abs`, `sqrt`, `min`,
+- Core: `Vector` (`Lane`, `Lanes`, `LANES`, `new`/`lanes`/`splat`) and
+  `Lane`, which the compiler answers from the vector type
+  (`implements_structurally`, `project_value`, `resolve_constant`), as it
+  answers `Slice` and `Array`; operators per the table; `abs`, `sqrt`, `min`,
   `max` methods; `as_vectors`/`as_vectors_mut` on `Slice`.
 - Checked: all 45 other examples build byte-identically.
 
 Not yet, against the decisions above:
 
-- The compiler should answer `Vector`, as it does `StackValue`; core's
-  impls state it for now, and lowering reads the shape from the type.
-- `LANES` is left out: the checker does not support an untyped constant in
-  an impl yet. `as_vectors` computes `16 / SIZE`.
 - No `V128` constant in the optimizer or the constant evaluator: constant
   lanes are found by codegen, and a vector `const` or global initializer is
   not supported.
@@ -355,11 +350,6 @@ Not yet, against the decisions above:
 
 ## Open questions
 
-- **Who answers `Vector`.** As written, core's impls state `Lane`, `Lanes`
-  and `LANES`, and the compiler trusts them in `vector_new`/`vector_extract_lanes`,
-  as it trusts core's intrinsic signatures. Since the lane types are compiler
-  primitives, the compiler could answer `Vector` itself, as it does
-  `StackValue` and `Sized`.
 - **Literal splat.** `acc: f32x4 = 0.0` as a compile-time splat. It is
   predictable, since it only becomes `v128.const` and never splats a runtime
   value, but it is an implicit conversion.

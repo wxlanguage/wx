@@ -618,11 +618,10 @@ const U: const_char = 'u';
   `core::const_int`). The checker recognizes the resolved type rather than a
   separate syntax form. Shadowing is ordinary: a user's own `const_int` is
   checked as that user's type.
-- A literal kind is currently allowed only as the whole annotation of a free
-  or trait constant. Runtime annotations (`func f(x: const_int)`, `local x:
+- A literal kind is currently allowed only as the whole annotation of a
+  constant: free, trait or impl. Runtime annotations (`func f(x: const_int)`, `local x:
   const_int`), type aliases and kinds nested in compound annotations remain
-  E2097. Untyped impl constants and tuple/array annotations containing kinds
-  remain unimplemented.
+  E2097. Tuple/array annotations containing kinds remain unimplemented.
 - The kind is written, never inferred from the initializer: inferring it
   would read another constant's body while building signatures
   (`const Y = X + 1`). `const X = 4;` stays E2003, suggesting `: const_int`.
@@ -659,8 +658,9 @@ const U: const_char = 'u';
 - A trait constant may be untyped. Done for the compiler's `Array::LEN`: over
   a concrete array its use reads the length (`untyped_value`, through
   `resolve_constant`); over an abstract one it needs a representability clause
-  (E2101 without one). Not done: an impl's member of an
-  untyped trait constant (conformance: it has the declaration's kind).
+  (E2101 without one). An impl's member of an untyped trait constant is
+  untyped too (conformance: it has the declaration's kind), evaluated once
+  per instance of the impl with its arguments (`Vector::LANES`).
 
 ## Representability clauses (done)
 
@@ -721,9 +721,7 @@ func f<T: Array where { const LEN: u8 }>() -> u8 { T::LEN }  // fine
   all representable. Such a function can never be called, and nothing of its
   body reaches code generation; that is not reported (a lint could, from the
   same `ConcreteTypes` query). An unbounded `T` is `Open`, which is distinct:
-  nothing is known of it, and an untyped value cannot be given it. User
-  trait constants do not benefit until an impl can
-  define an untyped constant (E2085).
+  nothing is known of it, and an untyped value cannot be given it.
 - A bound never states a constant's type. A constant's type is its
   declaration's (and the associated types it names); the one thing a bound
   says about a constant is representability, which means something only for

@@ -2227,18 +2227,26 @@ impl Semantics {
 					}
 				}
 				Some(TraitImplLookup::Builtin) => {
-					let Type::Array { length, .. } =
-						*self.types.resolve(receiver)
-					else {
-						unreachable!(
-							"the compiler implements only `Array::LEN` here"
-						)
-					};
-					debug_assert_eq!(
-						Some(constant),
-						self.decls.intrinsics.array_len
-					);
-					ResolvedConstant::Length(length)
+					match *self.types.resolve(receiver) {
+						Type::Array { length, .. } => {
+							debug_assert_eq!(
+								Some(constant),
+								self.decls.intrinsics.array_len
+							);
+							ResolvedConstant::Length(length)
+						}
+						Type::Vector { lane } => {
+							debug_assert_eq!(
+								Some(constant),
+								self.decls.intrinsics.vector_lane_count
+							);
+							ResolvedConstant::Exact(i128::from(lane.lanes()))
+						}
+						_ => unreachable!(
+							"the compiler implements only `Array::LEN` and \
+							 `Vector::LANES` here"
+						),
+					}
 				}
 				Some(TraitImplLookup::Abstract) => ResolvedConstant::Abstract,
 				// The unmet bound was reported where the constant is named.
@@ -4102,5 +4110,60 @@ mod tests {
 			panic!("expected an address");
 		};
 		assert_eq!(*case.pointee(*address).0.bytes, *b"abcd");
+	}
+
+	/// An impl's untyped constant has one value per instance of the impl,
+	/// typed at each use.
+	#[test]
+	fn an_impl_constant_may_be_untyped() {
+		let case = TestCase::new(indoc! {r#"
+				trait Count { const N: const_int; }
+				struct One();
+				struct Wrap<T>(value: T);
+				impl One: Count { const N: const_int = 3; }
+				impl<T: Sized> Wrap<T>: Count { const N: const_int = T::SIZE * 2; }
+				impl<T: Sized> Wrap<T> { const K: const_int = T::SIZE - 2; }
+				const A: u8 = One::N;
+				const B: u64 = <Wrap<u32> as Count>::N;
+				const C: i8 = Wrap::<T = u8>::K;
+				const D: heap::&[u8; <Wrap<u16> as Count>::N] = "abcd";
+				memory heap: u32;
+			"#});
+		case.diagnostics().assert_none();
+		assert_eq!(case.value("A"), [ConstScalar::u8(3)]);
+		assert_eq!(case.value("B"), [ConstScalar::u64(8)]);
+		assert_eq!(case.value("C"), [ConstScalar::i8(-1)]);
+	}
+
+	/// Each use checks the value of the instance it reads, in a body and in
+	/// a constant.
+	#[test]
+	fn an_untyped_impl_constant_is_checked_per_instance_where_it_is_used() {
+		let case = TestCase::new(indoc! {r#"
+				trait Count { const N: const_int; }
+				struct Wrap<T>(value: T);
+				impl<T: Sized> Wrap<T>: Count { const N: const_int = T::SIZE - 2; }
+				impl<T: Sized> Wrap<T> { const K: const_int = T::SIZE * 100; }
+				const FITS: u32 = <Wrap<u64> as Count>::N;
+				const NEGATIVE: u32 = <Wrap<u8> as Count>::N;
+				func wide() -> u8 { Wrap::<T = u32>::K }
+				func bounded<C: Count::{ const N: u8 }>() -> u8 { C::N }
+				func call() -> u8 { bounded::<C = Wrap<u8>>() }
+			"#});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::ConstantOutOfRange,
+			DiagnosticCode::ConstantOutOfRange,
+			DiagnosticCode::UnrepresentableConstant,
+		]);
+		case.diagnostics().assert_error_saying(
+			"constant `N = -1` cannot be represented as `u32`",
+		);
+		case.diagnostics().assert_error_saying(
+			"constant `K = 400` cannot be represented as `u8`",
+		);
+		case.diagnostics().assert_error_saying(
+			"constant `<Wrap<u8> as Count>::N` cannot be represented as `u8`",
+		);
+		assert_eq!(case.value("FITS"), [ConstScalar::u32(6)]);
 	}
 }

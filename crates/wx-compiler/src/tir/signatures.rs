@@ -3666,32 +3666,12 @@ impl<'ast> SemanticsBuilder<'ast> {
 			generic_frame: frame,
 		};
 		let ty = match ty {
-			Some(type_expr) => {
-				let ty = self.resolve_constant_type(
-					sema,
-					obligations,
-					lexical,
-					type_expr,
-				);
-				if ty.is_const_kind()
-					&& sema.generic_frames.enclosing_impl(frame).is_some()
-				{
-					sema.diagnostics.push(
-						Diagnostic::bug()
-							.with_code(DiagnosticCode::Unsupported.code())
-							.with_message(
-								"an untyped constant in an impl is not supported by the checker yet",
-							)
-							.with_label(
-								self.type_site(file_id, type_expr)
-									.primary_label(),
-							),
-					);
-					TypeIndex::ERROR
-				} else {
-					ty
-				}
-			}
+			Some(type_expr) => self.resolve_constant_type(
+				sema,
+				obligations,
+				lexical,
+				type_expr,
+			),
 			None => {
 				sema.diagnostics
 					.push(report_missing_constant_type(file_id, name));
@@ -5932,7 +5912,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 	/// array length: only the first segment is trait-qualified, and any later
 	/// segments continue through `resolve_type_member_path_in`.
 	#[allow(clippy::too_many_arguments)]
-	fn resolve_qualified_type_path_in(
+	pub(super) fn resolve_qualified_type_path_in(
 		&mut self,
 		sema: &mut Semantics,
 		obligations: &mut Vec<TypeObligation>,
@@ -15061,10 +15041,9 @@ pub(super) mod tests {
 	}
 
 	#[test]
-	fn memory_tag_accepts_struct_impls_and_concrete_associated_types() {
+	fn memory_tag_accepts_concrete_associated_types() {
 		let mut case = TestCase::new(indoc! {"
-            struct Heap();
-            impl Heap: Memory { type Size = u32; const SELF: Self = Heap(); const DATA_END: Self::*u8 = intrinsics::transmute::<From = u32, Into = Self::*u8>(0); }
+            memory heap: u32;
 
             trait Container {
                 type Mem: Memory;
@@ -15073,10 +15052,10 @@ pub(super) mod tests {
             struct Holder();
 
             impl Holder: Container {
-                type Mem = Heap;
+                type Mem = heap;
             }
 
-            func direct(ptr: Heap::*u8) {}
+            func direct(ptr: heap::*u8) {}
 
             func associated(value: Holder::Mem, ptr: Holder::Mem::*u8) {}
         "});
@@ -15099,30 +15078,15 @@ pub(super) mod tests {
 	}
 
 	#[test]
-	fn memory_tag_resolves_generic_arguments_and_checks_impl_requirements() {
+	fn a_memory_tag_that_is_no_memory_is_diagnosed_and_kept() {
 		let case = TestCase::new(indoc! {"
             struct Heap<M>();
-            impl<M: Memory> Heap<M>: Memory { type Size = u32; const SELF: Self = Heap(); const DATA_END: Self::*u8 = intrinsics::transmute::<From = u32, Into = Self::*u8>(0); }
-
-            func bounded<M: Memory>(value: Heap<M>, ptr: Heap<M>::*u8) {}
 
             func unbounded<M>(ptr: Heap<M>::*u8) {}
         "});
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::TraitBoundViolation]);
-		let params = &case
-			.sema
-			.types
-			.list(case.function_signature("bounded").param_types);
-		assert_eq!(
-			case.sema.types.resolve(params[1]),
-			&Type::Pointer {
-				to: TypeIndex::U8,
-				memory: params[0],
-				ownership: ast::Ownership::Exclusive
-			}
-		);
-		// `Heap<M>` is not a memory without `M: Memory`: diagnosed, tag kept.
+		// `Heap<M>` is no memory: diagnosed, tag kept.
 		let Type::Pointer { memory, .. } = case.sema.types.resolve(
 			case.sema
 				.types
@@ -22090,23 +22054,6 @@ pub(super) mod tests {
 		}
 	}
 
-	#[test]
-	fn untyped_impl_constants_remain_unsupported() {
-		for source in [
-			"struct S<T>(v: T); impl<T> S<T> { const X: const_int = 4; }",
-			"struct S(); impl S { const X: const_int = 4; } const Y: u8 = S::X;",
-		] {
-			// TestCase filters unsupported diagnostics; this restriction must
-			// be checked against the complete checker output instead.
-			let mut strings = Keyword::create_interner();
-			let graph = source_graph(source, &mut strings);
-			assert_graph_clean(&graph);
-			let sema = crate::tir::check(&graph, &mut strings);
-			DiagnosticView::new("check", sema.diagnostics(), &graph.files)
-				.assert_codes(&[DiagnosticCode::Unsupported]);
-		}
-	}
-
 	/// The synthetic impl is the only one: a function is not a path an impl
 	/// can be written for.
 	#[test]
@@ -22118,6 +22065,90 @@ pub(super) mod tests {
 		"});
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::InvalidImplTarget]);
+	}
+
+	/// A trait core declares `#[intrinsic]` has only the compiler's impls:
+	/// a written one is reported, and implements nothing, so its members
+	/// are not checked against the trait.
+	#[test]
+	fn a_trait_the_compiler_implements_cannot_be_implemented() {
+		for (path, name) in [
+			("StackValue", "StackValue"),
+			("Sized", "Sized"),
+			("core::ptr::Pointer", "Pointer"),
+			("Slice", "Slice"),
+			("Array", "Array"),
+			("core::simd::Vector", "Vector"),
+			("core::simd::Lane", "Lane"),
+			("Memory", "Memory"),
+			("Global", "Global"),
+			("GlobalMut", "GlobalMut"),
+			("Function", "Function"),
+		] {
+			let case = TestCase::new(&format!(
+				"struct S(x: u32); impl S: {path} {{}}"
+			));
+			case.diagnostics()
+				.assert_codes(&[DiagnosticCode::CompilerImplementedTrait]);
+			case.diagnostics().assert_error_saying(&format!(
+				"`{name}` is implemented by the compiler"
+			));
+		}
+	}
+
+	/// The traits the compiler only supplies part of stay open: a callable
+	/// struct is a `Call`, and a type asks for `Eq`.
+	#[test]
+	fn a_trait_the_compiler_supplies_for_some_types_stays_open() {
+		let case = TestCase::new(indoc! {"
+			struct Counter(n: u32);
+			impl Counter: Call {
+				type Args = ();
+				type Result = u32;
+				func call(self: Self, args: Self::Args) -> Self::Result { 1 }
+			}
+			impl Counter: Eq;
+		"});
+		case.diagnostics().assert_none();
+	}
+
+	/// Core marks every trait the compiler implements `#[intrinsic]`, so the
+	/// attribute is where a reader learns which traits are closed.
+	#[test]
+	fn core_declares_every_trait_the_compiler_implements_intrinsic() {
+		let case = TestCase::new("");
+		for trait_index in case.sema.decls.intrinsics.compiler_implemented() {
+			let trait_index =
+				trait_index.expect("core declares every such trait");
+			assert!(
+				case.sema.decls.traits[usize::from(trait_index)]
+					.attributes
+					.contains(crate::tir::decls::Attributes::INTRINSIC),
+				"`{}` is not `#[intrinsic]`",
+				case.strings
+					.resolve(case.sema.decls.name(trait_index).inner)
+					.unwrap()
+			);
+		}
+	}
+
+	#[test]
+	fn an_intrinsic_trait_is_written_only_in_core() {
+		let case = TestCase::new("#[intrinsic] trait Closed {}");
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::IntrinsicOutsideCore]);
+	}
+
+	#[test]
+	#[should_panic(
+		expected = "core declares `#[intrinsic]` trait `Closed`, which the compiler does not implement"
+	)]
+	fn an_intrinsic_trait_the_compiler_does_not_implement_is_an_invariant_failure()
+	 {
+		let mut strings = Keyword::create_interner();
+		let graph =
+			core_source_graph("#[intrinsic] pub trait Closed {}", &mut strings);
+		let _ = crate::tir::check(&graph, &mut strings);
 	}
 
 	/// An impl records the declaration it is for: the one its target names,

@@ -14,7 +14,7 @@ use crate::tir::literals::{
 use crate::tir::numbers::DecimalFloat;
 use crate::tir::obligations::{BoundRequirements, TypeObligation};
 use crate::tir::solver::RewriteMode;
-use crate::tir::types::TypeIndex;
+use crate::tir::types::{ImplArgs, TypeIndex};
 
 impl BodyContext<'_> {
 	/// Decides what building the body left open, once every constant body is
@@ -244,11 +244,17 @@ impl BodyContext<'_> {
 		target: TypeIndex,
 	) -> Option<(ConstIdx, UntypedValue)> {
 		let (constant, args) = match self.body.kind(expr) {
-			ExprKind::Const { constant, .. } => (constant, Vec::new()),
-			ExprKind::AbstractConst {
+			ExprKind::Const {
 				constant,
 				type_args,
-			} => (constant, self.sema.generic_args.types(type_args).to_vec()),
+			}
+			| ExprKind::AbstractConst {
+				constant,
+				type_args,
+			} => (
+				constant,
+				ImplArgs::from_slice(self.sema.generic_args.types(type_args)),
+			),
 			_ => unreachable!("only a constant's representability is decided"),
 		};
 		let env = self.assumption_env;

@@ -17,7 +17,7 @@ use crate::{
 use super::{
 	clauses::report_not_a_trait_bound,
 	decls::{
-		AliasIdx, AstEntry, AstNodeRef, DeclKind, Declarations,
+		AliasIdx, AstEntry, AstNodeRef, Attributes, DeclKind, Declarations,
 		DuplicateDefinitionDiagnostic, InherentImplIdx, IntrinsicDefs, ItemLoc,
 		Scope, TraitIdx, TraitImplIdx,
 	},
@@ -174,6 +174,7 @@ struct ImplDispatchBuilder<'a, 'ast> {
 impl IntrinsicDefs {
 	/// Whether `ty` has `trait_index` by the compiler's rule: a typed
 	/// function reference is a `Call`; every pointer is a `Pointer`; every
+	/// vector type is a `Vector`, and every primitive its `Lane`; every
 	/// slice and array (`[T]`, `[T; N]`) is a `Slice`, and an array an
 	/// `Array`. `None` when the rule says nothing about the pair. `Eq` and
 	/// `PartialEq` are the solver's (`structural_equality`), since a tuple's
@@ -191,6 +192,19 @@ impl IntrinsicDefs {
 			Type::Pointer { .. } => {
 				return (this == self.pointer).then_some(true);
 			}
+			Type::Vector { .. } => {
+				return (this == self.vector).then_some(true);
+			}
+			Type::U8
+			| Type::I8
+			| Type::U16
+			| Type::I16
+			| Type::U32
+			| Type::I32
+			| Type::U64
+			| Type::I64
+			| Type::F32
+			| Type::F64 => return (this == self.lane).then_some(true),
 			Type::Slice { .. } => false,
 			Type::Array { .. } => true,
 			_ => return None,
@@ -342,11 +356,30 @@ impl<'a, 'ast> ImplDispatchBuilder<'a, 'ast> {
 							let span = target_path.span(ast);
 							(Spanned { inner, span }, bucket)
 						});
-					let trait_idx = self.resolve_trait(
+					// An impl of a trait only the compiler implements is
+					// reported and implements nothing, as one of an
+					// unresolved trait.
+					let trait_idx = match self.resolve_trait(
 						entry.file_id,
 						entry.namespace,
 						trait_name,
-					);
+					) {
+						Some(trait_idx)
+							if decls.traits[usize::from(trait_idx)]
+								.attributes
+								.contains(Attributes::INTRINSIC) =>
+						{
+							self.report_compiler_implemented_trait(
+								entry.file_id,
+								Spanned {
+									inner: trait_idx,
+									span: trait_name.span(ast),
+								},
+							);
+							None
+						}
+						resolved => resolved,
+					};
 					self.trait_headers[usize::from(*block_index)] =
 						TraitImplHead {
 							trait_decl: trait_idx.map(|idx| Spanned {
@@ -827,6 +860,39 @@ impl<'a, 'ast> ImplDispatchBuilder<'a, 'ast> {
 					"consider defining a trait and implementing it for the \
 					 type, or wrapping it in a struct of your own and \
 					 implementing that instead",
+				),
+		);
+	}
+
+	/// A written impl of a trait only the compiler implements.
+	fn report_compiler_implemented_trait(
+		&mut self,
+		file_id: FileId,
+		trait_decl: Spanned<TraitIdx>,
+	) {
+		let decls = self.decls;
+		let name = self
+			.strings
+			.resolve(decls.name(trait_decl.inner).inner)
+			.unwrap();
+		self.diagnostics.push(
+			Diagnostic::error()
+				.with_code(DiagnosticCode::CompilerImplementedTrait.code())
+				.with_message(format!(
+					"`{name}` is implemented by the compiler"
+				))
+				.with_label(
+					SourceSpan::new(file_id, trait_decl.span)
+						.primary_label()
+						.with_message("cannot be implemented"),
+				)
+				.with_label(
+					decls
+						.declaration_span(
+							decls.traits[usize::from(trait_decl.inner)].loc,
+						)
+						.secondary_label()
+						.with_message("declared `#[intrinsic]` here"),
 				),
 		);
 	}

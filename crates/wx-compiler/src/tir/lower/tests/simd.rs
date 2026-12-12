@@ -113,6 +113,50 @@ fn new_and_lanes_round_trip_every_shape() {
 	}
 }
 
+/// The compiler answers `Vector` and `Lane` from the vector type: a lane's
+/// vector, its lane count, and its lanes as a tuple, through a generic
+/// lane as well as named directly.
+#[test]
+fn the_compiler_answers_vector_and_lane() {
+	let source = r#"
+		func lanes<T: Lane::{ Vector: Vector::{ const LANES: u32 } }>() -> u32 {
+			T::Vector::LANES
+		}
+		func count() -> u32 {
+			lanes::<T = u8>() * 1000 + lanes::<T = i16>() * 100
+				+ lanes::<T = f32>() * 10 + <u64x2 as Vector>::LANES
+		}
+		func splat<T: Lane>(x: T) -> T::Vector {
+			T::Vector::splat(x)
+		}
+		func split(lanes: <i16x8 as Vector>::Lanes) -> (i16, i16, i16, i16, i16, i16, i16, i16) {
+			lanes
+		}
+		func round_trip(x: u16) -> u16 {
+			local (.., last) = splat(x).extract_lanes();
+			last
+		}
+		func shapes(x: i16) -> i16 {
+			local (a, .., b) = split(<i16 as Lane>::Vector::new(1, 2, 3, 4, 5, 6, 7, 8).extract_lanes());
+			x + a + b
+		}
+		export { count as "count", round_trip as "round_trip", shapes as "shapes" }
+	"#;
+	let (mut store, instance) = instantiate(source);
+	let count = instance
+		.get_typed_func::<(), u32>(&mut store, "count")
+		.unwrap();
+	assert_eq!(count.call(&mut store, ()).unwrap(), 16_000 + 800 + 40 + 2);
+	let round_trip = instance
+		.get_typed_func::<u32, u32>(&mut store, "round_trip")
+		.unwrap();
+	assert_eq!(round_trip.call(&mut store, 65535).unwrap(), 65535);
+	let shapes = instance
+		.get_typed_func::<i32, i32>(&mut store, "shapes")
+		.unwrap();
+	assert_eq!(shapes.call(&mut store, 100).unwrap(), 109);
+}
+
 /// Each operator is its shape's instruction: integer lanes wrap, unsigned
 /// lanes share the signed instruction, and bitwise operators are `v128`'s.
 #[test]

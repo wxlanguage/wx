@@ -345,6 +345,8 @@ pub struct TraitDecl {
 	)]
 	pub(super) bindings: FxHashMap<SymbolU32, MemberIdx>,
 	pub members: Vec<TraitMemberDecl>,
+	/// `INTRINSIC` for a trait only the compiler implements.
+	pub attributes: Attributes,
 }
 
 #[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
@@ -413,7 +415,8 @@ impl Attributes {
 	/// `#[fixed_order]`: a struct's fields keep declaration order.
 	pub const FIXED_ORDER: Self = Self(1 << 1);
 	/// `#[intrinsic]`: a bodiless function of a core package that the
-	/// compiler implements, selected by its name. Never set outside core.
+	/// compiler implements, or a trait of one that only the compiler
+	/// implements, each selected by its name. Never set outside core.
 	pub const INTRINSIC: Self = Self(1 << 2);
 
 	pub const fn empty() -> Self {
@@ -464,13 +467,15 @@ impl KnownAttribute {
 		}
 	}
 
-	/// The one kind of item it can be written on.
-	fn target(self) -> AttributeTarget {
+	/// The kinds of item it can be written on.
+	fn targets(self) -> &'static [AttributeTarget] {
 		match self {
-			Self::Inline => AttributeTarget::Function,
-			Self::FixedOrder => AttributeTarget::Struct,
-			Self::MemoryLimits => AttributeTarget::Memory,
-			Self::Intrinsic => AttributeTarget::FunctionDeclaration,
+			Self::Inline => &[AttributeTarget::Function],
+			Self::FixedOrder => &[AttributeTarget::Struct],
+			Self::MemoryLimits => &[AttributeTarget::Memory],
+			Self::Intrinsic => {
+				&[AttributeTarget::FunctionDeclaration, AttributeTarget::Trait]
+			}
 		}
 	}
 
@@ -1374,9 +1379,42 @@ pub struct IntrinsicDefs {
 	pub pointer_memory: Option<AliasIdx>,
 	pub pointer_pointee: Option<AliasIdx>,
 	pub pointer_metadata: Option<AliasIdx>,
+	/// `Vector`, which the compiler implements for every vector type, and its
+	/// declarations of `Lane`, `Lanes` and `LANES`.
+	pub vector: Option<TraitIdx>,
+	pub vector_lane: Option<AliasIdx>,
+	pub vector_lanes: Option<AliasIdx>,
+	pub vector_lane_count: Option<ConstIdx>,
+	/// `Lane`, which the compiler implements for every primitive, and its
+	/// declaration of `Vector`.
+	pub lane: Option<TraitIdx>,
+	pub lane_vector: Option<AliasIdx>,
 }
 
 impl IntrinsicDefs {
+	/// The traits only the compiler implements, each declared
+	/// `#[intrinsic]` in core: by a type's structure, or for the items it
+	/// synthesizes impls for (memories, globals, functions).
+	pub fn compiler_implemented(&self) -> [Option<TraitIdx>; 11] {
+		[
+			self.stack_value,
+			self.sized,
+			self.pointer,
+			self.slice,
+			self.array,
+			self.vector,
+			self.lane,
+			self.memory,
+			self.global,
+			self.global_mut,
+			self.function,
+		]
+	}
+
+	pub fn is_compiler_implemented(&self, trait_index: TraitIdx) -> bool {
+		self.compiler_implemented().contains(&Some(trait_index))
+	}
+
 	/// Whether the compiler supplies `function`, a member of `trait_index`
 	/// for a type that trait is implemented for structurally: `Call` of a
 	/// function reference, `PartialEq`'s `eq` and `ne` of a structurally
@@ -1504,6 +1542,8 @@ impl IntrinsicDefs {
 			"Slice" => &mut self.slice,
 			"Array" => &mut self.array,
 			"Pointer" => &mut self.pointer,
+			"Vector" => &mut self.vector,
+			"Lane" => &mut self.lane,
 			_ => return None,
 		})
 	}
@@ -3861,7 +3901,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				));
 				continue;
 			};
-			if known.target() != target {
+			if !known.targets().contains(&target) {
 				self.diagnostics.push(report_misplaced_attribute(
 					file_id,
 					attribute.name.span,
@@ -4948,6 +4988,12 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					) {
 					*slot = Some(trait_index);
 				}
+				assert!(
+					!attributes.contains(Attributes::INTRINSIC)
+						|| self.intrinsics.is_compiler_implemented(trait_index),
+					"core declares `#[intrinsic]` trait `{}`, which the compiler does not implement",
+					self.strings.resolve(name.inner).unwrap(),
+				);
 				self.ast_nodes.push(AstEntry {
 					file_id,
 					namespace,
@@ -5178,12 +5224,19 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					self.intrinsics.pointer_metadata = declared("Metadata");
 				} else if self.intrinsics.array == this {
 					self.intrinsics.array_len = constant("LEN");
+				} else if self.intrinsics.vector == this {
+					self.intrinsics.vector_lane = declared("Lane");
+					self.intrinsics.vector_lanes = declared("Lanes");
+					self.intrinsics.vector_lane_count = constant("LANES");
+				} else if self.intrinsics.lane == this {
+					self.intrinsics.lane_vector = declared("Vector");
 				}
 				let actual_index = self.push_trait(TraitDecl {
 					loc,
 					typeset: None,
 					bindings,
 					members,
+					attributes,
 				});
 				debug_assert_eq!(trait_index, actual_index);
 			}
@@ -5695,6 +5748,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					typeset: Some(typeset_index),
 					bindings: FxHashMap::default(),
 					members: Vec::new(),
+					attributes: Attributes::empty(),
 				});
 				let member_impls: Box<[TraitImplIdx]> = ast
 					.list(*members)
@@ -6412,6 +6466,13 @@ fn report_misplaced_attribute(
 	target: AttributeTarget,
 ) -> Diagnostic<FileId> {
 	let name = attribute.name();
+	let mut note = format!("`#[{name}]` applies only to ");
+	for (at, applies) in attribute.targets().iter().enumerate() {
+		if at > 0 {
+			note.push_str(" or ");
+		}
+		note.push_str(applies.description());
+	}
 	Diagnostic::error()
 		.with_code(DiagnosticCode::MisplacedAttribute.code())
 		.with_message(format!(
@@ -6419,10 +6480,7 @@ fn report_misplaced_attribute(
 			target.description()
 		))
 		.with_label(SourceSpan::new(file_id, span).primary_label())
-		.with_note(format!(
-			"`#[{name}]` applies only to {}",
-			attribute.target().description()
-		))
+		.with_note(note)
 }
 
 fn report_malformed_attribute(

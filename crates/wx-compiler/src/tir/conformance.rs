@@ -2360,6 +2360,34 @@ mod tests {
 		assert_eq!(labelled(&source, &case.sema.diagnostics[0], 0), "u64");
 	}
 
+	/// An untyped constant is a kind of its own: it implements only an
+	/// untyped declaration, and a typed one only a typed declaration.
+	#[test]
+	fn an_untyped_constant_implements_only_an_untyped_declaration() {
+		let source = format!(
+			"{PRELUDE}{}",
+			indoc! {"
+			trait Untyped { const N: const_int; }
+			trait Typed { const N: u32; }
+			struct Bag();
+			impl Bag: Untyped { const N: u32 = 3; }
+			impl Bag: Typed { const N: const_int = 3; }
+		"}
+		);
+		let case = TestCase::new(&source);
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::TraitImplConstTypeMismatch,
+			DiagnosticCode::TraitImplConstTypeMismatch,
+		]);
+		let found: Vec<_> = case
+			.sema
+			.diagnostics
+			.iter()
+			.map(|diagnostic| labelled(&source, diagnostic, 0))
+			.collect();
+		assert_eq!(found, ["u32", "const_int"]);
+	}
+
 	const ORDERING: &str = "
 		trait PartialEq {}
 		trait PartialOrd: PartialEq {}
