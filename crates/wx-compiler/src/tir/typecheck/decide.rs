@@ -158,6 +158,111 @@ impl BodyContext<'_> {
 	/// has a value of its kind representable as `target`, as a literal of that
 	/// value would. A constant without a value reports itself.
 	fn decide_representable(&mut self, expr: ExprIdx, target: TypeIndex) {
+		if let ExprKind::MaterializeSingleton { value, .. } =
+			self.body.kind(expr)
+		{
+			let value = self.normalized(value);
+			let exact = match *self.sema.types.resolve(value) {
+				crate::tir::types::Type::IntValue { bits, negative } => {
+					Some(ExactValue::Integer(
+						crate::tir::types::Type::exact_int_value(
+							bits, negative,
+						),
+					))
+				}
+				crate::tir::types::Type::CharValue(ch) => {
+					Some(ExactValue::Char(ch))
+				}
+				_ => None,
+			};
+			if let Some(exact) = exact {
+				let at = self.source_span(expr);
+				let diagnostic = match self.sema.check_representable(
+					self.strings,
+					self.assumption_env,
+					target,
+					exact,
+					Represented::Unnamed,
+					at,
+				) {
+					Ok(()) => return,
+					Err(NotRepresentable::Report(diagnostic)) => diagnostic,
+					Err(NotRepresentable::WrongKind) => {
+						let found = self.sema.types.intern(
+							crate::tir::types::Type::Singleton { value },
+						);
+						self.report_type_mismatch(target, found, expr)
+					}
+				};
+				self.reject(expr, diagnostic);
+				return;
+			}
+			// A typed `const C: Char` parameter is only representable as `Char`
+			// (no implicit `Char -> u8` coercion).
+			if self.sema.types.const_param_type(value) == Some(TypeIndex::CHAR)
+			{
+				if target == TypeIndex::CHAR {
+					return;
+				}
+				let found = self
+					.sema
+					.types
+					.intern(crate::tir::types::Type::Singleton { value });
+				let diagnostic = self.report_type_mismatch(target, found, expr);
+				self.reject(expr, diagnostic);
+				return;
+			}
+			if self
+				.sema
+				.assumed_representable(
+					self.strings,
+					self.assumption_env,
+					value,
+					target,
+				)
+				.ok()
+				== Some(true)
+			{
+				return;
+			}
+			let diagnostic = self.sema.report_unrepresentable_constant(
+				self.strings,
+				self.assumption_env,
+				self.source_span(expr),
+				value,
+				target,
+				super::super::literals::RejectedValue::Unknown,
+				None,
+			);
+			self.reject(expr, diagnostic);
+			return;
+		}
+		if let ExprKind::ConstParam { param } = self.body.kind(expr) {
+			if self
+				.sema
+				.assumed_representable(
+					self.strings,
+					self.assumption_env,
+					param,
+					target,
+				)
+				.ok()
+				== Some(true)
+			{
+				return;
+			}
+			let diagnostic = self.sema.report_unrepresentable_constant(
+				self.strings,
+				self.assumption_env,
+				self.source_span(expr),
+				param,
+				target,
+				super::super::literals::RejectedValue::Unknown,
+				None,
+			);
+			self.reject(expr, diagnostic);
+			return;
+		}
 		// Without a value, a representability clause in scope said it is.
 		let Some((constant, value)) = self.untyped_value(expr, target) else {
 			return;

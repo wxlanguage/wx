@@ -1,0 +1,50 @@
+// 04 · Values are Wasm values: no boxing, no hidden memory.
+//
+// Every type has a `StackValue::Repr`: the list of Wasm values it is held as.
+// So a struct is just its fields on the Wasm stack, and a function returning
+// one returns several Wasm results. This module declares no memory at all.
+struct Reading(raw: i32, calibrated: i32);
+
+// A newtype costs nothing: `Meters` is one i32, same as `u32`.
+struct Meters(value: u32);
+
+func calibrate(raw: i32, offset: i32) -> Reading {
+    Reading{ raw, calibrated: raw + offset }
+}
+
+// `transmute` is allowed only between types with the *same* Repr. At run time
+// it does nothing, so this function is an empty body around `local.get`.
+func to_meters(n: u32) -> Meters {
+    intrinsics::transmute(n)
+}
+
+func from_meters(m: Meters) -> u32 {
+    intrinsics::transmute(m)
+}
+
+// An enum with a declared repr is just that integer.
+enum Light(value: u32) {
+    Red = 0,
+    Green = 1,
+}
+
+func next(light: Light) -> Light {
+    match (light) {
+        Light::Red => Light::Green,
+        _ => Light::Red,
+    }
+}
+
+export {
+    calibrate,
+    to_meters,
+    from_meters,
+    next,
+}
+
+// ── TOGGLE: bad transmute (uncomment the lines below to see the error) ──
+// // A `Reading` is two i32 values; an `f64` is
+// // one f64 value. Their Wasm representations differ, so the compiler refuses.
+// func bad(r: Reading) -> f64 {
+//     intrinsics::transmute(r)
+// }

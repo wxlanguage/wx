@@ -762,7 +762,8 @@ impl Semantics {
 					NormalizationDepth::Shallow,
 					RewriteMode::TypesAndValues,
 				)?;
-				let Type::Value { bits } = *self.types.resolve(length) else {
+				let Type::IntValue { bits, .. } = *self.types.resolve(length)
+				else {
 					return Ok(None);
 				};
 				let [element] = self.parts(ty)[..] else {
@@ -879,12 +880,14 @@ impl Semantics {
 			| Type::ConstInt
 			| Type::ConstFloat
 			| Type::ConstChar
-			| Type::Value { .. }
+			| Type::IntValue { .. }
+			| Type::CharValue(_)
 			| Type::ConstRef { .. } => return Err(SolverError::Poisoned),
 			Type::Never
 			| Type::Function { .. }
 			| Type::Memory { .. }
-			| Type::Global { .. } => MemoryForm::Empty,
+			| Type::Global { .. }
+			| Type::Singleton { .. } => MemoryForm::Empty,
 			Type::U8
 			| Type::I8
 			| Type::U16
@@ -970,7 +973,8 @@ impl Semantics {
 					NormalizationDepth::Shallow,
 					RewriteMode::TypesAndValues,
 				)?;
-				let Type::Value { bits } = *self.types.resolve(length) else {
+				let Type::IntValue { bits, .. } = *self.types.resolve(length)
+				else {
 					return Ok(None);
 				};
 				let [element] = self.parts(ty)[..] else {

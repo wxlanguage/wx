@@ -625,7 +625,8 @@ impl Emitter<'_> {
 						}
 						NodeKind::Binary(_, lhs, rhs)
 						| NodeKind::Compare(_, lhs, rhs)
-						| NodeKind::SimdBinary(_, lhs, rhs) => {
+						| NodeKind::SimdBinary(_, lhs, rhs)
+						| NodeKind::ReplaceLane(_, _, lhs, rhs) => {
 							self.pending_computations
 								.push(ComputationTask::Read(rhs));
 							self.pending_computations
@@ -684,6 +685,16 @@ impl Emitter<'_> {
 					lane,
 					vector: self.computation_inputs.pop().unwrap(),
 				},
+				NodeKind::ReplaceLane(shape, lane, ..) => {
+					let value = self.computation_inputs.pop().unwrap();
+					let vector = self.computation_inputs.pop().unwrap();
+					ExprKind::ReplaceLane {
+						shape,
+						lane,
+						vector,
+						value,
+					}
+				}
 				NodeKind::VectorNew(shape, lanes) => {
 					let start = self.computation_inputs.len() - lanes.len();
 					let lanes = self

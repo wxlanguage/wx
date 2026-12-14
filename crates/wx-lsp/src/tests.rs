@@ -3967,12 +3967,12 @@ fn completion_in_a_signature_offers_its_parameters_and_types() {
 
 #[test]
 fn completion_lists_the_renamed_literal_kinds() {
-	let labels = completions("const N: con$0 = 42;\n")
+	let labels = completions("const N: x$0 = 42;\n")
 		.expect("a constant annotation offers literal kinds");
 	assert_offers(
 		&labels,
+		&["int", "float", "char"],
 		&["const_int", "const_float", "const_char"],
-		&["integer", "char"],
 	);
 }
 
@@ -4005,8 +4005,8 @@ fn completion_in_a_missing_function_result_offers_types() {
 	}
 }
 
-const BINDING_ITEMS: &str = "trait Base { type Item; const LEN: const_int; const SIZE: u32; }
-trait Container: Base { type Key; const COUNT: const_int; type Value; func get(self: Self); }
+const BINDING_ITEMS: &str = "trait Base { type Item; const LEN: int; const SIZE: u32; }
+trait Container: Base { type Key; const COUNT: int; type Value; func get(self: Self); }
 trait Other { type Item; }
 trait Both: Base + Other { type Own; }
 trait Deep: Container { type Extra; }

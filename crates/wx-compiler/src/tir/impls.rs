@@ -138,8 +138,10 @@ impl ImplTarget {
 			| Type::Pointer { .. }
 			| Type::GenericParam { .. }
 			| Type::Alias { .. }
-			| Type::Value { .. }
-			| Type::ConstRef { .. } => return None,
+			| Type::IntValue { .. }
+			| Type::CharValue(_)
+			| Type::ConstRef { .. }
+			| Type::Singleton { .. } => return None,
 		})
 	}
 }

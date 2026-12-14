@@ -54,7 +54,7 @@ pub trait Vector: StackValue::{ Repr == v128 } + Sized {
     /// One `Lane` per lane: `(f32, f32, f32, f32)` for `f32x4`.
     type Lanes: StackValue;
     /// How many lanes it has: 4 for `f32x4`.
-    const LANES: const_int;
+    const LANES: int;
 
     /// The vector whose lane `i` is argument `i`:
     /// `f32x4::new(1.0, 2.0, 3.0, 4.0)`.
@@ -68,6 +68,26 @@ pub trait Vector: StackValue::{ Repr == v128 } + Sized {
     #[inline]
     func extract_lanes(self: Self) -> Self::Lanes {
         vector_extract_lanes(self)
+    }
+
+    /// Lane `lane` of `self`, extended as `Lane`'s signedness says for narrow
+    /// integer lanes: `v.extract_lane(0)`.
+    #[inline]
+    func extract_lane<const L: int>(
+        self: Self,
+        lane: const L,
+    ) -> Self::Lane where (const L >= 0, const L < Self::LANES) {
+        vector_extract_lane(self, lane)
+    }
+
+    /// `self` with lane `lane` replaced by `value`: `v.replace_lane(1, x)`.
+    #[inline]
+    func replace_lane<const L: int>(
+        self: Self,
+        lane: const L,
+        value: Self::Lane,
+    ) -> Self where (const L >= 0, const L < Self::LANES) {
+        vector_replace_lane(self, lane, value)
     }
 
     /// `lane` in every lane.

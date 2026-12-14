@@ -1123,9 +1123,21 @@ impl<'a> Lowerer<'a> {
 		state: &mut FunctionState,
 		expr: ExprIdx,
 	) -> Result<mir::ExprId, ()> {
-		let ty = self.expr_ty(body, state, expr);
-		let ty = self.lower_type(ty, state.file_id, body.span(expr))?;
+		let declared = self.expr_ty(body, state, expr);
+		let ty = self.lower_type(declared, state.file_id, body.span(expr))?;
 		let kind = body.kind(expr);
+		if matches!(*self.sema.types.resolve(declared), Type::Singleton { .. })
+			&& matches!(
+				kind,
+				ExprKind::Int(_)
+					| ExprKind::Char(_)
+					| ExprKind::PrimitiveUnary { .. }
+					| ExprKind::Const { .. }
+					| ExprKind::AbstractConst { .. }
+					| ExprKind::ConstParam { .. }
+			) {
+			return Ok(state.push(mir::ExprKind::Noop, mir::ValueType::Unit));
+		}
 		match kind {
 			ExprKind::Int(bits) => {
 				let kind = match ty {
@@ -1388,6 +1400,12 @@ impl<'a> Lowerer<'a> {
 			} => self.lower_constant(body, state, expr, constant, type_args, ty),
 			ExprKind::ConstParam { param } => {
 				self.lower_const_param(body, state, expr, param, ty)
+			}
+			ExprKind::MaterializeSingleton { expr: inner, value } => {
+				let inner = self.lower_expr(body, state, inner)?;
+				let materialized =
+					self.lower_const_param(body, state, expr, value, ty)?;
+				Ok(self.sequence(state, vec![inner], materialized))
 			}
 			ExprKind::String(_)
 			| ExprKind::Array { .. }
@@ -2374,6 +2392,8 @@ impl<'a> Lowerer<'a> {
 			Type::Function { .. } => mir::ValueType::Unit,
 			// A global's handle names it in its type; the value is nothing.
 			Type::Global { .. } => mir::ValueType::Unit,
+			// A singleton constant's value is in its type; at runtime it is nothing.
+			Type::Singleton { .. } => mir::ValueType::Unit,
 			Type::Funcref | Type::TypedFuncref { .. } => {
 				self.unsupported(file_id, span, "a function reference type")?;
 				unreachable!()
@@ -2656,7 +2676,7 @@ mod tests {
 	#[test]
 	fn a_trait_floating_constant_uses_its_representability_bound() {
 		let source = r#"
-			trait Scale { const VALUE: const_float = 1.25; }
+			trait Scale { const VALUE: float = 1.25; }
 			struct S();
 			impl S: Scale {}
 			func value<T: Scale::{ const VALUE: f32 }>() -> f64 { T::VALUE }
@@ -2677,7 +2697,7 @@ mod tests {
 			const S1: f64 = -1.66666666666666324348e-01;
 			const S2: f64 = 8.33333333332248946124e-03;
 			const C1: f64 = 4.16666666666666019037e-02;
-			const PI: const_float = 3.14159265358979323846264338327950288;
+			const PI: float = 3.14159265358979323846264338327950288;
 			func s1() -> f64 { S1 }
 			func s2() -> f64 { S2 }
 			func c1() -> f64 { C1 }
@@ -2745,8 +2765,8 @@ mod tests {
 	#[test]
 	fn floating_constants_lower_at_the_type_of_each_use() {
 		let source = r#"
-			const F: const_float = 1.0000000596046447753906250000000000000000000000000000001;
-			const NEG_ZERO: const_float = -0.0;
+			const F: float = 1.0000000596046447753906250000000000000000000000000000001;
+			const NEG_ZERO: float = -0.0;
 			const ADDED: f32 = F + 1.0;
 			func narrow() -> f32 { F }
 			func wide() -> f64 { F }
@@ -5146,23 +5166,23 @@ mod tests {
 
 	/// A `Builder` is a `WriteStr`: numbers write themselves in decimal
 	/// through `Format`, with `-` before a negative one, and `write_str`
-	/// copies text from a memory whose addresses are another width.
+	/// copies text from the builder's memory.
 	#[test]
-	fn a_builder_writes_formatted_values_and_text_from_any_memory() {
+	fn a_builder_writes_formatted_values_and_text() {
 		let source = r#"
 			use fmt::WriteStr;
 			#[memory_limits{ min_pages: 1 }]
 			memory heap: u32;
-			#[memory_limits{ min_pages: 1 }]
-			memory wide: u64;
 			func write(at: u32, capacity: u32) -> u32 {
 				local zero: u32 = 0;
 				local max: u64 = 0xFFFF_FFFF_FFFF_FFFF;
 				local min: i64 = -0x7FFF_FFFF_FFFF_FFFF - 1;
 				local small: i32 = -42;
+				local narrow16: i16 = -32768;
+				local narrow8: i8 = -128;
 				local byte: u8 = 255;
 				local accent: Char = 'é';
-				local far: wide::&[u8] = "|wide|";
+				local near: heap::&[u8] = "|heap|";
 				string::Builder::new(ptr::from_flat_parts::<P = heap::*[u8]>(
 					at,
 					capacity,
@@ -5175,15 +5195,18 @@ mod tests {
 					.write_char(' ')
 					.write(small)
 					.write_char(' ')
+					.write(narrow16)
+					.write_char(' ')
+					.write(narrow8)
+					.write_char(' ')
 					.write(byte)
 					.write(accent)
-					.write_str(String::from_utf8_unchecked(far))
+					.write_str(String::from_utf8_unchecked(near))
 					.len()
 			}
 			export { write, heap as "heap" }
 		"#;
-		let expected =
-			"0 18446744073709551615 -9223372036854775808 -42 255é|wide|";
+		let expected = "0 18446744073709551615 -9223372036854775808 -42 -32768 -128 255é|heap|";
 		each_policy(source, |store, instance, memory| {
 			let write = instance
 				.get_typed_func::<(u32, u32), u32>(&mut *store, "write")
@@ -5194,13 +5217,53 @@ mod tests {
 				&memory.data(&*store)[64..64 + expected.len()],
 				expected.as_bytes()
 			);
-			// The text from the other memory no longer fits.
+			// The last text no longer fits.
 			assert!(write.call(&mut *store, (64, len - 1)).is_err());
 		});
 	}
 
-	/// `Hex` writes an unsigned integer of any width in lowercase
-	/// hexadecimal without leading zeros, and a signed one as its bits.
+	/// `Bool` writes `true` or `false`, a literal in the sink's memory.
+	#[test]
+	fn a_builder_writes_a_bool() {
+		let source = r#"
+			use fmt::WriteStr;
+			#[memory_limits{ min_pages: 1 }]
+			memory heap: u32;
+			func start() -> u32 { intrinsics::transmute(heap::DATA_END) }
+			func write(yes: u32) -> u32 {
+				local flag = yes != 0;
+				string::Builder::new(ptr::from_flat_parts::<P = heap::*[u8]>(
+					start(),
+					64,
+				))
+					.write(flag)
+					.write_char(' ')
+					.write(!flag)
+					.len()
+			}
+			export { start, write, heap as "heap" }
+		"#;
+		each_policy(source, |store, instance, memory| {
+			let start = instance
+				.get_typed_func::<(), u32>(&mut *store, "start")
+				.unwrap();
+			let write = instance
+				.get_typed_func::<u32, u32>(&mut *store, "write")
+				.unwrap();
+			let start =
+				usize::try_from(start.call(&mut *store, ()).unwrap()).unwrap();
+			let len =
+				usize::try_from(write.call(&mut *store, 1).unwrap()).unwrap();
+			assert_eq!(
+				&memory.data(&*store)[start..start + len],
+				b"true false"
+			);
+		});
+	}
+
+	/// `.format_hex()` writes an integer of any width in lowercase hexadecimal
+	/// without leading zeros, formatting a signed integer as its
+	/// two's-complement bits at its own width.
 	#[test]
 	fn hex_writes_an_integer_in_lowercase_without_leading_zeros() {
 		let source = r#"
@@ -5214,27 +5277,147 @@ mod tests {
 				local word: u32 = 0xDEAD_BEEF;
 				local max: u64 = 0xFFFF_FFFF_FFFF_FFFF;
 				local high: u64 = 0x1000_0000_0000_0000;
-				local negative: i32 = -1;
+				local neg8: i8 = -1;
+				local neg16: i16 = -1;
+				local neg32: i32 = -1;
+				local neg64: i64 = -1;
 				string::Builder::new(ptr::from_flat_parts::<P = heap::*[u8]>(at, 128))
-					.write(fmt::Hex(zero))
+					.write(zero.format_hex())
 					.write_char(' ')
-					.write(fmt::Hex(nine))
+					.write(nine.format_hex())
 					.write_char(' ')
-					.write(fmt::Hex(ten))
+					.write(ten.format_hex())
 					.write_char(' ')
-					.write(fmt::Hex(word))
+					.write(word.format_hex())
 					.write_char(' ')
-					.write(fmt::Hex(max))
+					.write(max.format_hex())
 					.write_char(' ')
-					.write(fmt::Hex(high))
+					.write(high.format_hex())
 					.write_char(' ')
-					.write(fmt::Hex(intrinsics::transmute::<Into = u32>(negative)))
+					.write(neg8.format_hex())
+					.write_char(' ')
+					.write(neg16.format_hex())
+					.write_char(' ')
+					.write(neg32.format_hex())
+					.write_char(' ')
+					.write(neg64.format_hex())
 					.len()
 			}
 			export { write, heap as "heap" }
 		"#;
-		let expected =
-			"0 9 a deadbeef ffffffffffffffff 1000000000000000 ffffffff";
+		let expected = "0 9 a deadbeef ffffffffffffffff 1000000000000000 ff ffff ffffffff ffffffffffffffff";
+		each_policy(source, |store, instance, memory| {
+			let write = instance
+				.get_typed_func::<u32, u32>(&mut *store, "write")
+				.unwrap();
+			let len = write.call(&mut *store, 64).unwrap();
+			assert_eq!(
+				&memory.data(&*store)[64..64 + len as usize],
+				expected.as_bytes()
+			);
+		});
+	}
+
+	/// `.format_octal()` writes an integer of any width in octal without leading
+	/// zeros, formatting a signed integer as its two's-complement bits at its
+	/// own width.
+	#[test]
+	fn octal_writes_an_integer_without_leading_zeros() {
+		let source = r#"
+			use fmt::WriteStr;
+			#[memory_limits{ min_pages: 1 }]
+			memory heap: u32;
+			func write(at: u32) -> u32 {
+				local zero: u32 = 0;
+				local seven: u8 = 7;
+				local eight: u16 = 8;
+				local mode: u32 = 493;
+				local max: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+				local high: u64 = 0x8000_0000_0000_0000;
+				local neg8: i8 = -1;
+				local neg16: i16 = -1;
+				local neg32: i32 = -1;
+				local neg64: i64 = -1;
+				string::Builder::new(ptr::from_flat_parts::<P = heap::*[u8]>(at, 256))
+					.write(zero.format_octal())
+					.write_char(' ')
+					.write(seven.format_octal())
+					.write_char(' ')
+					.write(eight.format_octal())
+					.write_char(' ')
+					.write(mode.format_octal())
+					.write_char(' ')
+					.write(max.format_octal())
+					.write_char(' ')
+					.write(high.format_octal())
+					.write_char(' ')
+					.write(neg8.format_octal())
+					.write_char(' ')
+					.write(neg16.format_octal())
+					.write_char(' ')
+					.write(neg32.format_octal())
+					.write_char(' ')
+					.write(neg64.format_octal())
+					.len()
+			}
+			export { write, heap as "heap" }
+		"#;
+		let expected = "0 7 10 755 1777777777777777777777 1000000000000000000000 377 177777 37777777777 1777777777777777777777";
+		each_policy(source, |store, instance, memory| {
+			let write = instance
+				.get_typed_func::<u32, u32>(&mut *store, "write")
+				.unwrap();
+			let len = write.call(&mut *store, 64).unwrap();
+			assert_eq!(
+				&memory.data(&*store)[64..64 + len as usize],
+				expected.as_bytes()
+			);
+		});
+	}
+
+	/// `.format_binary()` writes an integer of any width in binary without leading
+	/// zeros, formatting a signed integer as its two's-complement bits at its
+	/// own width.
+	#[test]
+	fn binary_writes_an_integer_without_leading_zeros() {
+		let source = r#"
+			use fmt::WriteStr;
+			#[memory_limits{ min_pages: 1 }]
+			memory heap: u32;
+			func write(at: u32) -> u32 {
+				local zero: u32 = 0;
+				local five: u8 = 5;
+				local high: u64 = 0x8000_0000_0000_0000;
+				local neg8: i8 = -1;
+				local neg16: i16 = -1;
+				local neg32: i32 = -1;
+				local neg64: i64 = -1;
+				string::Builder::new(ptr::from_flat_parts::<P = heap::*[u8]>(at, 256))
+					.write(zero.format_binary())
+					.write_char(' ')
+					.write(five.format_binary())
+					.write_char(' ')
+					.write(high.format_binary())
+					.write_char(' ')
+					.write(neg8.format_binary())
+					.write_char(' ')
+					.write(neg16.format_binary())
+					.write_char(' ')
+					.write(neg32.format_binary())
+					.write_char(' ')
+					.write(neg64.format_binary())
+					.len()
+			}
+			export { write, heap as "heap" }
+		"#;
+		let expected = format!(
+			"0 101 1{} {} {} {} {}",
+			"0".repeat(63),
+			"1".repeat(8),
+			"1".repeat(16),
+			"1".repeat(32),
+			"1".repeat(64),
+		);
 		each_policy(source, |store, instance, memory| {
 			let write = instance
 				.get_typed_func::<u32, u32>(&mut *store, "write")
@@ -6112,12 +6295,12 @@ mod tests {
 	#[test]
 	fn an_untyped_impl_constant_is_read_per_instance() {
 		let source = r#"
-			trait Count { const N: const_int; }
+			trait Count { const N: int; }
 			struct One();
 			struct Wrap<T>(value: T);
-			impl One: Count { const N: const_int = 3; }
-			impl<T: Sized> Wrap<T>: Count { const N: const_int = T::SIZE * 2; }
-			impl<T: Sized> Wrap<T> { const K: const_int = T::SIZE - 2; }
+			impl One: Count { const N: int = 3; }
+			impl<T: Sized> Wrap<T>: Count { const N: int = T::SIZE * 2; }
+			impl<T: Sized> Wrap<T> { const K: int = T::SIZE - 2; }
 			func count<C: Count::{ const N: u32 }>() -> u32 { C::N }
 			func direct() -> u64 { <Wrap<u32> as Count>::N }
 			func bounded() -> u32 { count::<C = One>() + count::<C = Wrap<u64>>() * 100 }
@@ -6144,7 +6327,7 @@ mod tests {
 	fn a_constant_under_a_clause_is_read_per_instance() {
 		let source = r#"
 			struct Wrap<T>(value: T);
-			impl<T: Sized> Wrap<T> { const SIZED: const_int = T::SIZE * 100; }
+			impl<T: Sized> Wrap<T> { const SIZED: int = T::SIZE * 100; }
 			func sized<T: Sized>() -> u32 where (const <Wrap<T>>::SIZED: u32) {
 				Wrap::<T = T>::SIZED
 			}
@@ -6159,6 +6342,59 @@ mod tests {
 			.get_typed_func::<(), u32>(&mut store, "run")
 			.unwrap();
 		assert_eq!(run.call(&mut store, ()).unwrap(), 100 + 800 * 1000);
+	}
+
+	#[test]
+	fn an_untyped_const_int_parameter_runs_with_negative_and_wide_values() {
+		let source = r#"
+			func add_const<const N: int>(x: i32) -> i32
+				where (const N >= -10, const N <= 10)
+			{
+				x + N
+			}
+			func as_u64<const N: int>() -> u64 where (const N: u64) { N }
+			func run_i32() -> i32 {
+				add_const::<N = -5>(20) * 100 + add_const::<N = 7>(10)
+			}
+			func run_u64() -> u64 { as_u64::<N = 18446744073709551615>() }
+			export { run_i32 as "run_i32", run_u64 as "run_u64" }
+		"#;
+		let (mut store, instance) = instantiate(source);
+		let run_i32 = instance
+			.get_typed_func::<(), i32>(&mut store, "run_i32")
+			.unwrap();
+		assert_eq!(run_i32.call(&mut store, ()).unwrap(), 15 * 100 + 17);
+		let run_u64 = instance
+			.get_typed_func::<(), u64>(&mut store, "run_u64")
+			.unwrap();
+		assert_eq!(run_u64.call(&mut store, ()).unwrap(), u64::MAX);
+	}
+
+	#[test]
+	fn char_const_comparison_clauses_run_with_char_and_byte_materialization() {
+		let source = r#"
+			func digit_value<const C: char>(c: const C) -> u8
+				where (const C >= '0', const C <= '9')
+			{
+				local b: u8 = c;
+				b - '0'
+			}
+			func is_seven<const C: Char>(c: const C) -> u32
+				where (const C >= '0', const C <= '9')
+			{
+				local ch: Char = c;
+				if (ch == '7') { 7 } else { 0 }
+			}
+			func run() -> u32 {
+				digit_value('5').extend_u32() * 100 + is_seven('7')
+			}
+			export { run as "run" }
+		"#;
+		let (mut store, instance) = instantiate(source);
+		let run = instance
+			.get_typed_func::<(), u32>(&mut store, "run")
+			.unwrap();
+		assert_eq!(run.call(&mut store, ()).unwrap(), 507);
 	}
 
 	#[test]
@@ -9934,10 +10170,7 @@ mod tests {
 				&strings,
 			)
 			.expect("import must lower");
-			if let Some(policy) = policy {
-				opt::inline::run(&mut mir, policy);
-			}
-			let bytes = crate::backend::emit(&mut mir, &strings, None)
+			let bytes = crate::backend::emit(&mut mir, &strings, policy)
 				.unwrap()
 				.encode();
 			let engine = wasmtime::Engine::default();
@@ -11821,7 +12054,7 @@ mod tests {
 				"/sized/main.wx",
 				r#"
 				package type T: Sized;
-				pub const SCALED: const_int = T::SIZE * 100;
+				pub const SCALED: int = T::SIZE * 100;
 				pub func scaled() -> u32 where (const SCALED: u32) { SCALED }
 				"#,
 			),
@@ -12113,7 +12346,7 @@ mod tests {
 				"/base/main.wx",
 				r#"
 				package type M: Sized;
-				pub trait Base { const N: const_int; }
+				pub trait Base { const N: int; }
 				"#,
 			),
 			(
@@ -12123,7 +12356,7 @@ mod tests {
 
 				trait Sub: b::Base {}
 				struct S();
-				impl S: b::Base { const N: const_int = 5; }
+				impl S: b::Base { const N: int = 5; }
 				impl S: Sub {}
 
 				func get<C: Sub::{ const N: u32 }>() -> u32 { C::N }
@@ -12365,7 +12598,7 @@ mod tests {
 		let source = r#"
 			memory heap: u32;
 			struct Pair(a: u8, b: u64);
-			const PAIR_BYTES: const_int = <Pair as Sized>::SIZE;
+			const PAIR_BYTES: int = <Pair as Sized>::SIZE;
 			const PAIR_ALIGN: u32 = <Pair as Sized>::ALIGN;
 			const BUF: [u8; PAIR_BYTES] = [0; PAIR_BYTES];
 

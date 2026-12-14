@@ -941,6 +941,24 @@ pub func vector_new<V: Vector>(lanes: V::Lanes) -> V;
 #[intrinsic]
 pub func vector_extract_lanes<V: Vector>(vector: V) -> V::Lanes;
 
+/// Lane `lane` of `vector`: its shape's `extract_lane` (`_s`/`_u` for narrow
+/// integer lanes). \
+/// Extension: `simd`, Wasm 2.0.
+#[intrinsic]
+pub func vector_extract_lane<V: Vector, const L: int>(
+    vector: V,
+    lane: const L,
+) -> V::Lane where (const L >= 0, const L < V::LANES);
+
+/// `vector` with lane `lane` replaced by `value`: its shape's `replace_lane`. \
+/// Extension: `simd`, Wasm 2.0.
+#[intrinsic]
+pub func vector_replace_lane<V: Vector, const L: int>(
+    vector: V,
+    lane: const L,
+    value: V::Lane,
+) -> V where (const L >= 0, const L < V::LANES);
+
 /// `lane` in every lane of a vector: its shape's `splat`. \
 /// Extension: `simd`, Wasm 2.0.
 #[intrinsic]

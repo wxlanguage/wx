@@ -119,6 +119,10 @@ define_text! {
 		PlusLead         => "+ ",
 		EqSp             => " = ",
 		EqEqSp           => " == ",
+		LtSp             => " < ",
+		LeSp             => " <= ",
+		GtSp             => " > ",
+		GeSp             => " >= ",
 		EqBare           => " =",
 		Else             => " else ",
 		LabelColon       => " :",
@@ -192,6 +196,18 @@ impl From<ast::BinaryOp> for Text {
 			ast::BinaryOp::BitXor => Text::Caret,
 			ast::BinaryOp::LeftShift => Text::LtLt,
 			ast::BinaryOp::RightShift => Text::GtGt,
+		}
+	}
+}
+
+impl From<ast::ConstCompareOp> for Text {
+	fn from(op: ast::ConstCompareOp) -> Self {
+		match op {
+			ast::ConstCompareOp::Eq => Text::EqEqSp,
+			ast::ConstCompareOp::Lt => Text::LtSp,
+			ast::ConstCompareOp::Le => Text::LeSp,
+			ast::ConstCompareOp::Gt => Text::GtSp,
+			ast::ConstCompareOp::Ge => Text::GeSp,
 		}
 	}
 }
@@ -2032,6 +2048,13 @@ impl<'a> Builder<'a> {
 						let ty = self.build_type_expression(ty);
 						self.arena.concat(&[marker, constant, colon, ty])
 					}
+					ast::WherePredicate::Compare { lhs, op, rhs } => {
+						let marker = self.text(Text::Const);
+						let lhs = self.build_const_argument(lhs);
+						let op = self.text(Text::from(op));
+						let rhs = self.build_const_argument(rhs);
+						self.arena.concat(&[marker, lhs, op, rhs])
+					}
 				};
 				(predicate.span, node)
 			})
@@ -3423,19 +3446,23 @@ impl<'a> Builder<'a> {
 						let ty = self.build_type_expression(ty);
 						self.arena.concat(&[marker, name, colon, ty])
 					}
-					ast::GenericBindingKind::ConstEquals(value) => {
+					ast::GenericBindingKind::ConstCompare(op, value) => {
 						let marker = self.text(Text::Const);
-						let eq = self.text(Text::EqEqSp);
+						let op = self.text(Text::from(op));
 						let value = self.build_const_argument(value);
-						self.arena.concat(&[marker, name, eq, value])
+						self.arena.concat(&[marker, name, op, value])
 					}
-					ast::GenericBindingKind::ConstTypeEquals(ty, value) => {
+					ast::GenericBindingKind::ConstTypeCompare(
+						ty,
+						op,
+						value,
+					) => {
 						let marker = self.text(Text::Const);
 						let colon = self.text(Text::ColonSp);
 						let ty = self.build_type_expression(ty);
-						let eq = self.text(Text::EqEqSp);
+						let op = self.text(Text::from(op));
 						let value = self.build_const_argument(value);
-						self.arena.concat(&[marker, name, colon, ty, eq, value])
+						self.arena.concat(&[marker, name, colon, ty, op, value])
 					}
 				};
 				(entry.span, node)
@@ -3600,6 +3627,11 @@ impl<'a> Builder<'a> {
 			ast::TypeExpression::Error => unreachable!(),
 			ast::TypeExpression::Infer => self.text(Text::Underscore),
 			ast::TypeExpression::Never => self.text(Text::Bang),
+			ast::TypeExpression::Const(value) => {
+				let kw = self.text(Text::Const);
+				let val = self.build_const_argument(value);
+				self.arena.concat(&[kw, val])
+			}
 			ast::TypeExpression::Ident(name) => self.symbol(name),
 			ast::TypeExpression::Path(path) => {
 				self.build_type_path(ast.list(path))

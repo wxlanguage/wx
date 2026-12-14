@@ -1219,8 +1219,9 @@ impl<'ctx> Parser<'ctx> {
 		Ok(Some(predicates.span.end))
 	}
 
-	/// `Subject: Bound`, the bound read as after a generic parameter, or
-	/// `const CONSTANT: Type`.
+	/// `Subject: Bound`, the bound read as after a generic parameter,
+	/// `const CONSTANT: Type`, or `const LHS op RHS` (`==`, `<`, `<=`, `>`,
+	/// `>=`).
 	fn parse_where_predicate(
 		parser: &mut Parser,
 	) -> Result<Spanned<WherePredicate>, ()> {
@@ -1230,13 +1231,30 @@ impl<'ctx> Parser<'ctx> {
 			let constant = parser
 				.ast
 				.push_const(ConstArgument::Named(path.inner), path.span);
-			parser.next_expect(Token::Colon)?;
-			let ty = parser.parse_type_expression()?;
+			if parser.lexer.next_if(Token::Colon).is_some() {
+				let ty = parser.parse_type_expression()?;
+				return Ok(Spanned {
+					inner: WherePredicate::Representable { constant, ty },
+					span: TextSpan::new(
+						const_at,
+						parser.ast.types.spans[usize::from(ty)].end,
+					),
+				});
+			}
+			let Some((op, _)) = parser.next_if_const_compare() else {
+				parser.next_expect(Token::Colon)?;
+				unreachable!()
+			};
+			let rhs = parser.parse_const_compare_rhs()?;
 			return Ok(Spanned {
-				inner: WherePredicate::Representable { constant, ty },
+				inner: WherePredicate::Compare {
+					lhs: constant,
+					op,
+					rhs,
+				},
 				span: TextSpan::new(
 					const_at,
-					parser.ast.types.spans[usize::from(ty)].end,
+					parser.ast.consts.spans[usize::from(rhs)].end,
 				),
 			});
 		}
@@ -1400,6 +1418,55 @@ impl<'ctx> Parser<'ctx> {
 			inner: GenericArgument::Type(ty),
 			span: self.ast.types.spans[usize::from(ty)],
 		})
+	}
+
+	/// The right-hand side of a constant comparison clause: a literal or a
+	/// constant's path (`_` is not allowed).
+	fn parse_const_compare_rhs(&mut self) -> Result<ConstId, ()> {
+		if self.at_literal() {
+			let literal = self.parse_literal()?;
+			return Ok(self.ast.push_const(
+				ConstArgument::Literal(literal.inner),
+				literal.span,
+			));
+		}
+		let path = self.parse_const_path()?;
+		Ok(self
+			.ast
+			.push_const(ConstArgument::Named(path.inner), path.span))
+	}
+
+	/// A comparison operator in a constant clause (`==`, `<`, `<=`, `>`,
+	/// `>=`). A bare `=` is reported and read as `==` for recovery, and `<<`
+	/// splits so `const L <<T as Vector>::LANES` parses.
+	fn next_if_const_compare(&mut self) -> Option<(ConstCompareOp, TextSpan)> {
+		match self.lexer.peek().inner {
+			Token::EqEq => Some((ConstCompareOp::Eq, self.lexer.next().span)),
+			Token::Eq => {
+				let token = self.lexer.next();
+				self.diagnostics.push(SyntaxDiagnostic::UnexpectedToken {
+					received: token,
+					expected: Token::EqEq,
+				});
+				Some((ConstCompareOp::Eq, token.span))
+			}
+			Token::LeftArrow => {
+				Some((ConstCompareOp::Lt, self.lexer.next().span))
+			}
+			Token::DoubleLeftArrow => {
+				Some((ConstCompareOp::Lt, self.lexer.split_double_left_arrow()))
+			}
+			Token::LeftArrowEq => {
+				Some((ConstCompareOp::Le, self.lexer.next().span))
+			}
+			Token::RightArrow => {
+				Some((ConstCompareOp::Gt, self.lexer.next().span))
+			}
+			Token::RightArrowEq => {
+				Some((ConstCompareOp::Ge, self.lexer.next().span))
+			}
+			_ => None,
+		}
 	}
 
 	/// A constant: a literal, `_`, or a constant's path.
@@ -1631,21 +1698,31 @@ impl<'ctx> Parser<'ctx> {
 				}
 				(Some(_), Some(colon)) => {
 					let ty = parse_type(parser, colon.span.end)?;
-					if let Some(eq) = parser.next_if_equality() {
-						let value = parse_const(parser, eq.span.end)?;
+					if let Some((op, op_span)) = parser.next_if_const_compare()
+					{
+						let value = parse_const(parser, op_span.end)?;
 						let end =
 							parser.ast.consts.spans[usize::from(value)].end;
-						(GenericBindingKind::ConstTypeEquals(ty, value), end)
+						(
+							GenericBindingKind::ConstTypeCompare(ty, op, value),
+							end,
+						)
 					} else {
 						let end = parser.ast.types.spans[usize::from(ty)].end;
 						(GenericBindingKind::ConstType(ty), end)
 					}
 				}
 				(Some(_), None) => {
-					let eq = parser.expect_equality()?;
-					let value = parse_const(parser, eq.span.end)?;
+					let (op, op_span) = match parser.next_if_const_compare() {
+						Some(found) => found,
+						None => {
+							parser.next_expect(Token::EqEq)?;
+							unreachable!()
+						}
+					};
+					let value = parse_const(parser, op_span.end)?;
 					let end = parser.ast.consts.spans[usize::from(value)].end;
-					(GenericBindingKind::ConstEquals(value), end)
+					(GenericBindingKind::ConstCompare(op, value), end)
 				}
 			}
 		};
@@ -1961,6 +2038,15 @@ impl<'ctx> Parser<'ctx> {
 			}
 			Token::Keyword(Keyword::Func) => {
 				Parser::parse_function_type_expression(self)
+			}
+			Token::Keyword(Keyword::Const) => {
+				let start = self.lexer.next().span.start;
+				let value = self.parse_const_compare_rhs()?;
+				let end = self.ast.consts.spans[usize::from(value)].end;
+				Ok(self.ast.push_type(
+					TypeExpression::Const(value),
+					TextSpan::new(start, end),
+				))
 			}
 			// Any other keyword is reported as reserved and read as a name.
 			Token::Identifier | Token::Keyword(_) => {

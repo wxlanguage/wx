@@ -897,11 +897,11 @@ fn a_bracketed_constant_path_is_formatted_as_written() {
 #[test]
 fn a_literal_kind_is_formatted_as_a_path() {
 	let source = indoc! {"
-        const X: const_int = 4;
+        const X: int = 4;
 
-        const F: const_float = -1.25;
+        const F: float = -1.25;
 
-        const U: const_char = 'u';
+        const U: char = 'u';
     "};
 	let case = TestCase::new(source);
 	let output = format(
@@ -5466,5 +5466,29 @@ fn formats_package_instance_with_named_generic_args() {
 			pub package type T: StackValue = u32;
 			package const CAP: u32 = 64;
 		"},
+	);
+}
+
+#[test]
+fn formats_constant_comparison_clauses() {
+	assert_eq!(
+		checked_format(
+			"func f<V: Vector::{const LANES>=4}, const L: u32>() where (const L>=0, const L<V::LANES, const L==2) {}",
+			120,
+			4,
+		),
+		"func f<V: Vector::{ const LANES >= 4 }, const L: u32>() where (const L >= 0, const L < V::LANES, const L == 2) {}\n",
+	);
+}
+
+#[test]
+fn formats_singleton_const_types() {
+	assert_eq!(
+		checked_format(
+			"func f<const L: int>(lane: const L, fixed: const 1, neg: const -2) -> const L { lane }",
+			120,
+			4,
+		),
+		"func f<const L: int>(lane: const L, fixed: const 1, neg: const -2) -> const L {\n    lane\n}\n",
 	);
 }

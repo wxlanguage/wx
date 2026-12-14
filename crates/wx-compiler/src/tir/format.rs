@@ -260,6 +260,14 @@ impl BoundFormatter<'_> {
 					f.push_str(": ");
 					self.type_formatter.write_type(f, ty.inner);
 				}
+				BindingRequirement::Compare(target, op, rhs) => {
+					f.push_str("const ");
+					f.push_str(name(decls.name(target.constant).inner));
+					f.push(' ');
+					f.push_str(op.as_str());
+					f.push(' ');
+					self.type_formatter.write_type(f, rhs.inner);
+				}
 			}
 		}
 		f.push_str(" }");
@@ -309,18 +317,28 @@ impl<'a> TypeFormatter<'a> {
 		match self.sema.types.resolve(ty) {
 			Type::Error => f.push_str("{unknown}"),
 			Type::InferVar(var) => {
-				if let Some(bound) =
-					self.infer.and_then(|infer| infer.get(*var))
-				{
-					self.write_part(f, limit, bound);
+				if let Some(infer) = self.infer {
+					if let Some(bound) = infer.get(*var) {
+						self.write_part(f, limit, bound);
+					} else {
+						match infer.origin(*var) {
+							super::typecheck::InferVarOrigin::TypeParam {
+								name,
+							} => f.push_str(self.strings.resolve(name).unwrap()),
+							super::typecheck::InferVarOrigin::Placeholder
+							| super::typecheck::InferVarOrigin::ArrayElement => {
+								f.push('_');
+							}
+						}
+					}
 				} else {
 					let _ = write!(f, "?{}", u32::from(*var));
 				}
 			}
 			Type::Never => f.push('!'),
-			Type::ConstInt => f.push_str("const_int"),
-			Type::ConstFloat => f.push_str("const_float"),
-			Type::ConstChar => f.push_str("const_char"),
+			Type::ConstInt => f.push_str("int"),
+			Type::ConstFloat => f.push_str("float"),
+			Type::ConstChar => f.push_str("char"),
 			Type::U8 => f.push_str("u8"),
 			Type::I8 => f.push_str("i8"),
 			Type::U16 => f.push_str("u16"),
@@ -427,8 +445,19 @@ impl<'a> TypeFormatter<'a> {
 				self.write_part(f, limit, *length);
 				f.push(']');
 			}
-			Type::Value { bits } => {
-				let _ = write!(f, "{bits}");
+			Type::IntValue { bits, negative } => {
+				if *negative {
+					let _ = write!(f, "-{bits}");
+				} else {
+					let _ = write!(f, "{bits}");
+				}
+			}
+			Type::CharValue(ch) => {
+				let _ = write!(f, "{ch:?}");
+			}
+			Type::Singleton { value } => {
+				f.push_str("const ");
+				self.write_part(f, limit, *value);
 			}
 			// Written as its name, with its own arguments when it has any.
 			Type::ConstRef {
@@ -875,7 +904,8 @@ mod tests {
 				.flat_map(|binding| match &binding.kind {
 					BindingRequirement::Bound(_, nested) => nested.to_vec(),
 					BindingRequirement::Equals(..)
-					| BindingRequirement::Representable(..) => Vec::new(),
+					| BindingRequirement::Representable(..)
+					| BindingRequirement::Compare(..) => Vec::new(),
 				})
 				.collect();
 			written
@@ -951,7 +981,7 @@ mod tests {
 			memory,
 			ownership: Ownership::Exclusive,
 		});
-		let four = case.sema.types.intern(Type::Value { bits: 4 });
+		let four = case.sema.types.intern(Type::value(4));
 		let array = case.sema.types.intern(Type::Array {
 			of: TypeIndex::I32,
 			length: four,

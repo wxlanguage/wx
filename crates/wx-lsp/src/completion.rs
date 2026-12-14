@@ -1055,6 +1055,9 @@ impl Cursor<'_> {
 				WherePredicate::Representable { constant, ty } => {
 					self.const_argument(constant).or_else(|| self.ty(ty))
 				}
+				WherePredicate::Compare { lhs, rhs, .. } => self
+					.const_argument(lhs)
+					.or_else(|| self.const_argument(rhs)),
 			})
 	}
 
@@ -1159,10 +1162,10 @@ impl Cursor<'_> {
 					GenericBindingKind::TypeBoundEquals(bound, ty) => {
 						self.bound(bound).or_else(|| self.ty(ty))
 					}
-					GenericBindingKind::ConstEquals(value) => {
+					GenericBindingKind::ConstCompare(_, value) => {
 						self.const_argument(value)
 					}
-					GenericBindingKind::ConstTypeEquals(ty, value) => {
+					GenericBindingKind::ConstTypeCompare(ty, _, value) => {
 						self.ty(ty).or_else(|| self.const_argument(value))
 					}
 				};
@@ -1185,8 +1188,8 @@ impl Cursor<'_> {
 	fn entry(&self, binding: &GenericBinding) -> Entry {
 		match binding.kind {
 			GenericBindingKind::ConstType(_)
-			| GenericBindingKind::ConstEquals(_)
-			| GenericBindingKind::ConstTypeEquals(_, _) => Entry::Constant,
+			| GenericBindingKind::ConstCompare(_, _)
+			| GenericBindingKind::ConstTypeCompare(_, _, _) => Entry::Constant,
 			GenericBindingKind::TypeEquals(ty)
 				if matches!(self.ast.ty(ty), TypeExpression::Error)
 					&& self.ast.type_span(ty).start
@@ -1501,6 +1504,7 @@ impl Cursor<'_> {
 					ast.list(segments),
 					NameUse::Type,
 				),
+			TypeExpression::Const(value) => self.const_argument(value),
 			TypeExpression::Infer | TypeExpression::Never => None,
 		}
 	}

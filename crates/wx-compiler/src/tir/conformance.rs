@@ -28,9 +28,9 @@
 //! compared there.
 
 use super::clauses::{
-	AssumptionEnvIdx, Clause, EqualityClause, PublishedClauses, PublishedRuns,
-	RepresentableClause, RewriteScope, RewrittenClauses, SourceClauseId,
-	TraitClause,
+	AssumptionEnvIdx, Clause, CompareClause, EqualityClause, PublishedClauses,
+	PublishedRuns, RepresentableClause, RewriteScope, RewrittenClauses,
+	SourceClauseId, TraitClause,
 };
 use super::decls::{
 	AstNodeRef, ConstIdx, DeclKind, FieldIdx, FieldOwner, FunctionIdx,
@@ -183,6 +183,11 @@ impl Semantics {
 						..clause
 					})
 				}
+				Clause::Compare(clause) => Clause::Compare(CompareClause {
+					lhs: self.types.substitute(clause.lhs, substitution),
+					rhs: self.types.substitute(clause.rhs, substitution),
+					..clause
+				}),
 			})
 			.collect();
 		PublishedClauses::Final(self.clauses.push(&instantiated))
@@ -421,6 +426,11 @@ impl Semantics {
 				"{} is representable as {}",
 				formatter.display_type(read),
 				formatter.display_type(ty),
+			),
+			UnsatisfiedClause::Compare { lhs, op, rhs, .. } => format!(
+				"{} {op} {}",
+				formatter.display_type(lhs),
+				formatter.display_type(rhs),
 			),
 		};
 		let expected_decl = &self.decls.functions[usize::from(declaration)];
@@ -2359,11 +2369,11 @@ mod tests {
 		let source = format!(
 			"{PRELUDE}{}",
 			indoc! {"
-			trait Untyped { const N: const_int; }
+			trait Untyped { const N: int; }
 			trait Typed { const N: u32; }
 			struct Bag();
 			impl Bag: Untyped { const N: u32 = 3; }
-			impl Bag: Typed { const N: const_int = 3; }
+			impl Bag: Typed { const N: int = 3; }
 		"}
 		);
 		let case = TestCase::new(&source);
@@ -2377,7 +2387,7 @@ mod tests {
 			.iter()
 			.map(|diagnostic| labelled(&source, diagnostic, 0))
 			.collect();
-		assert_eq!(found, ["u32", "const_int"]);
+		assert_eq!(found, ["u32", "int"]);
 	}
 
 	const ORDERING: &str = "

@@ -1,0 +1,49 @@
+// 07 · The host boundary is declared in the source, with real types.
+//
+// A Wasm module refers to its imports by index, so adding one renumbers every
+// function. In WX an import is an item like any other: you name it, you never
+// write or compute an index, and adding an import cannot change existing code.
+// Because the memory is in the type, the host function `log` receives text from
+// exactly the memory the module exports.
+#[memory_limits{ min_pages: 1 }]
+memory io: u32;
+
+import "env" as env {
+    use super::io;
+    func log(message: io::&[u8]);
+    func random() -> u32;
+    global mut level: u32;
+}
+
+global mut rolls: u32 = 0;
+
+func greet() {
+    env::log("hello from WX");
+}
+
+// A number the host picks, reported only above the level the host sets.
+func roll() -> u32 {
+    local n = env::random() % 6 + 1;
+    rolls.set(rolls.get() + 1);
+    if (n > env::level.get()) { env::log("high roll") };
+    n
+}
+
+// Export names are the module's public interface; any item can be renamed.
+export {
+    greet,
+    roll,
+    io as "memory",
+    rolls as "dice_rolled",
+}
+
+// ── TOGGLE: foreign memory (uncomment the lines below to see the error) ──
+// // The host-provided `log` function needs a
+// // pointer into `io`. Passing a pointer into a different memory is rejected,
+// // so the host can never be handed an address it cannot read.
+// memory private: u32;
+//
+// func leak() {
+//     local secret: private::&[u8] = "private";
+//     env::log(secret);
+// }

@@ -266,13 +266,10 @@ impl Semantics {
 			),
 			ast::ConstArgument::Literal(ast::Literal::Char) => {
 				// An invalid character was reported where it was resolved.
-				let Type::Value { bits } = *self.types.resolve(*arg) else {
+				let Type::CharValue(code_point) = *self.types.resolve(*arg)
+				else {
 					return true;
 				};
-				let code_point = u32::try_from(bits)
-					.ok()
-					.and_then(char::from_u32)
-					.expect("a character argument is its code point");
 				(ExactValue::Char(code_point), TypeIndex::CONST_CHAR)
 			}
 			ast::ConstArgument::Literal(
@@ -286,12 +283,10 @@ impl Semantics {
 					_ => *arg,
 				};
 				if found != TypeIndex::ERROR {
-					self.diagnostics.push(self.report_mismatch(
-						strings,
-						AssumptionEnvIdx::ROOT,
-						site,
-						ty,
-						found,
+					let formatter =
+						self.type_formatter_in(strings, AssumptionEnvIdx::ROOT);
+					self.diagnostics.push(super::literals::report_mismatch(
+						&formatter, site, ty, found,
 					));
 				}
 				return false;
@@ -311,6 +306,30 @@ impl Semantics {
 				return true;
 			}
 		};
+		if ty == TypeIndex::CONST_INT {
+			if let ExactValue::Integer(value) = value {
+				*arg = self.types.intern(Type::exact_int(value));
+				return true;
+			}
+			let formatter =
+				self.type_formatter_in(strings, AssumptionEnvIdx::ROOT);
+			self.diagnostics.push(super::literals::report_mismatch(
+				&formatter, site, ty, found,
+			));
+			return false;
+		}
+		if ty == TypeIndex::CONST_CHAR {
+			if let ExactValue::Char(ch) = value {
+				*arg = self.types.intern(Type::CharValue(ch));
+				return true;
+			}
+			let formatter =
+				self.type_formatter_in(strings, AssumptionEnvIdx::ROOT);
+			self.diagnostics.push(super::literals::report_mismatch(
+				&formatter, site, ty, found,
+			));
+			return false;
+		}
 		// An integer is an integer type's; a character a `Char`'s or an
 		// integer type's. `Bool` has no literal: it is `const True`.
 		let kind_fits = match value {
@@ -336,12 +355,10 @@ impl Semantics {
 				return false;
 			}
 			Err(NotRepresentable::WrongKind) => {
-				self.diagnostics.push(self.report_mismatch(
-					strings,
-					AssumptionEnvIdx::ROOT,
-					site,
-					ty,
-					found,
+				let formatter =
+					self.type_formatter_in(strings, AssumptionEnvIdx::ROOT);
+				self.diagnostics.push(super::literals::report_mismatch(
+					&formatter, site, ty, found,
 				));
 				return false;
 			}
@@ -355,9 +372,7 @@ impl Semantics {
 			}
 			ExactValue::Char(_) | ExactValue::Float(_) => return true,
 		};
-		*arg = self.types.intern(Type::Value {
-			bits: const_param_bits(value, ty),
-		});
+		*arg = self.types.intern(Type::value(const_param_bits(value, ty)));
 		true
 	}
 
@@ -749,6 +764,25 @@ impl Semantics {
 						}
 					}
 				}
+				UnsatisfiedClause::Compare {
+					lhs,
+					op,
+					rhs,
+					lhs_val,
+					rhs_val,
+					source,
+					..
+				} => {
+					let at = self.representable_span(source);
+					self.report_unsatisfied_compare(
+						strings,
+						env,
+						at,
+						(lhs, op, rhs),
+						(lhs_val, rhs_val),
+						None,
+					)
+				}
 			};
 			self.diagnostics.push(diagnostic);
 		}
@@ -801,24 +835,27 @@ impl Semantics {
 		match source {
 			RepresentableSource::Binding(binding) => self.binding_span(binding),
 			RepresentableSource::Predicate(id) => {
-				let clause = self.source_clauses.constant(id);
-				SourceSpan::new(clause.span.file_id, clause.ty.span)
+				self.source_clauses.constant_predicate_span(id)
 			}
 		}
 	}
 
 	pub(super) fn binding_span(&self, source: BindingRef) -> SourceSpan {
 		let binding = self.source_clauses.binding(source);
-		let (BindingRequirement::Equals(_, value)
-		| BindingRequirement::Representable(_, value)) = &binding.kind
-		else {
-			unreachable!(
-				"an equality's or a representability clause's binding states a type"
-			)
+		let end = match &binding.kind {
+			BindingRequirement::Equals(_, value)
+			| BindingRequirement::Representable(_, value) => value.span.end,
+			BindingRequirement::Compare(_, _, rhs) => rhs.span.end,
+			BindingRequirement::Bound(..) => {
+				unreachable!(
+					"an equality, representability, or comparison binding \
+					 carries a right-hand side"
+				)
+			}
 		};
 		SourceSpan::new(
 			self.source_clauses.span(source.bound).file_id,
-			TextSpan::new(binding.name.span.start, value.span.end),
+			TextSpan::new(binding.name.span.start, end),
 		)
 	}
 
@@ -955,10 +992,99 @@ impl Semantics {
 					value,
 					Some((source, owner)),
 				),
+				UnsatisfiedClause::Compare {
+					lhs,
+					op,
+					rhs,
+					lhs_val,
+					rhs_val,
+					source,
+					..
+				} => self.report_unsatisfied_compare(
+					strings,
+					assumption_context,
+					SourceSpan::new(reference.file_id, at),
+					(lhs, op, rhs),
+					(lhs_val, rhs_val),
+					Some((source, owner)),
+				),
 			};
 			self.diagnostics.push(diagnostic);
 		}
 		Err(SolverError::Poisoned)
+	}
+
+	fn report_unsatisfied_compare(
+		&self,
+		strings: &StringInterner,
+		env: AssumptionEnvIdx,
+		reference: SourceSpan,
+		(lhs, op, rhs): (TypeIndex, ast::ConstCompareOp, TypeIndex),
+		(lhs_val, rhs_val): (Option<i128>, Option<i128>),
+		source: Option<(RepresentableSource, GenericFrameOwner)>,
+	) -> Diagnostic<FileId> {
+		let formatter = self.type_formatter_in(strings, env);
+		let format_val = |ty: TypeIndex, v: i128| {
+			if let Type::CharValue(ch) = *self.types.resolve(ty) {
+				return format!("{ch:?}");
+			}
+			let is_char_param = matches!(
+				self.types.const_param_type(ty),
+				Some(TypeIndex::CHAR | TypeIndex::CONST_CHAR)
+			);
+			if is_char_param
+				&& let Some(ch) = u32::try_from(v).ok().and_then(char::from_u32)
+			{
+				return format!("{ch:?}");
+			}
+			v.to_string()
+		};
+		let display_term = |ty: TypeIndex, val: Option<i128>| match val {
+			Some(v)
+				if matches!(self.types.resolve(ty), Type::IntValue { .. }) =>
+			{
+				v.to_string()
+			}
+			_ => formatter.display_type(ty),
+		};
+		let lhs_text = display_term(lhs, lhs_val);
+		let rhs_text = display_term(rhs, rhs_val);
+		let detail = match (lhs_val, rhs_val) {
+			(Some(l), Some(r)) => format!(
+				"evaluated `{} {op} {}`, which is false",
+				format_val(lhs, l),
+				format_val(rhs, r),
+			),
+			(Some(l), None) => {
+				format!("`{lhs_text}` is `{}`", format_val(lhs, l))
+			}
+			(None, Some(r)) => {
+				format!("cannot prove `{lhs_text} {op} {}`", format_val(rhs, r))
+			}
+			(None, None) => {
+				format!("cannot prove `{lhs_text} {op} {rhs_text}`")
+			}
+		};
+		let mut diagnostic = Diagnostic::error()
+			.with_code(DiagnosticCode::ConstComparisonUnsatisfied.code())
+			.with_message(format!(
+				"constant constraint `{lhs_text} {op} {rhs_text}` is not satisfied"
+			))
+			.with_label(reference.primary_label().with_message(detail));
+		if let Some((source, owner)) = source {
+			let written = self.representable_span(source);
+			diagnostic =
+				diagnostic.with_label(written.secondary_label().with_message(
+					match owner.name(&self.decls) {
+						Some(name) => format!(
+							"required by this constraint in `{}`",
+							strings.resolve(name.inner).unwrap()
+						),
+						None => "required by this constraint".to_owned(),
+					},
+				));
+		}
+		diagnostic
 	}
 
 	/// Where `args` gives the parameter `written`, a clause's subject, is
@@ -1198,7 +1324,8 @@ impl Semantics {
 			match self.source_clauses.binding(source).kind {
 				BindingRequirement::Equals(_, value) => value,
 				BindingRequirement::Bound(..)
-				| BindingRequirement::Representable(..) => {
+				| BindingRequirement::Representable(..)
+				| BindingRequirement::Compare(..) => {
 					unreachable!(
 						"an equality clause comes from a written equality"
 					)

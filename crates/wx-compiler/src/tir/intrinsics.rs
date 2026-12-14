@@ -164,6 +164,8 @@ pub(super) enum Intrinsic {
 	/// `vector_splat<V>(lane)`: their shape is `V`'s lanes.
 	VectorNew,
 	VectorExtractLanes,
+	VectorExtractLane,
+	VectorReplaceLane,
 	VectorSplat,
 }
 
@@ -318,6 +320,8 @@ impl Intrinsic {
 			"transmute" => Self::Transmute,
 			"vector_new" => Self::VectorNew,
 			"vector_extract_lanes" => Self::VectorExtractLanes,
+			"vector_extract_lane" => Self::VectorExtractLane,
+			"vector_replace_lane" => Self::VectorReplaceLane,
 			"vector_splat" => Self::VectorSplat,
 			_ => return Self::simd(name),
 		})

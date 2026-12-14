@@ -39,11 +39,11 @@ use super::body::{
 };
 use super::clauses::{
 	AssumptionEnvArena, AssumptionEnvIdx, BindingRequirement, Clause,
-	ClauseArena, ConstantClause, PartitionedClauses, PublishedRuns,
-	RepresentableClause, RepresentableSource, SourceBinding, SourceClause,
-	SourceClauseArena, SourceClauseId, TraitClause, TraitRef,
-	is_abstract_constant, report_duplicate_assoc_type_binding,
-	report_not_a_binding_member, report_not_a_trait_bound,
+	ClauseArena, CompareClause, ConstantClause, PartitionedClauses,
+	PublishedRuns, RepresentableClause, RepresentableSource, SourceBinding,
+	SourceClause, SourceClauseArena, SourceClauseId, TraitClause, TraitRef,
+	report_duplicate_assoc_type_binding, report_not_a_binding_member,
+	report_not_a_trait_bound,
 };
 use super::decls::{
 	AliasIdx, AstEntry, AstNodeRef, ConstIdx, DeclKind, Declarations, Declared,
@@ -112,6 +112,7 @@ enum BindingOccurrenceKind {
 	Equals(TypeProjectionTarget, ast::TypeId),
 	Bound(TypeProjectionTarget, Vec<BoundOccurrence>),
 	Representable(ConstantTarget, ast::TypeId),
+	Compare(ConstantTarget, ast::ConstCompareOp, ast::ConstId),
 }
 
 impl BindingOccurrenceKind {
@@ -1537,7 +1538,7 @@ impl Semantics {
 	pub(super) fn is_constant_type(&self, ty: TypeIndex) -> bool {
 		matches!(
 			self.types.resolve(ty),
-			Type::Value { .. } | Type::ConstRef { .. }
+			Type::IntValue { .. } | Type::ConstRef { .. }
 		) || self.types.const_param_type(ty).is_some()
 	}
 
@@ -1756,6 +1757,7 @@ fn report_where_on_unscoped_item(
 				ast::WherePredicate::Representable { constant, .. } => {
 					ast.const_span(constant)
 				}
+				ast::WherePredicate::Compare { lhs, .. } => ast.const_span(lhs),
 			},
 		);
 		sema.diagnostics.push(report_unsupported_where_subject(
@@ -1913,7 +1915,7 @@ fn report_missing_constant_type(
 				.with_message("expected `: Type` here"),
 		)
 		.with_note(
-			"an untyped constant names its literal kind: `const X: const_int = 4;`",
+			"an untyped constant names its literal kind: `const X: int = 4;`",
 		)
 }
 
@@ -3053,6 +3055,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 			self.resolve_constant_type(sema, obligations, scope, type_expr);
 		if ty == TypeIndex::ERROR
 			|| ty.is_integer()
+			|| ty == TypeIndex::CONST_INT
+			|| ty == TypeIndex::CONST_CHAR
 			|| ty == TypeIndex::BOOL
 			|| ty == TypeIndex::CHAR
 		{
@@ -3192,6 +3196,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			});
 		}
 		let mut constant_predicates = Vec::new();
+		let mut compare_predicates = Vec::new();
 		for (predicate, &span) in
 			predicates.iter().zip(ast.spans(predicate_list))
 		{
@@ -3203,6 +3208,10 @@ impl<'ast> SemanticsBuilder<'ast> {
 				// a constant's arguments and the type may name.
 				ast::WherePredicate::Representable { constant, ty } => {
 					constant_predicates.push((constant, ty, span));
+					continue;
+				}
+				ast::WherePredicate::Compare { lhs, op, rhs } => {
+					compare_predicates.push((lhs, op, rhs, span));
 					continue;
 				}
 			};
@@ -3329,7 +3338,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			) else {
 				continue;
 			};
-			let dst = if is_abstract_constant(
+			let dst = if super::clauses::is_abstract_const_term(
 				&sema.types,
 				&sema.decls,
 				clause.constant,
@@ -3339,6 +3348,23 @@ impl<'ast> SemanticsBuilder<'ast> {
 				&mut required_values
 			};
 			dst.written.push(Clause::Representable(clause));
+		}
+		for (lhs, op, rhs, span) in compare_predicates {
+			let Some(clause) = self.compare_predicate(
+				sema,
+				obligations,
+				scope,
+				(lhs, op, rhs),
+				span,
+			) else {
+				continue;
+			};
+			let dst = if clause.is_abstract(&sema.types, &sema.decls) {
+				&mut own_values
+			} else {
+				&mut required_values
+			};
+			dst.written.push(Clause::Compare(clause));
 		}
 		if states_clauses {
 			let bounds = sema.clauses.push_final(
@@ -3377,36 +3403,40 @@ impl<'ast> SemanticsBuilder<'ast> {
 			},
 			&mut InferPolicy::Reject,
 		);
-		let named = match *sema.types.resolve(reference) {
+		match *sema.types.resolve(reference) {
 			_ if reference == TypeIndex::ERROR => return None,
-			Type::ConstRef { constant, .. } => constant,
+			Type::ConstRef { constant, .. } => {
+				let status = self.ensure_signature(
+					sema,
+					QueryInfo {
+						query: SignatureQuery::Const(constant),
+						requested_at: None,
+					},
+				);
+				// Without its signature (a cycle, reported where it closes) the
+				// clause is kept as written.
+				let declared = sema.constants[usize::from(constant)].ty;
+				if matches!(status, SignatureStatus::Available(_))
+					&& !declared.is_const_kind()
+				{
+					let diagnostic = sema.report_typed_constant_bound(
+						self.strings,
+						at,
+						constant,
+						declared,
+					);
+					sema.diagnostics.push(diagnostic);
+					return None;
+				}
+			}
+			Type::GenericParam { .. }
+				if sema.types.const_param_type(reference)
+					== Some(TypeIndex::CONST_INT) => {}
 			_ => {
 				sema.diagnostics
 					.push(report_constant_parameter_predicate(at));
 				return None;
 			}
-		};
-		let status = self.ensure_signature(
-			sema,
-			QueryInfo {
-				query: SignatureQuery::Const(named),
-				requested_at: None,
-			},
-		);
-		// Without its signature (a cycle, reported where it closes) the
-		// clause is kept as written.
-		let declared = sema.constants[usize::from(named)].ty;
-		if matches!(status, SignatureStatus::Available(_))
-			&& !declared.is_const_kind()
-		{
-			let diagnostic = sema.report_typed_constant_bound(
-				self.strings,
-				at,
-				named,
-				declared,
-			);
-			sema.diagnostics.push(diagnostic);
-			return None;
 		}
 		let resolved = self.resolve_type_expression(
 			sema,
@@ -3425,6 +3455,202 @@ impl<'ast> SemanticsBuilder<'ast> {
 		Some(RepresentableClause {
 			constant: reference,
 			ty: resolved,
+			source: RepresentableSource::Predicate(id),
+			origin: id,
+		})
+	}
+
+	fn check_compare_int_type(
+		&self,
+		sema: &mut Semantics,
+		declared: TypeIndex,
+		at: SourceSpan,
+	) -> bool {
+		if declared == TypeIndex::ERROR
+			|| declared.is_integer()
+			|| declared == TypeIndex::CONST_INT
+			|| declared == TypeIndex::CHAR
+			|| declared == TypeIndex::CONST_CHAR
+		{
+			return true;
+		}
+		let found = sema.type_formatter(self.strings).display_type(declared);
+		sema.diagnostics.push(
+			Diagnostic::error()
+				.with_code(DiagnosticCode::InvalidConstParamType.code())
+				.with_message(format!(
+					"a constant comparison requires an integer or character, \
+					 found `{found}`"
+				))
+				.with_label(at.primary_label()),
+		);
+		false
+	}
+
+	/// Resolves one integer or character constant path for a comparison
+	/// clause, returning `(reference, declared_ty)`.
+	fn resolve_compare_path(
+		&mut self,
+		sema: &mut Semantics,
+		obligations: &mut Vec<TypeObligation>,
+		scope: LexicalScope,
+		constant: ast::ConstId,
+		path: ast::ConstPath,
+	) -> Option<(TypeIndex, TypeIndex)> {
+		let at = SourceSpan::new(
+			scope.file_id,
+			self.ast(scope.file_id).const_span(constant),
+		);
+		let reference = self.resolve_const_path(
+			sema,
+			obligations,
+			scope,
+			Spanned {
+				inner: path,
+				span: at.span,
+			},
+			&mut InferPolicy::Reject,
+		);
+		if reference == TypeIndex::ERROR {
+			return None;
+		}
+		let declared = match *sema.types.resolve(reference) {
+			Type::ConstRef { constant, .. } => {
+				let status = self.ensure_signature(
+					sema,
+					QueryInfo {
+						query: SignatureQuery::Const(constant),
+						requested_at: None,
+					},
+				);
+				if matches!(status, SignatureStatus::Available(_)) {
+					sema.constants[usize::from(constant)].ty
+				} else {
+					TypeIndex::CONST_INT
+				}
+			}
+			Type::GenericParam { .. } => {
+				sema.types.const_param_type(reference)?
+			}
+			_ => return None,
+		};
+		self.check_compare_int_type(sema, declared, at)
+			.then_some((reference, declared))
+	}
+
+	/// Resolves the right-hand side of a constant comparison clause against
+	/// `lhs_ty`, enforcing WX's one-way coercion rule: `char` coerces to
+	/// `Char` and integers, while integers never coerce to `Char`/`char`.
+	fn resolve_compare_rhs(
+		&mut self,
+		sema: &mut Semantics,
+		obligations: &mut Vec<TypeObligation>,
+		scope: LexicalScope,
+		lhs_ty: TypeIndex,
+		rhs: ast::ConstId,
+	) -> Option<TypeIndex> {
+		let ast = self.ast(scope.file_id);
+		let span = ast.const_span(rhs);
+		let at = SourceSpan::new(scope.file_id, span);
+		let lhs_is_char =
+			lhs_ty == TypeIndex::CHAR || lhs_ty == TypeIndex::CONST_CHAR;
+		match ast.constant(rhs) {
+			ast::ConstArgument::Literal(
+				ast::Literal::Int(_) | ast::Literal::NegInt(_),
+			) if lhs_is_char => {
+				let formatter = sema.type_formatter(self.strings);
+				sema.diagnostics.push(super::literals::report_mismatch(
+					&formatter,
+					at,
+					lhs_ty,
+					TypeIndex::CONST_INT,
+				));
+				None
+			}
+			ast::ConstArgument::Literal(ast::Literal::Int(magnitude)) => {
+				Some(sema.types.intern(Type::value(magnitude)))
+			}
+			ast::ConstArgument::Literal(ast::Literal::NegInt(magnitude)) => {
+				Some(sema.types.intern(Type::exact_int(-i128::from(magnitude))))
+			}
+			ast::ConstArgument::Literal(ast::Literal::Char) => {
+				let source = &self.files.get(scope.file_id).unwrap().source;
+				match parse_char_literal(span.extract_str(source)) {
+					Ok(ch) => Some(sema.types.intern(Type::CharValue(ch))),
+					Err(error) => {
+						sema.diagnostics.push(error.diagnostic(at));
+						None
+					}
+				}
+			}
+			ast::ConstArgument::Literal(_) => {
+				sema.diagnostics.push(
+					Diagnostic::error()
+						.with_code(DiagnosticCode::InvalidConstParamType.code())
+						.with_message(
+							"a constant comparison requires an integer or \
+							 character literal or constant",
+						)
+						.with_label(at.primary_label()),
+				);
+				None
+			}
+			ast::ConstArgument::Named(path) => {
+				let (rhs_ref, rhs_ty) = self.resolve_compare_path(
+					sema,
+					obligations,
+					scope,
+					rhs,
+					path,
+				)?;
+				let compatible = lhs_ty == TypeIndex::ERROR
+					|| rhs_ty == TypeIndex::ERROR
+					|| if lhs_is_char {
+						rhs_ty == TypeIndex::CHAR
+							|| rhs_ty == TypeIndex::CONST_CHAR
+					} else {
+						rhs_ty.is_integer()
+							|| rhs_ty == TypeIndex::CONST_INT
+							|| rhs_ty == TypeIndex::CONST_CHAR
+					};
+				if !compatible {
+					let formatter = sema.type_formatter(self.strings);
+					sema.diagnostics.push(super::literals::report_mismatch(
+						&formatter, at, lhs_ty, rhs_ty,
+					));
+					return None;
+				}
+				Some(rhs_ref)
+			}
+			ast::ConstArgument::Infer | ast::ConstArgument::Error => None,
+		}
+	}
+
+	/// The comparison clause `where (const LHS op RHS)` states, written at
+	/// `span`.
+	fn compare_predicate(
+		&mut self,
+		sema: &mut Semantics,
+		obligations: &mut Vec<TypeObligation>,
+		scope: LexicalScope,
+		(lhs, op, rhs): (ast::ConstId, ast::ConstCompareOp, ast::ConstId),
+		span: TextSpan,
+	) -> Option<CompareClause> {
+		let ast = self.ast(scope.file_id);
+		let ast::ConstArgument::Named(lhs_path) = ast.constant(lhs) else {
+			unreachable!("the parser reads a constant clause's path")
+		};
+		let (lhs_ref, lhs_ty) =
+			self.resolve_compare_path(sema, obligations, scope, lhs, lhs_path)?;
+		let rhs_val =
+			self.resolve_compare_rhs(sema, obligations, scope, lhs_ty, rhs)?;
+		let id = sema
+			.source_clauses
+			.push_compare(SourceSpan::new(scope.file_id, span));
+		Some(CompareClause {
+			lhs: lhs_ref,
+			op,
+			rhs: rhs_val,
 			source: RepresentableSource::Predicate(id),
 			origin: id,
 		})
@@ -4281,6 +4507,9 @@ impl<'ast> SemanticsBuilder<'ast> {
 						}
 						ast::WherePredicate::Representable {
 							constant, ..
+						}
+						| ast::WherePredicate::Compare {
+							lhs: constant, ..
 						} => {
 							sema.diagnostics.push(
 								report_unsupported_where_subject(
@@ -5552,14 +5781,14 @@ impl<'ast> SemanticsBuilder<'ast> {
 			ast::Literal::Char => {
 				let span = ast.const_span(constant);
 				let source = &self.files.get(scope.file_id).unwrap().source;
-				match parse_char_literal(span.extract_str(source)) {
-					Ok(value) => u64::from(u32::from(value)),
+				return match parse_char_literal(span.extract_str(source)) {
+					Ok(value) => sema.types.intern(Type::CharValue(value)),
 					Err(error) => {
 						let site = SourceSpan::new(scope.file_id, span);
 						sema.diagnostics.push(error.diagnostic(site));
-						return TypeIndex::ERROR;
+						TypeIndex::ERROR
 					}
-				}
+				};
 			}
 			// A string is no constant argument, but its bytes' array is
 			// what the mismatch with its parameter names.
@@ -5568,9 +5797,9 @@ impl<'ast> SemanticsBuilder<'ast> {
 				let source = &self.files.get(scope.file_id).unwrap().source;
 				return match unescape_string_literal(span.extract_str(source)) {
 					Ok(contents) => {
-						let length = sema.types.intern(Type::Value {
-							bits: u64::try_from(contents.len()).unwrap(),
-						});
+						let length = sema.types.intern(Type::value(
+							u64::try_from(contents.len()).unwrap(),
+						));
 						sema.types.intern(Type::Array {
 							of: TypeIndex::U8,
 							length,
@@ -5590,7 +5819,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			// Reported where it meets its parameter, with its kind.
 			ast::Literal::Float => return TypeIndex::ERROR,
 		};
-		sema.types.intern(Type::Value { bits })
+		sema.types.intern(Type::value(bits))
 	}
 
 	/// `[element; length]`, its length's count not checked: the caller knows
@@ -5634,7 +5863,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		let site = SourceSpan::new(scope.file_id, ast.const_span(length));
 		let diagnostic = match ast.constant(length) {
 			ast::ConstArgument::Literal(ast::Literal::Int(bits)) => {
-				return sema.types.intern(Type::Value { bits });
+				return sema.types.intern(Type::value(bits));
 			}
 			// Reported by the parser.
 			ast::ConstArgument::Error => return TypeIndex::ERROR,
@@ -5679,6 +5908,70 @@ impl<'ast> SemanticsBuilder<'ast> {
 		};
 		sema.diagnostics.push(diagnostic);
 		TypeIndex::ERROR
+	}
+
+	/// `const <literal | path>`, the zero-sized singleton type of one
+	/// compile-time constant.
+	fn resolve_singleton_type(
+		&mut self,
+		sema: &mut Semantics,
+		obligations: &mut Vec<TypeObligation>,
+		scope: LexicalScope,
+		constant: ast::ConstId,
+		infer_policy: &mut InferPolicy<'_>,
+	) -> TypeIndex {
+		let ast = self.ast(scope.file_id);
+		let span = ast.const_span(constant);
+		let site = SourceSpan::new(scope.file_id, span);
+		let value = match ast.constant(constant) {
+			ast::ConstArgument::Literal(ast::Literal::Int(magnitude)) => {
+				sema.types.intern(Type::value(magnitude))
+			}
+			ast::ConstArgument::Literal(ast::Literal::NegInt(magnitude)) => {
+				sema.types.intern(Type::exact_int(-i128::from(magnitude)))
+			}
+			ast::ConstArgument::Literal(ast::Literal::Char) => {
+				let source = &self.files.get(scope.file_id).unwrap().source;
+				match parse_char_literal(span.extract_str(source)) {
+					Ok(ch) => sema.types.intern(Type::CharValue(ch)),
+					Err(error) => {
+						sema.diagnostics.push(error.diagnostic(site));
+						return TypeIndex::ERROR;
+					}
+				}
+			}
+			ast::ConstArgument::Literal(_) => {
+				sema.diagnostics.push(
+					Diagnostic::error()
+						.with_code(DiagnosticCode::InvalidConstParamType.code())
+						.with_message(
+							"a singleton type requires an integer, character, \
+							 or constant",
+						)
+						.with_label(site.primary_label()),
+				);
+				return TypeIndex::ERROR;
+			}
+			ast::ConstArgument::Named(path) => self.resolve_const_path(
+				sema,
+				obligations,
+				scope,
+				Spanned { inner: path, span },
+				infer_policy,
+			),
+			ast::ConstArgument::Infer => resolve_infer(
+				sema,
+				scope.file_id,
+				span,
+				InferVarOrigin::Placeholder,
+				infer_policy,
+			),
+			ast::ConstArgument::Error => return TypeIndex::ERROR,
+		};
+		if value == TypeIndex::ERROR {
+			return TypeIndex::ERROR;
+		}
+		sema.types.intern(Type::Singleton { value })
 	}
 
 	/// The constant `path` names (`N`, `<T as Array>::LEN`,
@@ -6902,7 +7195,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 							),
 						)
 						.with_note(
-							"a literal kind types an untyped constant: `const X: const_int = 4;`",
+							"a literal kind types an untyped constant: `const X: int = 4;`",
 						),
 				);
 				TypeIndex::ERROR
@@ -7081,9 +7374,17 @@ impl<'ast> SemanticsBuilder<'ast> {
 				}
 				ty
 			}
+			ast::TypeExpression::Const(constant) => self
+				.resolve_singleton_type(
+					sema,
+					obligations,
+					scope,
+					constant,
+					infer_policy,
+				),
 			ast::TypeExpression::Tuple { elements } => {
-				let mut elems: Vec<TypeIndex> =
-					Vec::with_capacity(elements.len());
+				let mut elems: SmallVec<[TypeIndex; 4]> =
+					SmallVec::with_capacity(elements.len());
 				for &element in ast.list(elements) {
 					let ty = self.resolve_type_expression(
 						sema,
@@ -7099,8 +7400,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 		}
 	}
 
-	/// A constant may directly name a literal kind (`const_int`, `const_float`,
-	/// `const_char`).
+	/// A constant may directly name a literal kind (`int`, `float`,
+	/// `char`).
 	/// Other annotations use ordinary type checking, which rejects literal
 	/// kinds nested in compound types. Lookup still respects shadowing.
 	fn resolve_constant_type(
@@ -7566,34 +7867,12 @@ impl<'ast> SemanticsBuilder<'ast> {
 		let mut occurrence_bindings = Vec::new();
 		for spanned_binding in ast.spanned(bindings) {
 			let binding = spanned_binding.inner;
-			let is_const = match binding.kind {
-				ast::GenericBindingKind::ConstEquals(_)
-				| ast::GenericBindingKind::ConstTypeEquals(_, _) => {
-					sema.diagnostics.push(
-						Diagnostic::bug()
-							.with_code(DiagnosticCode::Unsupported.code())
-							.with_message(
-								"a constant's value in a bound is not \
-								 supported yet",
-							)
-							.with_label(
-								SourceSpan::new(
-									file_id,
-									TextSpan::new(
-										spanned_binding.span.start,
-										binding.name.span.end,
-									),
-								)
-								.primary_label(),
-							),
-					);
-					continue;
-				}
-				ast::GenericBindingKind::ConstType(_) => true,
-				ast::GenericBindingKind::TypeEquals(_)
-				| ast::GenericBindingKind::TypeBound(_)
-				| ast::GenericBindingKind::TypeBoundEquals(_, _) => false,
-			};
+			let is_const = matches!(
+				binding.kind,
+				ast::GenericBindingKind::ConstType(_)
+					| ast::GenericBindingKind::ConstCompare(_, _)
+					| ast::GenericBindingKind::ConstTypeCompare(_, _, _)
+			);
 			let member = match self.binding_target(
 				sema,
 				TraitRef {
@@ -7669,9 +7948,22 @@ impl<'ast> SemanticsBuilder<'ast> {
 					.map(|target| {
 						BindingOccurrenceKind::Representable(target, ty)
 					}),
-				ast::GenericBindingKind::ConstEquals(_)
-				| ast::GenericBindingKind::ConstTypeEquals(_, _) => {
-					unreachable!("a constant's value is reported above")
+				ast::GenericBindingKind::ConstCompare(op, value) => member
+					.as_ref()
+					.and_then(ApplicableMember::constant_declaration)
+					.map(|target| {
+						BindingOccurrenceKind::Compare(target, op, value)
+					}),
+				ast::GenericBindingKind::ConstTypeCompare(ty, op, value) => {
+					member
+						.as_ref()
+						.and_then(ApplicableMember::constant_declaration)
+						.map(|target| {
+							extra_kind = Some(BindingOccurrenceKind::Compare(
+								target, op, value,
+							));
+							BindingOccurrenceKind::Representable(target, ty)
+						})
 				}
 			};
 			let Some(kind) = kind else {
@@ -7845,6 +8137,50 @@ impl<'ast> SemanticsBuilder<'ast> {
 							Spanned {
 								inner: resolved,
 								span: ast.type_span(*ty),
+							},
+						)
+					}
+					BindingOccurrenceKind::Compare(target, op, value) => {
+						let status = self.ensure_signature(
+							sema,
+							QueryInfo {
+								query: SignatureQuery::Const(target.constant),
+								requested_at: None,
+							},
+						);
+						let lhs_ty = if matches!(
+							status,
+							SignatureStatus::Available(_)
+						) {
+							let declared =
+								sema.constants[usize::from(target.constant)].ty;
+							let at = SourceSpan::new(
+								scope.file_id,
+								binding.name.span,
+							);
+							if !self.check_compare_int_type(sema, declared, at)
+							{
+								continue;
+							}
+							declared
+						} else {
+							TypeIndex::CONST_INT
+						};
+						let Some(rhs) = self.resolve_compare_rhs(
+							sema,
+							obligations,
+							scope,
+							lhs_ty,
+							*value,
+						) else {
+							continue;
+						};
+						BindingRequirement::Compare(
+							*target,
+							*op,
+							Spanned {
+								inner: rhs,
+								span: ast.const_span(*value),
 							},
 						)
 					}
@@ -12135,7 +12471,7 @@ pub(super) mod tests {
 	fn a_package_constant_has_no_value_where_its_parameters_are_not_known() {
 		let case = TestCase::new(indoc! {"
 			pub package type M: Memory::{ Size == u32 };
-			const PAGE: const_int = 4;
+			const PAGE: int = 4;
 			const TYPED: u32 = 4;
 			func page() -> u32 { PAGE }
 			func typed() -> u32 { TYPED }
@@ -12154,7 +12490,7 @@ pub(super) mod tests {
 	{
 		let case = TestCase::new(indoc! {"
 			pub package type M: Memory::{ Size == u32 };
-			trait Count { const N: const_int; }
+			trait Count { const N: int; }
 			struct Buf(x: u32);
 			struct Wrap<T>(x: T);
 			func f(b: Buf) -> u32 { b }
@@ -12363,9 +12699,7 @@ pub(super) mod tests {
 		));
 		assert_eq!(
 			*case.sema.types.resolve(args[2]),
-			Type::Value {
-				bits: (-4i32 as u32) as u64
-			}
+			Type::value((-4i32 as u32) as u64)
 		);
 		assert!(matches!(
 			case.sema.types.resolve(args[3]),
@@ -15146,7 +15480,7 @@ pub(super) mod tests {
 			panic!("expected `a` to point at an array");
 		};
 		assert_eq!(of, TypeIndex::U32);
-		assert_eq!(case.sema.types.resolve(length), &Type::Value { bits: 4 });
+		assert_eq!(case.sema.types.resolve(length), &Type::value(4));
 		assert_eq!(ownership, ast::Ownership::Exclusive);
 		assert!(matches!(
 			case.sema.types.resolve(memory),
@@ -15259,7 +15593,7 @@ pub(super) mod tests {
 		let Type::Array { length, .. } = *case.sema.types.resolve(array) else {
 			panic!("expected an array");
 		};
-		assert_eq!(case.sema.types.resolve(length), &Type::Value { bits: 4 });
+		assert_eq!(case.sema.types.resolve(length), &Type::value(4));
 		assert_eq!(
 			case.sema.types.resolve(params[3]),
 			&Type::Pointer {
@@ -17742,7 +18076,7 @@ pub(super) mod tests {
 					selected_provider(sema, builder, receiver, "Item");
 				let projection =
 					sema.types.intern_projection(declaration, receiver);
-				let seven = sema.types.intern(Type::Value { bits: 7 });
+				let seven = sema.types.intern(Type::value(7));
 				let cases = [
 					(
 						sema.types.intern_tuple(&[projection, TypeIndex::I32]),
@@ -22325,11 +22659,11 @@ pub(super) mod tests {
 	#[test]
 	fn a_literal_kind_is_written_as_a_path() {
 		let case = TestCase::new(indoc! {"
-			const X: const_int = 4;
-			const Y: core::const_int = X + 1;
-			const C: const_char = 'x';
-			const D: core::const_char = C;
-			trait HasLength { const LEN: const_int; }
+			const X: int = 4;
+			const Y: core::int = X + 1;
+			const C: char = 'x';
+			const D: core::char = C;
+			trait HasLength { const LEN: int; }
 			const TYPED: u8 = Y;
 		"});
 		case.diagnostics().assert_none();
@@ -22338,11 +22672,11 @@ pub(super) mod tests {
 	#[test]
 	fn a_literal_kind_name_can_be_shadowed_by_an_ordinary_type() {
 		let case = TestCase::new(indoc! {"
-			type const_int = u32;
-			type const_char = u8;
-			const X: const_int = 4;
-			const Y: const_char = 5;
-			func f(x: const_int) -> const_char { 1 }
+			type int = u32;
+			type char = u8;
+			const X: int = 4;
+			const Y: char = 5;
+			func f(x: int) -> char { 1 }
 		"});
 		case.diagnostics().assert_none();
 	}
@@ -22352,9 +22686,9 @@ pub(super) mod tests {
 	#[test]
 	fn a_literal_kind_is_only_a_constants_type() {
 		let case = TestCase::new(indoc! {"
-			struct S(x: const_int);
-			type I = const_char;
-			func f(x: const_int) -> const_int { x }
+			struct S(x: int);
+			type I = char;
+			func f(x: int) -> int { x }
 		"});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::MisplacedLiteralKind,
@@ -22367,11 +22701,11 @@ pub(super) mod tests {
 	#[test]
 	fn a_literal_kind_is_rejected_in_runtime_and_compound_annotations() {
 		for source in [
-			"func f() { local x: const_int = 4; }",
-			"global X: const_int = 4;",
-			"const X: [const_int; 2] = [1, 2];",
-			"const X: (u8, const_char) = (1, 'x');",
-			"type F = func() -> const_int;",
+			"func f() { local x: int = 4; }",
+			"global X: int = 4;",
+			"const X: [int; 2] = [1, 2];",
+			"const X: (u8, char) = (1, 'x');",
+			"type F = func() -> int;",
 		] {
 			let case = TestCase::new(source);
 			case.diagnostics()

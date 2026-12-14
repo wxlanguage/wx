@@ -5,8 +5,9 @@
 //! reads the written env; everything after construction reads the normalized
 //! one. Conformance rewrites a trait function's contract the same way.
 use super::{
-	AssumptionEnvIdx, Clause, ClauseRange, EnvNormalization, EqualityClause,
-	PublishedClauses, RepresentableClause, TraitClause, is_abstract_constant,
+	AssumptionEnvIdx, Clause, ClauseRange, CompareClause, EnvNormalization,
+	EqualityClause, PublishedClauses, RepresentableClause, TraitClause,
+	is_abstract_const_term,
 };
 use crate::ast::StringInterner;
 use crate::diagnostics::SourceSpan;
@@ -260,6 +261,9 @@ impl Semantics {
 				Clause::Representable(clause) => clause
 					.trait_subject(&self.types, &self.decls)
 					.is_none_or(|subject| self.root_param(subject).is_none()),
+				Clause::Compare(clause) => clause
+					.trait_subject(&self.types, &self.decls)
+					.is_none_or(|subject| self.root_param(subject).is_none()),
 			})
 	}
 
@@ -380,7 +384,7 @@ impl Semantics {
 			Clause::Representable(written) => {
 				let constant =
 					normalize(self, scope.rewriting_env, written.constant);
-				if !is_abstract_constant(&self.types, &self.decls, constant) {
+				if !is_abstract_const_term(&self.types, &self.decls, constant) {
 					return Rewritten::Proved;
 				}
 				let ty = normalize(self, scope.rewriting_env, written.ty);
@@ -389,6 +393,19 @@ impl Semantics {
 					ty,
 					..written
 				}))
+			}
+			Clause::Compare(written) => {
+				let lhs = normalize(self, scope.rewriting_env, written.lhs);
+				let rhs = normalize(self, scope.rewriting_env, written.rhs);
+				let rewritten = CompareClause {
+					lhs,
+					rhs,
+					..written
+				};
+				if !rewritten.is_abstract(&self.types, &self.decls) {
+					return Rewritten::Proved;
+				}
+				Rewritten::Assumed(Clause::Compare(rewritten))
 			}
 			Clause::Equality(written) => {
 				let projection = match provenance {
@@ -535,7 +552,8 @@ impl Semantics {
 			Clause::Equality(EqualityClause { source, .. }) => {
 				self.binding_span(source)
 			}
-			Clause::Representable(RepresentableClause { source, .. }) => {
+			Clause::Representable(RepresentableClause { source, .. })
+			| Clause::Compare(CompareClause { source, .. }) => {
 				self.representable_span(source)
 			}
 		}

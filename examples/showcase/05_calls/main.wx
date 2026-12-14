@@ -1,0 +1,58 @@
+// 05 · Functions are described by two types, so composition is ordinary code.
+//
+// A function takes one value and a parameter list is notation for that value's
+// type. `Call` therefore needs only `Args` and `Result`: no variadics, no
+// spread syntax. The compiler implements `Call` for every function item, and
+// a program may implement it for its own types.
+func add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+func twice(x: i32) -> i32 {
+    x * 2
+}
+
+func divmod(a: i32, b: i32) -> (i32, i32) {
+    (a / b, a % b)
+}
+
+// "g takes whatever f returns".
+func compose<F: Call, G: Call::{ Args == F::Result }>(
+    f: F,
+    g: G,
+    x: F::Args,
+) -> G::Result {
+    g(f(x))
+}
+
+func six() -> i32 {
+    compose(add, twice, (1, 2))
+}
+
+// Several results feed straight into a two-parameter function.
+func five() -> i32 {
+    compose(divmod, add, (17, 5))
+}
+
+// A struct is built by calling its name, so any call can name its arguments.
+// The call compiles to the same code as the positional one.
+func blit(dst: i32, src: i32, len: i32) -> i32 {
+    dst * 10000 + src * 100 + len
+}
+
+func named() -> i32 {
+    blit{ dst: 1, src: 2, len: 3 }
+}
+
+export {
+    six,
+    five,
+    named,
+}
+
+// ── TOGGLE: mismatched compose (uncomment the lines below to see the error) ──
+// // `twice` returns one i32, but `add` takes two,
+// // so `G::Args == F::Result` does not hold.
+// func bad() -> i32 {
+//     compose(twice, add, 1)
+// }

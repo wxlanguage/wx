@@ -280,6 +280,31 @@ impl Lowerer<'_> {
 				let values = state.list(lanes);
 				mir::ExprKind::Values { values }
 			}
+			// `vector_extract_lane<V, L>(vector, lane)`: `lane` is zero-sized
+			// (`const L`), evaluated for effects, and `L` is the immediate.
+			Intrinsic::VectorExtractLane => {
+				let read = lane_read(self.vector_lane(callee));
+				let lane = self.vector_lane_index(callee);
+				let vector = operand!();
+				prefix.push(operand!());
+				mir::ExprKind::ExtractLane { read, lane, vector }
+			}
+			// `vector_replace_lane<V, L>(vector, lane, value)`: `lane` is
+			// zero-sized (`const L`), evaluated for effects, and `L` is the
+			// immediate.
+			Intrinsic::VectorReplaceLane => {
+				let shape = shape(self.vector_lane(callee));
+				let lane = self.vector_lane_index(callee);
+				let vector = operand!();
+				prefix.push(operand!());
+				let value = operand!();
+				mir::ExprKind::ReplaceLane {
+					shape,
+					lane,
+					vector,
+					value,
+				}
+			}
 			// `global_get<G>(g)`/`global_set<G>(g, value)`: the handle `g` is
 			// zero-sized and runs for its effects; `G` names the global, whose
 			// value is one scalar (`Meters(u32)` is its `I32`).
@@ -344,6 +369,22 @@ impl Lowerer<'_> {
 			unreachable!("a vector intrinsic's `V: Vector` is a vector type")
 		};
 		lane
+	}
+
+	/// The constant lane index an instance of `vector_extract_lane` /
+	/// `vector_replace_lane` names as its second type argument, `L`.
+	fn vector_lane_index(&self, callee: FunctionInstance) -> u8 {
+		let arg = self.sema.types.list(callee.args)[1];
+		let Type::IntValue {
+			bits,
+			negative: false,
+		} = *self.sema.types.resolve(arg)
+		else {
+			unreachable!(
+				"a vector lane intrinsic's `L` is a non-negative value"
+			)
+		};
+		u8::try_from(bits).expect("`L < V::LANES <= 16` fits in u8")
 	}
 
 	/// The memory an instance of a memory intrinsic names as its type

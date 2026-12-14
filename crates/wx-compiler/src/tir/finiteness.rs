@@ -534,8 +534,10 @@ impl Semantics {
 			| Type::Enum { .. }
 			| Type::Memory { .. }
 			| Type::Global { .. }
-			| Type::Value { .. }
-			| Type::ConstRef { .. } => Ok(true),
+			| Type::IntValue { .. }
+			| Type::CharValue(_)
+			| Type::ConstRef { .. }
+			| Type::Singleton { .. } => Ok(true),
 		}
 	}
 

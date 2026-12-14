@@ -409,9 +409,12 @@ impl<'a> Linearizer<'a> {
 			}
 			ExprKind::Binary { lhs, rhs, .. }
 			| ExprKind::Compare { lhs, rhs, .. }
-			| ExprKind::SimdBinary { lhs, rhs, .. } => {
-				self.schedule_operands([lhs, rhs], expr)
-			}
+			| ExprKind::SimdBinary { lhs, rhs, .. }
+			| ExprKind::ReplaceLane {
+				vector: lhs,
+				value: rhs,
+				..
+			} => self.schedule_operands([lhs, rhs], expr),
 			ExprKind::VectorNew { shape, lanes } => {
 				self.vector_new(shape, lanes)
 			}
@@ -560,6 +563,9 @@ impl<'a> Linearizer<'a> {
 			}
 			ExprKind::ExtractLane { read, lane, .. } => {
 				self.push(Instruction::ExtractLane(read, lane))
+			}
+			ExprKind::ReplaceLane { shape, lane, .. } => {
+				self.push(Instruction::ReplaceLane(shape, lane))
 			}
 			ExprKind::Binary { op, .. } => {
 				self.push(Instruction::Binary(op, scalar(ty)))

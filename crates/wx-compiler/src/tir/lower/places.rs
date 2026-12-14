@@ -496,7 +496,8 @@ impl Lowerer<'_> {
 				else {
 					unreachable!("a sequence with no counts is an array")
 				};
-				let Type::Value { bits } = *self.sema.types.resolve(length)
+				let Type::IntValue { bits, .. } =
+					*self.sema.types.resolve(length)
 				else {
 					unreachable!("a concrete array's length is a value")
 				};

@@ -361,29 +361,22 @@ impl<M: Memory> Builder<M> {
 }
 
 impl<M: Memory> Builder<M>: fmt::WriteStr {
-    /// Byte by byte, counting in each memory's own size: `text` may be in a
-    /// memory whose addresses are another width than `M`'s.
-    // NOTE: `memory_copy` needs both memories' sizes to be one type, which a
-    // method over any `N` cannot require, so it is not used here.
-    func write_str<N: Memory>(self: Self, text: N::&String) -> Self {
+    type Mem = M;
+
+    /// One `memory.copy`; traps if `text` does not fit.
+    func write_str(self: Self, text: M::&String) -> Self {
         local bytes = text.as_bytes();
-        local len = bytes.len();
-        local written = loop (from: N::Size = 0, to = self.len) {
-            if (from == len) { break to };
-            self.buffer[to] = bytes[from];
-            continue (from + 1, to + 1);
-        };
-        Builder{ buffer: self.buffer, len: written }
+        self.reserve(bytes.len()).copy_from(bytes);
+        Builder{ buffer: self.buffer, len: self.len + bytes.len() }
     }
 
-    /// In UTF-8.
+    /// In UTF-8. Traps if `c` does not fit, without writing partial bytes.
     func write_char(self: Self, c: Char) -> Self {
-        local sequence = c.encode_utf8();
-        local written = loop (i: u32 = 0, to = self.len) {
-            if (i == sequence.len()) { break to };
-            self.buffer[to] = sequence.byte(i);
-            continue (i + 1, to + 1);
-        };
-        Builder{ buffer: self.buffer, len: written }
+        local rest = self.buffer.subslice_mut(
+            self.len,
+            self.buffer.len() - self.len,
+        );
+        local written = c.encode_utf8().write_to(rest);
+        Builder{ buffer: self.buffer, len: self.len + written }
     }
 }

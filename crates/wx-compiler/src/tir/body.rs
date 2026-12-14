@@ -123,7 +123,7 @@ pub(super) enum ExprObligation {
 	/// A `match`'s exhaustiveness and unreachable arms: a pattern compares
 	/// with a constant's value.
 	Match(ExprIdx),
-	/// An untyped constant `expr` (`const X: const_int`) was given the type
+	/// An untyped constant `expr` (`const X: int`) was given the type
 	/// `target`: its value is representable as it, as a literal's would be.
 	Representable { expr: ExprIdx, target: TypeIndex },
 }
@@ -268,7 +268,7 @@ pub enum ExprKind {
 	/// (a shared pointer to it or to the slice of its bytes).
 	String(SymbolU32),
 	/// An array literal `[a, b, c]`. Its type is the array of its elements and
-	/// its length (`[const_int; 3]`), data in no memory until its context
+	/// its length (`[int; 3]`), data in no memory until its context
 	/// places it, and each element has that type's element type.
 	Array {
 		elements: ExprRange,
@@ -297,6 +297,14 @@ pub enum ExprKind {
 	/// an instance's arguments replace with the constant they give.
 	ConstParam {
 		param: TypeIndex,
+	},
+	/// Materializes a zero-sized singleton value (`expr: const V`) as a
+	/// concrete runtime scalar of this expression's coerced type. `expr` is
+	/// evaluated first for any side effects, then `value` is emitted as a
+	/// constant of the target type.
+	MaterializeSingleton {
+		expr: ExprIdx,
+		value: TypeIndex,
 	},
 	/// An enum variant written without a value: the value of the variant
 	/// before it, plus one, in the enum's repr.

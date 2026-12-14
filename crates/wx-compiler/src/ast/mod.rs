@@ -689,24 +689,75 @@ pub struct GenericBinding {
 	pub kind: GenericBindingKind,
 }
 
+/// A comparison operator in a constant clause (`const L < Self::LANES`,
+/// `const N >= 4`, `const N == 4`). `!=` is excluded so clauses stay a system
+/// of intervals and difference constraints.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
+pub enum ConstCompareOp {
+	Eq,
+	Lt,
+	Le,
+	Gt,
+	Ge,
+}
+
+impl ConstCompareOp {
+	pub const fn as_str(self) -> &'static str {
+		match self {
+			Self::Eq => "==",
+			Self::Lt => "<",
+			Self::Le => "<=",
+			Self::Gt => ">",
+			Self::Ge => ">=",
+		}
+	}
+
+	pub const fn flip(self) -> Self {
+		match self {
+			Self::Eq => Self::Eq,
+			Self::Lt => Self::Gt,
+			Self::Le => Self::Ge,
+			Self::Gt => Self::Lt,
+			Self::Ge => Self::Le,
+		}
+	}
+
+	pub const fn eval(self, lhs: i128, rhs: i128) -> bool {
+		match self {
+			Self::Eq => lhs == rhs,
+			Self::Lt => lhs < rhs,
+			Self::Le => lhs <= rhs,
+			Self::Gt => lhs > rhs,
+			Self::Ge => lhs >= rhs,
+		}
+	}
+}
+
+impl std::fmt::Display for ConstCompareOp {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(self.as_str())
+	}
+}
+
 /// What a [`GenericBinding`] states. The `const` keyword alone tells a
 /// constant's entry from a type's, and the 6 variants guarantee that at least
-/// one of `:` or `=` is always present.
+/// one of `:` or a comparison operator is always present.
 #[derive(Clone, Copy)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
 pub enum GenericBindingKind {
 	/// `Size: UnsignedInt`
 	TypeBound(BoundId),
-	/// `Size = u32`
+	/// `Size == u32`
 	TypeEquals(TypeId),
-	/// `Size: UnsignedInt = u32`
+	/// `Size: UnsignedInt == u32`
 	TypeBoundEquals(BoundId, TypeId),
 	/// `const LEN: u32`
 	ConstType(TypeId),
-	/// `const LEN = 4`
-	ConstEquals(ConstId),
-	/// `const LEN: u32 = 4`
-	ConstTypeEquals(TypeId, ConstId),
+	/// `const LEN == 4`, `const LANES >= 4`
+	ConstCompare(ConstCompareOp, ConstId),
+	/// `const LEN: u32 == 4`, `const LANES: u32 >= 4`
+	ConstTypeCompare(TypeId, ConstCompareOp, ConstId),
 }
 
 const _: () = assert!(size_of::<GenericBinding>() <= 24);
@@ -787,6 +838,9 @@ pub enum TypeExpression {
 		inner: TypeId,
 		segments: List<PathSegment>,
 	},
+	/// `const 1`, `const L`, `const Self::LANES` — the zero-sized singleton
+	/// type inhabited only by that compile-time constant.
+	Const(ConstId),
 }
 
 const _: () = assert!(size_of::<TypeExpression>() <= 24);
@@ -1621,6 +1675,14 @@ pub enum WherePredicate {
 	/// `constant` is always `ConstArgument::Named`: the parser reads a path
 	/// there.
 	Representable { constant: ConstId, ty: TypeId },
+	/// `const LHS op RHS`: `==`, `<`, `<=`, `>`, `>=` between integer
+	/// constants. `lhs` is always `ConstArgument::Named`; `rhs` is a literal
+	/// or a named constant path.
+	Compare {
+		lhs: ConstId,
+		op: ConstCompareOp,
+		rhs: ConstId,
+	},
 }
 
 /// An item as the parser reads it, with its prefix.

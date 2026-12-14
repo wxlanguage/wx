@@ -103,9 +103,9 @@ func describe(input: heap::&[u8], out: Buffer) -> u32 {
     local (chars, words, _) = stats(input);
     string::Builder::new(out)
         .write(chars)
-        .write_str::<N = heap>(" characters, ")
+        .write_str(" characters, ")
         .write(words)
-        .write_str::<N = heap>(" words")
+        .write_str(" words")
         .len()
 }
 

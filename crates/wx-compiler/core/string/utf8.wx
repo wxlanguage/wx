@@ -29,6 +29,46 @@ impl Utf8Char {
         if (index >= self.len()) { trap() };
         (self.bytes >> (index * 8)).wrap_u8()
     }
+
+    /// Writes the encoded bytes at the start of `dst`, returning how many
+    /// bytes were written. Traps if `dst` is shorter than `self.len()`,
+    /// without writing partial bytes.
+    #[inline]
+    pub func write_to<M: Memory>(self: Self, dst: M::*[u8]) -> M::Size {
+        local b = self.bytes;
+        local addr = ptr::address(dst);
+        // SAFETY: WebAssembly is little-endian and allows unaligned stores;
+        // `self.bytes` holds the UTF-8 sequence in its low `len` bytes, and
+        // each arm checks `dst.len()` before writing into `dst`'s range.
+        match (self.len) {
+            Utf8Len::One => {
+                if (dst.len() < 1) { trap() };
+                ptr::RawPtr::<Mem = M, T = u8>::from_addr(addr).as_ptr().* =
+                    b.wrap_u8();
+                1
+            }
+            Utf8Len::Two => {
+                if (dst.len() < 2) { trap() };
+                ptr::RawPtr::<Mem = M, T = u16>::from_addr(addr).as_ptr().* =
+                    b.wrap_u16();
+                2
+            }
+            Utf8Len::Three => {
+                if (dst.len() < 3) { trap() };
+                ptr::RawPtr::<Mem = M, T = u16>::from_addr(addr).as_ptr().* =
+                    b.wrap_u16();
+                ptr::RawPtr::<Mem = M, T = u8>::from_addr(addr + 2)
+                    .as_ptr()
+                    .* = (b >> 16).wrap_u8();
+                3
+            }
+            Utf8Len::Four => {
+                if (dst.len() < 4) { trap() };
+                ptr::RawPtr::<Mem = M, T = u32>::from_addr(addr).as_ptr().* = b;
+                4
+            }
+        }
+    }
 }
 
 impl Char {

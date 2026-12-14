@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use codespan_reporting::diagnostic::{Diagnostic, Label};
+use smallvec::SmallVec;
 
 use super::clauses::{
 	AssumptionEnvIdx, Readiness, RepresentableSource, trait_constant_subject,
@@ -368,7 +369,7 @@ impl Integer {
 		}
 	}
 
-	fn min(self) -> i64 {
+	pub(super) fn min(self) -> i64 {
 		match self {
 			Self::I8 => i8::MIN as i64,
 			Self::U8 => 0,
@@ -738,11 +739,9 @@ impl Semantics {
 					}
 					Err(_) => return Ok(UntypedValue::Failed),
 				};
-				match *self.types.resolve(length) {
-					Type::Value { bits } => {
-						UntypedValue::Known(i128::from(bits))
-					}
-					_ => UntypedValue::Abstract(MemberValues::Unknown),
+				match self.types.resolve(length).as_exact_int() {
+					Some(value) => UntypedValue::Known(value),
+					None => UntypedValue::Abstract(MemberValues::Unknown),
 				}
 			}
 			ResolvedConstant::Instance(instance) => {
@@ -931,16 +930,25 @@ impl Semantics {
 		reference: TypeIndex,
 		ty: TypeIndex,
 	) -> Result<bool, SolverError> {
-		let Type::ConstRef { constant, .. } = *self.types.resolve(reference)
-		else {
-			unreachable!("an abstract constant is read through a reference")
-		};
 		let tables = self.clause_tables();
-		let mut stated = Vec::new();
-		match trait_constant_subject(&self.types, &self.decls, reference) {
+		let mut stated: SmallVec<
+			[(TypeIndex, Option<super::clauses::SelfSubstitution>); 4],
+		> = SmallVec::new();
+		let trait_const = match *self.types.resolve(reference) {
+			Type::ConstRef { constant, .. } => {
+				trait_constant_subject(&self.types, &self.decls, reference)
+					.map(|subject| (constant, subject))
+			}
+			Type::GenericParam { .. } => None,
+			_ => unreachable!(
+				"an abstract constant is read through a reference or \
+				 constant parameter"
+			),
+		};
+		match trait_const {
 			// About its `Self`: the clauses along its projection path, then
 			// the scope's.
-			Some(subject) => {
+			Some((constant, subject)) => {
 				let sources = tables.declarations_of(
 					&self.types,
 					env,
@@ -977,7 +985,8 @@ impl Semantics {
 					}
 				}
 			}
-			// About the reference itself, which only a scope's clause names.
+			// About the reference or parameter itself, which only a scope's
+			// clause names.
 			None => {
 				match tables.assumptions_readiness(env) {
 					Readiness::Ready => {}
@@ -1019,6 +1028,23 @@ impl Semantics {
 			if self.representable_implies(env, assumed, ty) {
 				return Ok(true);
 			}
+		}
+		// An untyped `char` parameter or constant is always a valid `Char`.
+		if ty == TypeIndex::CHAR
+			&& self.types.const_param_type(reference)
+				== Some(TypeIndex::CONST_CHAR)
+		{
+			return Ok(true);
+		}
+		if let Some(range) = self.concrete_types(env, ty).integer_range()
+			&& self.proves_in_range(
+				strings,
+				env,
+				reference,
+				range.lowest,
+				range.highest,
+			)? {
+			return Ok(true);
 		}
 		Ok(false)
 	}
@@ -1226,27 +1252,26 @@ impl Semantics {
 				}),
 		}
 	}
+}
 
-	/// E2002: a value of type `found` is given at `at`, where `expected` is.
-	pub(super) fn report_mismatch(
-		&self,
-		strings: &StringInterner,
-		env: AssumptionEnvIdx,
-		at: SourceSpan,
-		expected: TypeIndex,
-		found: TypeIndex,
-	) -> Diagnostic<FileId> {
-		let formatter = self.type_formatter_in(strings, env);
-		Diagnostic::error()
-			.with_code(DiagnosticCode::TypeMistmatch.code())
-			.with_message("type mismatch")
-			.with_label(at.primary_label().with_message(format!(
-				"expected `{}`, found `{}`",
-				formatter.display_type(expected),
-				formatter.display_type(found)
-			)))
-	}
+/// E2002: a value of type `found` is given at `at`, where `expected` is.
+pub(super) fn report_mismatch(
+	formatter: &super::format::TypeFormatter<'_>,
+	at: SourceSpan,
+	expected: TypeIndex,
+	found: TypeIndex,
+) -> Diagnostic<FileId> {
+	Diagnostic::error()
+		.with_code(DiagnosticCode::TypeMistmatch.code())
+		.with_message("type mismatch")
+		.with_label(at.primary_label().with_message(format!(
+			"expected `{}`, found `{}`",
+			formatter.display_type(expected),
+			formatter.display_type(found)
+		)))
+}
 
+impl Semantics {
 	/// E2033: `what` is not representable as `member` of `typeset`, one of
 	/// the types the abstract `target` may be.
 	pub(super) fn report_typeset_member(
@@ -1326,7 +1351,7 @@ impl Semantics {
 					)),
 			)
 			.with_note(
-				"only an untyped constant (`const_int`, `const_float`, `const_char`) takes its type \
+				"only an untyped constant (`int`, `float`, `char`) takes its type \
 				 from where it is used",
 			)
 	}
@@ -1380,19 +1405,30 @@ impl Semantics {
 		value: RejectedValue,
 		source: Option<(RepresentableSource, GenericFrameOwner)>,
 	) -> Diagnostic<FileId> {
-		let Type::ConstRef { constant, .. } = *self.types.resolve(read) else {
-			unreachable!("an unrepresentable constant is read by a reference")
+		let (clause_subject, name) = match *self.types.resolve(read) {
+			Type::ConstRef { constant, .. } => {
+				let subject = match self.decls.constants[usize::from(constant)]
+					.owner
+				{
+					MemberOwner::Trait(_) => None,
+					_ => Some(self.constant_clause_subject(strings, env, read)),
+				};
+				let name = self.decls.name(constant).inner;
+				(subject, strings.resolve(name).unwrap())
+			}
+			Type::GenericParam { name, .. } => {
+				let name = strings.resolve(name).unwrap();
+				(Some(name.to_owned()), name)
+			}
+			Type::IntValue { .. } | Type::CharValue(_) => (None, ""),
+			_ => unreachable!(
+				"an unrepresentable constant is read by a reference, \
+				 parameter, or value"
+			),
 		};
-		let clause_subject =
-			match self.decls.constants[usize::from(constant)].owner {
-				MemberOwner::Trait(_) => None,
-				_ => Some(self.constant_clause_subject(strings, env, read)),
-			};
 		let formatter = self.type_formatter_in(strings, env);
 		let (read, ty) =
 			(formatter.display_type(read), formatter.display_type(ty));
-		let name = self.decls.name(constant).inner;
-		let name = strings.resolve(name).unwrap();
 		let label = match value {
 			RejectedValue::Unknown => "its value is not known here".to_owned(),
 			RejectedValue::Known(value) => {

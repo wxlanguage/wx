@@ -243,6 +243,7 @@ define_diagnostic_codes! {
 		CyclicPackageInstance => "E2125",
 		CompilerImplementedTrait => "E2126",
 		ConstantParameterPredicate => "E2127",
+		ConstComparisonUnsatisfied => "E2128",
 	}
 }
 

@@ -3273,7 +3273,7 @@ fn generic_binding_supports_combined_constraint_and_value() {
 	));
 	assert!(matches!(
 		entries[1].kind,
-		GenericBindingKind::ConstTypeEquals(_, _)
+		GenericBindingKind::ConstTypeCompare(_, ConstCompareOp::Eq, _)
 	));
 }
 
@@ -3639,6 +3639,36 @@ fn a_constant_clause_names_its_constant_by_a_path() {
 	TestCase::new("func f() where (const _: u8) {}")
 		.diagnostics()
 		.assert_error(DiagnosticCode::ReservedIdentifier);
+}
+
+#[test]
+fn const_comparison_predicates_parse_in_where_and_bindings() {
+	let source = indoc! {"
+        func f<V: Vector::{ const LANES >= 4, const LANES: u32 <= 16 }, const L: u32>()
+            where (const L >= 0, const L <<V as Vector>::LANES, const L == 2, const L > -1) {}
+    "};
+	let case = TestCase::new(source);
+	case.diagnostics().assert_none();
+	let id = case.ast.ids(case.ast.root).next().unwrap();
+	let predicates = case.ast.item_scope(id).unwrap().predicates.unwrap();
+	let ops: Vec<ConstCompareOp> = case
+		.ast
+		.list(predicates.list)
+		.iter()
+		.map(|p| match *p {
+			WherePredicate::Compare { op, .. } => op,
+			_ => panic!("expected comparison predicate"),
+		})
+		.collect();
+	assert_eq!(
+		ops,
+		[
+			ConstCompareOp::Ge,
+			ConstCompareOp::Lt,
+			ConstCompareOp::Eq,
+			ConstCompareOp::Gt,
+		]
+	);
 }
 
 /// A clause is kept apart from the parameters, each with its own span, and
@@ -4339,7 +4369,7 @@ fn a_constant_binding_is_marked_const() {
 	assert!(matches!(kinds[0], GenericBindingKind::ConstType(_)));
 	assert!(matches!(
 		kinds[1],
-		GenericBindingKind::ConstEquals(value)
+		GenericBindingKind::ConstCompare(ConstCompareOp::Eq, value)
 			if matches!(case.ast.constant(value), ConstArgument::Literal(_))
 	));
 }
@@ -4937,7 +4967,7 @@ fn test_turbofish_on_any_other_expression_is_an_error() {
 
 #[test]
 fn test_literal_kind_type() {
-	let case = TestCase::new("const X: const_int = 4;");
+	let case = TestCase::new("const X: int = 4;");
 	case.diagnostics().assert_none();
 	let Item::Const { ty: Some(ty), .. } = case.item(0) else {
 		panic!("expected a typed constant");
@@ -4945,8 +4975,8 @@ fn test_literal_kind_type() {
 	let TypeExpression::Ident(name) = case.ast.ty(*ty) else {
 		panic!("expected a literal kind");
 	};
-	assert_eq!(case.name(name), "const_int");
-	assert_eq!(case.ast.type_span(*ty), TextSpan::from(9..18));
+	assert_eq!(case.name(name), "int");
+	assert_eq!(case.ast.type_span(*ty), TextSpan::from(9..12));
 }
 
 #[test]
@@ -4990,7 +5020,7 @@ fn a_missing_function_result_keeps_the_body_and_spans_the_gap() {
 
 #[test]
 fn braces_do_not_start_a_type() {
-	let case = TestCase::new("const X: {const_int} = 4;");
+	let case = TestCase::new("const X: {int} = 4;");
 	case.diagnostics()
 		.assert_error(DiagnosticCode::UnexpectedToken);
 }

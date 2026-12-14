@@ -12,13 +12,13 @@
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-use crate::ast::{Ownership, StringInterner};
+use crate::ast::{ConstCompareOp, Ownership, StringInterner};
 #[cfg(test)]
 use crate::diagnostics::SourceSpan;
 
 use super::clauses::{
-	AssumptionEnvIdx, BindingRef, Clause, PublishedClauses, Readiness,
-	RepresentableSource, SelfSubstitution, SourceClauseId, TraitRef,
+	AssumptionEnvIdx, BindingRef, Clause, ConstGraph, PublishedClauses,
+	Readiness, RepresentableSource, SelfSubstitution, SourceClauseId, TraitRef,
 	known_distinct,
 };
 use super::decls::{
@@ -26,13 +26,13 @@ use super::decls::{
 	TraitImplIdx,
 };
 use super::eval::{
-	Allocation, ConstValue, ConstValueState, GlobalInstance, Instance,
-	ResolvedConstant, StaticInstance,
+	Allocation, ConstValue, ConstValueState, EvaluatedConst, GlobalInstance,
+	Instance, ResolvedConstant, StaticInstance, const_param_scalar,
 };
 use super::finiteness::{FiniteType, Finiteness};
 use super::impls::ImplTarget;
 use super::layout::Layouts;
-use super::literals::{RejectedValue, UntypedValue};
+use super::literals::{Integer, RejectedValue, UntypedValue};
 use super::members::{TraitImplLookup, TraitMemberSelection};
 use super::signatures::Semantics;
 use super::types::{
@@ -159,6 +159,17 @@ pub(super) enum UnsatisfiedClause {
 		source: BindingRef,
 		origin: SourceClauseId,
 	},
+	/// The constant comparison `lhs op rhs` could not be proved.
+	Compare {
+		written: TypeIndex,
+		lhs: TypeIndex,
+		op: ConstCompareOp,
+		rhs: TypeIndex,
+		lhs_val: Option<i128>,
+		rhs_val: Option<i128>,
+		source: RepresentableSource,
+		origin: SourceClauseId,
+	},
 }
 
 impl UnsatisfiedClause {
@@ -166,7 +177,8 @@ impl UnsatisfiedClause {
 		match *self {
 			UnsatisfiedClause::Trait { written, .. }
 			| UnsatisfiedClause::Equality { written, .. }
-			| UnsatisfiedClause::Representable { written, .. } => written,
+			| UnsatisfiedClause::Representable { written, .. }
+			| UnsatisfiedClause::Compare { written, .. } => written,
 		}
 	}
 
@@ -176,7 +188,8 @@ impl UnsatisfiedClause {
 		match *self {
 			UnsatisfiedClause::Trait { origin, .. }
 			| UnsatisfiedClause::Equality { origin, .. }
-			| UnsatisfiedClause::Representable { origin, .. } => origin,
+			| UnsatisfiedClause::Representable { origin, .. }
+			| UnsatisfiedClause::Compare { origin, .. } => origin,
 		}
 	}
 }
@@ -266,9 +279,9 @@ mod tests {
 				.iter()
 				.map(|&ty| {
 					if ty == four {
-						sema.types.intern(Type::Value { bits: 4 })
+						sema.types.intern(Type::value(4))
 					} else if ty == five {
-						sema.types.intern(Type::Value { bits: 5 })
+						sema.types.intern(Type::value(5))
 					} else {
 						ty
 					}
@@ -295,8 +308,8 @@ mod tests {
 			)
 			.unwrap()
 			.unwrap();
-		let four = sema.types.intern(Type::Value { bits: 4 });
-		let five = sema.types.intern(Type::Value { bits: 5 });
+		let four = sema.types.intern(Type::value(4));
+		let five = sema.types.intern(Type::value(5));
 		let nested = sema.types.intern_tuple(&[four, five]);
 		assert_eq!(&actual[..], &[TypeIndex::U8, nested, TypeIndex::U32]);
 	}
@@ -397,6 +410,7 @@ fn reads_failed(
 		Type::Pointer { to, memory, .. } => reads(to) || reads(memory),
 		Type::Array { of, length } => reads(of) || reads(length),
 		Type::Slice { of } => reads(of),
+		Type::Singleton { value } => reads(value),
 		_ => false,
 	}
 }
@@ -1567,7 +1581,7 @@ impl Semantics {
 			ResolvedConstant::DataEnd(_) | ResolvedConstant::Item => None,
 		};
 		match value {
-			Some(bits) => Ok(self.types.intern(Type::Value { bits })),
+			Some(bits) => Ok(self.types.intern(Type::value(bits))),
 			// Reported by the constant's own check, or where it is named.
 			None => Err(SolverError::Poisoned),
 		}
@@ -2095,6 +2109,15 @@ impl Semantics {
 					facts,
 				)?,
 			},
+			Type::Singleton { value } => Type::Singleton {
+				value: self.normalize(
+					strings,
+					assumption_context,
+					value,
+					depth,
+					facts,
+				)?,
+			},
 			Type::Alias { .. } | Type::ConstRef { .. } => {
 				unreachable!(
 					"projections are handled before structural traversal"
@@ -2120,7 +2143,8 @@ impl Semantics {
 			| Type::V128
 			| Type::Vector { .. }
 			| Type::GenericParam { .. }
-			| Type::Value { .. } => return Ok(ty),
+			| Type::IntValue { .. }
+			| Type::CharValue(_) => return Ok(ty),
 		};
 		Ok(self.types.intern(rebuilt))
 	}
@@ -2429,7 +2453,10 @@ impl Semantics {
 			Type::ConstInt | Type::ConstFloat | Type::ConstChar => {
 				return Ok(Some(ty.ty()));
 			}
-			Type::Error | Type::Value { .. } | Type::ConstRef { .. } => {
+			Type::Error
+			| Type::IntValue { .. }
+			| Type::CharValue(_)
+			| Type::ConstRef { .. } => {
 				return Err(SolverError::Poisoned);
 			}
 			_ => {}
@@ -2680,13 +2707,15 @@ impl Semantics {
 			| Type::ConstInt
 			| Type::ConstFloat
 			| Type::ConstChar
-			| Type::Value { .. }
+			| Type::IntValue { .. }
+			| Type::CharValue(_)
 			| Type::ConstRef { .. } => return Err(SolverError::Poisoned),
 			// Uninhabited: the whole type's one element.
 			Type::Never => TypeIndex::NEVER,
 			Type::Function { .. }
 			| Type::Memory { .. }
-			| Type::Global { .. } => return Ok(true),
+			| Type::Global { .. }
+			| Type::Singleton { .. } => return Ok(true),
 			Type::U8
 			| Type::I8
 			| Type::U16
@@ -2876,12 +2905,14 @@ impl Semantics {
 			| Type::ConstInt
 			| Type::ConstFloat
 			| Type::ConstChar
-			| Type::Value { .. }
+			| Type::IntValue { .. }
+			| Type::CharValue(_)
 			| Type::ConstRef { .. } => Err(SolverError::Poisoned),
 			Type::Never
 			| Type::Function { .. }
 			| Type::Memory { .. }
 			| Type::Global { .. }
+			| Type::Singleton { .. }
 			| Type::U8
 			| Type::I8
 			| Type::U16
@@ -3642,70 +3673,52 @@ impl Semantics {
 					let trait_subject =
 						clause.trait_subject(&self.types, &self.decls);
 					let written = trait_subject.unwrap_or(clause.constant);
-					let Type::ConstRef {
-						constant,
-						type_args,
-					} = *self.types.resolve(clause.constant)
-					else {
-						unreachable!(
-							"a representability clause names a constant"
-						)
-					};
+					let trait_failed =
+						match *self.types.resolve(clause.constant) {
+							Type::ConstRef { constant, .. } => {
+								match self.decls.constants
+									[usize::from(constant)]
+								.owner
+								{
+									MemberOwner::Trait(trait_index) => {
+										failed.contains(&(written, trait_index))
+									}
+									_ => false,
+								}
+							}
+							Type::GenericParam { .. } => false,
+							_ => unreachable!(
+								"a representability clause names a constant"
+							),
+						};
 					if !subjects.reads(&self.types, written)
 						|| !failed.is_empty()
-							&& (match self.decls.constants
-								[usize::from(constant)]
-							.owner
-							{
-								MemberOwner::Trait(trait_index) => {
-									failed.contains(&(written, trait_index))
-								}
-								_ => false,
-							} || reads_failed(
-								&self.decls,
-								&self.types,
-								written,
-								&failed,
-							) || reads_failed(
-								&self.decls,
-								&self.types,
-								clause.ty,
-								&failed,
-							)) {
+							&& (trait_failed
+								|| reads_failed(
+									&self.decls,
+									&self.types,
+									written,
+									&failed,
+								)
+								|| reads_failed(
+									&self.decls,
+									&self.types,
+									clause.ty,
+									&failed,
+								)) {
 						continue;
 					}
 					self.solver.record_proving(judgement, clause.origin);
-					let mut args: ImplArgs =
-						ImplArgs::from_slice(self.types.list(type_args));
-					for arg in &mut args {
-						*arg = self.types.substitute(
-							*arg,
-							Substitution {
-								frames: &self.generic_frames,
-								frame,
-								args: arguments,
-							},
-						);
-					}
-					if let Some(subject) = trait_subject {
-						*args
-							.last_mut()
-							.expect("a trait constant reads `Self`") = subjects
-							.stated(
-								&mut self.types,
-								(&self.generic_frames, frame, arguments),
-								subject,
-							);
-					}
-					for arg in &mut args {
-						*arg = self.normalize(
-							strings,
-							assumption_context,
-							*arg,
-							NormalizationDepth::Deep,
-							RewriteMode::TypesAndValues,
-						)?;
-					}
+					let param_ty = self.types.const_param_type(clause.constant);
+					let read = self.subst_compare_term(
+						strings,
+						assumption_context,
+						frame,
+						arguments,
+						&subjects,
+						clause.constant,
+						trait_subject,
+					)?;
 					let ty = if subjects.reads(&self.types, clause.ty) {
 						subjects.stated(
 							&mut self.types,
@@ -3729,52 +3742,92 @@ impl Semantics {
 						NormalizationDepth::Deep,
 						RewriteMode::TypesAndValues,
 					)?;
-					if args.contains(&TypeIndex::ERROR)
-						|| ty == TypeIndex::ERROR
-					{
+					if read == TypeIndex::ERROR || ty == TypeIndex::ERROR {
 						continue;
 					}
-					let read = self.types.intern_const_ref(constant, &args);
-					let value = match self.untyped_value(
-						strings,
-						assumption_context,
-						constant,
-						&args,
-					)? {
-						UntypedValue::Known(value) => {
-							if self.value_representable(
-								assumption_context,
-								ty,
-								value,
-							) {
-								continue;
+					let value = if param_ty.is_some() {
+						match self.eval_compare_term(
+							strings,
+							assumption_context,
+							read,
+							param_ty,
+						)? {
+							CompareTermEval::Known(v) => {
+								if self.value_representable(
+									assumption_context,
+									ty,
+									v,
+								) {
+									continue;
+								}
+								RejectedValue::Known(v)
 							}
-							RejectedValue::Known(value)
-						}
-						UntypedValue::KnownFloat(value) => {
-							if self.float_representable(
-								assumption_context,
-								ty,
-								value,
-							) {
-								continue;
+							CompareTermEval::Abstract => {
+								if self.assumed_representable(
+									strings,
+									assumption_context,
+									read,
+									ty,
+								)? {
+									continue;
+								}
+								RejectedValue::Unknown
 							}
-							RejectedValue::Unknown
+							CompareTermEval::Failed => continue,
 						}
-						UntypedValue::Abstract(members) => {
-							match self.abstract_constant_rejection(
-								strings,
-								assumption_context,
-								read,
-								members,
-								ty,
-							)? {
-								None => continue,
-								Some(rejected) => rejected,
+					} else {
+						let Type::ConstRef {
+							constant,
+							type_args,
+						} = *self.types.resolve(read)
+						else {
+							unreachable!(
+								"substituting a constant reference yields one"
+							)
+						};
+						let args =
+							ImplArgs::from_slice(self.types.list(type_args));
+						match self.untyped_value(
+							strings,
+							assumption_context,
+							constant,
+							&args,
+						)? {
+							UntypedValue::Known(value) => {
+								if self.value_representable(
+									assumption_context,
+									ty,
+									value,
+								) {
+									continue;
+								}
+								RejectedValue::Known(value)
 							}
+							UntypedValue::KnownFloat(value) => {
+								if self.float_representable(
+									assumption_context,
+									ty,
+									value,
+								) {
+									continue;
+								}
+								RejectedValue::Unknown
+							}
+							UntypedValue::Abstract(members) => {
+								match self.abstract_constant_rejection(
+									strings,
+									assumption_context,
+									read,
+									members,
+									ty,
+								)? {
+									None => continue,
+									Some(rejected) => rejected,
+								}
+							}
+							// Reported where the constant fails.
+							UntypedValue::Failed => continue,
 						}
-						// Reported where the constant fails.
-						UntypedValue::Failed => continue,
 					};
 					let Some(failures) = failures.as_deref_mut() else {
 						return Ok(false);
@@ -3789,11 +3842,396 @@ impl Semantics {
 					});
 					satisfied = false;
 				}
+				Clause::Compare(clause) => {
+					let trait_subject =
+						clause.trait_subject(&self.types, &self.decls);
+					let written = trait_subject.unwrap_or(clause.lhs);
+					let lhs_trait_failed = match *self.types.resolve(clause.lhs)
+					{
+						Type::ConstRef { constant, .. } => {
+							match self.decls.constants[usize::from(constant)]
+								.owner
+							{
+								MemberOwner::Trait(trait_index) => {
+									failed.contains(&(written, trait_index))
+								}
+								_ => false,
+							}
+						}
+						_ => false,
+					};
+					if !subjects.reads(&self.types, written)
+						|| !failed.is_empty()
+							&& (lhs_trait_failed
+								|| reads_failed(
+									&self.decls,
+									&self.types,
+									written,
+									&failed,
+								)
+								|| reads_failed(
+									&self.decls,
+									&self.types,
+									clause.rhs,
+									&failed,
+								)) {
+						continue;
+					}
+					self.solver.record_proving(judgement, clause.origin);
+					let lhs_param_ty = self.types.const_param_type(clause.lhs);
+					let lhs = self.subst_compare_term(
+						strings,
+						assumption_context,
+						frame,
+						arguments,
+						&subjects,
+						clause.lhs,
+						trait_subject,
+					)?;
+					if lhs == TypeIndex::ERROR {
+						continue;
+					}
+					let rhs_param_ty = self.types.const_param_type(clause.rhs);
+					let rhs_trait_subject =
+						super::clauses::trait_constant_subject(
+							&self.types,
+							&self.decls,
+							clause.rhs,
+						);
+					let rhs = self.subst_compare_term(
+						strings,
+						assumption_context,
+						frame,
+						arguments,
+						&subjects,
+						clause.rhs,
+						rhs_trait_subject,
+					)?;
+					if rhs == TypeIndex::ERROR {
+						continue;
+					}
+					let lhs_val = match self.eval_compare_term(
+						strings,
+						assumption_context,
+						lhs,
+						lhs_param_ty,
+					)? {
+						CompareTermEval::Known(v) => Some(v),
+						CompareTermEval::Abstract => None,
+						CompareTermEval::Failed => continue,
+					};
+					let rhs_val = match self.eval_compare_term(
+						strings,
+						assumption_context,
+						rhs,
+						rhs_param_ty,
+					)? {
+						CompareTermEval::Known(v) => Some(v),
+						CompareTermEval::Abstract => None,
+						CompareTermEval::Failed => continue,
+					};
+					let proved = match (lhs_val, rhs_val) {
+						(Some(l), Some(r)) => clause.op.eval(l, r),
+						_ => self.prove_abstract_compare(
+							strings,
+							assumption_context,
+							(lhs, lhs_val),
+							clause.op,
+							(rhs, rhs_val),
+						)?,
+					};
+					if proved {
+						continue;
+					}
+					let Some(failures) = failures.as_deref_mut() else {
+						return Ok(false);
+					};
+					failures.push(UnsatisfiedClause::Compare {
+						written,
+						lhs,
+						op: clause.op,
+						rhs,
+						lhs_val,
+						rhs_val,
+						source: clause.source,
+						origin: clause.origin,
+					});
+					satisfied = false;
+				}
 			}
 		}
 		Ok(satisfied)
 	}
 
+	#[allow(clippy::too_many_arguments)]
+	fn subst_compare_term(
+		&mut self,
+		strings: &StringInterner,
+		assumption_context: AssumptionEnvIdx,
+		frame: GenericFrameIdx,
+		arguments: &[TypeIndex],
+		subjects: &Subjects,
+		written: TypeIndex,
+		trait_subject: Option<TypeIndex>,
+	) -> Result<TypeIndex, SolverError> {
+		let sub = Substitution {
+			frames: &self.generic_frames,
+			frame,
+			args: arguments,
+		};
+		match *self.types.resolve(written) {
+			Type::IntValue { .. } | Type::CharValue(_) => Ok(written),
+			Type::ConstRef {
+				constant,
+				type_args,
+			} => {
+				let mut args: ImplArgs =
+					ImplArgs::from_slice(self.types.list(type_args));
+				for arg in &mut args {
+					*arg = self.types.substitute(*arg, sub);
+				}
+				if let Some(subject) = trait_subject {
+					*args.last_mut().expect("a trait constant reads `Self`") =
+						subjects.stated(
+							&mut self.types,
+							(&self.generic_frames, frame, arguments),
+							subject,
+						);
+				}
+				for arg in &mut args {
+					*arg = self.normalize(
+						strings,
+						assumption_context,
+						*arg,
+						NormalizationDepth::Deep,
+						RewriteMode::TypesAndValues,
+					)?;
+				}
+				if args.contains(&TypeIndex::ERROR) {
+					return Ok(TypeIndex::ERROR);
+				}
+				Ok(self.types.intern_const_ref(constant, &args))
+			}
+			_ => {
+				let ty = self.types.substitute(written, sub);
+				self.normalize(
+					strings,
+					assumption_context,
+					ty,
+					NormalizationDepth::Deep,
+					RewriteMode::TypesAndValues,
+				)
+			}
+		}
+	}
+
+	fn eval_compare_term(
+		&mut self,
+		strings: &StringInterner,
+		env: AssumptionEnvIdx,
+		term: TypeIndex,
+		param_ty: Option<TypeIndex>,
+	) -> Result<CompareTermEval, SolverError> {
+		match *self.types.resolve(term) {
+			Type::IntValue { bits, negative } => {
+				let value = if negative {
+					Type::exact_int_value(bits, true)
+				} else {
+					match param_ty {
+						Some(ty) if ty != TypeIndex::CONST_INT => {
+							const_param_scalar(bits, ty)
+								.exact_integer()
+								.unwrap_or(i128::from(bits))
+						}
+						_ => i128::from(bits),
+					}
+				};
+				Ok(CompareTermEval::Known(value))
+			}
+			Type::CharValue(ch) => {
+				Ok(CompareTermEval::Known(i128::from(u32::from(ch))))
+			}
+			Type::ConstRef {
+				constant,
+				type_args,
+			} => {
+				let args = ImplArgs::from_slice(self.types.list(type_args));
+				let resolved = match self
+					.resolve_constant(strings, env, constant, &args)
+				{
+					Ok(resolved) => resolved,
+					Err(SolverError::Pending) => {
+						return Err(SolverError::Pending);
+					}
+					Err(_) => return Ok(CompareTermEval::Failed),
+				};
+				match resolved {
+					ResolvedConstant::Exact(v) => Ok(CompareTermEval::Known(v)),
+					ResolvedConstant::Instance(instance) => {
+						match self.instance_value(strings, instance, None) {
+							Ok(EvaluatedConst::Int(v)) => {
+								Ok(CompareTermEval::Known(*v))
+							}
+							Ok(EvaluatedConst::Scalars(scalars))
+								if scalars.len() == 1 =>
+							{
+								match scalars[0].exact_integer() {
+									Some(v) => Ok(CompareTermEval::Known(v)),
+									None => Ok(CompareTermEval::Failed),
+								}
+							}
+							_ => Ok(CompareTermEval::Failed),
+						}
+					}
+					ResolvedConstant::Length(length) => {
+						let length = self.normalize(
+							strings,
+							env,
+							length,
+							NormalizationDepth::Deep,
+							RewriteMode::TypesAndValues,
+						)?;
+						match self.types.resolve(length).as_exact_int() {
+							Some(v) => Ok(CompareTermEval::Known(v)),
+							None if length == TypeIndex::ERROR => {
+								Ok(CompareTermEval::Failed)
+							}
+							None => Ok(CompareTermEval::Abstract),
+						}
+					}
+					ResolvedConstant::Abstract
+					| ResolvedConstant::DataEnd(_)
+					| ResolvedConstant::Item => Ok(CompareTermEval::Abstract),
+				}
+			}
+			Type::GenericParam { .. } => Ok(CompareTermEval::Abstract),
+			_ => Ok(CompareTermEval::Failed),
+		}
+	}
+
+	fn build_const_graph(
+		&mut self,
+		strings: &StringInterner,
+		env: AssumptionEnvIdx,
+		seed_terms: &[TypeIndex],
+	) -> Result<ConstGraph, SolverError> {
+		let mut graph = ConstGraph::new();
+		for &term in seed_terms {
+			graph.ensure_term(term);
+		}
+		// Collect assumed comparison and representability clauses in scope.
+		for scope in self.assumption_envs.chain(env) {
+			for clause in self.clauses.get(scope.clauses.range()) {
+				match *clause {
+					Clause::Compare(assumed) => {
+						if let Some(rhs) =
+							self.types.resolve(assumed.rhs).as_ordered_const()
+						{
+							graph.assume_cmp_literal(
+								assumed.lhs,
+								assumed.op,
+								rhs,
+							);
+						} else {
+							graph.assume_cmp_terms(
+								assumed.lhs,
+								assumed.op,
+								assumed.rhs,
+							);
+						}
+					}
+					Clause::Representable(assumed) => {
+						if let Some((min, max)) =
+							ordered_const_range(assumed.ty)
+						{
+							graph.assume_range(assumed.constant, min, max);
+						}
+					}
+					Clause::Trait(_) | Clause::Equality(_) => {}
+				}
+			}
+		}
+		// Add intrinsic/type range facts and concrete values for every term.
+		for i in 0..graph.term_count() {
+			let term = graph.term(i);
+			if let Some(ty) = self.types.const_param_type(term)
+				&& let Some((min, max)) = ordered_const_range(ty)
+			{
+				graph.assume_range(term, min, max);
+				continue;
+			}
+			if let Type::ConstRef { constant, .. } = *self.types.resolve(term) {
+				if let CompareTermEval::Known(v) =
+					self.eval_compare_term(strings, env, term, None)?
+				{
+					graph.assume_exact(term, v);
+					continue;
+				}
+				if Some(constant) == self.decls.intrinsics.vector_lane_count {
+					graph.assume_range(term, 2, 16);
+				} else if Some(constant) == self.decls.intrinsics.sized_align {
+					graph.assume_lower(term, 1);
+				} else if Some(constant) == self.decls.intrinsics.sized_size
+					|| Some(constant) == self.decls.intrinsics.array_len
+				{
+					graph.assume_lower(term, 0);
+				}
+				let declared = self.constants[usize::from(constant)].ty();
+				let declared =
+					declared.in_frame(&self.generic_frames, declared.frame());
+				if let Some((min, max)) = ordered_const_range(declared) {
+					graph.assume_range(term, min, max);
+				}
+			}
+		}
+		Ok(graph)
+	}
+
+	/// Whether `min <= term <= max` follows from the constant clauses and
+	/// compiler facts in `env`.
+	pub(super) fn proves_in_range(
+		&mut self,
+		strings: &StringInterner,
+		env: AssumptionEnvIdx,
+		term: TypeIndex,
+		min: i128,
+		max: i128,
+	) -> Result<bool, SolverError> {
+		let graph = self.build_const_graph(strings, env, &[term])?;
+		Ok(graph.proves_range(term, min, max))
+	}
+
+	fn prove_abstract_compare(
+		&mut self,
+		strings: &StringInterner,
+		env: AssumptionEnvIdx,
+		(lhs, lhs_val): (TypeIndex, Option<i128>),
+		op: ConstCompareOp,
+		(rhs, rhs_val): (TypeIndex, Option<i128>),
+	) -> Result<bool, SolverError> {
+		let pair = [lhs, rhs];
+		let seed = if rhs_val.is_none() {
+			&pair[..]
+		} else {
+			&pair[..1]
+		};
+		let graph = self.build_const_graph(strings, env, seed)?;
+		Ok(match (lhs_val, rhs_val) {
+			(None, Some(r)) => graph.proves_cmp_literal(lhs, op, r),
+			(Some(l), None) => graph.proves_cmp_literal(rhs, op.flip(), l),
+			(None, None) => graph.proves_cmp_terms(lhs, op, rhs),
+			(Some(_), Some(_)) => false,
+		})
+	}
+}
+
+enum CompareTermEval {
+	Known(i128),
+	Abstract,
+	Failed,
+}
+
+impl Semantics {
 	pub(super) fn projection_equality(
 		&mut self,
 		assumption_context: AssumptionEnvIdx,
@@ -3951,4 +4389,17 @@ impl Semantics {
 			Err(SolverError::Poisoned) => TypeIndex::ERROR,
 		}
 	}
+}
+
+/// Inclusive range `(min, max)` seeded into `ConstGraph` for ordered constant
+/// types: integer types' exact ranges, and the Unicode scalar envelope
+/// `0..=0x10FFFF` for `Char` and `char`.
+fn ordered_const_range(ty: TypeIndex) -> Option<(i128, i128)> {
+	if let Some(int) = Integer::from_type(ty) {
+		return Some((i128::from(int.min()), i128::from(int.max())));
+	}
+	if ty == TypeIndex::CHAR || ty == TypeIndex::CONST_CHAR {
+		return Some((0, i128::from(u32::from(char::MAX))));
+	}
+	None
 }

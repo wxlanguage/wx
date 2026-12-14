@@ -239,7 +239,10 @@ fn compare_emitter_size_locals_and_execution() {
 		let mut reference = None;
 		for mode in [Mode::Direct, Mode::Graph, Mode::GraphWithTee] {
 			let (strings, mut mir) = lower(&source);
-			opt::inline::run(&mut mir, opt::inline::Policy::DEFAULT);
+			opt::inline::run_and_optimize(
+				&mut mir,
+				opt::inline::Policy::DEFAULT,
+			);
 			let module = compile(&mut mir, &strings, mode);
 			let locals: usize = module
 				.code
@@ -293,16 +296,14 @@ fn graph_emission_removes_dead_calls_without_changing_item_ids() {
 	"#;
 	for inline in [false, true] {
 		let (strings, mut mir) = lower(source);
-		// ATTRIBUTE_ONLY keeps helper calls in the arena until graph construction.
 		if inline {
-			opt::inline::run(&mut mir, opt::inline::Policy::ATTRIBUTE_ONLY);
+			opt::inline::run_and_optimize(
+				&mut mir,
+				opt::inline::Policy::ATTRIBUTE_ONLY,
+			);
+		} else {
+			crate::opt::emit_for_tests(&mut mir);
 		}
-		assert_eq!(
-			mir.functions.len(),
-			2,
-			"inlining preserves both MIR entries"
-		);
-		crate::opt::emit_for_tests(&mut mir);
 		assert_eq!(
 			mir.functions.len(),
 			2,
@@ -339,44 +340,38 @@ fn reachability_skips_a_removed_callee_and_the_program_still_executes() {
 		}
 		export { run as "run" }
 	"#;
-	for inline in [false, true] {
-		let (strings, mut mir) = lower(source);
-		if inline {
-			opt::inline::run(&mut mir, opt::inline::Policy::ATTRIBUTE_ONLY);
-		}
-		let mir::Item::Function(caller) = mir.exports[0].item else {
-			panic!("run is an exported function");
-		};
-		let callee = mir.code(caller).callees().next().unwrap();
-		let callee_nodes = mir.code(callee).body.kinds().as_ptr();
-		let callee_before = format!("{:?}", mir.code(callee).body.kinds());
-		let reached = crate::opt::optimize_reachable(&mut mir);
-		assert!(reached.is_reachable(mir::references::Reference::Item(
-			mir::Item::Function(caller)
-		)));
-		assert!(!reached.is_reachable(mir::references::Reference::Item(
-			mir::Item::Function(callee)
-		)));
-		assert!(mir.code(caller).callees().next().is_none());
-		assert_eq!(mir.code(callee).body.kinds().as_ptr(), callee_nodes);
-		assert_eq!(
-			format!("{:?}", mir.code(callee).body.kinds()),
-			callee_before
-		);
-		assert_eq!(mir.functions.len(), 2, "MIR tables keep their stable IDs");
-		let module = Builder::build(&mir, &strings, &reached).unwrap();
-		assert_eq!(module.code.functions.len(), 1);
-		assert_eq!(module.functions.types.len(), 1);
-		let engine = wasmtime::Engine::default();
-		let module = wasmtime::Module::new(&engine, module.encode()).unwrap();
-		let mut store = wasmtime::Store::new(&engine, ());
-		let instance =
-			wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
-		let run = instance
-			.get_typed_func::<(i32, i32), i32>(&mut store, "run")
-			.unwrap();
-		for input in [0, 41, i32::MIN, i32::MAX] {
-			assert_eq!(run.call(&mut store, (3, input)).unwrap(), input);
-		}
+	let (strings, mut mir) = lower(source);
+	let mir::Item::Function(caller) = mir.exports[0].item else {
+		panic!("run is an exported function");
+	};
+	let callee = mir.code(caller).callees().next().unwrap();
+	let callee_nodes = mir.code(callee).body.kinds().as_ptr();
+	let callee_before = format!("{:?}", mir.code(callee).body.kinds());
+	let reached = crate::opt::optimize_reachable(&mut mir);
+	assert!(reached.is_reachable(mir::references::Reference::Item(
+		mir::Item::Function(caller)
+	)));
+	assert!(!reached.is_reachable(mir::references::Reference::Item(
+		mir::Item::Function(callee)
+	)));
+	assert!(mir.code(caller).callees().next().is_none());
+	assert_eq!(mir.code(callee).body.kinds().as_ptr(), callee_nodes);
+	assert_eq!(
+		format!("{:?}", mir.code(callee).body.kinds()),
+		callee_before
+	);
+	assert_eq!(mir.functions.len(), 2, "MIR tables keep their stable IDs");
+	let module = Builder::build(&mir, &strings, &reached).unwrap();
+	assert_eq!(module.code.functions.len(), 1);
+	assert_eq!(module.functions.types.len(), 1);
+	let engine = wasmtime::Engine::default();
+	let module = wasmtime::Module::new(&engine, module.encode()).unwrap();
+	let mut store = wasmtime::Store::new(&engine, ());
+	let instance = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
+	let run = instance
+		.get_typed_func::<(i32, i32), i32>(&mut store, "run")
+		.unwrap();
+	for input in [0, 41, i32::MIN, i32::MAX] {
+		assert_eq!(run.call(&mut store, (3, input)).unwrap(), input);
 	}
 }

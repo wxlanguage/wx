@@ -1,0 +1,54 @@
+// 02 · Code that is generic over memories.
+//
+// `Memory` is a trait the compiler implements for every `memory` declaration.
+// Its associated type `Size` is the memory's address type, so one definition
+// serves a 32-bit memory and a 64-bit memory (the memory64 proposal) alike.
+// The generic function compiles once per memory it is used with, to plain
+// loads and stores with that memory's index.
+#[memory_limits{ min_pages: 1 }]
+memory small: u32;
+#[memory_limits{ min_pages: 1 }]
+memory big: u64;
+
+func sum<M: Memory>(bytes: M::&[u8]) -> u32 {
+    loop (total: u32 = 0, i: M::Size = 0) {
+        if (i == bytes.len()) { break total };
+        (total + bytes[i].extend_u32(), i + 1)
+    }
+}
+
+// Both pointers must be into the *same* memory `M`: the bound ties them.
+func copy<M: Memory>(dst: M::*[u8], src: M::&[u8]) {
+    if (dst.len() != src.len()) { trap() };
+    loop (i: M::Size = 0) {
+        if (i == src.len()) { break };
+        dst[i] = src[i];
+        continue i + 1;
+    }
+}
+
+const SMALL_BYTES: small::&[u8] = [1, 2, 3, 4];
+const BIG_BYTES: big::&[u8] = [10, 20, 30, 40, 50];
+
+func sum_small() -> u32 {
+    sum(SMALL_BYTES)
+}
+
+func sum_big() -> u32 {
+    sum(BIG_BYTES)
+}
+
+export {
+    sum_small,
+    sum_big,
+    small as "small",
+    big as "big",
+}
+
+// ── TOGGLE: mixed memories (uncomment the lines below to see the error) ──
+// // `copy` takes both pointers from one memory `M`.
+// // Copying from `small` into `big` needs a different function, because the
+// // two memories have different address types.
+// func mix(dst: big::*[u8]) {
+//     copy(dst, SMALL_BYTES)
+// }

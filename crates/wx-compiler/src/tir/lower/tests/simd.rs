@@ -428,3 +428,69 @@ fn as_vectors_splits_without_a_bounds_check() {
 		assert_eq!(split.call(&mut store, (64, len)).unwrap(), parts);
 	}
 }
+
+/// `extract_lane` and `replace_lane` infer their constant lane index from a
+/// singleton `const L` argument, erase the zero-sized parameter in Wasm, and
+/// emit the shape's signed/unsigned lane instructions.
+#[test]
+fn extract_and_replace_lane_use_singleton_const_arguments() {
+	let source = r#"
+		const TWO: int = 2;
+
+		func generic_get<V: Vector, const L: int>(v: V, lane: const L) -> V::Lane
+			where (const L >= 0, const L < V::LANES)
+		{
+			v.extract_lane(lane)
+		}
+
+		func materialize_lane<const L: int>(lane: const L) -> u32
+			where (const L: u32)
+		{
+			lane
+		}
+
+		func floats(a: f32, b: f32, c: f32, d: f32, replacement: f32) -> (f32, f32, f32) {
+			local v = f32x4::new(a, b, c, d);
+			local v2 = v.replace_lane(1, replacement);
+			(v2.extract_lane(1), generic_get(v2, TWO), v2.extract_lane(3))
+		}
+
+		func signed_and_unsigned_bytes(b: u8) -> (i8, u8) {
+			local u = u8x16::splat(b);
+			local s = intrinsics::transmute::<From = u8x16, Into = i8x16>(u);
+			(s.extract_lane(15), u.extract_lane(15))
+		}
+
+		func erased_param(x: u32, lane: const 3) -> u32 {
+			x + materialize_lane(lane)
+		}
+
+		export {
+			floats as "floats",
+			signed_and_unsigned_bytes as "bytes",
+			erased_param as "erased_param",
+		}
+	"#;
+	for policy in [None, Some(opt::inline::Policy::DEFAULT)] {
+		let (mut store, instance) = instantiate_with_policy(source, policy);
+		let floats = instance
+			.get_typed_func::<(f32, f32, f32, f32, f32), (f32, f32, f32)>(
+				&mut store, "floats",
+			)
+			.unwrap();
+		assert_eq!(
+			floats.call(&mut store, (1.0, 2.0, 3.0, 4.0, 99.0)).unwrap(),
+			(99.0, 3.0, 4.0)
+		);
+		let bytes = instance
+			.get_typed_func::<u32, (i32, u32)>(&mut store, "bytes")
+			.unwrap();
+		assert_eq!(bytes.call(&mut store, 0xFE).unwrap(), (-2, 0xFE));
+		// `lane: const 3` is zero-sized and erased from the Wasm signature:
+		// `erased_param` takes only `(u32) -> u32`.
+		let erased = instance
+			.get_typed_func::<u32, u32>(&mut store, "erased_param")
+			.unwrap();
+		assert_eq!(erased.call(&mut store, 10).unwrap(), 13);
+	}
+}

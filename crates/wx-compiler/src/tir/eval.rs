@@ -195,10 +195,10 @@ pub(super) enum Operation {
 pub(super) enum EvaluatedConst {
 	/// Typed Wasm scalars, in declaration order.
 	Scalars(ConstValue),
-	/// An untyped integer or char constant (`const_int` / `const_char`),
+	/// An untyped integer or char constant (`int` / `char`),
 	/// exact until a use gives it a concrete type.
 	Int(i128),
-	/// An untyped floating constant (`const_float`), exact decimal until a
+	/// An untyped floating constant (`float`), exact decimal until a
 	/// use gives it `f32` or `f64`.
 	Float(DecimalFloat),
 }
@@ -289,12 +289,36 @@ fn const_param_primitive(ty: TypeIndex) -> Primitive {
 }
 
 /// `value`, representable as the constant parameter type `ty`, as the bits
-/// of the argument that gives it (`Type::Value`): its scalar's, as a named
+/// of the argument that gives it (`Type::IntValue`): its scalar's, as a named
 /// constant normalizes to, so each value has one argument.
 pub(super) fn const_param_bits(value: i128, ty: TypeIndex) -> u64 {
 	let scalar = exact_scalar(value, ty)
 		.expect("a constant argument is representable as its parameter");
 	value_bits(&[scalar]).expect("a constant parameter is one scalar")
+}
+
+/// The scalar of `target_ty` produced by a constant parameter argument `arg`
+/// (`Type::IntValue` or `Type::CharValue`) whose declared parameter type is
+/// `param_ty`.
+pub(super) fn const_param_value_scalar(
+	arg: Type,
+	param_ty: Option<TypeIndex>,
+	target_ty: TypeIndex,
+) -> Option<ConstScalar> {
+	match arg {
+		Type::IntValue { bits, negative } => {
+			if negative || param_ty.is_none_or(|ty| ty == TypeIndex::CONST_INT)
+			{
+				exact_scalar(Type::exact_int_value(bits, negative), target_ty)
+			} else {
+				Some(const_param_scalar(bits, target_ty))
+			}
+		}
+		Type::CharValue(ch) => {
+			exact_scalar(i128::from(u32::from(ch)), target_ty)
+		}
+		_ => None,
+	}
 }
 
 /// The scalar of the constant parameter type `ty` an argument's `bits`
@@ -716,7 +740,7 @@ impl Semantics {
 			.and_then(EvaluatedConst::as_int)
 	}
 
-	/// A `const_float` instance's exact decimal value, with no default
+	/// A `float` instance's exact decimal value, with no default
 	/// precision. Only its typed use converts that value to f32 or f64.
 	pub(super) fn float_value(
 		&mut self,
@@ -1366,14 +1390,19 @@ impl Semantics {
 			| ExprKind::AbstractCompoundStore { .. } => {
 				return Err(own(EvalErrorKind::NotConst));
 			}
-			ExprKind::Int(value) => match Primitive::of(ty) {
-				Some(scalar) => {
-					stack.push(literal(value, false, scalar).expect(
-						"the checker keeps a literal in its type's range",
-					))
+			ExprKind::Int(value) => {
+				if matches!(*self.types.resolve(ty), Type::Singleton { .. }) {
+					return Ok(());
 				}
-				None => return Err(own(EvalErrorKind::NotConst)),
-			},
+				match Primitive::of(ty) {
+					Some(scalar) => {
+						stack.push(literal(value, false, scalar).expect(
+							"the checker keeps a literal in its type's range",
+						))
+					}
+					None => return Err(own(EvalErrorKind::NotConst)),
+				}
+			}
 			ExprKind::Float(literal) => {
 				let value = self
 					.read_float_literal(literal, ty)
@@ -1389,13 +1418,31 @@ impl Semantics {
 			// parameter has no value.
 			// Its node's type is the parameter's declared one.
 			ExprKind::ConstParam { param } => {
+				if matches!(*self.types.resolve(ty), Type::Singleton { .. }) {
+					return Ok(());
+				}
 				let arg = self.instance_type(strings, owner, param);
-				match *self.types.resolve(arg) {
-					Type::Value { bits } => {
-						stack.push(const_param_scalar(bits, ty));
-					}
-					Type::Error => return Err(Halt::Silent),
-					_ => return Err(own(EvalErrorKind::NotConst)),
+				let arg_ty = *self.types.resolve(arg);
+				if arg_ty == Type::Error {
+					return Err(Halt::Silent);
+				}
+				let param_ty = self.types.const_param_type(param);
+				match const_param_value_scalar(arg_ty, param_ty, ty) {
+					Some(scalar) => stack.push(scalar),
+					None => return Err(own(EvalErrorKind::NotConst)),
+				}
+			}
+			ExprKind::MaterializeSingleton { expr, value } => {
+				self.eval(strings, owner, expr, stack)?;
+				let arg = self.instance_type(strings, owner, value);
+				let arg_ty = *self.types.resolve(arg);
+				if arg_ty == Type::Error {
+					return Err(Halt::Silent);
+				}
+				let param_ty = self.types.const_param_type(value);
+				match const_param_value_scalar(arg_ty, param_ty, ty) {
+					Some(scalar) => stack.push(scalar),
+					None => return Err(own(EvalErrorKind::NotConst)),
 				}
 			}
 			// A function item and a global's or a memory's handle are
@@ -2040,7 +2087,7 @@ impl Semantics {
 			RewriteMode::TypesAndValues,
 		) {
 			Ok(length) => match *self.types.resolve(length) {
-				Type::Value { bits } => Ok(bits),
+				Type::IntValue { bits, negative } if !negative => Ok(bits),
 				_ => Err(Halt::Silent),
 			},
 			Err(_) => Err(Halt::Silent),
@@ -3883,7 +3930,7 @@ mod tests {
 		const TEXT: &str =
 			"1.0000000596046447753906250000000000000000000000000000001";
 		let mut case = TestCase::new(&format!(
-			"const F: const_float = {TEXT};\nconst NEG: const_float = -F;\nconst A: f32 = F;\nconst B: f64 = NEG;\nconst ZERO: const_float = -0.0e100;\nconst Z: f32 = ZERO;"
+			"const F: float = {TEXT};\nconst NEG: float = -F;\nconst A: f32 = F;\nconst B: f64 = NEG;\nconst ZERO: float = -0.0e100;\nconst Z: f32 = ZERO;"
 		));
 		case.diagnostics().assert_none();
 		let ConstValueState::Evaluated(EvaluatedConst::Float(literal)) =
@@ -3945,35 +3992,27 @@ mod tests {
 			),
 		] {
 			let case = TestCase::new(&format!(
-				"const F: const_float = {literal}; const A: {target} = F;"
+				"const F: float = {literal}; const A: {target} = F;"
 			));
 			case.diagnostics().assert_codes(&[code]);
 		}
-		TestCase::new(
-			"const HUGE: const_float = 1e400; const TINY: const_float = 1e-400;",
-		)
-		.diagnostics()
-		.assert_none();
+		TestCase::new("const HUGE: float = 1e400; const TINY: float = 1e-400;")
+			.diagnostics()
+			.assert_none();
 	}
 
 	#[test]
 	fn an_untyped_float_has_no_default_and_no_binary_arithmetic_yet() {
 		for (source, code) in [
 			(
-				"const F: const_float = 1.25; func f() { local x = F; }",
+				"const F: float = 1.25; func f() { local x = F; }",
 				DiagnosticCode::TraitBoundViolation,
 			),
+			("const F: float = 1.0 + 2.0;", DiagnosticCode::Unsupported),
+			("const F: float = 1.0 / 3.0;", DiagnosticCode::Unsupported),
+			("const F: float = 1;", DiagnosticCode::TypeMistmatch),
 			(
-				"const F: const_float = 1.0 + 2.0;",
-				DiagnosticCode::Unsupported,
-			),
-			(
-				"const F: const_float = 1.0 / 3.0;",
-				DiagnosticCode::Unsupported,
-			),
-			("const F: const_float = 1;", DiagnosticCode::TypeMistmatch),
-			(
-				"const F: const_float = 1.25; const BAD: u32 = F;",
+				"const F: float = 1.25; const BAD: u32 = F;",
 				DiagnosticCode::TypeMistmatch,
 			),
 			(
@@ -3987,7 +4026,7 @@ mod tests {
 
 	#[test]
 	fn untyped_float_references_keep_cycle_detection() {
-		TestCase::new("const A: const_float = B; const B: const_float = A;")
+		TestCase::new("const A: float = B; const B: float = A;")
 			.diagnostics()
 			.assert_codes(&[DiagnosticCode::CyclicConstant]);
 	}
@@ -3995,12 +4034,12 @@ mod tests {
 	#[test]
 	fn an_untyped_constant_takes_the_type_of_each_use() {
 		let case = TestCase::new(indoc! {r#"
-				const X: const_int = 200 + 55;
+				const X: int = 200 + 55;
 				const A: u8 = X;
 				const B: i64 = -X;
 				const C: u32 = X * 2;
 				const F: f32 = X;
-				const U: const_char = 'u';
+				const U: char = 'u';
 				const CODE: u8 = U;
 				const LETTER: Char = U;
 			"#});
@@ -4021,13 +4060,13 @@ mod tests {
 	#[test]
 	fn an_untyped_constant_is_computed_exactly() {
 		let case = TestCase::new(indoc! {r#"
-				const BIG: const_int = 1 << 70;
-				const SHIFTED: const_int = BIG >> 66;
+				const BIG: int = 1 << 70;
+				const SHIFTED: int = BIG >> 66;
 				const SMALL: u8 = SHIFTED;
 				const TYPED_OPERAND: u8 = BIG >> 66;
-				const MINUS_ONE: const_int = 0 - 1;
+				const MINUS_ONE: int = 0 - 1;
 				const SIGNED: i8 = MINUS_ONE;
-				const TOO_BIG: const_int = 1 << 127;
+				const TOO_BIG: int = 1 << 127;
 			"#});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::ConstantOutOfRange,
@@ -4046,8 +4085,8 @@ mod tests {
 	#[test]
 	fn an_untyped_constant_is_checked_where_it_is_used() {
 		let case = TestCase::new(indoc! {r#"
-				const X: const_int = 300;
-				const MINUS: const_int = -1;
+				const X: int = 300;
+				const MINUS: int = -1;
 				const A: u8 = X;
 				const B: u16 = X;
 				func f() -> u32 { MINUS }
@@ -4070,7 +4109,7 @@ mod tests {
 	#[test]
 	fn an_untyped_constant_has_no_default_type() {
 		let case = TestCase::new(indoc! {r#"
-				const X: const_int = 4;
+				const X: int = 4;
 				func f() { local x = X; }
 			"#});
 		case.diagnostics()
@@ -4080,10 +4119,10 @@ mod tests {
 	#[test]
 	fn an_untyped_constant_holds_only_its_kind() {
 		let case = TestCase::new(indoc! {r#"
-				const LETTER: const_int = 'a';
+				const LETTER: int = 'a';
 				const TYPED: u32 = 4;
-				const NAMED: const_int = TYPED;
-				const NUMBER: const_char = 'a' + 1;
+				const NAMED: int = TYPED;
+				const NUMBER: char = 'a' + 1;
 			"#});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::TypeMistmatch,
@@ -4098,9 +4137,9 @@ mod tests {
 	fn an_untyped_constant_is_an_array_length() {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
-				const N: const_int = 2 * 2;
-				const NEGATIVE: const_int = -4;
-				const HUGE: const_int = 1 << 40;
+				const N: int = 2 * 2;
+				const NEGATIVE: int = -4;
+				const HUGE: int = 1 << 40;
 				const S: heap::&[u8; N] = "abcd";
 				const T: heap::&[u8; NEGATIVE] = "abcd";
 				func g(p: heap::&[u8; HUGE]) {}
@@ -4123,12 +4162,12 @@ mod tests {
 	#[test]
 	fn an_impl_constant_may_be_untyped() {
 		let case = TestCase::new(indoc! {r#"
-				trait Count { const N: const_int; }
+				trait Count { const N: int; }
 				struct One();
 				struct Wrap<T>(value: T);
-				impl One: Count { const N: const_int = 3; }
-				impl<T: Sized> Wrap<T>: Count { const N: const_int = T::SIZE * 2; }
-				impl<T: Sized> Wrap<T> { const K: const_int = T::SIZE - 2; }
+				impl One: Count { const N: int = 3; }
+				impl<T: Sized> Wrap<T>: Count { const N: int = T::SIZE * 2; }
+				impl<T: Sized> Wrap<T> { const K: int = T::SIZE - 2; }
 				const A: u8 = One::N;
 				const B: u64 = <Wrap<u32> as Count>::N;
 				const C: i8 = Wrap::<T = u8>::K;
@@ -4146,10 +4185,10 @@ mod tests {
 	#[test]
 	fn an_untyped_impl_constant_is_checked_per_instance_where_it_is_used() {
 		let case = TestCase::new(indoc! {r#"
-				trait Count { const N: const_int; }
+				trait Count { const N: int; }
 				struct Wrap<T>(value: T);
-				impl<T: Sized> Wrap<T>: Count { const N: const_int = T::SIZE - 2; }
-				impl<T: Sized> Wrap<T> { const K: const_int = T::SIZE * 100; }
+				impl<T: Sized> Wrap<T>: Count { const N: int = T::SIZE - 2; }
+				impl<T: Sized> Wrap<T> { const K: int = T::SIZE * 100; }
 				const FITS: u32 = <Wrap<u64> as Count>::N;
 				const NEGATIVE: u32 = <Wrap<u8> as Count>::N;
 				func wide() -> u8 { Wrap::<T = u32>::K }
@@ -4181,8 +4220,8 @@ mod tests {
 		let case = TestCase::new(indoc! {r#"
 				struct Wrap<T>(value: T);
 				impl<T: Sized> Wrap<T> {
-					const FIXED: const_int = 7;
-					const SIZED: const_int = T::SIZE * 2;
+					const FIXED: int = 7;
+					const SIZED: int = T::SIZE * 2;
 				}
 				func fixed<T: Sized>() -> u32 { Wrap::<T = T>::FIXED }
 				func sized<T: Sized>() -> u32 { Wrap::<T = T>::SIZED }
@@ -4207,7 +4246,7 @@ mod tests {
 	fn a_constant_clause_is_assumed_in_the_body_and_proved_at_each_use() {
 		let case = TestCase::new(indoc! {r#"
 				struct Wrap<T>(value: T);
-				impl<T: Sized> Wrap<T> { const SIZED: const_int = T::SIZE * 100; }
+				impl<T: Sized> Wrap<T> { const SIZED: int = T::SIZE * 100; }
 				memory heap: u32;
 				func small<T: Sized>() -> u8 where (const <Wrap<T>>::SIZED: u8) {
 					Wrap::<T = T>::SIZED
@@ -4243,7 +4282,7 @@ mod tests {
 	fn a_constant_without_a_clause_suggests_one() {
 		let case = TestCase::new(indoc! {r#"
 				struct Wrap<T>(value: T);
-				impl<T: Sized> Wrap<T> { const SIZED: const_int = T::SIZE; }
+				impl<T: Sized> Wrap<T> { const SIZED: int = T::SIZE; }
 				func open<T: Sized>() -> u32 { Wrap::<T = T>::SIZED }
 			"#});
 		let diagnostics = case.diagnostics();
@@ -4274,7 +4313,7 @@ mod tests {
 	#[test]
 	fn a_constant_clause_on_a_trait_is_not_supported_yet() {
 		let case = TestCase::new(indoc! {r#"
-				trait Count where (const Self::N: u8) { const N: const_int; }
+				trait Count where (const Self::N: u8) { const N: int; }
 			"#});
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::Unsupported]);
@@ -4290,7 +4329,7 @@ mod tests {
 		let case = TestCase::new(indoc! {r#"
 				package type M: Sized;
 				memory heap: u32;
-				trait Count { const N: const_int; }
+				trait Count { const N: int; }
 				func value<C: Count>() -> u8 where (const <C as Count>::N: u8) {
 					C::N
 				}
@@ -4301,12 +4340,331 @@ mod tests {
 					where (const <C as Count>::N: u32) {}
 				func bound<C: Count::{ const N: u8 }>() -> u8 { <C as Count>::N }
 				struct Big();
-				impl Big: Count { const N: const_int = 300; }
+				impl Big: Count { const N: int = 300; }
 				func call() -> u8 { value::<C = Big>() }
 			"#});
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::UnrepresentableConstant]);
 		case.diagnostics()
 			.assert_error_labeled("its value is not known here");
+	}
+
+	#[test]
+	fn a_constant_comparison_checks_concrete_arguments() {
+		let case = TestCase::new(indoc! {r#"
+				func at_least_four<const N: u32>() -> u32 where (const N >= 4) { N }
+				func below_four<const N: u32>() -> u32 where (const N < 4) { N }
+				func exact_eight<const N: u32>() -> u32 where (const N == 8) { N }
+				func signed_min<const K: i32>() -> i32 where (const K >= -4) { K }
+				struct NonEmpty<const N: u32>() where (const N > 0);
+
+				func ok() -> u32 {
+					local _a: NonEmpty<1> = NonEmpty();
+					local _b = signed_min::<K = -4>();
+					at_least_four::<N = 4>() + below_four::<N = 3>() + exact_eight::<N = 8>()
+				}
+
+				func bad_ge() -> u32 { at_least_four::<N = 3>() }
+				func bad_lt() -> u32 { below_four::<N = 4>() }
+				func bad_eq() -> u32 { exact_eight::<N = 7>() }
+				func bad_signed() -> i32 { signed_min::<K = -5>() }
+				func bad_struct(_x: NonEmpty<0>) {}
+			"#});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::ConstComparisonUnsatisfied,
+			DiagnosticCode::ConstComparisonUnsatisfied,
+			DiagnosticCode::ConstComparisonUnsatisfied,
+			DiagnosticCode::ConstComparisonUnsatisfied,
+			DiagnosticCode::ConstComparisonUnsatisfied,
+		]);
+	}
+
+	#[test]
+	fn a_constant_comparison_proves_generic_transitivity_and_compiler_facts() {
+		let case = TestCase::new(indoc! {r#"
+				func positive<const X: u32>() -> u32 where (const X > 0) { X }
+				func at_least_four<const X: u32>() -> u32 where (const X >= 4) { X }
+				func at_least_five<const X: u32>() -> u32 where (const X >= 5) { X }
+
+				func chain<const N: u32, const M: u32>() -> u32
+					where (const N >= 4, const M >= N)
+				{
+					positive::<X = M>() + at_least_four::<X = M>()
+				}
+
+				func chain_too_strong<const N: u32, const M: u32>() -> u32
+					where (const N >= 4, const M >= N)
+				{
+					at_least_five::<X = M>()
+				}
+
+				func needs_lane<V: Vector, const L: u32>(v: V) -> V
+					where (const L < <V as Vector>::LANES)
+				{
+					v
+				}
+
+				func lane_from_fact<V: Vector, const L: u32>(v: V) -> V
+					where (const L < 2)
+				{
+					needs_lane::<V = V, L = L>(v)
+				}
+
+				func lane_unproved<V: Vector, const L: u32>(v: V) -> V
+					where (const L < 4)
+				{
+					needs_lane::<V = V, L = L>(v)
+				}
+
+				func needs_sized_facts<T: Sized>()
+					where (const <T as Sized>::ALIGN >= 1, const <T as Sized>::SIZE >= 0)
+				{}
+
+				func sized_caller<T: Sized>() {
+					needs_sized_facts::<T = T>()
+				}
+
+				func needs_u8_bound<const N: u8>() where (const N <= 255) {}
+				func needs_lt_255<const N: u8>() where (const N < 255) {}
+
+				func u8_caller<const N: u8>() {
+					needs_u8_bound::<N = N>();
+					needs_lt_255::<N = N>();
+				}
+			"#});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::ConstComparisonUnsatisfied,
+			DiagnosticCode::ConstComparisonUnsatisfied,
+			DiagnosticCode::ConstComparisonUnsatisfied,
+		]);
+	}
+
+	#[test]
+	fn a_trait_binding_comparison_constrains_associated_constants() {
+		let case = TestCase::new(indoc! {r#"
+				func wide<V: Vector::{ const LANES >= 4 }>(v: V) -> V { v }
+				func quad<V: Vector::{ const LANES == 4 }>(v: V) -> V { v }
+
+				func ok(a: f32x4, b: u8x16) {
+					local _ = wide(a);
+					local _ = wide(b);
+					local _ = quad(a);
+				}
+
+				func bad(a: f64x2, b: u8x16) {
+					local _ = wide(a);
+					local _ = quad(b);
+				}
+			"#});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::ConstComparisonUnsatisfied,
+			DiagnosticCode::ConstComparisonUnsatisfied,
+		]);
+	}
+
+	#[test]
+	fn a_constant_comparison_rejects_non_integer_constants() {
+		let case = TestCase::new(indoc! {r#"
+				func bad<const B: Bool>() where (const B == 1) {}
+			"#});
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::InvalidConstParamType]);
+	}
+
+	#[test]
+	fn untyped_const_int_parameters_and_range_representability() {
+		let case = TestCase::new(indoc! {r#"
+				memory heap: u32;
+
+				func need_u8<const N: int>() -> u8 where (const N: u8) { N }
+				func from_range<const N: int>() -> u8
+					where (const N >= 0, const N <= 255)
+				{
+					// Comparison range proves `const N: u8` both for value use
+					// and for forwarding to a `:` clause.
+					local _ = need_u8::<N = N>();
+					N
+				}
+				func from_lane<V: Vector, const L: int>() -> u8
+					where (const L >= 0, const L < <V as Vector>::LANES)
+				{
+					// Compiler fact `LANES <= 16` proves `0 <= L <= 15`, which fits `u8`.
+					L
+				}
+				func signed_only<const N: int>() -> i8
+					where (const N >= -128, const N <= 127)
+				{
+					N
+				}
+				func signed_as_u8_fails<const N: int>() -> u8
+					where (const N >= -128, const N <= 127)
+				{
+					N
+				}
+				func array_len_from_range<const N: int>(_p: heap::&[u8; N])
+					where (const N >= 0, const N <= 64)
+				{}
+				func need_u32<const N: int>() -> u32 where (const N: u32) { N }
+				func from_typed_u8<const M: u8>() -> u32 { need_u32::<N = M>() }
+				func from_typed_i8_fails<const M: i8>() -> u32 { need_u32::<N = M>() }
+				func neg_vs_u64_max<const N: int>() where (const N >= 0) {}
+
+				func calls() {
+					local _ = need_u8::<N = 200>();
+					local _ = need_u8::<N = 300>();
+					local _ = need_u8::<N = -1>();
+					local _ = signed_only::<N = -128>();
+					neg_vs_u64_max::<N = 18446744073709551615>();
+					neg_vs_u64_max::<N = -1>();
+				}
+			"#});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::UnrepresentableConstant, // signed_as_u8_fails
+			DiagnosticCode::UnrepresentableConstant, // from_typed_i8_fails
+			DiagnosticCode::UnrepresentableConstant, // need_u8::<N = 300>
+			DiagnosticCode::UnrepresentableConstant, // need_u8::<N = -1>
+			DiagnosticCode::ConstComparisonUnsatisfied, // neg_vs_u64_max::<N = -1>
+		]);
+	}
+
+	#[test]
+	fn singleton_const_types_and_vector_lane_checking() {
+		let case = TestCase::new(indoc! {r#"
+				const TWO: int = 2;
+
+				func get_lane<V: Vector, const L: int>(v: V, lane: const L) -> V::Lane
+					where (const L >= 0, const L < V::LANES)
+				{
+					v.extract_lane(lane)
+				}
+
+				func materialize_lane<V: Vector, const L: int>(lane: const L) -> u8
+					where (const L >= 0, const L < V::LANES)
+				{
+					lane
+				}
+
+				func materialize_unbounded<const L: int>(lane: const L) -> u8 {
+					lane
+				}
+
+				func checks(v: f32x4, runtime_lane: u32) {
+					local _ = v.extract_lane(0);
+					local _ = v.extract_lane(TWO);
+					local _ = v.replace_lane(3, 9.0);
+					local _ = get_lane(v, 1);
+					local fixed: const 1 = 1;
+					local _ = v.extract_lane(fixed);
+					local _ = materialize_lane::<V = f32x4>(2);
+					local _: u32 = <const 1 as Sized>::SIZE;
+
+					// Errors:
+					local _ = v.extract_lane(4);
+					local _ = v.extract_lane(-1);
+					local _ = v.extract_lane(runtime_lane);
+					local _bad: const 1 = 2;
+					local _bad_runtime: const 1 = runtime_lane;
+				}
+			"#});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::UnrepresentableConstant, // materialize_unbounded
+			DiagnosticCode::TypeMistmatch, // v.extract_lane(runtime_lane)
+			DiagnosticCode::TypeMistmatch, // local _bad: const 1 = 2
+			DiagnosticCode::TypeMistmatch, // local _bad_runtime: const 1 = runtime_lane
+			DiagnosticCode::ConstComparisonUnsatisfied, // v.extract_lane(4)
+			DiagnosticCode::ConstComparisonUnsatisfied, // v.extract_lane(-1)
+		]);
+		assert!(case.sema.diagnostics.iter().any(|d| {
+			d.labels
+				.iter()
+				.any(|l| l.message == "expected `const L`, found `u32`")
+		}));
+	}
+
+	#[test]
+	fn char_in_const_comparison_clauses() {
+		let case = TestCase::new(indoc! {r#"
+			func digit_char<const C: Char>(c: const C) -> Char
+				where (const C >= '0', const C <= '9')
+			{
+				c
+			}
+
+			func digit_byte<const C: char>(c: const C) -> u8
+				where (const C >= '0', const C <= '9')
+			{
+				local _as_char: Char = c;
+				local b: u8 = c;
+				b - '0'
+			}
+
+			func any_char_as_char_and_u32<const C: char>(c: const C) -> u32 {
+				local _ch: Char = c;
+				c
+			}
+
+			func unbounded_char_as_u8<const C: char>(c: const C) -> u8 {
+				c
+			}
+
+			func ascii_byte<const B: u8>(b: const B) -> u8
+				where (const B >= '0', const B <= '9')
+			{
+				b
+			}
+
+			// One-way rule: int does not coerce to Char or char in comparisons.
+			func bad_int_rhs<const C: Char>() where (const C < 0x80) {}
+			func bad_int_param_rhs<const C: Char, const N: u32>() where (const C == N) {}
+			func bad_char_param_on_int<const B: u8, const C: Char>() where (const B == C) {}
+
+			func use_valid() {
+				local _: Char = digit_char('5');
+				local _: u8 = digit_byte('7');
+				local _: u32 = any_char_as_char_and_u32('🦀');
+				local _: u8 = ascii_byte('3');
+				local _: const 'a' = 'a';
+			}
+
+			func use_invalid() {
+				local _ = digit_char('a');
+				local _bad: const 'a' = 97;
+			}
+		"#});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::TypeMistmatch, // bad_int_rhs: const C < 0x80
+			DiagnosticCode::TypeMistmatch, // bad_int_param_rhs: const C == N
+			DiagnosticCode::TypeMistmatch, // bad_char_param_on_int: const B == C
+			DiagnosticCode::UnrepresentableConstant, // unbounded_char_as_u8
+			DiagnosticCode::TypeMistmatch, // local _bad: const 'a' = 97
+			DiagnosticCode::ConstComparisonUnsatisfied, // digit_char('a')
+		]);
+		let cmp_diag = case
+			.sema
+			.diagnostics
+			.iter()
+			.find(|d| {
+				d.code
+					== Some(
+						DiagnosticCode::ConstComparisonUnsatisfied
+							.code()
+							.to_owned(),
+					)
+			})
+			.expect("expected unsatisfied char comparison diagnostic");
+		assert!(
+			cmp_diag.message.contains("'a'")
+				&& cmp_diag.message.contains("'9'"),
+			"expected char literals preserved in message: {}",
+			cmp_diag.message,
+		);
+		assert!(
+			cmp_diag
+				.labels
+				.iter()
+				.any(|l| l.message.contains("'a' <= '9'")),
+			"expected char literals preserved in label: {:?}",
+			cmp_diag.labels,
+		);
 	}
 }

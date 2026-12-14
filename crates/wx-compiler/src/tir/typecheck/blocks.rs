@@ -488,7 +488,7 @@ impl BodyBuilder<'_, '_> {
 	/// The type a match's arms share: the first typed one's, which every
 	/// untyped arm takes; `!` gives way to the others, and with no arm the
 	/// match is `!`. While the arms are untyped they join among themselves
-	/// (`const_int` with `{float}` is `{float}`) and the match waits for its
+	/// (`int` with `{float}` is `{float}`) and the match waits for its
 	/// context, which coerces each of them.
 	fn join_arms(&mut self, arms: &[ExprIdx]) -> TypeIndex {
 		let Some(&first) = arms

@@ -739,12 +739,12 @@ impl Semantics {
 			return Ok(());
 		}
 		let (known, named) = match *self.types.resolve(length) {
-			Type::Value { bits } => {
+			Type::IntValue { bits, negative } => {
 				return self.check_length_value(
 					strings,
 					assumption_context,
 					size,
-					i128::from(bits),
+					Type::exact_int_value(bits, negative),
 					Represented::Unnamed,
 					reference,
 				);
@@ -777,12 +777,10 @@ impl Semantics {
 				}
 				// A type wider than the length's, or signed: every value of it
 				// must fit, so it is a type the length does not take.
-				self.diagnostics.push(self.report_mismatch(
-					strings,
-					assumption_context,
-					reference,
-					size,
-					ty,
+				let formatter =
+					self.type_formatter_in(strings, assumption_context);
+				self.diagnostics.push(super::literals::report_mismatch(
+					&formatter, reference, size, ty,
 				));
 				Err(SolverError::Poisoned)
 			}
@@ -810,12 +808,10 @@ impl Semantics {
 				Err(SolverError::Poisoned)
 			}
 			NamedLength::NotInteger(ty) => {
-				self.diagnostics.push(self.report_mismatch(
-					strings,
-					assumption_context,
-					reference,
-					size,
-					ty,
+				let formatter =
+					self.type_formatter_in(strings, assumption_context);
+				self.diagnostics.push(super::literals::report_mismatch(
+					&formatter, reference, size, ty,
 				));
 				Err(SolverError::Poisoned)
 			}
@@ -846,7 +842,7 @@ impl Semantics {
 				.ok()?,
 		};
 		match *self.types.resolve(length) {
-			Type::Value { bits } => Some(bits),
+			Type::IntValue { bits, negative } if !negative => Some(bits),
 			Type::ConstRef {
 				constant,
 				type_args,
@@ -926,6 +922,10 @@ impl Semantics {
 				};
 				return Ok(match ty {
 					TypeIndex::ERROR => NamedLength::Failed,
+					TypeIndex::CONST_INT => NamedLength::Abstract {
+						read: length,
+						members: MemberValues::Unknown,
+					},
 					_ if ty.is_integer() => NamedLength::Range(ty),
 					_ => NamedLength::NotInteger(ty),
 				});
@@ -1072,10 +1072,39 @@ impl Semantics {
 		if found == expected
 			|| found == TypeIndex::ERROR
 			|| expected == TypeIndex::ERROR
+			|| (expected == TypeIndex::CONST_INT && found.is_integer())
+			|| (expected == TypeIndex::CONST_CHAR && found == TypeIndex::CHAR)
+			|| (expected == TypeIndex::CHAR && found == TypeIndex::CONST_CHAR)
 		{
 			return Ok(());
 		}
 		let name = self.named_constant_name(strings, named);
+		// An untyped `int` or `char` parameter takes a typed parameter's type
+		// when clauses in scope prove it fits (integers never coerce to `Char`).
+		if (found == TypeIndex::CONST_INT
+			|| (found == TypeIndex::CONST_CHAR && expected.is_integer()))
+			&& const_ref.is_none()
+		{
+			if self.assumed_representable(
+				strings,
+				assumption_context,
+				constant,
+				expected,
+			)? {
+				return Ok(());
+			}
+			let diagnostic = self.report_unrepresentable_constant(
+				strings,
+				assumption_context,
+				reference,
+				constant,
+				expected,
+				super::literals::RejectedValue::Unknown,
+				None,
+			);
+			self.diagnostics.push(diagnostic);
+			return Ok(());
+		}
 		// An untyped integer constant takes the parameter's type, if its value
 		// is representable as it.
 		if found == TypeIndex::CONST_INT
@@ -1132,12 +1161,9 @@ impl Semantics {
 				UntypedValue::KnownFloat(_) | UntypedValue::Failed => Ok(()),
 			};
 		}
-		self.diagnostics.push(self.report_mismatch(
-			strings,
-			assumption_context,
-			reference,
-			expected,
-			found,
+		let formatter = self.type_formatter_in(strings, assumption_context);
+		self.diagnostics.push(super::literals::report_mismatch(
+			&formatter, reference, expected, found,
 		));
 		Err(SolverError::Poisoned)
 	}

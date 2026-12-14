@@ -103,6 +103,9 @@ pub(super) struct BodyContext<'a> {
 	/// What the body may assume: its frame's normalized env, or its written
 	/// env for a constant body built before any env is normalized.
 	assumption_env: AssumptionEnvIdx,
+	/// Live inference table while checking a body, so diagnostics can name
+	/// unresolved inference variables (`L` / `_`) instead of `?0`.
+	infer: Option<&'a InferenceTable>,
 }
 
 /// Builds the expressions of one definition into a `Body` from its written
@@ -195,7 +198,13 @@ impl<'a> BodyContext<'a> {
 			body,
 			scope,
 			assumption_env,
+			infer: None,
 		}
+	}
+
+	fn with_infer(mut self, infer: &'a InferenceTable) -> Self {
+		self.infer = Some(infer);
+		self
 	}
 
 	/// What a type means in this body's scope: comparisons and literal coercion
@@ -411,9 +420,12 @@ impl<'a> BodyContext<'a> {
 		actual: TypeIndex,
 		span: TextSpan,
 	) -> Diagnostic<FileId> {
-		self.sema.report_mismatch(
-			self.strings,
-			self.assumption_env,
+		let formatter = self
+			.sema
+			.type_formatter_in(self.strings, self.assumption_env)
+			.with_infer(self.infer);
+		super::literals::report_mismatch(
+			&formatter,
 			SourceSpan::new(self.scope.file_id, span),
 			expected,
 			actual,
@@ -475,6 +487,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			self.scope,
 			self.assumption_env,
 		)
+		.with_infer(&self.infer)
 	}
 
 	/// Checks `expr` as the whole body, against `expected`.
@@ -791,6 +804,28 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		{
 			return self.shared_receiver(expr, to, memory);
 		}
+		if let Type::Singleton { value } = *self.sema.types.resolve(actual)
+			&& !matches!(
+				*self.sema.types.resolve(expected),
+				Type::Singleton { .. } | Type::InferVar(_) | Type::Error
+			)
+			&& !self.sema.types.has_infer_var(expected)
+			&& !matches!(
+				self.sema.concrete_types(self.assumption_env, expected),
+				ConcreteTypes::Open
+			) {
+			let span = self.body.span(expr);
+			let materialized = self.body.push(
+				ExprKind::MaterializeSingleton { expr, value },
+				expected,
+				span,
+			);
+			self.obligations.exprs.push(ExprObligation::Representable {
+				expr: materialized,
+				target: expected,
+			});
+			return materialized;
+		}
 		self.settle(expr, expected);
 		expr
 	}
@@ -812,6 +847,26 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		let mut actual = self.infer.resolve(&mut self.sema.types, orig_actual);
 		if self.sema.types.has_infer_var(orig_actual) {
 			actual = self.sema.types.collapse_error(actual);
+		}
+		if let Type::Singleton {
+			value: expected_val,
+		} = *self.sema.types.resolve(expected)
+			&& !matches!(
+				*self.sema.types.resolve(actual),
+				Type::Singleton { .. }
+					| Type::InferVar(_)
+					| Type::Error
+					| Type::Never
+			) {
+			if let Some(term) = self.expr_singleton_term(expr) {
+				actual =
+					self.sema.types.intern(Type::Singleton { value: term });
+				self.body.set_ty(expr, actual);
+			} else {
+				self.context().report_mismatch(expr, expected);
+				self.infer.bind_to_error(&self.sema.types, expected_val);
+				return;
+			}
 		}
 		if self.sema.types.needs_context(actual) {
 			if self.sema.types.has_infer_var(expected) {
@@ -1138,7 +1193,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 	/// An array literal is an array, data in no memory until its context
 	/// places it (`coerce_static`). Its elements are built with the expected
 	/// element type as their hint; its element type is the first typed
-	/// element's, or the first one's (`[const_int; 3]`), which placing checks
+	/// element's, or the first one's (`[int; 3]`), which placing checks
 	/// each element against.
 	fn build_array(
 		&mut self,
@@ -1168,7 +1223,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 				of
 			});
 		let bits = u64::try_from(values.len()).unwrap();
-		let length = self.sema.types.intern(Type::Value { bits });
+		let length = self.sema.types.intern(Type::value(bits));
 		let ty = self.sema.types.intern(Type::Array { of, length });
 		let elements = self.body.push_args(values);
 		let expr = self.body.push(ExprKind::Array { elements }, ty, span);
@@ -1277,7 +1332,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 	fn repeat_length(&mut self, count: ExprIdx) -> TypeIndex {
 		match self.body.kind(count) {
 			_ if self.body.ty(count) == TypeIndex::ERROR => TypeIndex::ERROR,
-			ExprKind::Int(bits) => self.sema.types.intern(Type::Value { bits }),
+			ExprKind::Int(bits) => self.sema.types.intern(Type::value(bits)),
 			ExprKind::Const {
 				constant,
 				type_args,
@@ -1327,7 +1382,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			Ok(contents) => {
 				let bits = u64::try_from(contents.len()).unwrap();
 				let symbol = self.builder.strings.get_or_intern(contents);
-				let length = self.sema.types.intern(Type::Value { bits });
+				let length = self.sema.types.intern(Type::value(bits));
 				let ty = self.sema.types.intern(Type::Array {
 					of: TypeIndex::U8,
 					length,
@@ -3188,7 +3243,9 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			{
 				return self.place_constant(expr, target);
 			}
-			ExprKind::Const { .. } | ExprKind::AbstractConst { .. } => {
+			ExprKind::Const { .. }
+			| ExprKind::AbstractConst { .. }
+			| ExprKind::ConstParam { .. } => {
 				return self.coerce_constant(expr, target);
 			}
 			ExprKind::String(_)
@@ -3257,6 +3314,47 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		self.obligations
 			.exprs
 			.push(ExprObligation::Representable { expr, target });
+	}
+
+	/// Extracts the compile-time constant term an expression represents when
+	/// coerced into a singleton type `const V`.
+	fn expr_singleton_term(&mut self, expr: ExprIdx) -> Option<TypeIndex> {
+		match self.body.kind(expr) {
+			ExprKind::Int(bits) => {
+				Some(self.sema.types.intern(Type::value(bits)))
+			}
+			ExprKind::PrimitiveUnary {
+				op: ast::UnaryOp::InvertSign,
+				operand,
+			} => match self.body.kind(operand) {
+				ExprKind::Int(bits) => Some(
+					self.sema.types.intern(Type::exact_int(-i128::from(bits))),
+				),
+				_ => None,
+			},
+			ExprKind::Char(ch) => {
+				Some(self.sema.types.intern(Type::CharValue(ch)))
+			}
+			ExprKind::ConstParam { param } => Some(param),
+			ExprKind::Const {
+				constant,
+				type_args,
+			}
+			| ExprKind::AbstractConst {
+				constant,
+				type_args,
+			} => {
+				let args: super::types::ImplArgs = self
+					.sema
+					.generic_args
+					.types(type_args)
+					.iter()
+					.map(|&arg| self.infer.resolve(&mut self.sema.types, arg))
+					.collect();
+				Some(self.sema.types.intern_const_ref(constant, &args))
+			}
+			_ => None,
+		}
 	}
 
 	/// `coerce` against the scalars a literal must be representable as:
@@ -4076,6 +4174,9 @@ mod tests {
 					let formatter = self.sema.type_formatter(&self.strings);
 					format!("(param {})", formatter.display_type(param))
 				}
+				ExprKind::MaterializeSingleton { expr, .. } => {
+					list("materialize", &[expr])
+				}
 				ExprKind::Array { elements } => {
 					list("array", body.args(elements))
 				}
@@ -4619,7 +4720,7 @@ mod tests {
 
 	#[test]
 	fn a_local_of_an_untyped_literal_needs_a_type() {
-		// No value of `const_int` exists at runtime, so it is no
+		// No value of `int` exists at runtime, so it is no
 		// `StackValue`, and a local needs a type to hold the literal as.
 		let case = TestCase::new("func f() { local x = 1; }");
 		case.diagnostics()
@@ -4627,7 +4728,7 @@ mod tests {
 		let diagnostic = &case.sema.diagnostics[0];
 		assert_eq!(
 			diagnostic.message,
-			"the trait bound `const_int: StackValue` is not satisfied"
+			"the trait bound `int: StackValue` is not satisfied"
 		);
 		assert_eq!(
 			diagnostic.labels[0].message,
@@ -4635,10 +4736,8 @@ mod tests {
 		);
 		assert_eq!(
 			diagnostic.notes,
-			[
-				"`const_int` is an untyped constant, with no value at runtime; \
-				 give it a type, such as `i32`"
-			]
+			["`int` is an untyped constant, with no value at runtime; \
+				 give it a type, such as `i32`"]
 		);
 		assert_eq!(case.locals("f"), [("x".into(), "{unknown}".into())]);
 	}
@@ -4666,9 +4765,9 @@ mod tests {
 		assert_eq!(
 			notes,
 			[
-				"`[const_int; 2]` is an array, which Wasm cannot hold on the \
+				"`[int; 2]` is an array, which Wasm cannot hold on the \
 				 stack; hold a pointer to it instead: `M::&[i32; 2]`",
-				"`[(const_float, const_char); 1]` is an array, which Wasm cannot \
+				"`[(float, char); 1]` is an array, which Wasm cannot \
 				 hold on the stack; hold a pointer to it instead: \
 				 `M::&[(f64, Char); 1]`",
 			]
@@ -6745,10 +6844,7 @@ mod tests {
 				"func f<const N: (u8, u8)>() {}",
 				DiagnosticCode::InvalidConstParamType,
 			),
-			(
-				"func f<const N: const_int>() {}",
-				DiagnosticCode::Unsupported,
-			),
+			("func f<const N: float>() {}", DiagnosticCode::Unsupported),
 			("func f<T, const N: T>() {}", DiagnosticCode::Unsupported),
 		] {
 			TestCase::new(source).diagnostics().assert_codes(&[code]);
@@ -6808,14 +6904,14 @@ mod tests {
 				DiagnosticCode::TypeMistmatch,
 			),
 			(
-				"const W: const_int = 300; func f<const N: u8>() {} func g() { f::<N = W>(); }",
+				"const W: int = 300; func f<const N: u8>() {} func g() { f::<N = W>(); }",
 				DiagnosticCode::ConstantOutOfRange,
 			),
 		] {
 			TestCase::new(source).diagnostics().assert_codes(&[code]);
 		}
 		let case = TestCase::new(indoc! {r#"
-				const W: const_int = 200;
+				const W: int = 200;
 				func f<const N: u8>() {}
 				func g() { f::<N = 255>(); f::<N = 'a'>(); f::<N = W>(); }
 				func h<const N: i8>() {}
@@ -6848,14 +6944,14 @@ mod tests {
 	}
 
 	#[test]
-	fn a_constant_value_in_a_bound_is_not_checked_yet() {
-		// Representability (`const LEN: u8`) is a clause; a value (`const LEN =
-		// 4`) is not supported yet.
+	fn a_constant_value_in_a_bound_is_checked() {
 		let case = TestCase::new(indoc! {r#"
 				func g<A: Array::{ const LEN: u8 }, B: Array::{ const LEN == 4 }>() {}
+				func ok() { g::<A = [u8; 2], B = [u8; 4]>(); }
+				func bad() { g::<A = [u8; 2], B = [u8; 3]>(); }
 			"#});
 		case.diagnostics()
-			.assert_codes(&[DiagnosticCode::Unsupported]);
+			.assert_codes(&[DiagnosticCode::ConstComparisonUnsatisfied]);
 	}
 
 	#[test]
@@ -7764,8 +7860,8 @@ mod tests {
 	fn representability_reads_the_same_everywhere() {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
-				const BIG: const_int = 300;
-				const HUGE: const_int = 5000000000;
+				const BIG: int = 300;
+				const HUGE: int = 5000000000;
 				func value() { local x: u8 = 300; }
 				func negated() { local x: u8 = -1; }
 				func constant() { local x: u8 = BIG; }
@@ -7814,7 +7910,7 @@ mod tests {
 	fn a_constant_of_another_type_is_a_type_mismatch() {
 		let case = TestCase::new(indoc! {r#"
 				const W: u32 = 1;
-				const F: const_float = 1.5;
+				const F: float = 1.5;
 				func values() {
 					local a: Bool = 1;
 					local b: u8 = 1.5;
@@ -7845,15 +7941,15 @@ mod tests {
 		let mut labels = labels;
 		labels.sort_unstable();
 		let mut expected = vec![
-			"expected `Bool`, found `const_int`",
-			"expected `u8`, found `const_float`",
-			"expected `u8`, found `const_float`",
+			"expected `Bool`, found `int`",
+			"expected `u8`, found `float`",
+			"expected `u8`, found `float`",
 			"expected `u8`, found `u32`",
-			"expected `u32`, found `[const_int; 1]`",
+			"expected `u32`, found `[int; 1]`",
 			"expected `u32`, found `[u8; 2]`",
-			"expected `Bool`, found `const_int`",
-			"expected `Bool`, found `const_char`",
-			"expected `u8`, found `const_float`",
+			"expected `Bool`, found `int`",
+			"expected `Bool`, found `char`",
+			"expected `u8`, found `float`",
 			"expected `u8`, found `u32`",
 			"expected `u8`, found `[u8; 2]`",
 		];
@@ -8040,7 +8136,7 @@ mod tests {
 				memory wide: u64;
 				const FLAG: Bool = True;
 				const NEG: i32 = -1;
-				const X: const_int = -2;
+				const X: int = -2;
 				const TYPED: u32 = 4;
 				const UNPLACED: [u8; FLAG] = [1];
 				const NEGATIVE: [u8; NEG] = [1];
@@ -11716,7 +11812,7 @@ mod tests {
 		let case = TestCase::new(indoc! {"
 			memory heap32: u32;
 			memory heap64: u64;
-			const BIG: const_int = 1 << 33;
+			const BIG: int = 1 << 33;
 			func ok() -> Layout<heap64> {
 				Layout::<Mem = heap64>::of::<T = [u8; BIG]>()
 			}
@@ -11749,7 +11845,7 @@ mod tests {
 	#[test]
 	fn const_layout_cycle_reports_on_user_const() {
 		let case = TestCase::new(indoc! {"
-			const N: const_int = <[u8; N] as Sized>::SIZE;
+			const N: int = <[u8; N] as Sized>::SIZE;
 		"});
 		let diagnostics = case.diagnostics();
 		diagnostics.assert_codes(&[DiagnosticCode::CyclicConstant]);

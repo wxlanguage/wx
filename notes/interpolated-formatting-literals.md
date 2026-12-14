@@ -9,7 +9,7 @@ A typical use looks like this:
 ```wx
 string::Builder::new(buffer)
     .write_str("Address: ")
-    .write(fmt::Hex(address))
+    .write(address.format_hex())
     .write_char(' ')
     .write(value)
     .len()
@@ -25,7 +25,7 @@ Use the `$` prefix to distinguish interpolated formatting literals from ordinary
 
 ```wx
 $"Hello, {name}!"
-$"Address: {fmt::Hex(address)}"
+$"Address: {address.format_hex()}"
 $"Score: {score}"
 ```
 
@@ -49,7 +49,7 @@ Conceptually, it represents a sequence of literal text segments and formatting e
 For example:
 
 ```wx
-$"Address: {fmt::Hex(address)}, score: {score}"
+$"Address: {address.format_hex()}, score: {score}"
 ```
 
 Is conceptually equivalent to:
@@ -57,7 +57,7 @@ Is conceptually equivalent to:
 ```wx
 w
     .write_str("Address: ")
-    .write(fmt::Hex(address))
+    .write(address.format_hex())
     .write_str(", score: ")
     .write(score)
 ```
@@ -74,7 +74,7 @@ They can be passed to any function accepting `Format`, including `WriteStr::writ
 
 ```wx
 let len = string::Builder::new(buffer)
-    .write($"Address: {fmt::Hex(address)}, score: {score}")
+    .write($"Address: {address.format_hex()}, score: {score}")
     .len();
 ```
 
@@ -98,7 +98,7 @@ Formatting behavior should be represented by ordinary types implementing `Format
 Existing formatter adapters, such as `fmt::Hex`, can be used directly inside interpolation expressions:
 
 ```wx
-$"Address: {fmt::Hex(address)}"
+$"Address: {address.format_hex()}"
 ```
 
 Additional formatting operations, such as padding, alignment, truncation, and escaping, should follow the same model.
@@ -106,7 +106,7 @@ Additional formatting operations, such as padding, alignment, truncation, and es
 For example, padding can be expressed as a composable adapter:
 
 ```wx
-$"Address: {fmt::Hex(address).pad_left(8, '0')}"
+$"Address: {address.format_hex().pad_left(8, '0')}"
 ```
 
 Formatter adapters should generally accept any value implementing `Format`, allowing them to compose independently of the underlying value type.

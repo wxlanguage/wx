@@ -846,7 +846,7 @@ mod tests {
 		// Primitives and literal kinds are bodiless; `Char` is a struct core
 		// writes.
 		assert!(provided(ty("u32")));
-		assert!(provided(ty("const_int")));
+		assert!(provided(ty("int")));
 		assert!(!provided(ty("Char")));
 		// `Slice::len` is a bodiless trait function lowering expands.
 		let len = a.sema.decls.intrinsics.slice_len.unwrap();

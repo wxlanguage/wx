@@ -675,6 +675,13 @@ pub enum ExprKind {
 		lane: u8,
 		vector: ExprId,
 	},
+	/// `vector` with lane `lane` replaced by `value`, in `shape`.
+	ReplaceLane {
+		shape: Shape,
+		lane: u8,
+		vector: ExprId,
+		value: ExprId,
+	},
 	/// A `V128` whose lane `i` is `lanes[i]`, each of `shape`'s lane type.
 	/// One node, since how to build it (a constant, a splat, lanes replaced
 	/// in a base) depends on which lanes are constant, which optimization
@@ -777,6 +784,7 @@ impl ExprKind {
 			| Self::SimdBinary { .. }
 			| Self::Splat { .. }
 			| Self::ExtractLane { .. }
+			| Self::ReplaceLane { .. }
 			| Self::VectorNew { .. } => {}
 		}
 	}
@@ -819,7 +827,12 @@ impl ExprKind {
 			| Self::MemoryGrow { delta: value, .. } => f(BodyId::Expr(value)),
 			Self::Binary { lhs, rhs, .. }
 			| Self::Compare { lhs, rhs, .. }
-			| Self::SimdBinary { lhs, rhs, .. } => {
+			| Self::SimdBinary { lhs, rhs, .. }
+			| Self::ReplaceLane {
+				vector: lhs,
+				value: rhs,
+				..
+			} => {
 				f(BodyId::Expr(lhs));
 				f(BodyId::Expr(rhs));
 			}
@@ -949,7 +962,7 @@ impl ExprKind {
 			| Self::SimdBinary { .. }
 			| Self::Splat { .. } => 3,
 			// And the lane.
-			Self::ExtractLane { .. } => 4,
+			Self::ExtractLane { .. } | Self::ReplaceLane { .. } => 4,
 			// At worst a splat and a `replace_lane` per other lane; at best
 			// a 16-byte constant.
 			Self::VectorNew { shape, .. } => 4 * u32::from(shape.lanes()),
@@ -1063,77 +1076,6 @@ impl Body {
 	pub fn cost(&self) -> u32 {
 		self.kinds.iter().map(ExprKind::cost).sum()
 	}
-
-	/// Append `other`'s nodes, lists and cases after this body's own, with
-	/// every index they hold shifted to stay `other`'s: node, list and case
-	/// indices past this body's, locals by `locals` and labels by `labels`.
-	/// `rewrite` then sees each appended node. Returns how far node ids
-	/// moved: `other`'s node `id` is `shift_expr(id, offset)` here.
-	///
-	/// The appended nodes are a second tree, reached from nothing until the
-	/// caller links its root in.
-	pub fn append(
-		&mut self,
-		other: &Body,
-		locals: u32,
-		labels: u32,
-		mut rewrite: impl FnMut(&mut ExprKind),
-	) -> u32 {
-		let exprs = u32::try_from(self.kinds.len()).unwrap();
-		let lists = u32::try_from(self.lists.len()).unwrap();
-		let cases = u32::try_from(self.cases.len()).unwrap();
-		let targets = u32::try_from(self.targets.len()).unwrap();
-		self.targets.extend(other.targets.iter().map(|target| {
-			target.map(|local| LocalIndex::new(u32::from(local) + locals))
-		}));
-		self.lists
-			.extend(other.lists.iter().map(|&id| shift_expr(id, exprs)));
-		self.cases.extend(other.cases.iter().map(|case| Case {
-			value: case.value,
-			body: shift_expr(case.body, exprs),
-		}));
-		self.types.extend_from_slice(&other.types);
-		self.kinds.extend(other.kinds.iter().map(|&kind| {
-			let mut kind = kind;
-			kind.body_ids_mut(|id| match id {
-				BodyId::Expr(expr) => *expr = shift_expr(*expr, exprs),
-				BodyId::List(list) => {
-					if list.len != 0 {
-						list.start += lists;
-					}
-				}
-				BodyId::Cases(list) => {
-					if list.len != 0 {
-						list.start += cases;
-					}
-				}
-				BodyId::Targets(list) => list.start += targets,
-				BodyId::Local(local) => {
-					*local = LocalIndex::new(u32::from(*local) + locals)
-				}
-				BodyId::Label(label) => {
-					*label = LabelId::new(u32::from(*label) + labels)
-				}
-			});
-			rewrite(&mut kind);
-			kind
-		}));
-		exprs
-	}
-
-	/// Rewrite a node in place, keeping its type.
-	pub fn set_kind(&mut self, expr: ExprId, kind: ExprKind) {
-		self.kinds[usize::from(expr)] = kind;
-	}
-
-	pub fn set_ty(&mut self, expr: ExprId, ty: ValueType) {
-		self.types[usize::from(expr)] = ty;
-	}
-}
-
-/// `expr` moved `offset` nodes along, as [`Body::append`] moves them.
-pub fn shift_expr(expr: ExprId, offset: u32) -> ExprId {
-	ExprId::new(u32::from(expr) + offset)
 }
 
 /// Why a function's body breaks the arena's invariants.

@@ -14,7 +14,7 @@ use crate::tir::clauses::AssumptionEnvIdx;
 use crate::tir::decls::ConstIdx;
 use crate::tir::eval::{
 	ConstScalar, EvaluatedConst, ResolvedConstant, Unevaluable, Val,
-	const_param_scalar,
+	const_param_value_scalar,
 };
 use crate::tir::types::{GenericArgs, Type, TypeIndex};
 use crate::vfs::FileId;
@@ -56,7 +56,8 @@ impl Lowerer<'_> {
 			}
 			Ok(ResolvedConstant::Length(length)) => {
 				let length = self.normalize_type(length, file_id, span)?;
-				let Type::Value { bits } = *self.sema.types.resolve(length)
+				let Type::IntValue { bits, .. } =
+					*self.sema.types.resolve(length)
 				else {
 					unreachable!("a concrete array's length is a value")
 				};
@@ -152,10 +153,10 @@ impl Lowerer<'_> {
 		let declared = self.expr_ty(body, state, expr);
 		let arg = self.substitute(param, state.frame, &state.args);
 		let arg = self.normalize_type(arg, state.file_id, span)?;
-		let Type::Value { bits } = *self.sema.types.resolve(arg) else {
-			unreachable!("an instance's constant argument is a value")
-		};
-		let scalar = const_param_scalar(bits, declared);
+		let arg_ty = *self.sema.types.resolve(arg);
+		let param_ty = self.sema.types.const_param_type(param);
+		let scalar = const_param_value_scalar(arg_ty, param_ty, declared)
+			.expect("an instance's constant argument is a value");
 		self.materialize_constant(state, state.file_id, span, ty, &[scalar])
 	}
 

@@ -1,0 +1,46 @@
+// 01 · A memory is a declaration, and a pointer says which memory it points into.
+//
+// WebAssembly can have several linear memories. Here the host owns `io`, and
+// this module has a private memory `vault` that is not exported. Both are
+// plain byte memories, yet `host::io::&[u8]` and `vault::&[u8]` are different
+// types, so one can never be passed where the other is expected.
+import "host" as host {
+    memory io: u32;
+}
+
+memory vault: u32;
+
+// The key is a constant. Used as `vault::&[u8]`, its bytes live in `vault`.
+const KEY: vault::&[u8] = [0x13, 0x37, 0xC0, 0xDE];
+
+// Reads the host's bytes and the private key; each parameter names its memory.
+func checksum(data: host::io::&[u8]) -> u32 {
+    loop (sum: u32 = 0, i: u32 = 0) {
+        if (i == data.len()) { break sum };
+        (sum + data[i].extend_u32(), i + 1)
+    }
+}
+
+// Encrypts the host's buffer in place with the private key.
+func scramble(data: host::io::*[u8]) {
+    local key = KEY;
+    loop (i: u32 = 0) {
+        if (i == data.len()) { break };
+        data[i] = data[i] ^ key[i % key.len()];
+        continue i + 1;
+    }
+}
+
+// The host gets `checksum` and `scramble`. There is no export that returns the
+// key and no handle to `vault`.
+export {
+    checksum,
+    scramble,
+}
+
+// ── TOGGLE: wrong memory (uncomment the lines below to see the error) ──
+// // The key lives in `vault`, but `checksum`
+// // reads the host's `io` memory. A pointer into one cannot stand in for the other.
+// func leak() -> u32 {
+//     checksum(KEY)
+// }

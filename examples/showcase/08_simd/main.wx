@@ -1,0 +1,32 @@
+// 08 · SIMD: a vector is a value you can write down.
+//
+// `f32x4` is a type from the core library, like `u32`. It holds four lanes in
+// one Wasm `v128`, and the usual operators work on all four at once.
+func demo() -> f32 {
+    local a = f32x4::new(1.0, 2.0, 3.0, 4.0);
+    local b = f32x4::new(10.0, 20.0, 30.0, 40.0);
+    local sum = a + b; // (11, 22, 33, 44)
+
+    local ten = f32x4::splat(10.0); // (10, 10, 10, 10)
+    local (v1, _, _, v4) = (sum * ten).extract_lanes();
+    v1 * v4
+}
+
+// Integer lanes work the same way.
+func ints() -> (i32, i32, i32, i32) {
+    local a = i32x4::new(1, 2, 3, 4);
+    local b = i32x4::new(5, 6, 7, 8);
+    (a * b - i32x4::splat(1)).extract_lanes() // (4, 11, 20, 31)
+}
+
+export {
+    demo,
+    ints,
+}
+
+// ── TOGGLE: mixed lanes (uncomment the lines below to see the error) ──
+// // Lane types are part of the vector type: four floats cannot be added to
+// // four integers.
+// func bad() -> f32x4 {
+//     f32x4::splat(1.0) + i32x4::splat(1)
+// }

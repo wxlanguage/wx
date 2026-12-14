@@ -340,14 +340,14 @@ pub enum Type {
 	InferVar(InferVarIdx),
 	Never,
 	/// An integer literal or untyped constant, before a use gives it a
-	/// concrete type. Written `const_int` in constant annotations.
+	/// concrete type. Written `int` in constant annotations.
 	ConstInt,
 	/// A float literal or untyped floating constant before a use gives it a
-	/// concrete type. Written `const_float` in constant annotations.
+	/// concrete type. Written `float` in constant annotations.
 	ConstFloat,
 	/// A character literal or untyped constant before a use gives it a
 	/// concrete type: `Char`, or an integer type that can represent its
-	/// code point (`coerce`). Written `const_char` in constant annotations.
+	/// code point (`coerce`). Written `char` in constant annotations.
 	ConstChar,
 	U8,
 	I8,
@@ -458,13 +458,18 @@ pub enum Type {
 		name: SymbolU32,
 		kind: ParamKind,
 	},
-	/// A constant in a type, such as an array's length. It holds the bits
-	/// alone: its type is the one where it appears (an array's length is its
-	/// memory's `Size`), so the same number is the same type in every place,
-	/// as rustc's `ty::Const` has no type of its own.
-	Value {
+	/// A constant in a type, such as an array's length or a constant argument.
+	/// For typed parameters and array lengths, `negative` is `false` and `bits`
+	/// holds the scalar's bits. For untyped `int` values, `negative`
+	/// records the sign and `bits` holds the magnitude (`-i128::from(bits)`
+	/// when `negative`, `i128::from(bits)` otherwise).
+	IntValue {
 		bits: u64,
+		negative: bool,
 	},
+	/// A character constant in a type, such as `const 'a'` or a `Char` /
+	/// `char` constant argument or comparison bound.
+	CharValue(char),
 	/// A constant named in a type (`[u8; SIZE]`), with its flat type
 	/// arguments as a `Function`'s: an impl's, then its own, or `[Self]`
 	/// for a trait's declaration. Like a projection, it is replaced by what
@@ -483,6 +488,69 @@ pub enum Type {
 		alias: AliasIdx,
 		args: TypeList,
 	},
+	/// The zero-sized singleton type `const V`, inhabited only by the
+	/// compile-time constant `value` (`Type::IntValue`, `Type::GenericParam`,
+	/// `Type::ConstRef`, or `Type::InferVar`).
+	Singleton {
+		value: TypeIndex,
+	},
+}
+
+impl Type {
+	/// A non-negative or typed constant value's bits.
+	pub(super) const fn value(bits: u64) -> Self {
+		Self::IntValue {
+			bits,
+			negative: false,
+		}
+	}
+
+	/// An exact signed integer (`int`) value.
+	pub(super) fn exact_int(value: i128) -> Self {
+		if value < 0 {
+			Self::IntValue {
+				bits: u64::try_from(value.unsigned_abs())
+					.expect("negative int magnitude fits u64"),
+				negative: true,
+			}
+		} else {
+			Self::IntValue {
+				bits: u64::try_from(value).expect("non-negative int fits u64"),
+				negative: false,
+			}
+		}
+	}
+
+	/// Decodes a `Type::IntValue` as an exact `i128`, or `None` for other types.
+	pub(super) const fn as_exact_int(&self) -> Option<i128> {
+		match *self {
+			Self::IntValue { bits, negative } => {
+				Some(Self::exact_int_value(bits, negative))
+			}
+			_ => None,
+		}
+	}
+
+	/// Decodes a `Type::IntValue` or `Type::CharValue` into its ordered integer
+	/// value for `ConstGraph` comparisons.
+	pub(super) const fn as_ordered_const(&self) -> Option<i128> {
+		match *self {
+			Self::IntValue { bits, negative } => {
+				Some(Self::exact_int_value(bits, negative))
+			}
+			Self::CharValue(ch) => Some(ch as u32 as i128),
+			_ => None,
+		}
+	}
+
+	/// Decodes `(bits, negative)` from `Type::IntValue` into an exact `i128`.
+	pub(super) const fn exact_int_value(bits: u64, negative: bool) -> i128 {
+		if negative {
+			-(bits as i128)
+		} else {
+			bits as i128
+		}
+	}
 }
 
 /// What holds of a type or anything inside it, computed once when the type
@@ -852,6 +920,9 @@ impl TypeInterner {
 				self.match_pattern(*xl, *yl, frames, frame, args)
 			}
 			(Type::Slice { of: x }, Type::Slice { of: y }) => {
+				self.match_pattern(*x, *y, frames, frame, args)
+			}
+			(Type::Singleton { value: x }, Type::Singleton { value: y }) => {
 				self.match_pattern(*x, *y, frames, frame, args)
 			}
 			(
@@ -1270,6 +1341,9 @@ impl TypeInterner {
 			Type::Slice { of } => {
 				TypeFlags::HAS_UNPLACED.union(self.flags[usize::from(of)])
 			}
+			Type::Singleton { value } => {
+				self.flags[usize::from(value)].without(TypeFlags::HAS_UNPLACED)
+			}
 			Type::Array { of, length } => TypeFlags::HAS_UNPLACED
 				.union(self.flags[usize::from(of)])
 				.union(self.flags[usize::from(length)]),
@@ -1299,7 +1373,8 @@ impl TypeInterner {
 			| Type::Funcref
 			| Type::V128
 			| Type::Vector { .. }
-			| Type::Value { .. } => TypeFlags::default(),
+			| Type::IntValue { .. }
+			| Type::CharValue(_) => TypeFlags::default(),
 		}
 	}
 
@@ -1549,6 +1624,12 @@ impl TypeInterner {
 				self.learn_parts(frames, frame, slots, of, other_of);
 			}
 			(
+				Type::Singleton { value },
+				Type::Singleton { value: other_value },
+			) => {
+				self.learn_parts(frames, frame, slots, value, other_value);
+			}
+			(
 				Type::Array { of, length },
 				Type::Array {
 					of: other_of,
@@ -1679,6 +1760,7 @@ impl TypeInterner {
 				self.references_param(a, pred) || self.references_param(b, pred)
 			}
 			Type::Slice { of } => self.references_param(of, pred),
+			Type::Singleton { value } => self.references_param(value, pred),
 			_ => false,
 		}
 	}
@@ -1798,6 +1880,14 @@ impl TypeInterner {
 					self.intern(Type::Slice { of: next_of })
 				}
 			}
+			Type::Singleton { value } => {
+				let next_value = self.substitute(value, substitution);
+				if next_value == value {
+					ty
+				} else {
+					self.intern(Type::Singleton { value: next_value })
+				}
+			}
 			Type::Alias { alias, args } => {
 				match self.substitute_list(args, substitution) {
 					Some(args) => self.intern_alias(alias, &args),
@@ -1823,7 +1913,8 @@ impl TypeInterner {
 			| Type::Funcref
 			| Type::V128
 			| Type::Vector { .. }
-			| Type::Value { .. } => ty,
+			| Type::IntValue { .. }
+			| Type::CharValue(_) => ty,
 		}
 	}
 
@@ -2137,7 +2228,7 @@ pub struct GenericParamDecl {
 /// it: a type parameter's bounds, and a constant's refinements, are clauses
 /// in its frame's assumption env. A constant parameter keeps a `GenericParam`
 /// slot like a type's, and its argument is a constant in a type
-/// (`Type::Value`, `Type::ConstRef`, or another constant parameter), as an
+/// (`Type::IntValue`, `Type::ConstRef`, or another constant parameter), as an
 /// array's length is.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
@@ -2547,7 +2638,7 @@ mod tests {
 	#[test]
 	fn a_type_has_unplaced_data_only_through_tuples() {
 		let mut types = TypeInterner::for_tests();
-		let length = types.intern(Type::Value { bits: 5 });
+		let length = types.intern(Type::value(5));
 		let array = types.intern(Type::Array {
 			of: TypeIndex::U8,
 			length,
@@ -2684,7 +2775,7 @@ mod tests {
 			memory,
 			ownership: Ownership::Shared,
 		});
-		let seven = types.intern(Type::Value { bits: 7 });
+		let seven = types.intern(Type::value(7));
 		let array = types.intern(Type::Array {
 			of: pointer,
 			length: seven,

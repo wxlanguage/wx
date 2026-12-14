@@ -172,6 +172,14 @@ impl<'a> Printer<'a> {
 							],
 						)
 					}
+					WherePredicate::Compare { lhs, op, rhs } => Sexp::head(
+						"const",
+						[
+							Sexp::atom(self.constant(lhs)),
+							Sexp::atom(op.as_str()),
+							Sexp::atom(self.constant(rhs)),
+						],
+					),
 				}
 			}),
 		))
@@ -1060,6 +1068,9 @@ impl<'a> Printer<'a> {
 			TypeExpression::Error => "<error>".to_string(),
 			TypeExpression::Infer => "_".to_string(),
 			TypeExpression::Never => "!".to_string(),
+			TypeExpression::Const(value) => {
+				format!("const {}", self.constant(value))
+			}
 			TypeExpression::Ident(name) => self.name(name).to_string(),
 			TypeExpression::Path(segments) => self.type_path(segments),
 			TypeExpression::Tuple { elements } => {
@@ -1202,12 +1213,12 @@ impl<'a> Printer<'a> {
 			GenericBindingKind::ConstType(ty) => {
 				format!("const {name}: {}", self.ty(ty))
 			}
-			GenericBindingKind::ConstEquals(value) => {
-				format!("const {name} == {}", self.constant(value))
+			GenericBindingKind::ConstCompare(op, value) => {
+				format!("const {name} {op} {}", self.constant(value))
 			}
-			GenericBindingKind::ConstTypeEquals(ty, value) => {
+			GenericBindingKind::ConstTypeCompare(ty, op, value) => {
 				format!(
-					"const {name}: {} == {}",
+					"const {name}: {} {op} {}",
 					self.ty(ty),
 					self.constant(value)
 				)

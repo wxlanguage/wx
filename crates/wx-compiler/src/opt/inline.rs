@@ -1,14 +1,12 @@
-//! Inlining over the arena MIR. Design: `notes/mir-inlining.md`.
+//! Graph-level inlining schedule and policy.
 //!
 //! Build the call graph and per-function columns, order callees first through
-//! strongly connected components, then splice accepted calls. MIR item IDs stay
-//! stable; the optimizer's reachability worklist decides output retention later.
-//! All temporary columns expire at the end of this pass.
+//! strongly connected components, then build and optimize each function's
+//! graph with on-the-fly inlining (`opt::build_with_inlining`). MIR item IDs
+//! stay stable; the optimizer's reachability worklist decides output retention
+//! later. All temporary columns expire at the end of this pass.
 
-use crate::mir::body::{self, ExprId, ExprKind, LabelId, shift_expr};
-use crate::mir::{
-	self, Code, FunctionFlags, FunctionId, Item, LocalIndex, MIR, ValueType,
-};
+use crate::mir::{FunctionFlags, FunctionId, Item, MIR};
 
 /// Which calls the pass inlines beyond those it must.
 #[derive(Clone, Copy)]
@@ -38,76 +36,30 @@ impl Policy {
 /// What calling a function costs at a call site: `call` and its index.
 const CALL_COST: u32 = 2;
 
-/// Inline what `policy` accepts, preserving every item and its MIR ID.
-pub fn run(mir: &mut MIR, policy: Policy) {
-	let graph = CallGraph::build(mir);
-	let order = Components::of(&graph);
-	let mut columns = Columns::build(mir, &graph);
-
-	for &caller in &order.order {
-		if mir.functions[usize::from(caller)].code().is_none() {
-			continue;
-		}
-		inline_caller(mir, &order, &columns, policy, caller);
-		columns.cost[usize::from(caller)] = mir.code(caller).body.cost();
-	}
-}
-
-/// Inline what `policy` accepts in bottom-up SCC order, optimizing each
-/// defined function right after its callees are spliced and before its cost is
-/// measured for its own callers.
+/// Inline what `policy` accepts in bottom-up SCC order, building and
+/// optimizing each defined function's graph directly (with on-the-fly
+/// inlining and constant-argument specialization) before measuring its cost
+/// for its own callers.
 pub fn run_and_optimize(mir: &mut MIR, policy: Policy) {
 	let graph = CallGraph::build(mir);
 	let order = Components::of(&graph);
 	let mut columns = Columns::build(mir, &graph);
+	let mut write_sets = super::WriteSetCache::new(mir.functions.len());
 
 	for &caller in &order.order {
 		if mir.functions[usize::from(caller)].code().is_none() {
 			continue;
 		}
-		inline_caller(mir, &order, &columns, policy, caller);
-		super::optimize_function(mir, caller);
+		let graph = super::build_with_inlining(
+			mir,
+			caller,
+			&order,
+			&columns,
+			policy,
+			&mut write_sets,
+		);
+		super::function::replace_from_graph(mir, caller, &graph);
 		columns.cost[usize::from(caller)] = mir.code(caller).body.cost();
-	}
-}
-
-fn inline_caller(
-	mir: &mut MIR,
-	order: &Components,
-	columns: &Columns,
-	policy: Policy,
-	caller: FunctionId,
-) {
-	// Only the caller's own nodes: what a splice appends is a callee already
-	// processed, so every call left in it is one the policy refused, and the
-	// decision depends on the callee alone.
-	let end = mir.code(caller).body.len() as u32;
-	for id in 0..end {
-		let call = ExprId::new(id);
-		let code = mir.code(caller);
-		let ExprKind::Call {
-			function: callee, ..
-		} = code.body.kind(call)
-		else {
-			continue;
-		};
-		if !columns.should_inline(mir, order, policy, caller, callee) {
-			continue;
-		}
-		let (caller_code, callee_code) =
-			caller_and_callee(&mut mir.functions, caller, callee);
-		splice(caller_code, call, callee_code, &mir.signatures);
-	}
-	let code = mir.code(caller);
-	if cfg!(debug_assertions)
-		&& let Err(error) = body::verify(
-			&code.body,
-			code.root,
-			&code.locals,
-			code.label_count,
-			&mir.signatures,
-		) {
-		panic!("inlining broke the MIR arena's invariants: {error:?}");
 	}
 }
 
@@ -142,8 +94,21 @@ impl CallGraph {
 	}
 }
 
+/// How `opt::build` should handle a call to `callee` from `caller`.
+#[derive(Clone, Copy)]
+pub(super) enum InlineDecision {
+	/// Inline unconditionally (`#[inline]`, small cost, or single-caller private).
+	Always,
+	/// Too big as-is, but `policy.automatic` is enabled and not recursive:
+	/// try inlining if a call-site argument is constant, rolling back if the
+	/// folded graph exceeds `budget`.
+	Speculate { budget: u32 },
+	/// Do not inline.
+	Never,
+}
+
 /// What the policy reads about each function, indexed by `FunctionId`.
-struct Columns {
+pub(super) struct Columns {
 	/// The weighted size of the function's code: as lowered until the
 	/// function is processed, after its own inlining from then on.
 	cost: Vec<u32>,
@@ -174,26 +139,29 @@ impl Columns {
 		}
 	}
 
-	fn should_inline(
+	pub(super) fn decide(
 		&self,
 		mir: &MIR,
 		order: &Components,
 		policy: Policy,
 		caller: FunctionId,
 		callee: FunctionId,
-	) -> bool {
+	) -> InlineDecision {
 		let index = usize::from(callee);
 		if mir.function(callee).code().is_none() {
-			return false;
+			return InlineDecision::Never;
 		}
 		let component = order.component[index];
 		if component == order.component[usize::from(caller)]
 			&& order.recursive[component as usize]
 		{
-			return false;
+			return InlineDecision::Never;
 		}
 		if mir.flags(callee).contains(FunctionFlags::INLINE) {
-			return true;
+			return InlineDecision::Always;
+		}
+		if !policy.automatic {
+			return InlineDecision::Never;
 		}
 		let sig = mir.function(callee).signature;
 		let arity = (mir.signatures.params(sig).len()
@@ -202,9 +170,14 @@ impl Columns {
 		// across the boundary, matching the `LocalGet`/`SetLocals` cost (2 per
 		// scalar) that small multi-value wrappers pay in their own bodies.
 		let call_cost = CALL_COST + 2 * arity;
-		policy.automatic
-			&& (self.cost[index] <= call_cost + policy.slack
-				|| (self.call_sites[index] == 1 && !self.rooted[index]))
+		let budget = call_cost + policy.slack;
+		if self.cost[index] <= budget
+			|| (self.call_sites[index] == 1 && !self.rooted[index])
+		{
+			InlineDecision::Always
+		} else {
+			InlineDecision::Speculate { budget }
+		}
 	}
 }
 
@@ -223,7 +196,7 @@ fn roots(mir: &MIR) -> Vec<bool> {
 }
 
 /// The call graph's strongly connected components, by Tarjan's algorithm.
-struct Components {
+pub(super) struct Components {
 	/// Every function, callees first: a component comes after every
 	/// component it calls into. Depends only on the program.
 	order: Vec<FunctionId>,
@@ -325,102 +298,10 @@ impl Walk {
 	}
 }
 
-/// The caller's code mutably and the callee's shared; they are different
-/// functions, since a function calling itself is recursive.
-fn caller_and_callee(
-	functions: &mut [mir::Function],
-	caller: FunctionId,
-	callee: FunctionId,
-) -> (&mut Code, &Code) {
-	let (caller, callee) = (usize::from(caller), usize::from(callee));
-	debug_assert_ne!(caller, callee, "a recursive call is never inlined");
-	let (caller, callee) = if caller < callee {
-		let (left, right) = functions.split_at_mut(callee);
-		(&mut left[caller], &right[0])
-	} else {
-		let (left, right) = functions.split_at_mut(caller);
-		(&mut right[0], &left[callee])
-	};
-	(
-		caller.code_mut().expect("a caller has code"),
-		callee.code().expect("only a defined function is inlined"),
-	)
-}
-
-/// Replace the call node `call` in `caller` with `callee`'s body.
-///
-/// The callee's locals and labels are appended to the caller's, its nodes
-/// after the caller's with every index shifted, and each `Return` becomes a
-/// `Break` to a fresh wrapper label. The call node becomes the wrapper
-/// `Block`, keeping its type (the callee's result): first each argument
-/// stored in the parameter locals it fills, one per scalar (a `LocalSet`,
-/// a `SetLocals`, or the zero-sized argument alone), then the callee's root.
-fn splice(
-	caller: &mut Code,
-	call: ExprId,
-	callee: &Code,
-	signatures: &mir::Signatures,
-) {
-	let ExprKind::Call { args, .. } = caller.body.kind(call) else {
-		unreachable!("only a call is spliced")
-	};
-	let locals = caller.locals.len() as u32;
-	let labels = caller.label_count;
-	let wrapper = LabelId::new(labels + callee.label_count);
-	caller.locals.extend_from_slice(&callee.locals);
-	caller.label_count += callee.label_count + 1;
-	let offset = caller.body.append(&callee.body, locals, labels, |kind| {
-		if let ExprKind::Return { value } = *kind {
-			*kind = ExprKind::Break {
-				label: wrapper,
-				value,
-			};
-		}
-	});
-	let args = caller.body.list(args).to_vec();
-	let mut statements = Vec::with_capacity(args.len() + 1);
-	// Parameters are the callee's first locals, one per scalar of each
-	// argument in turn.
-	let mut param = locals;
-	for value in args {
-		let count = signatures.scalars(&caller.body.ty(value)).len() as u32;
-		let statement = match count {
-			0 => value,
-			1 => caller.body.push(
-				ExprKind::LocalSet {
-					local: LocalIndex::new(param),
-					value,
-				},
-				ValueType::Unit,
-			),
-			_ => {
-				let targets = caller.body.push_targets(
-					(param..param + count)
-						.map(|local| Some(LocalIndex::new(local))),
-				);
-				caller.body.push(
-					ExprKind::SetLocals { targets, value },
-					ValueType::Unit,
-				)
-			}
-		};
-		statements.push(statement);
-		param += count;
-	}
-	statements.push(shift_expr(callee.root, offset));
-	let statements = caller.body.push_list(statements);
-	caller.body.set_kind(
-		call,
-		ExprKind::Block {
-			label: wrapper,
-			statements,
-		},
-	);
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::mir::body::ExprKind;
 	use crate::symbols::{Keyword, StringInterner};
 	use crate::testing::DiagnosticView;
 	use crate::vfs;
@@ -470,7 +351,7 @@ mod tests {
 		let imports: Vec<_> = mir.imports.iter().map(|i| i.item).collect();
 		let exports: Vec<_> = mir.exports.iter().map(|e| e.item).collect();
 		let start = mir.start_function;
-		run(&mut mir, policy);
+		run_and_optimize(&mut mir, policy);
 		assert_eq!(mir.functions.len(), function_count);
 		assert!(mir.function_flags == flags);
 		assert_eq!(
@@ -569,7 +450,7 @@ mod tests {
 			func large(x: i32) -> i32 {
 				(x * 3 + 7) * (x - 2) + (x * x - 5) * (x + 9) + (x - 1) * (x - 4)
 			}
-			func run(a: i32) -> i32 { small(a) + small(a + 1) + large(a) + large(2) }
+			func run(a: i32) -> i32 { small(a) + small(a + 1) + large(a) + large(a + 2) }
 			export { run as "run" }
 		"#;
 		let (strings, mir) = inlined(source, Policy::DEFAULT);
@@ -585,7 +466,7 @@ mod tests {
 		};
 		assert_eq!(
 			call::<i32, i32>(&strings, &mir, "run", 5),
-			6 + 7 + large(5) + large(2)
+			6 + 7 + large(5) + large(7)
 		);
 	}
 
@@ -655,10 +536,13 @@ mod tests {
 		"#;
 		let (strings, mir) = inlined(source, Policy::ATTRIBUTE_ONLY);
 		assert_eq!(mir.functions.len(), 2);
-		assert!(
-			!(mir.code(FunctionId::new(0)).body.kinds().iter())
-				.any(|kind| matches!(kind, ExprKind::Return { .. })),
-			"a callee's `return` leaves its wrapper, not the caller"
+		let run = exported(&strings, &mir, "run");
+		assert_eq!(
+			(mir.code(run).body.kinds().iter())
+				.filter(|kind| matches!(kind, ExprKind::Return { .. }))
+				.count(),
+			1,
+			"only the caller's own return remains; each callee `return` left its wrapper"
 		);
 		assert_eq!(call::<i32, i32>(&strings, &mir, "run", 5), 5);
 		assert_eq!(call::<i32, i32>(&strings, &mir, "run", 20), 30);
@@ -761,25 +645,15 @@ mod tests {
 			#[inline] func c(x: i32) -> i32 { x * 3 }
 			export { a as "a", b as "b", c as "c" }
 		"#;
-		let mut strings = Keyword::create_interner();
-		let graph = source_graph(source, &mut strings);
-		let lowered = crate::tir::lower(
-			&mut crate::tir::check(&graph, &mut strings),
-			&strings,
-		)
-		.expect("the source lowers");
 		let (strings, mir) = inlined(source, Policy::ATTRIBUTE_ONLY);
 		assert_eq!(call_count(&mir), 0);
 		let len = |mir: &MIR, name| {
 			mir.code(exported(&strings, mir, name)).body.len()
 		};
-		// A splice appends the callee's nodes and one `LocalSet` per
-		// argument, and reuses the call node as the wrapper.
-		let c = len(&mir, "c");
-		assert_eq!(c, len(&lowered, "c"));
-		let b = len(&mir, "b");
-		assert_eq!(b, len(&lowered, "b") + 2 * (c + 1));
-		assert_eq!(len(&mir, "a"), len(&lowered, "a") + 2 * (b + 1));
+		// Each level absorbs its callee's already-inlined body, so sizes grow
+		// strictly up the chain.
+		assert!(len(&mir, "b") > len(&mir, "c"));
+		assert!(len(&mir, "a") > len(&mir, "b"));
 		let c = |x: i32| x * 3;
 		let b = |x: i32| c(x) * c(x + 2);
 		assert_eq!(call::<i32, i32>(&strings, &mir, "a", 2), b(2) * b(3));
@@ -804,5 +678,116 @@ mod tests {
 		let b = |x: i32| c(x) * c(x + 2);
 		let a = |x: i32| b(x) * b(x + 1);
 		assert_eq!(call::<i32, i32>(&strings, &mir, "run", 1), a(1) + a(6));
+	}
+
+	fn function_call_count(mir: &MIR, id: FunctionId) -> usize {
+		mir.code(id).callees().count()
+	}
+
+	#[test]
+	fn constant_argument_specializes_only_the_collapsing_call_site() {
+		let source = r#"
+			func dispatch(x: i32, kind: i32) -> i32 {
+				if (kind == 0) {
+					return x + 1;
+				}
+				if (kind == 1) {
+					return (x * 3 + 7) ^ (x * 5 + 11) ^ (x * 13 + 17);
+				}
+				if (kind == 2) {
+					return (x * 19 + 23) ^ (x * 29 + 31) ^ (x * 37 + 41);
+				}
+				(x * 43 + 47) ^ (x * 53 + 59) ^ (x * 61 + 67)
+			}
+			func fast(x: i32) -> i32 { dispatch(x, 0) }
+			func dynamic(x: i32, kind: i32) -> i32 { dispatch(x, kind) }
+			export { fast as "fast", dynamic as "dynamic" }
+		"#;
+		let (strings, mir) = inlined(source, Policy::DEFAULT);
+		let fast = exported(&strings, &mir, "fast");
+		let dynamic = exported(&strings, &mir, "dynamic");
+		// Constant `0` collapses `dispatch` to `x + 1` and inlines.
+		assert_eq!(function_call_count(&mir, fast), 0);
+		// Dynamic `kind` does not collapse `dispatch` and stays a call.
+		assert_eq!(function_call_count(&mir, dynamic), 1);
+		assert_eq!(call::<i32, i32>(&strings, &mir, "fast", 10), 11);
+		assert_eq!(
+			call::<(i32, i32), i32>(&strings, &mir, "dynamic", (10, 0)),
+			11
+		);
+		assert_eq!(
+			call::<(i32, i32), i32>(&strings, &mir, "dynamic", (2, 1)),
+			(2 * 3 + 7) ^ (2 * 5 + 11) ^ (2 * 13 + 17),
+		);
+	}
+
+	#[test]
+	fn non_collapsing_constant_argument_rolls_back_and_stays_a_call() {
+		let source = r#"
+			func heavy(x: i32, c: i32) -> i32 {
+				local a = (x + c) * (x ^ c) + (x - c);
+				local b = (a * 3 + c) ^ (a * 5 + x) ^ (a * 7 + c);
+				local d = (b * 11 + x) ^ (b * 13 + c) ^ (b * 17 + x);
+				(d * 19 + c) ^ (d * 23 + x) ^ (d * 29 + c)
+			}
+			func first(x: i32) -> i32 { heavy(x, 7) }
+			func second(x: i32) -> i32 { heavy(x, 9) }
+			export { first as "first", second as "second" }
+		"#;
+		let (strings, mir) = inlined(source, Policy::DEFAULT);
+		let first = exported(&strings, &mir, "first");
+		let second = exported(&strings, &mir, "second");
+		// Neither call site collapses within budget, so both roll back cleanly.
+		assert_eq!(function_call_count(&mir, first), 1);
+		assert_eq!(function_call_count(&mir, second), 1);
+		let heavy = |x: i32, c: i32| {
+			let a = x
+				.wrapping_add(c)
+				.wrapping_mul(x ^ c)
+				.wrapping_add(x.wrapping_sub(c));
+			let b = a.wrapping_mul(3).wrapping_add(c)
+				^ a.wrapping_mul(5).wrapping_add(x)
+				^ a.wrapping_mul(7).wrapping_add(c);
+			let d = b.wrapping_mul(11).wrapping_add(x)
+				^ b.wrapping_mul(13).wrapping_add(c)
+				^ b.wrapping_mul(17).wrapping_add(x);
+			d.wrapping_mul(19).wrapping_add(c)
+				^ d.wrapping_mul(23).wrapping_add(x)
+				^ d.wrapping_mul(29).wrapping_add(c)
+		};
+		assert_eq!(call::<i32, i32>(&strings, &mir, "first", 4), heavy(4, 7));
+		assert_eq!(call::<i32, i32>(&strings, &mir, "second", 4), heavy(4, 9));
+	}
+
+	#[test]
+	fn builder_write_char_specializes_for_ascii_literal_but_not_dynamic_char() {
+		let source = r#"
+			use fmt::WriteStr;
+			#[memory_limits{ min_pages: 1 }]
+			memory heap: u32;
+			func write_lit(at: u32) -> u32 {
+				string::Builder::new(ptr::from_flat_parts::<P = heap::*[u8]>(at, 16))
+					.write_char('[')
+					.len()
+			}
+			func write_dyn(at: u32, c: Char) -> u32 {
+				string::Builder::new(ptr::from_flat_parts::<P = heap::*[u8]>(at, 16))
+					.write_char(c)
+					.len()
+			}
+			export { write_lit as "write_lit", write_dyn as "write_dyn" }
+		"#;
+		let (strings, mir) = inlined(source, Policy::DEFAULT);
+		let write_lit = exported(&strings, &mir, "write_lit");
+		let write_dyn = exported(&strings, &mir, "write_dyn");
+		// `'['` collapses `Builder::write_char` to a single ASCII byte store.
+		assert_eq!(function_call_count(&mir, write_lit), 0);
+		// Dynamic `c` stays a call to `Builder::write_char`.
+		assert_eq!(function_call_count(&mir, write_dyn), 1);
+		assert_eq!(call::<u32, u32>(&strings, &mir, "write_lit", 64), 1);
+		assert_eq!(
+			call::<(u32, u32), u32>(&strings, &mir, "write_dyn", (64, 0x1F600)),
+			4
+		);
 	}
 }

@@ -60,7 +60,7 @@ use codespan_reporting::diagnostic::Diagnostic;
 use smallvec::SmallVec;
 use string_interner::symbol::SymbolU32;
 
-use crate::ast::{Spanned, StringInterner};
+use crate::ast::{ConstCompareOp, Spanned, StringInterner};
 use crate::diagnostics::{DiagnosticCode, SourceSpan};
 use crate::index::index_newtype;
 use crate::vfs::FileId;
@@ -78,8 +78,10 @@ use super::types::{
 	Type, TypeIndex, TypeInterner, TypeList,
 };
 
+mod compare;
 mod normalization;
 
+pub(super) use compare::ConstGraph;
 pub(super) use normalization::{RewriteScope, RewrittenClauses};
 
 index_newtype!(SourceClauseId);
@@ -156,6 +158,8 @@ pub(super) enum BindingRequirement {
 	Bound(TypeProjectionTarget, Box<[SourceClauseId]>),
 	/// `const NAME: Type`: the constant's value is representable as the type.
 	Representable(ConstantTarget, Spanned<TypeIndex>),
+	/// `const NAME op RHS`: a comparison between integer constants.
+	Compare(ConstantTarget, ConstCompareOp, Spanned<TypeIndex>),
 }
 
 /// The clause `subject: trait_index`, stated by a bound.
@@ -246,7 +250,53 @@ pub(super) fn is_abstract_constant(
 	}
 }
 
-/// Where a representability clause is written.
+/// Whether `ty`, normalized, is a constant with no concrete value yet: a
+/// constant parameter (`const N: u32`) or an abstract constant reference.
+pub(super) fn is_abstract_const_term(
+	types: &TypeInterner,
+	decls: &Declarations,
+	ty: TypeIndex,
+) -> bool {
+	matches!(types.resolve(ty), Type::GenericParam { .. })
+		|| is_abstract_constant(types, decls, ty)
+}
+
+/// A constant comparison clause (`const LHS op RHS`).
+/// `rhs` is a `Type::IntValue` (for an integer literal), a `Type::GenericParam`,
+/// or a `Type::ConstRef`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(any(debug_assertions, test), derive(Debug))]
+pub(super) struct CompareClause {
+	pub(super) lhs: TypeIndex,
+	pub(super) op: ConstCompareOp,
+	pub(super) rhs: TypeIndex,
+	pub(super) source: RepresentableSource,
+	pub(super) origin: SourceClauseId,
+}
+
+impl CompareClause {
+	/// The `Self` when `lhs` is a trait constant, `None` otherwise.
+	pub(super) fn trait_subject(
+		self,
+		types: &TypeInterner,
+		decls: &Declarations,
+	) -> Option<TypeIndex> {
+		trait_constant_subject(types, decls, self.lhs)
+	}
+
+	/// Whether either side is still abstract (a parameter or an abstract
+	/// constant reference).
+	pub(super) fn is_abstract(
+		self,
+		types: &TypeInterner,
+		decls: &Declarations,
+	) -> bool {
+		is_abstract_const_term(types, decls, self.lhs)
+			|| is_abstract_const_term(types, decls, self.rhs)
+	}
+}
+
+/// Where a representability or comparison clause is written.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug))]
 pub(super) enum RepresentableSource {
@@ -284,6 +334,7 @@ pub(super) enum Clause {
 	Trait(TraitClause),
 	Equality(EqualityClause),
 	Representable(RepresentableClause),
+	Compare(CompareClause),
 }
 
 impl Clause {
@@ -300,6 +351,9 @@ impl Clause {
 			}
 			(Clause::Representable(a), Clause::Representable(b)) => {
 				a.constant == b.constant && a.ty == b.ty
+			}
+			(Clause::Compare(a), Clause::Compare(b)) => {
+				a.lhs == b.lhs && a.op == b.op && a.rhs == b.rhs
 			}
 			_ => false,
 		}
@@ -892,6 +946,7 @@ enum SourceClauseEntry {
 	},
 	Resolved(SourceClause),
 	Constant(ConstantClause),
+	Compare(SourceSpan),
 }
 
 impl SourceClauseArena {
@@ -928,10 +983,23 @@ impl SourceClauseArena {
 		id
 	}
 
-	pub(super) fn constant(&self, id: SourceClauseId) -> &ConstantClause {
+	/// A `where (const LHS op RHS)` predicate, resolved as it is written.
+	pub(super) fn push_compare(&mut self, span: SourceSpan) -> SourceClauseId {
+		let id = self.next_id();
+		self.entries.push(SourceClauseEntry::Compare(span));
+		id
+	}
+
+	pub(super) fn constant_predicate_span(
+		&self,
+		id: SourceClauseId,
+	) -> SourceSpan {
 		match &self.entries[usize::from(id)] {
-			SourceClauseEntry::Constant(clause) => clause,
-			_ => unreachable!("a representability predicate is a constant's"),
+			SourceClauseEntry::Constant(clause) => {
+				SourceSpan::new(clause.span.file_id, clause.ty.span)
+			}
+			SourceClauseEntry::Compare(span) => *span,
+			_ => unreachable!("a constant predicate is Constant or Compare"),
 		}
 	}
 
@@ -942,7 +1010,11 @@ impl SourceClauseArena {
 	) -> impl Iterator<Item = SourceClauseId> + '_ {
 		(self.entries.iter().enumerate())
 			.filter(|(_, entry)| {
-				!matches!(entry, SourceClauseEntry::Constant(_))
+				!matches!(
+					entry,
+					SourceClauseEntry::Constant(_)
+						| SourceClauseEntry::Compare(_)
+				)
 			})
 			.map(|(index, _)| SourceClauseId::new(index as u32))
 	}
@@ -952,6 +1024,7 @@ impl SourceClauseArena {
 			SourceClauseEntry::Reserved { span, .. } => *span,
 			SourceClauseEntry::Resolved(bound) => bound.span,
 			SourceClauseEntry::Constant(clause) => clause.span,
+			SourceClauseEntry::Compare(span) => *span,
 		}
 	}
 
@@ -959,7 +1032,7 @@ impl SourceClauseArena {
 		match &self.entries[usize::from(id)] {
 			SourceClauseEntry::Reserved { trait_index, .. } => *trait_index,
 			SourceClauseEntry::Resolved(bound) => bound.trait_index,
-			SourceClauseEntry::Constant(_) => {
+			SourceClauseEntry::Constant(_) | SourceClauseEntry::Compare(_) => {
 				unreachable!("a constant's predicate names no trait")
 			}
 		}
@@ -969,7 +1042,7 @@ impl SourceClauseArena {
 		match &self.entries[usize::from(id)] {
 			SourceClauseEntry::Reserved { trait_args, .. } => *trait_args,
 			SourceClauseEntry::Resolved(bound) => bound.trait_args,
-			SourceClauseEntry::Constant(_) => {
+			SourceClauseEntry::Constant(_) | SourceClauseEntry::Compare(_) => {
 				unreachable!("a constant's predicate names no trait")
 			}
 		}
@@ -997,7 +1070,7 @@ impl SourceClauseArena {
 			SourceClauseEntry::Reserved { .. } => {
 				panic!("source bound has not finished resolving")
 			}
-			SourceClauseEntry::Constant(_) => {
+			SourceClauseEntry::Constant(_) | SourceClauseEntry::Compare(_) => {
 				unreachable!("a constant's predicate names no trait")
 			}
 		}
@@ -1009,7 +1082,7 @@ impl SourceClauseArena {
 		match &self.entries[usize::from(id)] {
 			SourceClauseEntry::Resolved(bound) => Some(bound),
 			SourceClauseEntry::Reserved { .. } => None,
-			SourceClauseEntry::Constant(_) => {
+			SourceClauseEntry::Constant(_) | SourceClauseEntry::Compare(_) => {
 				unreachable!("a constant's predicate names no trait")
 			}
 		}
@@ -1050,6 +1123,7 @@ impl Semantics {
 			types: &mut self.types,
 			equalities: Vec::new(),
 			representable: Vec::new(),
+			compares: Vec::new(),
 			conflicts: Vec::new(),
 		};
 		for &id in ids {
@@ -1057,12 +1131,14 @@ impl Semantics {
 		}
 		let written_eq_len = builder.equalities.len();
 		let written_rep_len = builder.representable.len();
+		let written_cmp_len = builder.compares.len();
 		for &id in ids {
 			builder.collect_inherited(subject, id, id);
 		}
 		let ValueClauseBuilder {
 			equalities,
 			representable,
+			compares,
 			conflicts,
 			..
 		} = builder;
@@ -1090,6 +1166,12 @@ impl Semantics {
 				.copied()
 				.map(Clause::Representable),
 		);
+		out.written.extend(
+			compares[..written_cmp_len]
+				.iter()
+				.copied()
+				.map(Clause::Compare),
+		);
 		out.inherited.extend(
 			equalities[written_eq_len..]
 				.iter()
@@ -1101,6 +1183,12 @@ impl Semantics {
 				.iter()
 				.copied()
 				.map(Clause::Representable),
+		);
+		out.inherited.extend(
+			compares[written_cmp_len..]
+				.iter()
+				.copied()
+				.map(Clause::Compare),
 		);
 	}
 }
@@ -1126,6 +1214,7 @@ struct ValueClauseBuilder<'a> {
 	types: &'a mut TypeInterner,
 	equalities: Vec<EqualityClause>,
 	representable: Vec<RepresentableClause>,
+	compares: Vec<CompareClause>,
 	conflicts: Vec<AssocBindingConflict>,
 }
 
@@ -1173,6 +1262,16 @@ impl ValueClauseBuilder<'_> {
 					self.representable.push(RepresentableClause {
 						constant,
 						ty: ty.inner,
+						source: RepresentableSource::Binding(source),
+						origin,
+					});
+				}
+				BindingRequirement::Compare(target, op, rhs) => {
+					let lhs = self.trait_constant(bound, *target, subject);
+					self.compares.push(CompareClause {
+						lhs,
+						op: *op,
+						rhs: rhs.inner,
 						source: RepresentableSource::Binding(source),
 						origin,
 					});
@@ -1280,6 +1379,14 @@ impl ValueClauseBuilder<'_> {
 							.types
 							.substitute(clause.constant, substitution),
 						ty: self.types.substitute(clause.ty, substitution),
+						origin,
+						..clause
+					});
+				}
+				Clause::Compare(clause) => {
+					self.compares.push(CompareClause {
+						lhs: self.types.substitute(clause.lhs, substitution),
+						rhs: self.types.substitute(clause.rhs, substitution),
 						origin,
 						..clause
 					});

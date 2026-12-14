@@ -1201,7 +1201,7 @@ mod tests {
 
 	fn graph_of(source: &str, export: &str) -> super::super::Function {
 		let (mut mir, strings) = lower_source(source);
-		crate::opt::inline::run(&mut mir, Policy::DEFAULT);
+		crate::opt::inline::run_and_optimize(&mut mir, Policy::DEFAULT);
 		let id = mir
 			.exports
 			.iter()

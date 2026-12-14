@@ -1480,9 +1480,9 @@ impl IntrinsicDefs {
 			"i64x2" => &mut self.vectors[7],
 			"f32x4" => &mut self.vectors[8],
 			"f64x2" => &mut self.vectors[9],
-			"const_int" => &mut self.integer_kind,
-			"const_float" => &mut self.float_kind,
-			"const_char" => &mut self.char_kind,
+			"int" => &mut self.integer_kind,
+			"float" => &mut self.float_kind,
+			"char" => &mut self.char_kind,
 			_ => return None,
 		})
 	}

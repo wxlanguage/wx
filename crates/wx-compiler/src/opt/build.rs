@@ -9,9 +9,10 @@ use std::ops::Range;
 use smallvec::SmallVec;
 
 use super::fold::{invert_compare, swap_compare};
+use super::inline::{Columns, Components, InlineDecision, Policy};
 use super::{
-	Case, Column, Effect, Function, JoinId, NodeId, NodeKind, RegionId,
-	RegionKind, Run, TrappingOp,
+	Case, Column, Effect, Function, FunctionCheckpoint, JoinId, NodeId,
+	NodeKind, RegionId, RegionKind, Run, TrappingOp,
 };
 use crate::mir::{
 	self, BinaryOp, CompareOp, ExprId, ExprKind, ExprList, FunctionId, LabelId,
@@ -19,30 +20,141 @@ use crate::mir::{
 };
 use crate::wasm::ScalarType;
 
-/// The graph of a defined function.
+/// Maximum nesting depth for speculative constant-argument inlining.
+const MAX_SPECULATIVE_DEPTH: u32 = 8;
+
+/// Why building an expression stopped before producing a fallthrough value.
+#[derive(Clone, Copy)]
+enum BuildHalt {
+	/// The expression diverged (trap, break, continue, or return).
+	Diverged,
+	/// A speculative inline exceeded its node/effect budget; unwind to the
+	/// checkpoint and emit a normal call instead.
+	BudgetExceeded,
+}
+
+#[derive(Clone, Copy)]
+struct SpeculationBudget {
+	mark: FunctionCheckpoint,
+	limit: u32,
+}
+
+/// Write-once cache of local write sets for finalized callees across a
+/// module's inlining pass, so repeated or aborted speculative inlines do not
+/// recompute them. Only callees whose MIR bodies are already finalized enter
+/// the cache; each root caller keeps its own temporary `WriteSets` on
+/// `Builder`.
+pub(super) struct WriteSetCache {
+	entries: Vec<Option<WriteSets>>,
+}
+
+impl WriteSetCache {
+	pub(super) fn new(function_count: usize) -> Self {
+		Self {
+			entries: (0..function_count).map(|_| None).collect(),
+		}
+	}
+
+	fn ensure(&mut self, mir: &MIR, id: FunctionId) {
+		let slot = &mut self.entries[usize::from(id)];
+		if slot.is_none() {
+			let code = mir.function(id).code().expect("a defined function");
+			*slot = Some(WriteSets::compute(
+				&code.body,
+				code.root,
+				code.locals.len(),
+				&mir.signatures,
+			));
+		}
+	}
+
+	fn get(&self, id: FunctionId) -> &WriteSets {
+		self.entries[usize::from(id)]
+			.as_ref()
+			.expect("callee write sets ensured before entering frame")
+	}
+}
+
+struct Inliner<'a> {
+	order: &'a Components,
+	columns: &'a Columns,
+	policy: Policy,
+	write_sets: &'a mut WriteSetCache,
+	depth: u32,
+	budget: Option<SpeculationBudget>,
+}
+
+struct BuilderCheckpoint {
+	function: FunctionCheckpoint,
+	built: usize,
+	sequence: usize,
+	cases: usize,
+	open: usize,
+	facts: usize,
+}
+
+/// The graph of a defined function, without inlining.
 pub fn build(mir: &MIR, id: FunctionId) -> Function {
+	build_inner(mir, id, None)
+}
+
+/// The graph of a defined function, inlining accepted and constant-specialized
+/// callees on the fly as arguments fold.
+pub(super) fn build_with_inlining(
+	mir: &MIR,
+	id: FunctionId,
+	order: &Components,
+	columns: &Columns,
+	policy: Policy,
+	write_sets: &mut WriteSetCache,
+) -> Function {
+	build_inner(
+		mir,
+		id,
+		Some(Inliner {
+			order,
+			columns,
+			policy,
+			write_sets,
+			depth: 0,
+			budget: None,
+		}),
+	)
+}
+
+fn build_inner(
+	mir: &MIR,
+	id: FunctionId,
+	inliner: Option<Inliner<'_>>,
+) -> Function {
 	let function = mir.function(id);
 	let code = function.code().expect("a defined function");
 	let params = mir.signatures.params(function.signature).len();
+	let root_writes = WriteSets::compute(
+		&code.body,
+		code.root,
+		code.locals.len(),
+		&mir.signatures,
+	);
 	let mut builder = Builder {
 		mir,
-		body: &code.body,
 		function: Function::new(),
-		writes: WriteSets::compute(
-			&code.body,
-			code.root,
-			code.locals.len(),
-			&mir.signatures,
-		),
-		bindings: Vec::with_capacity(code.locals.len()),
-		saved: Vec::new(),
-		labels: vec![None; code.label_count as usize],
+		frame: Frame {
+			id,
+			body: &code.body,
+			bindings: Vec::with_capacity(code.locals.len()),
+			saved: Vec::new(),
+			labels: vec![None; code.label_count as usize],
+			return_target: None,
+		},
+		root_writes,
 		built: Vec::new(),
 		sequence: Vec::new(),
 		cases: Vec::new(),
 		open: Vec::new(),
 		pool: Vec::new(),
 		facts: Facts::default(),
+		inliner,
 	};
 	for (index, local) in code.locals.iter().enumerate() {
 		let ty = scalar(local.ty);
@@ -62,28 +174,44 @@ pub fn build(mir: &MIR, id: FunctionId) -> Function {
 			}
 		};
 		let node = builder.function.node(kind, ty);
-		builder.bindings.push(node);
+		builder.frame.bindings.push(node);
 	}
-	if builder.expr(code.root) {
-		let values = builder.function.push_operands(&builder.built);
-		builder.effect(Effect::Return { values });
+	match builder.expr(code.root) {
+		Ok(()) => {
+			let values = builder.function.push_operands(&builder.built);
+			builder.effect(Effect::Return { values });
+		}
+		Err(BuildHalt::Diverged) => {}
+		Err(BuildHalt::BudgetExceeded) => {
+			unreachable!("top-level build has no speculation budget")
+		}
 	}
 	builder.built.clear();
 	builder.function.root = builder.close_region(RegionKind::Arm, 0);
 	builder.function
 }
 
-struct Builder<'a> {
-	mir: &'a MIR,
+struct Frame<'a> {
+	id: FunctionId,
 	body: &'a mir::Body,
-	function: Function,
-	writes: WriteSets,
 	/// Per MIR local, its current value.
 	bindings: Vec<NodeId>,
 	/// The write sets' values at the start of the constructs whose arms are
 	/// being built, restored before each arm.
 	saved: Vec<NodeId>,
 	labels: Vec<Option<Label>>,
+	/// Exit join for `Return` when building an inlined callee; `None` at
+	/// top level.
+	return_target: Option<JoinId>,
+}
+
+struct Builder<'a> {
+	mir: &'a MIR,
+	function: Function,
+	frame: Frame<'a>,
+	/// Local write sets for the root function being built; dropped when
+	/// building finishes so the unoptimized root never enters `WriteSetCache`.
+	root_writes: WriteSets,
 	/// The scalars of the expressions being built.
 	built: Vec<NodeId>,
 	/// The statements of the regions being built, innermost last.
@@ -96,6 +224,8 @@ struct Builder<'a> {
 	pool: Vec<Vec<NodeId>>,
 	/// Scoped path facts established by dominating branches and guards.
 	facts: Facts,
+	/// Optional on-the-fly inliner state.
+	inliner: Option<Inliner<'a>>,
 }
 
 #[derive(Clone, Copy)]
@@ -224,40 +354,79 @@ impl Builder<'_> {
 		self.built.pop().expect("a built value")
 	}
 
-	/// Build each of `exprs`, keeping their scalars; false once one
-	/// diverges, after which nothing more is built.
-	fn exprs(&mut self, exprs: &[ExprId]) -> bool {
-		exprs.iter().all(|&expr| self.expr(expr))
+	fn checkpoint(&self) -> BuilderCheckpoint {
+		BuilderCheckpoint {
+			function: self.function.checkpoint(),
+			built: self.built.len(),
+			sequence: self.sequence.len(),
+			cases: self.cases.len(),
+			open: self.open.len(),
+			facts: self.facts.mark(),
+		}
 	}
 
-	fn list(&mut self, list: ExprList) -> bool {
-		let body = self.body;
+	fn rollback(&mut self, mark: BuilderCheckpoint) {
+		self.function.rollback(mark.function);
+		self.built.truncate(mark.built);
+		self.sequence.truncate(mark.sequence);
+		self.cases.truncate(mark.cases);
+		for mut open in self.open.drain(mark.open..) {
+			open.rows.clear();
+			self.pool.push(open.rows);
+		}
+		self.facts.truncate(mark.facts);
+	}
+
+	fn current_writes(&self) -> &WriteSets {
+		writes_for(&self.inliner, &self.root_writes, &self.frame)
+	}
+
+	fn check_budget(&self) -> Result<(), BuildHalt> {
+		if let Some(inliner) = &self.inliner
+			&& let Some(budget) = inliner.budget
+			&& self.function.added_cost_since(&budget.mark) > budget.limit
+		{
+			return Err(BuildHalt::BudgetExceeded);
+		}
+		Ok(())
+	}
+
+	/// Build each of `exprs`, keeping their scalars; halts on the first
+	/// divergence or budget abort.
+	fn exprs(&mut self, exprs: &[ExprId]) -> Result<(), BuildHalt> {
+		for &expr in exprs {
+			self.expr(expr)?;
+		}
+		Ok(())
+	}
+
+	fn list(&mut self, list: ExprList) -> Result<(), BuildHalt> {
+		let body = self.frame.body;
 		self.exprs(body.list(list))
 	}
 
 	/// Build `statements`, keeping only the last one's scalars.
-	fn statements(&mut self, statements: ExprList) -> bool {
-		let statements = self.body.list(statements);
+	fn statements(&mut self, statements: ExprList) -> Result<(), BuildHalt> {
+		let statements = self.frame.body.list(statements);
 		for (index, &statement) in statements.iter().enumerate() {
 			let base = self.built.len();
-			if !self.expr(statement) {
-				return false;
-			}
+			self.expr(statement)?;
 			if index + 1 < statements.len() {
 				self.built.truncate(base);
 			}
 		}
-		true
+		Ok(())
 	}
 
-	/// Build `expr`, pushing its scalars onto `built`; false if it diverges.
-	fn expr(&mut self, expr: ExprId) -> bool {
-		let ty = self.body.ty(expr);
-		match self.body.kind(expr) {
-			ExprKind::Noop => true,
+	/// Build `expr`, pushing its scalars onto `built`.
+	fn expr(&mut self, expr: ExprId) -> Result<(), BuildHalt> {
+		self.check_budget()?;
+		let ty = self.frame.body.ty(expr);
+		match self.frame.body.kind(expr) {
+			ExprKind::Noop => Ok(()),
 			ExprKind::Unreachable => {
 				self.effect(Effect::Unreachable);
-				false
+				Err(BuildHalt::Diverged)
 			}
 			ExprKind::Int { value } => {
 				// One value per bit pattern, so an `I32`'s numbers equal.
@@ -266,7 +435,7 @@ impl Builder<'_> {
 					_ => value,
 				};
 				self.value(NodeKind::Int(value), ty);
-				true
+				Ok(())
 			}
 			ExprKind::Float { value } => {
 				let bits = match scalar(ty) {
@@ -274,54 +443,46 @@ impl Builder<'_> {
 					_ => value.to_bits(),
 				};
 				self.value(NodeKind::Float(bits), ty);
-				true
+				Ok(())
 			}
 
 			ExprKind::LocalGet { local } => {
-				self.push_refined(self.bindings[usize::from(local)]);
-				true
+				self.push_refined(self.frame.bindings[usize::from(local)]);
+				Ok(())
 			}
 			ExprKind::LocalSet { local, value } => {
-				if !self.expr(value) {
-					return false;
-				}
-				self.bindings[usize::from(local)] = self.pop();
-				true
+				self.expr(value)?;
+				self.frame.bindings[usize::from(local)] = self.pop();
+				Ok(())
 			}
 			ExprKind::Values { values } => self.list(values),
 			ExprKind::SetLocals { targets, value } => {
 				let base = self.built.len();
-				if !self.expr(value) {
-					return false;
-				}
-				let targets = self.body.targets(targets);
+				self.expr(value)?;
+				let targets = self.frame.body.targets(targets);
 				for (&target, &value) in targets.iter().zip(&self.built[base..])
 				{
 					if let Some(local) = target {
-						self.bindings[usize::from(local)] = value;
+						self.frame.bindings[usize::from(local)] = value;
 					}
 				}
 				self.built.truncate(base);
-				true
+				Ok(())
 			}
 			ExprKind::Global { id } => {
 				let effect = self.effect(Effect::GlobalGet(id));
 				self.result(effect, 0, scalar(ty));
-				true
+				Ok(())
 			}
 			ExprKind::GlobalSet { id, value } => {
-				if !self.expr(value) {
-					return false;
-				}
+				self.expr(value)?;
 				let value = self.pop();
 				self.effect(Effect::GlobalSet(id, value));
-				true
+				Ok(())
 			}
 
 			ExprKind::Unary { op, value } => {
-				if !self.expr(value) {
-					return false;
-				}
+				self.expr(value)?;
 				let value = self.pop();
 				if op == UnaryOp::Eqz
 					&& self.facts.truthiness(&self.function, value)
@@ -332,12 +493,10 @@ impl Builder<'_> {
 					let node = self.function.fold_unary(op, value, scalar(ty));
 					self.push_refined(node);
 				}
-				true
+				Ok(())
 			}
 			ExprKind::Binary { op, lhs, rhs } => {
-				if !self.exprs(&[lhs, rhs]) {
-					return false;
-				}
+				self.exprs(&[lhs, rhs])?;
 				let rhs = self.pop();
 				let lhs = self.pop();
 				if op.can_trap() {
@@ -358,12 +517,10 @@ impl Builder<'_> {
 						self.function.fold_binary(op, lhs, rhs, scalar(ty));
 					self.push_refined(node);
 				}
-				true
+				Ok(())
 			}
 			ExprKind::Compare { op, lhs, rhs } => {
-				if !self.exprs(&[lhs, rhs]) {
-					return false;
-				}
+				self.exprs(&[lhs, rhs])?;
 				let rhs = self.pop();
 				let lhs = self.pop();
 				if let Some(folded) =
@@ -374,37 +531,29 @@ impl Builder<'_> {
 					let node = self.function.fold_compare(op, lhs, rhs);
 					self.push_refined(node);
 				}
-				true
+				Ok(())
 			}
 			ExprKind::SimdUnary { op, value } => {
-				if !self.expr(value) {
-					return false;
-				}
+				self.expr(value)?;
 				let value = self.pop();
 				self.value(NodeKind::SimdUnary(op, value), ty);
-				true
+				Ok(())
 			}
 			ExprKind::SimdBinary { op, lhs, rhs } => {
-				if !self.exprs(&[lhs, rhs]) {
-					return false;
-				}
+				self.exprs(&[lhs, rhs])?;
 				let rhs = self.pop();
 				let lhs = self.pop();
 				self.value(NodeKind::SimdBinary(op, lhs, rhs), ty);
-				true
+				Ok(())
 			}
 			ExprKind::Splat { shape, value } => {
-				if !self.expr(value) {
-					return false;
-				}
+				self.expr(value)?;
 				let value = self.pop();
 				self.value(NodeKind::Splat(shape, value), ty);
-				true
+				Ok(())
 			}
 			ExprKind::ExtractLane { read, lane, vector } => {
-				if !self.expr(vector) {
-					return false;
-				}
+				self.expr(vector)?;
 				let vector = self.pop();
 				let node = self.function.fold_extract_lane(
 					read,
@@ -413,24 +562,36 @@ impl Builder<'_> {
 					scalar(ty),
 				);
 				self.push_refined(node);
-				true
+				Ok(())
+			}
+			ExprKind::ReplaceLane {
+				shape,
+				lane,
+				vector,
+				value,
+			} => {
+				self.expr(vector)?;
+				self.expr(value)?;
+				let value = self.pop();
+				let vector = self.pop();
+				self.value(
+					NodeKind::ReplaceLane(shape, lane, vector, value),
+					ty,
+				);
+				Ok(())
 			}
 			ExprKind::VectorNew { shape, lanes } => {
 				let base = self.built.len();
-				if !self.list(lanes) {
-					return false;
-				}
+				self.list(lanes)?;
 				let lanes: SmallVec<[NodeId; 16]> =
 					self.built.drain(base..).collect();
 				let node =
 					self.function.fold_vector_new(shape, &lanes, scalar(ty));
 				self.built.push(node);
-				true
+				Ok(())
 			}
 			ExprKind::Convert { op, value } => {
-				if !self.expr(value) {
-					return false;
-				}
+				self.expr(value)?;
 				let value = self.pop();
 				if op.can_trap() {
 					if let Some(folded) = self.function.fold_trapping_convert(
@@ -449,7 +610,7 @@ impl Builder<'_> {
 						self.function.fold_convert(op, value, scalar(ty));
 					self.push_refined(node);
 				}
-				true
+				Ok(())
 			}
 
 			ExprKind::Sequence { statements } => self.statements(statements),
@@ -461,12 +622,11 @@ impl Builder<'_> {
 			} => self.lp(expr, label, entry, body, ty),
 			ExprKind::Break { label, value } => {
 				let base = self.built.len();
-				if let Some(value) = value
-					&& !self.expr(value)
-				{
-					return false;
+				if let Some(value) = value {
+					self.expr(value)?;
 				}
-				let (join, writes) = match self.labels[usize::from(label)] {
+				let (join, writes) = match self.frame.labels[usize::from(label)]
+				{
 					Some(Label::Block { exit, writes })
 					| Some(Label::Loop { exit, writes, .. }) => (exit, writes),
 					None => unreachable!("a break outside its label's owner"),
@@ -474,36 +634,39 @@ impl Builder<'_> {
 				let row = self.add_row(join, writes, base);
 				self.built.truncate(base);
 				self.effect(Effect::Branch { join, row });
-				false
+				Err(BuildHalt::Diverged)
 			}
 			ExprKind::Continue { label, value } => {
 				let base = self.built.len();
-				if let Some(value) = value
-					&& !self.expr(value)
-				{
-					return false;
+				if let Some(value) = value {
+					self.expr(value)?;
 				}
 				let Some(Label::Loop { header, writes, .. }) =
-					self.labels[usize::from(label)]
+					self.frame.labels[usize::from(label)]
 				else {
 					unreachable!("a continue of a block's label")
 				};
 				let row = self.add_header_row(header, writes, base);
 				self.built.truncate(base);
 				self.effect(Effect::Branch { join: header, row });
-				false
+				Err(BuildHalt::Diverged)
 			}
 			ExprKind::Return { value } => {
 				let base = self.built.len();
-				if let Some(value) = value
-					&& !self.expr(value)
-				{
-					return false;
+				if let Some(value) = value {
+					self.expr(value)?;
 				}
-				let values = self.function.push_operands(&self.built[base..]);
-				self.built.truncate(base);
-				self.effect(Effect::Return { values });
-				false
+				if let Some(exit) = self.frame.return_target {
+					let row = self.add_row(exit, Run::EMPTY, base);
+					self.built.truncate(base);
+					self.effect(Effect::Branch { join: exit, row });
+				} else {
+					let values =
+						self.function.push_operands(&self.built[base..]);
+					self.built.truncate(base);
+					self.effect(Effect::Return { values });
+				}
+				Err(BuildHalt::Diverged)
 			}
 			ExprKind::IfElse {
 				condition,
@@ -516,48 +679,33 @@ impl Builder<'_> {
 				default,
 			} => self.switch(expr, selector, cases, default, ty),
 
-			ExprKind::Call { function, args } => {
-				let base = self.built.len();
-				if !self.list(args) {
-					return false;
-				}
-				let args = self.function.push_operands(&self.built[base..]);
-				self.built.truncate(base);
-				let effect = self.effect(Effect::Call { function, args });
-				let mir = self.mir;
-				for (index, &result) in scalars(mir, ty).iter().enumerate() {
-					self.result(effect, index as u32, scalar(result));
-				}
-				ty != ValueType::Never
-			}
+			ExprKind::Call { function, args } => self.call(function, args, ty),
 			ExprKind::Drop { value } => {
 				let base = self.built.len();
-				let completes = self.expr(value);
+				self.expr(value)?;
 				self.built.truncate(base);
-				completes
+				Ok(())
 			}
 
 			ExprKind::DataEnd { memory } => {
 				self.value(NodeKind::DataEnd(memory), ty);
-				true
+				Ok(())
 			}
 			ExprKind::MemoryIndex { memory } => {
 				self.value(NodeKind::MemoryIndex(memory), ty);
-				true
+				Ok(())
 			}
 			ExprKind::MemorySize { memory } => {
 				let effect = self.effect(Effect::MemorySize(memory));
 				self.result(effect, 0, scalar(ty));
-				true
+				Ok(())
 			}
 			ExprKind::MemoryGrow { memory, delta } => {
-				if !self.expr(delta) {
-					return false;
-				}
+				self.expr(delta)?;
 				let delta = self.pop();
 				let effect = self.effect(Effect::MemoryGrow(memory, delta));
 				self.result(effect, 0, scalar(ty));
-				true
+				Ok(())
 			}
 			ExprKind::MemoryFill {
 				memory,
@@ -565,9 +713,7 @@ impl Builder<'_> {
 				value,
 				len,
 			} => {
-				if !self.exprs(&[dst, value, len]) {
-					return false;
-				}
+				self.exprs(&[dst, value, len])?;
 				let len = self.pop();
 				let value = self.pop();
 				let dst = self.pop();
@@ -577,7 +723,7 @@ impl Builder<'_> {
 					value,
 					len,
 				});
-				true
+				Ok(())
 			}
 			ExprKind::MemoryCopy {
 				dst_memory,
@@ -586,9 +732,7 @@ impl Builder<'_> {
 				src,
 				len,
 			} => {
-				if !self.exprs(&[dst, src, len]) {
-					return false;
-				}
+				self.exprs(&[dst, src, len])?;
 				let len = self.pop();
 				let src = self.pop();
 				let dst = self.pop();
@@ -599,7 +743,7 @@ impl Builder<'_> {
 					src,
 					len,
 				});
-				true
+				Ok(())
 			}
 			ExprKind::PointerLoad {
 				pointer,
@@ -607,9 +751,7 @@ impl Builder<'_> {
 				memory,
 				access,
 			} => {
-				if !self.expr(pointer) {
-					return false;
-				}
+				self.expr(pointer)?;
 				let address = self.pop();
 				let effect = self.effect(Effect::Load {
 					address,
@@ -618,7 +760,7 @@ impl Builder<'_> {
 					access,
 				});
 				self.result(effect, 0, scalar(ty));
-				true
+				Ok(())
 			}
 			ExprKind::PointerStore {
 				pointer,
@@ -627,9 +769,7 @@ impl Builder<'_> {
 				memory,
 				access,
 			} => {
-				if !self.exprs(&[pointer, value]) {
-					return false;
-				}
+				self.exprs(&[pointer, value])?;
 				let value = self.pop();
 				let address = self.pop();
 				self.effect(Effect::Store {
@@ -639,12 +779,169 @@ impl Builder<'_> {
 					memory,
 					access,
 				});
-				true
+				Ok(())
 			}
 			ExprKind::StaticPointer { entry, offset } => {
 				self.value(NodeKind::StaticPointer { entry, offset }, ty);
-				true
+				Ok(())
 			}
+		}
+	}
+
+	fn call(
+		&mut self,
+		function: FunctionId,
+		args: ExprList,
+		ty: ValueType,
+	) -> Result<(), BuildHalt> {
+		let base = self.built.len();
+		self.list(args)?;
+		let decision = self.inliner.as_ref().map(|inliner| {
+			inliner.columns.decide(
+				self.mir,
+				inliner.order,
+				inliner.policy,
+				self.frame.id,
+				function,
+			)
+		});
+		match decision {
+			Some(InlineDecision::Always) => {
+				let arg_nodes: SmallVec<[NodeId; 8]> =
+					self.built.drain(base..).collect();
+				return self.inline_call(function, &arg_nodes, ty);
+			}
+			Some(InlineDecision::Speculate { budget }) => {
+				let depth = self.inliner.as_ref().unwrap().depth;
+				let has_const_arg = self.built[base..].iter().any(|&node| {
+					let node = self.function.resolve(node);
+					matches!(
+						self.function.kind(node),
+						NodeKind::Int(_) | NodeKind::Float(_)
+					)
+				});
+				if has_const_arg && depth < MAX_SPECULATIVE_DEPTH {
+					let arg_nodes: SmallVec<[NodeId; 8]> =
+						self.built.drain(base..).collect();
+					let checkpoint = self.checkpoint();
+					let outer_budget = self.inliner.as_ref().unwrap().budget;
+					let limit = match outer_budget {
+						Some(outer) => budget.min(outer.limit.saturating_sub(
+							self.function.added_cost_since(&outer.mark),
+						)),
+						None => budget,
+					};
+					self.inliner.as_mut().unwrap().budget =
+						Some(SpeculationBudget {
+							mark: checkpoint.function,
+							limit,
+						});
+					let attempt = self.inline_call(function, &arg_nodes, ty);
+					self.inliner.as_mut().unwrap().budget = outer_budget;
+					match attempt {
+						Ok(()) => return Ok(()),
+						Err(BuildHalt::Diverged) => {
+							return Err(BuildHalt::Diverged);
+						}
+						Err(BuildHalt::BudgetExceeded) => {
+							self.rollback(checkpoint);
+							// Restore args for the fallback `Effect::Call`.
+							self.built.extend_from_slice(&arg_nodes);
+						}
+					}
+				}
+			}
+			Some(InlineDecision::Never) | None => {}
+		}
+		let args = self.function.push_operands(&self.built[base..]);
+		self.built.truncate(base);
+		let effect = self.effect(Effect::Call { function, args });
+		let mir = self.mir;
+		for (index, &result) in scalars(mir, ty).iter().enumerate() {
+			self.result(effect, index as u32, scalar(result));
+		}
+		if ty == ValueType::Never {
+			Err(BuildHalt::Diverged)
+		} else {
+			Ok(())
+		}
+	}
+
+	fn inline_call(
+		&mut self,
+		callee: FunctionId,
+		args: &[NodeId],
+		ty: ValueType,
+	) -> Result<(), BuildHalt> {
+		let function = self.mir.function(callee);
+		let code = function.code().expect("inlined callee has code");
+		let params = self.mir.signatures.params(function.signature).len();
+		debug_assert_eq!(args.len(), params);
+
+		let result_count = scalars(self.mir, ty).len();
+		let exit = self.open_join(Run::EMPTY, result_count);
+		let start = self.sequence.len();
+		let base = self.built.len();
+		let facts_mark = self.facts.mark();
+
+		let mut callee_bindings = Vec::with_capacity(code.locals.len());
+		callee_bindings.extend_from_slice(args);
+		for local in &code.locals[params..] {
+			let ty = scalar(local.ty);
+			let kind = match ty {
+				ScalarType::I32 | ScalarType::I64 => NodeKind::Int(0),
+				ScalarType::F32 | ScalarType::F64 => NodeKind::Float(0),
+				ScalarType::V128 => {
+					let zero =
+						self.function.node(NodeKind::Int(0), ScalarType::I32);
+					NodeKind::Splat(crate::mir::Shape::I32x4, zero)
+				}
+			};
+			callee_bindings.push(self.function.node(kind, ty));
+		}
+
+		if let Some(inliner) = &mut self.inliner {
+			inliner.write_sets.ensure(self.mir, callee);
+		}
+		let callee_frame = Frame {
+			id: callee,
+			body: &code.body,
+			bindings: callee_bindings,
+			saved: Vec::new(),
+			labels: vec![None; code.label_count as usize],
+			return_target: Some(exit),
+		};
+
+		let caller_frame = std::mem::replace(&mut self.frame, callee_frame);
+		if let Some(inliner) = &mut self.inliner {
+			inliner.depth += 1;
+		}
+		let result = self.expr(code.root);
+		if let Some(inliner) = &mut self.inliner {
+			inliner.depth -= 1;
+		}
+		self.frame = caller_frame;
+
+		match result {
+			Ok(()) => {
+				let row = self.add_row(exit, Run::EMPTY, base);
+				self.effect(Effect::Branch { join: exit, row });
+			}
+			Err(BuildHalt::Diverged) => {}
+			Err(BuildHalt::BudgetExceeded) => {
+				return Err(BuildHalt::BudgetExceeded);
+			}
+		}
+		self.facts.truncate(facts_mark);
+		self.built.truncate(base);
+		let region = self.close_region(RegionKind::Block { exit }, start);
+		self.effect(Effect::Region(region));
+		let live = self.close_join(exit, Run::EMPTY);
+		self.check_budget()?;
+		if live {
+			Ok(())
+		} else {
+			Err(BuildHalt::Diverged)
 		}
 	}
 
@@ -654,22 +951,33 @@ impl Builder<'_> {
 		label: LabelId,
 		statements: ExprList,
 		ty: ValueType,
-	) -> bool {
-		let writes = self.writes.of(expr);
+	) -> Result<(), BuildHalt> {
+		let writes = self.current_writes().of(expr);
 		let exit = self.open_join(writes, scalars(self.mir, ty).len());
-		self.labels[usize::from(label)] = Some(Label::Block { exit, writes });
+		self.frame.labels[usize::from(label)] =
+			Some(Label::Block { exit, writes });
 		let start = self.sequence.len();
 		let base = self.built.len();
 		let facts_mark = self.facts.mark();
-		if self.statements(statements) {
-			let row = self.add_row(exit, writes, base);
-			self.effect(Effect::Branch { join: exit, row });
+		match self.statements(statements) {
+			Ok(()) => {
+				let row = self.add_row(exit, writes, base);
+				self.effect(Effect::Branch { join: exit, row });
+			}
+			Err(BuildHalt::Diverged) => {}
+			Err(BuildHalt::BudgetExceeded) => {
+				return Err(BuildHalt::BudgetExceeded);
+			}
 		}
 		self.facts.truncate(facts_mark);
 		self.built.truncate(base);
 		let region = self.close_region(RegionKind::Block { exit }, start);
 		self.effect(Effect::Region(region));
-		self.close_join(exit, writes)
+		if self.close_join(exit, writes) {
+			Ok(())
+		} else {
+			Err(BuildHalt::Diverged)
+		}
 	}
 
 	/// A loop's header has a column per local its subtree writes, its
@@ -686,28 +994,32 @@ impl Builder<'_> {
 		entry: ExprId,
 		body: ExprId,
 		ty: ValueType,
-	) -> bool {
+	) -> Result<(), BuildHalt> {
 		let base = self.built.len();
-		if !self.expr(entry) {
-			return false;
-		}
-		let writes = self.writes.of(expr);
+		self.expr(entry)?;
+		let writes = self.current_writes().of(expr);
 		let exit = self.open_join(writes, scalars(self.mir, ty).len());
 		let header = self.open_join(writes, 0);
 		self.add_header_row(header, writes, base);
 		self.built.truncate(base);
 		let placeholders = self.function.kinds.len();
-		for (column, &local) in
-			self.writes.locals[writes.range()].iter().enumerate()
-		{
-			let ty = self.function.ty(self.bindings[usize::from(local)]);
+		let Self {
+			function,
+			frame,
+			inliner,
+			root_writes,
+			..
+		} = self;
+		let sets = writes_for(inliner, root_writes, frame);
+		for (column, &local) in sets.locals[writes.range()].iter().enumerate() {
+			let ty = function.ty(frame.bindings[usize::from(local)]);
 			let phi = NodeKind::Phi {
 				join: header,
 				column: column as u32,
 			};
-			self.bindings[usize::from(local)] = self.function.push(phi, ty);
+			frame.bindings[usize::from(local)] = function.push(phi, ty);
 		}
-		self.labels[usize::from(label)] = Some(Label::Loop {
+		self.frame.labels[usize::from(label)] = Some(Label::Loop {
 			header,
 			exit,
 			writes,
@@ -715,9 +1027,15 @@ impl Builder<'_> {
 		let start = self.sequence.len();
 		let facts_mark = self.facts.mark();
 		// The body's value is the next iteration's parameters.
-		if self.expr(body) {
-			let row = self.add_header_row(header, writes, base);
-			self.effect(Effect::Branch { join: header, row });
+		match self.expr(body) {
+			Ok(()) => {
+				let row = self.add_header_row(header, writes, base);
+				self.effect(Effect::Branch { join: header, row });
+			}
+			Err(BuildHalt::Diverged) => {}
+			Err(BuildHalt::BudgetExceeded) => {
+				return Err(BuildHalt::BudgetExceeded);
+			}
 		}
 		self.facts.truncate(facts_mark);
 		self.built.truncate(base);
@@ -725,7 +1043,11 @@ impl Builder<'_> {
 			self.close_region(RegionKind::Loop { header, exit }, start);
 		self.effect(Effect::Region(region));
 		self.close_header(header, placeholders);
-		self.close_join(exit, writes)
+		if self.close_join(exit, writes) {
+			Ok(())
+		} else {
+			Err(BuildHalt::Diverged)
+		}
 	}
 
 	fn if_else(
@@ -735,10 +1057,8 @@ impl Builder<'_> {
 		then: ExprId,
 		otherwise: Option<ExprId>,
 		ty: ValueType,
-	) -> bool {
-		if !self.expr(condition) {
-			return false;
-		}
+	) -> Result<(), BuildHalt> {
+		self.expr(condition)?;
 		let condition = self.pop();
 		if let Some(taken) = self.facts.truthiness(&self.function, condition) {
 			return if taken {
@@ -746,23 +1066,23 @@ impl Builder<'_> {
 			} else if let Some(otherwise) = otherwise {
 				self.expr(otherwise)
 			} else {
-				true
+				Ok(())
 			};
 		}
-		let writes = self.writes.of(expr);
+		let writes = self.current_writes().of(expr);
 		let saved = self.save(writes);
 		let facts_mark = self.facts.mark();
 
 		self.facts.assume_truthy(&self.function, condition);
-		let then = self.build_arm(Some(then), writes);
+		let then = self.build_arm(Some(then), writes)?;
 		self.facts.truncate(facts_mark);
 
 		self.restore(writes, saved);
 		self.facts.assume_falsy(&self.function, condition);
-		let otherwise = self.build_arm(otherwise, writes);
+		let otherwise = self.build_arm(otherwise, writes)?;
 		self.facts.truncate(facts_mark);
 
-		self.saved.truncate(saved);
+		self.frame.saved.truncate(saved);
 		if then.is_pure()
 			&& otherwise.is_pure()
 			&& let Some(values) =
@@ -770,7 +1090,7 @@ impl Builder<'_> {
 		{
 			self.sequence.truncate(then.effects.start);
 			self.bind(&values, writes);
-			return true;
+			return Ok(());
 		}
 		let then_live = then.row.is_some();
 		let else_live = otherwise.row.is_some();
@@ -808,28 +1128,45 @@ impl Builder<'_> {
 				_ => {}
 			}
 		}
-		live
+		if live {
+			Ok(())
+		} else {
+			Err(BuildHalt::Diverged)
+		}
 	}
 
 	/// Build `expr` (`None`: an absent `else`) as an arm, leaving its
 	/// effects on the sequence for [`Self::close_arm`].
-	fn build_arm(&mut self, expr: Option<ExprId>, writes: Run) -> Arm {
+	fn build_arm(
+		&mut self,
+		expr: Option<ExprId>,
+		writes: Run,
+	) -> Result<Arm, BuildHalt> {
 		let start = self.sequence.len();
 		let base = self.built.len();
-		let falls_through = expr.is_none_or(|expr| self.expr(expr));
+		let falls_through = match expr {
+			Some(expr) => match self.expr(expr) {
+				Ok(()) => true,
+				Err(BuildHalt::Diverged) => false,
+				Err(BuildHalt::BudgetExceeded) => {
+					return Err(BuildHalt::BudgetExceeded);
+				}
+			},
+			None => true,
+		};
 		let row = falls_through.then(|| {
 			row(
-				&self.writes.locals[writes.range()],
-				&self.bindings,
+				&self.current_writes().locals[writes.range()],
+				&self.frame.bindings,
 				&self.built[base..],
 			)
 			.collect()
 		});
 		self.built.truncate(base);
-		Arm {
+		Ok(Arm {
 			effects: start..self.sequence.len(),
 			row,
-		}
+		})
 	}
 
 	/// The values of an `if` on `condition` whose arms ran no effect and
@@ -903,12 +1240,18 @@ impl Builder<'_> {
 	/// take the first, and the rest are pushed as results.
 	fn bind(&mut self, values: &[NodeId], writes: Run) {
 		let (locals, results) = values.split_at(writes.len());
-		for (&local, &value) in
-			self.writes.locals[writes.range()].iter().zip(locals)
-		{
-			self.bindings[usize::from(local)] = value;
+		let Self {
+			frame,
+			inliner,
+			root_writes,
+			built,
+			..
+		} = self;
+		let sets = writes_for(inliner, root_writes, frame);
+		for (&local, &value) in sets.locals[writes.range()].iter().zip(locals) {
+			frame.bindings[usize::from(local)] = value;
 		}
-		self.built.extend_from_slice(results);
+		built.extend_from_slice(results);
 	}
 
 	fn switch(
@@ -918,16 +1261,15 @@ impl Builder<'_> {
 		cases: mir::CaseList,
 		default: Option<ExprId>,
 		ty: ValueType,
-	) -> bool {
-		if !self.expr(selector) {
-			return false;
-		}
+	) -> Result<(), BuildHalt> {
+		self.expr(selector)?;
 		let selector = self.pop();
 		let selector = self.facts.simplify(&mut self.function, selector);
 		let selector_resolved = self.function.resolve(selector);
 		if let NodeKind::Int(value) = self.function.kind(selector_resolved) {
 			let selector_ty = self.function.ty(selector_resolved);
 			let target = self
+				.frame
 				.body
 				.cases(cases)
 				.iter()
@@ -944,14 +1286,14 @@ impl Builder<'_> {
 				Some(body) => self.expr(body),
 				None => {
 					self.effect(Effect::Unreachable);
-					false
+					Err(BuildHalt::Diverged)
 				}
 			};
 		}
 		// Prune cases ruled out by dominating facts (`Ne(c)` or intervals).
 		let selector_range = self.facts.range_of(&self.function, selector);
 		let mut feasible = Cardinality::None;
-		for case in self.body.cases(cases) {
+		for case in self.frame.body.cases(cases) {
 			if self.facts.can_equal_with_range(
 				&self.function,
 				selector,
@@ -967,7 +1309,7 @@ impl Builder<'_> {
 					Some(body) => self.expr(body),
 					None => {
 						self.effect(Effect::Unreachable);
-						false
+						Err(BuildHalt::Diverged)
 					}
 				};
 			}
@@ -978,13 +1320,13 @@ impl Builder<'_> {
 			Cardinality::One(_) | Cardinality::Many => {}
 		}
 
-		let writes = self.writes.of(expr);
+		let writes = self.current_writes().of(expr);
 		let saved = self.save(writes);
 		let facts_mark = self.facts.mark();
 		let first = self.cases.len();
 		let start = self.sequence.len();
 		let mut live_cases = Cardinality::None;
-		for case in self.body.cases(cases) {
+		for case in self.frame.body.cases(cases) {
 			if !self.facts.can_equal_with_range(
 				&self.function,
 				selector,
@@ -995,26 +1337,29 @@ impl Builder<'_> {
 			}
 			self.restore(writes, saved);
 			self.facts.assume_int(&self.function, selector, case.value);
-			let arm = self.build_arm(Some(case.body), writes);
+			let arm = self.build_arm(Some(case.body), writes)?;
 			self.facts.truncate(facts_mark);
 			if arm.row.is_some() {
 				live_cases.push(case.value);
 			}
 			self.cases.push((case.value, arm));
 		}
-		let default = default.map(|default| {
-			self.restore(writes, saved);
-			for case in self.body.cases(cases) {
-				self.facts.assume_ne(&self.function, selector, case.value);
+		let default = match default {
+			Some(default) => {
+				self.restore(writes, saved);
+				for case in self.frame.body.cases(cases) {
+					self.facts.assume_ne(&self.function, selector, case.value);
+				}
+				let arm = self.build_arm(Some(default), writes)?;
+				self.facts.truncate(facts_mark);
+				if arm.row.is_some() {
+					live_cases = Cardinality::Many;
+				}
+				Some(arm)
 			}
-			let arm = self.build_arm(Some(default), writes);
-			self.facts.truncate(facts_mark);
-			if arm.row.is_some() {
-				live_cases = Cardinality::Many;
-			}
-			arm
-		});
-		self.saved.truncate(saved);
+			None => None,
+		};
+		self.frame.saved.truncate(saved);
 		let exit = self.open_join(writes, scalars(self.mir, ty).len());
 		let Self {
 			function,
@@ -1046,30 +1391,40 @@ impl Builder<'_> {
 		if live && let Cardinality::One(case_val) = live_cases {
 			self.facts.assume_int(&self.function, selector, case_val);
 		}
-		live
+		if live {
+			Ok(())
+		} else {
+			Err(BuildHalt::Diverged)
+		}
 	}
 
 	fn save(&mut self, writes: Run) -> usize {
-		let base = self.saved.len();
+		let base = self.frame.saved.len();
 		let Self {
-			saved,
-			writes: sets,
-			bindings,
+			frame,
+			inliner,
+			root_writes,
 			..
 		} = self;
-		saved.extend(
+		let sets = writes_for(inliner, root_writes, frame);
+		frame.saved.extend(
 			sets.locals[writes.range()]
 				.iter()
-				.map(|&local| bindings[usize::from(local)]),
+				.map(|&local| frame.bindings[usize::from(local)]),
 		);
 		base
 	}
 
 	fn restore(&mut self, writes: Run, base: usize) {
-		for (index, &local) in
-			self.writes.locals[writes.range()].iter().enumerate()
-		{
-			self.bindings[usize::from(local)] = self.saved[base + index];
+		let Self {
+			frame,
+			inliner,
+			root_writes,
+			..
+		} = self;
+		let sets = writes_for(inliner, root_writes, frame);
+		for (index, &local) in sets.locals[writes.range()].iter().enumerate() {
+			frame.bindings[usize::from(local)] = frame.saved[base + index];
 		}
 	}
 
@@ -1078,20 +1433,30 @@ impl Builder<'_> {
 		let join =
 			JoinId::new(u32::try_from(self.function.joins.len()).unwrap());
 		let start = self.function.columns.len();
-		let locals = &self.writes.locals[writes.range()];
-		self.function
+		let Self {
+			function,
+			frame,
+			inliner,
+			root_writes,
+			pool,
+			open,
+			..
+		} = self;
+		let locals =
+			&writes_for(inliner, root_writes, frame).locals[writes.range()];
+		function
 			.columns
 			.extend(locals.iter().map(|&local| Column::Local(local)));
-		self.function
+		function
 			.columns
 			.extend((0..results as u32).map(Column::Result));
-		self.function.joins.push(super::Join {
-			columns: Run::of(start, self.function.columns.len()),
+		function.joins.push(super::Join {
+			columns: Run::of(start, function.columns.len()),
 			rows: 0,
 			edges: 0,
 		});
-		let rows = self.pool.pop().unwrap_or_default();
-		self.open.push(OpenJoin {
+		let rows = pool.pop().unwrap_or_default();
+		open.push(OpenJoin {
 			join,
 			rows,
 			edges: 0,
@@ -1104,11 +1469,13 @@ impl Builder<'_> {
 	fn add_row(&mut self, join: JoinId, writes: Run, base: usize) -> u32 {
 		let Self {
 			open,
-			writes: sets,
-			bindings,
+			frame,
+			inliner,
+			root_writes,
 			built,
 			..
 		} = self;
+		let sets = writes_for(inliner, root_writes, frame);
 		let open = open
 			.iter_mut()
 			.rev()
@@ -1116,7 +1483,7 @@ impl Builder<'_> {
 			.expect("a branch inside its join's construct");
 		open.push_row(row(
 			&sets.locals[writes.range()],
-			bindings,
+			&frame.bindings,
 			&built[base..],
 		))
 	}
@@ -1132,11 +1499,13 @@ impl Builder<'_> {
 	) -> u32 {
 		let Self {
 			open,
-			writes: sets,
-			bindings,
+			frame,
+			inliner,
+			root_writes,
 			built,
 			..
 		} = self;
+		let sets = writes_for(inliner, root_writes, frame);
 		let open = open
 			.iter_mut()
 			.rev()
@@ -1147,7 +1516,7 @@ impl Builder<'_> {
 			built[base..].iter().copied().chain(
 				sets.locals[writes.range()][params..]
 					.iter()
-					.map(|&local| bindings[usize::from(local)]),
+					.map(|&local| frame.bindings[usize::from(local)]),
 			),
 		)
 	}
@@ -1193,8 +1562,9 @@ impl Builder<'_> {
 				self.function.push(phi, ty)
 			};
 			if column < writes.len() {
-				let local = self.writes.locals[writes.start as usize + column];
-				self.bindings[usize::from(local)] = value;
+				let local = self.current_writes().locals
+					[writes.start as usize + column];
+				self.frame.bindings[usize::from(local)] = value;
 			} else {
 				self.built.push(value);
 			}
@@ -1247,6 +1617,22 @@ impl Builder<'_> {
 /// Per MIR join construct (`Block`, `Loop`, `IfElse`, `Switch`), the locals
 /// its subtree writes, each once; a `Loop`'s parameter locals first, in
 /// order.
+fn writes_for<'a>(
+	inliner: &'a Option<Inliner<'_>>,
+	root_writes: &'a WriteSets,
+	frame: &Frame<'_>,
+) -> &'a WriteSets {
+	if frame.return_target.is_none() {
+		root_writes
+	} else {
+		inliner
+			.as_ref()
+			.expect("inlined frame requires inliner")
+			.write_sets
+			.get(frame.id)
+	}
+}
+
 struct WriteSets {
 	locals: Vec<LocalIndex>,
 	/// By `ExprId`; empty for anything but a join construct.

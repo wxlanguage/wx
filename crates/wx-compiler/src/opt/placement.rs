@@ -131,6 +131,7 @@ impl<'a> Placement<'a> {
 				| NodeKind::SimdBinary(..)
 				| NodeKind::Splat(..)
 				| NodeKind::ExtractLane(..)
+				| NodeKind::ReplaceLane(..)
 				| NodeKind::VectorNew(..) => continue,
 				NodeKind::Int(_)
 				| NodeKind::Float(_)
@@ -600,6 +601,7 @@ fn is_computation(kind: NodeKind) -> bool {
 			| NodeKind::SimdBinary(..)
 			| NodeKind::Splat(..)
 			| NodeKind::ExtractLane(..)
+			| NodeKind::ReplaceLane(..)
 			| NodeKind::VectorNew(..)
 	)
 }

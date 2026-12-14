@@ -7,7 +7,7 @@ use package("wasi")::<M = heap>::{Fd, IoScratch};
 use package("alloc")::BumpAllocator;
 
 func main() {
-    local arena = BumpAllocator::<Mem = heap>::bootstrap(heap);
+    local arena = BumpAllocator::bootstrap(heap);
     local scratch = IoScratch::new_in(arena);
     local buffer = arena.allocate_slice_uninit::<T = u8>(4096);
     loop {

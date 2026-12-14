@@ -76,6 +76,11 @@ impl InferenceTable {
 		self.states.is_empty()
 	}
 
+	/// Read-only lookup of why `var` was created.
+	pub(in crate::tir) fn origin(&self, var: InferVarIdx) -> InferVarOrigin {
+		self.infos[usize::from(var)].origin
+	}
+
 	/// Read-only lookup of `var`'s bound type, if any. Follows `Link`s without
 	/// path compression so it works on `&self` (e.g. for formatting and LSP).
 	pub fn get(&self, mut var: InferVarIdx) -> Option<TypeIndex> {
@@ -210,6 +215,14 @@ impl InferenceTable {
 					types.intern(Type::Slice { of: next_of })
 				}
 			}
+			Type::Singleton { value } => {
+				let next_value = self.resolve_readonly(types, value);
+				if next_value == value {
+					ty
+				} else {
+					types.intern(Type::Singleton { value: next_value })
+				}
+			}
 			Type::Array { of, length } => {
 				let next_of = self.resolve_readonly(types, of);
 				let next_length = self.resolve_readonly(types, length);
@@ -241,7 +254,8 @@ impl InferenceTable {
 			| Type::V128
 			| Type::Vector { .. }
 			| Type::GenericParam { .. }
-			| Type::Value { .. } => ty,
+			| Type::IntValue { .. }
+			| Type::CharValue(_) => ty,
 		}
 	}
 
@@ -443,6 +457,14 @@ impl InferenceTable {
 					types.intern(Type::Slice { of: next_of })
 				}
 			}
+			Type::Singleton { value } => {
+				let next_value = self.resolve(types, value);
+				if next_value == value {
+					ty
+				} else {
+					types.intern(Type::Singleton { value: next_value })
+				}
+			}
 			Type::Array { of, length } => {
 				let next_of = self.resolve(types, of);
 				let next_length = self.resolve(types, length);
@@ -474,7 +496,8 @@ impl InferenceTable {
 			| Type::V128
 			| Type::Vector { .. }
 			| Type::GenericParam { .. }
-			| Type::Value { .. } => ty,
+			| Type::IntValue { .. }
+			| Type::CharValue(_) => ty,
 		}
 	}
 
@@ -546,6 +569,7 @@ impl InferenceTable {
 				self.occurs(types, root, to) || self.occurs(types, root, memory)
 			}
 			Type::Slice { of } => self.occurs(types, root, of),
+			Type::Singleton { value } => self.occurs(types, root, value),
 			Type::Array { of, length } => {
 				self.occurs(types, root, of) || self.occurs(types, root, length)
 			}
@@ -755,6 +779,9 @@ impl InferenceTable {
 			(Type::Slice { of: oa }, Type::Slice { of: ob }) => {
 				self.unify_inner(types, oa, ob, false)
 			}
+			(Type::Singleton { value: va }, Type::Singleton { value: vb }) => {
+				self.unify_inner(types, va, vb, false)
+			}
 			(
 				Type::Array { of: oa, length: la },
 				Type::Array { of: ob, length: lb },
@@ -844,6 +871,7 @@ impl InferenceTable {
 				self.bind_to_error(types, memory);
 			}
 			Type::Slice { of } => self.bind_to_error(types, of),
+			Type::Singleton { value } => self.bind_to_error(types, value),
 			Type::Array { of, length } => {
 				self.bind_to_error(types, of);
 				self.bind_to_error(types, length);

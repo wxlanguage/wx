@@ -70,14 +70,14 @@ pub struct Char(value: u32);
 /// A reference to a function of any signature: a Wasm `funcref`.
 pub type funcref;
 
-/// The literal kinds `const_int`, `const_float` and `const_char` describe
+/// The literal kinds `int`, `float` and `char` describe
 /// literals and constants with no concrete type yet
-/// (`const X: const_int = 4;`), which takes its type where it is used.
-pub type const_int;
+/// (`const X: int = 4;`), which takes its type where it is used.
+pub type int;
 /// An untyped floating constant. Its exact decimal value is preserved until
 /// a use supplies `f32` or `f64`. Binary arithmetic is not supported yet.
-pub type const_float;
-pub type const_char;
+pub type float;
+pub type char;
 
 pub trait Add: StackValue {
     func add(self: Self, rhs: Self) -> Self;
@@ -604,7 +604,7 @@ pub trait Slice {
 /// implements it for every array.
 #[intrinsic]
 pub trait Array: Slice {
-    const LEN: const_int;
+    const LEN: int;
 
     func as_slice<Mem: Memory>(self: Mem::&Self) -> Mem::&[Self::Value] where (
         Self: Sized + Array::{ const LEN: Mem::Size, Value: Sized },
@@ -2461,8 +2461,8 @@ pub trait StackValue {
 /// stride between elements of an array.
 #[intrinsic]
 pub trait Sized {
-    const SIZE: const_int;
-    const ALIGN: const_int;
+    const SIZE: int;
+    const ALIGN: int;
 }
 
 /// The types of a single Wasm value.
