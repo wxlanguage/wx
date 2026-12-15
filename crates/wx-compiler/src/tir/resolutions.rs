@@ -1332,7 +1332,7 @@ mod tests {
 		let a = Analysis::clean(indoc! {"
 			func take(x: u32) {}
 			func f(x: u32) -> u32 {
-				take{ x: 1 };
+				take{ x = 1 };
 				take{ x };
 				x
 			}
@@ -1341,7 +1341,7 @@ mod tests {
 			function: a.function_index("take"),
 			parameter: ParamIdx::new(0),
 		};
-		assert_eq!(a.label("{ x: 1", "x"), selection);
+		assert_eq!(a.label("{ x = 1", "x"), selection);
 		assert_eq!(
 			a.shorthand("{ x }", "x"),
 			Some(Shorthand {
@@ -1356,8 +1356,8 @@ mod tests {
 		let a = Analysis::clean(indoc! {"
 			struct S(other: u32, value: u32);
 			func f(value: u32) -> u32 {
-				local _ = S{ other: 0, value: 1 };
-				local _ = S{ other: 0, value };
+				local _ = S{ other = 0, value = 1 };
+				local _ = S{ other = 0, value };
 				value
 			}
 		"});
@@ -1365,7 +1365,7 @@ mod tests {
 			owner: FieldOwner::Struct(a.struct_index("S")),
 			field: FieldIdx::new(1),
 		};
-		assert_eq!(a.label("value: 1", "value"), field);
+		assert_eq!(a.label("value = 1", "value"), field);
 		assert_eq!(
 			a.shorthand("value };", "value"),
 			Some(Shorthand {
@@ -1825,7 +1825,7 @@ mod tests {
 			struct S(value: u32);
 			func f(s: S, x: u32) -> u32 {
 				local _ = s.missing(x);
-				local _ = s.missing{ value: x };
+				local _ = s.missing{ value = x };
 				local _ = s.absent;
 				x
 			}
@@ -1843,8 +1843,8 @@ mod tests {
 		assert_eq!(a.value("s.missing", "s"), receiver);
 		assert_eq!(a.value("s.absent", "s"), receiver);
 		assert_eq!(a.value("missing(x)", "x"), argument);
-		assert_eq!(a.value("value: x", "x"), argument);
-		assert_eq!(a.at("value: x", "value"), None);
+		assert_eq!(a.value("value = x", "x"), argument);
+		assert_eq!(a.at("value = x", "value"), None);
 		assert_eq!(a.value("\n\tx\n", "x"), argument);
 		assert_eq!(a.at("s.missing", "missing"), None);
 		assert_eq!(a.at("s.absent", "absent"), None);
@@ -1855,7 +1855,7 @@ mod tests {
 		let a = Analysis::new(indoc! {"
 			func take(x: u32, y: u32) {}
 			func f(x: u32) -> u32 {
-				take{ x, y: missing };
+				take{ x, y = missing };
 				x
 			}
 		"});
@@ -1874,13 +1874,13 @@ mod tests {
 			})
 		);
 		assert_eq!(
-			a.label("y: missing", "y"),
+			a.label("y = missing", "y"),
 			Reference::Parameter {
 				function: a.function_index("take"),
 				parameter: ParamIdx::new(1)
 			}
 		);
-		assert_eq!(a.at("y: missing", "missing"), None);
+		assert_eq!(a.at("y = missing", "missing"), None);
 		assert_eq!(
 			a.value("\n\tx\n", "x"),
 			Reference::Local {
@@ -1897,7 +1897,7 @@ mod tests {
 			func f(x: u32) -> u32 {
 				missing(x);
 				S::absent{ x };
-				<Missing>::absent{ value: x };
+				<Missing>::absent{ value = x };
 				x
 			}
 		"});
@@ -1906,10 +1906,10 @@ mod tests {
 			owner: BodyOwner::Function(a.function_index("f")),
 			local: LocalIdx::new(0),
 		};
-		for context in ["missing(x)", "{ x }", "value: x", "\n\tx\n"] {
+		for context in ["missing(x)", "{ x }", "value = x", "\n\tx\n"] {
 			assert_eq!(a.value(context, "x"), expected);
 		}
-		assert_eq!(a.at("value: x", "value"), None);
+		assert_eq!(a.at("value = x", "value"), None);
 	}
 
 	#[test]

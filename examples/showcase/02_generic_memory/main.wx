@@ -5,9 +5,9 @@
 // serves a 32-bit memory and a 64-bit memory (the memory64 proposal) alike.
 // The generic function compiles once per memory it is used with, to plain
 // loads and stores with that memory's index.
-#[memory_limits{ min_pages: 1 }]
+#[memory_limits{ min_pages = 1 }]
 memory small: u32;
-#[memory_limits{ min_pages: 1 }]
+#[memory_limits{ min_pages = 1 }]
 memory big: u64;
 
 func sum<M: Memory>(bytes: M::&[u8]) -> u32 {

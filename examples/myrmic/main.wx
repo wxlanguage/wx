@@ -8,7 +8,7 @@
 //
 //   use package("myrmic")::<M = heap> as myrmic;
 //
-//   #[memory_limits{ min_pages: 1 }]
+//   #[memory_limits{ min_pages = 1 }]
 //   memory heap: u32;
 //
 //   func init(meta: myrmic::Metadata, arg_size: u32) -> myrmic::HandlerResult { ... }

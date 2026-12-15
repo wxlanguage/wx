@@ -5,7 +5,7 @@
 // write or compute an index, and adding an import cannot change existing code.
 // Because the memory is in the type, the host function `log` receives text from
 // exactly the memory the module exports.
-#[memory_limits{ min_pages: 1 }]
+#[memory_limits{ min_pages = 1 }]
 memory io: u32;
 
 import "env" as env {

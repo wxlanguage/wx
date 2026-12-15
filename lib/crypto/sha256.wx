@@ -9,7 +9,7 @@
 // hasher is a `Sha256` in memory the caller supplies.
 use ptr::RawPtr;
 
-#[memory_limits{ min_pages: 1, max_pages: 1 }]
+#[memory_limits{ min_pages = 1, max_pages = 1 }]
 memory scratch: u32;
 
 const K: scratch::&[u32; 64] = [

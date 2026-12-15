@@ -316,7 +316,7 @@ impl<T: StackValue> Option<T> {
     /// The value `value`.
     #[inline]
     pub func some(value: T) -> Self {
-        Option{ is_some: True, value }
+        Option{ is_some = True, value }
     }
 
     #[inline]
@@ -347,7 +347,7 @@ impl<T: Default> Option<T> {
     /// No value.
     #[inline]
     pub func none() -> Self {
-        Option{ is_some: False, value: T::default() }
+        Option{ is_some = False, value = T::default() }
     }
 }
 
@@ -2544,14 +2544,14 @@ impl<Mem: Memory> Layout<Mem> {
     pub func of<
         T: Sized::{ const SIZE: Mem::Size, const ALIGN: Mem::Size },
     >() -> Self {
-        Self{ size: T::SIZE, align: T::ALIGN }
+        Self{ size = T::SIZE, align = T::ALIGN }
     }
 
     #[inline]
     pub func array<T: Sized::{ const SIZE: Mem::Size, const ALIGN: Mem::Size }>(
         count: Mem::Size,
     ) -> Self {
-        Self{ align: T::ALIGN, size: T::SIZE * count }
+        Self{ align = T::ALIGN, size = T::SIZE * count }
     }
 
     #[inline]

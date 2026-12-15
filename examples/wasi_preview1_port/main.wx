@@ -47,7 +47,7 @@ use ptr::RawPtr;
 
 use package("alloc") as alloc;
 
-#[memory_limits{ min_pages: 1 }]
+#[memory_limits{ min_pages = 1 }]
 memory heap: u32;
 // ── Plain scalar typedefs ───────────────────────────────────────────────────
 type Size = u32;
@@ -692,10 +692,10 @@ func main() {
     // real host wrote into — proves the struct's byte layout actually lines
     // up, not just that wx accepted the declaration.
     local stat_ptr = alloc.allocate_value(Fdstat{
-        fs_filetype: Filetype::Unknown,
-        fs_flags: 0,
-        fs_rights_base: 0,
-        fs_rights_inheriting: 0,
+        fs_filetype = Filetype::Unknown,
+        fs_flags = 0,
+        fs_rights_base = 0,
+        fs_rights_inheriting = 0,
     });
     if (wasi::fd_fdstat_get(Fd::Stdout, stat_ptr) != Errno::Success) { trap() };
     write_all(Fd::Stdout, "fd_fdstat_get: fs_filetype=");
@@ -709,22 +709,22 @@ func main() {
     // `Subscription` nests two levels deep (`u.clock`) — plain nested struct
     // literals, same as any other struct.
     local sub_ptr = alloc.allocate_value(Subscription{
-        userdata: 0,
-        u: SubscriptionU{
-            tag: Eventtype::Clock,
-            clock: SubscriptionClock{
-                id: ClockId::Monotonic,
-                timeout: 5000000,
-                precision: 0,
-                flags: 0,
+        userdata = 0,
+        u = SubscriptionU{
+            tag = Eventtype::Clock,
+            clock = SubscriptionClock{
+                id = ClockId::Monotonic,
+                timeout = 5000000,
+                precision = 0,
+                flags = 0,
             },
         },
     });
     local event_ptr = alloc.allocate_value(Event{
-        userdata: 0,
-        error: Errno::Success,
-        event_type: Eventtype::Clock,
-        fd_readwrite: EventFdReadwrite{ nbytes: 0, flags: 0 },
+        userdata = 0,
+        error = Errno::Success,
+        event_type = Eventtype::Clock,
+        fd_readwrite = EventFdReadwrite{ nbytes = 0, flags = 0 },
     });
     local nevents_ptr = alloc.allocate_value::<T = u32>(0);
     local poll_result = wasi::poll_oneoff(sub_ptr, event_ptr, 1, nevents_ptr);
@@ -739,12 +739,12 @@ func main() {
     // read the same bytes back through the smaller one
     // (`SubscriptionFdReadwrite`), which must see 1.
     local scratch = alloc.allocate_value(SubscriptionU{
-        tag: Eventtype::FdRead,
-        clock: SubscriptionClock{
-            id: ClockId::Monotonic,
-            timeout: 0,
-            precision: 0,
-            flags: 0,
+        tag = Eventtype::FdRead,
+        clock = SubscriptionClock{
+            id = ClockId::Monotonic,
+            timeout = 0,
+            precision = 0,
+            flags = 0,
         },
     });
     local recovered = subscription_u_as_fd_readwrite(scratch).file_descriptor;

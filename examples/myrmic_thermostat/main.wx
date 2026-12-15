@@ -12,7 +12,7 @@
 //     event handling (`event_window_opened`, `event_window_closed`)
 
 /// Single 64 KiB page — fixed scratch workspace after static data, no allocator.
-#[memory_limits{ min_pages: 1, max_pages: 1 }]
+#[memory_limits{ min_pages = 1, max_pages = 1 }]
 memory heap: u32;
 
 use package("myrmic")::<M = heap> as myrmic;
@@ -67,12 +67,12 @@ func workspace() -> Workspace {
     local start = if (end == 0) { 8 } else { end };
     local base = RawPtr::<Mem = heap, T = u8>::from_addr(start).align_up(8);
     Workspace{
-        ts_slot: base.cast::<U = u64>().as_ptr(),
-        id_slot: base.add(8).cast::<U = u32>().as_ptr(),
-        req_buf: ptr::slice_from_parts_mut(base.add(16).as_ptr(), 256),
-        rsp_buf: ptr::slice_from_parts_mut(base.add(272).as_ptr(), 128),
-        val_buf: ptr::slice_from_parts_mut(base.add(400).as_ptr(), 64),
-        arg_buf: ptr::slice_from_parts_mut(base.add(464).as_ptr(), 64),
+        ts_slot = base.cast::<U = u64>().as_ptr(),
+        id_slot = base.add(8).cast::<U = u32>().as_ptr(),
+        req_buf = ptr::slice_from_parts_mut(base.add(16).as_ptr(), 256),
+        rsp_buf = ptr::slice_from_parts_mut(base.add(272).as_ptr(), 128),
+        val_buf = ptr::slice_from_parts_mut(base.add(400).as_ptr(), 64),
+        arg_buf = ptr::slice_from_parts_mut(base.add(464).as_ptr(), 64),
     }
 }
 
@@ -255,10 +255,10 @@ func run_control_step(ws: Workspace) -> HandlerResult {
     }
 
     local next_state = State{
-        mode: decision.mode,
-        last_temp_c: temp_c,
-        fan_duty: decision.fan_duty,
-        samples: prev.samples + 1,
+        mode = decision.mode,
+        last_temp_c = temp_c,
+        fan_duty = decision.fan_duty,
+        samples = prev.samples + 1,
     };
     if (save_state(next_state, ws).is_err()) {
         return myrmic::fail("failed to persist thermostat state");
@@ -306,10 +306,10 @@ func handle_missing_sensor(
         return myrmic::fail("failed to shut off actuators");
     }
     local next_state = State{
-        mode: Mode::SensorMissing,
-        last_temp_c: prev.last_temp_c,
-        fan_duty: 0.0,
-        samples: prev.samples,
+        mode = Mode::SensorMissing,
+        last_temp_c = prev.last_temp_c,
+        fan_duty = 0.0,
+        samples = prev.samples,
     };
     if (save_state(next_state, ws).is_err()) {
         return myrmic::fail("failed to persist safe-shutoff state");
@@ -419,9 +419,9 @@ func set_target(meta: Metadata, arg_size: u32) -> HandlerResult {
     if (cfg_res.is_err()) { return myrmic::fail("failed to load config") };
     local old_cfg = cfg_res.unwrap();
     local new_cfg = Config{
-        target_c: dec.value,
-        hysteresis_c: old_cfg.hysteresis_c,
-        poll_ms: old_cfg.poll_ms,
+        target_c = dec.value,
+        hysteresis_c = old_cfg.hysteresis_c,
+        poll_ms = old_cfg.poll_ms,
     };
     if (save_config(new_cfg, ws).is_err()) {
         return myrmic::fail("failed to save updated target");
@@ -497,10 +497,10 @@ func on_window_opened(meta: Metadata, arg_size: u32) -> HandlerResult {
     }
 
     local next_state = State{
-        mode: Mode::Paused,
-        last_temp_c: prev.last_temp_c,
-        fan_duty: 0.0,
-        samples: prev.samples,
+        mode = Mode::Paused,
+        last_temp_c = prev.last_temp_c,
+        fan_duty = 0.0,
+        samples = prev.samples,
     };
     if (save_state(next_state, ws).is_err()) {
         return myrmic::fail("failed to save paused state");

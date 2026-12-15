@@ -3306,12 +3306,12 @@ mod tests {
 			func run() -> i32 {
 				local mut x: i32 = 0;
 				local a: i32 = core::intrinsics::i32_sub{
-					b: block { x = x + 1; x },
-					a: block { x = x + 1; x },
+					b = block { x = x + 1; x },
+					a = block { x = x + 1; x },
 				};
 				local b: i32 = subtract{
-					b: block { x = x + 1; x },
-					a: block { x = x + 1; x },
+					b = block { x = x + 1; x },
+					a = block { x = x + 1; x },
 				};
 				a * 100 + b * 10 + x
 			}
@@ -3330,10 +3330,10 @@ mod tests {
 			struct Point(x: i32, y: i32);
 			func add(a: i32, b: i32) -> i32 { a + b }
 			impl Point {
-				func sum(self: Self) -> i32 { add{ b: self.y, a: self.x } }
+				func sum(self: Self) -> i32 { add{ b = self.y, a = self.x } }
 			}
 			func named() -> i32 {
-				match (Point{ y: 2, x: 1 }: Point) {
+				match (Point{ y = 2, x = 1 }: Point) {
 					Point{ x, y } => Point{ x, y }.sum(),
 				}
 			}
@@ -3348,7 +3348,7 @@ mod tests {
 					if (i == 3) { break total };
 					match (i) {
 						0 => continue (i + 1, total + 2),
-						1 => continue :state { total: total + 3, i: i + 1 },
+						1 => continue :state { total = total + 3, i = i + 1 },
 						_ => (i + 1, total + 5),
 					}
 				}
@@ -3379,9 +3379,9 @@ mod tests {
 			func run() -> i32 {
 				local mut x: i32 = 0;
 				local p: Value = Value{
-					b: block { x = x + 1; x },
-					marker: block { x = x + 1; () },
-					a: block { x = x + 1; x },
+					b = block { x = x + 1; x },
+					marker = block { x = x + 1; () },
+					a = block { x = x + 1; x },
 				};
 				p.a * 100 + p.b * 10 + x
 			}
@@ -4033,7 +4033,7 @@ mod tests {
 	#[test]
 	fn a_values_bytes_are_read_as_memory_holds_them() {
 		let source = r#"
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
 			struct Pair(mut low: u16, mut high: u32);
 			func bytes(at: u32) -> u32 {
@@ -4690,7 +4690,7 @@ mod tests {
 	#[test]
 	fn a_slice_parameter_is_indexed_against_its_length() {
 		let source = r#"
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
 			func at(s: heap::&[u8], i: u32) -> u8 { s[i] }
 			export { at as "at", heap as "heap" }
@@ -4788,7 +4788,7 @@ mod tests {
 	#[test]
 	fn same_slot_types_with_distinct_layouts_coexist_in_one_module() {
 		let source = r#"
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
 			struct Sorted(a: u8, b: i64, c: u8);
 			#[fixed_order]
@@ -4823,7 +4823,7 @@ mod tests {
 	#[test]
 	fn places_through_an_unsized_struct_reach_its_fields() {
 		let source = r#"
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
 			struct Text(bytes: [u8]);
 			impl Text {
@@ -4878,7 +4878,7 @@ mod tests {
 	#[test]
 	fn runtime_offsets_and_strides_read_the_counts() {
 		let source = r#"
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
 			struct Pair(first: [u8], second: [u32]);
 			struct Rows(tag: u8, rows: [[u8]]);
@@ -4924,7 +4924,7 @@ mod tests {
 	#[test]
 	fn nested_and_repeated_unsized_structs_read_their_counts() {
 		let source = r#"
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
 			struct Text(bytes: [u8]);
 			struct Message(header: u32, payload: [u8]);
@@ -4974,7 +4974,7 @@ mod tests {
 	#[test]
 	fn stores_through_an_unsized_struct_reach_its_fields() {
 		let source = r#"
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
 			struct Pair(mut first: [u8], mut second: [u32]);
 			struct Text(mut bytes: [u8]);
@@ -5032,7 +5032,7 @@ mod tests {
 	#[test]
 	fn a_generic_unsized_struct_is_laid_out_per_instance() {
 		let source = r#"
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
 			struct Tagged<T>(value: T, name: [u8]);
 			func read<M: Memory, T: Sized + StackValue>(
@@ -5076,7 +5076,7 @@ mod tests {
 	#[test]
 	fn chars_walk_from_either_end_and_validation_says_where_it_stops() {
 		let source = r#"
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
 			func code(c: Char) -> u32 { intrinsics::transmute(c) }
 			func valid_up_to(bytes: heap::&[u8]) -> u32 { String::valid_up_to(bytes) }
@@ -5171,7 +5171,7 @@ mod tests {
 	fn a_builder_writes_formatted_values_and_text() {
 		let source = r#"
 			use fmt::WriteStr;
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
 			func write(at: u32, capacity: u32) -> u32 {
 				local zero: u32 = 0;
@@ -5227,7 +5227,7 @@ mod tests {
 	fn a_builder_writes_a_bool() {
 		let source = r#"
 			use fmt::WriteStr;
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
 			func start() -> u32 { intrinsics::transmute(heap::DATA_END) }
 			func write(yes: u32) -> u32 {
@@ -5268,7 +5268,7 @@ mod tests {
 	fn hex_writes_an_integer_in_lowercase_without_leading_zeros() {
 		let source = r#"
 			use fmt::WriteStr;
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
 			func write(at: u32) -> u32 {
 				local zero: u32 = 0;
@@ -5325,7 +5325,7 @@ mod tests {
 	fn octal_writes_an_integer_without_leading_zeros() {
 		let source = r#"
 			use fmt::WriteStr;
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
 			func write(at: u32) -> u32 {
 				local zero: u32 = 0;
@@ -5382,7 +5382,7 @@ mod tests {
 	fn binary_writes_an_integer_without_leading_zeros() {
 		let source = r#"
 			use fmt::WriteStr;
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
 			func write(at: u32) -> u32 {
 				local zero: u32 = 0;
@@ -5486,9 +5486,9 @@ mod tests {
 	#[test]
 	fn a_string_literal_is_placed_as_a_string() {
 		let source = r#"
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory wide: u64;
 			const GREETING: heap::&String = "héllo";
 			func count<M: Memory>() -> M::Size { local s: M::&String = "wörld!"; s.char_count() }
@@ -5587,7 +5587,7 @@ mod tests {
 	#[test]
 	fn a_string_reads_its_utf8_through_the_pointer() {
 		let source = r#"
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
 			func text(bytes: heap::&[u8]) -> heap::&String {
 				String::from_utf8(bytes)
@@ -5677,7 +5677,7 @@ mod tests {
 	#[test]
 	fn strings_are_walked_by_chars_and_written_by_a_builder() {
 		let source = r#"
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
 			func text(bytes: heap::&[u8]) -> heap::&String {
 				String::from_utf8(bytes)
@@ -5756,7 +5756,7 @@ mod tests {
 	#[test]
 	fn a_pointer_to_a_wrapped_slice_keeps_its_length() {
 		let source = r#"
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
 			struct String(bytes: [u8]);
 			func as_bytes<M: Memory>(s: M::&String) -> M::&[u8] { intrinsics::transmute(s) }
@@ -5985,7 +5985,7 @@ mod tests {
 		let source = r#"
             struct Pair<T>(first: T, second: T);
             func sum(p: Pair<i32>) -> i32 { p.first + p.second }
-            func run() -> i32 { sum(Pair{ first: 3, second: 4 }) }
+            func run() -> i32 { sum(Pair{ first = 3, second = 4 }) }
             export { run as "run" }
         "#;
 		let (mut store, instance) = instantiate(source);
@@ -6664,7 +6664,7 @@ mod tests {
 		let source = r#"
             struct Point(x: i32, y: i32);
             func run() -> i32 {
-                local Point{ x: a, y: b } = Point{ x: 1, y: 2 };
+                local Point{ x: a, y: b } = Point{ x = 1, y = 2 };
                 a * 10 + b
             }
             export { run as "run" }
@@ -7765,7 +7765,7 @@ mod tests {
             trait Fallback: StackValue { func send(self: Self) -> i32; }
             impl<S> Conn<S>: Fallback { func send(self: Self) -> i32 { 99 } }
             impl<S: CanSend> Conn<S> { func send(self: Self) -> i32 { self.fd + 1 } }
-            func run() -> i32 { Conn::<S = Open>{ fd: 41 }.send() }
+            func run() -> i32 { Conn::<S = Open>{ fd = 41 }.send() }
             export { run as "run" }
         "#;
 		let (mut store, instance) = instantiate(source);
@@ -7789,7 +7789,7 @@ mod tests {
                 func combine(self: Self, a: i32, b: i32) -> i32 { a - b }
             }
             func run() -> i32 {
-                Point(0, 0).combine{ b: 5, a: 10 }
+                Point(0, 0).combine{ b = 5, a = 10 }
             }
             export { run as "run" }
         "#;
@@ -7814,7 +7814,7 @@ mod tests {
                 func combine(self: Self, a: i32, b: i32) -> i32 { a - b }
             }
             func run() -> i32 {
-                Marker().combine{ b: 2, a: 9 }
+                Marker().combine{ b = 2, a = 9 }
             }
             export { run as "run" }
         "#;
@@ -8233,7 +8233,7 @@ mod tests {
 		let source = r#"
             struct Point(x: i32, y: i32);
             func run(a: i32, b: i32) -> i32 {
-                local p = Point{ x: a, y: b };
+                local p = Point{ x = a, y = b };
                 match (p) {
                     Point{ x: 0, y } => { y },
                     Point{ x, .. } => { x },
@@ -8695,7 +8695,7 @@ mod tests {
 		let source = r#"
             struct Wrapper(value: i32);
             func run(a: i32) -> i32 {
-                local w = Wrapper{ value: a };
+                local w = Wrapper{ value = a };
                 match (w) {
                     Wrapper{ value: 0 } => { 1 },
                     Wrapper{ value } => { value },
@@ -8719,7 +8719,7 @@ mod tests {
             struct Pair(a: i32, b: i32);
             struct Holder(pair: Pair);
             func run(a: i32, b: i32) -> i32 {
-                local h = Holder{ pair: Pair(a, b) };
+                local h = Holder{ pair = Pair(a, b) };
                 match (h) {
                     Holder{ pair: Pair(0, y) } => { y },
                     Holder{ pair } => { pair.a },
@@ -9032,8 +9032,8 @@ mod tests {
             func sum(n: u32) -> u32 {
                 loop (i: u32 = 0, total: u32 = 0) {
                     if (i == n) { break total };
-                    if (i == 2) { continue { total, i: i + 1 } };
-                    continue { i: i + 1, total: total + i }
+                    if (i == 2) { continue { total, i = i + 1 } };
+                    continue { i = i + 1, total = total + i }
                 }
             }
             export { sum as "sum" }
@@ -9067,7 +9067,7 @@ mod tests {
                     if (at >= n) { break taken };
                     at += 1;
                     if (at % 3 == 0) { at += 1 };
-                    continue { at, taken: taken + 1 }
+                    continue { at, taken = taken + 1 }
                 }
             }
             export { steps as "steps" }
@@ -9955,8 +9955,8 @@ mod tests {
 		}
 		func run() -> (i32, i32) {
 			log.set(0);
-			local value = P{ b: mark(1), empty: unit(2), a: mark(3) }
-				.combine{ y: mark(4), empty: unit(5), x: mark(6) };
+			local value = P{ b = mark(1), empty = unit(2), a = mark(3) }
+				.combine{ y = mark(4), empty = unit(5), x = mark(6) };
 			(value, log.get())
 		}
 		export { run }
@@ -9979,7 +9979,7 @@ mod tests {
 		func combine(a: i32, empty: (), b: i32) -> i32 { mark(9) }
 		func run() -> i32 {
 			log.set(0);
-			combine{ b: mark(1), empty: fail(), a: mark(3) }
+			combine{ b = mark(1), empty = fail(), a = mark(3) }
 		}
 		func read() -> i32 { log.get() }
 		export { run, read }
@@ -10222,7 +10222,7 @@ mod tests {
 	#[test]
 	fn an_item_type_parameter_reaches_its_item_through_self() {
 		let source = r#"
-			#[memory_limits{ min_pages: 2 }]
+			#[memory_limits{ min_pages = 2 }]
 			memory heap: u32;
 			global mut counter: i32 = 0;
 			func double(x: i32) -> i32 { x * 2 }
@@ -10321,7 +10321,7 @@ mod tests {
 	#[test]
 	fn a_constant_parameter_is_an_arrays_length() {
 		let source = r#"
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
 			struct Buf<const N: u32>(data: heap::&[u8; N]);
 			trait Count: StackValue { func count(self: Self) -> u32; }
@@ -10361,7 +10361,7 @@ mod tests {
 	#[test]
 	fn a_typed_length_fits_a_wider_memory() {
 		let source = r#"
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory wide: u64;
 			const TYPED: u32 = 4;
 			func typed() -> u64 {
@@ -10420,7 +10420,7 @@ mod tests {
 	#[test]
 	fn a_value_stored_through_a_pointer_is_read_back() {
 		let source = r#"
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
 			func run(address: u32, value: i32) -> i32 {
 				local p: heap::*i32 = intrinsics::transmute(address);
@@ -10443,7 +10443,7 @@ mod tests {
 		// Sorted by alignment: `value` at 0, `flag` at 4, `tag` at 5,
 		// padding to 8.
 		let source = r#"
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
 			struct Pixel(mut flag: Bool, value: u32, tag: u8);
 			func write(address: u32) {
@@ -10500,7 +10500,7 @@ mod tests {
 		// `Slot` is laid out `signal` at 0, `tag` at 2: the repr is read and
 		// addressed where the enum is, not loaded as a whole first.
 		let source = r#"
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
 			enum Signal(number: i16) { Hangup = 1, Interrupt = 258 }
 			struct Slot(tag: u8, signal: Signal);
@@ -10554,7 +10554,7 @@ mod tests {
 	fn a_compound_store_and_a_fields_address_go_through_the_place() {
 		// `Pair` is laid out `b` at 0, `a` at 8.
 		let source = r#"
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
 			struct Pair(mut a: u32, b: u64);
 			func bump(address: u32, by: u32) -> u32 {
@@ -10591,7 +10591,7 @@ mod tests {
 	#[test]
 	fn a_store_evaluates_its_value_before_its_address() {
 		let source = r#"
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
 			global mut trace: u32 = 0;
 			func address(at: u32) -> heap::*u32 {
@@ -10631,7 +10631,7 @@ mod tests {
 	#[test]
 	fn memory_intrinsics_and_limits_reach_the_module() {
 		let source = r#"
-			#[memory_limits{ min_pages: 1, max_pages: 3 }]
+			#[memory_limits{ min_pages = 1, max_pages = 3 }]
 			memory heap: u32;
 			struct Pair(a: u32, b: u64);
 			func grow() -> i32 { heap.grow(1) }
@@ -10703,7 +10703,7 @@ mod tests {
 	#[test]
 	fn a_pointer_into_a_64_bit_memory_is_an_i64() {
 		let source = r#"
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory heap: u64;
 			struct Pair(a: u32, mut b: u64);
 			func run(address: u64, value: u64) -> u64 {
@@ -10948,9 +10948,9 @@ mod tests {
 	#[test]
 	fn a_generic_memory_places_a_copy_per_instance() {
 		let source = r#"
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory wide: u64;
 			func hello<M: Memory>() -> M::&[u8] { "hello" }
 			func narrow() -> heap::&[u8] { hello::<M = heap>() }
@@ -11124,7 +11124,7 @@ mod tests {
 	#[test]
 	fn an_element_is_written_through_an_exclusive_pointer() {
 		let source = r#"
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
 			global mut calls: u32 = 0;
 			func words() -> heap::*[u32; 4] {
@@ -11212,7 +11212,7 @@ mod tests {
 	#[test]
 	fn slice_and_array_methods_lower() {
 		let source = r#"
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
 			func slice_len(s: heap::&[u32]) -> u32 { s.len() }
 			func by_path(s: heap::&[u32]) -> u32 { <[u32] as Slice>::len(s) }
@@ -11283,7 +11283,7 @@ mod tests {
 	#[test]
 	fn slice_as_mut_and_subslice_lower() {
 		let source = r#"
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
 			func write_first(s: heap::*[u32], v: u32) {
 				ptr::RawPtr::from_slice(s).as_ptr().* = v;
@@ -11427,9 +11427,9 @@ mod tests {
 	#[test]
 	fn slice_fill_and_copy_from_lower() {
 		let source = r#"
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory other: u32;
 			func at<M: Memory>(address: M::Size, len: M::Size) -> M::*[u32] {
 				ptr::slice_from_parts_mut(intrinsics::transmute(address), len)
@@ -11497,9 +11497,9 @@ mod tests {
 	#[test]
 	fn slice_as_chunks_and_as_flattened_lower() {
 		let source = r#"
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory wide: u64;
 			func chunks(len: u32, chunk: u32) -> (u32, u32, u32) {
 				local flat: heap::&[u16] =
@@ -11579,7 +11579,7 @@ mod tests {
 	#[test]
 	fn integer_is_sized_and_pointer_size_has_rem() {
 		let source = r#"
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
 			func sum<M: Memory, T: Integer>(s: M::&[T]) -> T {
 				loop (acc: T = 0, i: M::Size = 0) {
@@ -11647,7 +11647,7 @@ mod tests {
 	#[test]
 	fn nested_loads_through_pointers_match_their_explicit_form() {
 		let source = r#"
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
 			#[fixed_order]
 			struct C(pad: u32, mut z: u32);
@@ -11715,7 +11715,7 @@ mod tests {
 	#[test]
 	fn an_array_field_is_indexed_in_place() {
 		let source = r#"
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
 			#[fixed_order]
 			struct Header(len: u8, mut data: [u16; 3], tail: u32);
@@ -12099,7 +12099,7 @@ mod tests {
 
 				global mut count: i32 = INIT;
 
-				#[memory_limits{ min_pages: 1 }]
+				#[memory_limits{ min_pages = 1 }]
 				memory scratch: u32;
 
 				pub const BASE: i32 = INIT + STEP;
@@ -12210,9 +12210,9 @@ mod tests {
 			(
 				"/app/main.wx",
 				r#"
-				#[memory_limits{ min_pages: 1 }]
+				#[memory_limits{ min_pages = 1 }]
 				memory mem_a: u32;
-				#[memory_limits{ min_pages: 1 }]
+				#[memory_limits{ min_pages = 1 }]
 				memory mem_b: u32;
 
 				use package("buf")::<M = mem_a, TAG = 1> as a;
@@ -12393,7 +12393,7 @@ mod tests {
 				r#"
 				package const N: u32;
 				pub enum Flag(value: u8) { On = 1 }
-				#[memory_limits{ min_pages: 1 }]
+				#[memory_limits{ min_pages = 1 }]
 				pub memory heap: u32;
 				pub global state: u32 = N;
 				"#,

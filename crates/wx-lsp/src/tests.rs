@@ -835,7 +835,7 @@ fn references_keep_shorthand_field_and_value_roles_separate() {
 		func take(value: u32) -> u32 { value }
 		func f(value: u32) -> u32 {
 			local s = S{ value };
-			_ = take{ value: s.value };
+			_ = take{ value = s.value };
 			value
 		}
 	"};
@@ -873,7 +873,7 @@ fn references_keep_shorthand_field_and_value_roles_separate() {
 		refs("value:", 1),
 		vec![
 			position_of(source, "value }", 0),
-			position_of(source, "value: s", 0),
+			position_of(source, "value = s", 0),
 		]
 	);
 }
@@ -967,7 +967,7 @@ async fn initialization_advertises_references_and_completion_triggers() {
 	let help = result.capabilities.signature_help_provider.unwrap();
 	assert_eq!(
 		help.trigger_characters,
-		Some(vec!["(".into(), ",".into(), "{".into(), ":".into()])
+		Some(vec!["(".into(), ",".into(), "{".into(), "=".into()])
 	);
 	assert_eq!(
 		help.retrigger_characters,
@@ -2270,7 +2270,7 @@ fn rename_expands_a_shorthand_to_keep_its_other_side() {
 		func take(left: u32) -> u32 { left }
 		func main() -> u32 {
 		    local left: u32 = 1;
-		    local pair = Pair{ left, right: 2 };
+		    local pair = Pair{ left, right = 2 };
 		    local Pair{ right, .. } = pair;
 		    take{ left } + right
 		}
@@ -2289,13 +2289,13 @@ fn rename_expands_a_shorthand_to_keep_its_other_side() {
 	// The caller's local is the value side of both argument shorthands.
 	let text = rename("left: u32 = 1", 0, "first").unwrap();
 	assert!(text.contains("local first: u32 = 1;"), "{text}");
-	assert!(text.contains("Pair{ left: first, right: 2 }"), "{text}");
-	assert!(text.contains("take{ left: first }"), "{text}");
+	assert!(text.contains("Pair{ left = first, right = 2 }"), "{text}");
+	assert!(text.contains("take{ left = first }"), "{text}");
 
 	// The field is the label side of the construction's shorthand.
 	let text = rename("left: u32, right", 0, "head").unwrap();
 	assert!(text.contains("struct Pair(head: u32"), "{text}");
-	assert!(text.contains("Pair{ head: left, right: 2 }"), "{text}");
+	assert!(text.contains("Pair{ head = left, right = 2 }"), "{text}");
 	assert!(text.contains("take{ left }"), "{text}");
 
 	// The callee's parameter is the label side of the call's shorthand.
@@ -2304,7 +2304,7 @@ fn rename_expands_a_shorthand_to_keep_its_other_side() {
 		text.contains("func take(value: u32) -> u32 { value }"),
 		"{text}"
 	);
-	assert!(text.contains("take{ value: left }"), "{text}");
+	assert!(text.contains("take{ value = left }"), "{text}");
 
 	// A pattern's shorthand names the field and binds the local.
 	let text = rename("right: u32", 0, "tail").unwrap();
@@ -4485,9 +4485,9 @@ fn completion_of_a_value_shows_its_type_beside_it() {
 }
 
 #[test]
-fn completion_after_a_named_arguments_colon_offers_values() {
+fn completion_after_a_named_arguments_equals_offers_values() {
 	let labels = completions(&format!(
-		"{COMPLETION_ITEMS}{NAMED_CALLS}func f(n: u32) {{\n    g{{ alpha: $0 }};\n}}\n"
+		"{COMPLETION_ITEMS}{NAMED_CALLS}func f(n: u32) {{\n    g{{ alpha = $0 }};\n}}\n"
 	))
 	.expect("a value not written yet");
 	assert_offers(&labels, &["n", "helper"], &["alpha", "beta"]);
@@ -4496,7 +4496,7 @@ fn completion_after_a_named_arguments_colon_offers_values() {
 #[test]
 fn completion_in_a_named_lists_value_offers_values() {
 	let labels = completions(&format!(
-		"{COMPLETION_ITEMS}func f(n: u32) {{\n    ({{ alpha: $0 }});\n}}\n"
+		"{COMPLETION_ITEMS}func f(n: u32) {{\n    ({{ alpha = $0 }});\n}}\n"
 	))
 	.expect("a value not written yet");
 	assert_offers(&labels, &["n", "helper"], &[]);
@@ -4506,7 +4506,7 @@ fn completion_in_a_named_lists_value_offers_values() {
 fn completion_offers_no_argument_names_the_checker_would_refuse() {
 	for source in [
 		// After the list.
-		"func f() {\n    g{ alpha: 1, beta: 2 }$0;\n}\n",
+		"func f() {\n    g{ alpha = 1, beta = 2 }$0;\n}\n",
 		// Braces not closed yet.
 		"func f() {\n    g{ $0",
 	] {
@@ -4895,9 +4895,9 @@ fn signature_help_tracks_positional_arguments_and_incomplete_calls() {
 #[test]
 fn signature_help_tracks_named_arguments_by_name_and_recovers_the_call() {
 	for call in [
-		"pair{ second: $0 }",
-		"pair{ second: $0",
-		"pair{ first: 1, second: $0",
+		"pair{ second = $0 }",
+		"pair{ second = $0",
+		"pair{ first = 1, second = $0",
 		"pair{ second$0 }",
 	] {
 		let help = signature_help(
@@ -4992,7 +4992,11 @@ fn signature_help_omits_only_an_implicit_method_receiver() {
 			"func get(self: S, count: u32) -> u32",
 			Some(1),
 		),
-		("s.get{ count: $0 }", "func get(count: u32) -> u32", Some(0)),
+		(
+			"s.get{ count = $0 }",
+			"func get(count: u32) -> u32",
+			Some(0),
+		),
 	] {
 		let help = signature_help(
 			&format!("{source}func f(s: S) {{ {call}; }}"),
@@ -5080,7 +5084,7 @@ fn signature_help_names_parameters_through_impls_and_bounds() {
 		"trait Get: StackValue { func get(self: Self, count: u32) -> u32; }
 	struct S(); impl S: Get { func get(self: Self, count: u32) -> u32 { 0 } }";
 	for function in [
-		"func f(s: S) { s.get{ count: $0 }; }",
+		"func f(s: S) { s.get{ count = $0 }; }",
 		"func f<T: Get>(s: T) { s.get($0); }",
 	] {
 		let help =
@@ -5567,7 +5571,7 @@ fn named_argument_completion_uses_inferred_and_explicit_generic_arguments() {
 	let declarations = "func choose<T: StackValue>(first: T, second: T) -> T { first }\nstruct Pair<T: StackValue>(first: T, second: T);";
 	for (function, expected) in [
 		(
-			"func f(x: f64) { choose{ first: x, $0 }; }",
+			"func f(x: f64) { choose{ first = x, $0 }; }",
 			vec![("second", "second: f64")],
 		),
 		(
@@ -5579,11 +5583,11 @@ fn named_argument_completion_uses_inferred_and_explicit_generic_arguments() {
 			vec![("first", "first: T"), ("second", "second: T")],
 		),
 		(
-			"func f<T: StackValue>(x: T) { choose{ first: x, $0 }; }",
+			"func f<T: StackValue>(x: T) { choose{ first = x, $0 }; }",
 			vec![("second", "second: T")],
 		),
 		(
-			"func f(x: u32) { Pair{ first: x, $0 }; }",
+			"func f(x: u32) { Pair{ first = x, $0 }; }",
 			vec![("second", "second: u32")],
 		),
 	] {

@@ -97,7 +97,7 @@ impl String {
     /// The characters of `self`, from the first.
     #[inline]
     pub func chars<M: Memory>(self: M::&Self) -> Chars<M> {
-        Chars{ rest: self.as_bytes() }
+        Chars{ rest = self.as_bytes() }
     }
 
     /// Whether every byte of `self` is ASCII.
@@ -258,7 +258,7 @@ impl<M: Memory> Chars<M>: Iterator {
         if (len == 0) { return (self, None()) };
         // SAFETY: `rest` is valid UTF-8 and starts with a character.
         local (value, width) = utf8::decode(self.rest, 0);
-        (Chars{ rest: self.rest.subslice(width, len - width) }, Some(value))
+        (Chars{ rest = self.rest.subslice(width, len - width) }, Some(value))
     }
 }
 
@@ -275,7 +275,7 @@ impl<M: Memory> Chars<M>: DoubleEndedIterator {
         // SAFETY: `start` is a byte that continues no sequence, so a
         // character of valid UTF-8 starts there.
         local (value, _) = utf8::decode(self.rest, start);
-        (Chars{ rest: self.rest.subslice(0, start) }, Some(value))
+        (Chars{ rest = self.rest.subslice(0, start) }, Some(value))
     }
 }
 
@@ -297,7 +297,7 @@ impl<M: Memory> Builder<M> {
     /// A builder writing into `buffer`, with nothing written yet.
     #[inline]
     pub func new(buffer: M::*[u8]) -> Self {
-        Builder{ buffer, len: 0 }
+        Builder{ buffer, len = 0 }
     }
 
     /// The bytes written so far.
@@ -350,7 +350,7 @@ impl<M: Memory> Builder<M> {
             free[at] = if (b >= first && b <= last) { b ^ 0x20 } else { b };
             continue at + 1;
         }
-        Builder{ buffer: self.buffer, len: self.len + len }
+        Builder{ buffer = self.buffer, len = self.len + len }
     }
 
     /// The `count` bytes after the text, which must fit.
@@ -367,7 +367,7 @@ impl<M: Memory> Builder<M>: fmt::WriteStr {
     func write_str(self: Self, text: M::&String) -> Self {
         local bytes = text.as_bytes();
         self.reserve(bytes.len()).copy_from(bytes);
-        Builder{ buffer: self.buffer, len: self.len + bytes.len() }
+        Builder{ buffer = self.buffer, len = self.len + bytes.len() }
     }
 
     /// In UTF-8. Traps if `c` does not fit, without writing partial bytes.
@@ -377,6 +377,6 @@ impl<M: Memory> Builder<M>: fmt::WriteStr {
             self.buffer.len() - self.len,
         );
         local written = c.encode_utf8().write_to(rest);
-        Builder{ buffer: self.buffer, len: self.len + written }
+        Builder{ buffer = self.buffer, len = self.len + written }
     }
 }

@@ -43,10 +43,10 @@
 
 use package("alloc") as alloc;
 
-#[memory_limits{ min_pages: 1 }]
+#[memory_limits{ min_pages = 1 }]
 memory heap: u32;
 
-#[memory_limits{ min_pages: 1 }]
+#[memory_limits{ min_pages = 1 }]
 memory scratch: u32;
 
 pub struct Matrix<T>(mut cells: [[T]]);

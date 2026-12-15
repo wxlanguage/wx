@@ -256,9 +256,9 @@ fn operators_are_lane_wise_instructions() {
 #[test]
 fn vectors_are_loaded_and_stored_in_place() {
 	let source = r#"
-		#[memory_limits{ min_pages: 1 }]
+		#[memory_limits{ min_pages = 1 }]
 		memory heap: u32;
-		#[memory_limits{ min_pages: 1 }]
+		#[memory_limits{ min_pages = 1 }]
 		memory wide: u64;
 		struct Pair(tag: u8, bits: v128);
 		// Doubles `len` floats at `at` in place, a vector at a time, and the
@@ -375,7 +375,7 @@ fn a_program_without_vectors_has_no_simd_encoding() {
 #[test]
 fn as_vectors_splits_without_a_bounds_check() {
 	let source = r#"
-		#[memory_limits{ min_pages: 1 }]
+		#[memory_limits{ min_pages = 1 }]
 		memory heap: u32;
 		func split(at: u32, len: u32) -> (u32, u32) {
 			local values = ptr::slice_from_parts(

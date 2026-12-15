@@ -30,7 +30,7 @@ pub trait DoubleEndedIterator: Iterator {
     /// `self` walked from its end.
     #[inline]
     func rev(self: Self) -> Rev<Self> {
-        Rev{ inner: self }
+        Rev{ inner = self }
     }
 }
 

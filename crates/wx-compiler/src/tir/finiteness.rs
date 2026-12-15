@@ -1309,7 +1309,7 @@ mod tests {
 	#[test]
 	fn finite_projection_instances_build_and_run() {
 		let source = format!(
-			"#[memory_limits{{ min_pages: 1 }}]\nmemory heap: u32;\n\
+			"#[memory_limits{{ min_pages = 1 }}]\nmemory heap: u32;\n\
 			 {ID}{LEVEL}impl u32: Id {{ type This = S<u8>; }}\n\
 			 impl u8: Id {{ type This = u32; }}\n\
 			 impl u32: Level {{ type Child = Table<u16>; }}\n\

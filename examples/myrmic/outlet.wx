@@ -12,7 +12,7 @@ impl Outlet {
     /// Resolves `name` to an `Outlet`, using `id_slot` to receive its wire type id.
     /// Returns `Ok(Option::none)` if `name` is not registered.
     pub func resolve(name: M::&[u8], id_slot: M::*u32) -> Result<Option<Self>> {
-        local zero = Self{ handle: OutletHandle(0), type_id: 0 };
+        local zero = Self{ handle = OutletHandle(0), type_id = 0 };
         local resolved = host::outlet::outlet_resolve(name).into_result();
         if (resolved.is_err()) {
             return Result::err(resolved.status(), Option::none(zero));
@@ -23,7 +23,7 @@ impl Outlet {
         local status =
             host::outlet::outlet_type_id(handle, OutBuf::new(id_slot));
         if (status.is_err()) { return Result::err(status, Option::none(zero)) };
-        Result::ok(Option::some(Self{ handle, type_id: id_slot.* }))
+        Result::ok(Option::some(Self{ handle, type_id = id_slot.* }))
     }
 
     pub func raw_handle(self: Self) -> OutletHandle {
@@ -80,7 +80,7 @@ pub func list_entry(
     name_buf: M::*[u8],
     kind_slot: M::*TapKind,
 ) -> Result<Option<ListEntry>> {
-    local empty = ListEntry{ name: "", kind: TapKind::RETAINED };
+    local empty = ListEntry{ name = "", kind = TapKind::RETAINED };
     local res = host::outlet::outlet_list_entry(
         index,
         name_buf,
@@ -93,7 +93,7 @@ pub func list_entry(
     local len = opt.unwrap();
     local clamped = if (len > name_buf.len()) { name_buf.len() } else { len };
     Result::ok(Option::some(ListEntry{
-        name: name_buf.subslice(0, clamped),
-        kind: kind_slot.*,
+        name = name_buf.subslice(0, clamped),
+        kind = kind_slot.*,
     }))
 }

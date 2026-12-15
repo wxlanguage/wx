@@ -243,10 +243,10 @@ impl CellLost {
     /// Decodes a postcard-encoded `CellLost` from the `on_cell_lost` argument bytes.
     pub func decode(bytes: M::&[u8]) -> Result<Self> {
         local empty = Self{
-            cell: Sri::NIL,
-            local_name: Option::none(""),
-            reason: LostReasonKind::Crashed,
-            stopped_code: Option::none(0),
+            cell = Sri::NIL,
+            local_name = Option::none(""),
+            reason = LostReasonKind::Crashed,
+            stopped_code = Option::none(0),
         };
         local sri = Sri::decode(Decoder::new(bytes));
         if (sri.is_err()) { return Result::err(sri.status, empty) };
@@ -257,18 +257,18 @@ impl CellLost {
         local variant = tag.value;
         if (variant == 0) {
             return Result::ok(Self{
-                cell: sri.value,
-                local_name: name.value,
-                reason: LostReasonKind::NodeLost,
-                stopped_code: Option::none(0),
+                cell = sri.value,
+                local_name = name.value,
+                reason = LostReasonKind::NodeLost,
+                stopped_code = Option::none(0),
             });
         }
         if (variant == 1) {
             return Result::ok(Self{
-                cell: sri.value,
-                local_name: name.value,
-                reason: LostReasonKind::Crashed,
-                stopped_code: Option::none(0),
+                cell = sri.value,
+                local_name = name.value,
+                reason = LostReasonKind::Crashed,
+                stopped_code = Option::none(0),
             });
         }
         if (variant == 2) {
@@ -284,26 +284,26 @@ impl CellLost {
                 Option::<T = u32>::none(0)
             };
             return Result::ok(Self{
-                cell: sri.value,
-                local_name: name.value,
-                reason: LostReasonKind::Stopped,
-                stopped_code: code,
+                cell = sri.value,
+                local_name = name.value,
+                reason = LostReasonKind::Stopped,
+                stopped_code = code,
             });
         }
         if (variant == 3) {
             return Result::ok(Self{
-                cell: sri.value,
-                local_name: name.value,
-                reason: LostReasonKind::Terminated,
-                stopped_code: Option::none(0),
+                cell = sri.value,
+                local_name = name.value,
+                reason = LostReasonKind::Terminated,
+                stopped_code = Option::none(0),
             });
         }
         if (variant == 4) {
             return Result::ok(Self{
-                cell: sri.value,
-                local_name: name.value,
-                reason: LostReasonKind::SpawnFailed,
-                stopped_code: Option::none(0),
+                cell = sri.value,
+                local_name = name.value,
+                reason = LostReasonKind::SpawnFailed,
+                stopped_code = Option::none(0),
             });
         }
         Result::err(Status::ERR_SERIALISATION, empty)

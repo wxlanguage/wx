@@ -13,7 +13,7 @@ import "host" as host {
 
 // Only the first 256 bytes are used. Wasm allocates memories in 64 KiB pages.
 // No callbacks or suspended calls: this scratch table is private to an instance.
-#[memory_limits{ min_pages: 1, max_pages: 1 }]
+#[memory_limits{ min_pages = 1, max_pages = 1 }]
 memory scratch: u32;
 
 enum Status(value: u32) {
@@ -27,10 +27,10 @@ enum Status(value: u32) {
 struct Decoded(status: Status, width: u32, height: u32, written: u32);
 
 const INVALID_HEADER: Decoded = Decoded{
-    status: Status::Invalid,
-    width: 0,
-    height: 0,
-    written: 0,
+    status = Status::Invalid,
+    width = 0,
+    height = 0,
+    written = 0,
 };
 
 // A pixel is a stack value, not an allocation. State transitions return a new
@@ -40,10 +40,10 @@ struct Pixel(r: u32, g: u32, b: u32, a: u32);
 impl Pixel {
     func unpack(word: u32) -> Self {
         Self{
-            r: word & 255,
-            g: (word >> 8) & 255,
-            b: (word >> 16) & 255,
-            a: word >> 24,
+            r = word & 255,
+            g = (word >> 8) & 255,
+            b = (word >> 16) & 255,
+            a = word >> 24,
         }
     }
 
@@ -57,10 +57,10 @@ impl Pixel {
 
     func shifted(self: Self, dr: u32, dg: u32, db: u32) -> Self {
         Self{
-            r: (self.r + dr) & 255,
-            g: (self.g + dg) & 255,
-            b: (self.b + db) & 255,
-            a: self.a,
+            r = (self.r + dr) & 255,
+            g = (self.g + dg) & 255,
+            b = (self.b + db) & 255,
+            a = self.a,
         }
     }
 }
@@ -90,29 +90,29 @@ func decode(src: host::encoded::&[u8], dst: host::pixels::*[u32]) -> Decoded {
     // Divide before multiplying: hostile dimensions must not wrap the count.
     if (width > dst.len() / height) {
         return Decoded{
-            status: Status::OutputTooSmall,
+            status = Status::OutputTooSmall,
             width,
             height,
-            written: 0,
+            written = 0,
         };
     }
     local count = width * height;
     local end = src.len() - 8;
     local marker = Reader::new(src).take(end).next.read_u64_be();
     if (marker.value != 1) {
-        return Decoded{ status: Status::Invalid, width, height, written: 0 };
+        return Decoded{ status = Status::Invalid, width, height, written = 0 };
     }
 
     local index = RawPtr::<Mem = scratch, T = u32>::from_addr(0);
     intrinsics::memory_fill{
-        dst: index.cast::<U = u8>().as_ptr(),
-        val: 0,
-        len: 256,
+        dst = index.cast::<U = u8>().as_ptr(),
+        val = 0,
+        len = 256,
     };
     local table = ptr::slice_from_parts_mut(index.as_ptr(), 64);
 
     local (status, written) = loop (
-        pixel = Pixel{ r: 0, g: 0, b: 0, a: 255 },
+        pixel = Pixel{ r = 0, g = 0, b = 0, a = 255 },
         input = Reader::new(colorspace.next.take(end - 14).value),
         written: u32 = 0,
     ) {
@@ -150,24 +150,24 @@ func decode(src: host::encoded::&[u8], dst: host::pixels::*[u32]) -> Decoded {
         }
         local next = match (op, op >> 6) {
             (0xfe, _) | (0xff, _) => Pixel{
-                r: byte(chunk.value, 0),
-                g: byte(chunk.value, 1),
-                b: byte(chunk.value, 2),
-                a: if (op == 0xff) { byte(chunk.value, 3) } else { pixel.a },
+                r = byte(chunk.value, 0),
+                g = byte(chunk.value, 1),
+                b = byte(chunk.value, 2),
+                a = if (op == 0xff) { byte(chunk.value, 3) } else { pixel.a },
             },
             (_, 0) => Pixel::unpack(table[op]),
             (_, 1) => pixel.shifted{
-                dr: ((op >> 4) & 3) - 2,
-                dg: ((op >> 2) & 3) - 2,
-                db: (op & 3) - 2,
+                dr = ((op >> 4) & 3) - 2,
+                dg = ((op >> 2) & 3) - 2,
+                db = (op & 3) - 2,
             },
             (_, 2) => {
                 local deltas = byte(chunk.value, 0);
                 local dg = (op & 63) - 32;
                 pixel.shifted{
-                    dr: dg + (deltas >> 4) - 8,
+                    dr = dg + (deltas >> 4) - 8,
                     dg,
-                    db: dg + (deltas & 15) - 8,
+                    db = dg + (deltas & 15) - 8,
                 }
             },
             _ => pixel,
@@ -179,7 +179,7 @@ func decode(src: host::encoded::&[u8], dst: host::pixels::*[u32]) -> Decoded {
             dst[written + i] = packed;
             continue i + 1;
         }
-        continue { pixel: next, input: chunk.next, written: written + run };
+        continue { pixel = next, input = chunk.next, written = written + run };
     };
     Decoded{ status, width, height, written }
 }

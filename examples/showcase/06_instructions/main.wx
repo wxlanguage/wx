@@ -5,7 +5,7 @@
 // bulk-memory, SIMD...). Methods like `popcnt` wrap them, operators are traits,
 // and a program's own types implement the same traits. A call inlines to the
 // single instruction.
-#[memory_limits{ min_pages: 1 }]
+#[memory_limits{ min_pages = 1 }]
 memory heap: u32;
 
 // `i32.popcnt`, `i32.clz`, `i32.rotl`: one instruction each.

@@ -1027,13 +1027,13 @@ pub struct FunctionParam {
 pub enum AttributeValue {
 	/// `#[inline]` — name only, no payload.
 	Word,
-	/// `#[memory_limits{ min_pages: 1, max_pages: 10 }]` — arguments by name.
+	/// `#[memory_limits{ min_pages = 1, max_pages = 10 }]` — arguments by name.
 	/// What each value may be is the attribute's to say, where it is resolved.
 	Named(NamedList),
 }
 
 /// A single attribute on an item, e.g. `#[inline]` or
-/// `#[memory_limits{ min_pages: 1 }]`.
+/// `#[memory_limits{ min_pages = 1 }]`.
 #[derive(Clone, Copy)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
 pub struct Attribute {

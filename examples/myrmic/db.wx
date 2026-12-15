@@ -20,28 +20,28 @@ pub struct Scope(
 impl Scope {
     pub func private() -> Self {
         Self{
-            is_public: False,
-            namespace: "",
-            database: Option::none(""),
-            schema: Option::none(""),
+            is_public = False,
+            namespace = "",
+            database = Option::none(""),
+            schema = Option::none(""),
         }
     }
 
     pub func private_in(schema: M::&[u8]) -> Self {
         Self{
-            is_public: False,
-            namespace: "",
-            database: Option::none(""),
-            schema: Option::some(schema),
+            is_public = False,
+            namespace = "",
+            database = Option::none(""),
+            schema = Option::some(schema),
         }
     }
 
     pub func public(namespace: M::&[u8]) -> Self {
         Self{
-            is_public: True,
+            is_public = True,
             namespace,
-            database: Option::none(""),
-            schema: Option::none(""),
+            database = Option::none(""),
+            schema = Option::none(""),
         }
     }
 
@@ -50,7 +50,7 @@ impl Scope {
         database: Option<M::&[u8]>,
         schema: Option<M::&[u8]>,
     ) -> Self {
-        Self{ is_public: True, namespace, database, schema }
+        Self{ is_public = True, namespace, database, schema }
     }
 
     /// Encodes `Scope` matching `myrmic_common::db::Scope`'s Postcard layout.
@@ -151,7 +151,7 @@ pub struct Kv(pub scope: Scope);
 impl Kv {
     /// Handle over the cell's private datalayer slice.
     pub func private() -> Self {
-        Self{ scope: Scope::private() }
+        Self{ scope = Scope::private() }
     }
 
     /// Handle over an explicit `Scope`.

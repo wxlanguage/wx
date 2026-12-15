@@ -2401,7 +2401,7 @@ impl<'a> Builder<'a> {
 				let mut nodes = vec![self.symbol(label.inner)];
 				let mut span = label.span;
 				if !ast.is_shorthand(arguments, at) {
-					nodes.push(self.text(Text::ColonSp));
+					nodes.push(self.text(Text::EqSp));
 					nodes.push(self.build_expression(value));
 					span.end = ast.expr_span(value).end;
 				}

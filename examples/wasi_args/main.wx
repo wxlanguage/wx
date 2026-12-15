@@ -7,7 +7,7 @@ use package("wasi")::<M = heap> as wasi;
 use wasi::Fd;
 use package("alloc") as alloc;
 
-#[memory_limits{ min_pages: 1 }]
+#[memory_limits{ min_pages = 1 }]
 memory heap: u32;
 
 /// The room any `u32` takes in decimal.

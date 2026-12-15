@@ -45,9 +45,9 @@ pub struct Config(pub target_c: f32, pub hysteresis_c: f32, pub poll_ms: u64);
 
 impl Config {
     pub const DEFAULT: Self = Self{
-        target_c: 21.0,
-        hysteresis_c: 0.5,
-        poll_ms: 5000,
+        target_c = 21.0,
+        hysteresis_c = 0.5,
+        poll_ms = 5000,
     };
 
     pub func is_valid_target(target_c: f32) -> Bool {
@@ -80,9 +80,9 @@ impl Config {
             return Result::err(Status::ERR_SERIALISATION, Self::DEFAULT);
         }
         Result::ok(Self{
-            target_c: t.value,
-            hysteresis_c: h.value,
-            poll_ms: p.value,
+            target_c = t.value,
+            hysteresis_c = h.value,
+            poll_ms = p.value,
         })
     }
 }
@@ -97,10 +97,10 @@ pub struct State(
 
 impl State {
     pub const INITIAL: Self = Self{
-        mode: Mode::Idle,
-        last_temp_c: 0.0,
-        fan_duty: 0.0,
-        samples: 0,
+        mode = Mode::Idle,
+        last_temp_c = 0.0,
+        fan_duty = 0.0,
+        samples = 0,
     };
 
     pub func encode(self: Self, dst: heap::*[u8]) -> Result<heap::&[u8]> {
@@ -128,10 +128,10 @@ impl State {
             return Result::err(Status::ERR_SERIALISATION, Self::INITIAL);
         }
         Result::ok(Self{
-            mode: mode_opt.unwrap(),
-            last_temp_c: temp.value,
-            fan_duty: duty.value,
-            samples: samples.value,
+            mode = mode_opt.unwrap(),
+            last_temp_c = temp.value,
+            fan_duty = duty.value,
+            samples = samples.value,
         })
     }
 }
@@ -152,29 +152,29 @@ pub func decide(cfg: Config, prev: Mode, temp_c: f32) -> Decision {
 
     if (prev == Mode::Heating) {
         if (temp_c <= high) {
-            return Decision{ mode: Mode::Heating, fan_duty: 0.0 };
+            return Decision{ mode = Mode::Heating, fan_duty = 0.0 };
         }
-        return Decision{ mode: Mode::Idle, fan_duty: 0.0 };
+        return Decision{ mode = Mode::Idle, fan_duty = 0.0 };
     }
 
     if (prev == Mode::Cooling) {
         if (temp_c <= cfg.target_c) {
-            return Decision{ mode: Mode::Idle, fan_duty: 0.0 };
+            return Decision{ mode = Mode::Idle, fan_duty = 0.0 };
         }
         return Decision{
-            mode: Mode::Cooling,
-            fan_duty: cooling_duty(temp_c, high),
+            mode = Mode::Cooling,
+            fan_duty = cooling_duty(temp_c, high),
         };
     }
 
-    if (temp_c < low) { return Decision{ mode: Mode::Heating, fan_duty: 0.0 } };
+    if (temp_c < low) { return Decision{ mode = Mode::Heating, fan_duty = 0.0 } };
     if (temp_c > high) {
         return Decision{
-            mode: Mode::Cooling,
-            fan_duty: cooling_duty(temp_c, high),
+            mode = Mode::Cooling,
+            fan_duty = cooling_duty(temp_c, high),
         };
     }
-    Decision{ mode: Mode::Idle, fan_duty: 0.0 }
+    Decision{ mode = Mode::Idle, fan_duty = 0.0 }
 }
 
 func cooling_duty(temp_c: f32, high_threshold: f32) -> f32 {

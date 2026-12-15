@@ -5345,7 +5345,7 @@ mod tests {
 					loop (i: u32 = 0, total = n) {
 						if (i == n) { break total };
 						if (i == 7) { continue(i + 2, total) };
-						continue { total: total + i, i: i + 1 }
+						continue { total = total + i, i = i + 1 }
 					}
 				}
 				func count() -> u32 {
@@ -5450,9 +5450,9 @@ mod tests {
 		let case = TestCase::new(indoc! {"
 				func f(c: Bool) {
 					loop (a: u32 = 0, b: u32 = 0) {
-						if (c) { continue { a: 1, x: 2, b } };
-						if (c) { continue { a: 1, a: 2, b } };
-						continue { a: 1 }
+						if (c) { continue { a = 1, x = 2, b } };
+						if (c) { continue { a = 1, a = 2, b } };
+						continue { a = 1 }
 					}
 				}
 			"});
@@ -5479,7 +5479,7 @@ mod tests {
 				func named() -> u32 {
 					loop (a: u32 = 1, a: u64 = 2) {
 						if (a == 1) { break a };
-						continue { a: a + 1 }
+						continue { a = a + 1 }
 					}
 				}
 			"});
@@ -5498,7 +5498,7 @@ mod tests {
 					loop :rows (row: u32 = 0) {
 						if (row == n) { break row };
 						loop (col: u32 = 0) {
-							if (col == n) { continue :rows { row: row + 1 } };
+							if (col == n) { continue :rows { row = row + 1 } };
 							col + 1
 						}
 					}
@@ -5515,10 +5515,10 @@ mod tests {
 	fn a_named_list_outside_arguments_is_reported_once() {
 		let case = TestCase::new(indoc! {"
 				func f(x: u32) -> u32 {
-					local y = { a: x, b: missing };
+					local y = { a = x, b = missing };
 					loop (i: u32 = 0) {
 						if (i == 0) { break { i } };
-						if (i == 1) { continue({ i: i + 2 }) };
+						if (i == 1) { continue({ i = i + 2 }) };
 						{ i }
 					}
 				}
@@ -5541,7 +5541,7 @@ mod tests {
 					loop (i: u32 = 0, total: u32 = 0) {
 						if (i == 3) { break total };
 						if (i == 1) { continue(i + 2, total) };
-						if (i == 2) { continue { total: total + i, i: i + 1 } };
+						if (i == 2) { continue { total = total + i, i = i + 1 } };
 						(i + 1, total + i)
 					}
 				}
@@ -6202,12 +6202,12 @@ mod tests {
 				func id<T: StackValue>(x: T) -> T { x }
 				func pair(a: u8, b: u16) {}
 				func positional() -> u8 { local g = id::<T = u8>; g(1) }
-				func named() { local g = pair; g{ b: 2, a: 1 }; }
+				func named() { local g = pair; g{ b = 2, a = 1 }; }
 				func shadowed(id: pair) { id(1, 2); }
 				func counted() { local g = pair; g(1); }
 				struct V(x: u32);
 				impl V { func area(self: Self, k: u32) -> u32 { k } }
-				func method(v: V) -> u32 { local m = V::area; m{ k: 1, self: v } }
+				func method(v: V) -> u32 { local m = V::area; m{ k = 1, self = v } }
 				trait Make: StackValue { func make(n: u32) -> Self; }
 				func declared<T: StackValue + Make>() -> T { local g = T::make; g(1) }
 			"});
@@ -6300,7 +6300,7 @@ mod tests {
 					func call(self: Self, args: (u32, u32)) -> u32 { 0 }
 				}
 				func number(x: u32) { x(1); }
-				func named(a: Adder) { a{ args: (1, 2) }; }
+				func named(a: Adder) { a{ args = (1, 2) }; }
 				func too_many(a: Adder) { _ = a(1, 2, 3); }
 			"});
 		case.diagnostics().assert_codes(&[
@@ -6323,7 +6323,7 @@ mod tests {
 				impl V { func m(self: Self, p: (u8, u16)) {} }
 				func spread(a: u8, b: u16) { g(a, b); }
 				func whole(a: u8, b: u16) { g((a, b)); }
-				func named(a: u8, b: u16) { g{ p: (a, b) }; }
+				func named(a: u8, b: u16) { g{ p = (a, b) }; }
 				func learned() -> (u8, u16) { id(1, 2) }
 				func empty() { unit(); }
 				func construct(a: u8, b: u16) -> W { W(a, b) }
@@ -6477,7 +6477,7 @@ mod tests {
 	#[test]
 	fn a_function_reference_is_called_by_position_with_its_parameter() {
 		let case = TestCase::new(indoc! {"
-				func named(f: func(u32) -> u32) { _ = f{ x: 1 }; }
+				func named(f: func(u32) -> u32) { _ = f{ x = 1 }; }
 				func too_many(f: func(u32, u8) -> u8) { _ = f(1, 2, 3); }
 				func wrong(f: func(u32) -> u32) { _ = f(True); }
 			"});
@@ -6493,7 +6493,7 @@ mod tests {
 		let case = TestCase::new(indoc! {"
 				func pair(a: u8, b: u16) {}
 				func make() -> pair { pair }
-				func f() { make(){ b: 2, a: 1 }; }
+				func f() { make(){ b = 2, a = 1 }; }
 			"});
 		case.diagnostics().assert_none();
 		assert_eq!(
@@ -7114,7 +7114,7 @@ mod tests {
 				func length<T: Wide::{ const SIZE: u8 }>(
 					p: heap::&[u8; T::SIZE],
 				) {}
-				#[memory_limits{ min_pages: 1 }]
+				#[memory_limits{ min_pages = 1 }]
 				memory heap: u32;
 				func small() -> u8 { narrow::<T = u8>() }
 				func too_wide() -> u8 { narrow::<T = Block>() }
@@ -7478,9 +7478,9 @@ mod tests {
 					c.first().show()
 				}
 				func main() {
-					Shelf { c: Page() }.show_first();
+					Shelf { c = Page() }.show_first();
 					show_first(Page());
-					Shelf { c: Blob() }.show_first();
+					Shelf { c = Blob() }.show_first();
 					show_first(Blob());
 				}
 			"#}
@@ -7549,9 +7549,9 @@ mod tests {
 				}
 				func holds() -> u32 where (u32: Eq) { 1 }
 				func main() -> u32 {
-					local s = S { a: 1 };
+					local s = S { a = 1 };
 					_ = s.same();
-					holds() + Wrap { inner: 2 }.get()
+					holds() + Wrap { inner = 2 }.get()
 				}
 			"#});
 		case.diagnostics().assert_none();
@@ -9442,11 +9442,11 @@ mod tests {
 				func id<T: StackValue>(value: T, flag: Bool) -> T { value }
 				func by_name() -> u32 {
 					local a: u32 = 1;
-					f{ b: 2, a }
+					f{ b = 2, a }
 				}
-				func in_order() -> u32 { f{ a: 1, b: 2 } }
+				func in_order() -> u32 { f{ a = 1, b = 2 } }
 				func positional() -> u32 { f(1, 2) }
-				func generic(x: u8) -> u8 { id{ flag: True, value: x } }
+				func generic(x: u8) -> u8 { id{ flag = True, value = x } }
 			"});
 		case.diagnostics().assert_none();
 		assert_eq!(
@@ -9468,8 +9468,8 @@ mod tests {
 				impl S {
 					pub func pick(self: Self, n: u32, m: u32) -> u32 { n }
 				}
-				func method(s: S) -> u32 { s.pick{ m: 1, n: 2 } }
-				func path(s: S) -> u32 { S::pick{ n: 2, self: s, m: 1 } }
+				func method(s: S) -> u32 { s.pick{ m = 1, n = 2 } }
+				func path(s: S) -> u32 { S::pick{ n = 2, self = s, m = 1 } }
 			"});
 		case.diagnostics().assert_none();
 		assert_eq!(case.shape("method"), "(block => (call pick s#0 1=1 0=2))");
@@ -9499,10 +9499,10 @@ mod tests {
 				impl P: Add {
 					func add(self: Self, other: Self) -> Self { other }
 				}
-				func impl_name(p: P, q: P) -> P { p.add{ other: q } }
-				func path(p: P, q: P) -> P { P::add{ other: q, self: p } }
-				func trait_name(p: P, q: P) -> P { p.add{ rhs: q } }
-				func generic<T: Add>(a: T, b: T) -> T { a.add{ rhs: b } }
+				func impl_name(p: P, q: P) -> P { p.add{ other = q } }
+				func path(p: P, q: P) -> P { P::add{ other = q, self = p } }
+				func trait_name(p: P, q: P) -> P { p.add{ rhs = q } }
+				func generic<T: Add>(a: T, b: T) -> T { a.add{ rhs = b } }
 			"});
 		// Renaming breaks the trait's contract; a concrete call still reads
 		// the impl as written, and a call through the trait the declaration.
@@ -9534,7 +9534,7 @@ mod tests {
 				impl S {
 					pub func twice(self: Self, by: u32) -> u32 { by }
 					pub func again(self: Self) -> u32 {
-						Self::twice{ by: 2, self }
+						Self::twice{ by = 2, self }
 					}
 				}
 				struct W<T>(x: T);
@@ -9542,10 +9542,10 @@ mod tests {
 					pub func new(x: T, flag: Bool) -> W<T> { W(x) }
 				}
 				func qualified() -> S {
-					<S as Make>::make{ scale: 1, value: 2 }
+					<S as Make>::make{ scale = 1, value = 2 }
 				}
-				func generic<T: StackValue + Make>() -> T { T::make{ scale: 1, value: 2 } }
-				func learned(a: u8) -> W<u8> { W::new{ flag: True, x: a } }
+				func generic<T: StackValue + Make>() -> T { T::make{ scale = 1, value = 2 } }
+				func learned(a: u8) -> W<u8> { W::new{ flag = True, x = a } }
 			"});
 		case.diagnostics().assert_none();
 		assert_eq!(
@@ -9567,8 +9567,8 @@ mod tests {
 	fn a_call_by_name_reaches_the_first_parameter_of_a_name_declared_twice() {
 		let case = TestCase::new(indoc! {"
 				func d(a: u32, a: u32) {}
-				func once() { d{ a: 1 } }
-				func twice() { d{ a: 1, a: 2 } }
+				func once() { d{ a = 1 } }
+				func twice() { d{ a = 1, a = 2 } }
 			"});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::DuplicateParameter,
@@ -9598,11 +9598,11 @@ mod tests {
 					pub func m(self: Self, n: u32) {}
 				}
 				func f(a: u32, b: i64) {}
-				func unknown() { f{ a: 1, b: 2, c: 3 } }
-				func twice() { f{ a: 1, a: 2, b: 3 } }
-				func missing() { f{ b: 2 } }
-				func receiver(s: S) { s.m{ self: s, n: 1 } }
-				func mismatch(x: i64) { f{ a: x, b: x } }
+				func unknown() { f{ a = 1, b = 2, c = 3 } }
+				func twice() { f{ a = 1, a = 2, b = 3 } }
+				func missing() { f{ b = 2 } }
+				func receiver(s: S) { s.m{ self = s, n = 1 } }
+				func mismatch(x: i64) { f{ a = x, b = x } }
 			"});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::UnknownParameterName,
@@ -9629,11 +9629,11 @@ mod tests {
 				func none<T: StackValue>(flag: Bool) -> T { loop {} }
 				struct W<T>(x: T, y: T);
 				func missing() { pair(1); }
-				func missing_by_name() { pair{ a: 1 }; }
+				func missing_by_name() { pair{ a = 1 }; }
 				func extra() { none(True, 1); }
-				func unknown_name() { none{ flag: True, other: 1 }; }
+				func unknown_name() { none{ flag = True, other = 1 }; }
 				func construction() { W(1); }
-				func construction_by_name() { W{ x: 1 }; }
+				func construction_by_name() { W{ x = 1 }; }
 				func uninferred() { none(True); }
 			"});
 		case.diagnostics().assert_codes(&[
@@ -9909,7 +9909,7 @@ mod tests {
 				enum Signal(pub number: i32) { Hangup = 1, Interrupt = 2 }
 				func f() {
 					local a = Signal(5);
-					local b = Signal{ number: 5 };
+					local b = Signal{ number = 5 };
 					local c = Signal;
 				}
 		"});
@@ -11742,7 +11742,7 @@ mod tests {
 		let (case, parser) = TestCase::recovered(indoc! {"
 			func g(a: u32, b: u32) {}
 			func f() {
-			    g{ a: , b: 1 };
+			    g{ a = , b = 1 };
 			}
 		"});
 		DiagnosticView::new("parse", &parser, &case.files)
@@ -12105,7 +12105,7 @@ mod tests {
 				pub func roundtrip(x: i32, y: i32) -> i32 {
 					local p = Self::P(x, y);
 					local Self::P(a, b) = p;
-					local q = Self::P{ x: a, y: b };
+					local q = Self::P{ x = a, y = b };
 					local Self::P{ x: c, y: d } = q;
 					c + d
 				}
@@ -12136,7 +12136,7 @@ mod tests {
 			func free_alias() -> i32 {
 				local p = FP(1, 2);
 				local FP(a, b) = p;
-				local q = FP{ x: a, y: b };
+				local q = FP{ x = a, y = b };
 				local FP{ x, y } = q;
 				local r: Pair<i32, u8> = IntPair(x, 3);
 				local IntPair(m, n) = r;

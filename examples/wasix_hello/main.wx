@@ -10,7 +10,7 @@ use package("wasi")::<M = heap> as wasi;
 use package("wasi")::<M = heap>::IoScratch;
 use package("wasix")::<M = heap>::{Ipv4, SocketScratch, TcpListener};
 
-#[memory_limits{ min_pages: 2 }]
+#[memory_limits{ min_pages = 2 }]
 memory heap: u32;
 
 // The gateway connects to the port named by PORT; Edge's proxy uses 80.

@@ -43,13 +43,13 @@ impl<T: StackValue> Result<T> {
     /// Wraps a successful value. For operations implemented outside this
     /// module, such as WASIX calls layered on top of Preview 1.
     pub func ok(value: T) -> Self {
-        Self{ error: Errno::SUCCESS, value }
+        Self{ error = Errno::SUCCESS, value }
     }
 
     /// Wraps an error. The placeholder value is never read: `unwrap` traps and
     /// `or_exit` terminates while the error stands.
     pub func fail(error: Errno, placeholder: T) -> Self {
-        Self{ error, value: placeholder }
+        Self{ error, value = placeholder }
     }
 
     pub func error(self: Self) -> Errno {
@@ -96,13 +96,13 @@ impl IoScratch {
     /// Explicit allocation convenience, with no global allocator or policy.
     pub func new_in<A: Allocator::{ Mem == M }>(allocator: M::*A) -> Self {
         Self::new(
-            allocator.allocate_value(raw::Iovec{ address: 0, length: 0 }),
+            allocator.allocate_value(raw::Iovec{ address = 0, length = 0 }),
             allocator.allocate_value::<T = u32>(0),
         )
     }
 
     func reset(self: Self) {
-        self.iovec.* = raw::Iovec{ address: 0, length: 0 };
+        self.iovec.* = raw::Iovec{ address = 0, length = 0 };
         self.count.* = 0;
     }
 }
@@ -131,11 +131,11 @@ impl Fd {
     ) -> Result<u32> {
         scratch.reset();
         if (bytes.len() == 0) {
-            return Result{ error: Errno::SUCCESS, value: 0 };
+            return Result{ error = Errno::SUCCESS, value = 0 };
         }
         scratch.iovec.* = raw::Iovec{
-            address: ptr::address(bytes),
-            length: bytes.len(),
+            address = ptr::address(bytes),
+            length = bytes.len(),
         };
         local error = raw::fd_write(self.raw, scratch.iovec, 1, scratch.count);
         // Never read a host output cell on failure.
@@ -146,9 +146,9 @@ impl Fd {
         };
         scratch.reset();
         if (count > bytes.len()) {
-            return Result{ error: Errno::IO, value: 0 };
+            return Result{ error = Errno::IO, value = 0 };
         }
-        Result{ error, value: count }
+        Result{ error, value = count }
     }
 
     /// Retries partial writes and interrupted calls. A successful zero-byte
@@ -182,11 +182,11 @@ impl Fd {
     ) -> Result<M::&[u8]> {
         scratch.reset();
         if (buffer.len() == 0) {
-            return Result{ error: Errno::SUCCESS, value: "" };
+            return Result{ error = Errno::SUCCESS, value = "" };
         }
         scratch.iovec.* = raw::Iovec{
-            address: ptr::address(buffer),
-            length: buffer.len(),
+            address = ptr::address(buffer),
+            length = buffer.len(),
         };
         local error = raw::fd_read(self.raw, scratch.iovec, 1, scratch.count);
         local count = if (error == Errno::SUCCESS) {
@@ -195,11 +195,11 @@ impl Fd {
             0
         };
         scratch.reset();
-        if (error != Errno::SUCCESS) { return Result{ error, value: "" } };
+        if (error != Errno::SUCCESS) { return Result{ error, value = "" } };
         if (count > buffer.len()) {
-            return Result{ error: Errno::IO, value: "" };
+            return Result{ error = Errno::IO, value = "" };
         }
-        Result{ error, value: buffer.subslice(0, count) }
+        Result{ error, value = buffer.subslice(0, count) }
     }
 }
 
@@ -229,13 +229,13 @@ impl ArgsScratch {
         self.text_bytes.* = 0;
         local error = raw::args_sizes_get(self.count, self.text_bytes);
         if (error != Errno::SUCCESS) {
-            return Result{ error, value: ArgSizes{ count: 0, text_bytes: 0 } };
+            return Result{ error, value = ArgSizes{ count = 0, text_bytes = 0 } };
         }
         Result{
             error,
-            value: ArgSizes{
-                count: self.count.*,
-                text_bytes: self.text_bytes.*,
+            value = ArgSizes{
+                count = self.count.*,
+                text_bytes = self.text_bytes.*,
             },
         }
     }
@@ -256,23 +256,23 @@ impl ArgsScratch {
     ) -> Result<M::&[M::&[u8]]> {
         local sizes = self.sizes();
         if (sizes.error() != Errno::SUCCESS) {
-            return Result{ error: sizes.error(), value: [] };
+            return Result{ error = sizes.error(), value = [] };
         }
         local required = sizes.unwrap();
         if (pointers.len() < required.count
             || views.len() < required.count
             || text.len() < required.text_bytes) {
-            return Result{ error: Errno::INVAL, value: [] };
+            return Result{ error = Errno::INVAL, value = [] };
         }
         if (required.count == 0) {
-            return Result{ error: Errno::SUCCESS, value: [] };
+            return Result{ error = Errno::SUCCESS, value = [] };
         }
         if (required.text_bytes == 0) {
-            return Result{ error: Errno::IO, value: [] };
+            return Result{ error = Errno::IO, value = [] };
         }
         local error =
             raw::args_get(slice_start_mut(pointers), slice_start_mut(text));
-        if (error != Errno::SUCCESS) { return Result{ error, value: [] } };
+        if (error != Errno::SUCCESS) { return Result{ error, value = [] } };
         variable_views(
             pointers,
             text,
@@ -312,14 +312,14 @@ impl EnvironScratch {
         if (error != Errno::SUCCESS) {
             return Result{
                 error,
-                value: EnvironSizes{ count: 0, text_bytes: 0 },
+                value = EnvironSizes{ count = 0, text_bytes = 0 },
             };
         }
         Result{
             error,
-            value: EnvironSizes{
-                count: self.count.*,
-                text_bytes: self.text_bytes.*,
+            value = EnvironSizes{
+                count = self.count.*,
+                text_bytes = self.text_bytes.*,
             },
         }
     }
@@ -342,23 +342,23 @@ impl EnvironScratch {
     ) -> Result<M::&[M::&[u8]]> {
         local sizes = self.sizes();
         if (sizes.error() != Errno::SUCCESS) {
-            return Result{ error: sizes.error(), value: [] };
+            return Result{ error = sizes.error(), value = [] };
         }
         local required = sizes.unwrap();
         if (pointers.len() < required.count
             || views.len() < required.count
             || text.len() < required.text_bytes) {
-            return Result{ error: Errno::INVAL, value: [] };
+            return Result{ error = Errno::INVAL, value = [] };
         }
         if (required.count == 0) {
-            return Result{ error: Errno::SUCCESS, value: [] };
+            return Result{ error = Errno::SUCCESS, value = [] };
         }
         if (required.text_bytes == 0) {
-            return Result{ error: Errno::IO, value: [] };
+            return Result{ error = Errno::IO, value = [] };
         }
         local error =
             raw::environ_get(slice_start_mut(pointers), slice_start_mut(text));
-        if (error != Errno::SUCCESS) { return Result{ error, value: [] } };
+        if (error != Errno::SUCCESS) { return Result{ error, value = [] } };
         variable_views(
             pointers,
             text,
@@ -411,12 +411,12 @@ func variable_views(
         if (i == count) { break };
         local address = pointers[i];
         if (address < base || address - base >= text_bytes) {
-            return Result{ error: Errno::IO, value: [] };
+            return Result{ error = Errno::IO, value = [] };
         }
         local start = address - base;
         local end = loop (at = start) {
             if (at == text_bytes) {
-                return Result{ error: Errno::IO, value: [] };
+                return Result{ error = Errno::IO, value = [] };
             }
             if (text[at] == '\0') { break at };
             continue at + 1;
@@ -429,7 +429,7 @@ func variable_views(
     // SAFETY: `views` holds at least `count` values (checked by the caller),
     // each written by the loop.
     local start = RawPtr::from_slice(views).as_ref();
-    Result{ error: Errno::SUCCESS, value: ptr::slice_from_parts(start, count) }
+    Result{ error = Errno::SUCCESS, value = ptr::slice_from_parts(start, count) }
 }
 
 /// Explicit process termination; ordinary I/O operations never call this.

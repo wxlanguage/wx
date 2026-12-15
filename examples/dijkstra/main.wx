@@ -9,7 +9,7 @@
 
 use ptr::RawPtr;
 
-#[memory_limits{ min_pages: 1 }]
+#[memory_limits{ min_pages = 1 }]
 memory heap: u32;
 
 // Moves `next` forward and never frees: everything a query allocates is
@@ -56,9 +56,9 @@ impl<
     // Nothing here says what `T` is: the caller's first `push` does.
     pub func new_in(alloc: heap::*Bump) -> heap::*Self {
         alloc.allocate_value(Self{
-            items: RawPtr::null(),
-            len: 0,
-            cap: 0,
+            items = RawPtr::null(),
+            len = 0,
+            cap = 0,
             alloc,
         })
     }

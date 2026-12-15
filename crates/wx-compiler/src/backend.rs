@@ -211,7 +211,7 @@ mod tests {
 			struct Scope(is_public: Bool, a: i32, b: i32, c: i32);
 			impl Scope {
 				func private() -> Self {
-					Self{ is_public: False, a: 10, b: 20, c: 30 }
+					Self{ is_public = False, a = 10, b = 20, c = 30 }
 				}
 				func is_pub(self: Self) -> Bool {
 					self.is_public

@@ -77,7 +77,7 @@ const counterCellSource = `
 use package("myrmic")::<M = heap> as myrmic;
 use package("alloc") as alloc;
 
-#[memory_limits{ min_pages: 1 }]
+#[memory_limits{ min_pages = 1 }]
 memory heap: u32;
 
 func scratch(len: u32) -> heap::*[u8] {
@@ -159,7 +159,7 @@ const fullSdkSource = `
 use package("myrmic")::<M = heap> as myrmic;
 use package("alloc") as alloc;
 
-#[memory_limits{ min_pages: 1 }]
+#[memory_limits{ min_pages = 1 }]
 memory heap: u32;
 
 func buf(n: u32) -> heap::*[u8] {
@@ -355,7 +355,7 @@ func test_db_gateway_ble() -> i32 {
 
 func test_postcard_roundtrip() -> i32 {
     local b = buf(128);
-    local sri = myrmic::Sri{ hi: 0x0123_4567_89ab_cdef, lo: 0xfedc_ba98_7654_3210 };
+    local sri = myrmic::Sri{ hi = 0x0123_4567_89ab_cdef, lo = 0xfedc_ba98_7654_3210 };
     local enc_res = myrmic::postcard::Encoder::new(b)
         .write_bool(True)
         .write_i32(-42)
@@ -404,7 +404,7 @@ export {
 const all65ImportsSource = `
 use package("myrmic")::<M = heap> as myrmic;
 
-#[memory_limits{ min_pages: 1 }]
+#[memory_limits{ min_pages = 1 }]
 memory heap: u32;
 
 func touch_all(

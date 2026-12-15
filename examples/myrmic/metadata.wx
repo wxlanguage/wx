@@ -31,7 +31,7 @@ pub enum HandlerResult(pub value: i32) {
 pub struct Sri(pub hi: u64, pub lo: u64);
 
 impl Sri {
-    pub const NIL: Self = Self{ hi: 0, lo: 0 };
+    pub const NIL: Self = Self{ hi = 0, lo = 0 };
 
     /// Length of a canonical hyphenated UUID string (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`).
     pub const UUID_STR_LEN: u32 = 36;
@@ -39,8 +39,8 @@ impl Sri {
     /// Recombines the `(hi, lo)` `i64` halves passed across the Myrmic Wasm ABI.
     pub func from_parts(hi: i64, lo: i64) -> Self {
         Self{
-            hi: intrinsics::transmute::<Into = u64>(hi),
-            lo: intrinsics::transmute::<Into = u64>(lo),
+            hi = intrinsics::transmute::<Into = u64>(hi),
+            lo = intrinsics::transmute::<Into = u64>(lo),
         }
     }
 
@@ -59,13 +59,13 @@ impl Sri {
     /// Reads 16 big-endian UUID bytes from a fixed 16-byte array.
     pub func from_array(bytes: M::&[u8; 16]) -> Self {
         local slice = bytes.subslice(0, 16);
-        Self{ hi: read_be_u64(slice, 0), lo: read_be_u64(slice, 8) }
+        Self{ hi = read_be_u64(slice, 0), lo = read_be_u64(slice, 8) }
     }
 
     /// Reads 16 big-endian UUID bytes from `bytes`.
     pub func from_bytes(bytes: M::&[u8]) -> Result<Self> {
         if (bytes.len() < 16) { return Result::err(Status::EINVAL, Self::NIL) };
-        Result::ok(Self{ hi: read_be_u64(bytes, 0), lo: read_be_u64(bytes, 8) })
+        Result::ok(Self{ hi = read_be_u64(bytes, 0), lo = read_be_u64(bytes, 8) })
     }
 
     /// Writes 16 big-endian UUID bytes into `dst`.
@@ -90,23 +90,23 @@ impl Sri {
         local raw_bytes = dec.read_bytes();
         if (raw_bytes.is_err() || raw_bytes.value.len() != 16) {
             return Decoded{
-                status: Status::ERR_SERIALISATION,
-                next: dec,
-                value: Self::NIL,
+                status = Status::ERR_SERIALISATION,
+                next = dec,
+                value = Self::NIL,
             };
         }
         local parsed = Self::from_bytes(raw_bytes.value);
         if (parsed.is_err()) {
             return Decoded{
-                status: Status::ERR_SERIALISATION,
-                next: dec,
-                value: Self::NIL,
+                status = Status::ERR_SERIALISATION,
+                next = dec,
+                value = Self::NIL,
             };
         }
         Decoded{
-            status: Status::SUCCESS,
-            next: raw_bytes.next,
-            value: parsed.unwrap(),
+            status = Status::SUCCESS,
+            next = raw_bytes.next,
+            value = parsed.unwrap(),
         }
     }
 
@@ -150,8 +150,8 @@ impl Metadata {
         sender_lo: i64,
     ) -> Self {
         Self{
-            id: Sri::from_parts(id_hi, id_lo),
-            sender: Sri::from_parts(sender_hi, sender_lo),
+            id = Sri::from_parts(id_hi, id_lo),
+            sender = Sri::from_parts(sender_hi, sender_lo),
         }
     }
 }

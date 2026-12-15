@@ -16,7 +16,7 @@ use ptr::RawPtr;
 use telegram::{Command, Input, Response, Text};
 
 // Private: the chat table. String literals live in the framework's `text`.
-#[memory_limits{ min_pages: 1 }]
+#[memory_limits{ min_pages = 1 }]
 memory quiz: u32;
 
 const MAX_CHATS: u32 = 32;
@@ -37,7 +37,7 @@ struct Roll(count: u32, sides: u32);
 
 impl Roll: Default {
     func default() -> Self {
-        Roll{ count: 0, sides: 0 }
+        Roll{ count = 0, sides = 0 }
     }
 }
 
@@ -214,7 +214,7 @@ func show_codepoints(res: Response, text: Input) -> Response {
 
 func parse_roll(args: Input) -> Option<Roll> {
     local text = telegram::trim(args);
-    if (text.len() == 0) { return Some(Roll{ count: 1, sides: 6 }) };
+    if (text.len() == 0) { return Some(Roll{ count = 1, sides = 6 }) };
     local at = telegram::find_char(text, 'd');
     // A count or side that is not a number is 0, which the bounds reject.
     local (count, sides) = if (at == text.len()) {
@@ -313,60 +313,60 @@ func show_oracle(res: Response, args: Input) -> Response {
 func question_at(index: u32) -> Question {
     match (index) {
         0 => Question{
-            prompt: "What does Wasm call its linear address space?",
-            one: "A stack",
-            two: "A memory",
-            three: "A table",
-            answer: 2,
+            prompt = "What does Wasm call its linear address space?",
+            one = "A stack",
+            two = "A memory",
+            three = "A table",
+            answer = 2,
         },
         1 => Question{
-            prompt: "Which WX type names a pointer into a specific memory?",
-            one: "Addr<T>",
-            two: "Mem::&T",
-            three: "Box<T>",
-            answer: 2,
+            prompt = "Which WX type names a pointer into a specific memory?",
+            one = "Addr<T>",
+            two = "Mem::&T",
+            three = "Box<T>",
+            answer = 2,
         },
         2 => Question{
-            prompt: "How many memories can one Wasm module use?",
-            one: "Exactly one",
-            two: "At most two",
-            three: "More than one",
-            answer: 3,
+            prompt = "How many memories can one Wasm module use?",
+            one = "Exactly one",
+            two = "At most two",
+            three = "More than one",
+            answer = 3,
         },
         3 => Question{
-            prompt: "What runs WX code after it is compiled?",
-            one: "A WebAssembly host",
-            two: "A JVM",
-            three: "A browser only",
-            answer: 1,
+            prompt = "What runs WX code after it is compiled?",
+            one = "A WebAssembly host",
+            two = "A JVM",
+            three = "A browser only",
+            answer = 1,
         },
         4 => Question{
-            prompt: "Which WASI Preview 1 call reads a file descriptor?",
-            one: "fd_read",
-            two: "socket_read",
-            three: "fs_open",
-            answer: 1,
+            prompt = "Which WASI Preview 1 call reads a file descriptor?",
+            one = "fd_read",
+            two = "socket_read",
+            three = "fs_open",
+            answer = 1,
         },
         5 => Question{
-            prompt: "What does a WX `funcref` refer to?",
-            one: "A memory page",
-            two: "A Wasm function",
-            three: "A global",
-            answer: 2,
+            prompt = "What does a WX `funcref` refer to?",
+            one = "A memory page",
+            two = "A Wasm function",
+            three = "A global",
+            answer = 2,
         },
         6 => Question{
-            prompt: "What is WX's baseline runtime policy?",
-            one: "A garbage collector",
-            two: "A mandatory allocator",
-            three: "No built-in allocator",
-            answer: 3,
+            prompt = "What is WX's baseline runtime policy?",
+            one = "A garbage collector",
+            two = "A mandatory allocator",
+            three = "No built-in allocator",
+            answer = 3,
         },
         _ => Question{
-            prompt: "What is one WX memory page worth?",
-            one: "4 KiB",
-            two: "64 KiB",
-            three: "1 MiB",
-            answer: 2,
+            prompt = "What is one WX memory page worth?",
+            one = "4 KiB",
+            two = "64 KiB",
+            three = "1 MiB",
+            answer = 2,
         },
     }
 }

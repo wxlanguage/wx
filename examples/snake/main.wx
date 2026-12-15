@@ -56,7 +56,7 @@ global mut acc_ms: i64 = 0;
 
 func push_front(x: i32, y: i32) {
     local n = alloc::<T = Node>();
-    n.* = Node{ x, y, next: RawPtr::from_addr(head.get()) };
+    n.* = Node{ x, y, next = RawPtr::from_addr(head.get()) };
     head.set(RawPtr::from_ptr(n).addr());
 }
 
@@ -169,11 +169,11 @@ func update(dt: i64) {
 func draw() {
     host::clear(0xFF101010);
     host::draw_rect{
-        x: food_x.get() * CELL_SIZE,
-        y: food_y.get() * CELL_SIZE,
-        w: CELL_SIZE,
-        h: CELL_SIZE,
-        color: 0xFFFFFF00,
+        x = food_x.get() * CELL_SIZE,
+        y = food_y.get() * CELL_SIZE,
+        w = CELL_SIZE,
+        h = CELL_SIZE,
+        color = 0xFFFFFF00,
     };
 
     // The head is red, then the body green.
@@ -184,10 +184,10 @@ func draw() {
         if (curr.is_null()) { break };
         local n = curr.as_ref();
         host::draw_rect{
-            x: n.x * CELL_SIZE,
-            y: n.y * CELL_SIZE,
-            w: CELL_SIZE,
-            h: CELL_SIZE,
+            x = n.x * CELL_SIZE,
+            y = n.y * CELL_SIZE,
+            w = CELL_SIZE,
+            h = CELL_SIZE,
             color,
         };
         (n.next, 0xFF00FF00)

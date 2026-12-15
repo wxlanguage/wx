@@ -81,7 +81,7 @@ struct Fnv(value: u64);
 
 impl Fnv {
     pub func new() -> Self {
-        Self{ value: FNV_OFFSET_BASIS }
+        Self{ value = FNV_OFFSET_BASIS }
     }
 }
 
@@ -92,7 +92,7 @@ impl Fnv {
 impl Fnv: Hasher {
     #[inline]
     func write_byte(self: Self, byte: u8) -> Self {
-        Self{ value: fnv_byte(self.value, byte.extend_u64()) }
+        Self{ value = fnv_byte(self.value, byte.extend_u64()) }
     }
 
     func finish(self: Self) -> u64 {
@@ -133,7 +133,7 @@ impl Point: Hash {
     }
 }
 
-#[memory_limits{ min_pages: 1 }]
+#[memory_limits{ min_pages = 1 }]
 memory heap: u32;
 
 /// A string is a pointer into `heap`. The pointer is a stack value, so a

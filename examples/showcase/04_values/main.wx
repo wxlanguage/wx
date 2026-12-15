@@ -9,7 +9,7 @@ struct Reading(raw: i32, calibrated: i32);
 struct Meters(value: u32);
 
 func calibrate(raw: i32, offset: i32) -> Reading {
-    Reading{ raw, calibrated: raw + offset }
+    Reading{ raw, calibrated = raw + offset }
 }
 
 // `transmute` is allowed only between types with the *same* Repr. At run time

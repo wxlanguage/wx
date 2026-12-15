@@ -77,28 +77,28 @@ impl Char {
     pub func encode_utf8(self: Self) -> Utf8Char {
         local Char(value) = self;
         if (value < 0x80) {
-            return Utf8Char{ bytes: value, len: Utf8Len::One };
+            return Utf8Char{ bytes = value, len = Utf8Len::One };
         }
         local last = continuation(value);
         if (value < 0x800) {
             return Utf8Char{
-                bytes: (0xC0 | (value >> 6)) | (last << 8),
-                len: Utf8Len::Two,
+                bytes = (0xC0 | (value >> 6)) | (last << 8),
+                len = Utf8Len::Two,
             };
         }
         local middle = continuation(value >> 6);
         if (value < 0x10000) {
             return Utf8Char{
-                bytes: (0xE0 | (value >> 12)) | (middle << 8) | (last << 16),
-                len: Utf8Len::Three,
+                bytes = (0xE0 | (value >> 12)) | (middle << 8) | (last << 16),
+                len = Utf8Len::Three,
             };
         }
         Utf8Char{
-            bytes: (0xF0 | (value >> 18))
+            bytes = (0xF0 | (value >> 18))
                 | (continuation(value >> 12) << 8)
                 | (middle << 16)
                 | (last << 24),
-            len: Utf8Len::Four,
+            len = Utf8Len::Four,
         }
     }
 }

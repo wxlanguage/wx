@@ -81,11 +81,11 @@ pub struct Result<T: StackValue>(status: Status, value: T);
 
 impl<T: StackValue> Result<T> {
     pub func ok(value: T) -> Self {
-        Self{ status: Status::SUCCESS, value }
+        Self{ status = Status::SUCCESS, value }
     }
 
     pub func err(status: Status, placeholder: T) -> Self {
-        Self{ status, value: placeholder }
+        Self{ status, value = placeholder }
     }
 
     pub func status(self: Self) -> Status {
@@ -118,11 +118,11 @@ pub struct Option<T: StackValue>(present: Bool, value: T);
 
 impl<T: StackValue> Option<T> {
     pub func some(value: T) -> Self {
-        Self{ present: True, value }
+        Self{ present = True, value }
     }
 
     pub func none(placeholder: T) -> Self {
-        Self{ present: False, value: placeholder }
+        Self{ present = False, value = placeholder }
     }
 
     pub func is_some(self: Self) -> Bool {
@@ -258,7 +258,7 @@ pub struct OutBuf<T: Sized::{ const SIZE: u32 }>(ptr: M::*T, len: u32);
 
 impl<T: Sized::{ const SIZE: u32 }> OutBuf<T> {
     pub func new(ptr: M::*T) -> Self {
-        Self{ ptr, len: T::SIZE }
+        Self{ ptr, len = T::SIZE }
     }
 }
 

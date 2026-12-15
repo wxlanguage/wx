@@ -950,7 +950,7 @@ mod tests {
 				struct Triple(x: i32, y: i32, z: i64);
 
 				func leaf(big: Big) -> Triple {
-					Triple{ x: big.b + 1, y: big.a * 3, z: big.d + 5 }
+					Triple{ x = big.b + 1, y = big.a * 3, z = big.d + 5 }
 				}
 				func mid(big: Big) -> Triple {
 					leaf(big)
@@ -1006,7 +1006,7 @@ mod tests {
 
 				func bump_and_pair(delta: i32, unused: i32) -> Pair {
 					counter.set(counter.get() + delta);
-					Pair{ a: counter.get(), b: unused + 1 }
+					Pair{ a = counter.get(), b = unused + 1 }
 				}
 				func run(x: i32) -> i32 {
 					_ = bump_and_pair(x, x * 2);
@@ -1096,14 +1096,14 @@ mod tests {
 
 				func even(n: i32, dead: i32) -> Out {
 					if (n == 0) {
-						Out{ val: 1, dead: dead }
+						Out{ val = 1, dead = dead }
 					} else {
 						odd(n - 1, dead + 1)
 					}
 				}
 				func odd(n: i32, dead: i32) -> Out {
 					if (n == 0) {
-						Out{ val: 0, dead: dead }
+						Out{ val = 0, dead = dead }
 					} else {
 						even(n - 1, dead + 2)
 					}
@@ -1262,7 +1262,7 @@ mod tests {
 				struct Buf(ptr: i32, len: i32);
 
 				func make_buf(base: i32) -> Buf {
-					Buf{ ptr: base + 16, len: 64 }
+					Buf{ ptr = base + 16, len = 64 }
 				}
 				func use_buf(buf: Buf) -> i32 {
 					if (buf.len > 32) {
@@ -1311,10 +1311,10 @@ mod tests {
 
 				func countdown(n: i32, stride: i32) -> Res {
 					if (n <= 0) {
-						Res{ steps: 0, tag: 77 }
+						Res{ steps = 0, tag = 77 }
 					} else {
 						local next = countdown(n - stride, stride);
-						Res{ steps: next.steps + 1, tag: next.tag }
+						Res{ steps = next.steps + 1, tag = next.tag }
 					}
 				}
 				func run(n: i32) -> i32 {

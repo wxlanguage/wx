@@ -205,17 +205,17 @@ fn target(
 /// Which side of a shorthand the renamed declaration is, at a name that is
 /// one.
 enum Side {
-	/// The parameter or field it names: `f({ x })` is `f({ x: x })`.
+	/// The parameter or field it names: `f{ x }` is `f{ x = x }`.
 	Label,
 	/// The value it supplies, or the local a pattern binds.
 	Value,
 }
 
 /// The side of a shorthand `definition` is at `span`, and what separates
-/// a label from its value where it is written (`: ` for a value, ` = ` for
-/// a type argument), or `None` when the name there means only
-/// `definition`. A shorthand is a name that also means something else, a
-/// field or a parameter on one side.
+/// a label from its value where it is written (` = ` for named value and
+/// type arguments, `: ` for struct patterns), or `None` when the name
+/// there means only `definition`. A shorthand is a name that also means
+/// something else, a field or a parameter on one side.
 fn shorthand_side(
 	snapshot: &Snapshot,
 	span: SourceSpan,
@@ -231,8 +231,9 @@ fn shorthand_side(
 				reference,
 				Reference::Field { .. } | Reference::Parameter { .. }
 			);
-		// A type argument's label names a generic parameter.
-		if label && matches!(reference, Reference::GenericParam { .. }) {
+		// Named value and type arguments separate label and value with ` = `;
+		// pattern shorthands have no `Site::Label` and still use `: `.
+		if matches!(site, Site::Label(_)) {
 			separator = " = ";
 		}
 		if query::same_definition(sema, reference.definition(), definition) {

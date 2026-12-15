@@ -2630,7 +2630,7 @@ mod tests {
 	#[test]
 	fn a_true_and_proves_both_sides_in_its_arm() {
 		let source = r#"
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
 			func get(at: u32, len: u32, i: u32) -> u8 {
 				local bytes: heap::&[u8] = ptr::slice_from_parts(

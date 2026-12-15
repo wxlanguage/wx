@@ -10,7 +10,7 @@ use ptr::RawPtr;
 use myrmic::{HandlerResult, Kv, Metadata, Option, Result, Status};
 use myrmic::postcard::{Decoder, Encoder};
 
-#[memory_limits{ min_pages: 1, max_pages: 1 }]
+#[memory_limits{ min_pages = 1, max_pages = 1 }]
 memory heap: u32;
 
 const KEY_SITE: heap::&[u8] = "site";
@@ -20,10 +20,10 @@ struct Site(temperature: f32, heating: Bool, target_low: f32, target_high: f32);
 
 impl Site {
     const DEFAULT: Self = Self{
-        temperature: 0.0,
-        heating: False,
-        target_low: 26.0,
-        target_high: 30.0,
+        temperature = 0.0,
+        heating = False,
+        target_low = 26.0,
+        target_high = 30.0,
     };
 
     func encode(self: Self, buf: heap::*[u8]) -> Result<heap::&[u8]> {
@@ -47,10 +47,10 @@ impl Site {
             return Result::err(Status::ERR_SERIALISATION, Self::DEFAULT);
         }
         Result::ok(Self{
-            temperature: d0.value,
-            heating: d1.value,
-            target_low: d2.value,
-            target_high: d3.value,
+            temperature = d0.value,
+            heating = d1.value,
+            target_low = d2.value,
+            target_high = d3.value,
         })
     }
 }
@@ -67,10 +67,10 @@ func scratch() -> Scratch {
     local start = if (end == 0) { 8 } else { end };
     local base = RawPtr::<Mem = heap, T = u8>::from_addr(start).align_up(8);
     Scratch{
-        req_buf: ptr::slice_from_parts_mut(base.as_ptr(), 128),
-        rsp_buf: ptr::slice_from_parts_mut(base.add(128).as_ptr(), 64),
-        val_buf: ptr::slice_from_parts_mut(base.add(192).as_ptr(), 32),
-        arg_buf: ptr::slice_from_parts_mut(base.add(224).as_ptr(), 32),
+        req_buf = ptr::slice_from_parts_mut(base.as_ptr(), 128),
+        rsp_buf = ptr::slice_from_parts_mut(base.add(128).as_ptr(), 64),
+        val_buf = ptr::slice_from_parts_mut(base.add(192).as_ptr(), 32),
+        arg_buf = ptr::slice_from_parts_mut(base.add(224).as_ptr(), 32),
     }
 }
 
@@ -130,10 +130,10 @@ func event_temperature(meta: Metadata, arg_size: u32) -> HandlerResult {
     local s = loaded.unwrap();
     save_and_publish(
         Site{
-            temperature: dec.value,
-            heating: s.heating,
-            target_low: s.target_low,
-            target_high: s.target_high,
+            temperature = dec.value,
+            heating = s.heating,
+            target_low = s.target_low,
+            target_high = s.target_high,
         },
         sc,
         True,
@@ -155,10 +155,10 @@ func event_heating_state(meta: Metadata, arg_size: u32) -> HandlerResult {
     local s = loaded.unwrap();
     save_and_publish(
         Site{
-            temperature: s.temperature,
-            heating: dec.value,
-            target_low: s.target_low,
-            target_high: s.target_high,
+            temperature = s.temperature,
+            heating = dec.value,
+            target_low = s.target_low,
+            target_high = s.target_high,
         },
         sc,
         True,
@@ -182,10 +182,10 @@ func command_set_target(meta: Metadata, arg_size: u32) -> HandlerResult {
     local s = loaded.unwrap();
     save_and_publish(
         Site{
-            temperature: s.temperature,
-            heating: s.heating,
-            target_low: d0.value,
-            target_high: d1.value,
+            temperature = s.temperature,
+            heating = s.heating,
+            target_low = d0.value,
+            target_high = d1.value,
         },
         sc,
         True,

@@ -4,9 +4,9 @@
 // values that do not fill a vector as a scalar tail. The memory is a
 // parameter, so the one definition serves any memory, here a second one.
 
-#[memory_limits{ min_pages: 1 }]
+#[memory_limits{ min_pages = 1 }]
 memory heap: u32;
-#[memory_limits{ min_pages: 1 }]
+#[memory_limits{ min_pages = 1 }]
 memory data: u32;
 
 func dot<M: Memory>(a: M::&[f32], b: M::&[f32]) -> f32 {

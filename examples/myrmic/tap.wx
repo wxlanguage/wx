@@ -26,7 +26,7 @@ impl Tap {
     /// Resolves `name` to a `Tap`, using `id_slot` to receive its wire type id.
     /// Returns `Ok(Option::none)` if `name` is not registered.
     pub func resolve(name: M::&[u8], id_slot: M::*u32) -> Result<Option<Self>> {
-        local zero = Self{ handle: TapHandle(0), type_id: 0 };
+        local zero = Self{ handle = TapHandle(0), type_id = 0 };
         local resolved = host::tap::tap_resolve(name).into_result();
         if (resolved.is_err()) {
             return Result::err(resolved.status(), Option::none(zero));
@@ -36,7 +36,7 @@ impl Tap {
         local handle = opt.unwrap();
         local status = host::tap::tap_type_id(handle, OutBuf::new(id_slot));
         if (status.is_err()) { return Result::err(status, Option::none(zero)) };
-        Result::ok(Option::some(Self{ handle, type_id: id_slot.* }))
+        Result::ok(Option::some(Self{ handle, type_id = id_slot.* }))
     }
 
     pub func raw_handle(self: Self) -> TapHandle {
@@ -56,7 +56,7 @@ impl Tap {
         buf: M::*[u8],
         ts_slot: M::*u64,
     ) -> Result<Option<RetainedSample>> {
-        local empty = RetainedSample{ payload: "", timestamp_ms: 0 };
+        local empty = RetainedSample{ payload = "", timestamp_ms = 0 };
         local res = host::tap::tap_read_retained(
             self.handle,
             buf,
@@ -78,8 +78,8 @@ impl Tap {
             return Result::err(Status::GENERIC_ERROR, Option::none(empty));
         }
         Result::ok(Option::some(RetainedSample{
-            payload: buf.subslice(0, len),
-            timestamp_ms: ts_slot.*,
+            payload = buf.subslice(0, len),
+            timestamp_ms = ts_slot.*,
         }))
     }
 
@@ -140,7 +140,7 @@ pub func list_entry(
     name_buf: M::*[u8],
     kind_slot: M::*TapKind,
 ) -> Result<Option<ListEntry>> {
-    local empty = ListEntry{ name: "", kind: TapKind::RETAINED };
+    local empty = ListEntry{ name = "", kind = TapKind::RETAINED };
     local res = host::tap::tap_list_entry(
         index,
         name_buf,
@@ -153,7 +153,7 @@ pub func list_entry(
     local len = opt.unwrap();
     local clamped = if (len > name_buf.len()) { name_buf.len() } else { len };
     Result::ok(Option::some(ListEntry{
-        name: name_buf.subslice(0, clamped),
-        kind: kind_slot.*,
+        name = name_buf.subslice(0, clamped),
+        kind = kind_slot.*,
     }))
 }

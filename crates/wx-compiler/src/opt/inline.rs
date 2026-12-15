@@ -763,7 +763,7 @@ mod tests {
 	fn builder_write_char_specializes_for_ascii_literal_but_not_dynamic_char() {
 		let source = r#"
 			use fmt::WriteStr;
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
 			func write_lit(at: u32) -> u32 {
 				string::Builder::new(ptr::from_flat_parts::<P = heap::*[u8]>(at, 16))

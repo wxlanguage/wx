@@ -8,7 +8,7 @@
 
 use package("alloc") as alloc;
 
-#[memory_limits{ min_pages: 1 }]
+#[memory_limits{ min_pages = 1 }]
 memory heap: u32;
 
 enum FileDescriptor(value: u32) {
@@ -85,14 +85,14 @@ func main() {
 
     local created_fd_ptr = alloc.allocate_value::<T = u32>(0);
     local create_result = wasi::path_open{
-        dir_fd: FileDescriptor::PreopenedDir,
-        dir_flags: 0,
-        path: "message.txt",
-        o_flags: OFlags::CREAT | OFlags::TRUNC,
-        fs_rights_base: Rights::FD_WRITE,
-        fs_rights_inheriting: 0,
-        fd_flags: 0,
-        opened_fd: created_fd_ptr,
+        dir_fd = FileDescriptor::PreopenedDir,
+        dir_flags = 0,
+        path = "message.txt",
+        o_flags = OFlags::CREAT | OFlags::TRUNC,
+        fs_rights_base = Rights::FD_WRITE,
+        fs_rights_inheriting = 0,
+        fd_flags = 0,
+        opened_fd = created_fd_ptr,
     };
     if (create_result != Errno::Success) { trap() };
 
@@ -102,14 +102,14 @@ func main() {
 
     local read_fd_ptr = alloc.allocate_value::<T = u32>(0);
     local open_result = wasi::path_open{
-        dir_fd: FileDescriptor::PreopenedDir,
-        dir_flags: 0,
-        path: "message.txt",
-        o_flags: 0,
-        fs_rights_base: Rights::FD_READ,
-        fs_rights_inheriting: 0,
-        fd_flags: 0,
-        opened_fd: read_fd_ptr,
+        dir_fd = FileDescriptor::PreopenedDir,
+        dir_flags = 0,
+        path = "message.txt",
+        o_flags = 0,
+        fs_rights_base = Rights::FD_READ,
+        fs_rights_inheriting = 0,
+        fd_flags = 0,
+        opened_fd = read_fd_ptr,
     };
     if (open_result != Errno::Success) { trap() };
 
@@ -133,10 +133,10 @@ struct Point(x: i32, y: i32);
 
 impl Point {
     func new() -> Self {
-        Self{ x: 0, y: 0 }
+        Self{ x = 0, y = 0 }
     }
 
-    const ORIGIN: Self = Self{ x: 0, y: 0 };
+    const ORIGIN: Self = Self{ x = 0, y = 0 };
 }
 
 func test() {

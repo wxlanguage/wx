@@ -1151,8 +1151,8 @@ fn test_format_generic_function() {
 fn test_format_struct_init() {
 	let case = TestCase::new(indoc! {"
         func main() {
-            local a = Point{ x: 1, y: 2 };
-            local b = Point{ x: 1, y: 2, z: 3, w: 4, extra_long_field: 99 }
+            local a = Point{ x = 1, y = 2 };
+            local b = Point{ x = 1, y = 2, z = 3, w = 4, extra_long_field = 99 }
         }
     "});
 	let output = format(
@@ -1170,13 +1170,13 @@ fn test_format_struct_init() {
 		output,
 		indoc! {"
             func main() {
-                local a = Point{ x: 1, y: 2 };
+                local a = Point{ x = 1, y = 2 };
                 local b = Point{
-                    x: 1,
-                    y: 2,
-                    z: 3,
-                    w: 4,
-                    extra_long_field: 99,
+                    x = 1,
+                    y = 2,
+                    z = 3,
+                    w = 4,
+                    extra_long_field = 99,
                 };
             }
         "}
@@ -1187,7 +1187,7 @@ fn test_format_struct_init() {
 fn test_format_struct_init_block_value() {
 	let case = TestCase::new(indoc! {"
         func main() -> i32 {
-            local p = Point{ x: block :g { break :g 5 }, y: 10 }
+            local p = Point{ x = block :g { break :g 5 }, y = 10 }
         }
     "});
 	let output = format(
@@ -1206,8 +1206,8 @@ fn test_format_struct_init_block_value() {
 		indoc! {"
             func main() -> i32 {
                 local p = Point{
-                    x: block :g { break :g 5 },
-                    y: 10,
+                    x = block :g { break :g 5 },
+                    y = 10,
                 };
             }
         "}
@@ -1874,14 +1874,14 @@ fn test_format_local_definition_wraps() {
 	// Block-like value (call by name): = stays on the same line, the braces break inside.
 	assert_eq!(
 		fmt(
-			"func f() { local p = Point{ x: very_long_name_one, y: very_long_name_two, z: very_long_name_three }; }"
+			"func f() { local p = Point{ x = very_long_name_one, y = very_long_name_two, z = very_long_name_three }; }"
 		),
 		indoc! {"
             func f() {
                 local p = Point{
-                    x: very_long_name_one,
-                    y: very_long_name_two,
-                    z: very_long_name_three,
+                    x = very_long_name_one,
+                    y = very_long_name_two,
+                    z = very_long_name_three,
                 };
             }
         "},
@@ -1898,13 +1898,13 @@ fn test_format_local_definition_wraps() {
 	// it's in is actually rendered Flat or Break.
 	assert_eq!(
 		fmt(
-			"func f() { local p = alloc(Outer{ tag: 10001, inner: Inner{ id: 20002, timeout: 30003 } }); }"
+			"func f() { local p = alloc(Outer{ tag = 10001, inner = Inner{ id = 20002, timeout = 30003 } }); }"
 		),
 		indoc! {"
             func f() {
                 local p = alloc(Outer{
-                    tag: 10001,
-                    inner: Inner{ id: 20002, timeout: 30003 },
+                    tag = 10001,
+                    inner = Inner{ id = 20002, timeout = 30003 },
                 });
             }
         "},
@@ -2006,8 +2006,8 @@ fn test_format_keeps_pub_on_memory_and_global() {
 		"pub memory heap: Memory32;\n"
 	);
 	assert_eq!(
-		fmt("#[memory_limits{ min_pages: 4 }] pub memory heap: Memory32;"),
-		"#[memory_limits{ min_pages: 4 }]\npub memory heap: Memory32;\n",
+		fmt("#[memory_limits{ min_pages = 4 }] pub memory heap: Memory32;"),
+		"#[memory_limits{ min_pages = 4 }]\npub memory heap: Memory32;\n",
 	);
 	assert_eq!(
 		fmt("pub global mut g: u32 = 0;"),
@@ -2037,22 +2037,22 @@ fn test_format_memory_config() {
 
 	// min_pages only
 	assert_eq!(
-		fmt("#[memory_limits{ min_pages: 4 }] memory heap: Memory32;"),
-		"#[memory_limits{ min_pages: 4 }]\nmemory heap: Memory32;\n",
+		fmt("#[memory_limits{ min_pages = 4 }] memory heap: Memory32;"),
+		"#[memory_limits{ min_pages = 4 }]\nmemory heap: Memory32;\n",
 	);
 
 	// max_pages only
 	assert_eq!(
-		fmt("#[memory_limits{ max_pages: 10 }] memory heap: Memory32;"),
-		"#[memory_limits{ max_pages: 10 }]\nmemory heap: Memory32;\n",
+		fmt("#[memory_limits{ max_pages = 10 }] memory heap: Memory32;"),
+		"#[memory_limits{ max_pages = 10 }]\nmemory heap: Memory32;\n",
 	);
 
 	// both fields
 	assert_eq!(
 		fmt(
-			"#[memory_limits{ min_pages: 1, max_pages: 10 }] memory heap: Memory32;"
+			"#[memory_limits{ min_pages = 1, max_pages = 10 }] memory heap: Memory32;"
 		),
-		"#[memory_limits{ min_pages: 1, max_pages: 10 }]\nmemory heap: Memory32;\n",
+		"#[memory_limits{ min_pages = 1, max_pages = 10 }]\nmemory heap: Memory32;\n",
 	);
 }
 
@@ -3170,7 +3170,7 @@ fn raw_ast_strings_preserve_original_spelling_when_formatted() {
 		)
 	};
 	let source = indoc! {"
-        #[other{ value: \"line\\nslash\\\\n\" }]
+        #[other{ value = \"line\\nslash\\\\n\" }]
         func f() {
             local text = \"line\\nslash\\\\n\";
         }
@@ -4016,7 +4016,7 @@ fn mandatory_lines_prevent_flat_layout() {
 			"func f() {\n    return if (true) { a() } else { b() };\n}\n"
 		);
 		let output = checked_format(
-			"func f() { wrap(Point{ x: block { a(); } }) }",
+			"func f() { wrap(Point{ x = block { a(); } }) }",
 			120,
 			4,
 		);
@@ -4046,16 +4046,16 @@ fn a_call_by_name_that_fits_stays_on_one_line() {
 		checked_format(
 			indoc! {"
                 func f() {
-                    g{b:1,a};
-                    geom::make{ x : 1 , y };
-                    <T as Make>::make{self: x};
+                    g{b=1,a};
+                    geom::make{ x = 1 , y };
+                    <T as Make>::make{self= x};
                     Self::m{ self };
-                    x.m{ y , z:2 };
+                    x.m{ y , z=2 };
                     x.m::<u32>{ a };
                     h{};
                     g{
-                        a: 1,
-                        b: 2,
+                        a = 1,
+                        b = 2,
                     };
                 }
             "},
@@ -4064,14 +4064,14 @@ fn a_call_by_name_that_fits_stays_on_one_line() {
 		),
 		indoc! {"
             func f() {
-                g{ b: 1, a };
-                geom::make{ x: 1, y };
-                <T as Make>::make{ self: x };
+                g{ b = 1, a };
+                geom::make{ x = 1, y };
+                <T as Make>::make{ self = x };
                 Self::m{ self };
-                x.m{ y, z: 2 };
+                x.m{ y, z = 2 };
                 x.m::<u32>{ a };
                 h{};
-                g{ a: 1, b: 2 };
+                g{ a = 1, b = 2 };
             }
         "},
 	);
@@ -4087,11 +4087,11 @@ fn a_call_by_name_that_does_not_fit_breaks_one_argument_per_line() {
 		checked_format(
 			indoc! {"
                 func f() -> u32 {
-                    connect{ host: primary_host, port: 8080, retries: 3 };
-                    local c = connect{ host: primary_host, port: 8080 };
-                    socket.send{ payload: buffer, flags: 0, timeout: 30 };
-                    open{ path: read_path{ dir: a, name: b }, mode: 0 };
-                    return connect{ host: primary_host, port: 8080 };
+                    connect{ host = primary_host, port = 8080, retries = 3 };
+                    local c = connect{ host = primary_host, port = 8080 };
+                    socket.send{ payload = buffer, flags = 0, timeout = 30 };
+                    open{ path = read_path{ dir = a, name = b }, mode = 0 };
+                    return connect{ host = primary_host, port = 8080 };
                 }
             "},
 			50,
@@ -4100,26 +4100,26 @@ fn a_call_by_name_that_does_not_fit_breaks_one_argument_per_line() {
 		indoc! {"
             func f() -> u32 {
                 connect{
-                    host: primary_host,
-                    port: 8080,
-                    retries: 3,
+                    host = primary_host,
+                    port = 8080,
+                    retries = 3,
                 };
                 local c = connect{
-                    host: primary_host,
-                    port: 8080,
+                    host = primary_host,
+                    port = 8080,
                 };
                 socket.send{
-                    payload: buffer,
-                    flags: 0,
-                    timeout: 30,
+                    payload = buffer,
+                    flags = 0,
+                    timeout = 30,
                 };
                 open{
-                    path: read_path{ dir: a, name: b },
-                    mode: 0,
+                    path = read_path{ dir = a, name = b },
+                    mode = 0,
                 };
                 return connect{
-                    host: primary_host,
-                    port: 8080,
+                    host = primary_host,
+                    port = 8080,
                 };
             }
         "},
@@ -4134,8 +4134,8 @@ fn a_call_by_name_hugs_the_call_it_is_the_only_argument_of() {
 		checked_format(
 			indoc! {"
                 func f() {
-                    wrap(make{ alpha: 1000000, beta: 2000000, gamma: 3 });
-                    wrap(x.m{ alpha: 1000000, beta: 2000000, gamma: 3 });
+                    wrap(make{ alpha = 1000000, beta = 2000000, gamma = 3 });
+                    wrap(x.m{ alpha = 1000000, beta = 2000000, gamma = 3 });
                 }
             "},
 			50,
@@ -4144,14 +4144,14 @@ fn a_call_by_name_hugs_the_call_it_is_the_only_argument_of() {
 		indoc! {"
             func f() {
                 wrap(make{
-                    alpha: 1000000,
-                    beta: 2000000,
-                    gamma: 3,
+                    alpha = 1000000,
+                    beta = 2000000,
+                    gamma = 3,
                 });
                 wrap(x.m{
-                    alpha: 1000000,
-                    beta: 2000000,
-                    gamma: 3,
+                    alpha = 1000000,
+                    beta = 2000000,
+                    gamma = 3,
                 });
             }
         "},
@@ -4166,9 +4166,9 @@ fn a_block_value_breaks_a_call_by_name() {
 		checked_format(
 			indoc! {"
                 func f() {
-                    g{ a: block { y(); }, b: 2 };
-                    x.m{ a: if (c) { 1 } else { 2 } };
-                    g{ a: match (v) { _ => { 1 } } };
+                    g{ a = block { y(); }, b = 2 };
+                    x.m{ a = if (c) { 1 } else { 2 } };
+                    g{ a = match (v) { _ => { 1 } } };
                 }
             "},
 			80,
@@ -4177,16 +4177,16 @@ fn a_block_value_breaks_a_call_by_name() {
 		indoc! {"
             func f() {
                 g{
-                    a: block {
+                    a = block {
                         y();
                     },
-                    b: 2,
+                    b = 2,
                 };
                 x.m{
-                    a: if (c) { 1 } else { 2 },
+                    a = if (c) { 1 } else { 2 },
                 };
                 g{
-                    a: match (v) {
+                    a = match (v) {
                         _ => { 1 },
                     },
                 };
@@ -4203,13 +4203,13 @@ fn comments_in_a_call_by_name_are_kept() {
 	let source = indoc! {"
         func f() {
             g{
-                a: 1,
-                // b: 2,
-                c: 3, // three
-                // d: 4,
+                a = 1,
+                // b = 2,
+                c = 3, // three
+                // d = 4,
             };
-            g{ a: 1, // one
-                c: 3 };
+            g{ a = 1, // one
+                c = 3 };
         }
     "};
 	assert_eq!(
@@ -4217,14 +4217,14 @@ fn comments_in_a_call_by_name_are_kept() {
 		indoc! {"
             func f() {
                 g{
-                    a: 1,
-                    // b: 2,
-                    c: 3, // three
-                    // d: 4,
+                    a = 1,
+                    // b = 2,
+                    c = 3, // three
+                    // d = 4,
                 };
                 g{
-                    a: 1, // one
-                    c: 3,
+                    a = 1, // one
+                    c = 3,
                 };
             }
         "},
@@ -4235,13 +4235,13 @@ fn comments_in_a_call_by_name_are_kept() {
 fn attributes_format_direct_named_lists_without_parentheses() {
 	for (source, expected) in [
 		(
-			"#[memory_limits {min_pages:1,max_pages:2,}] memory heap:u32;",
-			"#[memory_limits{ min_pages: 1, max_pages: 2 }]\nmemory heap: u32;\n",
+			"#[memory_limits {min_pages=1,max_pages=2,}] memory heap:u32;",
+			"#[memory_limits{ min_pages = 1, max_pages = 2 }]\nmemory heap: u32;\n",
 		),
 		("#[custom {}] func f(){}", "#[custom{}]\nfunc f() {}\n"),
 		(
-			"#[custom{value:Point {x:(1:u8)}, shorthand,}] func f(){}",
-			"#[custom{ value: Point{ x: (1: u8) }, shorthand }]\nfunc f() {}\n",
+			"#[custom{value=Point {x=(1:u8)}, shorthand,}] func f(){}",
+			"#[custom{ value = Point{ x = (1: u8) }, shorthand }]\nfunc f() {}\n",
 		),
 	] {
 		assert_eq!(checked_format(source, 80, 4), expected);
@@ -4257,8 +4257,8 @@ fn comments_among_attributes_are_kept() {
         // before
         #[memory_limits{
             // first
-            min_pages: 1,
-            // max_pages: 4,
+            min_pages = 1,
+            // max_pages = 4,
         }]
         memory heap: u32;
 
@@ -4323,7 +4323,7 @@ fn test_format_current_syntax_forms() {
         func main() {
             local Pair(a, ..) = p;
             local Named{ x, y: (q, _), .. } = n;
-            local v = obj.method::<u32>{ a: 1, b };
+            local v = obj.method::<u32>{ a = 1, b };
             local w = <Vec<u32> as Tr>::A::f::<u8>(x);
             local z = <u32>::MAX;
             local f: func(a: i32, i32) -> heap::*u8 = g;
@@ -4364,7 +4364,7 @@ fn test_format_current_syntax_forms() {
             func main() {
                 local Pair(a, ..) = p;
                 local Named{ x, y: (q, _), .. } = n;
-                local v = obj.method::<u32>{ a: 1, b };
+                local v = obj.method::<u32>{ a = 1, b };
                 local w = <Vec<u32> as Tr>::A::f::<u8>(x);
                 local z = <u32>::MAX;
                 local f: func(a: i32, i32) -> heap::*u8 = g;
@@ -4779,7 +4779,7 @@ fn grouped_subjects_and_brace_calls_preserve_expression_structure() {
 		    if (ready: Bool) { return Point{ x, y }.x };
 		    loop (i: i32 = 0) {
 		        match (Point{ x, y }) {
-		            Point{ x, y } => continue { i: i + x + y },
+		            Point{ x, y } => continue { i = i + x + y },
 		        }
 		    }
 		}
@@ -4788,7 +4788,7 @@ fn grouped_subjects_and_brace_calls_preserve_expression_structure() {
 	assert!(formatted.contains("if (ready: Bool)"));
 	assert!(formatted.contains("match (Point{ x, y })"));
 	assert!(formatted.contains("Point{ x, y }.x"));
-	assert!(formatted.contains("continue { i: i + x + y }"));
+	assert!(formatted.contains("continue { i = i + x + y }"));
 	assert_eq!(checked_format(&formatted, 80, 4), formatted);
 }
 
@@ -4854,7 +4854,7 @@ fn loop_parameters_too_long_for_a_line_are_printed_one_per_line() {
 #[test]
 fn a_named_list_is_printed_as_a_call_by_names_arguments() {
 	for (source, expected) in [
-		("({i:i+1,total})", "({ i: i + 1, total })"),
+		("({i=i+1,total})", "({ i = i + 1, total })"),
 		("continue :l { i }", "continue :l { i };"),
 	] {
 		assert_eq!(
@@ -4866,9 +4866,9 @@ fn a_named_list_is_printed_as_a_call_by_names_arguments() {
 	let source = indoc! {"
         func f() {
             continue {
-                next: next_index + 1,
-                start: at_position + 1,
-                at: at_position + 1,
+                next = next_index + 1,
+                start = at_position + 1,
+                at = at_position + 1,
             };
         }
     "};

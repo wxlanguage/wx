@@ -23,7 +23,7 @@ pub struct Write<M: Memory>(pub status: Status, pub next: Writer<M>);
 impl<M: Memory> Reader<M> {
     #[inline]
     pub func new(bytes: M::&[u8]) -> Self {
-        Self{ bytes, at: 0 }
+        Self{ bytes, at = 0 }
     }
 
     #[inline]
@@ -42,15 +42,15 @@ impl<M: Memory> Reader<M> {
     pub func take(self: Self, length: M::Size) -> Read<M, M::&[u8]> {
         if (length > self.remaining()) {
             return Read{
-                status: Status::Insufficient,
-                next: self,
-                value: self.bytes.subslice(0, 0),
+                status = Status::Insufficient,
+                next = self,
+                value = self.bytes.subslice(0, 0),
             };
         }
         Read{
-            status: Status::Ok,
-            next: Self{ bytes: self.bytes, at: self.at + length },
-            value: self.bytes.subslice(self.at, length),
+            status = Status::Ok,
+            next = Self{ bytes = self.bytes, at = self.at + length },
+            value = self.bytes.subslice(self.at, length),
         }
     }
 
@@ -60,24 +60,24 @@ impl<M: Memory> Reader<M> {
     #[inline]
     pub func read_u8(self: Self) -> Read<M, u8> {
         if (self.remaining() < 1) {
-            return Read{ status: Status::Insufficient, next: self, value: 0 };
+            return Read{ status = Status::Insufficient, next = self, value = 0 };
         }
         Read{
-            status: Status::Ok,
-            next: Self{ bytes: self.bytes, at: self.at + 1 },
-            value: self.bytes[self.at],
+            status = Status::Ok,
+            next = Self{ bytes = self.bytes, at = self.at + 1 },
+            value = self.bytes[self.at],
         }
     }
 
     #[inline]
     pub func read_u16_le(self: Self) -> Read<M, u16> {
         if (self.remaining() < 2) {
-            return Read{ status: Status::Insufficient, next: self, value: 0 };
+            return Read{ status = Status::Insufficient, next = self, value = 0 };
         }
         Read{
-            status: Status::Ok,
-            next: Self{ bytes: self.bytes, at: self.at + 2 },
-            value: (self.bytes[self.at].extend_u32()
+            status = Status::Ok,
+            next = Self{ bytes = self.bytes, at = self.at + 2 },
+            value = (self.bytes[self.at].extend_u32()
                 | (self.bytes[self.at + 1].extend_u32() << 8)).wrap_u16(),
         }
     }
@@ -85,12 +85,12 @@ impl<M: Memory> Reader<M> {
     #[inline]
     pub func read_u16_be(self: Self) -> Read<M, u16> {
         if (self.remaining() < 2) {
-            return Read{ status: Status::Insufficient, next: self, value: 0 };
+            return Read{ status = Status::Insufficient, next = self, value = 0 };
         }
         Read{
-            status: Status::Ok,
-            next: Self{ bytes: self.bytes, at: self.at + 2 },
-            value: ((self.bytes[self.at].extend_u32() << 8)
+            status = Status::Ok,
+            next = Self{ bytes = self.bytes, at = self.at + 2 },
+            value = ((self.bytes[self.at].extend_u32() << 8)
                 | self.bytes[self.at + 1].extend_u32()).wrap_u16(),
         }
     }
@@ -98,36 +98,36 @@ impl<M: Memory> Reader<M> {
     #[inline]
     pub func read_u32_le(self: Self) -> Read<M, u32> {
         if (self.remaining() < 4) {
-            return Read{ status: Status::Insufficient, next: self, value: 0 };
+            return Read{ status = Status::Insufficient, next = self, value = 0 };
         }
         Read{
-            status: Status::Ok,
-            next: Self{ bytes: self.bytes, at: self.at + 4 },
-            value: le32(self.bytes, self.at),
+            status = Status::Ok,
+            next = Self{ bytes = self.bytes, at = self.at + 4 },
+            value = le32(self.bytes, self.at),
         }
     }
 
     #[inline]
     pub func read_u32_be(self: Self) -> Read<M, u32> {
         if (self.remaining() < 4) {
-            return Read{ status: Status::Insufficient, next: self, value: 0 };
+            return Read{ status = Status::Insufficient, next = self, value = 0 };
         }
         Read{
-            status: Status::Ok,
-            next: Self{ bytes: self.bytes, at: self.at + 4 },
-            value: be32(self.bytes, self.at),
+            status = Status::Ok,
+            next = Self{ bytes = self.bytes, at = self.at + 4 },
+            value = be32(self.bytes, self.at),
         }
     }
 
     #[inline]
     pub func read_u64_le(self: Self) -> Read<M, u64> {
         if (self.remaining() < 8) {
-            return Read{ status: Status::Insufficient, next: self, value: 0 };
+            return Read{ status = Status::Insufficient, next = self, value = 0 };
         }
         Read{
-            status: Status::Ok,
-            next: Self{ bytes: self.bytes, at: self.at + 8 },
-            value: le32(self.bytes, self.at).extend_u64()
+            status = Status::Ok,
+            next = Self{ bytes = self.bytes, at = self.at + 8 },
+            value = le32(self.bytes, self.at).extend_u64()
                 | (le32(self.bytes, self.at + 4).extend_u64() << 32),
         }
     }
@@ -135,12 +135,12 @@ impl<M: Memory> Reader<M> {
     #[inline]
     pub func read_u64_be(self: Self) -> Read<M, u64> {
         if (self.remaining() < 8) {
-            return Read{ status: Status::Insufficient, next: self, value: 0 };
+            return Read{ status = Status::Insufficient, next = self, value = 0 };
         }
         Read{
-            status: Status::Ok,
-            next: Self{ bytes: self.bytes, at: self.at + 8 },
-            value: (be32(self.bytes, self.at).extend_u64() << 32)
+            status = Status::Ok,
+            next = Self{ bytes = self.bytes, at = self.at + 8 },
+            value = (be32(self.bytes, self.at).extend_u64() << 32)
                 | be32(self.bytes, self.at + 4).extend_u64(),
         }
     }
@@ -170,7 +170,7 @@ enum Endian(value: u32) {
 impl<M: Memory> Writer<M> {
     #[inline]
     pub func new(bytes: M::*[u8]) -> Self {
-        Self{ bytes, at: 0 }
+        Self{ bytes, at = 0 }
     }
 
     #[inline]
@@ -192,12 +192,12 @@ impl<M: Memory> Writer<M> {
         bytes: S::&[u8],
     ) -> Write<M> {
         if (bytes.len() > self.remaining()) {
-            return Write{ status: Status::Insufficient, next: self };
+            return Write{ status = Status::Insufficient, next = self };
         }
         self.bytes.subslice_mut(self.at, bytes.len()).copy_from(bytes);
         Write{
-            status: Status::Ok,
-            next: Self{ bytes: self.bytes, at: self.at + bytes.len() },
+            status = Status::Ok,
+            next = Self{ bytes = self.bytes, at = self.at + bytes.len() },
         }
     }
 
@@ -211,7 +211,7 @@ impl<M: Memory> Writer<M> {
         endian: Endian,
     ) -> Write<M> {
         if (length > self.remaining()) {
-            return Write{ status: Status::Insufficient, next: self };
+            return Write{ status = Status::Insufficient, next = self };
         }
         loop (i: M::Size = 0, rest = value) {
             if (i == length) { break };
@@ -223,8 +223,8 @@ impl<M: Memory> Writer<M> {
             (i + 1, rest >> 8)
         }
         Write{
-            status: Status::Ok,
-            next: Self{ bytes: self.bytes, at: self.at + length },
+            status = Status::Ok,
+            next = Self{ bytes = self.bytes, at = self.at + length },
         }
     }
 

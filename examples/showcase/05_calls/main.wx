@@ -41,7 +41,7 @@ func blit(dst: i32, src: i32, len: i32) -> i32 {
 }
 
 func named() -> i32 {
-    blit{ dst: 1, src: 2, len: 3 }
+    blit{ dst = 1, src = 2, len = 3 }
 }
 
 export {

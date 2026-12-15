@@ -1433,7 +1433,7 @@ impl Cursor<'_> {
 	/// A named list's arguments, in their braces: the name of the one at the
 	/// cursor, or one not written yet in the room between two, is one of
 	/// `target`'s parameters (none for a callee without a last name); after
-	/// a name's `:` is its value. Outside the braces nothing is: a list not
+	/// a name's `=` is its value. Outside the braces nothing is: a list not
 	/// closed yet offers no names.
 	fn named(
 		&self,

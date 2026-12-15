@@ -52,12 +52,12 @@ pub struct Response(bytes: host::io::*[u8], len: u32);
 
 impl Response {
     pub func new(bytes: Output) -> Self {
-        Self{ bytes, len: 0 }
+        Self{ bytes, len = 0 }
     }
 
     pub func push(self: Self, byte: u8) -> Self {
         if (self.len < self.bytes.len()) { self.bytes[self.len] = byte };
-        Self{ bytes: self.bytes, len: self.len + 1 }
+        Self{ bytes = self.bytes, len = self.len + 1 }
     }
 
     /// Appends a literal that lives in the framework's `text` memory.

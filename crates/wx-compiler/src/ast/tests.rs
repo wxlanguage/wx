@@ -345,7 +345,7 @@ fn test_top_level_items() {
             local (p, mut q) = pair;
             local Point{ x, y: py, .. } = point;
             f(a, (b: u8));
-            g{ value: 1, x };
+            g{ value = 1, x };
             point.inner.&.*[0] = [0; 4];
             local items = [1, 2, -3];
             local text = "hi\n";
@@ -371,7 +371,7 @@ fn test_top_level_items() {
         pub func clz(value: u32) -> u32;
         package const SIZE: u32;
         pub package type Pointer<M>;
-        #[memory_limits{ min_pages: 1, max_pages: 10 }]
+        #[memory_limits{ min_pages = 1, max_pages = 10 }]
         memory heap: u32;
         global mut counter: i32 = 0;
         const MAX: i32 = 100;
@@ -1174,7 +1174,7 @@ fn named_calls_are_postfix_expressions_not_block_like_statements() {
 		),
 		("add{ a, b } * 2", "(* (call add (named a b)) 2)"),
 		(
-			"outer{ inner: Point{ x, y } }",
+			"outer{ inner = Point{ x, y } }",
 			"(call outer (named (inner (call Point (named x y)))))",
 		),
 	] {
@@ -1512,7 +1512,7 @@ fn continue_takes_a_complete_next_state_expression() {
 		"(continue :rows (tuple row))"
 	);
 	assert_eq!(
-		shape_of("continue :rows { row: row + 1 }"),
+		shape_of("continue :rows { row = row + 1 }"),
 		"(continue :rows (named (row (+ row 1))))"
 	);
 	assert_eq!(
@@ -1527,12 +1527,15 @@ fn continue_takes_a_complete_next_state_expression() {
 
 #[test]
 fn a_named_list_is_an_expression_on_its_own() {
-	assert_eq!(shape_of("{ i: i + 1, total }"), "(named (i (+ i 1)) total)");
+	assert_eq!(
+		shape_of("{ i = i + 1, total }"),
+		"(named (i (+ i 1)) total)"
+	);
 	assert_eq!(shape_of("{}"), "(named)");
 	// Parentheses are ordinary grouping, not an alternate named-call syntax.
-	assert_eq!(shape_of("({ a: 1 })"), "(tuple (named (a 1)))");
-	assert_eq!(shape_of("f({ a: 1 })"), "(call f (named (a 1)))");
-	let case = TestCase::new("func f() { f({ a: 1 }) }");
+	assert_eq!(shape_of("({ a = 1 })"), "(tuple (named (a 1)))");
+	assert_eq!(shape_of("f({ a = 1 })"), "(call f (named (a 1)))");
+	let case = TestCase::new("func f() { f({ a = 1 }) }");
 	case.diagnostics().assert_none();
 	let Expression::Call { arguments, .. } =
 		case.statement_expression(&case.function_block(0), 0)
@@ -1642,8 +1645,8 @@ fn an_ascription_is_only_an_element() {
 	let case = TestCase::new("func f() { local x = 5: i32; }");
 	case.diagnostics()
 		.assert_error(DiagnosticCode::UnexpectedToken);
-	// Inside braces, `:` still names an argument.
-	let case = TestCase::new("func f() { g{ x: 1 } }");
+	// Inside braces, `=` names an argument, not `:` (and not an ascription).
+	let case = TestCase::new("func f() { g{ x = 1 } }");
 	case.diagnostics().assert_none();
 	let Expression::Call { arguments, .. } =
 		case.statement_expression(&case.function_block(0), 0)
@@ -1654,6 +1657,9 @@ fn an_ascription_is_only_an_element() {
 		case.ast.argument_list(arguments),
 		ArgumentList::Named(_)
 	));
+	let case = TestCase::new("func f() { g{ x: 1 } }");
+	case.diagnostics()
+		.assert_error(DiagnosticCode::UnexpectedToken);
 }
 
 impl TestCase {
@@ -1682,9 +1688,9 @@ impl TestCase {
 
 #[test]
 fn a_named_argument_with_no_value_keeps_its_name() {
-	// `a:` with no value: the error node spans the gap up to the `,`, and
+	// `a =` with no value: the error node spans the gap up to the `,`, and
 	// the rest of the list is read.
-	let source = "func f() { g{ a: , b: 1 } }";
+	let source = "func f() { g{ a = , b = 1 } }";
 	let case = TestCase::new(source);
 	case.diagnostics()
 		.assert_codes(&[DiagnosticCode::UnexpectedToken]);
@@ -1700,7 +1706,7 @@ fn a_named_argument_with_no_value_keeps_its_name() {
 
 #[test]
 fn a_call_keeps_the_span_of_its_delimiters() {
-	let source = "func f() { g(1, 2); h{ a: 1 }; }";
+	let source = "func f() { g(1, 2); h{ a = 1 }; }";
 	let case = TestCase::new(source);
 	case.diagnostics().assert_none();
 	let statements = case.function_block(0);
@@ -1713,16 +1719,16 @@ fn a_call_keeps_the_span_of_its_delimiters() {
 		case.ast.arguments_span(arguments).extract_str(source)
 	};
 	assert_eq!(arguments(0), "(1, 2)");
-	assert_eq!(arguments(1), "{ a: 1 }");
+	assert_eq!(arguments(1), "{ a = 1 }");
 }
 
 #[test]
 fn test_named_call() {
-	// explicit names, shorthand ({ x } == { x: x }), an empty named list, and
+	// explicit names, shorthand ({ x } == { x = x }), an empty named list, and
 	// a struct constructed by position
 	let case = TestCase::new(indoc! {"
         func make(x: i32, y: i32) {
-            local full  = Point{ x: x, y: y };
+            local full  = Point{ x = x, y = y };
             local short = Point{ x, y };
             local empty = f{};
             local unit  = Unit();
@@ -1734,7 +1740,7 @@ fn test_named_call() {
 		case.named_call(case.local_definition_value(&statements, index))
 	};
 
-	// explicit `x: x` is not shorthand; shorthand `x` is
+	// explicit `x = x` is not shorthand; shorthand `x` is
 	let (callee, explicit) = call(0);
 	let Expression::Ident(name) = callee else {
 		panic!("expected an identifier callee")
@@ -1766,7 +1772,7 @@ fn test_named_call() {
 
 #[test]
 fn named_list_shorthand_stores_an_ident_over_the_labels_span() {
-	let case = TestCase::new("func f(x: i32) { g{ x, y: x }; }");
+	let case = TestCase::new("func f(x: i32) { g{ x, y = x }; }");
 	case.diagnostics().assert_none();
 	let (_, arguments) =
 		case.named_call(case.statement_expression(&case.function_block(0), 0));
@@ -1790,7 +1796,7 @@ fn named_list_shorthand_stores_an_ident_over_the_labels_span() {
 fn test_named_method_call_and_turbofish() {
 	let case = TestCase::new(indoc! {"
         func make(x: f32, y: f32, o: Obj) {
-            local p = Point::<f32>{ x: x, y: y };
+            local p = Point::<f32>{ x = x, y = y };
             o.move_to{ x, y };
         }
     "});
@@ -1828,7 +1834,7 @@ fn a_receiver_is_given_by_name_as_self() {
 	// `self` names a method's receiver; any other keyword is no name.
 	let case = TestCase::new(indoc! {"
         func f(s: S) {
-            S::m{ self: s, n: 1 };
+            S::m{ self = s, n = 1 };
             S::m{ self };
         }
     "});
@@ -1840,15 +1846,15 @@ fn a_receiver_is_given_by_name_as_self() {
 		assert_eq!(case.name(case.ast.list(arguments.labels)[0].inner), "self");
 	}
 
-	let case = TestCase::new("func f() { g{ loop: 1 }; }");
+	let case = TestCase::new("func f() { g{ loop = 1 }; }");
 	case.diagnostics()
 		.assert_codes(&[DiagnosticCode::ReservedIdentifier]);
 }
 
 #[test]
 fn named_lists_inside_positional_arguments_remain_expressions() {
-	assert_eq!(shape_of("g({ a: 1 }, 2)"), "(call g (named (a 1)) 2)");
-	assert_eq!(shape_of("g(1, { a: 2 })"), "(call g 1 (named (a 2)))");
+	assert_eq!(shape_of("g({ a = 1 }, 2)"), "(call g (named (a 1)) 2)");
+	assert_eq!(shape_of("g(1, { a = 2 })"), "(call g 1 (named (a 2)))");
 }
 
 #[test]
@@ -1877,7 +1883,7 @@ fn a_plain_block_is_written_with_its_keyword() {
 	));
 
 	// Bare braces are a named list, not an executable block.
-	let case = TestCase::new("func f() { local x = { value: 1 }; }");
+	let case = TestCase::new("func f() { local x = { value = 1 }; }");
 	case.diagnostics().assert_none();
 	assert!(matches!(
 		case.local_definition_value(&case.function_block(0), 0),
@@ -5263,9 +5269,9 @@ fn test_impl_associated_const() {
 #[test]
 fn test_attribute_with_arguments() {
 	// `#[word]` is covered elsewhere; this is the other shape, arguments
-	// named as a call's, `#[name{ arg: value, .. }]`.
+	// named as a call's, `#[name{ arg = value, .. }]`.
 	let case = TestCase::new(indoc! {"
-        #[memory_limits{ min_pages: 1, max_pages: 4 }]
+        #[memory_limits{ min_pages = 1, max_pages = 4 }]
         memory m: u32;
     "});
 	case.diagnostics().assert_none();
@@ -5298,7 +5304,7 @@ fn test_attribute_with_arguments() {
 #[test]
 fn attribute_arguments_use_braces_without_a_parenthesized_form() {
 	for source in [
-		"#[memory_limits({ min_pages: 1 })] memory m: u32;",
+		"#[memory_limits({ min_pages = 1 })] memory m: u32;",
 		"#[memory_limits(min_pages = 1)] memory m: u32;",
 		"#[memory_limits()] memory m: u32;",
 	] {
@@ -5310,7 +5316,7 @@ fn attribute_arguments_use_braces_without_a_parenthesized_form() {
 
 #[test]
 fn attributes_share_named_argument_syntax_and_keep_their_spans() {
-	let source = "#[inline]\n#[empty{}]\n#[other { value: Point{ x: (1: u8) }, shorthand, }]\nfunc f() {}";
+	let source = "#[inline]\n#[empty{}]\n#[other { value = Point{ x = (1: u8) }, shorthand, }]\nfunc f() {}";
 	let case = TestCase::new(source);
 	case.diagnostics().assert_none();
 	assert!(matches!(case.item(0), Item::Function { .. }));
@@ -5348,7 +5354,7 @@ fn attributes_share_named_argument_syntax_and_keep_their_spans() {
 		[
 			"#[inline]",
 			"#[empty{}]",
-			"#[other { value: Point{ x: (1: u8) }, shorthand, }]",
+			"#[other { value = Point{ x = (1: u8) }, shorthand, }]",
 		]
 	);
 }
@@ -5446,7 +5452,7 @@ fn test_nul_is_an_unknown_character_not_end_of_input() {
 #[test]
 fn string_contexts_preserve_raw_spans_without_interning_contents() {
 	let source = indoc! {"
-        #[other{ value: \"line\\nslash\\\\n\" }]
+        #[other{ value = \"line\\nslash\\\\n\" }]
         func f() {
             local text = \"line\\nslash\\\\n\";
         }
@@ -5493,7 +5499,7 @@ fn string_contexts_preserve_raw_spans_without_interning_contents() {
 #[test]
 fn invalid_escapes_preserve_string_nodes_and_surrounding_syntax() {
 	let source = indoc! {"
-        #[other{ value: \"\\o\" }]
+        #[other{ value = \"\\o\" }]
         func f() {
             local bad = \"\\o\";
             local good = \"ok\";
@@ -6195,7 +6201,7 @@ fn a_label_with_no_name_keeps_its_jump() {
 
 #[test]
 fn unfinished_calls_keep_the_cursor_and_the_following_statement() {
-	for call in ["f(", "f(1,", "f{", "f{ a:", "f{ a: 1,"] {
+	for call in ["f(", "f(1,", "f{", "f{ a =", "f{ a = 1,"] {
 		let source = format!("func g() {{ {call}   ");
 		let case = TestCase::new(&source);
 		let entries = case.function_block(0);

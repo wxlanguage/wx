@@ -7,9 +7,9 @@
 // never allocate pay for no allocator.
 use package("alloc") as alloc;
 
-#[memory_limits{ min_pages: 1 }]
+#[memory_limits{ min_pages = 1 }]
 memory heap: u32;
-#[memory_limits{ min_pages: 1 }]
+#[memory_limits{ min_pages = 1 }]
 memory scratch: u32;
 
 // Sum of the first `n` squares, using temporary space in `scratch` that is

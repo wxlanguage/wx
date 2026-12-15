@@ -12,7 +12,7 @@
 
 use ptr::RawPtr;
 
-#[memory_limits{ min_pages: 1 }]
+#[memory_limits{ min_pages = 1 }]
 memory heap: u32;
 
 // A monotonic bump allocator over `heap`: it only ever moves `next` forward,
@@ -22,7 +22,7 @@ struct BumpAllocator(mut next: RawPtr<heap, u8>);
 
 impl BumpAllocator {
     pub func from_addr(start: u32) -> Self {
-        Self{ next: RawPtr::from_addr(start) }
+        Self{ next = RawPtr::from_addr(start) }
     }
 }
 
@@ -48,7 +48,7 @@ impl<
 > Vec<T> {
     #[inline]
     pub func new(alloc: heap::*BumpAllocator) -> Self {
-        Self{ buf: RawPtr::null(), len: 0, cap: 0, alloc }
+        Self{ buf = RawPtr::null(), len = 0, cap = 0, alloc }
     }
 
     // Allocates the header itself through `alloc`, then hands back a pointer to

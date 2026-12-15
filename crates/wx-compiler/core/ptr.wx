@@ -161,7 +161,7 @@ impl<Mem: Memory, T> RawPtr<Mem, T> {
 
     #[inline]
     pub func null() -> Self {
-        Self{ addr: 0 }
+        Self{ addr = 0 }
     }
 
     #[inline]
@@ -176,14 +176,14 @@ impl<Mem: Memory, T> RawPtr<Mem, T> {
 
     #[inline]
     pub func cast<U>(self: Self) -> RawPtr<Mem, U> {
-        RawPtr{ addr: self.addr }
+        RawPtr{ addr = self.addr }
     }
 
     /// Rounds `addr` up to the next multiple of `align`.
     /// **`align` must be a power of two.**
     #[inline]
     pub func align_up(self: Self, align: Mem::Size) -> Self {
-        Self{ addr: (self.addr + align - 1) & ^(align - 1) }
+        Self{ addr = (self.addr + align - 1) & ^(align - 1) }
     }
 }
 
@@ -192,20 +192,20 @@ impl<Mem: Memory, T: Sized> RawPtr<Mem, T> {
     #[inline]
     pub func from_ref(ref: Mem::&T) -> Self {
         // SAFETY: a thin pointer is held as its address, a plain count.
-        Self{ addr: transmute(ref) }
+        Self{ addr = transmute(ref) }
     }
 
     #[inline]
     pub func from_ptr(ptr: Mem::*T) -> Self {
         // SAFETY: as in `from_ref`.
-        Self{ addr: transmute(ptr) }
+        Self{ addr = transmute(ptr) }
     }
 
     /// Where `slice` starts, even when it is empty. Reading there is
     /// `as_ref`'s claim: an empty slice has no first value.
     #[inline]
     pub func from_slice(slice: Mem::&[T]) -> Self {
-        Self{ addr: address(slice) }
+        Self{ addr = address(slice) }
     }
 
     /// The reference at `self`'s address.
@@ -233,11 +233,11 @@ impl<Mem: Memory, T: Sized> RawPtr<Mem, T> {
 impl<Mem: Memory, T: Sized::{ const SIZE: Mem::Size }> RawPtr<Mem, T> {
     #[inline]
     pub func sub(self: Self, count: Mem::Size) -> Self {
-        Self{ addr: self.addr - count * T::SIZE }
+        Self{ addr = self.addr - count * T::SIZE }
     }
 
     #[inline]
     pub func add(self: Self, count: Mem::Size) -> Self {
-        Self{ addr: self.addr + count * T::SIZE }
+        Self{ addr = self.addr + count * T::SIZE }
     }
 }

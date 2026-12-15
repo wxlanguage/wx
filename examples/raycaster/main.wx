@@ -1,4 +1,4 @@
-#[memory_limits{ min_pages: 4 }]
+#[memory_limits{ min_pages = 4 }]
 memory heap: u32;
 
 use package("math") as math;

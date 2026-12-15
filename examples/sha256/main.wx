@@ -10,12 +10,12 @@ use ptr::RawPtr;
 // a JavaScript host (or another module) can call the primitives as ordinary
 // `(pointer, length)` functions. Callers that use the package as a dependency
 // can ignore the facade and call the generic functions directly.
-#[memory_limits{ min_pages: 1 }]
+#[memory_limits{ min_pages = 1 }]
 memory heap: u32;
 
 /// The same package over a 64-bit-address memory. The generic hasher does not
 /// know the difference: `SizeExt` supplies the conversions.
-#[memory_limits{ min_pages: 1 }]
+#[memory_limits{ min_pages = 1 }]
 memory wide: u64;
 
 /// Writes the 32-byte SHA-256 of `heap[addr .. addr + len]` at `heap[out]`.

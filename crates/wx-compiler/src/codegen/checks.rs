@@ -17,7 +17,7 @@ fn export_encoding_preserves_resource_kinds_and_utf8_name_lengths() {
 			r#"
 			func run() -> u32 {{ 42 }}
 			global answer: u32 = 7;
-			#[memory_limits{{ min_pages: 1 }}]
+			#[memory_limits{{ min_pages = 1 }}]
 			memory heap: u32;
 			export {{
 				run as "{function_name}",

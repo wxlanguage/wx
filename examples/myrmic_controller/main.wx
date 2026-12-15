@@ -11,7 +11,7 @@ use myrmic::{HandlerResult, Metadata, Option, Outlet, Tap};
 use myrmic::postcard::{Decoder, Encoder};
 use myrmic::tap::fnv1a_32;
 
-#[memory_limits{ min_pages: 1, max_pages: 1 }]
+#[memory_limits{ min_pages = 1, max_pages = 1 }]
 memory heap: u32;
 
 const TEMPERATURE_TAP: heap::&[u8] = "temperature";
@@ -32,11 +32,11 @@ func scratch() -> Scratch {
     local start = if (end == 0) { 8 } else { end };
     local base = RawPtr::<Mem = heap, T = u8>::from_addr(start).align_up(8);
     Scratch{
-        ts_slot: base.cast::<U = u64>().as_ptr(),
-        id_slot: base.add(8).cast::<U = u32>().as_ptr(),
-        req_buf: ptr::slice_from_parts_mut(base.add(16).as_ptr(), 128),
-        val_buf: ptr::slice_from_parts_mut(base.add(144).as_ptr(), 32),
-        arg_buf: ptr::slice_from_parts_mut(base.add(176).as_ptr(), 32),
+        ts_slot = base.cast::<U = u64>().as_ptr(),
+        id_slot = base.add(8).cast::<U = u32>().as_ptr(),
+        req_buf = ptr::slice_from_parts_mut(base.add(16).as_ptr(), 128),
+        val_buf = ptr::slice_from_parts_mut(base.add(144).as_ptr(), 32),
+        arg_buf = ptr::slice_from_parts_mut(base.add(176).as_ptr(), 32),
     }
 }
 

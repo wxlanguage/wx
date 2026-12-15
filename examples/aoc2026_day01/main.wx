@@ -8,7 +8,7 @@ import "host" as host {
     memory input: u32;
 }
 
-#[memory_limits{ min_pages: 1 }]
+#[memory_limits{ min_pages = 1 }]
 memory scratch: u32;
 
 type Bump = alloc::BumpAllocator<scratch>;
@@ -26,7 +26,7 @@ struct Numbers(data: host::input::&[u8], pos: u32);
 
 impl Numbers {
     func new(data: host::input::&[u8]) -> Self {
-        Self{ data, pos: 0 }
+        Self{ data, pos = 0 }
     }
 }
 
@@ -59,7 +59,7 @@ impl Numbers: Iterator {
 struct Entry(id: u64, mut count: u32);
 
 impl Entry {
-    const EMPTY: Self = Self{ id: 0, count: 0 };
+    const EMPTY: Self = Self{ id = 0, count = 0 };
 }
 
 // Open-addressing frequency table backed by a bump allocator.
@@ -74,7 +74,7 @@ impl FreqTable {
 
     func new_in(alloc: scratch::*Bump) -> scratch::*Self {
         local slots = Self::alloc_slots(alloc, Self::INITIAL_CAP);
-        alloc.allocate_value(Self{ slots, len: 0, alloc })
+        alloc.allocate_value(Self{ slots, len = 0, alloc })
     }
 
     func alloc_slots(alloc: scratch::*Bump, cap: u32) -> scratch::*[Entry] {
@@ -93,7 +93,7 @@ impl FreqTable {
         local mask = slots.len() - 1;
         loop (at = hash_u64(id) & mask) {
             if (slots[at].count == 0) {
-                slots[at] = Entry{ id, count: delta };
+                slots[at] = Entry{ id, count = delta };
                 break True;
             }
             if (slots[at].id == id) {
@@ -159,9 +159,9 @@ const MAX_COUNT: u32 = 0xFFFF_FFFF;
 
 // Product of the three IDs with the lowest non-zero counts.
 func least_common_product(entries: scratch::&[Entry]) -> u64 {
-    local mut first = Entry{ id: 0, count: MAX_COUNT };
-    local mut second = Entry{ id: 0, count: MAX_COUNT };
-    local mut third = Entry{ id: 0, count: MAX_COUNT };
+    local mut first = Entry{ id = 0, count = MAX_COUNT };
+    local mut second = Entry{ id = 0, count = MAX_COUNT };
+    local mut third = Entry{ id = 0, count = MAX_COUNT };
 
     loop (i: u32 = 0) {
         if (i == entries.len()) { break };

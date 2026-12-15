@@ -6,7 +6,7 @@
 
 use fmt::WriteStr;
 
-#[memory_limits{ min_pages: 1 }]
+#[memory_limits{ min_pages = 1 }]
 memory heap: u32;
 
 type Text = heap::&String;

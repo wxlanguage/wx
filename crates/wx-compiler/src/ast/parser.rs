@@ -2637,7 +2637,7 @@ impl<'ctx> Parser<'ctx> {
 		Ok(self.ast.push_expr(Expression::Path(path), span))
 	}
 
-	/// `{ name: expr, name, .. }`, braces included.
+	/// `{ name = expr, name, .. }`, braces included.
 	fn parse_named_arguments(&mut self) -> Result<Spanned<NamedList>, ()> {
 		let named =
 			self.separated(Delimiters::BRACES, Parser::parse_named_argument)?;
@@ -2653,10 +2653,10 @@ impl<'ctx> Parser<'ctx> {
 		})
 	}
 
-	/// `name: expr`, or the shorthand `name` for `name: name`: the name is
+	/// `name = expr`, or the shorthand `name` for `name = name`: the name is
 	/// also its value, an identifier over the same span. `self` is a name
-	/// here, a method's receiver (`T::m{ self: x }`). A value not written
-	/// yet after the `:` is reported and kept as an error node spanning the
+	/// here, a method's receiver (`T::m{ self = x }`). A value not written
+	/// yet after the `=` is reported and kept as an error node spanning the
 	/// gap up to the next token, as a `local`'s is, so the name is still
 	/// read.
 	fn parse_named_argument(
@@ -2681,7 +2681,7 @@ impl<'ctx> Parser<'ctx> {
 			},
 			_ => parser.expect_identifier()?,
 		};
-		let Some(colon) = parser.lexer.next_if(Token::Colon) else {
+		let Some(eq) = parser.lexer.next_if(Token::Eq) else {
 			let value = parser
 				.ast
 				.push_expr(Expression::Ident(name.inner), name.span);
@@ -2699,7 +2699,7 @@ impl<'ctx> Parser<'ctx> {
 				.push(SyntaxDiagnostic::ExpectedExpression { token });
 			parser.ast.push_expr(
 				Expression::Error,
-				TextSpan::new(colon.span.end, token.span.start),
+				TextSpan::new(eq.span.end, token.span.start),
 			)
 		};
 		Ok(Spanned {
@@ -2711,7 +2711,7 @@ impl<'ctx> Parser<'ctx> {
 		})
 	}
 
-	/// `{ name: value, shorthand }`: stored as an expression, with the
+	/// `{ name = value, shorthand }`: stored as an expression, with the
 	/// destination that declares its names supplied only during checking.
 	fn parse_named_list_expression(&mut self) -> Result<ExprId, ()> {
 		let named = self.parse_named_arguments()?;

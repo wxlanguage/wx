@@ -145,7 +145,7 @@ impl LanguageServer for Backend {
 						"(".into(),
 						",".into(),
 						"{".into(),
-						":".into(),
+						"=".into(),
 					]),
 					retrigger_characters: Some(vec![")".into(), "}".into()]),
 					..Default::default()

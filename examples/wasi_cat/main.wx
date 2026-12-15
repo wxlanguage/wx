@@ -1,6 +1,6 @@
 // cat: copies standard input to standard output until it ends.
 
-#[memory_limits{ min_pages: 1 }]
+#[memory_limits{ min_pages = 1 }]
 memory heap: u32;
 
 use package("wasi")::<M = heap>::{Fd, IoScratch};

@@ -15,7 +15,7 @@ use wasi::{Errno, Fd};
 use package("alloc") as alloc;
 type Arena = alloc::BumpAllocator<heap>;
 
-#[memory_limits{ min_pages: 1 }]
+#[memory_limits{ min_pages = 1 }]
 memory heap: u32;
 
 // Descriptor ownership is explicit here: each successful raw path_open is

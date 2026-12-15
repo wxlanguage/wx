@@ -1879,7 +1879,7 @@ mod tests {
 	#[test]
 	fn a_vector_of_its_own_lanes_is_itself_and_of_one_value_a_splat() {
 		let source = r#"
-			#[memory_limits{ min_pages: 1 }]
+			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
 			func copy(vectors: heap::*[f32x4]) {
 				local (a, b, c, d) = vectors[0].extract_lanes();
