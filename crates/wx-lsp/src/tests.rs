@@ -2308,10 +2308,10 @@ fn rename_expands_a_shorthand_to_keep_its_other_side() {
 
 	// A pattern's shorthand names the field and binds the local.
 	let text = rename("right: u32", 0, "tail").unwrap();
-	assert!(text.contains("local Pair{ tail: right, .. }"), "{text}");
+	assert!(text.contains("local Pair{ tail as right, .. }"), "{text}");
 	assert!(text.contains("+ right"), "{text}");
 	let text = rename("right\n}", 0, "rest").unwrap();
-	assert!(text.contains("local Pair{ right: rest, .. }"), "{text}");
+	assert!(text.contains("local Pair{ right as rest, .. }"), "{text}");
 	assert!(text.contains("+ rest"), "{text}");
 }
 
@@ -3497,7 +3497,7 @@ fn pattern_completion_handles_arm_gaps_nested_patterns_and_end_of_file() {
 		format!("{PATTERN_ITEMS}func f(p: Point) {{ match (p) {{ Poi$0");
 	assert_offers(&completions(&source).unwrap(), &["Point"], &["p", "helper"]);
 	for body in [
-		"match (p) { Point{ x: Poi$0, .. } => (), }",
+		"match (p) { Point{ x = Poi$0, .. } => (), }",
 		"match (p) { (Poi$0, _) => (), }",
 	] {
 		let source = format!("{PATTERN_ITEMS}func f(p: Point) {{ {body} }}");
@@ -3528,12 +3528,12 @@ fn pattern_variants_follow_nested_generic_and_positional_expectations() {
 		(
 			"struct Holder<T>(value: T);",
 			"Holder<Bool>",
-			"Holder{ value: Tr$0 }",
+			"Holder{ value = Tr$0 }",
 		),
 		(
 			"struct Holder<T>(value: T);",
 			"Holder<Bool>",
-			"Holder::<T = Bool>{ value: ((Tr$0)) }",
+			"Holder::<T = Bool>{ value = ((Tr$0)) }",
 		),
 		("struct Pair(a: u32, b: Bool);", "Pair", "Pair(_, Tr$0)"),
 		(
@@ -3610,7 +3610,7 @@ fn vacant_pattern_slots_use_prospective_positional_types() {
 fn enum_representation_context_survives_nested_cursor_descent() {
 	// The invalid repr still has a known Bool field type during recovery.
 	// That knowledge must not make value tests legal inside its destructure.
-	for pattern in ["Flag(((Tr$0)))", "Flag{ value: ((Tr$0)) }", "Flag($0)"] {
+	for pattern in ["Flag(((Tr$0)))", "Flag{ value = ((Tr$0)) }", "Flag($0)"] {
 		let source = format!(
 			"enum Flag(pub value: Bool) {{ Off = 0 }}
 			 func f(value: Flag) {{ match (value) {{ {pattern} => () }} }}"
@@ -3635,9 +3635,9 @@ fn ordinary_patterns_exclude_constants_and_incompatible_qualifiers() {
 	}
 	for (subject, pattern) in [
 		("u32", "Tr$0"),
-		("Point", "Unknown{ x: Tr$0 }"),
-		("Point", "Other{ x: Tr$0 }"),
-		("Holder<Bool>", "Holder::<T = u32>{ value: Tr$0 }"),
+		("Point", "Unknown{ x = Tr$0 }"),
+		("Point", "Other{ x = Tr$0 }"),
+		("Holder<Bool>", "Holder::<T = u32>{ value = Tr$0 }"),
 	] {
 		let source = format!(
 			"struct Point(x: u32); struct Other(x: Bool); struct Holder<T>(value: T);
@@ -3832,9 +3832,9 @@ fn completion_in_a_struct_pattern_offers_nothing_the_checker_would_refuse() {
 }
 
 #[test]
-fn completion_in_a_fields_pattern_reads_the_pattern_after_its_colon() {
+fn completion_in_a_fields_pattern_reads_the_pattern_after_its_equals() {
 	let labels = completions(&format!(
-		"{PATTERN_ITEMS}func f(p: Point) -> u32 {{\n    match (p) {{\n        Point{{ x: const L$0, .. }} => 1,\n        _ => 2,\n    }}\n}}\n"
+		"{PATTERN_ITEMS}func f(p: Point) -> u32 {{\n    match (p) {{\n        Point{{ x = const L$0, .. }} => 1,\n        _ => 2,\n    }}\n}}\n"
 	))
 	.expect("a constant in a field's pattern");
 	assert_offers(&labels, &["LIMIT"], &["x", "helper"]);

@@ -644,7 +644,7 @@ mod tests {
 						..
 					}) => ast.list(fields).iter().find_map(|item| match item {
 						ast::PatternFieldItem::Field(field) => field
-							.pattern
+							.pattern()
 							.and_then(|child| find(ast, child, span)),
 						_ => None,
 					}),
@@ -723,10 +723,13 @@ mod tests {
 			 struct Packet(item: Holder<Bool>);
 			 use Holder as Alias;
 			 func f(packet: Packet) {
-				match (packet) { Packet{ item: Alias{ value: target } } => {} }
+				match (packet) {
+					Packet{ item = Alias{ value = Bool::True } } => {},
+					_ => {},
+				}
 			 }",
 		);
-		case.expect_pattern("target", "Bool");
+		case.expect_pattern("Bool::True", "Bool");
 		assert!(!case.sema.diagnostics().has_errors());
 	}
 
@@ -876,10 +879,10 @@ mod tests {
 				"struct Holder<T>(value: T);
 				 struct Other(value: u32);
 				 func f(value: Holder<Bool>) {{
-					match (value) {{ {constructor}{{ value: target }} => {{}} }}
+					match (value) {{ {constructor}{{ value = True }} => {{}} }}
 				 }}"
 			));
-			let target = case.pattern("target");
+			let target = case.pattern("True");
 			assert!(
 				case.query(PatternTarget::Written(target)).is_none(),
 				"{constructor}"
@@ -892,10 +895,10 @@ mod tests {
 		let mut case = Case::new(
 			"struct Holder<T>(value: T);
 			 func f(value: Holder<Bool>) {
-				match (value) { Holder::<T = Bool>{ value: target } => {} }
+				match (value) { Holder::<T = Bool>{ value = True } => {} }
 			 }",
 		);
-		case.expect_pattern("target", "Bool");
+		case.expect_pattern("True", "Bool");
 	}
 
 	#[test]
@@ -939,10 +942,10 @@ mod tests {
 		let mut case = Case::new(
 			"struct Holder<T>(value: T);
 			 func f(value: Holder<Bool>) {
-				match (value) { Holder{ value: target } => {} }
+				match (value) { Holder{ value = True } => {} }
 			 }",
 		);
-		let target = case.pattern("target");
+		let target = case.pattern("True");
 		let first = case.query(PatternTarget::Written(target));
 		assert!(first.is_some());
 		for _ in 0..10 {

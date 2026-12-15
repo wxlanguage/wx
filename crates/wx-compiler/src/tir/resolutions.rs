@@ -1506,19 +1506,19 @@ mod tests {
 			struct S(value: u32);
 			func f(s: S) -> u32 {
 				local _ = s.value;
-				local S{ value: x } = s;
+				local S{ value as x } = s;
 				x
 			}
 		"});
 		assert_eq!(
-			a.reference("{ value: x", "value"),
+			a.reference("{ value as x", "value"),
 			Reference::Field {
 				owner: FieldOwner::Struct(a.struct_index("S")),
 				field: FieldIdx::new(0),
 			}
 		);
 		assert_eq!(
-			a.reference("{ value: x", "value"),
+			a.reference("{ value as x", "value"),
 			a.reference("s.value;", "value")
 		);
 		assert!(matches!(a.value("\n\tx\n", "x"), Reference::Local { .. }));

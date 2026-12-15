@@ -229,7 +229,10 @@ impl ArgsScratch {
         self.text_bytes.* = 0;
         local error = raw::args_sizes_get(self.count, self.text_bytes);
         if (error != Errno::SUCCESS) {
-            return Result{ error, value = ArgSizes{ count = 0, text_bytes = 0 } };
+            return Result{
+                error,
+                value = ArgSizes{ count = 0, text_bytes = 0 },
+            };
         }
         Result{
             error,
@@ -429,7 +432,10 @@ func variable_views(
     // SAFETY: `views` holds at least `count` values (checked by the caller),
     // each written by the loop.
     local start = RawPtr::from_slice(views).as_ref();
-    Result{ error = Errno::SUCCESS, value = ptr::slice_from_parts(start, count) }
+    Result{
+        error = Errno::SUCCESS,
+        value = ptr::slice_from_parts(start, count),
+    }
 }
 
 /// Explicit process termination; ordinary I/O operations never call this.

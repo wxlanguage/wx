@@ -9674,7 +9674,7 @@ mod tests {
 				struct W<T>(a: T, b: Bool);
 				func f(p: Point, t: (u8, (u16, u32)), w: W<u8>) {
 					local Point(x, y) = p;
-					local Point{ y: py, .. } = p;
+					local Point{ y as py, .. } = p;
 					local (a, (_, c)) = t;
 					local (.., (d, ..)) = t;
 					local W(e, mut g) = w;
@@ -9697,6 +9697,33 @@ mod tests {
 		assert_eq!(
 			types,
 			["u32", "i64", "i64", "u8", "u32", "u16", "u8", "Bool"]
+		);
+	}
+
+	#[test]
+	fn named_struct_pattern_field_bindings_and_mutability() {
+		let case = TestCase::new(indoc! {"
+				struct Point(x: u32, y: u32);
+				func ok(p: Point) -> u32 {
+					local Point{ mut x, mut y as py } = p;
+					x += 1;
+					py += 2;
+					x + py
+				}
+				func bad_equals(p: Point) -> u32 {
+					local Point{ x = a, y = mut b } = p;
+					a + b
+				}
+			"});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::InvalidMatchPattern,
+			DiagnosticCode::InvalidMatchPattern,
+		]);
+		case.diagnostics().assert_error_saying(
+			"use `x as a` to bind field `x` under another name",
+		);
+		case.diagnostics().assert_error_saying(
+			"use `mut y as b` to bind field `y` under another name",
 		);
 	}
 
@@ -12106,7 +12133,7 @@ mod tests {
 					local p = Self::P(x, y);
 					local Self::P(a, b) = p;
 					local q = Self::P{ x = a, y = b };
-					local Self::P{ x: c, y: d } = q;
+					local Self::P{ x as c, y as d } = q;
 					c + d
 				}
 			}

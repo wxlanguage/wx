@@ -3753,7 +3753,7 @@ mod tests {
 			struct Meters(m: u32);
 			struct Pair(a: Meters, unit: (), b: u32);
 			func regroup(x: u32, y: u32) -> u32 {
-				local Pair{ a: Meters(a), b, .. } = intrinsics::transmute::<From = (u32, u32), Into = Pair>((x, y));
+				local Pair{ a = Meters(a), b, .. } = intrinsics::transmute::<From = (u32, u32), Into = Pair>((x, y));
 				a * 10 + b
 			}
 			func flatten(p: Pair) -> (u32, u32) { intrinsics::transmute(p) }
@@ -6664,7 +6664,7 @@ mod tests {
 		let source = r#"
             struct Point(x: i32, y: i32);
             func run() -> i32 {
-                local Point{ x: a, y: b } = Point{ x = 1, y = 2 };
+                local Point{ x as a, y as b } = Point{ x = 1, y = 2 };
                 a * 10 + b
             }
             export { run as "run" }
@@ -8235,7 +8235,7 @@ mod tests {
             func run(a: i32, b: i32) -> i32 {
                 local p = Point{ x = a, y = b };
                 match (p) {
-                    Point{ x: 0, y } => { y },
+                    Point{ x = 0, y } => { y },
                     Point{ x, .. } => { x },
                 }
             }
@@ -8697,7 +8697,7 @@ mod tests {
             func run(a: i32) -> i32 {
                 local w = Wrapper{ value = a };
                 match (w) {
-                    Wrapper{ value: 0 } => { 1 },
+                    Wrapper{ value = 0 } => { 1 },
                     Wrapper{ value } => { value },
                 }
             }
@@ -8721,7 +8721,7 @@ mod tests {
             func run(a: i32, b: i32) -> i32 {
                 local h = Holder{ pair = Pair(a, b) };
                 match (h) {
-                    Holder{ pair: Pair(0, y) } => { y },
+                    Holder{ pair = Pair(0, y) } => { y },
                     Holder{ pair } => { pair.a },
                 }
             }

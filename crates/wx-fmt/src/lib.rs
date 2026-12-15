@@ -3268,13 +3268,27 @@ impl<'a> Builder<'a> {
 						Text::Space
 					}));
 					match *item {
-						ast::PatternFieldItem::Field(field) => {
-							out.push(self.symbol(field.name.inner));
-							if let Some(pattern) = field.pattern {
-								out.push(self.text(Text::ColonSp));
+						ast::PatternFieldItem::Field(field) => match field.kind
+						{
+							ast::PatternFieldKind::Binding {
+								mut_at,
+								alias,
+							} => {
+								if mut_at.is_some() {
+									out.push(self.text(Text::Mut));
+								}
+								out.push(self.symbol(field.name.inner));
+								if let Some(alias) = alias {
+									out.push(self.text(Text::As));
+									out.push(self.symbol(alias.inner));
+								}
+							}
+							ast::PatternFieldKind::Pattern(pattern) => {
+								out.push(self.symbol(field.name.inner));
+								out.push(self.text(Text::EqSp));
 								self.build_pattern(out, pattern);
 							}
-						}
+						},
 						ast::PatternFieldItem::Rest(_) => {
 							out.push(self.text(Text::DotDot));
 						}

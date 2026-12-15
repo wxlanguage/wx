@@ -3457,7 +3457,7 @@ impl<'ctx> Parser<'ctx> {
 		})
 	}
 
-	/// `..`, `name` or `name: pat`.
+	/// `..`, `[mut] name`, `[mut] name as alias`, or `name = pat`.
 	fn parse_pattern_field_item(
 		parser: &mut Parser,
 	) -> Result<Spanned<PatternFieldItem>, ()> {
@@ -3467,22 +3467,50 @@ impl<'ctx> Parser<'ctx> {
 				span: dot_dot.span,
 			});
 		}
+		let mut_span = (parser.peek_keyword() == Some(Keyword::Mut))
+			.then(|| parser.lexer.next().span);
 		let name = parser.expect_identifier()?;
-		let pattern = if parser.lexer.next_if(Token::Colon).is_some() {
-			Some(Parser::parse_pattern(parser)?)
+		let start = mut_span.map_or(name.span.start, |span| span.start);
+		let (kind, end) = if parser.peek_keyword() == Some(Keyword::As) {
+			parser.lexer.next();
+			let alias = parser.expect_identifier()?;
+			(
+				PatternFieldKind::Binding {
+					mut_at: mut_span.map(|span| span.start),
+					alias: Some(alias),
+				},
+				alias.span.end,
+			)
+		} else if parser.lexer.next_if(Token::Eq).is_some() {
+			if let Some(mut_span) = mut_span {
+				parser.diagnostics.push(SyntaxDiagnostic::UnexpectedToken {
+					received: Spanned {
+						inner: Token::Keyword(Keyword::Mut),
+						span: mut_span,
+					},
+					expected: Token::Identifier,
+				});
+			}
+			let pattern = Parser::parse_pattern(parser)?;
+			let end = parser.ast.patterns.spans[usize::from(pattern)].end;
+			(PatternFieldKind::Pattern(pattern), end)
 		} else {
-			None
+			(
+				PatternFieldKind::Binding {
+					mut_at: mut_span.map(|span| span.start),
+					alias: None,
+				},
+				name.span.end,
+			)
 		};
-		let end = pattern.map_or(name.span.end, |pattern| {
-			parser.ast.patterns.spans[usize::from(pattern)].end
-		});
 		Ok(Spanned {
-			inner: PatternFieldItem::Field(PatternField { name, pattern }),
-			span: TextSpan::new(name.span.start, end),
+			inner: PatternFieldItem::Field(PatternField { name, kind }),
+			span: TextSpan::new(start, end),
 		})
 	}
 
-	/// `{ field, other: pat, .. }`, braces included, as written.
+	/// `{ field, mut other as alias, tag = pat, .. }`, braces included, as
+	/// written.
 	fn parse_pattern_fields(
 		parser: &mut Parser,
 	) -> Result<Spanned<List<PatternFieldItem>>, ()> {

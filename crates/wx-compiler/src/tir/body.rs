@@ -1958,7 +1958,7 @@ mod tests {
 					..
 				}) => ast.list(fields).iter().find_map(|item| match item {
 					ast::PatternFieldItem::Field(field) => {
-						field.pattern.and_then(|child| find(ast, child, span))
+						field.pattern().and_then(|child| find(ast, child, span))
 					}
 					_ => None,
 				}),
@@ -2004,7 +2004,7 @@ mod tests {
 	fn pattern_lookup_prefers_written_destructures_over_synthetic_nodes() {
 		for pattern in [
 			"Pair(a, b)",
-			"Pair{ first: a, second: b }",
+			"Pair{ first as a, second as b }",
 			"Pair{..}",
 			"Pair(..)",
 		] {

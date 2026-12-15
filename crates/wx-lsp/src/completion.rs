@@ -1636,18 +1636,24 @@ impl Cursor<'_> {
 		let ast = self.ast;
 		let at = self.child_index_by(fields, |item| match *item {
 			PatternFieldItem::Field(field) => {
-				let end =
-					field.pattern.map_or(field.name.span.end, |pattern| {
+				let end = match field.kind {
+					wx_compiler::ast::PatternFieldKind::Binding {
+						alias,
+						..
+					} => alias
+						.map_or(field.name.span.end, |alias| alias.span.end),
+					wx_compiler::ast::PatternFieldKind::Pattern(pattern) => {
 						ast.pattern_span(pattern).end
-					});
-				TextSpan::new(field.name.span.start, end)
+					}
+				};
+				TextSpan::new(field.start(), end)
 			}
 			PatternFieldItem::Rest(at) => rest_span(at),
 		});
 		if let Some(at) = at {
 			match fields[at] {
 				PatternFieldItem::Field(field) if !self.at(field.name.span) => {
-					return self.pattern(field.pattern?, forms);
+					return self.pattern(field.pattern()?, forms);
 				}
 				PatternFieldItem::Field(_) => {}
 				PatternFieldItem::Rest(_) => return None,

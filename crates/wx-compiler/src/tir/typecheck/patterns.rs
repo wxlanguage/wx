@@ -1066,18 +1066,52 @@ impl BodyBuilder<'_, '_> {
 		Some(children)
 	}
 
-	/// `x` or `x: pat` in a named struct pattern, against the field's type.
+	/// `[mut] x`, `[mut] x as alias`, or `x = pat` in a named struct pattern,
+	/// against the field's type.
 	fn check_field(
 		&mut self,
 		field: &ast::PatternField,
 		expected: TypeIndex,
 		context: &mut PatternContext,
 	) -> PatIdx {
-		match field.pattern {
-			Some(pattern) => self.check_pattern(pattern, expected, context),
-			// `{ x }` — the field binds a local of its own name.
-			None => {
-				self.bind(field.name, None, expected, field.name.span, context)
+		match field.kind {
+			ast::PatternFieldKind::Binding { mut_at, alias } => {
+				let binding = alias.unwrap_or(field.name);
+				let mut_span = mut_at.map(|start| Keyword::Mut.span_at(start));
+				let span = TextSpan::new(field.start(), binding.span.end);
+				self.bind(binding, mut_span, expected, span, context)
+			}
+			ast::PatternFieldKind::Pattern(pattern) => {
+				if let ast::Pattern::Binding { mutable, name } =
+					self.ast().pattern(pattern)
+				{
+					let field_name =
+						self.builder.strings.resolve(field.name.inner).unwrap();
+					let alias_name =
+						self.builder.strings.resolve(name.inner).unwrap();
+					let prefix = if mutable { "mut " } else { "" };
+					let pat_span = self.ast().pattern_span(pattern);
+					self.sema.diagnostics.push(
+						Diagnostic::error()
+							.with_code(
+								DiagnosticCode::InvalidMatchPattern.code(),
+							)
+							.with_message(format!(
+								"use `{prefix}{field_name} as {alias_name}` \
+								 to bind field `{field_name}` under another \
+								 name"
+							))
+							.with_label(Label::primary(
+								self.scope.file_id,
+								pat_span,
+							))
+							.with_note(format!(
+								"write `{field_name} = const {alias_name}` \
+								 to match a constant"
+							)),
+					);
+				}
+				self.check_pattern(pattern, expected, context)
 			}
 		}
 	}

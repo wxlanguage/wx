@@ -213,7 +213,7 @@ enum Side {
 
 /// The side of a shorthand `definition` is at `span`, and what separates
 /// a label from its value where it is written (` = ` for named value and
-/// type arguments, `: ` for struct patterns), or `None` when the name
+/// type arguments, ` as ` for struct patterns), or `None` when the name
 /// there means only `definition`. A shorthand is a name that also means
 /// something else, a field or a parameter on one side.
 fn shorthand_side(
@@ -223,7 +223,7 @@ fn shorthand_side(
 ) -> Option<(Side, &'static str)> {
 	let sema = &snapshot.sema;
 	let (mut ours_label, mut other, mut other_label) = (false, false, false);
-	let mut separator = ": ";
+	let mut separator = " as ";
 	for (site, reference) in query::references_at(&snapshot.references, span) {
 		// A label is recorded as one, or, in a pattern, names its field.
 		let label = matches!(site, Site::Label(_))
@@ -232,7 +232,7 @@ fn shorthand_side(
 				Reference::Field { .. } | Reference::Parameter { .. }
 			);
 		// Named value and type arguments separate label and value with ` = `;
-		// pattern shorthands have no `Site::Label` and still use `: `.
+		// pattern shorthands have no `Site::Label` and expand with ` as `.
 		if matches!(site, Site::Label(_)) {
 			separator = " = ";
 		}

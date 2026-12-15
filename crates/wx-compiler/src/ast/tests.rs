@@ -343,7 +343,7 @@ fn test_top_level_items() {
         pub func add<T: Add + Copy, const N: u32>(a: T, mut b: T, d: u8, c: u16) -> T {
             local x: i32 = 1;
             local (p, mut q) = pair;
-            local Point{ x, y: py, .. } = point;
+            local Point{ x, y as py, .. } = point;
             f(a, (b: u8));
             g{ value = 1, x };
             point.inner.&.*[0] = [0; 4];
@@ -2543,7 +2543,8 @@ fn test_pattern_struct_destructuring() {
 	let case = TestCase::new(indoc! {"
         func f(p: Point) {
             local Point{ x, y } = p;
-            local Point{ x: a, y: b } = p;
+            local Point{ mut x, y as b } = p;
+            local Point{ mut x as a, y = 0 } = p;
             local geom::Point{ x, .. } = p;
             local Point(a, ..) = p;
         }
@@ -2553,7 +2554,8 @@ fn test_pattern_struct_destructuring() {
 		case.local_patterns(0),
 		[
 			"(Point (named x y))",
-			"(Point (named (x a) (y b)))",
+			"(Point (named (mut x) (y b)))",
+			"(Point (named (x (mut a)) (y 0)))",
 			"(geom::Point (named x ..))",
 			"(Point a ..)",
 		]
@@ -2636,7 +2638,7 @@ fn test_pattern_terms_say_what_they_are() {
                 Point(x, 0) => {},
                 Point(-1, 'a' | true) => {},
                 (mut x, _) => {},
-                Point{ x, y: const MAX } => {},
+                Point{ x, y = const MAX } => {},
                 x => {},
             }
         }

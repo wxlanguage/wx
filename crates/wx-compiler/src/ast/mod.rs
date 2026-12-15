@@ -896,8 +896,8 @@ pub enum Destructure {
 		path: List<PathSegment>,
 		elements: List<PatternElement>,
 	},
-	/// `Name{ field, other: pat, .. }`, as `Name{ x: 1, y: 2 }` constructs
-	/// it; `open_brace` is where its `{` starts.
+	/// `Name{ field, mut other as alias, tag = 0, .. }`; `open_brace` is
+	/// where its `{` starts.
 	NamedStruct {
 		path: List<PathSegment>,
 		fields: List<PatternFieldItem>,
@@ -929,9 +929,39 @@ pub enum PatternFieldItem {
 #[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
 pub struct PatternField {
 	pub name: Spanned<SymbolU32>,
-	/// `None` = shorthand `{ x }`: the field binds a local of its own name,
-	/// the same as `{ x: x }`.
-	pub pattern: Option<PatId>,
+	pub kind: PatternFieldKind,
+}
+
+#[derive(Clone, Copy)]
+#[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
+pub enum PatternFieldKind {
+	/// `[mut] field` or `[mut] field as alias`: binds the field to a local of
+	/// its own name or `alias`.
+	Binding {
+		mut_at: Option<TextOffset>,
+		alias: Option<Spanned<SymbolU32>>,
+	},
+	/// `field = pat`: matches the field against a nested pattern.
+	Pattern(PatId),
+}
+
+impl PatternField {
+	pub fn pattern(&self) -> Option<PatId> {
+		match self.kind {
+			PatternFieldKind::Pattern(pattern) => Some(pattern),
+			PatternFieldKind::Binding { .. } => None,
+		}
+	}
+
+	pub fn start(&self) -> TextOffset {
+		match self.kind {
+			PatternFieldKind::Binding {
+				mut_at: Some(mut_at),
+				..
+			} => mut_at,
+			_ => self.name.span.start,
+		}
+	}
 }
 
 const _: () = assert!(size_of::<Pattern>() <= 24);

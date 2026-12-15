@@ -1223,7 +1223,8 @@ fn test_format_local_patterns() {
             local _ = 3;
             local (a,b) = pair;
             local (mut c,_) = pair;
-            local Point{x,y:renamed} = p;
+            local Point{mut x,y as renamed} = p;
+            local Point{mut x as a,y=0} = p;
             local geom::Point{x,..} = p;
             local Point{..} = p;
             local (a,b): (i32,i32) = pair;
@@ -1249,7 +1250,8 @@ fn test_format_local_patterns() {
                 local _ = 3;
                 local (a, b) = pair;
                 local (mut c, _) = pair;
-                local Point{ x, y: renamed } = p;
+                local Point{ mut x, y as renamed } = p;
+                local Point{ mut x as a, y = 0 } = p;
                 local geom::Point{ x, .. } = p;
                 local Point{ .. } = p;
                 local (a, b): (i32, i32) = pair;
@@ -4322,7 +4324,7 @@ fn test_format_current_syntax_forms() {
 
         func main() {
             local Pair(a, ..) = p;
-            local Named{ x, y: (q, _), .. } = n;
+            local Named{ x, y = (q, _), .. } = n;
             local v = obj.method::<u32>{ a = 1, b };
             local w = <Vec<u32> as Tr>::A::f::<u8>(x);
             local z = <u32>::MAX;
@@ -4363,7 +4365,7 @@ fn test_format_current_syntax_forms() {
 
             func main() {
                 local Pair(a, ..) = p;
-                local Named{ x, y: (q, _), .. } = n;
+                local Named{ x, y = (q, _), .. } = n;
                 local v = obj.method::<u32>{ a = 1, b };
                 local w = <Vec<u32> as Tr>::A::f::<u8>(x);
                 local z = <u32>::MAX;

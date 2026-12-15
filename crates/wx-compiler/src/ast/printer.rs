@@ -1017,11 +1017,47 @@ impl<'a> Printer<'a> {
 					self.ast.list(fields).iter().map(|field| match *field {
 						PatternFieldItem::Field(PatternField {
 							name,
-							pattern: None,
+							kind:
+								PatternFieldKind::Binding {
+									mut_at: None,
+									alias: None,
+								},
 						}) => Sexp::atom(self.name(name.inner)),
 						PatternFieldItem::Field(PatternField {
 							name,
-							pattern: Some(pattern),
+							kind:
+								PatternFieldKind::Binding {
+									mut_at: Some(_),
+									alias: None,
+								},
+						}) => Sexp::head(
+							"mut",
+							[Sexp::atom(self.name(name.inner))],
+						),
+						PatternFieldItem::Field(PatternField {
+							name,
+							kind:
+								PatternFieldKind::Binding {
+									mut_at,
+									alias: Some(alias),
+								},
+						}) => {
+							let target = if mut_at.is_some() {
+								Sexp::head(
+									"mut",
+									[Sexp::atom(self.name(alias.inner))],
+								)
+							} else {
+								Sexp::atom(self.name(alias.inner))
+							};
+							Sexp::List(vec![
+								Sexp::atom(self.name(name.inner)),
+								target,
+							])
+						}
+						PatternFieldItem::Field(PatternField {
+							name,
+							kind: PatternFieldKind::Pattern(pattern),
 						}) => Sexp::List(vec![
 							Sexp::atom(self.name(name.inner)),
 							self.pattern(pattern),
