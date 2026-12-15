@@ -6212,3 +6212,30 @@ func run() -> u32 { d::cap() }
 		param_markup.value
 	);
 }
+
+#[test]
+fn completion_inside_static_expression() {
+	let container_source =
+		"memory heap: u32;\nfunc f() { local a = static::<h$0> 1; }";
+	let container_labels: Vec<String> =
+		completion_items(container_source, true)
+			.unwrap()
+			.into_iter()
+			.map(|item| item.label)
+			.collect();
+	assert!(
+		container_labels.contains(&"heap".to_string()),
+		"expected memory `heap` in container completion, got: {container_labels:?}"
+	);
+
+	let value_source = "memory heap: u32;\nconst VALUE: u32 = 1;\nfunc f() { local a = static::<heap> V$0; }";
+	let value_labels: Vec<String> = completion_items(value_source, true)
+		.unwrap()
+		.into_iter()
+		.map(|item| item.label)
+		.collect();
+	assert!(
+		value_labels.contains(&"VALUE".to_string()),
+		"expected `VALUE` in static operand completion, got: {value_labels:?}"
+	);
+}

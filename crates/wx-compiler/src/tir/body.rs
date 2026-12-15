@@ -280,6 +280,12 @@ pub enum ExprKind {
 		value: ExprIdx,
 		count: Option<ExprIdx>,
 	},
+	/// `static::<M> value`: places a compile-time value in static storage of
+	/// memory `M`, yielding a shared pointer (`M::&T`, or `M::&[T]` /
+	/// `M::&String` when coerced).
+	Static {
+		value: ExprIdx,
+	},
 	/// A known constant's value: a free one, a variant, or an impl's (an
 	/// inherent impl's, or the one a concrete trait impl defines), with its
 	/// flat type arguments, the impl's; empty when it has none.

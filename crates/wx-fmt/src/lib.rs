@@ -88,6 +88,7 @@ define_text! {
 		Break       => "break",
 		Continue    => "continue",
 		Return      => "return",
+		Static      => "static",
 		// punctuation
 		Semi             => ";",
 		Comma            => ",",
@@ -2355,6 +2356,7 @@ impl<'a> Builder<'a> {
 					ast::ArgumentList::Named(_) => true,
 				}
 			}
+			ast::Expression::Static { value, .. } => self.is_huggable(value),
 			ast::Expression::NamedList { .. }
 			| ast::Expression::ArrayList { .. } => true,
 			_ => false,
@@ -3163,6 +3165,16 @@ impl<'a> Builder<'a> {
 			}
 			ast::Expression::Tuple { .. } => {
 				self.build_parenthesized_list(expression)
+			}
+			ast::Expression::Static { container, value } => {
+				let kw = self.text(Text::Static);
+				let open = self.text(Text::ColonColonLt);
+				let ty = self.build_type_expression(container);
+				let close = self.text(Text::Gt);
+				let sp = self.text(Text::Space);
+				let val = self
+					.build_expression_at(value, ExpressionPosition::Operand);
+				self.arena.concat(&[kw, open, ty, close, sp, val])
 			}
 		}
 	}

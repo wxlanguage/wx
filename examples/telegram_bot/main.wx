@@ -6,8 +6,8 @@
 // state machine.
 //
 // Application state lives in `quiz`, a memory this module declares and does
-// not export. Its slots sit after any static data (there is none), and Wasm
-// zero-initialises a fresh memory, so slot 0 means "empty" without a
+// not export. Its slots sit after the static question bank (`quiz::DATA_END`),
+// and Wasm zero-initialises a fresh memory, so slot 0 means "empty" without a
 // bootstrap step.
 
 use package("telegram") as telegram;
@@ -308,67 +308,69 @@ func show_oracle(res: Response, args: Input) -> Response {
 }
 
 // ── quiz ─────────────────────────────────────────────────────────────────────
-// A match keeps the question bank as ordinary static data, without needing an
-// array of structs. `index` is already reduced modulo QUESTION_COUNT.
+// The question bank is placed in `quiz` as a static array of structs, with
+// string pointers relocated into the framework's `text` memory. `index` is
+// already reduced modulo QUESTION_COUNT.
 func question_at(index: u32) -> Question {
-    match (index) {
-        0 => Question{
+    local questions = static::<quiz> [
+        Question{
             prompt = "What does Wasm call its linear address space?",
             one = "A stack",
             two = "A memory",
             three = "A table",
             answer = 2,
         },
-        1 => Question{
+        Question{
             prompt = "Which WX type names a pointer into a specific memory?",
             one = "Addr<T>",
             two = "Mem::&T",
             three = "Box<T>",
             answer = 2,
         },
-        2 => Question{
+        Question{
             prompt = "How many memories can one Wasm module use?",
             one = "Exactly one",
             two = "At most two",
             three = "More than one",
             answer = 3,
         },
-        3 => Question{
+        Question{
             prompt = "What runs WX code after it is compiled?",
             one = "A WebAssembly host",
             two = "A JVM",
             three = "A browser only",
             answer = 1,
         },
-        4 => Question{
+        Question{
             prompt = "Which WASI Preview 1 call reads a file descriptor?",
             one = "fd_read",
             two = "socket_read",
             three = "fs_open",
             answer = 1,
         },
-        5 => Question{
+        Question{
             prompt = "What does a WX `funcref` refer to?",
             one = "A memory page",
             two = "A Wasm function",
             three = "A global",
             answer = 2,
         },
-        6 => Question{
+        Question{
             prompt = "What is WX's baseline runtime policy?",
             one = "A garbage collector",
             two = "A mandatory allocator",
             three = "No built-in allocator",
             answer = 3,
         },
-        _ => Question{
+        Question{
             prompt = "What is one WX memory page worth?",
             one = "4 KiB",
             two = "64 KiB",
             three = "1 MiB",
             answer = 2,
         },
-    }
+    ];
+    questions[index]
 }
 
 func next_question(current: u32) -> u32 {

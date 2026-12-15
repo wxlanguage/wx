@@ -1455,6 +1455,7 @@ impl Semantics {
 			ExprKind::String(_)
 			| ExprKind::Array { .. }
 			| ExprKind::ArrayRepeat { .. }
+			| ExprKind::Static { .. }
 				if let BodyOwner::Function(function) = owner.body =>
 			{
 				self.push_static_value(
@@ -1465,6 +1466,9 @@ impl Semantics {
 			| ExprKind::Array { .. }
 			| ExprKind::ArrayRepeat { .. } => {
 				self.eval_static(strings, owner, expr, ty, stack)?;
+			}
+			ExprKind::Static { .. } => {
+				self.place_data(strings, owner, expr, ty, stack)?;
 			}
 			// A constant holding data in no memory, placed here: a copy of
 			// its data in the memory `ty` names.
@@ -1773,6 +1777,18 @@ impl Semantics {
 			| ExprKind::ArrayRepeat { .. } => {
 				self.eval_static(strings, owner, expr, ty, stack)
 			}
+			ExprKind::Static { value } => {
+				let start = stack.len();
+				self.eval(strings, owner, value, stack)?;
+				let value_ty = self.instance_type(
+					strings,
+					owner,
+					body_of(self, owner).ty(value),
+				);
+				self.place_static_value(
+					strings, owner, ty, value_ty, span, start, stack,
+				)
+			}
 			ExprKind::Const { constant, .. } => {
 				let root = match self.const_bodies[usize::from(constant)] {
 					ConstBody::Built(body) => self.body(body).root(),
@@ -1990,6 +2006,62 @@ impl Semantics {
 			relocations: relocations.into_boxed_slice(),
 		};
 		self.push_static(allocation, width, ty, count, stack);
+		Ok(())
+	}
+
+	/// Replaces `stack[start..]` with the address of a single `Sized` value
+	/// (`value_ty`) placed in the memory `ty` names.
+	#[allow(clippy::too_many_arguments)]
+	fn place_static_value(
+		&mut self,
+		strings: &StringInterner,
+		owner: Owner<'_>,
+		ty: TypeIndex,
+		value_ty: TypeIndex,
+		span: TextSpan,
+		start: usize,
+		stack: &mut Vec<ConstScalar>,
+	) -> Result<(), Halt> {
+		let (memory, width) = self.static_memory(strings, owner, ty, span)?;
+		let normalized_env = self
+			.normalize_env(strings, self.owner_scope(owner.body).generic_frame);
+		let (layout, places) =
+			match self.memory_values(strings, normalized_env, value_ty) {
+				Ok(Some(layout)) => layout,
+				Ok(None) => {
+					return Err(Halt::Own(EvalError {
+						span,
+						kind: EvalErrorKind::NotConst,
+					}));
+				}
+				Err(_) => return Err(Halt::Silent),
+			};
+		let Ok(size) = u32::try_from(layout.size) else {
+			return Err(Halt::Own(EvalError {
+				span,
+				kind: EvalErrorKind::TooLarge,
+			}));
+		};
+		let mut bytes = vec![0; size as usize];
+		let mut relocations = Vec::new();
+		if !places.is_empty() {
+			write_value(
+				&mut bytes,
+				&mut relocations,
+				0,
+				&stack[start..],
+				&places,
+			);
+		}
+		stack.truncate(start);
+		relocations.sort_unstable_by_key(|&(offset, _)| offset);
+		let allocation = Allocation {
+			memory,
+			align: layout.align,
+			bytes: bytes.into_boxed_slice(),
+			relocations: relocations.into_boxed_slice(),
+		};
+		self.push_static(allocation, width, ty, 0, stack);
 		Ok(())
 	}
 

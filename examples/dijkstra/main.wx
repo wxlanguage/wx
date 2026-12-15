@@ -146,8 +146,7 @@ func low_half(word: u64) -> u32 {
 // The length of the shortest route from `start` to `goal`, or `UNREACHED`.
 pub func shortest(start: u32, goal: u32) -> u32 {
     if (start >= TOWNS || goal >= TOWNS) { return UNREACHED };
-    // The array's length comes from the literal.
-    local roads: heap::&[Road; _] = [
+    local roads = static::<heap> [
         Road(0, 1, 7),
         Road(0, 2, 9),
         Road(0, 5, 14),

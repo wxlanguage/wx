@@ -1409,7 +1409,8 @@ impl<'a> Lowerer<'a> {
 			}
 			ExprKind::String(_)
 			| ExprKind::Array { .. }
-			| ExprKind::ArrayRepeat { .. } => self.lower_static(body, state, expr, ty),
+			| ExprKind::ArrayRepeat { .. }
+			| ExprKind::Static { .. } => self.lower_static(body, state, expr, ty),
 			ExprKind::LocalDeclaration { pattern, value } => {
 				self.lower_local_declaration(body, state, value, pattern, ty)
 			}
@@ -12812,5 +12813,101 @@ mod tests {
 			.get_typed_func::<(), i32>(&mut store, "run")
 			.unwrap();
 		assert_eq!(run.call(&mut store, ()).unwrap(), 131615);
+	}
+
+	#[test]
+	fn static_placement_structs_nested_relocations_generics_and_dedup() {
+		let source = r#"
+			#[memory_limits{ min_pages = 1 }]
+			memory heap: u32;
+			#[memory_limits{ min_pages = 1 }]
+			memory wide: u64;
+			struct Point(x: i32, y: i32);
+			struct Entry(name: wide::&String, id: u32);
+
+			const PT: heap::&Point = static::<heap> Point(10, 20);
+			global G: heap::&Entry = static::<heap> Entry(static::<wide> "add", 42);
+
+			func place<M: Memory>() -> M::&Point {
+				static::<M> Point(3, 4)
+			}
+
+			func read_const() -> i32 { PT.x + PT.y }
+			func read_global_id() -> u32 { G.get().id }
+			func read_global_name() -> wide::&String { G.get().name }
+			func addr_a() -> heap::&Point { static::<heap> Point(10, 20) }
+			func addr_pt() -> heap::&Point { PT }
+			func generic_sum() -> i32 {
+				local a = place::<M = heap>();
+				local b = place::<M = wide>();
+				a.x + a.y + b.x + b.y
+			}
+			func string_bytes() -> heap::&[u8; 5] {
+				static::<heap> "hello"
+			}
+			export {
+				read_const as "read_const",
+				read_global_id as "read_global_id",
+				read_global_name as "read_global_name",
+				addr_a as "addr_a",
+				addr_pt as "addr_pt",
+				generic_sum as "generic_sum",
+				string_bytes as "string_bytes",
+				heap as "heap",
+				wide as "wide",
+			}
+		"#;
+		each_policy(source, |store, instance, memory| {
+			let read_const = instance
+				.get_typed_func::<(), i32>(&mut *store, "read_const")
+				.unwrap()
+				.call(&mut *store, ())
+				.unwrap();
+			assert_eq!(read_const, 30);
+
+			let read_global_id = instance
+				.get_typed_func::<(), u32>(&mut *store, "read_global_id")
+				.unwrap()
+				.call(&mut *store, ())
+				.unwrap();
+			assert_eq!(read_global_id, 42);
+
+			let wide = instance.get_memory(&mut *store, "wide").unwrap();
+			let (addr, len) = instance
+				.get_typed_func::<(), (u64, u64)>(
+					&mut *store,
+					"read_global_name",
+				)
+				.unwrap()
+				.call(&mut *store, ())
+				.unwrap();
+			assert_eq!(read_bytes(store, wide, addr, len), b"add");
+
+			let addr_a = instance
+				.get_typed_func::<(), u32>(&mut *store, "addr_a")
+				.unwrap()
+				.call(&mut *store, ())
+				.unwrap();
+			let addr_pt = instance
+				.get_typed_func::<(), u32>(&mut *store, "addr_pt")
+				.unwrap()
+				.call(&mut *store, ())
+				.unwrap();
+			assert_eq!(addr_a, addr_pt);
+
+			let generic_sum = instance
+				.get_typed_func::<(), i32>(&mut *store, "generic_sum")
+				.unwrap()
+				.call(&mut *store, ())
+				.unwrap();
+			assert_eq!(generic_sum, 14);
+
+			let addr = instance
+				.get_typed_func::<(), u32>(&mut *store, "string_bytes")
+				.unwrap()
+				.call(&mut *store, ())
+				.unwrap();
+			assert_eq!(read_bytes(store, memory, addr.into(), 5), b"hello");
+		});
 	}
 }

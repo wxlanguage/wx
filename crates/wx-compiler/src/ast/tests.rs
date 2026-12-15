@@ -6319,3 +6319,62 @@ fn test_use_package_roots() {
 		.assert_codes(&[DiagnosticCode::MissingPackageAlias]);
 	assert_eq!(missing.name(missing.function_header(1).name.inner), "after");
 }
+
+#[test]
+fn test_static_expression_parsing_and_precedence() {
+	let case = TestCase::new(indoc! {r#"
+		func f() {
+			local a = static::<heap> Point(1, 2);
+			local b = static::<heap> a == static::<heap> b;
+			local c = static::<heap> static::<rodata> "hi";
+			local d = static::<<T as HasMem>::Mem> 1;
+		}
+	"#});
+	case.diagnostics().assert_none();
+
+	let body = case.function_block(0);
+	let init_of = |i: usize| {
+		let Entry::Statement(Statement::LocalDefinition { value, .. }) =
+			body[i]
+		else {
+			panic!("expected local definition");
+		};
+		value
+	};
+
+	assert!(matches!(
+		case.ast.expr(init_of(0)),
+		Expression::Static { .. }
+	));
+	// `static::<heap> a == static::<heap> b` parses as `(static ...) == (static ...)`.
+	let Expression::Binary {
+		operator: BinaryOp::Eq,
+		left,
+		right,
+		..
+	} = case.ast.expr(init_of(1))
+	else {
+		panic!("expected equality binary expression");
+	};
+	assert!(matches!(case.ast.expr(left), Expression::Static { .. }));
+	assert!(matches!(case.ast.expr(right), Expression::Static { .. }));
+
+	let Expression::Static { value: inner, .. } = case.ast.expr(init_of(2))
+	else {
+		panic!("expected outer static expression");
+	};
+	assert!(matches!(case.ast.expr(inner), Expression::Static { .. }));
+
+	let Expression::Static { container, .. } = case.ast.expr(init_of(3)) else {
+		panic!("expected static expression with qualified container");
+	};
+	assert!(matches!(
+		case.ast.ty(container),
+		TypeExpression::QualifiedPath { .. }
+	));
+
+	let incomplete = TestCase::new("func f() { local a = static::<heap>; }");
+	incomplete
+		.diagnostics()
+		.assert_codes(&[DiagnosticCode::IncompleteExpression]);
+}

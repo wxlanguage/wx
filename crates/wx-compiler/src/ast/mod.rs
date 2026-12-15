@@ -386,6 +386,12 @@ pub enum Expression {
 		object: ExprId,
 		index: ExprId,
 	},
+	/// `static::<M> value`: places a compile-time value in static storage of
+	/// container `M`.
+	Static {
+		container: TypeId,
+		value: ExprId,
+	},
 }
 
 const _: () = assert!(size_of::<Expression>() <= 24);

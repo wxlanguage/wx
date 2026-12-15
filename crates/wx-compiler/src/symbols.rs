@@ -119,6 +119,7 @@ define_keywords! {
 	Package => "package",
 	Super => "super",
 	Block => "block",
+	Static => "static",
 }
 
 impl Keyword {

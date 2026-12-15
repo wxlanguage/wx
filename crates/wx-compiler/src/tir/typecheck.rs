@@ -1114,6 +1114,9 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			ast::Expression::ArrayRepeat { value, count } => {
 				self.build_array_repeat(value, count, expected, span)
 			}
+			ast::Expression::Static { container, value } => {
+				self.build_static(container, value, expected, span)
+			}
 		}
 	}
 
@@ -1271,6 +1274,124 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		let expr =
 			self.body
 				.push(ExprKind::ArrayRepeat { value, count }, ty, span);
+		self.body.push_static(expr);
+		expr
+	}
+
+	/// `static::<M> value`: resolves `M` (requiring `M: Memory`), checks
+	/// `value` in `ScopeKind::Static` (using `expected`'s pointee type when
+	/// known), requires `value: Sized`, and yields `M::&T`.
+	fn build_static(
+		&mut self,
+		container: ast::TypeId,
+		value_expr: ast::ExprId,
+		expected: Option<TypeIndex>,
+		span: TextSpan,
+	) -> ExprIdx {
+		let container_span = self.ast().type_span(container);
+		let memory = self.builder.resolve_value_type(
+			self.sema,
+			&mut self.obligations.types,
+			self.scope,
+			container,
+			&mut InferPolicy::Infer(&mut self.infer),
+		);
+		let memory = self.context().normalized(memory);
+		if memory != TypeIndex::ERROR {
+			let required =
+				self.sema.decls.intrinsics.memory.expect(
+					"static placement requires the intrinsic Memory trait",
+				);
+			self.obligations
+				.types
+				.push(TypeObligation::TraitMembership {
+					frame: self.scope.generic_frame,
+					subject: memory,
+					required,
+					reference: SourceSpan::new(
+						self.scope.file_id,
+						container_span,
+					),
+				});
+		}
+		let expected_to = expected.and_then(|exp| {
+			let exp = self.infer.resolve(&mut self.sema.types, exp);
+			let exp = self.context().normalized(exp);
+			match *self.sema.types.resolve(exp) {
+				Type::Pointer {
+					to,
+					ownership: Ownership::Shared,
+					..
+				} if !self.sema.types.has_infer_var(to) => Some(to),
+				_ => None,
+			}
+		});
+		let value =
+			self.static_scope(span, |this| this.build(value_expr, expected_to));
+		let value_ty = self.body.ty(value);
+		if memory == TypeIndex::ERROR || value_ty == TypeIndex::ERROR {
+			return self.body.push(
+				ExprKind::Static { value },
+				TypeIndex::ERROR,
+				span,
+			);
+		}
+		// Unplaced literals and constants (`"hi"`, `[1, 2]`, `[0; 4]`,
+		// `const BYTES: [u8; 3]`) already know how to place themselves into a
+		// memory through `coerce_static` / `place_constant`.
+		if self.sema.types.is_unplaced(value_ty) {
+			let target_to = expected_to.unwrap_or(value_ty);
+			if self.sema.types.has_const_kind(target_to) {
+				self.context().push_error(
+					DiagnosticCode::TypeAnnotationRequired,
+					"type annotation required for static value".to_string(),
+					value,
+				);
+				self.body.set_ty(value, TypeIndex::ERROR);
+				return value;
+			}
+			let target = self.sema.types.intern(Type::Pointer {
+				to: target_to,
+				memory,
+				ownership: Ownership::Shared,
+			});
+			self.settle(value, target);
+			return value;
+		}
+		if let Some(to) = expected_to {
+			self.settle(value, to);
+		}
+		let value_ty = self.body.ty(value);
+		let ty = if value_ty == TypeIndex::ERROR {
+			TypeIndex::ERROR
+		} else if self.sema.types.has_const_kind(value_ty) {
+			self.context().push_error(
+				DiagnosticCode::TypeAnnotationRequired,
+				"type annotation required for static value".to_string(),
+				value,
+			);
+			TypeIndex::ERROR
+		} else {
+			if let Some(sized) = self.sema.decls.intrinsics.sized {
+				self.obligations
+					.types
+					.push(TypeObligation::TraitMembership {
+						frame: self.scope.generic_frame,
+						subject: value_ty,
+						required: sized,
+						reference: SourceSpan::new(
+							self.scope.file_id,
+							self.body.span(value),
+						),
+					});
+			}
+			self.sema.types.intern(Type::Pointer {
+				to: value_ty,
+				memory,
+				ownership: Ownership::Shared,
+			})
+		};
+		let expr = self.body.push(ExprKind::Static { value }, ty, span);
 		self.body.push_static(expr);
 		expr
 	}
@@ -4184,6 +4305,7 @@ mod tests {
 					Some(count) => list("repeat", &[value, count]),
 					None => list("repeat _", &[value]),
 				},
+				ExprKind::Static { value } => list("static", &[value]),
 				ExprKind::Const {
 					constant,
 					type_args,
@@ -12799,5 +12921,67 @@ mod tests {
 			func unqualified<C: Count>() -> u32 { C::N + C::make() }
 		"});
 		case.diagnostics().assert_no_errors();
+	}
+
+	#[test]
+	fn static_placement_types_and_coercions() {
+		let case = TestCase::new(indoc! {r#"
+			memory heap: u32;
+			memory rodata: u32;
+			struct Point(x: i32, y: i32);
+			struct Entry(name: rodata::&String, id: u32);
+			const BYTES: [u8; 3] = "xyz";
+			const PT: heap::&Point = static::<heap> Point(1, 2);
+			global G: heap::&Entry = static::<heap> Entry(static::<rodata> "add", 7);
+
+			func take_str<M: Memory>(s: M::&String) {}
+			func take_u32<M: Memory>(p: M::&u32) {}
+
+			func f() {
+				local p = static::<heap> Point(1, 2);
+				local s = static::<heap> "hello";
+				local t: heap::&String = static::<heap> "hello";
+				local b: heap::&[u8] = static::<heap> "hello";
+				local a = static::<heap> [(1: u8), 2, 3];
+				local sl: heap::&[u16] = static::<heap> [1, 2];
+				local from_const: heap::&[u8] = static::<heap> BYTES;
+				take_str(static::<heap> "inferred");
+				take_u32(static::<heap> 42);
+			}
+		"#});
+		case.diagnostics().assert_no_errors();
+		assert_eq!(
+			case.locals("f"),
+			[
+				("p".into(), "heap::&Point".into()),
+				("s".into(), "heap::&[u8; 5]".into()),
+				("t".into(), "heap::&String".into()),
+				("b".into(), "heap::&[u8]".into()),
+				("a".into(), "heap::&[u8; 3]".into()),
+				("sl".into(), "heap::&[u16]".into()),
+				("from_const".into(), "heap::&[u8]".into()),
+			]
+		);
+	}
+
+	#[test]
+	fn static_placement_diagnostics() {
+		let case = TestCase::new(indoc! {r#"
+			memory heap: u32;
+			trait HasValue { const VALUE: Self; }
+			func one() -> u32 { 1 }
+			func non_memory() { local _ = static::<u32> (1: u32); }
+			func uses_local(x: u32) { local _ = static::<heap> x; }
+			func non_const() { local _ = static::<heap> one(); }
+			func untyped() { local _ = static::<heap> 42; }
+			func unsized<T: HasValue>() { local _ = static::<heap> T::VALUE; }
+		"#});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::TraitBoundViolation,
+			DiagnosticCode::LocalInStaticData,
+			DiagnosticCode::NotConstEvaluatable,
+			DiagnosticCode::TypeAnnotationRequired,
+			DiagnosticCode::TraitBoundViolation,
+		]);
 	}
 }

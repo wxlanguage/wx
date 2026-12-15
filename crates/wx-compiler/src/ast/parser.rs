@@ -2358,6 +2358,7 @@ impl<'ctx> Parser<'ctx> {
 						| Keyword::Continue
 						| Keyword::Underscore
 						| Keyword::Block
+						| Keyword::Static
 				) | Token::Int
 					| Token::Float
 					| Token::String
@@ -2392,6 +2393,7 @@ impl<'ctx> Parser<'ctx> {
 			Token::Keyword(Keyword::Block) => {
 				self.parse_keyword_block_expression()
 			}
+			Token::Keyword(Keyword::Static) => self.parse_static_expression(),
 			Token::Identifier | Token::Keyword(_) => {
 				self.parse_path_expression()
 			}
@@ -3015,6 +3017,40 @@ impl<'ctx> Parser<'ctx> {
 		Ok(self
 			.ast
 			.push_expr(Expression::Unary { operator, operand }, span))
+	}
+
+	/// `static::<Container> expr`: places a compile-time value in static
+	/// storage of `Container`.
+	fn parse_static_expression(&mut self) -> Result<ExprId, ()> {
+		let keyword_span = self.lexer.next().span;
+		self.next_expect(Token::ColonColon)?;
+		let open = self.expect_open_angle()?;
+		let container = self.parse_type_expression()?;
+		let close = self.expect_close_angle(open);
+		if !Self::starts_expression(self.lexer.peek().inner) {
+			let header_span = TextSpan::new(keyword_span.start, close.end);
+			self.diagnostics.push(
+				SyntaxDiagnostic::IncompleteUnaryExpression {
+					span: header_span,
+				},
+			);
+			let value = self.ast.push_expr(
+				Expression::Error,
+				TextSpan::new(close.end, close.end),
+			);
+			return Ok(self.ast.push_expr(
+				Expression::Static { container, value },
+				header_span,
+			));
+		}
+		let value = self.parse_expression(BindingPower::Unary)?;
+		let span = TextSpan::new(
+			keyword_span.start,
+			self.ast.exprs.spans[usize::from(value)].end,
+		);
+		Ok(self
+			.ast
+			.push_expr(Expression::Static { container, value }, span))
 	}
 
 	/// `block :label { ... }`: a plain block in expression position. Blocks

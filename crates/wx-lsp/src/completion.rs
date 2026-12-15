@@ -1410,6 +1410,9 @@ impl Cursor<'_> {
 			Expression::Index { object, index } => {
 				self.expression(object).or_else(|| self.expression(index))
 			}
+			Expression::Static { container, value } => {
+				self.ty(container).or_else(|| self.expression(value))
+			}
 			Expression::Int { .. }
 			| Expression::Float
 			| Expression::Char

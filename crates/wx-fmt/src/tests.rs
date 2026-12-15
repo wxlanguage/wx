@@ -5494,3 +5494,37 @@ fn formats_singleton_const_types() {
 		"func f<const L: int>(lane: const L, fixed: const 1, neg: const -2) -> const L {\n    lane\n}\n",
 	);
 }
+
+#[test]
+fn formats_static_expressions() {
+	assert_eq!(
+		checked_format(
+			"func f() { local a = static::<heap> Point(1, 2); local b = static::<heap> (1 + 2); local c = static::<heap> (x); local d = static::<heap> a == static::<heap> b; }",
+			120,
+			4,
+		),
+		indoc! {"
+			func f() {
+			    local a = static::<heap> Point(1, 2);
+			    local b = static::<heap> (1 + 2);
+			    local c = static::<heap> x;
+			    local d = static::<heap> a == static::<heap> b;
+			}
+		"},
+	);
+	assert_eq!(
+		checked_format(
+			"func f() { local a = static::<heap> [Point{ x = 1, y = 2 }, Point{ x = 3, y = 4 }]; }",
+			45,
+			4,
+		),
+		indoc! {"
+			func f() {
+			    local a = static::<heap> [
+			        Point{ x = 1, y = 2 },
+			        Point{ x = 3, y = 4 },
+			    ];
+			}
+		"},
+	);
+}

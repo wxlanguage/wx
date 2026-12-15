@@ -929,6 +929,10 @@ impl<'a> Printer<'a> {
 			Expression::Index { object, index } => {
 				Sexp::head("index", [self.expr(object), self.expr(index)])
 			}
+			Expression::Static { container, value } => Sexp::head(
+				"static",
+				[Sexp::atom(self.ty(container)), self.expr(value)],
+			),
 		}
 	}
 
