@@ -10,30 +10,33 @@ import "wasi_snapshot_preview1" as sys {
     use super::{M, Errno, Iovec};
     func fd_read(
         fd: u32,
-        iovecs: M::&Iovec,
+        &iovecs: M::*Iovec,
         count: u32,
-        read: M::*u32,
+        &mut read: M::*u32,
     ) -> Errno;
     func fd_write(
         fd: u32,
-        iovecs: M::&Iovec,
+        &iovecs: M::*Iovec,
         count: u32,
-        written: M::*u32,
+        &mut written: M::*u32,
     ) -> Errno;
-    func args_sizes_get(count: M::*u32, text_bytes: M::*u32) -> Errno;
-    func args_get(pointers: M::*u32, text: M::*u8) -> Errno;
-    func environ_sizes_get(count: M::*u32, text_bytes: M::*u32) -> Errno;
-    func environ_get(pointers: M::*u32, text: M::*u8) -> Errno;
+    func args_sizes_get(&mut count: M::*u32, &mut text_bytes: M::*u32) -> Errno;
+    func args_get(&mut pointers: M::*u32, &mut text: M::*u8) -> Errno;
+    func environ_sizes_get(
+        &mut count: M::*u32,
+        &mut text_bytes: M::*u32,
+    ) -> Errno;
+    func environ_get(&mut pointers: M::*u32, &mut text: M::*u8) -> Errno;
     func proc_exit(code: u32) -> !;
     func path_open(
         dir: u32,
         dir_flags: u32,
-        path: M::&[u8],
+        &path: M::*[u8],
         open_flags: u32,
         rights: u64,
         inheriting_rights: u64,
         fd_flags: u32,
-        opened: M::*u32,
+        &mut opened: M::*u32,
     ) -> Errno;
     func fd_close(fd: u32) -> Errno;
 }

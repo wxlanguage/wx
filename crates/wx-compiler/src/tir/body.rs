@@ -30,12 +30,11 @@ use super::decls::{
 use super::intrinsics::Intrinsic;
 use super::numbers::DecimalFloat;
 use super::obligations::TypeObligation;
+use super::ownership::{BindingMode, BorrowMode};
 use super::signatures::Semantics;
 use super::typecheck::InferenceTable;
 use super::types::{GenericArgs, TypeIndex, TypeInterner};
-use crate::ast::{
-	self, AST, BinaryOp, ExprId, Expression, Ownership, Spanned, UnaryOp,
-};
+use crate::ast::{self, AST, BinaryOp, ExprId, Expression, Spanned, UnaryOp};
 use crate::diagnostics::{TextOffset, TextSpan};
 use crate::index::index_newtype;
 use crate::symbols::Keyword;
@@ -191,6 +190,9 @@ pub struct ArmRange {
 pub(super) struct Arm {
 	pub(super) pattern: PatIdx,
 	pub(super) body: ExprIdx,
+	/// The arm's own scope. It holds exactly the names `pattern` binds: a
+	/// block body has a scope of its own inside it.
+	pub(super) scope: ScopeIdx,
 }
 
 #[derive(Clone, Copy)]
@@ -281,8 +283,8 @@ pub enum ExprKind {
 		count: Option<ExprIdx>,
 	},
 	/// `static::<M> value`: places a compile-time value in static storage of
-	/// memory `M`, yielding a shared pointer (`M::&T`, or `M::&[T]` /
-	/// `M::&String` when coerced).
+	/// memory `M`, yielding a shared pointer (`M::*T`, or `M::*[T]` /
+	/// `M::*String` when coerced).
 	Static {
 		value: ExprIdx,
 	},
@@ -416,8 +418,18 @@ pub enum ExprKind {
 	},
 	/// Reads the value stored at a place in linear memory: `p.*`, `p.*.x`.
 	Load(PlaceIdx),
-	/// `place.&`: the address of a place, a shared pointer into its memory.
-	AddressOf(PlaceIdx),
+	/// `place.&` or `place.&mut`: the address of a memory place, borrowing its
+	/// origin as a pointer into its memory.
+	AddressOf {
+		place: PlaceIdx,
+		mode: BorrowMode,
+	},
+	/// `&place` or `&mut place`: borrows a place (stack or linear memory) as a
+	/// value view.
+	Borrow {
+		mode: BorrowMode,
+		place: PlaceIdx,
+	},
 	/// `{ statements; result }`, owning `scope`. Its type is its result's, or
 	/// `()` without one; `!` when a statement diverges and nothing else gives
 	/// it a value. A labelled block's `break`s give it a value too.
@@ -609,32 +621,34 @@ pub struct Local {
 	pub name: Spanned<SymbolU32>,
 	pub ty: TypeIndex,
 	pub mut_span: Option<TextSpan>,
+	pub mode: BindingMode,
 }
 
-/// A location in linear memory. Every place is reached through a pointer, so
-/// the memory it is in is known when it is built, from that pointer's type.
+/// A location on the stack or in linear memory. A place is in linear memory
+/// iff its chain passes through [`PlaceKind::Deref`] (see
+/// [`Body::place_memory`]).
 #[derive(Clone, Copy)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug))]
 pub struct Place {
 	pub kind: PlaceKind,
 	/// The type of the value stored there.
 	pub ty: TypeIndex,
-	/// The `Type::Memory` it is in.
-	pub memory: TypeIndex,
 	pub span: TextSpan,
 }
 
 #[derive(Clone, Copy)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug))]
 pub enum PlaceKind {
-	/// `pointer.*`, the only way into linear memory, with the pointer's
-	/// ownership: only through an exclusive one (`*T`) may it be written.
-	Deref {
-		pointer: ExprIdx,
-		ownership: Ownership,
-	},
-	/// `place.field`; in the same memory as `object`. The field is its
-	/// declared index, `name` where it is written.
+	/// A parameter or `local` binding on the stack.
+	Local(LocalIdx),
+	/// An unnamed temporary value created by borrowing a non-place expression.
+	Temp(ExprIdx),
+	/// Static / deduplicated constant data (never movable, never writable).
+	Static(ExprIdx),
+	/// `pointer.*`, the entry into linear memory `memory`.
+	Deref { pointer: ExprIdx, memory: TypeIndex },
+	/// `place.field`; in the same memory (or stack) as `object`. The field is
+	/// its declared index, `name` where it is written.
 	Field {
 		object: PlaceIdx,
 		field: FieldIdx,
@@ -1081,6 +1095,45 @@ impl Body {
 		&self.places[usize::from(place)]
 	}
 
+	/// The linear memory `place` lives in, or `None` if it is on the stack or
+	/// static.
+	pub fn place_memory(&self, place: PlaceIdx) -> Option<TypeIndex> {
+		match self.place(place).kind {
+			PlaceKind::Local(_) | PlaceKind::Temp(_) | PlaceKind::Static(_) => {
+				None
+			}
+			PlaceKind::Deref { memory, .. } => Some(memory),
+			PlaceKind::Field { object, .. }
+			| PlaceKind::Element { object, .. } => self.place_memory(object),
+		}
+	}
+
+	/// The root [`LocalIdx`] that `place` originates from, if any (following
+	/// fields, elements, and dereferenced pointer expressions).
+	pub fn place_root_local(&self, place: PlaceIdx) -> Option<LocalIdx> {
+		match self.place(place).kind {
+			PlaceKind::Local(local) => Some(local),
+			PlaceKind::Temp(_) | PlaceKind::Static(_) => None,
+			PlaceKind::Deref { pointer, .. } => self.expr_root_local(pointer),
+			PlaceKind::Field { object, .. }
+			| PlaceKind::Element { object, .. } => self.place_root_local(object),
+		}
+	}
+
+	/// The root [`LocalIdx`] of a place-like expression, if any.
+	pub fn expr_root_local(&self, expr: ExprIdx) -> Option<LocalIdx> {
+		match self.kind(expr) {
+			ExprKind::Local(local) => Some(local),
+			ExprKind::FieldAccess { object, .. } => {
+				self.expr_root_local(object)
+			}
+			ExprKind::Load(place) | ExprKind::Borrow { place, .. } => {
+				self.place_root_local(place)
+			}
+			_ => None,
+		}
+	}
+
 	pub(super) fn pattern(&self, pattern: PatIdx) -> PatternKind {
 		self.pat_kinds[usize::from(pattern)]
 	}
@@ -1244,6 +1297,10 @@ impl Body {
 
 	pub(super) fn set_ty(&mut self, expr: ExprIdx, ty: TypeIndex) {
 		self.types[usize::from(expr)] = ty;
+	}
+
+	pub(super) fn set_place_ty(&mut self, place: PlaceIdx, ty: TypeIndex) {
+		self.places[usize::from(place)].ty = ty;
 	}
 
 	pub(super) fn set_infer(&mut self, infer: InferenceTable) {
@@ -1559,7 +1616,7 @@ mod tests {
 		memory heap: u32;
 		struct Inner(v: u32);
 		impl Inner {
-		    pub func get(self: heap::&Self) -> u32 { self.*.v }
+		    pub func get(self: heap::*Self) -> u32 { self.*.v }
 		}
 		struct Outer(inner: Inner, n: u32);
 	"};
@@ -1612,7 +1669,7 @@ mod tests {
 
 	/// A method's receiver is the value written, not what the checker adds
 	/// around it at its span: `q.*.&` for an exclusive `q` given to a
-	/// `self: heap::&Self` method.
+	/// `self: heap::*Self` method.
 	#[test]
 	fn a_receiver_is_the_value_written() {
 		let source = format!(
@@ -1830,7 +1887,7 @@ mod tests {
 		let case = Case::new(indoc! {"
 			memory heap: u32;
 			func f(a: u32) {
-			    local s: heap::&[u32] = [
+			    local s: heap::*[u32] = [
 			        // element
 			        1,
 			    ];
@@ -1846,7 +1903,7 @@ mod tests {
 		let source = indoc! {"
 			memory heap: u32;
 			const x: u32 = 5;
-			func f(x: u32) -> heap::&[u32] {
+			func f(x: u32) -> heap::*[u32] {
 			    [x]
 			}
 		"};

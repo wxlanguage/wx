@@ -14,7 +14,7 @@ import "wasi_snapshot_preview1" as wasi {
     use super::{heap, FileDescriptor};
     func fd_write(
         file_descriptor: FileDescriptor,
-        io_vecs: heap::&[heap::&[u8]],
+        io_vecs: heap::*[heap::*[u8]],
         bytes_written: heap::*u32,
     ) -> i32;
 }
@@ -30,7 +30,7 @@ func allocator() -> heap::*alloc::BumpAllocator<heap> {
 
 func main() {
     local alloc = allocator();
-    local io_vecs = alloc.allocate_slice_uninit::<T = heap::&[u8]>(1);
+    local io_vecs = alloc.allocate_slice_uninit::<T = heap::*[u8]>(1);
     io_vecs[0] = "Hello, world!\n";
     local written = alloc.allocate_value::<T = u32>(0);
     _ = wasi::fd_write(FileDescriptor::StdOut, io_vecs, written);

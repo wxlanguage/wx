@@ -1125,7 +1125,7 @@ fn hover_renders_a_constant_parameter_as_a_constant() {
 	let root = PathBuf::from("/test/main.wx");
 	let source = indoc::indoc! {"
 		memory heap: u32;
-		struct Buf<const N: u32>(data: heap::&[u8; N]);
+		struct Buf<const N: u32>(data: heap::*[u8; N]);
 		func scaled<const K: u8, T>(x: u8) -> u8 { x * K }
 		func len<const N: u32>(b: Buf<N>) -> u32 { N }
 	"};
@@ -1370,6 +1370,7 @@ fn hover_separates_inherent_impl_and_function_type_params() {
 	let root = PathBuf::from("/test/main.wx");
 	let source = indoc::indoc! {"
 		struct Layout<Mem: Memory>(size: Mem::Size);
+		impl<Mem: Memory> Layout<Mem>: Copy;
 		impl<Mem: Memory> Layout<Mem> {
 		    func size(self: Self) -> Mem::Size { self.size }
 		    func with_extra<T: StackValue>(self: Self, extra: T) -> T { extra }
@@ -1430,7 +1431,7 @@ fn hover_separates_trait_impl_and_function_type_params() {
 		}
 		func main() -> u32 {
 		    local wrapper = Wrapper::<T = u32>(0);
-		    _ = wrapper.identity();
+		    local wrapper = wrapper.identity();
 		    wrapper.convert::<U = u32>(1)
 		}
 		export { main }
@@ -2133,7 +2134,7 @@ fn semantic_tokens_mark_only_what_the_compiler_provides() {
 	let root = PathBuf::from("/test/main.wx");
 	let source = indoc::indoc! {"
 		func main() -> i32 {
-		    local same = (1: u32).ne(2);
+		    local same = (1: u32).ne(&2);
 		    _ = same;
 		    intrinsics::transmute(7: u32)
 		}
@@ -3272,7 +3273,7 @@ fn completion_after_a_trait_qualified_root_in_a_type_offers_its_types() {
 #[test]
 fn completion_after_a_trait_qualified_root_in_a_length_offers_its_constants() {
 	let labels = completions(&format!(
-		"{QUALIFIED_ITEMS}func f<T: Tr>(p: heap::&[u8; <T as Tr>::$0]) {{}}\n"
+		"{QUALIFIED_ITEMS}func f<T: Tr>(p: heap::*[u8; <T as Tr>::$0]) {{}}\n"
 	))
 	.expect("a constant after a trait-qualified root in a length");
 	assert_eq!(labels, ["SIZE"]);
@@ -3297,10 +3298,10 @@ mod m {
 fn completion_in_a_length_offers_constants_and_what_leads_to_them() {
 	// A constant, and what a path to one starts with; no function or local.
 	for source in [
-		"func f(p: heap::&[u8; $0]) {}\n",
-		"func f(p: heap::&[u8; S$0]) {}\n",
-		"func f() {\n    local count = 1;\n    local p: heap::&[u8; $0] = [0; 4];\n}\n",
-		"func f() {\n    local count = 1;\n    local p: heap::&[u8; 4] = [0; $0];\n}\n",
+		"func f(p: heap::*[u8; $0]) {}\n",
+		"func f(p: heap::*[u8; S$0]) {}\n",
+		"func f() {\n    local count = 1;\n    local p: heap::*[u8; $0] = [0; 4];\n}\n",
+		"func f() {\n    local count = 1;\n    local p: heap::*[u8; 4] = [0; $0];\n}\n",
 	] {
 		let labels = completions(&format!("{LENGTH_ITEMS}{source}"))
 			.unwrap_or_else(|| panic!("nothing offered in {source:?}"));
@@ -3313,7 +3314,7 @@ fn completion_in_a_length_offers_constants_and_what_leads_to_them() {
 	// After a module, an enum and a type: their constants alone.
 	let after = |prefix: &str| {
 		completions(&format!(
-			"{LENGTH_ITEMS}func f(p: heap::&[u8; {prefix}::$0]) {{}}\n"
+			"{LENGTH_ITEMS}func f(p: heap::*[u8; {prefix}::$0]) {{}}\n"
 		))
 	};
 	assert_offers(&after("m").unwrap(), &["INNER"], &["f"]);
@@ -4070,6 +4071,7 @@ fn completion_of_a_where_entry_offers_associated_types_and_constants() {
 		binding_completions("func f<M: Memory::{ $0 }>() {}").unwrap(),
 		[
 			"ALIGN",
+			"CopyOut",
 			"DATA_END",
 			"Flat",
 			"PAGE_SIZE",
@@ -4123,6 +4125,7 @@ fn completion_of_a_where_entry_lists_the_nearest_trait_first() {
 			own("PAGE_SIZE"),
 			from("Flat", "StackValue"),
 			from("Repr", "StackValue"),
+			from("CopyOut", "StackValue"),
 			from("SIZE", "Sized"),
 			from("ALIGN", "Sized"),
 		]
@@ -4410,7 +4413,7 @@ fn completion_of_a_field_shows_its_type_on_the_value() {
 		struct Pair<T>(first: T, count: u32);\n";
 	let typed = |site: &str| -> Vec<(String, Option<String>, Option<String>)> {
 		let source = format!(
-			"{PAIR}func f(p: Pair<i32>, q: heap::&Pair<u8>) {{\n    {site};\n}}\n"
+			"{PAIR}func f(p: Pair<i32>, q: heap::*Pair<u8>) {{\n    {site};\n}}\n"
 		);
 		completion_items(&source, false)
 			.unwrap_or_else(|| panic!("nothing offered in {site:?}"))
@@ -4582,7 +4585,7 @@ const MEMBER_RECEIVERS: &str = "
 memory heap: u32;
 struct Inner(pub z: u32, pub a: u32);
 impl Inner {
-    pub func get(self: heap::&Self) -> u32 { self.z }
+    pub func get(self: heap::*Self) -> u32 { self.z }
     pub func set(self: heap::*Self, v: u32) { self.z = v; }
     pub func twice(self: Self) -> u32 { self.z + self.z }
     pub func add(self: Self, v: u32) -> u32 { self.z + v }
@@ -4607,7 +4610,6 @@ fn completion_of_a_member_keeps_fields_then_methods_in_declaration_order() {
 	for (receiver, expected) in [
 		("Inner", vec!["z", "a", "twice", "add"]),
 		("heap::*Inner", vec!["z", "a", "get", "set"]),
-		("heap::&Inner", vec!["z", "a", "get"]),
 	] {
 		let labels = completions(&format!(
 			"{MEMBER_RECEIVERS}func f(i: {receiver}) {{ local a = i.$0 }}"
@@ -5095,6 +5097,29 @@ fn signature_help_names_parameters_through_impls_and_bounds() {
 }
 
 #[test]
+fn hover_and_signature_help_show_parameter_borrow_modes() {
+	let root = PathBuf::from("/test/main.wx");
+	let source = "func update(&mut dst: u32, &src: u32, extra: u32) {}\n\
+	              func f(mut a: u32, b: u32) { update(&mut a, &b, 1); }";
+	let (state, _) = analyzed(&root, source);
+	let uri = Uri::from_file_path(root).unwrap();
+	let text = hover_text(&state, &uri, source, "update", 1)
+		.expect("hover on function call");
+	assert!(
+		text.contains("func update(&mut dst: u32, &src: u32, extra: u32)"),
+		"unexpected hover text: {text}"
+	);
+
+	let sig_source = "func update(&mut dst: u32, &src: u32, extra: u32) {}\n\
+	                  func f(mut a: u32, b: u32) { update(&mut a, $0); }";
+	let help = signature_help(sig_source, false).unwrap();
+	assert_eq!(
+		help.signatures[0].label,
+		"func update(&mut dst: u32, &src: u32, extra: u32) -> ()"
+	);
+}
+
+#[test]
 fn signature_help_reads_custom_call_signatures_and_generic_constructors() {
 	let source = "struct C(); impl C: Call {
 	    type Args = (u32, u32); type Result = u32;
@@ -5414,7 +5439,7 @@ fn completion_displays_call_punctuation_and_compact_signatures() {
 			(
 				"get",
 				"()",
-				"func get(self: heap::&Inner) -> u32",
+				"func get(self: heap::*Inner) -> u32",
 				get_insert,
 			),
 			(
@@ -5687,7 +5712,7 @@ fn named_argument_completion_keeps_declaration_types_without_a_checked_call() {
 	let items = completion_items(
 		"memory heap: u32;
 		trait Tr: StackValue { func take(self: Self, rhs: Self); }
-		func f<T: Tr>(p: heap::&T) { p.take{ $0 }; }",
+		func f<T: Tr>(p: heap::*T) { p.take{ $0 }; }",
 		false,
 	)
 	.unwrap();

@@ -26,10 +26,10 @@ use wx_compiler::ast::{
 	ConstArgument, ConstId, ConstPath, Destructure, EnumVariant, ExprId,
 	Expression, FunctionHeader, FunctionTypeParam, GenericArgument,
 	GenericBinding, GenericBindingKind, GenericParam, ImportDeclaration,
-	ImportEntry, InColumn, Item, ItemId, ItemScope, List, NamedList, PatId,
-	Path, PathSegment, Pattern, PatternElement, PatternFieldItem,
-	QualifiedPathRoot, Spanned, Statement, TypeExpression, TypeId,
-	UsePackageRest, UseTree, WherePredicate, rest_span,
+	ImportEntry, InColumn, Item, ItemId, ItemScope, List, ModifierKind,
+	NamedList, PatId, Path, PathSegment, Pattern, PatternElement,
+	PatternFieldItem, QualifiedPathRoot, Spanned, Statement, TypeExpression,
+	TypeId, UsePackageRest, UseTree, WherePredicate, rest_span,
 };
 use wx_compiler::diagnostics::{SourceSpan, TextOffset, TextSpan};
 use wx_compiler::tir::{
@@ -1324,7 +1324,8 @@ impl Cursor<'_> {
 						}))
 				}),
 			Expression::Deref { pointer: value }
-			| Expression::AddressOf { value } => self.expression(value),
+			| Expression::AddressOf { value, .. }
+			| Expression::Borrow { operand: value, .. } => self.expression(value),
 			Expression::Return { value } => self.expression(value?),
 			Expression::Break { label, value } => self
 				.label(label, Jump::Break)
@@ -1575,15 +1576,14 @@ impl Cursor<'_> {
 						.map(|site| Self::inside_pattern(site, pattern))
 					})
 			}
-			Pattern::Binding { mutable: false, .. }
-				if matches!(forms, PatternForms::Tests) =>
-			{
-				Some(self.pattern_site(
-					pattern,
-					forms,
-					Site::Reference(ReferenceSite::Name(NameUse::Pattern)),
-				))
-			}
+			Pattern::Binding {
+				modifier: ModifierKind::None,
+				..
+			} if matches!(forms, PatternForms::Tests) => Some(self.pattern_site(
+				pattern,
+				forms,
+				Site::Reference(ReferenceSite::Name(NameUse::Pattern)),
+			)),
 			// An explicitly mutable binding, or a local's own binding name,
 			// declares its name; nothing is looked up.
 			Pattern::Binding { .. }

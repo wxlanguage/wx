@@ -12,7 +12,7 @@ pub trait WriteStr: StackValue {
     type Mem: Memory;
 
     /// `self` with `text` written after what it holds.
-    func write_str(self: Self, text: Self::Mem::&String) -> Self;
+    func write_str(self: Self, &text: Self::Mem::*String) -> Self;
 
     /// `self` with `c` written after what it holds.
     // NOTE: required rather than a default over `write_str`, since a
@@ -30,11 +30,11 @@ pub trait WriteStr: StackValue {
 /// A sink for bytes. Text is bytes, so a byte sink is a text sink too.
 pub trait WriteBytes: WriteStr {
     /// `self` with `bytes` written after what it holds.
-    func write_bytes(self: Self, bytes: Self::Mem::&[u8]) -> Self;
+    func write_bytes(self: Self, &bytes: Self::Mem::*[u8]) -> Self;
 }
 
 /// A value that writes itself as text.
-// NOTE: `M::&String` has no impl, since a pointer type cannot be the target
+// NOTE: `M::*String` has no impl, since a pointer type cannot be the target
 // of an impl; it is written with `write_str`.
 pub trait Format: StackValue {
     func format<W: WriteStr>(self: Self, w: W) -> W;
@@ -43,7 +43,7 @@ pub trait Format: StackValue {
 impl Bool: Format {
     /// `true` or `false`.
     func format<W: WriteStr>(self: Self, w: W) -> W {
-        if (self) { w.write_str("true") } else { w.write_str("false") }
+        if (self) { w.write_str(&"true") } else { w.write_str(&"false") }
     }
 }
 
@@ -131,6 +131,8 @@ impl i8: Format {
 /// its own width.
 pub struct Hex(pub value: u64);
 
+impl Hex: Copy;
+
 impl Hex: Format {
     func format<W: WriteStr>(self: Self, w: W) -> W {
         local start = (63 - (self.value | 1).clz()) & 60;
@@ -151,6 +153,8 @@ impl Hex: Format {
 /// width.
 pub struct Octal(pub value: u64);
 
+impl Octal: Copy;
+
 impl Octal: Format {
     func format<W: WriteStr>(self: Self, w: W) -> W {
         local start = ((63 - (self.value | 1).clz()) / 3) * 3;
@@ -169,6 +173,8 @@ impl Octal: Format {
 /// type; a signed integer is formatted as its two's-complement bits at its own
 /// width.
 pub struct Binary(pub value: u64);
+
+impl Binary: Copy;
 
 impl Binary: Format {
     func format<W: WriteStr>(self: Self, w: W) -> W {

@@ -113,14 +113,14 @@ pub(crate) fn signature_help(
 				signature
 					.parameters
 					.iter()
-					.position(|(name, _)| *name == Some(label.inner))
+					.position(|param| param.name == Some(label.inner))
 			}),
 		ArgumentList::Positional(arguments) => {
 			if signature.parameters.len() > 1 && signature.whole_argument {
 				None
 			} else if signature.parameters.len() == 1
 				&& matches!(
-					*snapshot.sema.types.resolve(signature.parameters[0].1),
+					*snapshot.sema.types.resolve(signature.parameters[0].ty),
 					Type::Tuple { .. }
 				) {
 				Some(0)
@@ -166,14 +166,20 @@ pub(crate) fn signature_help(
 	};
 	let mut label = format!("{prefix}{name}(");
 	let mut parameters = Vec::new();
-	for (index, &(name, ty)) in signature.parameters.iter().enumerate() {
+	for (index, &param) in signature.parameters.iter().enumerate() {
 		if index > 0 {
 			label.push_str(", ");
 		}
 		let start = label.encode_utf16().count() as u32;
-		let text = match name.and_then(|name| snapshot.strings.resolve(name)) {
-			Some(name) => format!("{name}: {}", formatter.display_type(ty)),
-			None => formatter.display_type(ty),
+		let mode = param.mode.prefix();
+		let text = match param
+			.name
+			.and_then(|name| snapshot.strings.resolve(name))
+		{
+			Some(name) => {
+				format!("{mode}{name}: {}", formatter.display_type(param.ty))
+			}
+			None => format!("{mode}{}", formatter.display_type(param.ty)),
 		};
 		label.push_str(&text);
 		parameters.push(ParameterInformation {

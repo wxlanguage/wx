@@ -1114,7 +1114,7 @@ impl Semantics {
 			}
 		};
 		// In progress before its declared type is read: the type may name
-		// the constant itself (`const A: heap::&[u8; A]`).
+		// the constant itself (`const A: heap::*[u8; A]`).
 		*self.solver.const_state_mut(instance) = ConstValueState::InProgress;
 		self.solver.state.frames.push(SolverFrame::Evaluation {
 			instance,
@@ -1371,7 +1371,7 @@ impl Semantics {
 			| ExprKind::CallRef { .. }
 			| ExprKind::FieldAccess { .. }
 			| ExprKind::Load(_)
-			| ExprKind::AddressOf(_)
+			| ExprKind::AddressOf { .. }
 			| ExprKind::Block { .. }
 			| ExprKind::LocalDeclaration { .. }
 			| ExprKind::Match { .. }
@@ -1430,6 +1430,15 @@ impl Semantics {
 				match const_param_value_scalar(arg_ty, param_ty, ty) {
 					Some(scalar) => stack.push(scalar),
 					None => return Err(own(EvalErrorKind::NotConst)),
+				}
+			}
+			ExprKind::Borrow { place, .. } => {
+				match body_of(self, owner).place(place).kind {
+					super::body::PlaceKind::Temp(expr)
+					| super::body::PlaceKind::Static(expr) => {
+						self.eval(strings, owner, expr, stack)?;
+					}
+					_ => return Err(own(EvalErrorKind::NotConst)),
 				}
 			}
 			ExprKind::MaterializeSingleton { expr, value } => {
@@ -3637,7 +3646,7 @@ mod tests {
 				const NAMED: u32 = <[u16; N] as Array>::LEN + 1;
 				const WIDE: u64 = <[u8; 9] as Array>::LEN;
 				const NARROW: u8 = <[u8; 9] as Array>::LEN;
-				const FILLED: heap::&[u8; A::LEN] = [7; _];
+				const FILLED: heap::*[u8; A::LEN] = [7; _];
 			"#});
 		case.diagnostics().assert_none();
 		let [address] = case.value("FILLED") else {
@@ -3661,8 +3670,8 @@ mod tests {
 	fn a_string_constant_points_into_an_allocation_of_its_contents() {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
-				const SLICE: heap::&[u8] = "hello";
-				const ARRAY: heap::&[u8; 2] = "a\n";
+				const SLICE: heap::*[u8] = "hello";
+				const ARRAY: heap::*[u8; 2] = "a\n";
 			"#});
 		case.diagnostics().assert_none();
 
@@ -3700,11 +3709,11 @@ mod tests {
 				const NUMBERS: [u16; 3] = [1, 2, 3];
 				const FILLED: [u8; 4] = [7; 4];
 				const ALIAS: [u8; 5] = GREETING;
-				const HEAP: heap::&[u8] = GREETING;
-				const WIDE: wide::&[u8; 5] = ALIAS;
-				const AGAIN: heap::&[u8; 5] = GREETING;
-				const WORDS: heap::&[u16] = NUMBERS;
-				const SEVENS: heap::&[u8; 4] = FILLED;
+				const HEAP: heap::*[u8] = GREETING;
+				const WIDE: wide::*[u8; 5] = ALIAS;
+				const AGAIN: heap::*[u8; 5] = GREETING;
+				const WORDS: heap::*[u16] = NUMBERS;
+				const SEVENS: heap::*[u8; 4] = FILLED;
 			"#});
 		case.diagnostics().assert_none();
 		// Data in no memory has no value of its own: each use places it.
@@ -3741,7 +3750,7 @@ mod tests {
 	fn an_address_into_a_64_bit_memory_is_64_bits_wide() {
 		let case = TestCase::new(indoc! {r#"
 				memory wide: u64;
-				const TEXT: wide::&[u8] = "abc";
+				const TEXT: wide::*[u8] = "abc";
 			"#});
 		case.diagnostics().assert_none();
 		let [address, length] = case.value("TEXT") else {
@@ -3778,8 +3787,8 @@ mod tests {
 	fn a_constant_naming_another_shares_its_allocation() {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
-				const ORIGINAL: heap::&[u8] = "shared";
-				const COPY: heap::&[u8] = ORIGINAL;
+				const ORIGINAL: heap::*[u8] = "shared";
+				const COPY: heap::*[u8] = ORIGINAL;
 			"#});
 		case.diagnostics().assert_none();
 		assert_eq!(case.value("COPY"), case.value("ORIGINAL"));
@@ -3789,7 +3798,7 @@ mod tests {
 	fn an_aggregate_holds_an_address_among_its_values() {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
-				struct Text(len: u8, bytes: heap::&[u8]);
+				struct Text(len: u8, bytes: heap::*[u8]);
 				const GREETING: Text = Text(5, "hello");
 			"#});
 		case.diagnostics().assert_none();
@@ -3807,8 +3816,8 @@ mod tests {
 	fn a_pointer_constant_with_no_constant_initializer_is_reported() {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
-				func make() -> heap::&u8 { loop {} }
-				const P: heap::&u8 = make();
+				func make() -> heap::*u8 { loop {} }
+				const P: heap::*u8 = make();
 			"#});
 		case.diagnostics()
 			.assert_error(DiagnosticCode::NotConstEvaluatable);
@@ -3848,10 +3857,10 @@ mod tests {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
 				struct Mixed(a: u8, b: u32);
-				const WORDS: heap::&[u32] = [1, 2, 0x01020304];
-				const SIGNED: heap::&[i8] = [-1, 2];
-				const FLAGS: heap::&[Bool] = [True, False];
-				const STRUCTS: heap::&[Mixed; 2] = [Mixed(1, 2), Mixed(3, 4)];
+				const WORDS: heap::*[u32] = [1, 2, 0x01020304];
+				const SIGNED: heap::*[i8] = [-1, 2];
+				const FLAGS: heap::*[Bool] = [True, False];
+				const STRUCTS: heap::*[Mixed; 2] = [Mixed(1, 2), Mixed(3, 4)];
 			"#});
 		case.diagnostics().assert_none();
 
@@ -3880,8 +3889,8 @@ mod tests {
 	fn a_nested_literal_is_an_allocation_its_outer_one_points_to() {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
-				const NESTED: heap::&[heap::&[u8]] = [[1], [2, 3]];
-				const NAMES: heap::&[heap::&[u8]] = ["ab", "c"];
+				const NESTED: heap::*[heap::*[u8]] = [[1], [2, 3]];
+				const NAMES: heap::*[heap::*[u8]] = ["ab", "c"];
 			"#});
 		case.diagnostics().assert_none();
 		for (name, inner) in
@@ -3922,9 +3931,9 @@ mod tests {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
 				const SIZE: u32 = 2;
-				const SEVENS: heap::&[u16; 3] = [7; 3];
-				const ZEROS: heap::&[u8] = [0; SIZE];
-				const NINES: heap::&[u8; TWO] = [9; _];
+				const SEVENS: heap::*[u16; 3] = [7; 3];
+				const ZEROS: heap::*[u8] = [0; SIZE];
+				const NINES: heap::*[u8; TWO] = [9; _];
 				const TWO: u32 = SIZE;
 			"#});
 		case.diagnostics().assert_none();
@@ -3945,7 +3954,7 @@ mod tests {
 	fn an_address_in_64_bit_static_data_is_8_bytes_wide() {
 		let case = TestCase::new(indoc! {r#"
 				memory wide: u64;
-				const NAMES: wide::&[wide::&[u8]] = ["a"];
+				const NAMES: wide::*[wide::*[u8]] = ["a"];
 			"#});
 		case.diagnostics().assert_none();
 		let (names, len) = slice(&case, "NAMES");
@@ -3962,7 +3971,7 @@ mod tests {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
 				func one() -> u8 { 1 }
-				const BAD: heap::&[u8] = [1, one()];
+				const BAD: heap::*[u8] = [1, one()];
 			"#});
 		case.diagnostics()
 			.assert_error(DiagnosticCode::NotConstEvaluatable);
@@ -3972,7 +3981,7 @@ mod tests {
 	fn a_repeat_of_a_zero_sized_value_takes_no_bytes() {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
-				const UNITS: heap::&[()] = [(); 3];
+				const UNITS: heap::*[()] = [(); 3];
 			"#});
 		case.diagnostics().assert_none();
 		let (units, len) = slice(&case, "UNITS");
@@ -3984,7 +3993,7 @@ mod tests {
 	fn static_data_of_more_than_4_gib_is_reported() {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
-				const BIG: heap::&[u64] = [0; 1000000000];
+				const BIG: heap::*[u64] = [0; 1000000000];
 			"#});
 		case.diagnostics()
 			.assert_error(DiagnosticCode::ConstEvaluationFailed);
@@ -4212,9 +4221,9 @@ mod tests {
 				const N: int = 2 * 2;
 				const NEGATIVE: int = -4;
 				const HUGE: int = 1 << 40;
-				const S: heap::&[u8; N] = "abcd";
-				const T: heap::&[u8; NEGATIVE] = "abcd";
-				func g(p: heap::&[u8; HUGE]) {}
+				const S: heap::*[u8; N] = "abcd";
+				const T: heap::*[u8; NEGATIVE] = "abcd";
+				func g(p: heap::*[u8; HUGE]) {}
 			"#});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::ConstantOutOfRange,
@@ -4243,7 +4252,7 @@ mod tests {
 				const A: u8 = One::N;
 				const B: u64 = <Wrap<u32> as Count>::N;
 				const C: i8 = Wrap::<T = u8>::K;
-				const D: heap::&[u8; <Wrap<u16> as Count>::N] = "abcd";
+				const D: heap::*[u8; <Wrap<u16> as Count>::N] = "abcd";
 				memory heap: u32;
 			"#});
 		case.diagnostics().assert_none();
@@ -4326,7 +4335,7 @@ mod tests {
 				func wide<T: Sized>() -> u64 where (const Wrap::<T = T>::SIZED: u32) {
 					Wrap::<T = T>::SIZED
 				}
-				func length<T: Sized>(p: heap::&[u8; Wrap::<T = T>::SIZED])
+				func length<T: Sized>(p: heap::*[u8; Wrap::<T = T>::SIZED])
 					where (const <Wrap<T>>::SIZED: u32) {}
 				func narrower<T: Sized>() -> u64 where (const <Wrap<T>>::SIZED: u16) {
 					wide::<T = T>()
@@ -4408,7 +4417,7 @@ mod tests {
 				func qualified<C: Count>() -> u8 where (const <C as Count>::N: u8) {
 					<C as Count>::N
 				}
-				func length<C: Count>(p: heap::&[u8; C::N])
+				func length<C: Count>(p: heap::*[u8; C::N])
 					where (const <C as Count>::N: u32) {}
 				func bound<C: Count::{ const N: u8 }>() -> u8 { <C as Count>::N }
 				struct Big();
@@ -4573,7 +4582,7 @@ mod tests {
 				{
 					N
 				}
-				func array_len_from_range<const N: int>(_p: heap::&[u8; N])
+				func array_len_from_range<const N: int>(_p: heap::*[u8; N])
 					where (const N >= 0, const N <= 64)
 				{}
 				func need_u32<const N: int>() -> u32 where (const N: u32) { N }

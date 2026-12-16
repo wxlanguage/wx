@@ -15,6 +15,8 @@ pub enum Utf8Len(value: u32) {
 /// encoding a `Char`, so they are always valid UTF-8.
 pub struct Utf8Char(bytes: u32, len: Utf8Len);
 
+impl Utf8Char: Copy;
+
 impl Utf8Char {
     /// How many bytes the sequence takes, from one to four.
     #[inline]
@@ -34,9 +36,9 @@ impl Utf8Char {
     /// bytes were written. Traps if `dst` is shorter than `self.len()`,
     /// without writing partial bytes.
     #[inline]
-    pub func write_to<M: Memory>(self: Self, dst: M::*[u8]) -> M::Size {
+    pub func write_to<M: Memory>(self: Self, &mut dst: M::*[u8]) -> M::Size {
         local b = self.bytes;
-        local addr = ptr::address(dst);
+        local addr = ptr::address(&dst);
         // SAFETY: WebAssembly is little-endian and allows unaligned stores;
         // `self.bytes` holds the UTF-8 sequence in its low `len` bytes, and
         // each arm checks `dst.len()` before writing into `dst`'s range.
@@ -117,7 +119,7 @@ pub func is_continuation(b: u8) -> Bool {
 
 /// How many bytes from the start of `bytes` are well-formed UTF-8: the
 /// offset of the first sequence that is not, or the length when all are.
-pub func valid_up_to<M: Memory>(bytes: M::&[u8]) -> M::Size {
+pub func valid_up_to<M: Memory>(&bytes: M::*[u8]) -> M::Size {
     local len = bytes.len();
     loop (at: M::Size = 0) {
         if (at == len) { break at };
@@ -139,22 +141,22 @@ pub func valid_up_to<M: Memory>(bytes: M::&[u8]) -> M::Size {
 ///
 /// `bytes` must be valid UTF-8 and `at` the start of a character;
 /// otherwise the result may be no Unicode scalar value.
-pub func decode<M: Memory>(bytes: M::&[u8], at: M::Size) -> (Char, M::Size) {
+pub func decode<M: Memory>(&bytes: M::*[u8], at: M::Size) -> (Char, M::Size) {
     // SAFETY: valid UTF-8 encodes only scalar values, so each
     // `from_u32_unchecked` below gets one.
     local b = bytes[at].extend_u32();
     if (b < 0x80) { return (Char::from_u32_unchecked(b), 1) };
-    local one = continuation_bits(bytes, at + 1);
+    local one = continuation_bits(&bytes, at + 1);
     if (b < 0xE0) {
         return (Char::from_u32_unchecked(((b & 0x1F) << 6) | one), 2);
     }
-    local two = (one << 6) | continuation_bits(bytes, at + 2);
+    local two = (one << 6) | continuation_bits(&bytes, at + 2);
     if (b < 0xF0) {
         return (Char::from_u32_unchecked(((b & 0x0F) << 12) | two), 3);
     }
     (
         Char::from_u32_unchecked(
-            ((b & 0x07) << 18) | (two << 6) | continuation_bits(bytes, at + 3),
+            ((b & 0x07) << 18) | (two << 6) | continuation_bits(&bytes, at + 3),
         ),
         4,
     )
@@ -176,6 +178,6 @@ func sequence<M: Memory>(b: u8) -> (u8, u8, M::Size) {
 
 /// The six bits of the continuation byte at `at`.
 #[inline]
-func continuation_bits<M: Memory>(bytes: M::&[u8], at: M::Size) -> u32 {
+func continuation_bits<M: Memory>(&bytes: M::*[u8], at: M::Size) -> u32 {
     bytes[at].extend_u32() & 0x3F
 }

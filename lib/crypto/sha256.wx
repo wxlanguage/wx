@@ -12,7 +12,7 @@ use ptr::RawPtr;
 #[memory_limits{ min_pages = 1, max_pages = 1 }]
 memory scratch: u32;
 
-const K: scratch::&[u32; 64] = [
+const K: scratch::*[u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, //
     0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, //
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, //
@@ -100,7 +100,7 @@ const DATA_ALIGN: u32 = 8;
 #[inline]
 func base() -> u32 {
     intrinsics::transmute::<Into = u32>(
-        RawPtr::<Mem = scratch, T = u8>::from_ptr(scratch::DATA_END)
+        RawPtr::<Mem = scratch, T = u8>::from_ptr(&scratch::DATA_END)
             .align_up(DATA_ALIGN)
             .as_ptr(),
     )
@@ -109,13 +109,13 @@ func base() -> u32 {
 #[inline]
 func at_u8(offset: u32, len: u32) -> scratch::*[u8] {
     local ptr = RawPtr::<Mem = scratch, T = u8>::from_addr(base() + offset);
-    ptr::slice_from_parts_mut(ptr.as_ptr(), len)
+    ptr::slice_from_parts(ptr.as_ptr(), len)
 }
 
 #[inline]
 func at_u32(offset: u32, len: u32) -> scratch::*[u32] {
     local ptr = RawPtr::<Mem = scratch, T = u32>::from_addr(base() + offset);
-    ptr::slice_from_parts_mut(ptr.as_ptr(), len)
+    ptr::slice_from_parts(ptr.as_ptr(), len)
 }
 
 #[inline]
@@ -157,14 +157,17 @@ pub struct Digest(mut words: [u32; 8]);
 impl Digest {
     /// The digest's 32 bytes.
     #[inline]
-    pub func as_bytes<M: Memory>(self: M::&Self) -> M::&[u8] {
-        ptr::bytes_of(self)
+    pub func as_bytes<M: Memory>(&self: M::*Self) -> M::*[u8] {
+        ptr::slice_from_parts(
+            RawPtr::from_ptr(&self).cast::<U = u8>().as_ptr(),
+            <Self as Sized>::SIZE,
+        )
     }
 }
 
 impl Sha256 {
     /// Starts a fresh stream in `self`, which need not be initialized.
-    pub func reset<Buf: Memory>(self: Buf::*Self) {
+    pub func reset<Buf: Memory>(&mut self: Buf::*Self) {
         self.words[0] = 0x6a09e667;
         self.words[1] = 0xbb67ae85;
         self.words[2] = 0x3c6ef372;
@@ -180,7 +183,7 @@ impl Sha256 {
     pub func update<
         Buf: Memory::{ Size: SizeExt },
         M: Memory::{ Size: SizeExt },
-    >(self: Buf::*Self, data: M::&[u8]) {
+    >(&mut self: Buf::*Self, &data: M::*[u8]) {
         local len = data.len();
         self.total += len.as_u64();
         local mut pos: M::Size = 0;
@@ -207,7 +210,7 @@ impl Sha256 {
         // Every full chunk can be hashed in place, without a copy.
         loop {
             if (len - pos < 64) { break };
-            self.compress(ptr::slice_from_parts(data[pos].&, 64));
+            self.compress(data.subslice(pos, 64));
             pos += 64;
         }
 
@@ -225,8 +228,8 @@ impl Sha256 {
 
     /// Finishes the stream and writes its digest to `out`.
     pub func finish<Buf: Memory::{ Size: SizeExt }, Out: Memory>(
-        self: Buf::*Self,
-        out: Out::*Digest,
+        &mut self: Buf::*Self,
+        &mut out: Out::*Digest,
     ) {
         self.pad();
         out.words[0] = self.words[0].swap_bytes();
@@ -243,7 +246,7 @@ impl Sha256 {
     /// when the length does not fit in the first, it is compressed before
     /// it is reused for the second. Apart from `finish`, so that it is
     /// not repeated for every memory a digest is written to.
-    func pad<Buf: Memory::{ Size: SizeExt }>(self: Buf::*Self) {
+    func pad<Buf: Memory::{ Size: SizeExt }>(&mut self: Buf::*Self) {
         local n = self.buffered;
         self.chunk[Buf::Size::from_u32(n)] = 0x80;
         if (n >= 56) {
@@ -271,7 +274,7 @@ impl Sha256 {
     /// Zeroes `chunk` from `start` up to the length's 8 bytes.
     #[inline]
     func zero_chunk<Buf: Memory::{ Size: SizeExt }>(
-        self: Buf::*Self,
+        &mut self: Buf::*Self,
         start: u32,
     ) {
         loop (at = start) {
@@ -282,14 +285,15 @@ impl Sha256 {
     }
 
     #[inline]
-    func compress_chunk<Buf: Memory::{ Size: SizeExt }>(self: Buf::*Self) {
-        self.compress(self.chunk.&.as_slice());
+    func compress_chunk<Buf: Memory::{ Size: SizeExt }>(&mut self: Buf::*Self) {
+        local chunk = self.chunk.&.as_slice();
+        self.compress(&chunk);
     }
 
     #[inline]
     func compress<Buf: Memory::{ Size: SizeExt }, M: Memory::{ Size: SizeExt }>(
-        self: Buf::*Self,
-        chunk: M::&[u8],
+        &mut self: Buf::*Self,
+        &chunk: M::*[u8],
     ) {
         local w = at_u32(W_OFFSET, 64);
         loop (i: u32 = 0) {
@@ -348,17 +352,17 @@ impl Sha256 {
 // ── public primitives ─────────────────────────────────────────────────────────
 /// SHA-256 of `data`, written to `out`.
 pub func sha256<M: Memory::{ Size: SizeExt }, Out: Memory>(
-    data: M::&[u8],
-    out: Out::*Digest,
+    &data: M::*[u8],
+    &mut out: Out::*Digest,
 ) {
     local hasher = scratch_hasher();
     hasher.reset();
-    hasher.update(data);
-    hasher.finish(out);
+    hasher.update(&data);
+    hasher.finish(&mut out);
 }
 
 #[inline]
-func fill(bytes: scratch::*[u8], value: u8) {
+func fill(&mut bytes: scratch::*[u8], value: u8) {
     loop (i: u32 = 0) {
         if (i == bytes.len()) { break };
         bytes[i] = value;
@@ -368,8 +372,8 @@ func fill(bytes: scratch::*[u8], value: u8) {
 
 #[inline]
 func copy<M: Memory::{ Size: SizeExt }, Out: Memory::{ Size: SizeExt }>(
-    src: M::&[u8],
-    dst: Out::*[u8],
+    &src: M::*[u8],
+    &mut dst: Out::*[u8],
 ) {
     loop (i: u64 = 0) {
         if (i == src.len().as_u64()) { break };
@@ -384,15 +388,15 @@ pub func hmac_sha256<
     Key: Memory::{ Size: SizeExt },
     Msg: Memory::{ Size: SizeExt },
     Out: Memory,
->(key: Key::&[u8], message: Msg::&[u8], out: Out::*Digest) {
-    hmac_parts(key, message, []: scratch::&[u8], out)
+>(&key: Key::*[u8], &message: Msg::*[u8], &mut out: Out::*Digest) {
+    hmac_parts(&key, &message, &[]: scratch::*[u8], &mut out)
 }
 
 /// HMAC-SHA-256 over the concatenation of `first` and `second`.
 ///
 /// The parts are absorbed in order, so no copy of a large message is needed.
 /// To omit a part, name the empty slice's memory:
-/// `[]: heap::&[u8]`.
+/// `[]: heap::*[u8]`.
 ///
 /// This is the form PBKDF2 uses for `salt || INT(i)`, and a caller can use it
 /// to authenticate a header and a body that live in different buffers.
@@ -402,24 +406,24 @@ pub func hmac_parts<
     Second: Memory::{ Size: SizeExt },
     Out: Memory,
 >(
-    key: Key::&[u8],
-    first: First::&[u8],
-    second: Second::&[u8],
-    out: Out::*Digest,
+    &key: Key::*[u8],
+    &first: First::*[u8],
+    &second: Second::*[u8],
+    &mut out: Out::*Digest,
 ) {
     local chunk = at_u8(KEY_OFFSET, 64);
-    fill(chunk, 0);
+    fill(&mut chunk, 0);
 
     // A key longer than the chunk size is replaced by its digest.
     if (key.len() > 64) {
         local long = digest_at(DIGEST_OFFSET);
         local hasher = scratch_hasher();
         hasher.reset();
-        hasher.update(key);
-        hasher.finish(long);
-        copy(long.as_bytes(), chunk);
+        hasher.update(&key);
+        hasher.finish(&mut long);
+        copy(&long.as_bytes(), &mut chunk);
     } else {
-        copy(key, chunk);
+        copy(&key, &mut chunk);
     }
 
     loop (i: u32 = 0) {
@@ -430,10 +434,10 @@ pub func hmac_parts<
     local inner = digest_at(DIGEST_OFFSET);
     local hasher = scratch_hasher();
     hasher.reset();
-    hasher.update(ptr::slice_from_parts(chunk[0].&, 64));
-    hasher.update(first);
-    hasher.update(second);
-    hasher.finish(inner);
+    hasher.update(&chunk);
+    hasher.update(&first);
+    hasher.update(&second);
+    hasher.finish(&mut inner);
 
     // key ^ 0x36 ^ (0x36 ^ 0x5c) == key ^ 0x5c
     loop (i: u32 = 0) {
@@ -442,9 +446,9 @@ pub func hmac_parts<
         continue i + 1;
     }
     hasher.reset();
-    hasher.update(ptr::slice_from_parts(chunk[0].&, 64));
+    hasher.update(&chunk);
     hasher.update(inner.as_bytes());
-    hasher.finish(out);
+    hasher.finish(&mut out);
 }
 
 /// PBKDF2-HMAC-SHA-256; writes `out.len()` bytes (typically 32 for one chunk).
@@ -452,7 +456,12 @@ pub func pbkdf2_sha256<
     Pass: Memory::{ Size: SizeExt },
     Salt: Memory::{ Size: SizeExt },
     Out: Memory::{ Size: SizeExt },
->(password: Pass::&[u8], salt: Salt::&[u8], iterations: u32, out: Out::*[u8]) {
+>(
+    &password: Pass::*[u8],
+    &salt: Salt::*[u8],
+    iterations: u32,
+    &mut out: Out::*[u8],
+) {
     if (iterations == 0) { trap() };
     local index = at_u8(INDEX_OFFSET, 4);
     local u = digest_at(U_OFFSET);
@@ -463,7 +472,12 @@ pub func pbkdf2_sha256<
         index[1] = (chunk >> 16).wrap_u8();
         index[2] = (chunk >> 8).wrap_u8();
         index[3] = chunk.wrap_u8();
-        hmac_parts(password, salt, ptr::slice_from_parts(index[0].&, 4), u);
+        hmac_parts(
+            &password,
+            &salt,
+            &index,
+            &mut u,
+        );
         loop (k: u32 = 0) {
             if (k == 8) { break };
             t.words[k] = u.words[k];
@@ -473,7 +487,8 @@ pub func pbkdf2_sha256<
         loop (j: u32 = 1) {
             if (j == iterations) { break };
             // In place: HMAC consumes `u` before writing the next one.
-            hmac_parts(password, u.as_bytes(), []: scratch::&[u8], u);
+            local prev = u.as_bytes();
+            hmac_parts(&password, &prev, &[]: scratch::*[u8], &mut u);
             loop (k: u32 = 0) {
                 if (k == 8) { break };
                 t.words[k] = t.words[k] ^ u.words[k];
@@ -499,7 +514,7 @@ pub func pbkdf2_sha256<
 pub func constant_time_eq<
     A: Memory::{ Size: SizeExt },
     B: Memory::{ Size: SizeExt },
->(a: A::&[u8], b: B::&[u8]) -> Bool {
+>(&a: A::*[u8], &b: B::*[u8]) -> Bool {
     if (a.len().as_u64() != b.len().as_u64()) {
         // Lengths are public; only contents need the constant-time loop.
         return False;

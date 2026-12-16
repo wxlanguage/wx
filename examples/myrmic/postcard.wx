@@ -21,37 +21,44 @@ use super::host::{Option, Result, Status};
 pub struct Encoder(buffer: M::*[u8], pos: u32, status: Status);
 
 impl Encoder {
-    pub func new(buffer: M::*[u8]) -> Self {
-        Self{ buffer, pos = 0, status = Status::SUCCESS }
+    pub func new(&mut buffer: M::*[u8]) -> Self {
+        Self{
+            buffer = buffer.subslice(0, buffer.len()),
+            pos = 0,
+            status = Status::SUCCESS,
+        }
     }
 
-    pub func status(self: Self) -> Status {
+    pub func status(&self: Self) -> Status {
         self.status
     }
 
-    pub func len(self: Self) -> u32 {
+    pub func len(&self: Self) -> u32 {
         self.pos
     }
 
-    pub func remaining(self: Self) -> u32 {
+    pub func remaining(&self: Self) -> u32 {
         self.buffer.len() - self.pos
     }
 
     /// Returns the encoded prefix if every preceding write succeeded.
-    pub func finish(self: Self) -> Result<M::&[u8]> {
-        if (self.status.is_err()) { return Result::err(self.status, "") };
-        Result::ok(self.buffer.subslice(0, self.pos))
+    pub func finish(self: Self) -> Result<M::*[u8]> {
+        local Self{ buffer, pos, status } = self;
+        if (status.is_err()) { return Result::err(status, "") };
+        Result::ok(buffer.subslice(0, pos))
     }
 
     func fail(self: Self, status: Status) -> Self {
-        Self{ buffer = self.buffer, pos = self.pos, status }
+        local Self{ buffer, pos, status = _ } = self;
+        Self{ buffer, pos, status }
     }
 
     pub func write_u8(self: Self, value: u8) -> Self {
         if (self.status.is_err()) { return self };
         if (self.remaining() < 1) { return self.fail(Status::ENOMEM) };
-        self.buffer[self.pos] = value;
-        Self{ buffer = self.buffer, pos = self.pos + 1, status = Status::SUCCESS }
+        local Self{ buffer, pos, status = _ } = self;
+        buffer[pos] = value;
+        Self{ buffer, pos = pos + 1, status = Status::SUCCESS }
     }
 
     pub func write_i8(self: Self, value: i8) -> Self {
@@ -122,45 +129,44 @@ impl Encoder {
     }
 
     /// Writes raw bytes without any length prefix (used for fixed `[u8; N]`).
-    pub func write_raw_bytes(self: Self, bytes: M::&[u8]) -> Self {
+    pub func write_raw_bytes(self: Self, &bytes: M::*[u8]) -> Self {
         if (self.status.is_err()) { return self };
         if (bytes.len() > self.remaining()) {
             return self.fail(Status::ENOMEM);
         }
+        local Self{ buffer, pos, status = _ } = self;
         if (bytes.len() > 0) {
-            local dst = self.buffer.subslice_mut(self.pos, bytes.len());
-            dst.copy_from(bytes);
+            local mut dst = buffer.subslice(pos, bytes.len());
+            dst.copy_from(&bytes);
         }
-        Self{
-            buffer = self.buffer,
-            pos = self.pos + bytes.len(),
-            status = Status::SUCCESS,
-        }
+        Self{ buffer, pos = pos + bytes.len(), status = Status::SUCCESS }
     }
 
     /// Writes a length-prefixed byte slice (`Vec<u8>` / `&[u8]`).
-    pub func write_bytes(self: Self, bytes: M::&[u8]) -> Self {
-        self.write_u32(bytes.len()).write_raw_bytes(bytes)
+    pub func write_bytes(self: Self, &bytes: M::*[u8]) -> Self {
+        self.write_u32(bytes.len()).write_raw_bytes(&bytes)
     }
 
     /// Writes a length-prefixed UTF-8 string (`String` / `&str`).
-    pub func write_str(self: Self, text: M::&[u8]) -> Self {
-        self.write_bytes(text)
+    pub func write_str(self: Self, &text: M::*[u8]) -> Self {
+        self.write_bytes(&text)
     }
 
     /// Writes `Option<String>` / `Option<&str>`.
-    pub func write_opt_str(self: Self, text: Option<M::&[u8]>) -> Self {
+    pub func write_opt_str(self: Self, text: Option<M::*[u8]>) -> Self {
         if (text.is_some()) {
-            self.write_some_tag().write_str(text.unwrap())
+            local v = text.unwrap();
+            self.write_some_tag().write_str(&v)
         } else {
             self.write_none()
         }
     }
 
     /// Writes `Option<Vec<u8>>`.
-    pub func write_opt_bytes(self: Self, bytes: Option<M::&[u8]>) -> Self {
+    pub func write_opt_bytes(self: Self, bytes: Option<M::*[u8]>) -> Self {
         if (bytes.is_some()) {
-            self.write_some_tag().write_bytes(bytes.unwrap())
+            local v = bytes.unwrap();
+            self.write_some_tag().write_bytes(&v)
         } else {
             self.write_none()
         }
@@ -199,11 +205,12 @@ impl Encoder {
     func write_u32_le_fixed(self: Self, value: u32) -> Self {
         if (self.status.is_err()) { return self };
         if (self.remaining() < 4) { return self.fail(Status::ENOMEM) };
-        self.buffer[self.pos] = value.wrap_u8();
-        self.buffer[self.pos + 1] = (value >> 8).wrap_u8();
-        self.buffer[self.pos + 2] = (value >> 16).wrap_u8();
-        self.buffer[self.pos + 3] = (value >> 24).wrap_u8();
-        Self{ buffer = self.buffer, pos = self.pos + 4, status = Status::SUCCESS }
+        local Self{ buffer, pos, status = _ } = self;
+        buffer[pos] = value.wrap_u8();
+        buffer[pos + 1] = (value >> 8).wrap_u8();
+        buffer[pos + 2] = (value >> 16).wrap_u8();
+        buffer[pos + 3] = (value >> 24).wrap_u8();
+        Self{ buffer, pos = pos + 4, status = Status::SUCCESS }
     }
 
     func write_u64_le_fixed(self: Self, value: u64) -> Self {
@@ -221,34 +228,39 @@ pub struct Decoded<T: StackValue>(
 );
 
 impl<T: StackValue> Decoded<T> {
-    pub func is_ok(self: Self) -> Bool {
+    pub func is_ok(&self: Self) -> Bool {
         self.status.is_ok()
     }
 
-    pub func is_err(self: Self) -> Bool {
+    pub func is_err(&self: Self) -> Bool {
         self.status.is_err()
     }
 }
 
 /// Allocation-free Postcard decoder borrowing `bytes`.
 /// Returned byte slices borrow directly from `bytes` without copying.
-pub struct Decoder(bytes: M::&[u8], pos: u32);
+pub struct Decoder(bytes: M::*[u8], pos: u32);
 
 impl Decoder {
-    pub func new(bytes: M::&[u8]) -> Self {
-        Self{ bytes, pos = 0 }
+    pub func new(&bytes: M::*[u8]) -> Self {
+        Self{ bytes = bytes.subslice(0, bytes.len()), pos = 0 }
     }
 
-    pub func position(self: Self) -> u32 {
+    pub func position(&self: Self) -> u32 {
         self.pos
     }
 
-    pub func remaining(self: Self) -> u32 {
+    pub func remaining(&self: Self) -> u32 {
         self.bytes.len() - self.pos
     }
 
-    pub func is_eof(self: Self) -> Bool {
+    pub func is_eof(&self: Self) -> Bool {
         self.pos == self.bytes.len()
+    }
+
+    pub func rewind(self: Self, pos: u32) -> Self {
+        local Self{ bytes, pos = _ } = self;
+        Self{ bytes, pos }
     }
 
     pub func read_u8(self: Self) -> Decoded<u8> {
@@ -259,42 +271,45 @@ impl Decoder {
                 value = 0,
             };
         }
+        local Self{ bytes, pos } = self;
+        local value = bytes[pos];
         Decoded{
             status = Status::SUCCESS,
-            next = Self{ bytes = self.bytes, pos = self.pos + 1 },
-            value = self.bytes[self.pos],
+            next = Self{ bytes, pos = pos + 1 },
+            value,
         }
     }
 
     pub func read_i8(self: Self) -> Decoded<i8> {
-        local r = self.read_u8();
+        local Decoded{ status, next, value } = self.read_u8();
         Decoded{
-            status = r.status,
-            next = r.next,
-            value = intrinsics::transmute::<Into = i8>(r.value),
+            status,
+            next,
+            value = intrinsics::transmute::<Into = i8>(value),
         }
     }
 
     pub func read_bool(self: Self) -> Decoded<Bool> {
-        local r = self.read_u8();
-        if (r.is_err()) {
-            return Decoded{ status = r.status, next = self, value = False };
-        }
-        if (r.value == 0) {
+        local start = self.pos;
+        local Decoded{ status, next, value } = self.read_u8();
+        if (status.is_err()) {
             return Decoded{
-                status = Status::SUCCESS,
-                next = r.next,
+                status,
+                next = next.rewind(start),
                 value = False,
             };
         }
-        if (r.value == 1) {
-            return Decoded{
-                status = Status::SUCCESS,
-                next = r.next,
-                value = True,
-            };
+        if (value == 0) {
+            return Decoded{ status = Status::SUCCESS, next, value = False };
         }
-        Decoded{ status = Status::ERR_SERIALISATION, next = self, value = False }
+        if (value == 1) {
+            return Decoded{ status = Status::SUCCESS, next, value = True };
+        }
+        Decoded{
+            status = Status::ERR_SERIALISATION,
+            next = next.rewind(start),
+            value = False,
+        }
     }
 
     /// Reads an `Option<T>` tag (`False` = None, `True` = Some).
@@ -307,35 +322,29 @@ impl Decoder {
     }
 
     pub func read_u16(self: Self) -> Decoded<u16> {
-        local r = self.read_varint_u64(3);
-        if (r.is_err() || r.value > 0xFFFF) {
+        local start = self.pos;
+        local Decoded{ status, next, value } = self.read_varint_u64(3);
+        if (status.is_err() || value > 0xFFFF) {
             return Decoded{
                 status = Status::ERR_SERIALISATION,
-                next = self,
+                next = next.rewind(start),
                 value = 0,
             };
         }
-        Decoded{
-            status = Status::SUCCESS,
-            next = r.next,
-            value = r.value.wrap_u16(),
-        }
+        Decoded{ status = Status::SUCCESS, next, value = value.wrap_u16() }
     }
 
     pub func read_u32(self: Self) -> Decoded<u32> {
-        local r = self.read_varint_u64(5);
-        if (r.is_err() || r.value > 0xFFFF_FFFF) {
+        local start = self.pos;
+        local Decoded{ status, next, value } = self.read_varint_u64(5);
+        if (status.is_err() || value > 0xFFFF_FFFF) {
             return Decoded{
                 status = Status::ERR_SERIALISATION,
-                next = self,
+                next = next.rewind(start),
                 value = 0,
             };
         }
-        Decoded{
-            status = Status::SUCCESS,
-            next = r.next,
-            value = r.value.wrap_u32(),
-        }
+        Decoded{ status = Status::SUCCESS, next, value = value.wrap_u32() }
     }
 
     pub func read_u64(self: Self) -> Decoded<u64> {
@@ -343,57 +352,59 @@ impl Decoder {
     }
 
     pub func read_i32(self: Self) -> Decoded<i32> {
-        local r = self.read_u32();
-        if (r.is_err()) {
-            return Decoded{ status = r.status, next = self, value = 0 };
+        local start = self.pos;
+        local Decoded{ status, next, value as u } = self.read_u32();
+        if (status.is_err()) {
+            return Decoded{ status, next = next.rewind(start), value = 0 };
         }
-        local u = r.value;
         local signed =
             intrinsics::transmute::<Into = i32>((u >> 1) ^ (0 - (u & 1)));
-        Decoded{ status = Status::SUCCESS, next = r.next, value = signed }
+        Decoded{ status = Status::SUCCESS, next, value = signed }
     }
 
     pub func read_i64(self: Self) -> Decoded<i64> {
-        local r = self.read_u64();
-        if (r.is_err()) {
-            return Decoded{ status = r.status, next = self, value = 0 };
+        local start = self.pos;
+        local Decoded{ status, next, value as u } = self.read_u64();
+        if (status.is_err()) {
+            return Decoded{ status, next = next.rewind(start), value = 0 };
         }
-        local u = r.value;
         local signed =
             intrinsics::transmute::<Into = i64>((u >> 1) ^ (0 - (u & 1)));
-        Decoded{ status = Status::SUCCESS, next = r.next, value = signed }
+        Decoded{ status = Status::SUCCESS, next, value = signed }
     }
 
     pub func read_f32(self: Self) -> Decoded<f32> {
-        local r = self.read_u32_le_fixed();
-        if (r.is_err()) {
-            return Decoded{ status = r.status, next = self, value = 0.0 };
+        local start = self.pos;
+        local Decoded{ status, next, value } = self.read_u32_le_fixed();
+        if (status.is_err()) {
+            return Decoded{ status, next = next.rewind(start), value = 0.0 };
         }
         Decoded{
             status = Status::SUCCESS,
-            next = r.next,
+            next,
             value = core::intrinsics::f32_reinterpret_i32(
-                intrinsics::transmute::<Into = i32>(r.value),
+                intrinsics::transmute::<Into = i32>(value),
             ),
         }
     }
 
     pub func read_f64(self: Self) -> Decoded<f64> {
-        local r = self.read_u64_le_fixed();
-        if (r.is_err()) {
-            return Decoded{ status = r.status, next = self, value = 0.0 };
+        local start = self.pos;
+        local Decoded{ status, next, value } = self.read_u64_le_fixed();
+        if (status.is_err()) {
+            return Decoded{ status, next = next.rewind(start), value = 0.0 };
         }
         Decoded{
             status = Status::SUCCESS,
-            next = r.next,
+            next,
             value = core::intrinsics::f64_reinterpret_i64(
-                intrinsics::transmute::<Into = i64>(r.value),
+                intrinsics::transmute::<Into = i64>(value),
             ),
         }
     }
 
     /// Borrows `length` raw bytes from the input slice without copying.
-    pub func read_raw_bytes(self: Self, length: u32) -> Decoded<M::&[u8]> {
+    pub func read_raw_bytes(self: Self, length: u32) -> Decoded<M::*[u8]> {
         if (length > self.remaining()) {
             return Decoded{
                 status = Status::ERR_SERIALISATION,
@@ -401,86 +412,108 @@ impl Decoder {
                 value = "",
             };
         }
+        local Self{ bytes, pos } = self;
+        local value = bytes.subslice(pos, length);
         Decoded{
             status = Status::SUCCESS,
-            next = Self{ bytes = self.bytes, pos = self.pos + length },
-            value = self.bytes.subslice(self.pos, length),
+            next = Self{ bytes, pos = pos + length },
+            value,
         }
     }
 
     /// Reads a length-prefixed byte slice (`Vec<u8>` / `&[u8]`).
-    pub func read_bytes(self: Self) -> Decoded<M::&[u8]> {
-        local len_res = self.read_u32();
-        if (len_res.is_err()) {
-            return Decoded{ status = len_res.status, next = self, value = "" };
+    pub func read_bytes(self: Self) -> Decoded<M::*[u8]> {
+        local start = self.pos;
+        local Decoded{
+            status as len_status,
+            next as after_len,
+            value as length,
+        } = self.read_u32();
+        if (len_status.is_err()) {
+            return Decoded{
+                status = len_status,
+                next = after_len.rewind(start),
+                value = "",
+            };
         }
-        local data_res = len_res.next.read_raw_bytes(len_res.value);
-        if (data_res.is_err()) {
-            return Decoded{ status = data_res.status, next = self, value = "" };
+        local Decoded{ status as data_status, next as after_data, value } =
+            after_len.read_raw_bytes(length);
+        if (data_status.is_err()) {
+            return Decoded{
+                status = data_status,
+                next = after_data.rewind(start),
+                value = "",
+            };
         }
-        data_res
+        Decoded{ status = data_status, next = after_data, value }
     }
 
     /// Reads a length-prefixed UTF-8 string (`String` / `&str`).
-    pub func read_str(self: Self) -> Decoded<M::&[u8]> {
+    pub func read_str(self: Self) -> Decoded<M::*[u8]> {
         self.read_bytes()
     }
 
     /// Reads `Option<Vec<u8>>` / `Option<String>`.
-    pub func read_opt_bytes(self: Self) -> Decoded<Option<M::&[u8]>> {
-        local tag = self.read_option_tag();
-        if (tag.is_err()) {
+    pub func read_opt_bytes(self: Self) -> Decoded<Option<M::*[u8]>> {
+        local start = self.pos;
+        local Decoded{
+            status as tag_status,
+            next as after_tag,
+            value as has_value,
+        } = self.read_option_tag();
+        if (tag_status.is_err()) {
             return Decoded{
-                status = tag.status,
-                next = self,
+                status = tag_status,
+                next = after_tag.rewind(start),
                 value = Option::none(""),
             };
         }
-        if (!tag.value) {
+        if (!has_value) {
             return Decoded{
                 status = Status::SUCCESS,
-                next = tag.next,
+                next = after_tag,
                 value = Option::none(""),
             };
         }
-        local bytes = tag.next.read_bytes();
-        if (bytes.is_err()) {
+        local Decoded{ status as bytes_status, next as after_bytes, value } =
+            after_tag.read_bytes();
+        if (bytes_status.is_err()) {
             return Decoded{
-                status = bytes.status,
-                next = self,
+                status = bytes_status,
+                next = after_bytes.rewind(start),
                 value = Option::none(""),
             };
         }
         Decoded{
             status = Status::SUCCESS,
-            next = bytes.next,
-            value = Option::some(bytes.value),
+            next = after_bytes,
+            value = Option::some(value),
         }
     }
 
     func read_varint_u64(self: Self, max_bytes: u32) -> Decoded<u64> {
+        local start = self.pos;
         loop (dec = self, acc: u64 = 0, shift: u64 = 0, count: u32 = 0) {
             if (count >= max_bytes) {
                 break Decoded{
                     status = Status::ERR_SERIALISATION,
-                    next = self,
+                    next = dec.rewind(start),
                     value = 0,
                 };
             }
-            local b = dec.read_u8();
-            if (b.is_err()) {
+            local Decoded{ status, next, value as byte } = dec.read_u8();
+            if (status.is_err()) {
                 break Decoded{
                     status = Status::ERR_SERIALISATION,
-                    next = self,
+                    next = next.rewind(start),
                     value = 0,
                 };
             }
-            local byte = b.value;
             // On the 10th byte of a u64 varint (shift == 63), only bit 0 is valid.
             if (shift == 63 && byte > 1) {
                 break Decoded{
                     status = Status::ERR_SERIALISATION,
-                    next = self,
+                    next = next.rewind(start),
                     value = 0,
                 };
             }
@@ -489,11 +522,11 @@ impl Decoder {
             if ((byte & 0x80) == 0) {
                 break Decoded{
                     status = Status::SUCCESS,
-                    next = b.next,
+                    next,
                     value = next_acc,
                 };
             }
-            continue (b.next, next_acc, shift + 7, count + 1);
+            continue (next, next_acc, shift + 7, count + 1);
         }
     }
 
@@ -505,30 +538,48 @@ impl Decoder {
                 value = 0,
             };
         }
-        local b0 = self.bytes[self.pos].extend_u32();
-        local b1 = self.bytes[self.pos + 1].extend_u32();
-        local b2 = self.bytes[self.pos + 2].extend_u32();
-        local b3 = self.bytes[self.pos + 3].extend_u32();
+        local Self{ bytes, pos } = self;
+        local b0 = bytes[pos].extend_u32();
+        local b1 = bytes[pos + 1].extend_u32();
+        local b2 = bytes[pos + 2].extend_u32();
+        local b3 = bytes[pos + 3].extend_u32();
         Decoded{
             status = Status::SUCCESS,
-            next = Self{ bytes = self.bytes, pos = self.pos + 4 },
+            next = Self{ bytes, pos = pos + 4 },
             value = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24),
         }
     }
 
     func read_u64_le_fixed(self: Self) -> Decoded<u64> {
-        local lo = self.read_u32_le_fixed();
-        if (lo.is_err()) {
-            return Decoded{ status = lo.status, next = self, value = 0 };
+        local start = self.pos;
+        local Decoded{
+            status as lo_status,
+            next as after_lo,
+            value as lo_val,
+        } = self.read_u32_le_fixed();
+        if (lo_status.is_err()) {
+            return Decoded{
+                status = lo_status,
+                next = after_lo.rewind(start),
+                value = 0,
+            };
         }
-        local hi = lo.next.read_u32_le_fixed();
-        if (hi.is_err()) {
-            return Decoded{ status = hi.status, next = self, value = 0 };
+        local Decoded{
+            status as hi_status,
+            next as after_hi,
+            value as hi_val,
+        } = after_lo.read_u32_le_fixed();
+        if (hi_status.is_err()) {
+            return Decoded{
+                status = hi_status,
+                next = after_hi.rewind(start),
+                value = 0,
+            };
         }
         Decoded{
             status = Status::SUCCESS,
-            next = hi.next,
-            value = lo.value.extend_u64() | (hi.value.extend_u64() << 32),
+            next = after_hi,
+            value = lo_val.extend_u64() | (hi_val.extend_u64() << 32),
         }
     }
 }

@@ -187,6 +187,34 @@ impl IntrinsicDefs {
 		trait_index: TraitIdx,
 	) -> Option<bool> {
 		let this = Some(trait_index);
+		if this == self.copy {
+			return match *ty {
+				Type::U8
+				| Type::I8
+				| Type::U16
+				| Type::I16
+				| Type::U32
+				| Type::I32
+				| Type::U64
+				| Type::I64
+				| Type::F32
+				| Type::F64
+				| Type::V128
+				| Type::Vector { .. }
+				| Type::Funcref
+				| Type::TypedFuncref { .. }
+				| Type::Function { .. }
+				| Type::Memory { .. }
+				| Type::Global { .. }
+				| Type::Enum { .. }
+				| Type::Never
+				| Type::Singleton { .. } => Some(true),
+				Type::Pointer { .. }
+				| Type::Slice { .. }
+				| Type::Array { .. } => Some(false),
+				_ => None,
+			};
+		}
 		let is_array = match *ty {
 			Type::TypedFuncref { .. } => {
 				return (this == self.call).then_some(true);

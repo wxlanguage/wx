@@ -244,6 +244,11 @@ define_diagnostic_codes! {
 		CompilerImplementedTrait => "E2126",
 		ConstantParameterPredicate => "E2127",
 		ConstComparisonUnsatisfied => "E2128",
+		UseAfterMove => "E2129",
+		BorrowConflict => "E2130",
+		BorrowModeMismatch => "E2131",
+		BorrowEscape => "E2132",
+		BorrowedField => "E2133",
 	}
 }
 

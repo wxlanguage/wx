@@ -28,6 +28,7 @@ use crate::tir::decls::{
 	MemberOwner, StructIdx,
 };
 use crate::tir::members::{TraitImplLookup, TraitMemberSelection};
+use crate::tir::ownership::{BindingMode, BorrowMode};
 use crate::tir::resolutions::{Definition, Reference, Site};
 use crate::tir::signatures::Semantics;
 use crate::tir::solver::SolverError;
@@ -146,13 +147,39 @@ pub(super) struct CallTarget {
 	/// Each parameter's type as declared, `self` included, in the frame
 	/// whose chain the call's flat type arguments instantiate.
 	pub(super) param_types: FrameTypeList,
+	pub(super) passing: Passing,
+}
+
+/// How a call gives its arguments to its target.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Passing {
+	/// By the parameters' declared modes: a function called by its name,
+	/// which borrows where a mode says so without a written `&`.
+	Modes,
+	/// As plain values, which its signature takes: a function called as a
+	/// value (through `Call`), or a struct's constructor.
+	Values,
 }
 
 impl CallTarget {
+	/// `function` called by its name.
 	pub(super) fn function(sema: &Semantics, function: FunctionIdx) -> Self {
 		Self {
 			kind: CallTargetKind::Function(function),
 			param_types: sema.functions[usize::from(function)].param_types(),
+			passing: Passing::Modes,
+		}
+	}
+
+	/// `function` called as a value, its item held in a local or computed:
+	/// by its parameters' names and positions, with plain values.
+	pub(super) fn function_value(
+		sema: &Semantics,
+		function: FunctionIdx,
+	) -> Self {
+		Self {
+			passing: Passing::Values,
+			..Self::function(sema, function)
 		}
 	}
 
@@ -173,6 +200,7 @@ impl CallTarget {
 		Self {
 			kind: CallTargetKind::StructConstructor(struct_index),
 			param_types: sema.structs[usize::from(struct_index)].field_types(),
+			passing: Passing::Values,
 		}
 	}
 
@@ -367,11 +395,8 @@ impl BodyBuilder<'_, '_> {
 			let expected = self.context().normalized(expected);
 			let declared =
 				self.sema.types.intern_function(function, &type_args);
-			let unified = self.infer.unify_from_value(
-				&self.sema.types,
-				expected,
-				declared,
-			);
+			let unified =
+				self.infer.unify(&self.sema.types, expected, declared);
 			for arg in &mut type_args {
 				*arg = self.infer.resolve(&mut self.sema.types, *arg);
 			}
@@ -463,7 +488,7 @@ impl BodyBuilder<'_, '_> {
 		{
 			let expected = self.context().normalized(expected);
 			let instantiated_return = self.instantiate(return_type, &type_args);
-			let _ = self.infer.unify_from_value(
+			let _ = self.infer.unify(
 				&self.sema.types,
 				expected,
 				instantiated_return,
@@ -530,6 +555,18 @@ impl BodyBuilder<'_, '_> {
 		);
 		let ty = self.instantiate(return_type, &type_args);
 		let ty = self.sema.types.collapse_error(ty);
+		let receiver = receiver.map(|recv| {
+			if let Some(mode) = self.sema.functions[usize::from(function)]
+				.param_mode(0)
+				.borrow_mode()
+				&& !matches!(self.body.kind(recv), ExprKind::Borrow { .. })
+			{
+				let recv_span = self.body.span(recv);
+				self.wrap_borrow(mode, recv, recv_span)
+			} else {
+				recv
+			}
+		});
 		let kind = self.call_node(function, use_args, receiver, args);
 		self.body.push(kind, ty, span)
 	}
@@ -593,7 +630,7 @@ impl BodyBuilder<'_, '_> {
 		if let [argument] = given
 			&& (argument.param.is_none() || open == 1)
 		{
-			return argument.value;
+			return self.implicit_argument_borrow(target, argument);
 		}
 		let in_order = given.iter().enumerate().all(|(at, argument)| {
 			argument.param == Some(ParamIdx::new((skipped + at) as u32))
@@ -612,7 +649,80 @@ impl BodyBuilder<'_, '_> {
 			let declared = self.declared_after(target, skipped);
 			self.instantiate(declared, type_args)
 		};
-		self.pack(given.iter().map(|argument| argument.value), order, ty, span)
+		let values: SmallVec<[ExprIdx; 4]> = given
+			.iter()
+			.map(|argument| self.implicit_argument_borrow(target, argument))
+			.collect();
+		self.pack(values, order, ty, span)
+	}
+
+	/// The borrow an argument makes without a written `&`, as its
+	/// parameter's mode expects ([`Self::implicit_borrow`]).
+	fn implicit_argument_borrow(
+		&mut self,
+		target: &CallTarget,
+		argument: &GivenArgument,
+	) -> ExprIdx {
+		let value = argument.value;
+		let (CallTargetKind::Function(function), Passing::Modes) =
+			(target.kind, target.passing)
+		else {
+			return value;
+		};
+		let Some(param) = argument.param else {
+			return value;
+		};
+		let mode = self.sema.functions[usize::from(function)]
+			.param_mode(usize::from(param));
+		self.implicit_borrow(mode, value)
+	}
+
+	/// `value` given where `mode` is expected, by a parameter or a binding
+	/// declared with it, borrowed as that mode borrows without a written
+	/// `&`: a name declared `&mut` where `&mut` is expected lends its borrow
+	/// (its declaration is the mark), and a temporary or a literal is
+	/// borrowed where `&` is. A name passes bare only the mode it is
+	/// declared with. Any other value is left as written, for the ownership
+	/// pass to hold to `mode`.
+	pub(super) fn implicit_borrow(
+		&mut self,
+		mode: BindingMode,
+		value: ExprIdx,
+	) -> ExprIdx {
+		match mode {
+			BindingMode::Borrowed(BorrowMode::Shared) => {
+				self.wrap_temporary(value)
+			}
+			BindingMode::Borrowed(BorrowMode::Exclusive) => {
+				match self.body.kind(value) {
+					ExprKind::Local(local)
+						if self.body.local(local).mode == mode =>
+					{
+						let span = self.body.span(value);
+						self.wrap_borrow(BorrowMode::Exclusive, value, span)
+					}
+					_ => value,
+				}
+			}
+			BindingMode::Owned => value,
+		}
+	}
+
+	/// `value` borrowed shared if it is a temporary or a literal (no local
+	/// at its root, and not a borrow already); otherwise `value` itself, which
+	/// the ownership pass holds to an explicit `&`.
+	pub(super) fn wrap_temporary(&mut self, value: ExprIdx) -> ExprIdx {
+		if matches!(
+			self.body.kind(value),
+			ExprKind::Borrow { .. } | ExprKind::AddressOf { .. }
+		) {
+			return value;
+		}
+		if self.body.expr_root_local(value).is_some() {
+			return value;
+		}
+		let span = self.body.span(value);
+		self.wrap_borrow(BorrowMode::Shared, value, span)
 	}
 
 	/// The declared type of `target`'s parameters after the first `skipped`,
@@ -703,9 +813,7 @@ impl BodyBuilder<'_, '_> {
 			return;
 		}
 		let expected = self.instantiate(declared, type_args);
-		let _ = self
-			.infer
-			.unify_from_value(&self.sema.types, expected, actual);
+		let _ = self.infer.unify(&self.sema.types, expected, actual);
 		for arg in type_args.iter_mut() {
 			*arg = self.infer.resolve(&mut self.sema.types, *arg);
 		}
@@ -1208,7 +1316,9 @@ impl BodyBuilder<'_, '_> {
 	/// `type_args`, and its `Result`: the arguments are checked as a call of
 	/// the function checks them, by position or by name, and placed where its
 	/// parameter list puts them. Both types are read from the function, whose
-	/// bounds were proven where the item was named.
+	/// bounds were proven where the item was named. Called as a value, it
+	/// takes plain values and gives its whole `Call::Result`, `&mut`
+	/// parameters' copy-outs included: modes belong to calls by name.
 	fn build_item_arguments(
 		&mut self,
 		function: FunctionIdx,
@@ -1216,8 +1326,8 @@ impl BodyBuilder<'_, '_> {
 		arguments: Arguments<'_>,
 		span: TextSpan,
 	) -> (ExprIdx, TypeIndex) {
-		let target = CallTarget::function(self.sema, function);
-		let mut type_args: Box<[TypeIndex]> =
+		let target = CallTarget::function_value(self.sema, function);
+		let mut type_args: SmallVec<[TypeIndex; 4]> =
 			self.sema.types.list(type_args).into();
 		let mut given = Vec::new();
 		let reported = self.build_arguments(
@@ -1228,9 +1338,16 @@ impl BodyBuilder<'_, '_> {
 			span,
 		);
 		self.expect_arguments(&type_args, &mut given);
-		let return_type =
-			self.sema.functions[usize::from(function)].return_type();
-		let result = self.instantiate(return_type, &type_args);
+		let call_result = self.sema.decls.functions[usize::from(function)]
+			.function_impls
+			.result_assoc_type_index;
+		let call_result = self.sema.alias(call_result).and_then(|alias| {
+			Some(FrameType::new(alias.generic_params, alias.value?))
+		});
+		let result = match call_result {
+			Some(call_result) => self.instantiate(call_result, &type_args),
+			None => TypeIndex::ERROR,
+		};
 		let args = self.arguments_value(
 			&target,
 			&type_args,

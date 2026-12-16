@@ -1,9 +1,11 @@
 # Borrow bindings: borrowing as a binding mode
 
-Status: design discussion, 2026-12-04. Nothing is implemented. Points under
-"Settled" were decided; points under "Open" are proposals or questions to
-come back to. Facts about the compiler were checked against the tree at
-`24919cc`.
+Status: partly implemented, updated 2026-12-16. "Implemented" describes the
+rules the compiler enforces today (`tir/ownership.rs`, lowering in
+`tir/lower.rs`) and the alternatives rejected on the way. "Design" is the
+2026-12-04 design this started from: where the two differ, "Implemented"
+wins, and the difference is marked in place. "Open" lists what is not decided
+or not built.
 
 Related: `notes/places-access-and-ownership.md` (the access rule, `mut`, and
 the three rules exclusive pointers need), `notes/constant-data.md` (literals
@@ -19,7 +21,253 @@ borrows, aliasing XOR mutation, no iterator invalidation), with rules that are
 simpler to reason about and to implement, a compile-time-only borrow concept,
 and a lowering to Wasm that can be read off the source.
 
-## Settled
+## Implemented
+
+Everything here is checked at compile time; nothing about a borrow exists at
+run time.
+
+### Syntax
+
+| Written | Meaning |
+|---|---|
+| `&x`, `&mut x` | borrow the place `x` as a value: a field, a local, `p.*` |
+| `x.&`, `x.&mut` | address borrow: the address of a place in memory, an `M::*T` |
+| `func f(&x: T)`, `func f(&mut x: T)` | a parameter that borrows |
+| `local x`, `local mut x` | an owned binding; `mut` allows assignment |
+| `local &x`, `local &mut x` | a binding declared to hold a borrow (optional) |
+
+The prefix form replaced the postfix `.&` of the design for value borrows;
+postfix stays for address borrows, where the result is a pointer.
+
+### The mode is declared, or comes from the value
+
+A binding's mode is written on it (`&mut x` on a parameter, `local &mut r`),
+or, for a `local`, comes from its value: `local r = &mut a` holds an exclusive
+borrow without saying so. A written mode on a local is like a type
+annotation: the value is where the borrow comes from, and the annotation only
+states what is expected, checked as a parameter's mode is against its
+argument (E2131). A binding whose mode does not match holds nothing, so it is
+reported once.
+
+The declaration decides what may be done **through the name**, whatever the
+binding holds:
+
+| Binding | Assign (`=`, `+=`) | Pass to `&mut` | Pass to `&` |
+|---|---|---|---|
+| `local x` (owned) | no | no | `f(&x)` |
+| `local mut x` | yes | `f(&mut x)` | `f(&x)` |
+| `local &x` | no | no | `f(x)` |
+| `local &mut x`, param `&mut x` | yes | `f(x)` | `f(&x)` |
+| `local r = &mut a` (undeclared) | no | no | `f(&r)` |
+
+- **A name passes bare only the mode it is declared with.** `inc(r)` with
+  `r` declared `&mut` lends its borrow and keeps it (the type checker writes
+  it `&mut r`); `look(r)` to a `&` parameter is a mismatch, written
+  `look(&r)`. So a callee that changes its parameter's mode shows at every
+  call. A written mode at a call must match the parameter exactly:
+  `look(&mut a)` is a mismatch too, with no weakening from `&mut` to `&`.
+- **An undeclared holder is an immutable local** whose value is read
+  (`r + 1`, `look(&r)`) or moved (`local &mut q = r`). Assigning through it or
+  passing it to `&mut` gives E2001 / E2131 with the hint "declare it
+  `&mut r`". An owned local needs `mut` for the same reason.
+- A temporary or a literal given where `&` is expected is borrowed
+  implicitly: `look(1 + 2)`. Method receivers are borrowed by the method's
+  declared mode: `c.add(2)`.
+- A borrowed binding cannot also be `mut` ("write `&mut` in place of
+  `mut`").
+
+Rejected alternatives:
+
+- **`&mut x += 1`**, marking each write instead of the declaration: one more
+  way to say the same thing, a special form only borrow bindings need, and an
+  invitation to write to temporaries (`&mut make() += 1`). One mark at the
+  declaration covers every write in the body; a mark at the call covers what
+  crosses a function boundary.
+- **Weakening `&mut` to `&` implicitly**, as Rust does: `look(r)` would keep
+  compiling when `look` starts to take `&mut`, and the call would silently
+  start to mutate.
+- **Undeclared holders lending** (`inc(r)` with `local r = &mut a`): a binding
+  that looks owned and immutable would mutate.
+
+### One holder per `&mut` borrow
+
+A `&mut` borrow moves when it goes somewhere: bound to another name (a
+`local`, a `match` arm, a loop state) or passed as part of a tuple. Reading
+the holder (`r + 1`) does not move it. One call cannot get two names for one
+place: `swap(r, r)` and `add(r, &r)` give E2130.
+
+A declared `&mut` name given to a binding declared `&mut` is a reborrow, as
+at a call: `local &mut q = r` leaves `r` usable once `q` is done (and E2130
+while `q` is live). Without the annotation, `local q = r` moves the borrow.
+
+### Joins: branches must give the same borrow
+
+A borrow is checked like a second type. Where control flow joins (the arms of
+`if` and `match`, the `break` values of one target, a loop state's entry and
+every `continue`), every path must give the same borrow: the same mode of the
+same static place, compared as paths (same root binding, same fields), or
+all owned. Otherwise E2131 ("`if` branches borrow different places"), with
+each path labelled, like a type mismatch. A path that does not finish
+(`return`, `break`, a trap) does not count.
+
+`if (c) { &mut s.a } else { &mut s.b }` is rejected: one root, two places,
+and a write-back needs one target. A runtime index is never equal to another
+place.
+
+A borrow cannot leave the `block`, loop or `match` arm that declares its
+origin (E2132); a function cannot return a borrow at all.
+
+### Moves and loops
+
+A non-`Copy` value is used once (E2129). A loop body is checked once: every
+iteration starts from the state the loop was entered with, and each path that
+starts the next iteration (a `continue`, the end of the body) must give that
+state back: an outer local initialized on entry and moved on such a path is
+reported at the move, with the loop head labelled. Moving it and assigning it
+again in the same iteration is fine, as is moving it on a path that `break`s.
+This rejects one case flow analysis would accept, a live value overwritten
+before it is moved again (`loop { t = new(); consume(t); }`), which linearity
+rejects anyway.
+
+A `match` moves its subject only if some arm binds a name; patterns that
+bind nothing (`_`, constants) read it.
+
+### Liveness
+
+A loan lasts while a live local holds it (last use, not end of scope), or
+while it is an argument of the call being evaluated. A place lent shared
+cannot be written or lent exclusively; a place lent exclusively cannot be
+used at all (E2130).
+
+### Lowering
+
+| Borrow | Lowering |
+|---|---|
+| `&` of any value | the value |
+| `&mut` argument of a stack place | copy in; the callee returns it as an extra result, written back after the call |
+| `&mut` argument of a memory place | load, call, store |
+| `local &mut r = &mut a` (stack place) | `r` is another name for `a`: every read and write goes to `a` |
+| `x.&` / `x.&mut` of a memory place | its address |
+
+Because a local `&mut` binding is a name for its place, it cannot borrow a
+place in memory, whose address is computed (E2131: pass `&mut p.*` to the call
+directly, or take `.&mut`), and a loop state cannot hold a `&mut` borrow
+(E2132: borrow before the loop).
+
+### Copy-out in the type system (decided 2026-12-16)
+
+Implemented, including function types' `Result`. Not yet: converting an
+item to a typed `funcref` (no `ref.func` conversion exists); when added, it
+takes the item's `Call::Args` and `Call::Result`.
+
+A `&mut` parameter's copy-out is part of the function's real signature, and
+the type system says so instead of hiding it. Borrow modes stay a
+compile-time convenience at calls whose callee is known; a function used as a
+value has its Wasm signature.
+
+**`StackValue::CopyOut`** is what a `&mut` parameter of a type gives back to
+the caller. The compiler answers it; it is never written, and it is one of
+two types:
+
+| Type | `CopyOut` | The place a `&mut` binding of it borrows |
+|---|---|---|
+| a pointer `M::*T` | `()` | the memory it points to (`p.*`) |
+| any other type | `Self` | the caller's value |
+| a type parameter `T` | `T::CopyOut`, known at instantiation | |
+
+For a pointer the binding *is* the reference: writes go through it to
+memory, and nothing of the pointer goes back. For any other type the binding
+is the borrowed value, and the caller takes it back.
+
+**Assignment.** A `&mut` binding of type `T` may be assigned to (`x = v`,
+`x += 1`, `x.a = 3`) only if `T::CopyOut == T` holds in its environment:
+assigning writes the borrowed place only when the binding is that place.
+
+- A value: always. This is what `&mut` is for: `mut x` changes the callee's
+  copy, `&mut x` the caller's variable.
+- A pointer: never; `p = q` would redirect the borrow, not write it.
+- A type parameter: not by default, since it may be either; the bound
+  `T: StackValue::{ CopyOut == T }` says it is a value. Passing `&mut x` on
+  to a call needs no bound: the callee's copy-out is `T::CopyOut` either way.
+
+This one projection decides assignment, the write-back at calls, the lowered
+signature and the function's type, so they cannot disagree. (Before, the body
+was checked on the generic type and lowering decided per instance:
+`set<T>(&mut x: T, v: T) { x = v; }` at a pointer `T` lost the assignment.)
+
+**Function types.** A function with `&mut` parameters has
+`Result == (R, C1, …, Cn)::Flat`: the declared result followed by each `&mut`
+parameter's `CopyOut`, in order, flattened as the Wasm results are. A
+function without `&mut` parameters keeps `Result == R`.
+
+| Function | `Result` |
+|---|---|
+| `func inc(&mut x: u32) -> u32` | `(u32, u32)` |
+| `func push(&mut self: M::*Vec<T>, v: T)` | `()`, as before |
+| `func set<T>(&mut x: T, v: T)` | `T::CopyOut` |
+
+The same holds for `funcref` and table types: they are the real
+`call_indirect` signatures.
+
+**Calls.** Modes belong to declarations. Where a function is called by its
+name (a function item, a method, a trait method through a bound, a generic
+function's own declaration), the call uses its modes: `inc(&mut a)` passes `a` and writes
+the copy-out back. Where it is called as a value (a local holding its item, `F:
+Function::{…}`, a `funcref`, a table), the call is plain: values in, the full
+result out. An item held in a local keeps its parameters' names and
+positions (`f{ b = 2, a = 1 }`), not their modes.
+
+```wx
+func call_mut<F: Function::{ Args == u32, Result == (u32, u32) }>(
+    f: F, v: u32,
+) -> (u32, u32) {
+    f(v)
+}
+
+local (r, next) = call_mut(inc, a);
+a = next;                              // the write-back, written out
+```
+
+`call(inc, a)` with `Result == u32` is a type error, not a lost write. An item
+is called one way: `inc(a)` is a mode mismatch, not a raw call; passing it as
+a value gives the raw form. Traits keep modes, because they describe
+declarations; `Function` describes values.
+
+Rejected: a marker type in the result (`Reborrow<inc>`) that would let calls
+through values write back too. It is modes in function types under another
+name, a type with meaning the runtime does not have; the plain tuple is the
+signature.
+
+### Known gaps
+
+Safe code that is wrongly accepted:
+
+- ~~Function types ignore modes: `inc(&mut x: u32)` satisfies
+  `F: Function::{ Args == u32 }`, and a generic caller passes an owned value;
+  the write is lost.~~ Fixed by "Copy-out in the type system".
+- ~~A generic `&mut x: T` is assigned when the body is checked but not
+  copied out when `T` is a pointer.~~ Fixed: assignment, the write-back and
+  lowering all read `CopyOut`.
+- Overwriting a live non-`Copy` value is silent (linearity). A `&mut` call
+  on a temporary (`make().bump()`) drops its write-back the same way; for a
+  `Copy` value that is fine and intended (`Digits(n).next()`, the first item
+  of a temporary iterator, as in Rust), for a non-`Copy` one it waits for
+  `Drop` with linearity.
+- Core functions return `.&` addresses as `M::*T`, which can be written
+  through (`first()`, `subslice()`, `as_slice()`).
+
+Correct programs that are rejected:
+
+- Disjoint places: `swap(&mut s.a, &mut s.b)` (whole-root origins).
+- Two-phase receivers: `c.add(c.val())`; the receiver is borrowed before the
+  arguments are evaluated (the design below expected this to be accepted).
+- Modes in field patterns: `local Pair{ &mut a, b } = &mut s` does not parse.
+
+Rough edges: a move inside nested loops is reported once per loop; E2001 for
+assignments is reported by the ownership pass, which runs only on bodies
+without type errors; hover shows a written mode only.
+
+## Design (2026-12-04)
 
 ### A borrow is a binding mode, not a type
 
@@ -50,6 +298,10 @@ func push(&mut self: Vec<T>, x: T);          // exclusive borrow
 ```
 
 ### Syntax: postfix in expressions, before the name in declarations
+
+> Superseded: value borrows are written prefix (`&x`, `&mut x`); postfix
+> `.&` / `.&mut` is the address borrow. Locals may declare a mode. See
+> "Implemented".
 
 `&` and `&mut` appear in two positions, with one meaning each.
 
@@ -220,6 +472,7 @@ A borrow's origin is a place: a root binding followed by static steps
 - A runtime index collapses to its container: `arr[i].&` borrows `arr`.
 - Conditional origins are rejected: `if c { a.& } else { b.& }` is not a
   place. There are no origin unions, so no origin subtyping and no variance.
+  (Implemented as the join rule: every path must give the same place.)
 - A fresh value has no origin: binding it owns it.
 - Origins refer to bindings, not names: after `local b = a.&; local a = other;`
   the origin of `b` is still the first `a`.
@@ -316,7 +569,8 @@ Whether a parameter is copied out depends on its declared type only: a
 pointer itself is rejected), any other type is, whole. Internal functions get
 unused results pruned by the optimizer; exports keep the full shape. The
 copy-in happens at the call, after the arguments are evaluated, so
-`v.push(v.len())` is accepted without a two-phase rule.
+`v.push(v.len())` is accepted without a two-phase rule. (Not yet: the checker
+borrows the receiver first, so this is rejected today.)
 
 **Fields and results.** A `&mut` borrow of stack data held in a field or
 returned is stored inline and written back to the place its type names when
@@ -541,14 +795,16 @@ each step below is either invisible to users or enforceable on its own:
 
 - Modes and origins are part of function types, `funcref` types and
   `call_indirect` signatures. With one parameter type (a tuple), origins in a
-  function type refer to tuple elements; that needs syntax.
+  function type refer to tuple elements; that needs syntax. (Superseded for
+  modes: function types carry the copy-outs as results instead; see
+  "Copy-out in the type system". Origins are still open.)
 - Trait conformance compares modes and origins exactly, so a lending and a
   non-lending iterator are different traits.
 - Exports and imports with `&mut` parameters expose the copy-out ABI
   `(…) -> (R, A)`. Proposed: allowed.
 - Whether `&mut x: T` copies out depends on whether `T` is a `Pointer`, so
   the lowered signature differs per instance; imports and exports are never
-  generic.
+  generic. (Decided: `T::CopyOut`, see "Copy-out in the type system".)
 
 ### Exceptions
 
@@ -569,8 +825,11 @@ live across a throwing call, or both.
 - Nested write-backs: a callee with `&mut c` that also returns
   `&mut c.count` produces the parameter's copy-out, then the result's
   write-back into `c.count`. State the order.
-- `&mut` of a temporary (`fill(Vec::new().&mut)`) is legal but its write-back
-  is lost: a lint.
+- `&mut` of a temporary (`fill(&mut Vec::new())`) is legal but its write-back
+  is lost: a lint or an error.
+- A lint for a `&mut` borrow never used to mutate (`local r = &mut a` only
+  read), like `unnecessary_mutability`. It is not always redundant: `r` can be
+  moved to a binding declared `&mut`.
 - Where the analysis runs: a TIR pass over checked bodies, after
   construction, like the other checks. It classifies uses from the checked
   body, not from the resolution table.

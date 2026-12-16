@@ -16,6 +16,7 @@ mod names;
 mod numbers;
 mod obligations;
 mod operators;
+mod ownership;
 mod paths;
 mod resolutions;
 mod satisfaction;
@@ -50,6 +51,7 @@ use self::impls::ImplDispatch;
 pub use self::literals::{
 	StringLiteralError, StringLiteralErrorKind, unescape_string_literal,
 };
+pub use self::ownership::{BindingMode, BorrowGraph, BorrowMode};
 pub use self::paths::ItemReach;
 pub use self::resolutions::{
 	BindingName, Definition, NameResolutions, Reference, Route, Site,

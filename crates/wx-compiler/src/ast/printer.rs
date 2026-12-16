@@ -5,7 +5,7 @@
 //!
 //! Items, statements, expressions and patterns print as S-expressions. What
 //! is written at the type level (types, bounds, constant arguments and
-//! paths) prints as canonical source text, `heap::&[u8]` or `Memory where
+//! paths) prints as canonical source text, `heap::*[u8]` or `Memory where
 //! { Size = u32 }`, an atom of the S-expression around it. Literals print
 //! as written. Spans are left out: the suite asserts them where they matter.
 
@@ -485,12 +485,16 @@ impl<'a> Printer<'a> {
 			}))
 	}
 
-	/// What a parameter or a field is bound to, then its type: `x T` or
-	/// `mut x T`.
+	/// What a parameter or a field is bound to, then its type: `x T`,
+	/// `mut x T`, `& x T`, or `&mut x T`.
 	fn bound_to(&self, binding: Binding, ty: Option<TypeId>) -> Vec<Sexp> {
-		binding
-			.mut_at
-			.map(|_| Sexp::atom("mut"))
+		let modifier = match binding.modifier {
+			BindingModifier::None => None,
+			BindingModifier::Mut(_) => Some(Sexp::atom("mut")),
+			BindingModifier::Shared(_) => Some(Sexp::atom("&")),
+			BindingModifier::Exclusive(_) => Some(Sexp::atom("&mut")),
+		};
+		modifier
 			.into_iter()
 			.chain([Sexp::atom(self.name(binding.name.inner))])
 			.chain(ty.map(|ty| Sexp::atom(self.ty(ty))))
@@ -844,8 +848,19 @@ impl<'a> Printer<'a> {
 			Expression::Deref { pointer } => {
 				Sexp::head(".*", [self.expr(pointer)])
 			}
-			Expression::AddressOf { value } => {
-				Sexp::head(".&", [self.expr(value)])
+			Expression::AddressOf { value, mode } => {
+				let head = match mode {
+					BorrowMode::Shared => ".&",
+					BorrowMode::Exclusive => ".&mut",
+				};
+				Sexp::head(head, [self.expr(value)])
+			}
+			Expression::Borrow { mode, operand } => {
+				let head = match mode {
+					BorrowMode::Shared => "&",
+					BorrowMode::Exclusive => "&mut",
+				};
+				Sexp::head(head, [self.expr(operand)])
 			}
 			Expression::Return { value } => {
 				Sexp::head("return", value.map(|value| self.expr(value)))
@@ -981,14 +996,15 @@ impl<'a> Printer<'a> {
 	pub(super) fn pattern(&self, pattern: PatId) -> Sexp {
 		match self.ast.pattern(pattern) {
 			Pattern::Wildcard => Sexp::atom("_"),
-			Pattern::Binding {
-				mutable: false,
-				name,
-			} => Sexp::atom(self.name(name.inner)),
-			Pattern::Binding {
-				mutable: true,
-				name,
-			} => Sexp::head("mut", [Sexp::atom(self.name(name.inner))]),
+			Pattern::Binding { modifier, name } => {
+				let name = Sexp::atom(self.name(name.inner));
+				match modifier {
+					ModifierKind::None => name,
+					ModifierKind::Mut => Sexp::head("mut", [name]),
+					ModifierKind::Shared => Sexp::head("&", [name]),
+					ModifierKind::Exclusive => Sexp::head("&mut", [name]),
+				}
+			}
 			Pattern::Constant { path } => Sexp::head(
 				"const",
 				[Sexp::Atom(self.path(self.ast.list(path), "::"))],
@@ -1144,19 +1160,11 @@ impl<'a> Printer<'a> {
 					None => format!("func({params})"),
 				}
 			}
-			TypeExpression::Pointer {
-				ownership,
-				memory,
-				inner,
-			} => {
+			TypeExpression::Pointer { memory, inner } => {
 				let memory = memory.map_or(String::new(), |memory| {
 					format!("{}::", self.type_path(memory))
 				});
-				let sigil = match ownership {
-					Ownership::Exclusive => '*',
-					Ownership::Shared => '&',
-				};
-				format!("{memory}{sigil}{}", self.ty(inner))
+				format!("{memory}*{}", self.ty(inner))
 			}
 			TypeExpression::Slice { inner } => format!("[{}]", self.ty(inner)),
 			TypeExpression::Array { inner, length } => {

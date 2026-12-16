@@ -352,7 +352,7 @@ fn test_top_level_items() {
             local letter = 'a';
             local ratio = 1.5;
             local call = Wrap::<u8>::new(x).get::<T>();
-            local qualified = <T as Shape>::SIDES + <heap::&[u8]>::len(s);
+            local qualified = <T as Shape>::SIDES + <heap::*[u8]>::len(s);
             if (a < b) { return a; } else if (c) { x } else { _ = y; }
             block :outer {
                 loop :inner {
@@ -366,7 +366,7 @@ fn test_top_level_items() {
             }
             a + b * 2
         }
-        func declared(a: heap::&[u8]) -> !;
+        func declared(a: heap::*[u8]) -> !;
         #[intrinsic]
         pub func clz(value: u32) -> u32;
         package const SIZE: u32;
@@ -379,7 +379,7 @@ fn test_top_level_items() {
         pub struct Pair<T>(a: T, pub mut flag: u8);
         enum Color(value: u8) { Red, Green = 1, Blue }
         import "env" as env {
-            "Log": func log(message: heap::&[u8]);
+            "Log": func log(message: heap::*[u8]);
             global mut ticks: u64;
             memory shared: u32;
             pub use super::Point;
@@ -408,7 +408,7 @@ fn test_top_level_items() {
         }
         pub typeset Int: Copy { u8, u16, u32 }
         use math::{add as plus, trig::*};
-        type Bytes<M: Memory> = M::&[u8; 4];
+        type Bytes<M: Memory> = M::*[u8; 4];
         type Callback = func(x: u32, u8) -> (u32, u64);
     "#});
 	case.diagnostics().assert_none();
@@ -459,9 +459,12 @@ fn test_function_mut_param() {
 	case.diagnostics().assert_none();
 
 	let param = &case.ast.list(case.function_header(0).params)[0];
-	let Binding { mut_at, name } = param.binding;
+	let Binding { modifier, name } = param.binding;
 	assert_eq!(case.name(name.inner), "n");
-	assert!(mut_at.is_some(), "`mut n` should record a mut span");
+	assert!(
+		modifier.mut_span().is_some(),
+		"`mut n` should record a mut span"
+	);
 
 	// `mut` on a local lives on its binding pattern, not on the statement
 	let statements = case.function_block(0);
@@ -528,8 +531,8 @@ fn test_type_expression_forms() {
 	let case = TestCase::new(indoc! {"
         struct TypeForms(
             ptr: *u8,
-            slice: &[u8],
-            array: &[u8; 4],
+            slice: *[u8],
+            array: *[u8; 4],
             tuple: (i32, u32),
             namespaced: math::Number,
         );
@@ -1917,7 +1920,7 @@ fn a_mut_enum_repr_is_parsed_as_written() {
 	let Item::Enum { repr, variants, .. } = case.item(0) else {
 		panic!("expected enum item")
 	};
-	assert!(case.ast.list(*repr)[0].binding.mut_at.is_some());
+	assert!(case.ast.list(*repr)[0].binding.mut_span().is_some());
 	assert_eq!(variants.len(), 1);
 }
 
@@ -1964,7 +1967,11 @@ fn parameters_and_fields_share_the_slot_grammar() {
 	let describe = |binding: Binding| {
 		format!(
 			"{}{}",
-			if binding.mut_at.is_some() { "mut " } else { "" },
+			if binding.mut_span().is_some() {
+				"mut "
+			} else {
+				""
+			},
 			case.name(binding.name.inner)
 		)
 	};
@@ -1997,9 +2004,9 @@ fn the_receiver_is_written_with_its_type() {
 	case.diagnostics().assert_none();
 	for index in 0..2 {
 		let param = &case.ast.list(case.function_header(index).params)[0];
-		let Binding { mut_at, name } = param.binding;
+		let Binding { modifier, name } = param.binding;
 		assert_eq!(case.name(name.inner), "self");
-		assert_eq!(mut_at.is_some(), index == 1);
+		assert_eq!(modifier.mut_span().is_some(), index == 1);
 	}
 }
 
@@ -2256,17 +2263,21 @@ fn test_chained_member_access() {
 
 #[test]
 fn test_address_of() {
-	// ptr.*.& — address-of; value is Deref. Always produces a shared reference.
+	// ptr.*.& — address-of; value is Deref.
 	let case = TestCase::new(indoc! {"
-        func f(ptr: &i32) {
+        func f(ptr: *i32) {
             local a = ptr.*.&;
         }
     "});
 	case.diagnostics().assert_none();
 	let stmts = case.function_block(0);
 	let expr = case.local_definition_value(&stmts, 0);
-	let Expression::AddressOf { value } = expr else {
-		panic!("expected AddressOf, got {expr:?}");
+	let Expression::AddressOf {
+		value,
+		mode: BorrowMode::Shared,
+	} = expr
+	else {
+		panic!("expected shared AddressOf, got {expr:?}");
 	};
 	assert!(
 		matches!(case.ast.expr(value), Expression::Deref { .. }),
@@ -2278,15 +2289,19 @@ fn test_address_of() {
 fn test_address_of_through_field() {
 	// ptr.*.field.& — address-of a field: AddressOf > ObjectAccess > Deref
 	let case = TestCase::new(indoc! {"
-        func f(ptr: &Point) {
+        func f(ptr: *Point) {
             local a = ptr.*.x.&;
         }
     "});
 	case.diagnostics().assert_none();
 	let stmts = case.function_block(0);
 	let expr = case.local_definition_value(&stmts, 0);
-	let Expression::AddressOf { value } = expr else {
-		panic!("expected AddressOf, got {expr:?}");
+	let Expression::AddressOf {
+		value,
+		mode: BorrowMode::Shared,
+	} = expr
+	else {
+		panic!("expected shared AddressOf, got {expr:?}");
 	};
 	let Expression::ObjectAccess { object, .. } = case.ast.expr(value) else {
 		panic!("expected ObjectAccess inside AddressOf");
@@ -2295,6 +2310,56 @@ fn test_address_of_through_field() {
 		matches!(case.ast.expr(object), Expression::Deref { .. }),
 		"expected Deref as root of field place"
 	);
+}
+
+#[test]
+fn test_borrow_params_and_expressions() {
+	let case = TestCase::new(indoc! {"
+		func f(&a: A, &mut b: B, c: C) {
+			local x = &a;
+			local y = &mut b.field;
+			local p = b.field.&mut;
+		}
+	"});
+	case.diagnostics().assert_none();
+
+	let Item::Function { header, .. } = case.item(0) else {
+		panic!("expected function");
+	};
+	let params = case.ast.list(header.params);
+	assert_eq!(params.len(), 3);
+	assert_eq!(
+		params[0].binding.borrow().map(|b| b.inner),
+		Some(BorrowMode::Shared)
+	);
+	assert_eq!(
+		params[1].binding.borrow().map(|b| b.inner),
+		Some(BorrowMode::Exclusive)
+	);
+	assert!(params[2].binding.borrow().is_none());
+
+	let stmts = case.function_block(0);
+	assert!(matches!(
+		case.local_definition_value(&stmts, 0),
+		Expression::Borrow {
+			mode: BorrowMode::Shared,
+			..
+		}
+	));
+	assert!(matches!(
+		case.local_definition_value(&stmts, 1),
+		Expression::Borrow {
+			mode: BorrowMode::Exclusive,
+			..
+		}
+	));
+	assert!(matches!(
+		case.local_definition_value(&stmts, 2),
+		Expression::AddressOf {
+			mode: BorrowMode::Exclusive,
+			..
+		}
+	));
 }
 
 #[test]
@@ -2317,7 +2382,7 @@ fn short_and_long_paths_preserve_every_segment() {
 		};
 		assert_eq!(actual, path);
 
-		let source = format!("func f(p: {path}::&u8) {{}}");
+		let source = format!("func f(p: {path}::*u8) {{}}");
 		let case = TestCase::new(&source);
 		case.diagnostics().assert_none();
 		let memory = case
@@ -2506,10 +2571,23 @@ fn test_pattern_simple_binding() {
             local x = v;
             local mut y = v;
             local _ = v;
+            local &s = &v;
+            local &mut e = &mut y;
+            local (&a, &mut b) = (&v, &mut y);
         }
     "});
 	case.diagnostics().assert_none();
-	assert_eq!(case.local_patterns(0), ["x", "(mut y)", "_"]);
+	assert_eq!(
+		case.local_patterns(0),
+		[
+			"x",
+			"(mut y)",
+			"_",
+			"(& s)",
+			"(&mut e)",
+			"(tuple (& a) (&mut b))"
+		]
+	);
 }
 
 #[test]
@@ -3156,7 +3234,7 @@ fn test_package_instance_with_named_generic_args() {
             M = heap,
             CAP = 64,
             MAX = LIMIT,
-            Slice = heap::&[u8; 4],
+            Slice = heap::*[u8; 4],
         > as alloc;
         pub use package(\"empty\")::<> as empty;
         use package(\"alloc\")::<M = heap>::{Vec, Box};
@@ -3595,7 +3673,7 @@ fn a_where_clause_ends_every_items_header() {
         func g() where (Self: Eq);
         struct Pair<T>(a: T, b: T) where (T: Eq);
         trait Show: Format where (Self: StackValue) {
-            func shown<M: Memory>(self: M::&Self) where (Self: Slice::{ Value: Sized });
+            func shown<M: Memory>(self: M::*Self) where (Self: Slice::{ Value: Sized });
         }
         impl<T> Pair<T>: Show where (T: Show) {}
         impl<T> Pair<T> where (T: Eq);
@@ -3856,7 +3934,7 @@ fn a_type_path_takes_constant_arguments() {
 #[test]
 fn an_array_length_is_a_literal_or_a_path() {
 	let case = TestCase::new(indoc! {"
-        func f(a: heap::&[u8; N], b: heap::&[u8; T::SIZE]) {
+        func f(a: heap::*[u8; N], b: heap::*[u8; T::SIZE]) {
             local c = [0; SIZE];
         }
     "});
@@ -3891,10 +3969,10 @@ fn an_array_length_is_a_literal_or_a_path() {
 
 	// Only a constant can be a length, so a `const` marker is rejected; and a
 	// computation is not one.
-	let case = TestCase::new("func f(a: heap::&[u8; const N]) {}");
+	let case = TestCase::new("func f(a: heap::*[u8; const N]) {}");
 	case.diagnostics()
 		.assert_error(DiagnosticCode::ReservedIdentifier);
-	let case = TestCase::new("func f(a: heap::&[u8; N + 1]) {}");
+	let case = TestCase::new("func f(a: heap::*[u8; N + 1]) {}");
 	case.diagnostics()
 		.assert_error(DiagnosticCode::UnexpectedToken);
 }
@@ -3903,8 +3981,8 @@ fn an_array_length_is_a_literal_or_a_path() {
 fn a_constant_path_may_start_from_a_bracketed_type() {
 	let case = TestCase::new(indoc! {"
         func f(
-            a: heap::&[u8; <T as Array>::SIZE],
-            b: heap::&[u8; <heap::&[u8; 4]>::SIZE],
+            a: heap::*[u8; <T as Array>::SIZE],
+            b: heap::*[u8; <heap::*[u8; 4]>::SIZE],
             c: Buffer<<<T as Tr>::Item as Array>::SIZE>,
         ) {
             local d = [0; <T as Array>::SIZE];
@@ -3954,7 +4032,7 @@ fn a_constant_path_may_start_from_a_bracketed_type() {
 
 #[test]
 fn an_array_length_can_be_left_to_its_context() {
-	let case = TestCase::new("func f() { local a: heap::&[u8; _] = [0; _]; }");
+	let case = TestCase::new("func f() { local a: heap::*[u8; _] = [0; _]; }");
 	case.diagnostics().assert_none();
 	let Entry::Statement(Statement::LocalDefinition { ty: Some(ty), .. }) =
 		case.function_block(0)[0]
@@ -4116,7 +4194,7 @@ fn import_blocks_accept_private_use_trees() {
 			use super::{Width, Packet as Message};
 			use super::*;
 			memory io: Width;
-			func send(bytes: io::&[Message]);
+			func send(bytes: io::*[Message]);
 		}
 	"#});
 	case.diagnostics().assert_none();
@@ -4763,7 +4841,7 @@ fn test_unary_binds_tighter_than_any_binary_operator() {
 #[test]
 fn test_index_and_array_literal_expressions() {
 	let case = TestCase::new(indoc! {"
-        func f(a: &[i32]) {
+        func f(a: *[i32]) {
             local list   = [1, 2, 3];
             local repeat = [0; 8];
             local single = a[0];
@@ -5047,7 +5125,7 @@ fn test_never_type() {
 #[test]
 fn test_infer_and_memory_tagged_types() {
 	let case = TestCase::new(indoc! {"
-        func f(p: heap::*u8, s: heap::&[i32]) {
+        func f(p: heap::*u8, s: heap::*[i32]) {
             local a: _ = 1;
         }
     "});
@@ -6012,7 +6090,7 @@ fn a_qualified_path_with_no_segment_keeps_its_root() {
 	assert_eq!(case.shape(case.entry_expr(&block, 0)), "<T as Tr>::<error>");
 	// In a type, and in an array's length.
 	let case = TestCase::new(
-		"func f(a: <T as Tr>::, b: heap::&[u8; <T as Array>::]) {}\nfunc g() {}",
+		"func f(a: <T as Tr>::, b: heap::*[u8; <T as Array>::]) {}\nfunc g() {}",
 	);
 	case.diagnostics().assert_codes(&[
 		DiagnosticCode::InvalidNamespace,
@@ -6025,7 +6103,7 @@ fn a_qualified_path_with_no_segment_keeps_its_root() {
 	);
 	assert_eq!(
 		case.printer().ty(params[1].ty.unwrap()),
-		"heap::&[u8; <T as Array>::<error>]"
+		"heap::*[u8; <T as Array>::<error>]"
 	);
 	assert_eq!(case.ast.root.len(), 2);
 }
@@ -6033,14 +6111,14 @@ fn a_qualified_path_with_no_segment_keeps_its_root() {
 #[test]
 fn an_array_with_no_length_keeps_the_array() {
 	let case = TestCase::new(
-		"func f(a: heap::&[u8; ]) {\n    local b = [0; ];\n}\nfunc g() {}",
+		"func f(a: heap::*[u8; ]) {\n    local b = [0; ];\n}\nfunc g() {}",
 	);
 	case.diagnostics().assert_codes(&[
 		DiagnosticCode::UnexpectedToken,
 		DiagnosticCode::UnexpectedToken,
 	]);
 	let param = &case.ast.list(case.function_header(0).params)[0];
-	assert_eq!(case.printer().ty(param.ty.unwrap()), "heap::&[u8; <error>]");
+	assert_eq!(case.printer().ty(param.ty.unwrap()), "heap::*[u8; <error>]");
 	assert_eq!(
 		case.shape(case.local_value(&case.function_block(0), 0)),
 		"(repeat 0 <error>)"

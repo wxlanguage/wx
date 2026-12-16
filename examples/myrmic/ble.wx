@@ -13,22 +13,23 @@ pub enum ScanMode(pub value: u32) {
 /// Starts an unfiltered BLE scan, delivering each `DiscoveredDevice` to command
 /// export `callback`.
 pub func scan_all(
-    callback: M::&[u8],
+    &callback: M::*[u8],
     mode: ScanMode,
-    scratch: M::*[u8],
+    &mut scratch: M::*[u8],
 ) -> Status {
-    local enc = Encoder::new(scratch)
-        .write_str(callback)
+    local enc = Encoder::new(&mut scratch)
+        .write_str(&callback)
         .write_none()
         .write_variant(mode.value)
         .finish();
     if (enc.is_err()) { return enc.status() };
-    host::ble::ble_scan(enc.unwrap())
+    local bytes = enc.unwrap();
+    host::ble::ble_scan(&bytes)
 }
 
 /// Starts a BLE scan from a pre-encoded postcard `ScanRequest`.
-pub func scan_raw(encoded_request: M::&[u8]) -> Status {
-    host::ble::ble_scan(encoded_request)
+pub func scan_raw(&encoded_request: M::*[u8]) -> Status {
+    host::ble::ble_scan(&encoded_request)
 }
 
 /// Stops this cell's active BLE scan.
@@ -37,8 +38,8 @@ pub func stop_scan() -> Status {
 }
 
 /// Initiates a BLE connection from a pre-encoded postcard `ConnectRequest`.
-pub func connect_raw(encoded_request: M::&[u8]) -> Status {
-    host::ble::ble_connect(encoded_request)
+pub func connect_raw(&encoded_request: M::*[u8]) -> Status {
+    host::ble::ble_connect(&encoded_request)
 }
 
 /// Disconnects an established BLE connection by handle.
@@ -48,8 +49,8 @@ pub func disconnect(connection_id: ConnectionId) -> Status {
 
 /// Subscribes to GATT characteristic notifications from a pre-encoded
 /// postcard `SubscribeRequest`, returning the subscription handle.
-pub func subscribe_raw(encoded_request: M::&[u8]) -> Result<SubscriptionId> {
-    host::ble::ble_subscribe(encoded_request).into_result()
+pub func subscribe_raw(&encoded_request: M::*[u8]) -> Result<SubscriptionId> {
+    host::ble::ble_subscribe(&encoded_request).into_result()
 }
 
 /// Unsubscribes a notification subscription by handle.
@@ -58,13 +59,13 @@ pub func unsubscribe(subscription_id: SubscriptionId) -> Status {
 }
 
 /// Queues a GATT read from a pre-encoded postcard `ReadRequest`.
-pub func read_raw(encoded_request: M::&[u8]) -> Status {
-    host::ble::ble_read(encoded_request)
+pub func read_raw(&encoded_request: M::*[u8]) -> Status {
+    host::ble::ble_read(&encoded_request)
 }
 
 /// Queues a GATT write from a pre-encoded postcard `WriteRequest`.
-pub func write_raw(encoded_request: M::&[u8]) -> Status {
-    host::ble::ble_write(encoded_request)
+pub func write_raw(&encoded_request: M::*[u8]) -> Status {
+    host::ble::ble_write(&encoded_request)
 }
 
 /// Configures pairing with a validated static 6-digit passkey.

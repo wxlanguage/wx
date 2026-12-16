@@ -213,7 +213,7 @@ mod tests {
 				func private() -> Self {
 					Self{ is_public = False, a = 10, b = 20, c = 30 }
 				}
-				func is_pub(self: Self) -> Bool {
+				func is_pub(&self: Self) -> Bool {
 					self.is_public
 				}
 			}

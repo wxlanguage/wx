@@ -46,8 +46,8 @@ use smallvec::SmallVec;
 use string_interner::symbol::{Symbol, SymbolU32};
 
 use super::body::{
-	Body, ElementOrder, ExprIdx, ExprKind, FunctionImplementation, PatIdx,
-	ScopeIdx,
+	Body, BodyIdx, ElementOrder, ExprIdx, ExprKind, FunctionImplementation,
+	LocalIdx, ParamIdx, PatIdx, PlaceIdx, PlaceKind, ScopeIdx,
 };
 use super::clauses::AssumptionEnvIdx;
 use super::decls::{
@@ -56,6 +56,7 @@ use super::decls::{
 use super::eval::{GlobalInstance, MemoryInstance, Val};
 use super::intrinsics::Intrinsic;
 use super::members::ResolvedFunction;
+use super::ownership::{BindingMode, BorrowMode, LoanSlot};
 use super::signatures::Semantics;
 use super::solver::{NormalizationDepth, RewriteMode};
 use super::types::Primitive;
@@ -141,6 +142,23 @@ impl LocalRun {
 	}
 }
 
+/// One `&mut` non-pointer parameter copied out as an extra return value in the
+/// lowered Wasm signature.
+#[derive(Clone, Copy)]
+struct CopyOutParam {
+	param: ParamIdx,
+	ty: mir::ValueType,
+}
+
+/// The lowered MIR signature of a concrete function instance.
+struct LoweredSignature {
+	index: mir::SignatureIndex,
+	params: Vec<mir::ValueType>,
+	/// Full MIR result type: declared result followed by `copy_outs`.
+	result: mir::ValueType,
+	copy_outs: SmallVec<[CopyOutParam; 2]>,
+}
+
 /// What one function's lowering keeps outside the shared [`Lowerer`].
 struct FunctionState {
 	file_id: FileId,
@@ -166,6 +184,16 @@ struct FunctionState {
 	/// block whose scope has none is a `Sequence`.
 	labels: Vec<Option<mir::LabelId>>,
 	label_count: u32,
+	/// The body's index in `Semantics::bodies`, when lowering a defined
+	/// function body (used to look up `body_ownership` write-back targets).
+	body_index: Option<BodyIdx>,
+	/// MIR local runs of copy-out `&mut` parameters, in parameter order.
+	copy_out_runs: SmallVec<[LocalRun; 2]>,
+	/// Spilled addresses of linear-memory places borrowed with `&mut` so
+	/// copy-out write-backs reuse the address evaluated before the call.
+	spilled_mem_places: SmallVec<[(PlaceIdx, places::SpilledMemoryPlace); 2]>,
+	/// The full MIR return type (declared result + copy-out parameters).
+	full_result_type: mir::ValueType,
 	/// The body's root, once it is lowered.
 	root: Option<mir::ExprId>,
 }
@@ -534,9 +562,7 @@ impl<'a> Lowerer<'a> {
 		}
 		let args: SmallVec<[TypeIndex; 4]> =
 			self.sema.types.list(instance.args).into();
-		let (signature, param_types, result_type) =
-			self.lower_signature(instance, &args)?;
-		let frame = self.sema.functions[usize::from(function)].generic_params;
+		let signature = self.lower_signature(instance, &args)?;
 
 		// The evaluator reads the body, which lowering holds: the instance's
 		// static data is evaluated first, and lowering reads the values.
@@ -548,15 +574,7 @@ impl<'a> Lowerer<'a> {
 			let _ = self.sema.static_value(self.strings, function, &args, expr);
 		}
 		let body = std::mem::take(&mut self.sema.bodies[usize::from(index)]);
-		let lowered = self.lower_body(
-			instance,
-			file_id,
-			frame,
-			args,
-			&body,
-			&param_types,
-			result_type,
-		);
+		let lowered = self.lower_body(instance, index, &body, &signature);
 		// Put the checked body back: lowering borrows it, it does not consume it.
 		self.sema.bodies[usize::from(index)] = body;
 		let state = lowered?;
@@ -575,7 +593,7 @@ impl<'a> Lowerer<'a> {
 		// function's id is its index.
 		debug_assert_eq!(usize::from(id), self.functions.len());
 		self.functions.push(mir::Function {
-			signature,
+			signature: signature.index,
 			origin: mir::Origin::Defined(mir::Code {
 				locals: state.locals,
 				label_count: state.label_count,
@@ -611,8 +629,10 @@ impl<'a> Lowerer<'a> {
 		let file_id = self.sema.decls.file_id(
 			self.sema.decls.functions[usize::from(instance.function)].loc,
 		);
-		let (signature, param_types, result_type) =
-			self.lower_signature(instance, &[])?;
+		let lowered = self.lower_signature(instance, &[])?;
+		let signature = lowered.index;
+		let param_types = lowered.params;
+		let result_type = lowered.result;
 		let mut state = FunctionState {
 			file_id,
 			frame: self.sema.functions[usize::from(instance.function)]
@@ -624,6 +644,10 @@ impl<'a> Lowerer<'a> {
 			mir_body: mir::Body::default(),
 			labels: Vec::new(),
 			label_count: 0,
+			body_index: None,
+			copy_out_runs: SmallVec::new(),
+			spilled_mem_places: SmallVec::new(),
+			full_result_type: result_type,
 			root: None,
 		};
 		// Parameters are the first MIR locals, in order, as in a defined
@@ -676,7 +700,7 @@ impl<'a> Lowerer<'a> {
 		let id = self.ids[&instance];
 		let args: SmallVec<[TypeIndex; 4]> =
 			self.sema.types.list(instance.args).into();
-		let (signature, _, _) = self.lower_signature(instance, &args)?;
+		let signature = self.lower_signature(instance, &args)?.index;
 		let entry =
 			mir::ImportIdx::new(u32::try_from(self.imports.len()).unwrap());
 		self.imports.push(mir::Import {
@@ -882,13 +906,46 @@ impl<'a> Lowerer<'a> {
 		})
 	}
 
-	/// `instance`'s MIR signature, and its parameter and result types.
+	/// Whether parameter `param_index` of `function`, of the concrete type
+	/// `inst_ty`, gives a value back: a `&mut` one whose `CopyOut` is not
+	/// `()`. A type the solver cannot answer is reported as
+	/// `normalize_type` reports one.
+	fn is_copy_out_param(
+		&mut self,
+		function: FunctionIdx,
+		param_index: usize,
+		inst_ty: TypeIndex,
+		(file_id, span): (FileId, TextSpan),
+	) -> Result<bool, ()> {
+		if self.sema.functions[usize::from(function)].param_mode(param_index)
+			!= BindingMode::Borrowed(BorrowMode::Exclusive)
+		{
+			return Ok(false);
+		}
+		match self.sema.stack_value_copy_out(
+			self.strings,
+			AssumptionEnvIdx::ROOT,
+			inst_ty,
+		) {
+			Ok(copy_out) => Ok(copy_out != TypeIndex::UNIT),
+			Err(_) => {
+				self.unsupported(
+					file_id,
+					span,
+					"a parameter whose copy-out does not normalize",
+				)?;
+				unreachable!()
+			}
+		}
+	}
+
+	/// `instance`'s lowered MIR signature, parameter types, and `&mut`
+	/// copy-out parameters.
 	fn lower_signature(
 		&mut self,
 		instance: FunctionInstance,
 		args: &[TypeIndex],
-	) -> Result<(mir::SignatureIndex, Vec<mir::ValueType>, mir::ValueType), ()>
-	{
+	) -> Result<LoweredSignature, ()> {
 		let function = instance.function;
 		let (generic_params, param_list, return_type) = {
 			let signature = &self.sema.functions[usize::from(function)];
@@ -903,36 +960,50 @@ impl<'a> Lowerer<'a> {
 			.decls
 			.file_id(self.sema.decls.functions[usize::from(function)].loc);
 		let name_span = self.sema.decls.name(function).span;
-		// The flat arguments cover the whole parameter chain: an enclosing
-		// impl's, then the function's own. Every instance comes from a
-		// checked call, and the checker refuses to export a generic function
-		// (E2018), so a missing argument is a broken invariant.
 		assert_eq!(
 			self.sema.generic_frames.identity_args(generic_params).len(),
 			args.len(),
 			"an instance has an argument for every parameter in its chain"
 		);
 
-		// Read one parameter by index before lowering may grow the type arena.
-		let mut param_types = Vec::with_capacity(param_list.len());
+		let mut params = Vec::with_capacity(param_list.len());
+		let mut copy_outs = SmallVec::<[CopyOutParam; 2]>::new();
 		for at in 0..param_list.len() {
 			let ty = param_list.get(&self.sema.types, at);
 			let ty = self.instantiate(ty, args);
-			param_types.push(self.lower_type(ty, file_id, name_span)?);
+			let copy_out =
+				self.is_copy_out_param(function, at, ty, (file_id, name_span))?;
+			let lowered = self.lower_type(ty, file_id, name_span)?;
+			if copy_out {
+				copy_outs.push(CopyOutParam {
+					param: ParamIdx::new(at as u32),
+					ty: lowered,
+				});
+			}
+			params.push(lowered);
 		}
 		let return_type = self.instantiate(return_type, args);
-		let result_type = self.lower_type(return_type, file_id, name_span)?;
+		let declared_result =
+			self.lower_type(return_type, file_id, name_span)?;
 
-		// Each parameter is its scalars, as its locals are, and so is the
-		// result.
-		let params: Vec<mir::ValueType> = param_types
+		let param_scalars: Vec<mir::ValueType> = params
 			.iter()
 			.flat_map(|ty| self.signatures.scalars(ty))
 			.copied()
 			.collect();
-		let results = self.signatures.scalars(&result_type).to_vec();
-		let index = self.signatures.intern(&params, &results);
-		Ok((index, param_types, result_type))
+		let mut result_scalars =
+			self.signatures.scalars(&declared_result).to_vec();
+		for out in &copy_outs {
+			result_scalars.extend_from_slice(self.signatures.scalars(&out.ty));
+		}
+		let result = self.signatures.value_of(&result_scalars);
+		let index = self.signatures.intern(&param_scalars, &result_scalars);
+		Ok(LoweredSignature {
+			index,
+			params,
+			result,
+			copy_outs,
+		})
 	}
 
 	/// `ty`, written where `frame`'s parameters are in scope, with `args` for
@@ -1035,17 +1106,23 @@ impl<'a> Lowerer<'a> {
 	fn lower_body(
 		&mut self,
 		instance: FunctionInstance,
-		file_id: FileId,
-		frame: GenericFrameIdx,
-		args: SmallVec<[TypeIndex; 4]>,
+		body_index: BodyIdx,
 		body: &Body,
-		param_types: &[mir::ValueType],
-		result_type: mir::ValueType,
+		signature: &LoweredSignature,
 	) -> Result<FunctionState, ()> {
-		if body.params().len() != param_types.len() {
+		let function = instance.function;
+		let file_id = self
+			.sema
+			.decls
+			.file_id(self.sema.decls.functions[usize::from(function)].loc);
+		let frame = self.sema.functions[usize::from(function)].generic_params;
+		let args: SmallVec<[TypeIndex; 4]> =
+			self.sema.types.list(instance.args).into();
+
+		if body.params().len() != signature.params.len() {
 			self.unsupported(
 				file_id,
-				self.sema.decls.name(instance.function).span,
+				self.sema.decls.name(function).span,
 				"a parameter list that does not match its checked signature",
 			)?;
 		}
@@ -1060,6 +1137,10 @@ impl<'a> Lowerer<'a> {
 			mir_body: mir::Body::default(),
 			labels: vec![None; body.scope_count()],
 			label_count: 0,
+			body_index: Some(body_index),
+			copy_out_runs: SmallVec::new(),
+			spilled_mem_places: SmallVec::new(),
+			full_result_type: signature.result,
 			root: None,
 		};
 
@@ -1067,15 +1148,31 @@ impl<'a> Lowerer<'a> {
 		// signature lists them. Graph construction and linearization consume
 		// that order. An unnamed parameter still gets its locals, so the rest
 		// stay positional.
+		let mut param_runs = Vec::with_capacity(body.params().len());
 		for (position, binding) in body.params().iter().enumerate() {
+			let is_mut = binding
+				.is_some_and(|local| body.local(local).mut_span.is_some())
+				|| signature
+					.copy_outs
+					.iter()
+					.any(|out| usize::from(out.param) == position);
+			let mutability = if is_mut {
+				mir::Mutability::Mutable
+			} else {
+				mir::Mutability::Immutable
+			};
 			let run = self.push_locals(
 				&mut state,
-				param_types[position],
-				mir::Mutability::Immutable,
+				signature.params[position],
+				mutability,
 			);
+			param_runs.push(run);
 			if let Some(local) = binding {
 				state.bindings[usize::from(*local)] = run;
 			}
+		}
+		for out in &signature.copy_outs {
+			state.copy_out_runs.push(param_runs[usize::from(out.param)]);
 		}
 		// Every other local, in declaration order: a loop's parameters,
 		// declared together, are consecutive, as its `Loop` names them.
@@ -1099,11 +1196,47 @@ impl<'a> Lowerer<'a> {
 			state.bindings[tir_index] =
 				self.push_locals(&mut state, ty, mutability);
 		}
+		// A local `&mut` binding is another name for the stack place it
+		// borrows: it reads and writes that place's locals. The checker
+		// gives each such local one origin, a place a name can stand for.
+		let aliases: Vec<(usize, PlaceIdx)> = self.sema.body_ownership
+			[usize::from(body_index)]
+		.as_ref()
+		.map(|graph| {
+			(0..body.locals().len())
+				.filter_map(|at| {
+					let LoanSlot::Loan(loan) =
+						graph.local_slot(LocalIdx::new(at as u32))
+					else {
+						return None;
+					};
+					let loan = graph.loan(loan);
+					(loan.mode == BorrowMode::Exclusive && !loan.is_address)
+						.then_some((at, loan.origin))
+				})
+				.collect()
+		})
+		.unwrap_or_default();
+		for (at, origin) in aliases {
+			if body.place_memory(origin).is_some() {
+				continue;
+			}
+			if let Some(run) = self.stack_place_run(body, &mut state, origin)? {
+				state.bindings[at] = run;
+			}
+		}
 
 		let root = self.lower_expr(body, &mut state, body.root())?;
+		let root = if state.copy_out_runs.is_empty()
+			|| state.ty(root) == mir::ValueType::Never
+		{
+			root
+		} else {
+			self.pack_copy_out_return(&mut state, Some(root))
+		};
 		let root_ty = state.ty(root);
 		state.root = Some(root);
-		if root_ty != result_type
+		if root_ty != signature.result
 			&& root_ty != mir::ValueType::Never
 			&& root_ty != mir::ValueType::Unit
 		{
@@ -1115,6 +1248,46 @@ impl<'a> Lowerer<'a> {
 		}
 
 		Ok(state)
+	}
+
+	/// Packs a function's declared return value (if any) followed by the final
+	/// values of every `&mut` copy-out parameter into `state.full_result_type`.
+	fn pack_copy_out_return(
+		&mut self,
+		state: &mut FunctionState,
+		value: Option<mir::ExprId>,
+	) -> mir::ExprId {
+		let mut prefix = Vec::new();
+		let mut parts = Vec::new();
+		if let Some(val) = value {
+			let val_ty = state.ty(val);
+			if val_ty == mir::ValueType::Never {
+				return val;
+			}
+			if val_ty == mir::ValueType::Unit {
+				prefix.push(val);
+			} else {
+				parts.push(val);
+			}
+		}
+		for idx in 0..state.copy_out_runs.len() {
+			for local in state.copy_out_runs[idx].locals() {
+				let ty = state.locals[usize::from(local)].ty;
+				parts.push(state.push(mir::ExprKind::LocalGet { local }, ty));
+			}
+		}
+		let packed = match parts.len() {
+			0 => state.push(mir::ExprKind::Noop, mir::ValueType::Unit),
+			1 => parts[0],
+			_ => {
+				let values = state.list(parts);
+				state.push(
+					mir::ExprKind::Values { values },
+					state.full_result_type,
+				)
+			}
+		};
+		self.sequence(state, prefix, packed)
 	}
 
 	fn lower_expr(
@@ -1452,8 +1625,22 @@ impl<'a> Lowerer<'a> {
 				Ok(state.push(mir::ExprKind::Drop { value }, ty))
 			}
 			ExprKind::Load(place) => self.lower_load(body, state, place, ty),
-			ExprKind::AddressOf(place) => {
+			ExprKind::AddressOf { place, .. } => {
 				self.lower_address_of(body, state, place, ty)
+			}
+			ExprKind::Borrow { mode, place } => {
+				if mode == BorrowMode::Exclusive
+					&& body.place_memory(place).is_some()
+				{
+					let (loaded, spilled) =
+						self.lower_load_and_spill_place(body, state, place)?;
+					if let Some(spilled) = spilled {
+						state.spilled_mem_places.push((place, spilled));
+					}
+					Ok(loaded)
+				} else {
+					self.lower_place_read(body, state, place, ty)
+				}
 			}
 			ExprKind::Store { place, value } => {
 				self.lower_store(body, state, place, value)
@@ -1490,6 +1677,15 @@ impl<'a> Lowerer<'a> {
 				let value = match value {
 					Some(value) => Some(self.lower_expr(body, state, value)?),
 					None => None,
+				};
+				let value = if state.copy_out_runs.is_empty() {
+					value
+				} else {
+					let packed = self.pack_copy_out_return(state, value);
+					if state.ty(packed) == mir::ValueType::Never {
+						return Ok(packed);
+					}
+					Some(packed)
 				};
 				Ok(state.push(mir::ExprKind::Return { value }, ty))
 			}
@@ -1732,8 +1928,235 @@ impl<'a> Lowerer<'a> {
 			call_arguments.push(receiver);
 		}
 		call_arguments.extend(arguments);
-		let call = self.build_call(state, callee_id, call_arguments, ty);
-		Ok(self.sequence(state, prefix, call))
+		// Called as a value, a function gives its whole `Call::Result`,
+		// copy-outs included, as the call's value: nothing is written back.
+		let callee_copy_outs = match dispatch {
+			Dispatch::Item => SmallVec::new(),
+			Dispatch::Direct | Dispatch::Supplied => {
+				self.callee_copy_outs(callee, state.file_id, span)?
+			}
+		};
+		if callee_copy_outs.is_empty() {
+			let call = self.build_call(state, callee_id, call_arguments, ty);
+			return Ok(self.sequence(state, prefix, call));
+		}
+		self.lower_call_with_copy_outs(
+			body,
+			state,
+			expr,
+			callee_id,
+			call_arguments,
+			&callee_copy_outs,
+			ty,
+			prefix,
+		)
+	}
+
+	/// Lowers a call whose callee returns `(declared_result, copy_outs...)`,
+	/// writing each copy-out value back to its caller target.
+	#[allow(clippy::too_many_arguments)]
+	fn lower_call_with_copy_outs(
+		&mut self,
+		body: &Body,
+		state: &mut FunctionState,
+		call_expr: ExprIdx,
+		callee_id: mir::FunctionId,
+		call_arguments: Vec<mir::ExprId>,
+		copy_outs: &[CopyOutParam],
+		declared_ty: mir::ValueType,
+		mut prefix: Vec<mir::ExprId>,
+	) -> Result<mir::ExprId, ()> {
+		let mut full_scalars = self.signatures.scalars(&declared_ty).to_vec();
+		for out in copy_outs {
+			full_scalars.extend_from_slice(self.signatures.scalars(&out.ty));
+		}
+		let full_ty = self.signatures.value_of(&full_scalars);
+		let call = self.build_call(state, callee_id, call_arguments, full_ty);
+		let (call_set, result_run) = self.temporary(state, call);
+		prefix.push(call_set);
+
+		let declared_len =
+			u32::try_from(self.signatures.scalars(&declared_ty).len()).unwrap();
+		let declared_run = result_run.slice(ScalarRange::new(0, declared_len));
+		let mut offset = declared_len;
+
+		for &out in copy_outs {
+			let out_len =
+				u32::try_from(self.signatures.scalars(&out.ty).len()).unwrap();
+			let out_val = self.read_locals(
+				state,
+				result_run.slice(ScalarRange::new(offset, out_len)),
+				out.ty,
+			);
+			offset += out_len;
+
+			let wb =
+				self.write_back_copy_out(body, state, call_expr, out, out_val)?;
+			if let Some(wb) = wb {
+				prefix.push(wb);
+			}
+		}
+
+		let result = self.read_locals(state, declared_run, declared_ty);
+		Ok(self.sequence(state, prefix, result))
+	}
+
+	/// Reads the value of any unified [`PlaceIdx`] (stack or linear memory).
+	fn lower_place_read(
+		&mut self,
+		body: &Body,
+		state: &mut FunctionState,
+		place: PlaceIdx,
+		ty: mir::ValueType,
+	) -> Result<mir::ExprId, ()> {
+		let data = *body.place(place);
+		if body.place_memory(place).is_some() {
+			return self.lower_load(body, state, place, ty);
+		}
+		match data.kind {
+			PlaceKind::Local(local) => Ok(self.read_locals(
+				state,
+				state.bindings[usize::from(local)],
+				ty,
+			)),
+			PlaceKind::Temp(expr) | PlaceKind::Static(expr) => {
+				self.lower_expr(body, state, expr)
+			}
+			PlaceKind::Field { object, field, .. } => {
+				let object_ty = body
+					.resolve_ty(&mut self.sema.types, body.place(object).ty);
+				let object_ty =
+					self.substitute(object_ty, state.frame, &state.args);
+				let object_mir_ty =
+					self.lower_type(object_ty, state.file_id, data.span)?;
+				let object_val =
+					self.lower_place_read(body, state, object, object_mir_ty)?;
+				if state.ty(object_val) == mir::ValueType::Never {
+					return Ok(object_val);
+				}
+				let range =
+					self.field_range(object_ty, state, field, data.span)?;
+				let (set, run) = self.temporary(state, object_val);
+				let read = self.read_locals(state, run.slice(range), ty);
+				Ok(self.sequence(state, vec![set], read))
+			}
+			PlaceKind::Deref { .. } | PlaceKind::Element { .. } => {
+				unreachable!("memory place handled above")
+			}
+		}
+	}
+
+	/// Emits the write-back store/assign for one `&mut` copy-out parameter, or
+	/// drops the value if the caller borrowed an unnamed temporary.
+	fn write_back_copy_out(
+		&mut self,
+		body: &Body,
+		state: &mut FunctionState,
+		call_expr: ExprIdx,
+		out: CopyOutParam,
+		out_val: mir::ExprId,
+	) -> Result<Option<mir::ExprId>, ()> {
+		let target_place = state.body_index.and_then(|b_idx| {
+			self.sema.body_ownership[usize::from(b_idx)]
+				.as_ref()?
+				.write_back_target(call_expr, out.param)
+		});
+		if let Some(place) = target_place {
+			if body.place_memory(place).is_some() {
+				if let Some(pos) = state
+					.spilled_mem_places
+					.iter()
+					.rposition(|&(p, _)| p == place)
+				{
+					let (_, spilled) = state.spilled_mem_places.remove(pos);
+					return Ok(Some(
+						self.lower_store_spilled_place(state, spilled, out_val),
+					));
+				}
+				return Ok(Some(
+					self.lower_store_value(body, state, place, out_val)?,
+				));
+			}
+			if let Some(run) = self.stack_place_run(body, state, place)? {
+				return Ok(Some(self.write_locals(state, run, out_val)));
+			}
+		}
+		Ok((out.ty != mir::ValueType::Unit).then(|| {
+			state.push(
+				mir::ExprKind::Drop { value: out_val },
+				mir::ValueType::Unit,
+			)
+		}))
+	}
+
+	/// The MIR [`LocalRun`] for a stack place (`Local` or nested `Field`s on
+	/// one), or `None` for a temporary/static place.
+	fn stack_place_run(
+		&mut self,
+		body: &Body,
+		state: &mut FunctionState,
+		place: PlaceIdx,
+	) -> Result<Option<LocalRun>, ()> {
+		let data = *body.place(place);
+		match data.kind {
+			PlaceKind::Local(local) => {
+				Ok(Some(state.bindings[usize::from(local)]))
+			}
+			PlaceKind::Field { object, field, .. } => {
+				let Some(parent_run) =
+					self.stack_place_run(body, state, object)?
+				else {
+					return Ok(None);
+				};
+				let object_ty = body
+					.resolve_ty(&mut self.sema.types, body.place(object).ty);
+				let object_ty =
+					self.substitute(object_ty, state.frame, &state.args);
+				let range =
+					self.field_range(object_ty, state, field, data.span)?;
+				Ok(Some(parent_run.slice(range)))
+			}
+			PlaceKind::Temp(_) | PlaceKind::Static(_) => Ok(None),
+			PlaceKind::Deref { .. } | PlaceKind::Element { .. } => {
+				unreachable!("memory place passed to stack_place_run")
+			}
+		}
+	}
+
+	/// Copy-out `&mut` parameters for a resolved concrete `callee` instance.
+	fn callee_copy_outs(
+		&mut self,
+		callee: FunctionInstance,
+		file_id: FileId,
+		span: TextSpan,
+	) -> Result<SmallVec<[CopyOutParam; 2]>, ()> {
+		let function = callee.function;
+		if !self.sema.functions[usize::from(function)].has_borrow_params() {
+			return Ok(SmallVec::new());
+		}
+		let param_list =
+			self.sema.functions[usize::from(function)].param_types();
+		let callee_args: SmallVec<[TypeIndex; 4]> =
+			self.sema.types.list(callee.args).into();
+		let mut out = SmallVec::new();
+		for at in 0..param_list.len() {
+			let param_ty = param_list.get(&self.sema.types, at);
+			let inst_ty = self.instantiate(param_ty, &callee_args);
+			if !self.is_copy_out_param(
+				function,
+				at,
+				inst_ty,
+				(file_id, span),
+			)? {
+				continue;
+			}
+			let ty = self.lower_type(inst_ty, file_id, span)?;
+			out.push(CopyOutParam {
+				param: ParamIdx::new(at as u32),
+				ty,
+			});
+		}
+		Ok(out)
 	}
 
 	/// `value` stored in fresh temporaries: the store, and a read of it.
@@ -3022,7 +3445,7 @@ mod tests {
 		let (mut store, instance) = instantiate(
 			r#"
 			func sign(a: u32, b: u32) -> i32 {
-				local Ordering(n) = Ordering::of(a, b);
+				local Ordering(n) = Ordering::of(&a, &b);
 				intrinsics::transmute::<From = i8, Into = i32>(n)
 			}
 			export { sign as "sign" }
@@ -4041,7 +4464,7 @@ mod tests {
 				local pair: heap::*Pair = intrinsics::transmute::<From = u32>(16);
 				pair.low = 0x1122;
 				pair.high = 0x33445566;
-				local view: heap::&Pair = intrinsics::transmute(pair);
+				local view: heap::*Pair = intrinsics::transmute(pair);
 				local bytes = ptr::bytes_of(view);
 				(bytes.len() << 8) | bytes[at].extend_u32()
 			}
@@ -4129,7 +4552,7 @@ mod tests {
 			func run() -> i32 {
 				env::log(1);
 				env::flush();
-				local p: env::heap::&u8 = intrinsics::transmute(0: u32);
+				local p: env::heap::*u8 = intrinsics::transmute(0: u32);
 				local _byte: u8 = p.*;
 				env::base.get()
 			}
@@ -4182,7 +4605,7 @@ mod tests {
 				env::foo_i32(1);
 				env::foo_i64(2);
 				again::foo_i32(3);
-				local p: env::foo_memory::&u8 = intrinsics::transmute(0: u32);
+				local p: env::foo_memory::*u8 = intrinsics::transmute(0: u32);
 				local _byte: u8 = p.*;
 				env::foo_global.get()
 			}
@@ -4693,7 +5116,7 @@ mod tests {
 		let source = r#"
 			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
-			func at(s: heap::&[u8], i: u32) -> u8 { s[i] }
+			func at(s: heap::*[u8], i: u32) -> u8 { s[i] }
 			export { at as "at", heap as "heap" }
 		"#;
 		each_policy(source, |store, instance, memory| {
@@ -4828,19 +5251,19 @@ mod tests {
 			memory heap: u32;
 			struct Text(bytes: [u8]);
 			impl Text {
-				func as_bytes<M: Memory>(self: M::&Self) -> M::&[u8] {
+				func as_bytes<M: Memory>(&self: M::*Self) -> M::*[u8] {
 					self.bytes.&
 				}
 			}
 			struct Message(payload: [u8], header: u32);
 			func run() -> (u32, u8, u8, u32, u32) {
-				local data: heap::&[u8] = "hello";
-				local text = ptr::from_raw_parts::<P = heap::&Text>(
-					ptr::address(data),
-					ptr::metadata(data),
+				local data: heap::*[u8] = "hello";
+				local text = ptr::from_raw_parts::<P = heap::*Text>(
+					ptr::address(&data),
+					ptr::metadata(&data),
 				);
-				local message = ptr::from_flat_parts::<P = heap::&Message>(
-					ptr::address(data),
+				local message = ptr::from_flat_parts::<P = heap::*Message>(
+					ptr::address(&data),
 					1,
 				);
 				(
@@ -4885,15 +5308,15 @@ mod tests {
 			struct Rows(tag: u8, rows: [[u8]]);
 			func run() -> (u8, u32, u32, u8, u8, u32) {
 				// `first` is 3 bytes, `second` starts at 4.
-				local data: heap::&[u8] = [7, 8, 9, 0, 1, 0, 0, 0, 2, 0, 0, 0];
-				local pair = ptr::from_flat_parts::<P = heap::&Pair>(
-					ptr::address(data),
+				local data: heap::*[u8] = [7, 8, 9, 0, 1, 0, 0, 0, 2, 0, 0, 0];
+				local pair = ptr::from_flat_parts::<P = heap::*Pair>(
+					ptr::address(&data),
 					(3, 2),
 				);
 				// `tag` at 0, then 3 rows of 2 bytes from offset 1.
-				local grid: heap::&[u8] = [5, 10, 11, 20, 21, 30, 31];
-				local rows = ptr::from_flat_parts::<P = heap::&Rows>(
-					ptr::address(grid),
+				local grid: heap::*[u8] = [5, 10, 11, 20, 21, 30, 31];
+				local rows = ptr::from_flat_parts::<P = heap::*Rows>(
+					ptr::address(&grid),
 					(3, 2),
 				);
 				(
@@ -4933,15 +5356,15 @@ mod tests {
 			func run() -> (u8, u32, u8, u32, u8, u8) {
 				// `title` is 2 bytes, `body` starts at 4: `header`, then
 				// `payload`'s 3 bytes.
-				local data: heap::&[u8] = [1, 2, 0, 0, 9, 0, 0, 0, 30, 31, 32];
-				local doc = ptr::from_flat_parts::<P = heap::&Doc>(
-					ptr::address(data),
+				local data: heap::*[u8] = [1, 2, 0, 0, 9, 0, 0, 0, 30, 31, 32];
+				local doc = ptr::from_flat_parts::<P = heap::*Doc>(
+					ptr::address(&data),
 					(2, 3),
 				);
 				// Three texts of two bytes each.
-				local words: heap::&[u8] = [10, 11, 20, 21, 30, 31];
-				local texts = ptr::from_flat_parts::<P = heap::&[Text]>(
-					ptr::address(words),
+				local words: heap::*[u8] = [10, 11, 20, 21, 30, 31];
+				local texts = ptr::from_flat_parts::<P = heap::*[Text]>(
+					ptr::address(&words),
 					(3, 2),
 				);
 				(
@@ -5036,23 +5459,23 @@ mod tests {
 			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
 			struct Tagged<T>(value: T, name: [u8]);
-			func read<M: Memory, T: Sized + StackValue>(
-				tagged: M::&Tagged<T>,
+			func read<M: Memory, T: Sized + Copy>(
+				tagged: M::*Tagged<T>,
 			) -> (T, M::Size, u8) {
 				(tagged.value, tagged.name.&.len(), tagged.name[1])
 			}
 			func run() -> (u8, u32, u8, u64, u32, u8) {
-				local small: heap::&[u8] = [3, 10, 11];
-				local wide: heap::&[u8] = [9, 0, 0, 0, 0, 0, 0, 0, 20, 21, 22];
+				local small: heap::*[u8] = [3, 10, 11];
+				local wide: heap::*[u8] = [9, 0, 0, 0, 0, 0, 0, 0, 20, 21, 22];
 				local (a, b, c) = read(
-					ptr::from_flat_parts::<P = heap::&Tagged<u8>>(
-						ptr::address(small),
+					ptr::from_flat_parts::<P = heap::*Tagged<u8>>(
+						ptr::address(&small),
 						2,
 					),
 				);
 				local (d, e, f) = read(
-					ptr::from_flat_parts::<P = heap::&Tagged<u64>>(
-						ptr::address(wide),
+					ptr::from_flat_parts::<P = heap::*Tagged<u64>>(
+						ptr::address(&wide),
 						3,
 					),
 				);
@@ -5080,25 +5503,26 @@ mod tests {
 			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
 			func code(c: Char) -> u32 { intrinsics::transmute(c) }
-			func valid_up_to(bytes: heap::&[u8]) -> u32 { String::valid_up_to(bytes) }
+			func valid_up_to(bytes: heap::*[u8]) -> u32 { String::valid_up_to(&bytes) }
 			/// The code points of `bytes` from the end, folded as
 			/// `sum * 31 + c`, and how many there were.
-			func backwards(bytes: heap::&[u8]) -> (u32, u32) {
-				loop (it = String::from_utf8(bytes).chars().rev(), n: u32 = 0, sum: u32 = 0) {
-					local (it, step) = it.next();
+			func backwards(bytes: heap::*[u8]) -> (u32, u32) {
+				local mut it = String::from_utf8(bytes).chars().rev();
+				loop (n: u32 = 0, sum: u32 = 0) {
+					local step = it.next();
 					if (step.is_none()) { break (n, sum) };
-					continue (it, n + 1, sum * 31 + code(step.unwrap()));
+					continue (n + 1, sum * 31 + code(step.unwrap()));
 				}
 			}
 			/// The first and last characters, then whether the iterator
 			/// left between them is done after one more from either end.
-			func ends(bytes: heap::&[u8]) -> (u32, u32, u32, u32) {
-				local it = String::from_utf8(bytes).chars();
-				local (it, first) = it.next();
-				local (it, last) = it.next_back();
-				local (it, middle) = it.next();
-				local (rest, back) = it.next_back();
-				local (_, after) = rest.next();
+			func ends(bytes: heap::*[u8]) -> (u32, u32, u32, u32) {
+				local mut it = String::from_utf8(bytes).chars();
+				local first = it.next();
+				local last = it.next_back();
+				local middle = it.next();
+				local back = it.next_back();
+				local after = it.next();
 				(
 					code(first.unwrap()),
 					code(last.unwrap()),
@@ -5183,7 +5607,7 @@ mod tests {
 				local narrow8: i8 = -128;
 				local byte: u8 = 255;
 				local accent: Char = 'é';
-				local near: heap::&[u8] = "|heap|";
+				local near: heap::*[u8] = "|heap|";
 				string::Builder::new(ptr::from_flat_parts::<P = heap::*[u8]>(
 					at,
 					capacity,
@@ -5202,7 +5626,7 @@ mod tests {
 					.write_char(' ')
 					.write(byte)
 					.write(accent)
-					.write_str(String::from_utf8_unchecked(near))
+					.write_str(&String::from_utf8_unchecked(near))
 					.len()
 			}
 			export { write, heap as "heap" }
@@ -5491,10 +5915,10 @@ mod tests {
 			memory heap: u32;
 			#[memory_limits{ min_pages = 1 }]
 			memory wide: u64;
-			const GREETING: heap::&String = "héllo";
-			func count<M: Memory>() -> M::Size { local s: M::&String = "wörld!"; s.char_count() }
+			const GREETING: heap::*String = "héllo";
+			func count<M: Memory>() -> M::Size { local s: M::*String = "wörld!"; s.char_count() }
 			func run() -> (u32, u32, u32, u64, u32) {
-				local (_, last) = GREETING.chars().rev().next();
+				local last = GREETING.chars().rev().next();
 				(
 					GREETING.len(),
 					GREETING.char_count(),
@@ -5503,7 +5927,7 @@ mod tests {
 					intrinsics::transmute(last.unwrap()),
 				)
 			}
-			func greeting() -> heap::&String { GREETING }
+			func greeting() -> heap::*String { GREETING }
 			export { run, greeting, heap as "heap" }
 		"#;
 		each_policy(source, |store, instance, memory| {
@@ -5590,7 +6014,7 @@ mod tests {
 		let source = r#"
 			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
-			func text(bytes: heap::&[u8]) -> heap::&String {
+			func text(bytes: heap::*[u8]) -> heap::*String {
 				String::from_utf8(bytes)
 			}
 			func n(b: Bool) -> u32 { if (b) { 1 } else { 0 } }
@@ -5614,21 +6038,21 @@ mod tests {
 				local (left, right) = s.split_at(7);
 				(
 					trimmed.len(),
-					n(trimmed.starts_with(text("hé"))),
-					n(trimmed.ends_with(text("rld"))),
-					n(s.contains(text("wör"))),
-					n(s.contains(text("wor"))),
-					n(s.substring(1, 6).equals(text("héllo"))),
+					n(trimmed.starts_with(&text("hé"))),
+					n(trimmed.ends_with(&text("rld"))),
+					n(s.contains(&text("wör"))),
+					n(s.contains(&text("wor"))),
+					n(s.substring(1, 6).equals(&text("héllo"))),
 					left.len() * 100 + right.len(),
-					n(text("HeLLo").eq_ignore_ascii_case(text("hello"))),
+					n(text("HeLLo").eq_ignore_ascii_case(&text("hello"))),
 				)
 			}
 			func checks() -> (u32, u32, u32, u32, u32) {
 				(
-					n(String::is_utf8::<M = heap>([0xC3, 0x28])),
-					n(String::is_utf8::<M = heap>([0xED, 0xA0, 0x80])),
-					n(String::is_utf8::<M = heap>([0xF0, 0x9F, 0x98, 0x80])),
-					n(String::is_utf8::<M = heap>([0xE2, 0x82])),
+					n(String::is_utf8::<M = heap>(&[0xC3, 0x28])),
+					n(String::is_utf8::<M = heap>(&[0xED, 0xA0, 0x80])),
+					n(String::is_utf8::<M = heap>(&[0xF0, 0x9F, 0x98, 0x80])),
+					n(String::is_utf8::<M = heap>(&[0xE2, 0x82])),
 					n(text("abc").is_ascii()) * 10 + n(text("é").is_ascii()),
 				)
 			}
@@ -5680,25 +6104,23 @@ mod tests {
 		let source = r#"
 			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
-			func text(bytes: heap::&[u8]) -> heap::&String {
+			func text(bytes: heap::*[u8]) -> heap::*String {
 				String::from_utf8(bytes)
 			}
 			use fmt::WriteStr;
 			func code(c: Char) -> u32 { intrinsics::transmute(c) }
 			func walk() -> (u32, u32, u32, u32) {
-				local first = text("hé😀!").chars();
-				local (count, sum) = loop (
-					it = first,
-					count: u32 = 0,
-					sum: u32 = 0,
-				) {
-					local (it, step) = it.next();
+				local mut it = text("hé😀!").chars();
+				local (count, sum) = loop (count: u32 = 0, sum: u32 = 0) {
+					local step = it.next();
 					if (step.is_none()) { break (count, sum) };
-					continue (it, count + 1, sum + code(step.unwrap()));
+					continue (count + 1, sum + code(step.unwrap()));
 				};
-				local (after, _) = first.next();
-				local (empty, step) = text("").chars().next();
-				local (_, again) = empty.next();
+				local mut after = text("hé😀!").chars();
+				_ = after.next();
+				local mut empty = text("").chars();
+				local step = empty.next();
+				local again = empty.next();
 				local done: u32 = if (step.is_none() && again.is_none()) {
 					1
 				} else {
@@ -5707,8 +6129,7 @@ mod tests {
 				(count, sum, after.rest().len(), done)
 			}
 			func past_the_end() -> u32 {
-				local (_, step) = text("").chars().next();
-				code(step.unwrap())
+				code(text("").chars().next().unwrap())
 			}
 			func build(at: u32, capacity: u32) -> u32 {
 				local buffer = ptr::from_flat_parts::<P = heap::*[u8]>(
@@ -5717,10 +6138,10 @@ mod tests {
 				);
 				local built = string::Builder::new(buffer)
 					.write_char('[')
-					.write_str(text("wör"))
+					.write_str(&text("wör"))
 					.write_char('😀')
-					.push_ascii_uppercase(text("ld é"))
-					.push_ascii_lowercase(text("!AB"))
+					.push_ascii_uppercase(&text("ld é"))
+					.push_ascii_lowercase(&text("!AB"))
 					.write_char(']')
 					.finish();
 				built.len()
@@ -5760,10 +6181,10 @@ mod tests {
 			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
 			struct String(bytes: [u8]);
-			func as_bytes<M: Memory>(s: M::&String) -> M::&[u8] { intrinsics::transmute(s) }
+			func as_bytes<M: Memory>(s: M::*String) -> M::*[u8] { intrinsics::transmute(s) }
 			func run() -> (u32, u8) {
-				local data: heap::&[u8] = "hello";
-				local s = ptr::from_raw_parts::<P = heap::&String>(ptr::address(data), ptr::metadata(data));
+				local data: heap::*[u8] = "hello";
+				local s = ptr::from_raw_parts::<P = heap::*String>(ptr::address(&data), ptr::metadata(&data));
 				local bytes = as_bytes(s);
 				(bytes.len(), bytes[4])
 			}
@@ -5947,7 +6368,7 @@ mod tests {
 	fn every_instance_of_an_inline_function_is_flagged_inline() {
 		let source = r#"
 			#[inline]
-			func twice<T: Add>(x: T) -> T { x + x }
+			func twice<T: Add + Copy>(x: T) -> T { x + x }
 			func small(a: u32) -> u32 { twice(a) }
 			func big(b: u64) -> u64 { twice(b) }
 			export { small as "small", big as "big" }
@@ -6029,8 +6450,9 @@ mod tests {
 		// `id<Wrap<u32>>` in the two instances of `pair`.
 		let source = r#"
 			struct Wrap<T>(value: T);
+			impl<T: Copy> Wrap<T>: Copy;
 			func id<T: StackValue>(x: T) -> T { x }
-			func pair<T: StackValue>(x: T) -> (T, T) { (id(x), id::<T>(x)) }
+			func pair<T: Copy>(x: T) -> (T, T) { (id(x), id::<T>(x)) }
 			func run(a: u8, b: u32) -> u32 {
 				local (c, d) = pair(a);
 				local (Wrap(e), Wrap(f)) = pair(Wrap(b));
@@ -6061,7 +6483,7 @@ mod tests {
 			struct Pair<T>(a: T, b: T);
 			impl<T: StackValue> Pair<T> {
 				pub func new(a: T, b: T) -> Pair<T> { Pair(a, b) }
-				pub func swap(self: Self) -> Pair<T> { Pair(self.b, self.a) }
+				pub func swap(self: Self) -> Pair<T> { local Pair(a, b) = self; Pair(b, a) }
 			}
 			func run(x: u32, y: u32) -> u32 {
 				local Pair(a, b) = Pair::new(x, y).swap();
@@ -6161,22 +6583,20 @@ mod tests {
 	#[test]
 	fn a_trait_method_on_a_type_parameter_runs_the_impl_its_type_selects() {
 		let source = r#"
-			trait Shape: StackValue { func area(self: Self) -> u32; }
+			trait Shape: StackValue { func area(&self: Self) -> u32; }
 			struct Square(side: u32);
 			struct Rect(w: u32, h: u32);
 			impl Square: Shape {
-				func area(self: Self) -> u32 {
-					local Square(s) = self;
-					s * s
+				func area(&self: Self) -> u32 {
+					self.side * self.side
 				}
 			}
 			impl Rect: Shape {
-				func area(self: Self) -> u32 {
-					local Rect(w, h) = self;
-					w * h
+				func area(&self: Self) -> u32 {
+					self.w * self.h
 				}
 			}
-			func twice<S: Shape>(s: S) -> u32 { s.area() + S::area(s) }
+			func twice<S: Shape>(s: S) -> u32 { s.area() + S::area(&s) }
 			func run(a: u32, b: u32) -> u32 {
 				twice(Square(a)) * 1000 + twice(Rect(a, b))
 			}
@@ -6401,7 +6821,7 @@ mod tests {
 	#[test]
 	fn a_compound_assignment_on_a_type_parameter_runs_its_impl() {
 		let source = r#"
-			func triple<T: Add>(x: T) -> T {
+			func triple<T: Add + Copy>(x: T) -> T {
 				local mut acc = x;
 				acc += x;
 				acc += x;
@@ -6484,7 +6904,7 @@ mod tests {
 		// so the slot limit stops it at about sixteen levels, long before the
 		// recursion limit would.
 		let source = r#"
-			func grow<T: StackValue>(x: T, n: u32) -> u32 {
+			func grow<T: Copy>(x: T, n: u32) -> u32 {
 				if (n == 0) { 0 } else { grow((x, x), n - 1) }
 			}
 			func run(n: u32) -> u32 { grow((1: u8), n) }
@@ -6513,7 +6933,7 @@ mod tests {
 		// No slots, so only the recursion limit stops it, and its message
 		// names a type of 2^128 leaves by printing only the start of it.
 		let source = r#"
-			func grow<T: StackValue>(x: T, n: u32) -> u32 {
+			func grow<T: Copy>(x: T, n: u32) -> u32 {
 				if (n == 0) { 0 } else { grow((x, x), n - 1) }
 			}
 			func run(n: u32) -> u32 { grow((), n) }
@@ -7939,7 +8359,7 @@ mod tests {
                 same(c, Color::Green)
             }
             func generic_struct(x: u32) -> Bool { same(Pair(1, x), Pair(1, 2)) }
-            func by_path(x: i32) -> Bool { <P as PartialEq>::eq(P(x, 0), P(4, 0)) }
+            func by_path(x: i32) -> Bool { <P as PartialEq>::eq(&P(x, 0), &P(4, 0)) }
             func units() -> Bool { Unit() == Unit() }
             export {
                 structs as "structs", tuples as "tuples", chars as "chars",
@@ -9915,7 +10335,7 @@ mod tests {
 		let source = r#"
 		struct Pair<T>(a: T, empty: (), b: T);
 		impl<T: StackValue> Pair<T> {
-			pub func swap(self: Self) -> Self { Pair(self.b, (), self.a) }
+			pub func swap(self: Self) -> Self { local Pair(a, (), b) = self; Pair(b, (), a) }
 		}
 		func rotate<T: StackValue>(p: Pair<T>, n: i32) -> Pair<T> {
 			if (n == 0) { p } else { rotate(p.swap(), n - 1) }
@@ -10324,23 +10744,24 @@ mod tests {
 		let source = r#"
 			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
-			struct Buf<const N: u32>(data: heap::&[u8; N]);
-			trait Count: StackValue { func count(self: Self) -> u32; }
+			struct Buf<const N: u32>(data: heap::*[u8; N]);
+			trait Count: StackValue { func count(&self: Self) -> u32; }
 			impl<const N: u32> Buf<N>: Count {
-				func count(self: Self) -> u32 { N * 2 }
+				func count(&self: Self) -> u32 { N * 2 }
 			}
 			impl<const N: u32> Buf<N> {
-				func capacity(self: Self) -> u32 { N + 100 }
+				func capacity(&self: Self) -> u32 { N + 100 }
 			}
-			func len_of<const N: u32>(p: heap::&[u8; N]) -> u32 { N }
+			func len_of<const N: u32>(&p: heap::*[u8; N]) -> u32 { N }
 			func inferred() -> u32 {
-				local p: heap::&[u8; 5] = intrinsics::transmute::<From = u32>(16);
+				local p: heap::*[u8; 5] = intrinsics::transmute::<From = u32>(16);
+				local n = len_of(&p);
 				local b = Buf(p);
-				len_of(p) * 100000 + b.count() * 1000 + b.capacity()
+				n * 100000 + b.count() * 1000 + b.capacity()
 			}
 			func explicit() -> u32 {
-				local p: heap::&[u8; 3] = intrinsics::transmute::<From = u32>(16);
-				len_of::<N = 3>(p)
+				local p: heap::*[u8; 3] = intrinsics::transmute::<From = u32>(16);
+				len_of::<N = 3>(&p)
 			}
 			export { inferred, explicit, heap as "heap" }
 		"#;
@@ -10366,16 +10787,16 @@ mod tests {
 			memory wide: u64;
 			const TYPED: u32 = 4;
 			func typed() -> u64 {
-				local p: wide::&[u8; TYPED] = intrinsics::transmute::<From = u64>(16);
+				local p: wide::*[u8; TYPED] = intrinsics::transmute::<From = u64>(16);
 				p.len()
 			}
 			func typed_repeat() -> u64 {
-				local a: wide::&[u8; TYPED] = [7; TYPED];
+				local a: wide::*[u8; TYPED] = [7; TYPED];
 				a.len()
 			}
 			func repeat<const N: u32>() -> u64 {
-				local a: wide::&[u8; N] = [7; N];
-				local b: wide::&[u8; N] = [8; _];
+				local a: wide::*[u8; N] = [7; N];
+				local b: wide::*[u8; N] = [8; _];
 				a.len() * 10 + b.len()
 			}
 			func repeated() -> u64 { repeat::<N = 5>() }
@@ -10447,6 +10868,7 @@ mod tests {
 			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
 			struct Pixel(mut flag: Bool, value: u32, tag: u8);
+			impl Pixel: Copy;
 			func write(address: u32) {
 				local p: heap::*Pixel = intrinsics::transmute(address);
 				p.* = Pixel(True, 0x01020304, 7);
@@ -10515,12 +10937,12 @@ mod tests {
 			}
 			func through_address(address: u32) -> i32 {
 				local p: heap::*Slot = intrinsics::transmute(address);
-				local number: heap::&i16 = p.signal.number.&;
+				local number: heap::*i16 = p.signal.number.&;
 				intrinsics::transmute::<From = i16, Into = i32>(number.*)
 			}
 			func address(address: u32) -> u32 {
 				local p: heap::*Slot = intrinsics::transmute(address);
-				intrinsics::transmute(p.signal.number.&)
+				intrinsics::transmute_copy(p.signal.number.&)
 			}
 			export {
 				write as "write",
@@ -10566,7 +10988,7 @@ mod tests {
 			}
 			func offset_of_a(address: u32) -> u32 {
 				local p: heap::*Pair = intrinsics::transmute(address);
-				intrinsics::transmute::<Into = u32>(p.a.&) - address
+				intrinsics::transmute_copy::<Into = u32>(p.a.&) - address
 			}
 			export {
 				bump as "bump",
@@ -10641,10 +11063,10 @@ mod tests {
 				intrinsics::memory_fill(intrinsics::transmute::<From = u32, Into = heap::*u8>(0), 7, 4);
 				intrinsics::memory_copy(
 					intrinsics::transmute::<From = u32, Into = heap::*u8>(16),
-					intrinsics::transmute::<From = u32, Into = heap::&u8>(0),
+					intrinsics::transmute::<From = u32, Into = heap::*u8>(0),
 					4: u32,
 				);
-				local p: heap::&u32 = intrinsics::transmute(16: u32);
+				local p: heap::*u32 = intrinsics::transmute(16: u32);
 				p.*
 			}
 			func sizes() -> u32 {
@@ -10711,7 +11133,7 @@ mod tests {
 				local p: heap::*Pair = intrinsics::transmute(address);
 				p.* = Pair(1, value);
 				p.b += 1;
-				p.b + intrinsics::transmute::<Into = u64>(p.a.&) - address
+				p.b + intrinsics::transmute_copy::<Into = u64>(p.a.&) - address
 			}
 			export { run as "run", heap as "heap" }
 		"#;
@@ -10729,7 +11151,7 @@ mod tests {
 		let source = r#"
 			import "env" as env { memory mem: u32; }
 			func read(address: u32) -> u8 {
-				local p: env::mem::&u8 = intrinsics::transmute(address);
+				local p: env::mem::*u8 = intrinsics::transmute(address);
 				p.*
 			}
 			export { read as "read" }
@@ -10784,8 +11206,8 @@ mod tests {
 	fn a_constant_slice_is_static_data_the_host_reads() {
 		let source = r#"
 			memory heap: u32;
-			const GREETING: heap::&[u8] = "hello";
-			func greeting() -> heap::&[u8] { GREETING }
+			const GREETING: heap::*[u8] = "hello";
+			func greeting() -> heap::*[u8] { GREETING }
 			export { greeting as "greeting", heap as "heap" }
 		"#;
 		each_policy(source, |store, instance, memory| {
@@ -10805,8 +11227,8 @@ mod tests {
 	fn a_global_holds_the_address_of_static_data() {
 		let source = r#"
 			memory heap: u32;
-			global name: heap::&[u8; 2] = "wx";
-			func name_address() -> heap::&[u8; 2] { name.get() }
+			global name: heap::*[u8; 2] = "wx";
+			func name_address() -> heap::*[u8; 2] { name.get() }
 			export { name_address as "name", heap as "heap" }
 		"#;
 		each_policy(source, |store, instance, memory| {
@@ -10826,8 +11248,8 @@ mod tests {
 			let source = format!(
 				r#"
 				memory heap: {size};
-				const WORDS: heap::&[heap::&[u8]] = ["ab", "cde"];
-				func words() -> heap::&[heap::&[u8]] {{ WORDS }}
+				const WORDS: heap::*[heap::*[u8]] = ["ab", "cde"];
+				func words() -> heap::*[heap::*[u8]] {{ WORDS }}
 				export {{ words as "words", heap as "heap" }}
 				"#
 			);
@@ -10865,9 +11287,9 @@ mod tests {
 	fn identical_static_data_is_one_entry() {
 		let source = r#"
 			memory heap: u32;
-			const A: heap::&[u8] = "same";
-			const B: heap::&[u8] = "same";
-			func both() -> (heap::&[u8], heap::&[u8]) { (A, B) }
+			const A: heap::*[u8] = "same";
+			const B: heap::*[u8] = "same";
+			func both() -> (heap::*[u8], heap::*[u8]) { (A, B) }
 			export { both as "both", heap as "heap" }
 		"#;
 		let mut strings = crate::symbols::Keyword::create_interner();
@@ -10907,11 +11329,11 @@ mod tests {
 		let source = r#"
 			memory heap: u32;
 			const WORD: [u8; 3] = "xyz";
-			func string() -> heap::&[u8] { "hi" }
-			func array() -> heap::&[u16; 3] { [1, 2, 3] }
-			func repeat() -> heap::&[u8] { [7; 4] }
-			func placed() -> heap::&[u8] { WORD }
-			func words() -> heap::&[heap::&[u8]] { ["ab", WORD] }
+			func string() -> heap::*[u8] { "hi" }
+			func array() -> heap::*[u16; 3] { [1, 2, 3] }
+			func repeat() -> heap::*[u8] { [7; 4] }
+			func placed() -> heap::*[u8] { WORD }
+			func words() -> heap::*[heap::*[u8]] { ["ab", WORD] }
 			export {
 				string as "string", array as "array", repeat as "repeat",
 				placed as "placed", words as "words", heap as "heap"
@@ -10953,9 +11375,9 @@ mod tests {
 			memory heap: u32;
 			#[memory_limits{ min_pages = 1 }]
 			memory wide: u64;
-			func hello<M: Memory>() -> M::&[u8] { "hello" }
-			func narrow() -> heap::&[u8] { hello::<M = heap>() }
-			func broad() -> wide::&[u8] { hello::<M = wide>() }
+			func hello<M: Memory>() -> M::*[u8] { "hello" }
+			func narrow() -> heap::*[u8] { hello::<M = heap>() }
+			func broad() -> wide::*[u8] { hello::<M = wide>() }
 			export { narrow as "narrow", broad as "broad", heap as "heap", wide as "wide" }
 		"#;
 		each_policy(source, |store, instance, memory| {
@@ -10978,8 +11400,8 @@ mod tests {
 		let source = r#"
 			memory heap: u32;
 			func one() -> u8 { 1 }
-			func data<T>() -> heap::&[u8] { [one()] }
-			func run() -> heap::&[u8] { data::<T = u8>() }
+			func data<T>() -> heap::*[u8] { [one()] }
+			func run() -> heap::*[u8] { data::<T = u8>() }
 			export { run as "run" }
 		"#;
 		let mut strings = crate::symbols::Keyword::create_interner();
@@ -11004,12 +11426,12 @@ mod tests {
 				memory heap: {size};
 				memory empty: {size};
 				global mut bump: heap::*u8 = heap::DATA_END;
-				const TEXT: heap::&[u8] = "hello";
-				const ENDS: heap::&[heap::*u8; 1] = [heap::DATA_END];
+				const TEXT: heap::*[u8] = "hello";
+				const ENDS: heap::*[heap::*u8; 1] = [heap::DATA_END];
 				func end() -> heap::*u8 {{ heap::DATA_END }}
 				func next() -> heap::*u8 {{ bump.get() }}
-				func text() -> heap::&[u8] {{ TEXT }}
-				func ends() -> heap::&[heap::*u8; 1] {{ ENDS }}
+				func text() -> heap::*[u8] {{ TEXT }}
+				func ends() -> heap::*[heap::*u8; 1] {{ ENDS }}
 				func nothing() -> empty::*u8 {{ empty::DATA_END }}
 				export {{
 					end as "end", next as "next", text as "text",
@@ -11071,20 +11493,20 @@ mod tests {
 			memory heap: u32;
 			struct P(a: u8, b: u32);
 			func slice(i: u32) -> u16 {
-				local s: heap::&[u16] = [10, 20, 30];
+				local s: heap::*[u16] = [10, 20, 30];
 				s[i]
 			}
 			func array(i: u32) -> u8 {
-				local a: heap::&[u8; 3] = "abc";
+				local a: heap::*[u8; 3] = "abc";
 				a[i]
 			}
 			func field(i: u32) -> u32 {
-				local ps: heap::&[P] = [P(1, 2), P(3, 4)];
+				local ps: heap::*[P] = [P(1, 2), P(3, 4)];
 				ps[i].b
 			}
-			func base() -> heap::&[u16] { [10, 20, 30] }
-			func address(i: u32) -> heap::&u16 {
-				local s: heap::&[u16] = [10, 20, 30];
+			func base() -> heap::*[u16] { [10, 20, 30] }
+			func address(i: u32) -> heap::*u16 {
+				local s: heap::*[u16] = [10, 20, 30];
 				s[i].&
 			}
 			export {
@@ -11185,11 +11607,11 @@ mod tests {
 			memory heap: u32;
 			memory wide: u64;
 			func at(i: u64) -> u8 {
-				local s: wide::&[u8] = "xyz";
+				local s: wide::*[u8] = "xyz";
 				s[i]
 			}
 			func array(i: u64) -> u8 {
-				local a: wide::&[u8; 3] = "xyz";
+				local a: wide::*[u8; 3] = "xyz";
 				a[i]
 			}
 			export { at as "at", array as "array", heap as "heap" }
@@ -11208,32 +11630,32 @@ mod tests {
 
 	/// `len` is supplied from the receiver's type: a slice's length is its
 	/// pointer's second half, an array's length is its type's. The methods
-	/// with bodies (`first`, `last`, `as_slice`, `as_slice_mut`) are their
+	/// with bodies (`first`, `last`, `as_slice`, `as_slice`) are their
 	/// defaults, instantiated with the slice or array as `Self`.
 	#[test]
 	fn slice_and_array_methods_lower() {
 		let source = r#"
 			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
-			func slice_len(s: heap::&[u32]) -> u32 { s.len() }
-			func by_path(s: heap::&[u32]) -> u32 { <[u32] as Slice>::len(s) }
+			func slice_len(s: heap::*[u32]) -> u32 { s.len() }
+			func by_path(s: heap::*[u32]) -> u32 { <[u32] as Slice>::len(&s) }
 			func array_len() -> u32 {
-				local a: heap::&[u16; 3] = [1, 2, 3];
+				local a: heap::*[u16; 3] = [1, 2, 3];
 				a.len()
 			}
-			func first(s: heap::&[u32]) -> u32 { s.first().* }
-			func last(s: heap::&[u32]) -> u32 { s.last().* }
+			func first(s: heap::*[u32]) -> u32 { s.first().* }
+			func last(s: heap::*[u32]) -> u32 { s.last().* }
 			func second() -> u16 {
-				local a: heap::&[u16; 3] = [4, 5, 6];
+				local a: heap::*[u16; 3] = [4, 5, 6];
 				a.as_slice()[1]
 			}
 			func slice_of_array_len() -> u32 {
-				local a: heap::&[u16; 3] = [4, 5, 6];
+				local a: heap::*[u16; 3] = [4, 5, 6];
 				a.as_slice().len()
 			}
 			func overwrite(address: u32, v: u8) {
 				local a: heap::*[u8; 2] = intrinsics::transmute(address);
-				a.as_slice_mut()[1] = v;
+				a.as_slice()[1] = v;
 			}
 			export {
 				slice_len as "slice_len", by_path as "by_path",
@@ -11278,7 +11700,7 @@ mod tests {
 		});
 	}
 
-	/// `RawPtr::from_slice`, `subslice` and `subslice_mut` compute element-strided
+	/// `RawPtr::from_slice`, `subslice` and `subslice` compute element-strided
 	/// pointers, accept empty subslices at the end without indexing past it,
 	/// and trap on out-of-bounds or overflowing ranges.
 	#[test]
@@ -11287,16 +11709,16 @@ mod tests {
 			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
 			func write_first(s: heap::*[u32], v: u32) {
-				ptr::RawPtr::from_slice(s).as_ptr().* = v;
+				ptr::RawPtr::from_slice(&s).as_ptr().* = v;
 			}
 			func write_array_first(address: u32, v: u16) {
 				local a: heap::*[u16; 3] = intrinsics::transmute(address);
-				ptr::RawPtr::from_slice(a.as_slice_mut()).as_ptr().* = v;
+				ptr::RawPtr::from_slice(&a.as_slice()).as_ptr().* = v;
 			}
-			func sub_get(s: heap::&[u32], start: u32, len: u32, idx: u32) -> u32 {
+			func sub_get(s: heap::*[u32], start: u32, len: u32, idx: u32) -> u32 {
 				s.subslice(start, len)[idx]
 			}
-			func sub_len(s: heap::&[u32], start: u32, len: u32) -> u32 {
+			func sub_len(s: heap::*[u32], start: u32, len: u32) -> u32 {
 				s.subslice(start, len).len()
 			}
 			func sub_mut_set(
@@ -11306,17 +11728,17 @@ mod tests {
 				idx: u32,
 				v: u32,
 			) {
-				local sub = s.subslice_mut(start, len);
+				local sub = s.subslice(start, len);
 				sub[idx] = v;
 			}
 			func arr_sub() -> u16 {
-				local a: heap::&[u16; 4] = [10, 20, 30, 40];
+				local a: heap::*[u16; 4] = [10, 20, 30, 40];
 				local sub = a.subslice(1, 2);
 				sub[0] + sub[1]
 			}
 			func arr_sub_mut(address: u32, v: u16) {
 				local a: heap::*[u16; 3] = intrinsics::transmute(address);
-				a.subslice_mut(1, 2)[1] = v;
+				a.subslice(1, 2)[1] = v;
 			}
 			export {
 				write_first as "write_first",
@@ -11398,7 +11820,7 @@ mod tests {
 				77
 			);
 
-			// Array subslice, array subslice_mut, and array as_mut.
+			// Array subslice, array subslice, and array as_mut.
 			let arr_sub = instance
 				.get_typed_func::<(), u32>(&mut *store, "arr_sub")
 				.unwrap();
@@ -11433,7 +11855,7 @@ mod tests {
 			#[memory_limits{ min_pages = 1 }]
 			memory other: u32;
 			func at<M: Memory>(address: M::Size, len: M::Size) -> M::*[u32] {
-				ptr::slice_from_parts_mut(intrinsics::transmute(address), len)
+				ptr::slice_from_parts(intrinsics::transmute(address), len)
 			}
 			func fill(value: u32) { at::<M = heap>(64, 3).fill(value); }
 			func copy_across() {
@@ -11442,13 +11864,13 @@ mod tests {
 				src[1] = 2;
 				src[2] = 3;
 				src[3] = 4;
-				at::<M = heap>(128, 4).copy_from(src);
+				at::<M = heap>(128, 4).copy_from(&src);
 			}
 			func shift_right() {
 				local s = at::<M = heap>(128, 5);
-				s.subslice_mut(1, 4).copy_from(s.subslice(0, 4));
+				s.subslice(1, 4).copy_from(&s.subslice(0, 4));
 			}
-			func mismatch() { at::<M = heap>(128, 5).copy_from(at::<M = heap>(128, 4)); }
+			func mismatch() { at::<M = heap>(128, 5).copy_from(&at::<M = heap>(128, 4)); }
 			export {
 				fill as "fill",
 				copy_across as "copy_across",
@@ -11503,32 +11925,32 @@ mod tests {
 			#[memory_limits{ min_pages = 1 }]
 			memory wide: u64;
 			func chunks(len: u32, chunk: u32) -> (u32, u32, u32) {
-				local flat: heap::&[u16] =
-					ptr::slice_from_parts(intrinsics::transmute::<From = u32, Into = heap::&u16>(64), len);
+				local flat: heap::*[u16] =
+					ptr::slice_from_parts(intrinsics::transmute::<From = u32, Into = heap::*u16>(64), len);
 				local (m, rest) = flat.as_chunks(chunk);
 				(m.len(), rest.len(), m.as_flattened().len())
 			}
 			// Writes through the chunks and the rest land in the flat slice.
 			func write(chunk: u32) -> (u16, u16) {
 				local flat: heap::*[u16] =
-					ptr::slice_from_parts_mut(intrinsics::transmute::<From = u32, Into = heap::*u16>(64), 12);
+					ptr::slice_from_parts(intrinsics::transmute::<From = u32, Into = heap::*u16>(64), 12);
 				flat.fill(0);
-				local (m, rest) = flat.as_chunks_mut(chunk);
+				local (m, rest) = flat.as_chunks(chunk);
 				m[1][2] = 100;
-				m.as_flattened_mut()[0] = 5;
+				m.as_flattened()[0] = 5;
 				if (rest.len() != 0) { rest[rest.len() - 1] = 7 };
 				(flat[chunk + 2] + flat[0], flat[11])
 			}
 			func arrays() -> (u32, u8) {
-				local a: heap::&[[u8; 3]; 2] = [[1, 2, 3], [4, 5, 6]];
+				local a: heap::*[[u8; 3]; 2] = [[1, 2, 3], [4, 5, 6]];
 				local f = a.as_flattened();
 				(f.len(), f[4])
 			}
 			func wide_rows() -> (u64, u64, i64) {
 				local flat: wide::*[i64] =
-					ptr::slice_from_parts_mut(intrinsics::transmute::<From = u64, Into = wide::*i64>(64), 6);
+					ptr::slice_from_parts(intrinsics::transmute::<From = u64, Into = wide::*i64>(64), 6);
 				flat.fill(3);
-				local (m, _) = flat.as_chunks_mut(3);
+				local (m, _) = flat.as_chunks(3);
 				m[1][0] = 10;
 				(m.len(), m[1].&.len(), m.as_flattened()[3])
 			}
@@ -11582,7 +12004,7 @@ mod tests {
 		let source = r#"
 			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
-			func sum<M: Memory, T: Integer>(s: M::&[T]) -> T {
+			func sum<M: Memory, T: Integer>(s: M::*[T]) -> T {
 				loop (acc: T = 0, i: M::Size = 0) {
 					if (i == s.len()) { break acc };
 					(acc + s[i], i + 1)
@@ -11590,8 +12012,8 @@ mod tests {
 			}
 			func rem<S: PointerSize>(a: S, b: S) -> S { a % b }
 			func run() -> (i8, u64, u32, u64) {
-				local bytes: heap::&[i8] = [1, 2, 3];
-				local wides: heap::&[u64] = [10, 20];
+				local bytes: heap::*[i8] = [1, 2, 3];
+				local wides: heap::*[u64] = [10, 20];
 				(sum(bytes), sum(wides), rem::<S = u32>(17, 5), rem::<S = u64>(17, 5))
 			}
 			export { run as "run", heap as "heap" }
@@ -11610,13 +12032,13 @@ mod tests {
 		let source = r#"
 			memory heap: u32;
 			memory wide: u64;
-			func len(s: wide::&[u8]) -> u64 { s.len() }
+			func len(s: wide::*[u8]) -> u64 { s.len() }
 			func array_len() -> u64 {
-				local a: wide::&[u8; 5] = "hello";
+				local a: wide::*[u8; 5] = "hello";
 				a.len()
 			}
 			func first() -> u8 {
-				local a: wide::&[u8; 5] = "hello";
+				local a: wide::*[u8; 5] = "hello";
 				a.as_slice().first().*
 			}
 			export {
@@ -11653,18 +12075,18 @@ mod tests {
 			#[fixed_order]
 			struct C(pad: u32, mut z: u32);
 			#[fixed_order]
-			struct B(w: u32, c: C, next: heap::&C);
+			struct B(w: u32, c: C, next: heap::*C);
 			#[fixed_order]
-			struct A(tag: u32, y: heap::&B);
+			struct A(tag: u32, y: heap::*B);
 			#[fixed_order]
 			struct D(pad: u32, e: heap::*C);
-			func explicit(x: heap::&A) -> u32 { x.*.y.*.next.*.z }
-			func implicit(x: heap::&A) -> u32 { x.y.next.z }
-			func inner_explicit(x: heap::&A) -> u32 { x.*.y.*.c.z }
-			func inner(x: heap::&A) -> u32 { x.y.c.z }
-			func address(x: heap::&A) -> heap::&u32 { x.y.next.z.& }
-			func write(d: heap::&D, v: u32) { d.e.z = v; }
-			func bump(d: heap::&D) { d.e.z += 1; }
+			func explicit(x: heap::*A) -> u32 { x.*.y.*.next.*.z }
+			func implicit(x: heap::*A) -> u32 { x.y.next.z }
+			func inner_explicit(x: heap::*A) -> u32 { x.*.y.*.c.z }
+			func inner(x: heap::*A) -> u32 { x.y.c.z }
+			func address(x: heap::*A) -> heap::*u32 { x.y.next.z.& }
+			func write(d: heap::*D, v: u32) { d.e.z = v; }
+			func bump(d: heap::*D) { d.e.z += 1; }
 			export {
 				explicit as "explicit", implicit as "implicit",
 				inner_explicit as "inner_explicit", inner as "inner",
@@ -11720,13 +12142,13 @@ mod tests {
 			memory heap: u32;
 			#[fixed_order]
 			struct Header(len: u8, mut data: [u16; 3], tail: u32);
-			func get(h: heap::&Header, i: u32) -> u16 { h.data[i] }
-			func tail(h: heap::&Header) -> u32 { h.tail }
+			func get(h: heap::*Header, i: u32) -> u16 { h.data[i] }
+			func tail(h: heap::*Header) -> u32 { h.tail }
 			func set(h: heap::*Header, i: u32, v: u16) { h.data[i] = v; }
 			func bump(h: heap::*Header, i: u32) { h.data[i] += 1; }
-			func count(h: heap::&Header) -> u32 { h.data.&.len() }
-			func address(h: heap::&Header) -> heap::&[u16; 3] { h.data.& }
-			func nth(hs: heap::&[Header], i: u32, j: u32) -> u16 {
+			func count(h: heap::*Header) -> u32 { h.data.&.len() }
+			func address(h: heap::*Header) -> heap::*[u16; 3] { h.data.& }
+			func nth(hs: heap::*[Header], i: u32, j: u32) -> u16 {
 				hs[i].data[j]
 			}
 			export {
@@ -11793,10 +12215,10 @@ mod tests {
 		let source = r#"
 			memory heap: u32;
 			const ROW: [u16; 2] = [7, 8];
-			func grid() -> heap::&[[u16; 2]] { [[1, 2], [3, 4], ROW] }
+			func grid() -> heap::*[[u16; 2]] { [[1, 2], [3, 4], ROW] }
 			func at(i: u32, j: u32) -> u16 { grid()[i][j] }
-			func words() -> heap::&[[u8; 3]; 2] { ["abc", "xyz"] }
-			func fives() -> heap::&[[u8; 2]] { [[5; 2]; 3] }
+			func words() -> heap::*[[u8; 3]; 2] { ["abc", "xyz"] }
+			func fives() -> heap::*[[u8; 2]] { [[5; 2]; 3] }
 			export {
 				grid as "grid", at as "at", words as "words", fives as "fives",
 				heap as "heap"
@@ -12116,7 +12538,7 @@ mod tests {
 				}
 
 				pub func load() -> u32 {
-					local p: scratch::&u32 = intrinsics::transmute(0: u32);
+					local p: scratch::*u32 = intrinsics::transmute(0: u32);
 					p.*
 				}
 				"#,
@@ -12194,7 +12616,7 @@ mod tests {
 				package type M: Memory::{ Size == u32 };
 				package const TAG: u8;
 
-				const GREETING: M::&[u8] = "hi";
+				const GREETING: M::*[u8] = "hi";
 				global end_ptr: M::*u8 = M::DATA_END;
 
 				pub func first_byte_plus_tag() -> u8 {
@@ -12613,7 +13035,7 @@ mod tests {
 				p.add(2).sub(1).addr()
 			}
 			func buf_len() -> u32 {
-				local r: heap::&[u8; PAIR_BYTES] = BUF;
+				local r: heap::*[u8; PAIR_BYTES] = BUF;
 				r.len() * 10 + PAIR_ALIGN
 			}
 			export {
@@ -12725,10 +13147,11 @@ mod tests {
 			memory heap: u32;
 
 			struct W<T>(v: T);
+			impl<T: Copy> W<T>: Copy;
 			impl<T: StackValue> W<T> {
 				func make(v: T) -> Self { W(v) }
 				func swap(self: Self, next: T) -> Self { W(next) }
-				func get(self: Self) -> T { self.v }
+				func get(self: Self) -> T { local W(v) = self; v }
 			}
 
 			func pair_sum(a: W<i32>, b: W<i32>) -> i32 {
@@ -12823,26 +13246,26 @@ mod tests {
 			#[memory_limits{ min_pages = 1 }]
 			memory wide: u64;
 			struct Point(x: i32, y: i32);
-			struct Entry(name: wide::&String, id: u32);
+			struct Entry(name: wide::*String, id: u32);
 
-			const PT: heap::&Point = static::<heap> Point(10, 20);
-			global G: heap::&Entry = static::<heap> Entry(static::<wide> "add", 42);
+			const PT: heap::*Point = static::<heap> Point(10, 20);
+			global G: heap::*Entry = static::<heap> Entry(static::<wide> "add", 42);
 
-			func place<M: Memory>() -> M::&Point {
+			func place<M: Memory>() -> M::*Point {
 				static::<M> Point(3, 4)
 			}
 
 			func read_const() -> i32 { PT.x + PT.y }
 			func read_global_id() -> u32 { G.get().id }
-			func read_global_name() -> wide::&String { G.get().name }
-			func addr_a() -> heap::&Point { static::<heap> Point(10, 20) }
-			func addr_pt() -> heap::&Point { PT }
+			func read_global_name() -> wide::*String { intrinsics::transmute_copy(&G.get().name) }
+			func addr_a() -> heap::*Point { static::<heap> Point(10, 20) }
+			func addr_pt() -> heap::*Point { PT }
 			func generic_sum() -> i32 {
 				local a = place::<M = heap>();
 				local b = place::<M = wide>();
 				a.x + a.y + b.x + b.y
 			}
-			func string_bytes() -> heap::&[u8; 5] {
+			func string_bytes() -> heap::*[u8; 5] {
 				static::<heap> "hello"
 			}
 			export {
@@ -12908,6 +13331,408 @@ mod tests {
 				.call(&mut *store, ())
 				.unwrap();
 			assert_eq!(read_bytes(store, memory, addr.into(), 5), b"hello");
+		});
+	}
+
+	#[test]
+	fn borrow_mut_copy_out_executes_correctly() {
+		let source = r#"
+			#[memory_limits{ min_pages = 1 }]
+			memory heap: u32;
+
+			struct Counter(mut value: u32, mut steps: u32);
+
+			impl Counter {
+				func bump(&mut self: Self, by: u32) -> u32 {
+					local old = self.value;
+					self.value += by;
+					self.steps += 1;
+					if (by == 0) {
+						return old;
+					};
+					old
+				}
+			}
+
+			func inc(&mut x: u32) {
+				x += 1;
+			}
+
+			func swap(&mut a: u32, &mut b: u32) {
+				local tmp = a;
+				a = b;
+				b = tmp;
+			}
+
+			func add_from(&src: u32, &mut dst: u32) {
+				dst += src;
+			}
+
+			func test_inc(start: u32) -> u32 {
+				local mut x = start;
+				inc(&mut x);
+				inc(&mut x);
+				x
+			}
+
+			func test_swap(a0: u32, b0: u32) -> u32 {
+				local mut a = a0;
+				local mut b = b0;
+				swap(&mut a, &mut b);
+				a * 100 + b
+			}
+
+			func test_struct_method() -> u32 {
+				local mut c = Counter{ value = 10, steps = 0 };
+				local prev1 = c.bump(5);
+				local prev2 = c.bump(0);
+				prev1 * 1000 + prev2 * 10 + c.steps
+			}
+
+			func test_tuple_borrows() -> u32 {
+				local a: u32 = 7;
+				local mut b: u32 = 35;
+				local args = (&a, &mut b);
+				add_from(args);
+				b
+			}
+
+			global mut idx_calls: u32 = 0;
+
+			func next_idx() -> u32 {
+				idx_calls.set(idx_calls.get() + 1);
+				1
+			}
+
+			func test_memory_write_back() -> u32 {
+				local p = ptr::RawPtr::<Mem = heap, T = Counter>::from_addr(64).as_ptr();
+				p.* = Counter{ value = 20, steps = 1 };
+				inc(&mut p.value);
+				p.value
+			}
+
+			func test_indexed_memory_single_eval() -> u32 {
+				idx_calls.set(0);
+				local arr = ptr::RawPtr::<Mem = heap, T = [u32; 4]>::from_addr(128).as_ptr();
+				arr[1] = 10;
+				inc(&mut arr[next_idx()]);
+				arr[1] * 10 + idx_calls.get()
+			}
+
+			export {
+				heap as "heap",
+				test_inc as "test_inc",
+				test_swap as "test_swap",
+				test_struct_method as "test_struct_method",
+				test_tuple_borrows as "test_tuple_borrows",
+				test_memory_write_back as "test_memory_write_back",
+				test_indexed_memory_single_eval as "test_indexed_memory_single_eval",
+			}
+		"#;
+
+		each_policy(source, |store, instance, _memory| {
+			let inc_res = instance
+				.get_typed_func::<u32, u32>(&mut *store, "test_inc")
+				.unwrap()
+				.call(&mut *store, 40)
+				.unwrap();
+			assert_eq!(inc_res, 42);
+
+			let swap_res = instance
+				.get_typed_func::<(u32, u32), u32>(&mut *store, "test_swap")
+				.unwrap()
+				.call(&mut *store, (3, 7))
+				.unwrap();
+			assert_eq!(swap_res, 703);
+
+			let method_res = instance
+				.get_typed_func::<(), u32>(&mut *store, "test_struct_method")
+				.unwrap()
+				.call(&mut *store, ())
+				.unwrap();
+			// prev1 = 10, prev2 = 15, steps = 2 -> 10*1000 + 15*10 + 2 = 10152
+			assert_eq!(method_res, 10152);
+
+			let tuple_res = instance
+				.get_typed_func::<(), u32>(&mut *store, "test_tuple_borrows")
+				.unwrap()
+				.call(&mut *store, ())
+				.unwrap();
+			assert_eq!(tuple_res, 42);
+
+			let mem_res = instance
+				.get_typed_func::<(), u32>(
+					&mut *store,
+					"test_memory_write_back",
+				)
+				.unwrap()
+				.call(&mut *store, ())
+				.unwrap();
+			assert_eq!(mem_res, 21);
+
+			let idx_res = instance
+				.get_typed_func::<(), u32>(
+					&mut *store,
+					"test_indexed_memory_single_eval",
+				)
+				.unwrap()
+				.call(&mut *store, ())
+				.unwrap();
+			// arr[1] becomes 11, and next_idx() is called exactly once -> 11*10 + 1 = 111
+			assert_eq!(idx_res, 111);
+		});
+	}
+
+	/// A function called as a value returns its copy-outs as part of its
+	/// value, and writes nothing back; called by its name, it writes back.
+	#[test]
+	fn a_function_value_returns_its_copy_outs() {
+		let source = r#"
+			#[memory_limits{ min_pages = 1 }]
+			memory heap: u32;
+
+			func inc(&mut x: u32) -> u32 {
+				x += 1;
+				x * 10
+			}
+
+			func bump(&mut p: heap::*u32) -> u32 {
+				p.* += 1;
+				p.*
+			}
+
+			func both(&mut x: u32, &mut y: u32) {
+				x += 1;
+				y += 2;
+			}
+
+			func call_mut<F: Function::{ Args == u32, Result == (u32, u32) }>(
+				f: F,
+				v: u32,
+			) -> (u32, u32) {
+				f(v)
+			}
+
+			func call_ptr<F: Function::{ Args == heap::*u32, Result == u32 }>(
+				f: F,
+				p: heap::*u32,
+			) -> u32 {
+				f(p)
+			}
+
+			func at() -> heap::*u32 {
+				ptr::RawPtr::<Mem = heap, T = u32>::from_addr(16).as_ptr()
+			}
+
+			func test_generic() -> u32 {
+				local mut a: u32 = 5;
+				local (r, next) = call_mut(inc, a);
+				a = next;
+				r + a
+			}
+
+			func test_pointer() -> u32 {
+				at().* = 4;
+				call_ptr(bump, at()) * 10 + at().*
+			}
+
+			func test_held() -> u32 {
+				local f = both;
+				local (x, y) = f(1, 5);
+				x * 10 + y
+			}
+
+			func test_by_name() -> u32 {
+				local mut a: u32 = 1;
+				inc(&mut a) + a
+			}
+
+			export {
+				heap as "heap",
+				test_generic as "test_generic",
+				test_pointer as "test_pointer",
+				test_held as "test_held",
+				test_by_name as "test_by_name",
+			}
+		"#;
+
+		each_policy(source, |store, instance, _memory| {
+			let call = |store: &mut wasmtime::Store<()>, name: &str| {
+				instance
+					.get_typed_func::<(), u32>(&mut *store, name)
+					.unwrap()
+					.call(&mut *store, ())
+					.unwrap()
+			};
+			assert_eq!(call(store, "test_generic"), 66);
+			assert_eq!(call(store, "test_pointer"), 55);
+			assert_eq!(call(store, "test_held"), 27);
+			assert_eq!(call(store, "test_by_name"), 22);
+		});
+	}
+
+	/// A generic `&mut` parameter gives back what its instance's `CopyOut`
+	/// says: a value is copied out, a pointer gives nothing back and its
+	/// writes reach memory through it.
+	#[test]
+	fn a_generic_mut_parameter_copies_out_by_its_instance() {
+		let source = r#"
+			#[memory_limits{ min_pages = 1 }]
+			memory heap: u32;
+
+			func set<T: StackValue::{ CopyOut == T }>(&mut x: T, v: T) {
+				x = v;
+			}
+
+			func bump(&mut p: heap::*u32) {
+				p.* += 1;
+			}
+
+			func keep<T: StackValue>(&mut x: T) {}
+
+			func pass<T: StackValue>(&mut x: T) {
+				keep(x);
+			}
+
+			func test_value() -> u32 {
+				local mut a: u32 = 1;
+				set(&mut a, 7);
+				pass(&mut a);
+				a
+			}
+
+			func test_pointer() -> u32 {
+				local mut p =
+					ptr::RawPtr::<Mem = heap, T = u32>::from_addr(16).as_ptr();
+				p.* = 4;
+				bump(&mut p);
+				pass(&mut p);
+				p.*
+			}
+
+			export {
+				heap as "heap",
+				test_value as "test_value",
+				test_pointer as "test_pointer",
+			}
+		"#;
+
+		each_policy(source, |store, instance, _memory| {
+			let call = |store: &mut wasmtime::Store<()>, name: &str| {
+				instance
+					.get_typed_func::<(), u32>(&mut *store, name)
+					.unwrap()
+					.call(&mut *store, ())
+					.unwrap()
+			};
+			assert_eq!(call(store, "test_value"), 7);
+			assert_eq!(call(store, "test_pointer"), 5);
+		});
+	}
+
+	#[test]
+	fn local_mut_bindings_name_the_place_they_borrow() {
+		let source = r#"
+			#[memory_limits{ min_pages = 1 }]
+			memory heap: u32;
+
+			struct Pair(mut a: u32, mut b: u32);
+
+			func inc(&mut x: u32) {
+				x += 1;
+			}
+
+			func look(&x: u32) -> u32 {
+				x
+			}
+
+			func inc_twice(&mut x: u32) {
+				local &mut r = x;
+				inc(r);
+				inc(r);
+			}
+
+			// Every write through `r` reaches `a`, and reads see them.
+			func test_lend_twice() -> u32 {
+				local mut a: u32 = 0;
+				local &mut r = &mut a;
+				inc(r);
+				r += 1;
+				inc(r);
+				r + a * 10
+			}
+
+			// Lent shared, to a call or a binding, `r` reads its place.
+			func test_lend_shared() -> u32 {
+				local mut a: u32 = 1;
+				local &mut r = &mut a;
+				inc(r);
+				local &q = &r;
+				local n = look(q);
+				inc(r);
+				look(&r) * 10 + n
+			}
+
+			func test_fields() -> u32 {
+				local mut p = Pair{ a = 1, b = 2 };
+				local &mut r = &mut p;
+				inc(&mut r.a);
+				r.b = 3;
+				local &mut q = &mut r.b;
+				inc(q);
+				p.a * 10 + p.b
+			}
+
+			// A moved binding names the same place.
+			func test_moved(k: u32) -> u32 {
+				local mut a: u32 = 0;
+				local &mut r = match (k) { 0 => &mut a, _ => &mut a };
+				inc(r);
+				local &mut q = r;
+				inc(q);
+				a
+			}
+
+			func test_in_loop() -> u32 {
+				local mut a: u32 = 5;
+				local &mut r = &mut a;
+				loop (n: u32 = 0) {
+					if (n == 3) { break };
+					inc(r);
+					continue (n + 1);
+				};
+				inc_twice(&mut a);
+				a
+			}
+
+			export {
+				heap as "heap",
+				test_lend_twice as "test_lend_twice",
+				test_lend_shared as "test_lend_shared",
+				test_fields as "test_fields",
+				test_moved as "test_moved",
+				test_in_loop as "test_in_loop",
+			}
+		"#;
+
+		each_policy(source, |store, instance, _memory| {
+			let call = |store: &mut wasmtime::Store<()>, name: &str| {
+				instance
+					.get_typed_func::<(), u32>(&mut *store, name)
+					.unwrap()
+					.call(&mut *store, ())
+					.unwrap()
+			};
+			assert_eq!(call(store, "test_lend_twice"), 33);
+			assert_eq!(call(store, "test_lend_shared"), 32);
+			assert_eq!(call(store, "test_fields"), 24);
+			assert_eq!(call(store, "test_in_loop"), 10);
+			let moved = instance
+				.get_typed_func::<u32, u32>(&mut *store, "test_moved")
+				.unwrap()
+				.call(&mut *store, 1)
+				.unwrap();
+			assert_eq!(moved, 2);
 		});
 	}
 }

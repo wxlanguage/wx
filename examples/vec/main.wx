@@ -29,7 +29,7 @@ impl BumpAllocator {
 impl BumpAllocator: Allocator {
     type Mem = heap;
 
-    func allocate(self: heap::*Self, layout: Layout<heap>) -> heap::*u8 {
+    func allocate(&mut self: heap::*Self, layout: Layout<heap>) -> heap::*u8 {
         local aligned_next = self.next.align_up(layout.align());
         self.next = aligned_next.add(layout.size());
         aligned_next.as_ptr()
@@ -40,14 +40,14 @@ pub struct Vec<T>(
     mut buf: RawPtr<heap, T>,
     mut len: u32,
     mut cap: u32,
-    alloc: heap::*BumpAllocator,
+    alloc: RawPtr<heap, BumpAllocator>,
 );
 
 impl<
-    T: StackValue + Sized::{ const SIZE: heap::Size, const ALIGN: heap::Size },
+    T: Copy + StackValue + Sized::{ const SIZE: heap::Size, const ALIGN: heap::Size },
 > Vec<T> {
     #[inline]
-    pub func new(alloc: heap::*BumpAllocator) -> Self {
+    pub func new(alloc: RawPtr<heap, BumpAllocator>) -> Self {
         Self{ buf = RawPtr::null(), len = 0, cap = 0, alloc }
     }
 
@@ -55,20 +55,22 @@ impl<
     // it — the shape callers actually want, since every other method is on
     // `heap::*Self`.
     #[inline]
-    pub func new_in(alloc: heap::*BumpAllocator) -> heap::*Self {
-        alloc.allocate_value(Self::new(alloc))
+    pub func new_in(&mut alloc: heap::*BumpAllocator) -> heap::*Self {
+        local alloc_ptr = RawPtr::from_ptr(&alloc);
+        alloc.allocate_value(Self::new(alloc_ptr))
     }
 
-    pub func push(self: heap::*Self, value: T) {
+    pub func push(&mut self: heap::*Self, value: T) {
         if (self.len == self.cap) {
             local new_cap = if (self.cap == 0) { 4 } else { self.cap * 2 };
-            local new_buf = self.alloc.allocate(Layout::array::<T>(new_cap));
+            local new_buf = self.alloc.as_ptr().allocate(Layout::array::<T>(new_cap));
+            local new_buf_raw = RawPtr::from_ptr(&new_buf);
             intrinsics::memory_copy(
                 new_buf,
-                self.buf.cast::<U = u8>().as_ref(),
+                self.buf.cast::<U = u8>().as_ptr(),
                 self.len * T::SIZE,
             );
-            self.buf = RawPtr::from_ptr(intrinsics::transmute(new_buf));
+            self.buf = new_buf_raw.cast();
             self.cap = new_cap;
         }
 
@@ -77,23 +79,23 @@ impl<
     }
 
     #[inline]
-    pub func get(self: heap::*Self, index: u32) -> T {
+    pub func get(&self: heap::*Self, index: u32) -> T {
         self.buf.add(index).as_ptr().*
     }
 
     #[inline]
-    pub func len(self: heap::*Self) -> u32 {
+    pub func len(&self: heap::*Self) -> u32 {
         self.len
     }
 
     #[inline]
-    pub func capacity(self: heap::*Self) -> u32 {
+    pub func capacity(&self: heap::*Self) -> u32 {
         self.cap
     }
 
     #[inline]
-    pub func as_slice(self: heap::*Self) -> heap::&[T] {
-        ptr::slice_from_parts(self.buf.as_ref(), self.len)
+    pub func as_slice(&self: heap::*Self) -> heap::*[T] {
+        ptr::slice_from_parts(self.buf.as_ptr(), self.len)
     }
 }
 
@@ -112,7 +114,7 @@ func bootstrap_allocator() -> heap::*BumpAllocator {
 // Pushes 1..=10 through three reallocations and returns their sum (55).
 pub func demo() -> i32 {
     local alloc = bootstrap_allocator();
-    local v = Vec::new_in(alloc);
+    local v = Vec::new_in(&mut alloc);
 
     loop (n: i32 = 1) {
         if (n > 10) { break };

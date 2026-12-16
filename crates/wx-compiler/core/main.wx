@@ -14,10 +14,7 @@ use intrinsics::*;
 
 /// Pointers and the functions over them, reached as `ptr::address(p)`.
 pub mod ptr;
-use ptr::{
-    RawPtr, address, from_flat_parts, from_raw_parts, slice_from_parts,
-    slice_from_parts_mut,
-};
+use ptr::{RawPtr, address, from_flat_parts, from_raw_parts, slice_from_parts};
 
 /// UTF-8 text.
 pub mod string;
@@ -132,11 +129,11 @@ pub trait Not: StackValue {
 }
 
 pub trait PartialEq: StackValue {
-    func eq(self: Self, other: Self) -> Bool;
+    func eq(&self: Self, &other: Self) -> Bool;
 
     #[inline]
-    func ne(self: Self, other: Self) -> Bool {
-        !self.eq(other)
+    func ne(&self: Self, &other: Self) -> Bool {
+        !self.eq(&other)
     }
 }
 
@@ -149,11 +146,18 @@ pub trait PartialEq: StackValue {
 /// comparison.
 pub trait Eq: PartialEq {}
 
+/// Bitwise duplication: a value whose stack bits are a valid second value, so
+/// reusing it needs no user code. Primitives, enums, items, references and
+/// tuples of `Copy` types are `Copy` by compiler rule; pointers, slices and
+/// arrays never are. A struct opts in with an empty impl (`impl S: Copy;`),
+/// and every field must be `Copy` under the impl's bounds.
+pub trait Copy: StackValue {}
+
 pub trait PartialOrd: PartialEq {
-    func lt(self: Self, other: Self) -> Bool;
-    func le(self: Self, other: Self) -> Bool;
-    func gt(self: Self, other: Self) -> Bool;
-    func ge(self: Self, other: Self) -> Bool;
+    func lt(&self: Self, &other: Self) -> Bool;
+    func le(&self: Self, &other: Self) -> Bool;
+    func gt(&self: Self, &other: Self) -> Bool;
+    func ge(&self: Self, &other: Self) -> Bool;
 }
 
 /// Its number is part of its contract (the sign of the comparison), so
@@ -166,7 +170,7 @@ pub enum Ordering(pub value: i8) {
 
 impl Ordering {
     #[inline]
-    pub func of<T: PartialOrd>(a: T, b: T) -> Ordering {
+    pub func of<T: PartialOrd>(&a: T, &b: T) -> Ordering {
         // SAFETY: a `Bool` is 0 or 1, both valid `i8`s, so the difference is
         // -1, 0 or 1: one of `Ordering`'s cases.
         transmute::<Into = Ordering>(
@@ -309,8 +313,10 @@ impl Char: Default {
 // NOTE: an enum with a payload (`Some(T)`, `None`) would hold no value when
 // none and need no `Default`; it replaces this struct with the same methods.
 // Until then `none` needs `T: Default`, which pointers and tuples cannot
-// meet (see `Default`), so `Option<M::&T>` has no `none`.
+// meet (see `Default`), so `Option<M::*T>` has no `none`.
 pub struct Option<T: StackValue>(is_some: Bool, value: T);
+
+impl<T: Copy> Option<T>: Copy;
 
 impl<T: StackValue> Option<T> {
     /// The value `value`.
@@ -332,14 +338,16 @@ impl<T: StackValue> Option<T> {
     /// The value. Traps on none.
     #[inline]
     pub func unwrap(self: Self) -> T {
-        if (!self.is_some) { trap() };
-        self.value
+        local Option{ is_some, value } = self;
+        if (!is_some) { trap() };
+        value
     }
 
     /// The value, or `fallback` on none.
     #[inline]
     pub func unwrap_or(self: Self, fallback: T) -> T {
-        if (self.is_some) { self.value } else { fallback }
+        local Option{ is_some, value } = self;
+        if (is_some) { value } else { fallback }
     }
 }
 
@@ -365,7 +373,7 @@ pub func None<T: Default>() -> Option<T> {
 }
 
 pub trait Ord: PartialOrd + Eq {
-    func cmp(self: Self, other: Self) -> Ordering;
+    func cmp(&self: Self, &other: Self) -> Ordering;
 
     #[inline]
     func min(self: Self, other: Self) -> Self {
@@ -394,16 +402,16 @@ pub trait Ord: PartialOrd + Eq {
 pub trait Slice {
     type Value;
 
-    func len<M: Memory>(self: M::&Self) -> M::Size;
+    func len<M: Memory>(&self: M::*Self) -> M::Size;
 
     #[inline]
-    func first<M: Memory>(self: M::&Self) -> M::&Self::Value {
+    func first<M: Memory>(&self: M::*Self) -> M::*Self::Value {
         if (self.len() == 0) { trap() };
         self[0].&
     }
 
     #[inline]
-    func last<M: Memory>(self: M::&Self) -> M::&Self::Value {
+    func last<M: Memory>(&self: M::*Self) -> M::*Self::Value {
         if (self.len() == 0) { trap() };
         self[self.len() - 1].&
     }
@@ -411,41 +419,24 @@ pub trait Slice {
     /// The `length` values of `self` starting at `start`. Traps if out of bounds.
     #[inline]
     func subslice<M: Memory>(
-        self: M::&Self,
-        start: M::Size,
-        length: M::Size,
-    ) -> M::&[Self::Value] where (
-        Self: Slice::{ Value: Sized::{ const SIZE: M::Size } },
-    ) {
-        if (start > self.len() || length > self.len() - start) { trap() };
-        // SAFETY: the check keeps the run inside `self`, which starts at its
-        // address even when empty.
-        local ptr = RawPtr::<Mem = M, T = Self::Value>::from_addr(address(self))
-            .add(start);
-        slice_from_parts(ptr.as_ref(), length)
-    }
-
-    /// The exclusive `length` values of `self` starting at `start`. Traps if out of bounds.
-    #[inline]
-    func subslice_mut<M: Memory>(
-        self: M::*Self,
+        &self: M::*Self,
         start: M::Size,
         length: M::Size,
     ) -> M::*[Self::Value] where (
         Self: Slice::{ Value: Sized::{ const SIZE: M::Size } },
     ) {
         if (start > self.len() || length > self.len() - start) { trap() };
-        // SAFETY: as in `subslice`; the run is part of `self`, which is
-        // exclusive, so the result is too.
-        local ptr = RawPtr::<Mem = M, T = Self::Value>::from_addr(address(self))
+        // SAFETY: the check keeps the run inside `self`, which starts at its
+        // address even when empty.
+        local ptr = RawPtr::<Mem = M, T = Self::Value>::from_addr(address(&self))
             .add(start);
-        slice_from_parts_mut(ptr.as_ptr(), length)
+        slice_from_parts(ptr.as_ptr(), length)
     }
 
     /// Sets every value of `self` to `value`.
     #[inline]
-    func fill<M: Memory>(self: M::*Self, value: Self::Value) where (
-        Self: Slice::{ Value: StackValue + Sized },
+    func fill<M: Memory>(&mut self: M::*Self, value: Self::Value) where (
+        Self: Slice::{ Value: StackValue + Sized + Copy },
     ) {
         loop (i: M::Size = 0) {
             if (i == self.len()) { break };
@@ -459,15 +450,15 @@ pub trait Slice {
     /// the same `Size`.
     #[inline]
     func copy_from<M: Memory, Src: Memory::{ Size == M::Size }>(
-        self: M::*Self,
-        src: Src::&[Self::Value],
+        &mut self: M::*Self,
+        &src: Src::*[Self::Value],
     ) where (Self: Slice::{ Value: Sized::{ const SIZE: M::Size } }) {
         if (self.len() != src.len()) { trap() };
-        // SAFETY: both runs are `self.len()` values of one type, and `self`
-        // is exclusive, so each value written over is replaced by a valid one.
+        // SAFETY: both runs are `self.len()` values of one type, so each
+        // value written over is replaced by a valid one.
         memory_copy(
-            RawPtr::<Mem = M, T = u8>::from_addr(address(self)).as_ptr(),
-            RawPtr::<Mem = Src, T = u8>::from_addr(address(src)).as_ref(),
+            RawPtr::<Mem = M, T = u8>::from_addr(address(&self)).as_ptr(),
+            RawPtr::<Mem = Src, T = u8>::from_addr(address(&src)).as_ptr(),
             self.len() * <Self::Value as Sized>::SIZE,
         );
     }
@@ -475,17 +466,17 @@ pub trait Slice {
     /// `self` as consecutive chunks of `len` values, and the values left
     /// over at its end, fewer than `len`. Traps if `len` is zero.
     #[inline]
-    func as_chunks<M: Memory>(self: M::&Self, len: M::Size) -> (
-        M::&[[Self::Value]],
-        M::&[Self::Value],
+    func as_chunks<M: Memory>(&self: M::*Self, len: M::Size) -> (
+        M::*[[Self::Value]],
+        M::*[Self::Value],
     ) where (Self: Slice::{ Value: Sized::{ const SIZE: M::Size } }) {
         if (len == 0) { trap() };
         local count = self.len() / len;
         local chunked = count * len;
         // SAFETY: the chunks cover `count * len` values, at most `self`'s.
         (
-            from_flat_parts::<P = M::&[[Self::Value]]>(
-                address(self),
+            from_flat_parts::<P = M::*[[Self::Value]]>(
+                address(&self),
                 (count, len),
             ),
             self.subslice(chunked, self.len() - chunked),
@@ -496,35 +487,7 @@ pub trait Slice {
     /// its end, fewer than a vector's lanes. A vector is laid out as its
     /// lanes' array, so this is `self` in place, wherever it starts.
     #[inline]
-    func as_vectors<M: Memory>(self: M::&Self) -> (
-        M::&[Self::Value::Vector],
-        M::&[Self::Value],
-    ) where (
-        Self: Slice::{
-            Value: Lane::{ Vector: Vector::{ const LANES: M::Size } },
-        },
-    ) {
-        local lanes: M::Size = Self::Value::Vector::LANES;
-        local count = self.len() / lanes;
-        // SAFETY: both parts lie inside `self` by construction (`count *
-        // lanes` is at most its length), so neither is checked: the tail
-        // starts past the vectors' `count * 16` bytes. Any 16 bytes of lanes
-        // are a valid vector.
-        (
-            from_flat_parts::<P = M::&[Self::Value::Vector]>(
-                address(self),
-                count,
-            ),
-            from_flat_parts::<P = M::&[Self::Value]>(
-                address(self) + count * 16,
-                self.len() - count * lanes,
-            ),
-        )
-    }
-
-    /// The exclusive `as_vectors`.
-    #[inline]
-    func as_vectors_mut<M: Memory>(self: M::*Self) -> (
+    func as_vectors<M: Memory>(&self: M::*Self) -> (
         M::*[Self::Value::Vector],
         M::*[Self::Value],
     ) where (
@@ -540,33 +503,13 @@ pub trait Slice {
         // are a valid vector.
         (
             from_flat_parts::<P = M::*[Self::Value::Vector]>(
-                address(self),
+                address(&self),
                 count,
             ),
             from_flat_parts::<P = M::*[Self::Value]>(
-                address(self) + count * 16,
+                address(&self) + count * 16,
                 self.len() - count * lanes,
             ),
-        )
-    }
-
-    /// The exclusive `as_chunks`.
-    #[inline]
-    func as_chunks_mut<M: Memory>(self: M::*Self, len: M::Size) -> (
-        M::*[[Self::Value]],
-        M::*[Self::Value],
-    ) where (Self: Slice::{ Value: Sized::{ const SIZE: M::Size } }) {
-        if (len == 0) { trap() };
-        local count = self.len() / len;
-        local chunked = count * len;
-        // SAFETY: as in `as_chunks`; the chunks are part of `self`, which is
-        // exclusive.
-        (
-            from_flat_parts::<P = M::*[[Self::Value]]>(
-                address(self),
-                (count, len),
-            ),
-            self.subslice_mut(chunked, self.len() - chunked),
         )
     }
 
@@ -574,27 +517,13 @@ pub trait Slice {
     /// row after row.
     #[inline]
     func as_flattened<M: Memory>(
-        self: M::&Self,
-    ) -> M::&[<Self::Value as Slice>::Value] where (
-        Self: Slice::{ Value: Slice::{ Value: Sized } },
-    ) {
-        local cols = if (self.len() == 0) { 0 } else { self[0].&.len() };
-        slice_from_parts(
-            RawPtr::from_addr(address(self)).as_ref(),
-            self.len() * cols,
-        )
-    }
-
-    /// The exclusive `as_flattened`.
-    #[inline]
-    func as_flattened_mut<M: Memory>(
-        self: M::*Self,
+        &self: M::*Self,
     ) -> M::*[<Self::Value as Slice>::Value] where (
         Self: Slice::{ Value: Slice::{ Value: Sized } },
     ) {
         local cols = if (self.len() == 0) { 0 } else { self[0].&.len() };
-        slice_from_parts_mut(
-            RawPtr::from_addr(address(self)).as_ptr(),
+        slice_from_parts(
+            RawPtr::from_addr(address(&self)).as_ptr(),
             self.len() * cols,
         )
     }
@@ -606,21 +535,16 @@ pub trait Slice {
 pub trait Array: Slice {
     const LEN: int;
 
-    func as_slice<Mem: Memory>(self: Mem::&Self) -> Mem::&[Self::Value] where (
+    func as_slice<Mem: Memory>(&self: Mem::*Self) -> Mem::*[Self::Value] where (
         Self: Sized + Array::{ const LEN: Mem::Size, Value: Sized },
     ) {
         // SAFETY: an array's pointer is its first value's address, and `LEN`
         // values follow it.
-        slice_from_parts(transmute(self), Self::LEN)
-    }
-
-    func as_slice_mut<Mem: Memory>(
-        self: Mem::*Self,
-    ) -> Mem::*[Self::Value] where (
-        Self: Sized + Array::{ const LEN: Mem::Size, Value: Sized },
-    ) {
-        // SAFETY: as in `as_slice`; the slice is the exclusive array's.
-        slice_from_parts_mut(transmute(self), Self::LEN)
+        slice_from_parts(
+            RawPtr::<Mem = Mem, T = Self::Value>::from_addr(address(&self))
+                .as_ptr(),
+            Self::LEN,
+        )
     }
 }
 
@@ -1993,288 +1917,288 @@ impl Bool: Not {
 
 impl f32: PartialEq {
     #[inline]
-    func eq(self: Self, other: Self) -> Bool {
+    func eq(&self: Self, &other: Self) -> Bool {
         f32_eq(self, other)
     }
 
     #[inline]
-    func ne(self: Self, other: Self) -> Bool {
+    func ne(&self: Self, &other: Self) -> Bool {
         f32_ne(self, other)
     }
 }
 
 impl f64: PartialEq {
     #[inline]
-    func eq(self: Self, other: Self) -> Bool {
+    func eq(&self: Self, &other: Self) -> Bool {
         f64_eq(self, other)
     }
 
     #[inline]
-    func ne(self: Self, other: Self) -> Bool {
+    func ne(&self: Self, &other: Self) -> Bool {
         f64_ne(self, other)
     }
 }
 
 impl i32: PartialOrd {
     #[inline]
-    func lt(self: Self, other: Self) -> Bool {
+    func lt(&self: Self, &other: Self) -> Bool {
         i32_lt(self, other)
     }
 
     #[inline]
-    func le(self: Self, other: Self) -> Bool {
+    func le(&self: Self, &other: Self) -> Bool {
         i32_le(self, other)
     }
 
     #[inline]
-    func gt(self: Self, other: Self) -> Bool {
+    func gt(&self: Self, &other: Self) -> Bool {
         i32_gt(self, other)
     }
 
     #[inline]
-    func ge(self: Self, other: Self) -> Bool {
+    func ge(&self: Self, &other: Self) -> Bool {
         i32_ge(self, other)
     }
 }
 
 impl u32: PartialOrd {
     #[inline]
-    func lt(self: Self, other: Self) -> Bool {
+    func lt(&self: Self, &other: Self) -> Bool {
         u32_lt(self, other)
     }
 
     #[inline]
-    func le(self: Self, other: Self) -> Bool {
+    func le(&self: Self, &other: Self) -> Bool {
         u32_le(self, other)
     }
 
     #[inline]
-    func gt(self: Self, other: Self) -> Bool {
+    func gt(&self: Self, &other: Self) -> Bool {
         u32_gt(self, other)
     }
 
     #[inline]
-    func ge(self: Self, other: Self) -> Bool {
+    func ge(&self: Self, &other: Self) -> Bool {
         u32_ge(self, other)
     }
 }
 
 impl i64: PartialOrd {
     #[inline]
-    func lt(self: Self, other: Self) -> Bool {
+    func lt(&self: Self, &other: Self) -> Bool {
         i64_lt(self, other)
     }
 
     #[inline]
-    func le(self: Self, other: Self) -> Bool {
+    func le(&self: Self, &other: Self) -> Bool {
         i64_le(self, other)
     }
 
     #[inline]
-    func gt(self: Self, other: Self) -> Bool {
+    func gt(&self: Self, &other: Self) -> Bool {
         i64_gt(self, other)
     }
 
     #[inline]
-    func ge(self: Self, other: Self) -> Bool {
+    func ge(&self: Self, &other: Self) -> Bool {
         i64_ge(self, other)
     }
 }
 
 impl u64: PartialOrd {
     #[inline]
-    func lt(self: Self, other: Self) -> Bool {
+    func lt(&self: Self, &other: Self) -> Bool {
         u64_lt(self, other)
     }
 
     #[inline]
-    func le(self: Self, other: Self) -> Bool {
+    func le(&self: Self, &other: Self) -> Bool {
         u64_le(self, other)
     }
 
     #[inline]
-    func gt(self: Self, other: Self) -> Bool {
+    func gt(&self: Self, &other: Self) -> Bool {
         u64_gt(self, other)
     }
 
     #[inline]
-    func ge(self: Self, other: Self) -> Bool {
+    func ge(&self: Self, &other: Self) -> Bool {
         u64_ge(self, other)
     }
 }
 
 impl i8: PartialOrd {
     #[inline]
-    func lt(self: Self, other: Self) -> Bool {
+    func lt(&self: Self, &other: Self) -> Bool {
         self.extend_i32() < other.extend_i32()
     }
 
     #[inline]
-    func le(self: Self, other: Self) -> Bool {
+    func le(&self: Self, &other: Self) -> Bool {
         self.extend_i32() <= other.extend_i32()
     }
 
     #[inline]
-    func gt(self: Self, other: Self) -> Bool {
+    func gt(&self: Self, &other: Self) -> Bool {
         self.extend_i32() > other.extend_i32()
     }
 
     #[inline]
-    func ge(self: Self, other: Self) -> Bool {
+    func ge(&self: Self, &other: Self) -> Bool {
         self.extend_i32() >= other.extend_i32()
     }
 }
 
 impl u8: PartialOrd {
     #[inline]
-    func lt(self: Self, other: Self) -> Bool {
+    func lt(&self: Self, &other: Self) -> Bool {
         self.extend_u32() < other.extend_u32()
     }
 
     #[inline]
-    func le(self: Self, other: Self) -> Bool {
+    func le(&self: Self, &other: Self) -> Bool {
         self.extend_u32() <= other.extend_u32()
     }
 
     #[inline]
-    func gt(self: Self, other: Self) -> Bool {
+    func gt(&self: Self, &other: Self) -> Bool {
         self.extend_u32() > other.extend_u32()
     }
 
     #[inline]
-    func ge(self: Self, other: Self) -> Bool {
+    func ge(&self: Self, &other: Self) -> Bool {
         self.extend_u32() >= other.extend_u32()
     }
 }
 
 impl i16: PartialOrd {
     #[inline]
-    func lt(self: Self, other: Self) -> Bool {
+    func lt(&self: Self, &other: Self) -> Bool {
         self.extend_i32() < other.extend_i32()
     }
 
     #[inline]
-    func le(self: Self, other: Self) -> Bool {
+    func le(&self: Self, &other: Self) -> Bool {
         self.extend_i32() <= other.extend_i32()
     }
 
     #[inline]
-    func gt(self: Self, other: Self) -> Bool {
+    func gt(&self: Self, &other: Self) -> Bool {
         self.extend_i32() > other.extend_i32()
     }
 
     #[inline]
-    func ge(self: Self, other: Self) -> Bool {
+    func ge(&self: Self, &other: Self) -> Bool {
         self.extend_i32() >= other.extend_i32()
     }
 }
 
 impl u16: PartialOrd {
     #[inline]
-    func lt(self: Self, other: Self) -> Bool {
+    func lt(&self: Self, &other: Self) -> Bool {
         self.extend_u32() < other.extend_u32()
     }
 
     #[inline]
-    func le(self: Self, other: Self) -> Bool {
+    func le(&self: Self, &other: Self) -> Bool {
         self.extend_u32() <= other.extend_u32()
     }
 
     #[inline]
-    func gt(self: Self, other: Self) -> Bool {
+    func gt(&self: Self, &other: Self) -> Bool {
         self.extend_u32() > other.extend_u32()
     }
 
     #[inline]
-    func ge(self: Self, other: Self) -> Bool {
+    func ge(&self: Self, &other: Self) -> Bool {
         self.extend_u32() >= other.extend_u32()
     }
 }
 
 impl f32: PartialOrd {
     #[inline]
-    func lt(self: Self, other: Self) -> Bool {
+    func lt(&self: Self, &other: Self) -> Bool {
         f32_lt(self, other)
     }
 
     #[inline]
-    func le(self: Self, other: Self) -> Bool {
+    func le(&self: Self, &other: Self) -> Bool {
         f32_le(self, other)
     }
 
     #[inline]
-    func gt(self: Self, other: Self) -> Bool {
+    func gt(&self: Self, &other: Self) -> Bool {
         f32_gt(self, other)
     }
 
     #[inline]
-    func ge(self: Self, other: Self) -> Bool {
+    func ge(&self: Self, &other: Self) -> Bool {
         f32_ge(self, other)
     }
 }
 
 impl f64: PartialOrd {
     #[inline]
-    func lt(self: Self, other: Self) -> Bool {
+    func lt(&self: Self, &other: Self) -> Bool {
         f64_lt(self, other)
     }
 
     #[inline]
-    func le(self: Self, other: Self) -> Bool {
+    func le(&self: Self, &other: Self) -> Bool {
         f64_le(self, other)
     }
 
     #[inline]
-    func gt(self: Self, other: Self) -> Bool {
+    func gt(&self: Self, &other: Self) -> Bool {
         f64_gt(self, other)
     }
 
     #[inline]
-    func ge(self: Self, other: Self) -> Bool {
+    func ge(&self: Self, &other: Self) -> Bool {
         f64_ge(self, other)
     }
 }
 
 impl Bool: PartialOrd {
     #[inline]
-    func lt(self: Self, other: Self) -> Bool {
+    func lt(&self: Self, &other: Self) -> Bool {
         self.value < other.value
     }
 
     #[inline]
-    func le(self: Self, other: Self) -> Bool {
+    func le(&self: Self, &other: Self) -> Bool {
         self.value <= other.value
     }
 
     #[inline]
-    func gt(self: Self, other: Self) -> Bool {
+    func gt(&self: Self, &other: Self) -> Bool {
         self.value > other.value
     }
 
     #[inline]
-    func ge(self: Self, other: Self) -> Bool {
+    func ge(&self: Self, &other: Self) -> Bool {
         self.value >= other.value
     }
 }
 
 impl Char: PartialOrd {
     #[inline]
-    func lt(self: Self, other: Self) -> Bool {
+    func lt(&self: Self, &other: Self) -> Bool {
         self.value < other.value
     }
 
     #[inline]
-    func le(self: Self, other: Self) -> Bool {
+    func le(&self: Self, &other: Self) -> Bool {
         self.value <= other.value
     }
 
     #[inline]
-    func gt(self: Self, other: Self) -> Bool {
+    func gt(&self: Self, &other: Self) -> Bool {
         self.value > other.value
     }
 
     #[inline]
-    func ge(self: Self, other: Self) -> Bool {
+    func ge(&self: Self, &other: Self) -> Bool {
         self.value >= other.value
     }
 }
@@ -2296,74 +2220,75 @@ impl i32: Eq;
 impl i64: Eq;
 
 impl Char: Eq;
+impl Char: Copy;
 
 impl u8: Ord {
     #[inline]
-    func cmp(self: Self, other: Self) -> Ordering {
-        Ordering::of(self, other)
+    func cmp(&self: Self, &other: Self) -> Ordering {
+        Ordering::of(&self, &other)
     }
 }
 
 impl u16: Ord {
     #[inline]
-    func cmp(self: Self, other: Self) -> Ordering {
-        Ordering::of(self, other)
+    func cmp(&self: Self, &other: Self) -> Ordering {
+        Ordering::of(&self, &other)
     }
 }
 
 impl u32: Ord {
     #[inline]
-    func cmp(self: Self, other: Self) -> Ordering {
-        Ordering::of(self, other)
+    func cmp(&self: Self, &other: Self) -> Ordering {
+        Ordering::of(&self, &other)
     }
 }
 
 impl u64: Ord {
     #[inline]
-    func cmp(self: Self, other: Self) -> Ordering {
-        Ordering::of(self, other)
+    func cmp(&self: Self, &other: Self) -> Ordering {
+        Ordering::of(&self, &other)
     }
 }
 
 impl i8: Ord {
     #[inline]
-    func cmp(self: Self, other: Self) -> Ordering {
-        Ordering::of(self, other)
+    func cmp(&self: Self, &other: Self) -> Ordering {
+        Ordering::of(&self, &other)
     }
 }
 
 impl i16: Ord {
     #[inline]
-    func cmp(self: Self, other: Self) -> Ordering {
-        Ordering::of(self, other)
+    func cmp(&self: Self, &other: Self) -> Ordering {
+        Ordering::of(&self, &other)
     }
 }
 
 impl i32: Ord {
     #[inline]
-    func cmp(self: Self, other: Self) -> Ordering {
-        Ordering::of(self, other)
+    func cmp(&self: Self, &other: Self) -> Ordering {
+        Ordering::of(&self, &other)
     }
 }
 
 impl i64: Ord {
     #[inline]
-    func cmp(self: Self, other: Self) -> Ordering {
-        Ordering::of(self, other)
+    func cmp(&self: Self, &other: Self) -> Ordering {
+        Ordering::of(&self, &other)
     }
 }
 
 impl Bool: Ord {
     #[inline]
-    func cmp(self: Self, other: Self) -> Ordering {
-        Ordering::of(self, other)
+    func cmp(&self: Self, &other: Self) -> Ordering {
+        Ordering::of(&self, &other)
     }
 }
 
 impl Char: Ord {
     #[inline]
-    func cmp(self: Self, other: Self) -> Ordering {
-        Ordering::of(self, other)
+    func cmp(&self: Self, &other: Self) -> Ordering {
+        Ordering::of(&self, &other)
     }
 }
 
@@ -2381,6 +2306,7 @@ pub typeset Integer:
     + BitNot
     + PartialEq
     + Eq
+    + Copy
     + PartialOrd
     + Ord
     + Sized { u8, i8, u16, i16, u32, i32, u64, i64 }
@@ -2434,6 +2360,7 @@ pub typeset PointerSize:
     + BitAnd
     + BitNot
     + PartialEq
+    + Copy
     + PartialOrd
     + UnsignedInt
     + Default
@@ -2450,10 +2377,16 @@ pub typeset PointerSize:
 /// `Flat` is the value with its tuples spliced in place and `()` dropped;
 /// any other type stays whole: `((), u32, (u32, Char))` is
 /// `(u32, u32, Char)`. It is held as the value is.
+///
+/// `CopyOut` is what a `&mut` parameter of the type gives back to its caller:
+/// `()` for a pointer, whose writes go through it to memory, and the type
+/// itself for any other, whose writes change the caller's value. A `&mut`
+/// binding may be assigned to only where `CopyOut == Self`.
 #[intrinsic]
 pub trait StackValue {
     type Flat: StackValue::{ Repr == Self::Repr };
     type Repr;
+    type CopyOut: StackValue;
 }
 
 /// A type with a compile-time-known layout in linear memory: its byte size and
@@ -2466,10 +2399,10 @@ pub trait Sized {
 }
 
 /// The types of a single Wasm value.
-pub typeset StackScalar { i32, i64, f32, f64, v128, funcref }
+pub typeset StackScalar: Copy { i32, i64, f32, f64, v128, funcref }
 
 #[intrinsic]
-pub trait Global: StackValue + Sized {
+pub trait Global: StackValue + Sized + Copy {
     type Value: StackValue::{ Repr: StackScalar };
 
     /// This global, as a value: a body generic over `G: Global` reaches it
@@ -2489,7 +2422,7 @@ pub trait GlobalMut: Global {
 }
 
 #[intrinsic]
-pub trait Memory: StackValue + Sized {
+pub trait Memory: StackValue + Sized + Copy {
     type Size: PointerSize;
 
     /// This memory, as a value: a body generic over `M: Memory` reaches it
@@ -2531,13 +2464,15 @@ pub trait Call: StackValue {
 }
 
 #[intrinsic]
-pub trait Function: Call + Sized {
+pub trait Function: Call + Sized + Copy {
     /// This function, as a value: a body generic over `F: Function` calls
     /// it with `F::SELF.call(args)`.
     const SELF: Self;
 }
 
 pub struct Layout<Mem: Memory>(size: Mem::Size, align: Mem::Size);
+
+impl<Mem: Memory> Layout<Mem>: Copy;
 
 impl<Mem: Memory> Layout<Mem> {
     #[inline]
@@ -2576,7 +2511,7 @@ pub trait Allocator {
     /// `layout.align()` that no live value uses, and give none of them out
     /// again while they are in use: callers store values there as their own.
     func allocate(
-        self: Self::Mem::*Self,
+        &mut self: Self::Mem::*Self,
         layout: Layout<Self::Mem>,
     ) -> Self::Mem::*u8;
 
@@ -2588,7 +2523,7 @@ pub trait Allocator {
                 const SIZE: Self::Mem::Size,
                 const ALIGN: Self::Mem::Size,
             },
-    >(self: Self::Mem::*Self, value: T) -> Self::Mem::*T {
+    >(&mut self: Self::Mem::*Self, value: T) -> Self::Mem::*T {
         // SAFETY: `allocate` gives `T::SIZE` bytes no one else uses, and they
         // hold `value` before the pointer is returned.
         local ptr: Self::Mem::*T = transmute(self.allocate(Layout::of::<T>()));
@@ -2607,8 +2542,8 @@ pub trait Allocator {
     #[inline]
     func allocate_slice_uninit<
         T: Sized::{ const SIZE: Self::Mem::Size, const ALIGN: Self::Mem::Size },
-    >(self: Self::Mem::*Self, len: Self::Mem::Size) -> Self::Mem::*[T] {
-        slice_from_parts_mut(
+    >(&mut self: Self::Mem::*Self, len: Self::Mem::Size) -> Self::Mem::*[T] {
+        slice_from_parts(
             transmute::<Into = Self::Mem::*T>(
                 self.allocate(Layout::array::<T>(len)),
             ),

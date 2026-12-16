@@ -1165,8 +1165,8 @@ mod tests {
 	fn a_finite_generic_struct_is_finite_in_generic_code() {
 		assert_finite(
 			"struct W<T>(v: T);\nstruct P<T>(w: W<T>, t: T);\n\
-			 func get<T: StackValue>(p: P<T>) -> T { p.w.v }\n\
-			 func wrap<T: StackValue>(t: T) -> P<W<T>> { P(W(W(t)), W(t)) }",
+			 func get<T: StackValue>(p: P<T>) -> T { local P(W(v), _) = p; v }\n\
+			 func wrap<T: Copy>(t: T) -> P<W<T>> { P(W(W(t)), W(t)) }",
 		);
 	}
 
@@ -1190,8 +1190,8 @@ mod tests {
 			func holder(value: u32) -> u32 {
 				Holder(G(W(value))).g.w.v
 			}
-			func get<T: StackValue>(p: P<T>) -> T { p.w.v }
-			func wrap<T: StackValue>(t: T) -> P<W<T>> { P(W(W(t)), W(t)) }
+			func get<T: StackValue>(p: P<T>) -> T { local P(W(v), _) = p; v }
+			func wrap<T: Copy>(t: T) -> P<W<T>> { P(W(W(t)), W(t)) }
 			func generic(value: u32) -> u32 {
 				get(wrap(value)).v
 			}

@@ -8,7 +8,7 @@ use string_interner::symbol::SymbolU32;
 use tower_lsp_server::ls_types::{CompletionItem, CompletionItemLabelDetails};
 use wx_compiler::symbols::Keyword;
 use wx_compiler::tir::{
-	BodyOwner, DeclKind, Definition, MemberKind, TypeFormatter, TypeIndex,
+	BindingMode, BodyOwner, DeclKind, Definition, MemberKind, TypeFormatter,
 };
 
 use super::{
@@ -56,7 +56,11 @@ pub(super) fn complete(
 							body_owner,
 							field_ty,
 						) {
-						types.push((Some(name), field_ty));
+						types.push(call::CallParameter {
+							name: Some(name),
+							mode: BindingMode::Owned,
+							ty: field_ty,
+						});
 					}
 				}
 			}
@@ -83,8 +87,13 @@ pub(super) fn complete(
 			let mut names = Vec::new();
 			let mut types = Vec::new();
 			for local in body.scope_locals(body.target_scope(target)) {
-				let name = body.local(local).name.inner;
-				types.push((Some(name), body.local(local).ty));
+				let local_data = body.local(local);
+				let name = local_data.name.inner;
+				types.push(call::CallParameter {
+					name: Some(name),
+					mode: local_data.mode,
+					ty: local_data.ty,
+				});
 				// A name the parser reported missing is no name to give.
 				if name != Keyword::Error.symbol() {
 					names.push((name, Definition::Local { owner, local }));
@@ -246,14 +255,14 @@ pub(super) fn complete(
 /// body reads them.
 struct SlotTypes<'a> {
 	formatter: TypeFormatter<'a>,
-	listed: &'a [(Option<SymbolU32>, TypeIndex)],
+	listed: &'a [call::CallParameter],
 }
 
 impl<'a> SlotTypes<'a> {
 	fn new(
 		snapshot: &'a Snapshot,
 		owner: BodyOwner,
-		listed: &'a [(Option<SymbolU32>, TypeIndex)],
+		listed: &'a [call::CallParameter],
 	) -> Self {
 		let formatter = snapshot
 			.sema
@@ -263,11 +272,13 @@ impl<'a> SlotTypes<'a> {
 
 	/// The type listed for `name`, written.
 	fn shown(&self, name: SymbolU32) -> Option<String> {
-		let &(_, ty) = self
-			.listed
-			.iter()
-			.find(|&&(listed, _)| listed == Some(name))?;
-		Some(self.formatter.display_type(ty))
+		let param =
+			self.listed.iter().find(|param| param.name == Some(name))?;
+		Some(format!(
+			"{}{}",
+			param.mode.prefix(),
+			self.formatter.display_type(param.ty)
+		))
 	}
 }
 

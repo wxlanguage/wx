@@ -15,29 +15,31 @@ const DECIMAL_LEN: u32 = 10;
 
 func main() {
     local arena = alloc::BumpAllocator::bootstrap(heap);
-    local scratch = wasi::IoScratch::new_in(arena);
+    local mut scratch = wasi::IoScratch::new_in(&mut arena);
     local digits = arena.allocate_slice_uninit::<T = u8>(DECIMAL_LEN);
-    local args = wasi::ArgsScratch::new_in(arena);
+    local mut args = wasi::ArgsScratch::new_in(&mut arena);
     local sizes = args.sizes().or_exit();
     local pointers = arena.allocate_slice_uninit::<T = u32>(sizes.count);
     local text = arena.allocate_slice_uninit::<T = u8>(sizes.text_bytes);
-    local views = arena.allocate_slice_uninit::<T = heap::&[u8]>(sizes.count);
-    local arguments = args.read(pointers, text, views).or_exit();
+    local views = arena.allocate_slice_uninit::<T = heap::*[u8]>(sizes.count);
+    local arguments = args.read(&mut pointers, &mut text, &mut views).or_exit();
     if (arguments.len() < 2) {
-        _ = Fd::STDERR.write_all(scratch, "usage: args <word>...\n");
+        _ = Fd::STDERR.write_all(&mut scratch, "usage: args <word>...\n");
         wasi::exit(1);
     }
     loop (i: u32 = 0) {
         if (i == arguments.len()) { break };
         Fd::STDOUT
             .write_all(
-                scratch,
-                i.format(string::Builder::new(digits)).finish().as_bytes(),
+                &mut scratch,
+                i.format(string::Builder::new(digits.subslice(0, DECIMAL_LEN)))
+                    .finish()
+                    .as_bytes(),
             )
             .or_exit();
-        Fd::STDOUT.write_all(scratch, ": ").or_exit();
-        Fd::STDOUT.write_all(scratch, arguments[i]).or_exit();
-        Fd::STDOUT.write_all(scratch, "\n").or_exit();
+        Fd::STDOUT.write_all(&mut scratch, ": ").or_exit();
+        Fd::STDOUT.write_all(&mut scratch, &arguments[i]).or_exit();
+        Fd::STDOUT.write_all(&mut scratch, "\n").or_exit();
         continue i + 1;
     }
 }

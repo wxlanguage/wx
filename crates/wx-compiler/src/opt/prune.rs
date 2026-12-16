@@ -1182,9 +1182,9 @@ mod tests {
 		let (mut mir, strings) = lower_source(
 			r#"
 				memory mem: u32;
-				const UNUSED_MSG: mem::&[u8] = "dead_static_payload";
+				const UNUSED_MSG: mem::*[u8] = "dead_static_payload";
 
-				func ignore_slice(s: mem::&[u8], x: i32) -> i32 {
+				func ignore_slice(s: mem::*[u8], x: i32) -> i32 {
 					x + 1
 				}
 				func run(x: i32) -> i32 {
@@ -1214,7 +1214,7 @@ mod tests {
 		let (mut mir, strings) = lower_source(
 			r#"
 				memory mem: u32;
-				const DEAD_BRANCH_MSG: mem::&[u8] = "folded_away_branch";
+				const DEAD_BRANCH_MSG: mem::*[u8] = "folded_away_branch";
 
 				func scale(x: u8, mode: u32, factor: u8) -> u8 {
 					if (mode == 1) {

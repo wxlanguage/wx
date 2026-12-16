@@ -43,12 +43,12 @@ pub func map_at(x: i32, y: i32) -> u8 {
         || y >= intrinsics::transmute(map_h.get())) {
         1
     } else {
-        RawPtr::from_ptr(map_data.get())
+        RawPtr::from_ptr(&map_data.get())
             .add(
                 intrinsics::transmute::<Into = u32>(y) * map_w.get()
                     + intrinsics::transmute(x),
             )
-            .as_ref().*
+            .as_ptr().*
     }
 }
 
@@ -89,7 +89,7 @@ pub func load_map(w: i32, h: i32) {
 global mut bump: heap::*u8 = heap::DATA_END;
 
 func alloc_bytes(size: u32, align: u32) -> heap::*u8 {
-    local start = RawPtr::from_ptr(bump.get()).align_up(align);
+    local start = RawPtr::from_ptr(&bump.get()).align_up(align);
     local end = start.add(size);
     local cur_end = heap.size_bytes();
     if (end.addr() > cur_end) {
@@ -119,7 +119,7 @@ func put_pixel(x: i32, y: i32, r: u8, g: u8, b: u8) {
         | (g.extend_u32() << 8)
         | (b.extend_u32() << 16)
         | ((255: u32) << 24);
-    RawPtr::from_ptr(fb_ptr.get()).cast::<U = u32>().add(idx).as_ptr().* = rgba;
+    RawPtr::from_ptr(&fb_ptr.get()).cast::<U = u32>().add(idx).as_ptr().* = rgba;
 }
 
 global mut player_x: f64 = 3.5;

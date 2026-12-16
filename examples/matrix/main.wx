@@ -54,7 +54,7 @@ pub struct Matrix<T>(mut cells: [[T]]);
 impl<T: Integer> Matrix<T> {
     /// A `rows` by `cols` matrix of zeros from `alloc`.
     pub func zeros<A: Allocator>(
-        alloc: A::Mem::*A,
+        &mut alloc: A::Mem::*A,
         rows: A::Mem::Size,
         cols: A::Mem::Size,
     ) -> A::Mem::*Self {
@@ -66,54 +66,67 @@ impl<T: Integer> Matrix<T> {
     /// `flat` as rows of `cols` values; traps unless they cover it exactly
     /// and `cols` is not zero.
     pub func from_flat<M: Memory>(flat: M::*[T], cols: M::Size) -> M::*Self {
-        local (rows, rest) = flat.as_chunks_mut(cols);
+        local (rows, rest) = flat.as_chunks(cols);
         if (rest.len() != 0) { trap() };
         intrinsics::transmute(rows)
     }
 
     /// Every value, row after row.
-    pub func as_flat<M: Memory>(self: M::&Self) -> M::&[T] {
-        intrinsics::transmute::<Into = M::&[[T]]>(self).as_flattened()
+    pub func as_flat<M: Memory>(self: M::*Self) -> M::*[T] {
+        intrinsics::transmute::<Into = M::*[[T]]>(self).as_flattened()
     }
 
     /// Every value, row after row, writable.
     pub func as_flat_mut<M: Memory>(self: M::*Self) -> M::*[T] {
-        intrinsics::transmute::<Into = M::*[[T]]>(self).as_flattened_mut()
+        intrinsics::transmute::<Into = M::*[[T]]>(self).as_flattened()
     }
 
-    pub func rows<M: Memory>(self: M::&Self) -> M::Size {
-        local (rows, _) = ptr::flat_metadata(self);
+    pub func rows<M: Memory>(&self: M::*Self) -> M::Size {
+        local (rows, _) = ptr::flat_metadata(&self);
         rows
     }
 
-    pub func cols<M: Memory>(self: M::&Self) -> M::Size {
-        local (_, cols) = ptr::flat_metadata(self);
+    pub func cols<M: Memory>(&self: M::*Self) -> M::Size {
+        local (_, cols) = ptr::flat_metadata(&self);
         cols
     }
 
-    pub func same_shape<M: Memory>(self: M::&Self, other: M::&Self) -> Bool {
+    pub func same_shape<M: Memory>(&self: M::*Self, &other: M::*Self) -> Bool {
         self.rows() == other.rows() && self.cols() == other.cols()
     }
 
-    pub func get<M: Memory>(self: M::&Self, i: M::Size, j: M::Size) -> T {
+    pub func get<M: Memory>(&self: M::*Self, i: M::Size, j: M::Size) -> T {
         self.cells[i][j]
     }
 
-    pub func set<M: Memory>(self: M::*Self, i: M::Size, j: M::Size, value: T) {
+    pub func set<M: Memory>(
+        &mut self: M::*Self,
+        i: M::Size,
+        j: M::Size,
+        value: T,
+    ) {
         self.cells[i][j] = value;
     }
 
-    /// Row `i` on its own, an ordinary `M::&[T]`.
-    pub func row<M: Memory>(self: M::&Self, i: M::Size) -> M::&[T] {
+    /// Row `i` on its own, an ordinary `M::*[T]`.
+    pub func row<M: Memory>(&self: M::*Self, i: M::Size) -> M::*[T] {
         self.cells[i].&
     }
 
-    pub func fill<M: Memory>(self: M::*Self, value: T) {
-        self.as_flat_mut().fill(value);
+    pub func fill<M: Memory>(&mut self: M::*Self, value: T) {
+        loop (i: M::Size = 0) {
+            if (i == self.rows()) { break };
+            loop (j: M::Size = 0) {
+                if (j == self.cols()) { break };
+                self.set(i, j, value);
+                continue j + 1;
+            }
+            continue i + 1;
+        }
     }
 
     /// Ones on the diagonal, zeros elsewhere.
-    pub func fill_identity<M: Memory>(self: M::*Self) {
+    pub func fill_identity<M: Memory>(&mut self: M::*Self) {
         self.fill(0);
         loop (i: M::Size = 0) {
             if (i == self.rows() || i == self.cols()) { break };
@@ -123,7 +136,7 @@ impl<T: Integer> Matrix<T> {
     }
 
     /// Counts up from zero in row-major order.
-    pub func fill_sequence<M: Memory>(self: M::*Self) {
+    pub func fill_sequence<M: Memory>(&mut self: M::*Self) {
         loop (i: M::Size = 0, next: T = 0) {
             if (i == self.rows()) { break };
             local next = loop (j: M::Size = 0, next = next) {
@@ -135,11 +148,18 @@ impl<T: Integer> Matrix<T> {
         }
     }
 
-    pub func sum<M: Memory>(self: M::&Self) -> T {
-        sum_slice(self.as_flat())
+    pub func sum<M: Memory>(&self: M::*Self) -> T {
+        loop (total: T = 0, i: M::Size = 0) {
+            if (i == self.rows()) { break total };
+            local total = loop (total = total, j: M::Size = 0) {
+                if (j == self.cols()) { break total };
+                (total + self.get(i, j), j + 1)
+            };
+            (total, i + 1)
+        }
     }
 
-    pub func trace<M: Memory>(self: M::&Self) -> T {
+    pub func trace<M: Memory>(&self: M::*Self) -> T {
         loop (total: T = 0, i: M::Size = 0) {
             if (i == self.rows() || i == self.cols()) { break total };
             (total + self.get(i, i), i + 1)
@@ -148,7 +168,7 @@ impl<T: Integer> Matrix<T> {
 
     /// Writes `self` transposed into `out`; traps unless `out` is
     /// `cols` by `rows`.
-    pub func transpose_into<M: Memory>(self: M::&Self, out: M::*Self) {
+    pub func transpose_into<M: Memory>(&self: M::*Self, &mut out: M::*Self) {
         if (out.rows() != self.cols() || out.cols() != self.rows()) { trap() };
         loop (i: M::Size = 0) {
             if (i == self.rows()) { break };
@@ -164,9 +184,9 @@ impl<T: Integer> Matrix<T> {
     /// Writes `self * other` into `out`; traps when the inner dimensions
     /// differ or `out` is not `self.rows()` by `other.cols()`.
     pub func mul_into<M: Memory>(
-        self: M::&Self,
-        other: M::&Self,
-        out: M::*Self,
+        &self: M::*Self,
+        &other: M::*Self,
+        &mut out: M::*Self,
     ) {
         if (self.cols() != other.rows()) { trap() };
         if (out.rows() != self.rows() || out.cols() != other.cols()) { trap() };
@@ -189,19 +209,21 @@ impl<T: Integer> Matrix<T> {
     }
 
     /// `self += other`, element by element; traps when the shapes differ.
-    pub func add_assign<M: Memory>(self: M::*Self, other: M::&Self) {
-        if (!self.same_shape(other)) { trap() };
-        local dst = self.as_flat_mut();
-        local src = other.as_flat();
+    pub func add_assign<M: Memory>(&mut self: M::*Self, &other: M::*Self) {
+        if (!self.same_shape(&other)) { trap() };
         loop (i: M::Size = 0) {
-            if (i == dst.len()) { break };
-            dst[i] += src[i];
+            if (i == self.rows()) { break };
+            loop (j: M::Size = 0) {
+                if (j == self.cols()) { break };
+                self.cells[i][j] += other.cells[i][j];
+                continue j + 1;
+            }
             continue i + 1;
         }
     }
 }
 
-func sum_slice<M: Memory, T: Integer>(values: M::&[T]) -> T {
+func sum_slice<M: Memory, T: Integer>(&values: M::*[T]) -> T {
     loop (total: T = 0, j: M::Size = 0) {
         if (j == values.len()) { break total };
         (total + values[j], j + 1)
@@ -222,17 +244,17 @@ func scratch_alloc() -> scratch::*alloc::BumpAllocator<scratch> {
 /// (rows, cols, sum, sum of row 1, aᵀ[2][1], trace of a * aᵀ).
 pub func demo(r: u32, c: u32) -> (u32, u32, i32, i32, i32, i32) {
     local alloc = heap_alloc();
-    local a = Matrix::<T = i32>::zeros(alloc, r, c);
+    local a = Matrix::<T = i32>::zeros(&mut alloc, r, c);
     a.fill_sequence();
-    local at = Matrix::<T = i32>::zeros(alloc, c, r);
-    a.transpose_into(at);
-    local aat = Matrix::<T = i32>::zeros(alloc, r, r);
-    a.mul_into(at, aat);
+    local at = Matrix::<T = i32>::zeros(&mut alloc, c, r);
+    a.transpose_into(&mut at);
+    local aat = Matrix::<T = i32>::zeros(&mut alloc, r, r);
+    a.mul_into(&at, &mut aat);
     (
         a.rows(),
         a.cols(),
         a.sum(),
-        sum_slice(a.row(1)),
+        sum_slice(&a.row(1)),
         at.get(2, 1),
         aat.trace(),
     )
@@ -241,26 +263,27 @@ pub func demo(r: u32, c: u32) -> (u32, u32, i32, i32, i32, i32) {
 /// `(a + I) * I` keeps `a + I`; its sum is `sum(a) + n`. In `i64`.
 pub func identity_check(n: u32) -> i64 {
     local alloc = heap_alloc();
-    local a = Matrix::<T = i64>::zeros(alloc, n, n);
+    local a = Matrix::<T = i64>::zeros(&mut alloc, n, n);
     a.fill_sequence();
-    local id = Matrix::<T = i64>::zeros(alloc, n, n);
+    local id = Matrix::<T = i64>::zeros(&mut alloc, n, n);
     id.fill_identity();
-    a.add_assign(id);
-    local product = Matrix::<T = i64>::zeros(alloc, n, n);
-    a.mul_into(id, product);
+    a.add_assign(&id);
+    local product = Matrix::<T = i64>::zeros(&mut alloc, n, n);
+    a.mul_into(&id, &mut product);
     product.sum()
 }
 
 /// The sequence sum in `u8` in the other memory, where it wraps modulo 256.
 pub func scratch_sum_u8(r: u32, c: u32) -> u8 {
-    local a = Matrix::<T = u8>::zeros(scratch_alloc(), r, c);
+    local alloc = scratch_alloc();
+    local a = Matrix::<T = u8>::zeros(&mut alloc, r, c);
     a.fill_sequence();
     a.sum()
 }
 
 /// A matrix the host wrote into memory: three `i32` parameters at the boundary
 /// (address, rows, cols).
-pub func host_sum(m: heap::&Matrix<i32>) -> i32 {
+pub func host_sum(m: heap::*Matrix<i32>) -> i32 {
     m.sum()
 }
 

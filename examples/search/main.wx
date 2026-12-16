@@ -8,7 +8,7 @@ import "host" as host {
     memory data: u32;
 }
 
-func find<M: Memory>(text: M::&[u8], pattern: M::&[u8]) -> Option<M::Size> {
+func find<M: Memory>(text: M::*[u8], pattern: M::*[u8]) -> Option<M::Size> {
     loop :outer (start: M::Size = 0) {
         if (start + pattern.len() > text.len()) { break None() };
         loop (k: M::Size = 0) {
@@ -22,8 +22,8 @@ func find<M: Memory>(text: M::&[u8], pattern: M::&[u8]) -> Option<M::Size> {
 // An export is monomorphic: this instance searches the host's memory.
 // `Option<u32>` crosses the boundary as `(found, position)`.
 func find_in_data(
-    text: host::data::&[u8],
-    pattern: host::data::&[u8],
+    text: host::data::*[u8],
+    pattern: host::data::*[u8],
 ) -> Option<u32> {
     find(text, pattern)
 }

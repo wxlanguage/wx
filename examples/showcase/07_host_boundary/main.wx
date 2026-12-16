@@ -10,7 +10,7 @@ memory io: u32;
 
 import "env" as env {
     use super::io;
-    func log(message: io::&[u8]);
+    func log(message: io::*[u8]);
     func random() -> u32;
     global mut level: u32;
 }
@@ -44,6 +44,6 @@ export {
 // memory private: u32;
 //
 // func leak() {
-//     local secret: private::&[u8] = "private";
+//     local secret: private::*[u8] = "private";
 //     env::log(secret);
 // }

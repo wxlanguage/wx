@@ -156,6 +156,7 @@ pub(super) enum Intrinsic {
 	GlobalGet,
 	GlobalSet,
 	Transmute,
+	TransmuteCopy,
 	/// A SIMD instruction, named in core after it (`f32x4_add`); its
 	/// signedness, where it has one, is the name's.
 	SimdUnary(mir::SimdUnaryOp),
@@ -318,6 +319,7 @@ impl Intrinsic {
 			"global_get" => Self::GlobalGet,
 			"global_set" => Self::GlobalSet,
 			"transmute" => Self::Transmute,
+			"transmute_copy" => Self::TransmuteCopy,
 			"vector_new" => Self::VectorNew,
 			"vector_extract_lanes" => Self::VectorExtractLanes,
 			"vector_extract_lane" => Self::VectorExtractLane,

@@ -40,6 +40,7 @@ use crate::tir::imports::report_private_identifier;
 use crate::tir::literals::{
 	ExactValue, NotRepresentable, Represented, parse_char_literal,
 };
+use crate::tir::ownership::BindingMode;
 use crate::tir::paths::PathTarget;
 use crate::tir::resolutions::{Definition, Reference, Site};
 use crate::tir::satisfaction::OmittedTypeArgs;
@@ -257,8 +258,16 @@ impl BodyBuilder<'_, '_> {
 					.push_pattern(PatternKind::Wildcard, expected, span)
 			}
 			ast::Pattern::Binding { name, .. } => {
-				let mut_span = ast.pattern_mut_span(pattern);
-				self.bind(name, mut_span, expected, span, context)
+				let modifier = ast.pattern_modifier(pattern);
+				let mode = BindingMode::from_ast(modifier.borrow());
+				self.bind(
+					name,
+					modifier.mut_span(),
+					mode,
+					expected,
+					span,
+					context,
+				)
 			}
 			ast::Pattern::Constant { path } => {
 				self.check_value_path(ast.list(path), span, expected, context)
@@ -434,6 +443,7 @@ impl BodyBuilder<'_, '_> {
 		&mut self,
 		name: Spanned<SymbolU32>,
 		mut_span: Option<TextSpan>,
+		mode: BindingMode,
 		expected: TypeIndex,
 		span: TextSpan,
 		context: &mut PatternContext,
@@ -480,7 +490,9 @@ impl BodyBuilder<'_, '_> {
 				// One local, bound in two alternatives: it must be bound the
 				// same way, and have the same type, in both.
 				let bound = *self.body.local(local);
-				if bound.mut_span.is_some() != mut_span.is_some() {
+				if bound.mut_span.is_some() != mut_span.is_some()
+					|| bound.mode != mode
+				{
 					let text =
 						self.builder.strings.resolve(name.inner).unwrap();
 					self.sema.diagnostics.push(
@@ -520,7 +532,7 @@ impl BodyBuilder<'_, '_> {
 				}
 				local
 			}
-			None => self.declare_local(name, expected, mut_span),
+			None => self.declare_local(name, expected, mut_span, mode),
 		};
 		context.record(local);
 		self.body
@@ -1079,17 +1091,29 @@ impl BodyBuilder<'_, '_> {
 				let binding = alias.unwrap_or(field.name);
 				let mut_span = mut_at.map(|start| Keyword::Mut.span_at(start));
 				let span = TextSpan::new(field.start(), binding.span.end);
-				self.bind(binding, mut_span, expected, span, context)
+				self.bind(
+					binding,
+					mut_span,
+					BindingMode::Owned,
+					expected,
+					span,
+					context,
+				)
 			}
 			ast::PatternFieldKind::Pattern(pattern) => {
-				if let ast::Pattern::Binding { mutable, name } =
+				if let ast::Pattern::Binding { modifier, name } =
 					self.ast().pattern(pattern)
 				{
 					let field_name =
 						self.builder.strings.resolve(field.name.inner).unwrap();
 					let alias_name =
 						self.builder.strings.resolve(name.inner).unwrap();
-					let prefix = if mutable { "mut " } else { "" };
+					let prefix = match modifier {
+						ast::ModifierKind::None => "",
+						ast::ModifierKind::Mut => "mut ",
+						ast::ModifierKind::Shared => "&",
+						ast::ModifierKind::Exclusive => "&mut ",
+					};
 					let pat_span = self.ast().pattern_span(pattern);
 					self.sema.diagnostics.push(
 						Diagnostic::error()

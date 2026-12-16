@@ -450,7 +450,7 @@ try {
             assert.ok(diagnostics.some(d => d.code === code), checked.stderr);
             assert.ok(diagnostics.every(d => d.severity !== "bug"), checked.stderr);
         };
-        await reject(source + '\nmemory other: u32;\nfunc wrong(scratch: wasi::IoScratch, bytes: other::&[u8]) { _ = wasi::Fd::STDOUT.write(scratch, bytes); }', "E2002");
+        await reject(source + '\nmemory other: u32;\nfunc wrong(scratch: wasi::IoScratch, bytes: other::*[u8]) { _ = wasi::Fd::STDOUT.write(scratch, bytes); }', "E2002");
         await reject(source + '\nmemory other: u32;\nuse package("wasi")::<M = other> as other_wasi;\nfunc wrong(fd: other_wasi::Fd, scratch: wasi::IoScratch) { adapter::write(fd, scratch); }', "E2002");
         await reject('use package("wasi") as wasi;', "E2093");
         await reject('memory wide: u64;\nuse package("wasi")::<M = wide> as wasi;', "E2083");
@@ -468,7 +468,7 @@ try {
     const diagnostics = rejected.stderr.split("\n").filter(line => line.startsWith("{")).map(line => JSON.parse(line));
     assert.equal(diagnostics.length, 1, rejected.stderr);
     assert.equal(diagnostics[0].code, "E2002");
-    assert.match(diagnostics[0].labels.map(label => label.message).join("\n"), /expected .*io::&\[u8\].*found .*policy::&\[u8\]/);
+    assert.match(diagnostics[0].labels.map(label => label.message).join("\n"), /expected .*io::\*\[u8\].*found .*policy::\*\[u8\]/);
     console.log("PASS wrong_memory: policy-memory slice rejected by host io parameter");
 } finally {
     await rm(temporary, { recursive: true, force: true });

@@ -708,7 +708,7 @@ mod tests {
 		for subject in ["((value))", "(value: Bool)", "pointer.*"] {
 			let mut case = Case::new(&format!(
 				"memory heap: Memory32;
-				 func f(value: Bool, pointer: heap::&Bool) {{
+				 func f(value: Bool, pointer: heap::*Bool) {{
 					match ({subject}) {{ target => {{}} }}
 				 }}"
 			));

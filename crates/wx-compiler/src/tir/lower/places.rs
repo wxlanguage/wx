@@ -75,6 +75,17 @@ pub(super) enum Operation {
 	},
 }
 
+/// A linear-memory place whose address has been evaluated once and spilled to
+/// a temporary local so a `&mut` copy-out call can load before the call and
+/// store back to the exact same address after the call without re-evaluating
+/// side-effecting index expressions.
+#[derive(Clone, Copy)]
+pub(super) struct SpilledMemoryPlace {
+	address: Address,
+	read: AddressRead,
+	place_value: PlaceValue,
+}
+
 impl Lowerer<'_> {
 	/// `place`'s address. Its pointer may diverge (`Never`), in which case
 	/// the caller returns it in place of the access.
@@ -86,9 +97,9 @@ impl Lowerer<'_> {
 	) -> Result<Address, ()> {
 		let data = *body.place(place);
 		match data.kind {
-			PlaceKind::Deref { pointer, .. } => {
+			PlaceKind::Deref { pointer, memory } => {
 				let pointer = self.lower_expr(body, state, pointer)?;
-				let memory = body.resolve_ty(&mut self.sema.types, data.memory);
+				let memory = body.resolve_ty(&mut self.sema.types, memory);
 				let memory = self.substitute(memory, state.frame, &state.args);
 				let memory = self.memory_of_type(memory);
 				// A pointer with counts is held in locals: its address first.
@@ -158,6 +169,9 @@ impl Lowerer<'_> {
 					offset: address.offset + offset,
 					..address
 				})
+			}
+			PlaceKind::Local(_) | PlaceKind::Temp(_) | PlaceKind::Static(_) => {
+				unreachable!("linear-memory place expected in lower_place")
 			}
 			PlaceKind::Element { object, index } => {
 				self.lower_element(body, state, data, object, index)
@@ -326,7 +340,11 @@ impl Lowerer<'_> {
 	) -> Result<Address, ()> {
 		let (file_id, span) = (state.file_id, element.span);
 		let sequence = *body.place(object);
-		let memory = body.resolve_ty(&mut self.sema.types, sequence.memory);
+		let memory = body.resolve_ty(
+			&mut self.sema.types,
+			body.place_memory(object)
+				.expect("indexed sequence place is in linear memory"),
+		);
 		let memory = self.substitute(memory, state.frame, &state.args);
 		let memory = self.memory_of_type(memory);
 		let sequence_ty = body.resolve_ty(&mut self.sema.types, sequence.ty);
@@ -778,6 +796,68 @@ impl Lowerer<'_> {
 		Ok(state.push(mir::ExprKind::Values { values }, ty))
 	}
 
+	/// Evaluates `place`'s address once, spills it to a temporary local, and
+	/// loads the value stored there, returning both the loaded value and the
+	/// [`SpilledMemoryPlace`] for a subsequent copy-out write-back.
+	pub(super) fn lower_load_and_spill_place(
+		&mut self,
+		body: &Body,
+		state: &mut FunctionState,
+		place: PlaceIdx,
+	) -> Result<(mir::ExprId, Option<SpilledMemoryPlace>), ()> {
+		let place_value = self.place_value(body, state, place)?;
+		let address = self.lower_place(body, state, place)?;
+		if state.ty(address.pointer) == mir::ValueType::Never {
+			return Ok((address.pointer, None));
+		}
+		if place_value.ty == mir::ValueType::Unit {
+			let drop = state.push(
+				mir::ExprKind::Drop {
+					value: address.pointer,
+				},
+				mir::ValueType::Unit,
+			);
+			return Ok((drop, None));
+		}
+		let pointer_ty = state.ty(address.pointer);
+		let (set_pointer, pointer) = self.temporary(state, address.pointer);
+		let read = AddressRead::Temporary(pointer, pointer_ty);
+		let loaded = self.load(state, address, read, place_value);
+		let spilled = SpilledMemoryPlace {
+			address,
+			read,
+			place_value,
+		};
+		Ok((
+			self.sequence(state, vec![set_pointer], loaded),
+			Some(spilled),
+		))
+	}
+
+	/// Stores `value` back into a previously spilled linear-memory place.
+	pub(super) fn lower_store_spilled_place(
+		&mut self,
+		state: &mut FunctionState,
+		spilled: SpilledMemoryPlace,
+		value: mir::ExprId,
+	) -> mir::ExprId {
+		if state.ty(value) == mir::ValueType::Never {
+			return value;
+		}
+		if spilled.place_value.ty == mir::ValueType::Unit {
+			return value;
+		}
+		let (set_value, values) = self.temporary(state, value);
+		let write = self.store(
+			state,
+			spilled.address,
+			spilled.read,
+			values,
+			spilled.place_value,
+		);
+		self.sequence(state, vec![set_value], write)
+	}
+
 	/// `place = value`: the value runs first, then the place's address, then
 	/// the write.
 	pub(super) fn lower_store(
@@ -787,8 +867,18 @@ impl Lowerer<'_> {
 		place: PlaceIdx,
 		value: ExprIdx,
 	) -> Result<mir::ExprId, ()> {
-		let place_value = self.place_value(body, state, place)?;
 		let value = self.lower_expr(body, state, value)?;
+		self.lower_store_value(body, state, place, value)
+	}
+
+	pub(super) fn lower_store_value(
+		&mut self,
+		body: &Body,
+		state: &mut FunctionState,
+		place: PlaceIdx,
+		value: mir::ExprId,
+	) -> Result<mir::ExprId, ()> {
+		let place_value = self.place_value(body, state, place)?;
 		if state.ty(value) == mir::ValueType::Never {
 			return Ok(value);
 		}

@@ -75,6 +75,7 @@ impl Status {
 }
 
 impl Status: Eq;
+impl Status: Copy;
 
 /// A checked operation result whose payload is private until verified.
 pub struct Result<T: StackValue>(status: Status, value: T);
@@ -88,26 +89,28 @@ impl<T: StackValue> Result<T> {
         Self{ status, value = placeholder }
     }
 
-    pub func status(self: Self) -> Status {
+    pub func status(&self: Self) -> Status {
         self.status
     }
 
-    pub func is_ok(self: Self) -> Bool {
+    pub func is_ok(&self: Self) -> Bool {
         self.status.is_ok()
     }
 
-    pub func is_err(self: Self) -> Bool {
+    pub func is_err(&self: Self) -> Bool {
         self.status.is_err()
     }
 
     /// Traps on error. Check `is_ok()` or `status()` first when handling failures.
     pub func unwrap(self: Self) -> T {
-        if (self.status.is_err()) { trap() };
-        self.value
+        local Self{ status, value } = self;
+        if (status.is_err()) { trap() };
+        value
     }
 
     pub func unwrap_or(self: Self, fallback: T) -> T {
-        if (self.status.is_ok()) { self.value } else { fallback }
+        local Self{ status, value } = self;
+        if (status.is_ok()) { value } else { fallback }
     }
 }
 
@@ -125,22 +128,24 @@ impl<T: StackValue> Option<T> {
         Self{ present = False, value = placeholder }
     }
 
-    pub func is_some(self: Self) -> Bool {
+    pub func is_some(&self: Self) -> Bool {
         self.present
     }
 
-    pub func is_none(self: Self) -> Bool {
+    pub func is_none(&self: Self) -> Bool {
         !self.present
     }
 
     /// Traps if `none`.
     pub func unwrap(self: Self) -> T {
-        if (!self.present) { trap() };
-        self.value
+        local Self{ present, value } = self;
+        if (!present) { trap() };
+        value
     }
 
     pub func unwrap_or(self: Self, fallback: T) -> T {
-        if (self.present) { self.value } else { fallback }
+        local Self{ present, value } = self;
+        if (present) { value } else { fallback }
     }
 }
 
@@ -189,11 +194,13 @@ impl Pin {
 }
 
 impl Pin: Eq;
+impl Pin: Copy;
 
 /// Distinct host handle for a resolved Signal Layer tap.
 pub struct TapHandle(pub id: u32);
 
 impl TapHandle: Eq;
+impl TapHandle: Copy;
 
 /// Kind of a Signal Layer tap or outlet slot.
 pub struct TapKind(pub raw: i32);
@@ -205,11 +212,13 @@ impl TapKind {
 }
 
 impl TapKind: Eq;
+impl TapKind: Copy;
 
 /// Distinct host handle for a resolved Signal Layer outlet.
 pub struct OutletHandle(pub id: u32);
 
 impl OutletHandle: Eq;
+impl OutletHandle: Copy;
 
 /// Handle to an active timer created via `create_timer`.
 /// Dropping this handle does NOT cancel the timer; persist `id` if you need to
@@ -217,16 +226,19 @@ impl OutletHandle: Eq;
 pub struct TimerHandle(pub id: u32);
 
 impl TimerHandle: Eq;
+impl TimerHandle: Copy;
 
 /// Distinct handle for an established BLE connection.
 pub struct ConnectionId(pub id: u32);
 
 impl ConnectionId: Eq;
+impl ConnectionId: Copy;
 
 /// Distinct handle for an active GATT characteristic notification subscription.
 pub struct SubscriptionId(pub id: u32);
 
 impl SubscriptionId: Eq;
+impl SubscriptionId: Copy;
 
 /// Static 6-digit BLE pairing passkey (`0..=999_999`).
 pub struct Passkey(code: u32);
@@ -246,6 +258,7 @@ impl Passkey {
 }
 
 impl Passkey: Eq;
+impl Passkey: Copy;
 
 // ── ABI boundary wrappers ────────────────────────────────────────────────────
 
@@ -257,14 +270,20 @@ impl Passkey: Eq;
 pub struct OutBuf<T: Sized::{ const SIZE: u32 }>(ptr: M::*T, len: u32);
 
 impl<T: Sized::{ const SIZE: u32 }> OutBuf<T> {
-    pub func new(ptr: M::*T) -> Self {
-        Self{ ptr, len = T::SIZE }
+    pub func new(&mut ptr: M::*T) -> Self {
+        Self{
+            ptr = ptr::RawPtr::<Mem = M, T = T>::from_addr(ptr::address(&ptr))
+                .as_ptr(),
+            len = T::SIZE,
+        }
     }
 }
 
 /// Non-negative byte length or count (`>= 0`) or negative `Status` packed in
 /// one Wasm `i32`.
 pub struct RawLen(raw: i32);
+
+impl RawLen: Copy;
 
 impl RawLen {
     pub func into_result(self: Self) -> Result<u32> {
@@ -280,6 +299,8 @@ impl RawLen {
 /// Positive byte length (`> 0`), `0` if empty, or negative `Status` packed in
 /// one Wasm `i32`.
 pub struct RawNonEmptyLen(raw: i32);
+
+impl RawNonEmptyLen: Copy;
 
 impl RawNonEmptyLen {
     pub func into_result(self: Self) -> Result<Option<u32>> {
@@ -299,6 +320,8 @@ impl RawNonEmptyLen {
 /// `Status` packed in one Wasm `i32`.
 pub struct RawOptLen(raw: i32);
 
+impl RawOptLen: Copy;
+
 impl RawOptLen {
     pub func into_result(self: Self) -> Result<Option<u32>> {
         if (self.raw == -1) { return Result::ok(Option::none(0)) };
@@ -316,6 +339,8 @@ impl RawOptLen {
 /// Boolean (`0` = false, `1` = true) or negative `Status` packed in one `i32`.
 pub struct RawBool(raw: i32);
 
+impl RawBool: Copy;
+
 impl RawBool {
     pub func into_result(self: Self) -> Result<Bool> {
         if (self.raw == 0) { return Result::ok(False) };
@@ -332,6 +357,8 @@ impl RawBool {
 /// GPIO `Level` (`0` = Low, `1` = High) or negative `Status` in one `i32`.
 pub struct RawLevel(raw: i32);
 
+impl RawLevel: Copy;
+
 impl RawLevel {
     pub func into_result(self: Self) -> Result<Level> {
         if (self.raw == 0) { return Result::ok(Level::Low) };
@@ -347,6 +374,8 @@ impl RawLevel {
 
 /// Non-negative host handle (`>= 0`) or negative `Status` packed in one `i32`.
 pub struct RawHandle<H: StackValue::{ Repr == i32 }>(raw: i32);
+
+impl<H: StackValue::{ Repr == i32 }> RawHandle<H>: Copy;
 
 impl<H: StackValue::{ Repr == i32 }> RawHandle<H> {
     pub func into_result(self: Self) -> Result<H> {
@@ -367,6 +396,8 @@ impl<H: StackValue::{ Repr == i32 }> RawHandle<H> {
 /// Non-negative host handle (`>= 0`), `-1` if unregistered, or negative
 /// `Status` packed in one `i32`.
 pub struct RawOptHandle<H: StackValue::{ Repr == i32 }>(raw: i32);
+
+impl<H: StackValue::{ Repr == i32 }> RawOptHandle<H>: Copy;
 
 impl<H: StackValue::{ Repr == i32 }> RawOptHandle<H> {
     pub func into_result(self: Self) -> Result<Option<H>> {
@@ -389,35 +420,35 @@ pub import "arguments" as arguments {
     use super::{M, RawLen};
 
     /// Copies the command/event/init payload into `buffer`.
-    func get_arguments(buffer: M::*[u8]) -> RawLen;
+    func get_arguments(&mut buffer: M::*[u8]) -> RawLen;
 }
 
 pub import "error" as error {
     use super::{M, Status};
 
     /// Records a UTF-8 error message in the host's error queue for this cell.
-    func report_error(message: M::&[u8]) -> Status;
+    func report_error(&message: M::*[u8]) -> Status;
 }
 
 pub import "logging" as logging {
     use super::{LogLevel, M, Status};
 
     /// Logs a UTF-8 message at `log_level`.
-    func log_host(message: M::&[u8], log_level: LogLevel) -> Status;
+    func log_host(&message: M::*[u8], log_level: LogLevel) -> Status;
 }
 
 pub import "time" as time {
     use super::{M, RawLen, Status};
 
     /// Pauses the cell for a postcard-serialized `Duration`.
-    func wait_host(duration: M::&[u8]) -> Status;
+    func wait_host(&duration: M::*[u8]) -> Status;
 
     /// Writes swarm-synchronised wall-clock time (postcard `Duration` since UNIX_EPOCH).
     /// Returns `EAGAIN` if the host clock is not yet synced.
-    func now_host(buffer: M::*[u8]) -> RawLen;
+    func now_host(&mut buffer: M::*[u8]) -> RawLen;
 
     /// Writes monotonic host uptime (postcard `Duration`).
-    func uptime_host(buffer: M::*[u8]) -> RawLen;
+    func uptime_host(&mut buffer: M::*[u8]) -> RawLen;
 }
 
 pub import "runtime" as runtime {
@@ -427,10 +458,10 @@ pub import "runtime" as runtime {
     func runtime_tags_len_host() -> RawLen;
 
     /// Writes the postcard-serialized `Vec<String>` runtime tag list into `buffer`.
-    func runtime_tags_host(buffer: M::*[u8]) -> Status;
+    func runtime_tags_host(&mut buffer: M::*[u8]) -> Status;
 
     /// Writes the postcard-serialized `String` runtime Zenoh id into `buffer`.
-    func runtime_id_host(buffer: M::*[u8]) -> Status;
+    func runtime_id_host(&mut buffer: M::*[u8]) -> Status;
 }
 
 pub import "gpio" as gpio {
@@ -459,17 +490,17 @@ pub import "tap" as tap {
     };
 
     /// Resolves a UTF-8 tap name to its `TapHandle` (`None` if unregistered).
-    func tap_resolve(name: M::&[u8]) -> RawOptHandle<TapHandle>;
+    func tap_resolve(&name: M::*[u8]) -> RawOptHandle<TapHandle>;
 
     /// Reads the latest retained value into `buf` and host timestamp (ms) into `ts_out`.
     func tap_read_retained(
         handle: TapHandle,
-        buf: M::*[u8],
+        &mut buf: M::*[u8],
         ts_out: OutBuf<u64>,
     ) -> RawNonEmptyLen;
 
     /// Takes the next pending event into `buf`.
-    func tap_take_event(handle: TapHandle, buf: M::*[u8]) -> RawNonEmptyLen;
+    func tap_take_event(handle: TapHandle, &mut buf: M::*[u8]) -> RawNonEmptyLen;
 
     /// Returns the number of registered taps.
     func tap_list_len() -> RawLen;
@@ -477,7 +508,7 @@ pub import "tap" as tap {
     /// Writes tap name at `index` into `name_buf` and its `TapKind` into `out_kind`.
     func tap_list_entry(
         index: u32,
-        name_buf: M::*[u8],
+        &mut name_buf: M::*[u8],
         out_kind: OutBuf<TapKind>,
     ) -> RawOptLen;
 
@@ -492,10 +523,10 @@ pub import "outlet" as outlet {
     };
 
     /// Resolves a UTF-8 outlet name to its `OutletHandle` (`None` if unregistered).
-    func outlet_resolve(name: M::&[u8]) -> RawOptHandle<OutletHandle>;
+    func outlet_resolve(&name: M::*[u8]) -> RawOptHandle<OutletHandle>;
 
     /// Writes a postcard-encoded command payload into `handle`.
-    func outlet_write_retained(handle: OutletHandle, buf: M::&[u8]) -> Status;
+    func outlet_write_retained(handle: OutletHandle, &buf: M::*[u8]) -> Status;
 
     /// Returns the number of registered outlets.
     func outlet_list_len() -> RawLen;
@@ -504,7 +535,7 @@ pub import "outlet" as outlet {
     /// Follows `myrmic-sdk` and embedded WAMR ABI (5 Wasm i32 params).
     func outlet_list_entry(
         index: u32,
-        name_buf: M::*[u8],
+        &mut name_buf: M::*[u8],
         out_kind: OutBuf<TapKind>,
     ) -> RawOptLen;
 
@@ -516,91 +547,91 @@ pub import "cell" as cell {
     use super::{M, Option, RawHandle, RawLen, Status, TimerHandle};
 
     /// Sends a postcard-serialized `CommandRequest`.
-    func send_command(request: M::&[u8]) -> Status;
+    func send_command(&request: M::*[u8]) -> Status;
 
     /// Publishes a postcard-serialized `EventPublishRequest`.
-    func publish_event(request: M::&[u8]) -> Status;
+    func publish_event(&request: M::*[u8]) -> Status;
 
     /// Spawns a cell from a postcard-serialized `SpawnRequest`, writing the
     /// child's 16-byte big-endian UUID into `out_sri`.
-    func spawn_cell_host(request: M::&[u8], out_sri: M::*[u8; 16]) -> Status;
+    func spawn_cell_host(&request: M::*[u8], &mut out_sri: M::*[u8; 16]) -> Status;
 
     /// Terminates the cell named by a UTF-8 hyphenated SRI string.
-    func terminate_cell_host(sri_utf8: M::&[u8]) -> Status;
+    func terminate_cell_host(&sri_utf8: M::*[u8]) -> Status;
 
     /// Stops the calling cell and its subtree, optionally reporting `code`.
     func stop_self_host(code: Option<u32>) -> Status;
 
     /// Creates a timer from a postcard-serialized `CreateTimerRequest`.
-    func create_timer(request: M::&[u8]) -> RawHandle<TimerHandle>;
+    func create_timer(&request: M::*[u8]) -> RawHandle<TimerHandle>;
 
     /// Cancels an active timer.
     func cancel_timer(id: TimerHandle) -> Status;
 
     /// Looks up the UTF-8 name for a postcard-serialized `Sri` into `out_buf`.
     /// Returns `ENOENT` if no name is recorded.
-    func cell_name_host(sri: M::&[u8], out_buf: M::*[u8]) -> RawLen;
+    func cell_name_host(&sri: M::*[u8], &mut out_buf: M::*[u8]) -> RawLen;
 }
 
 pub import "gateway" as gateway {
     use super::{M, Status};
 
     /// Registers a gateway route from a postcard-serialized `MountRequest`.
-    func gateway_mount(request: M::&[u8]) -> Status;
+    func gateway_mount(&request: M::*[u8]) -> Status;
 
     /// Drops a gateway route from a postcard-serialized `UnmountRequest`.
-    func gateway_unmount(request: M::&[u8]) -> Status;
+    func gateway_unmount(&request: M::*[u8]) -> Status;
 }
 
 pub import "db" as db {
     use super::{M, Status};
 
     // ── Key-Value ────────────────────────────────────────────────────────────
-    func key_put(request: M::&[u8]) -> Status;
-    func key_get(request: M::&[u8], response: M::*[u8]) -> Status;
-    func key_delete(request: M::&[u8]) -> Status;
-    func key_prefix(request: M::&[u8], response: M::*[u8]) -> Status;
+    func key_put(&request: M::*[u8]) -> Status;
+    func key_get(&request: M::*[u8], &mut response: M::*[u8]) -> Status;
+    func key_delete(&request: M::*[u8]) -> Status;
+    func key_prefix(&request: M::*[u8], &mut response: M::*[u8]) -> Status;
 
     // ── Table ────────────────────────────────────────────────────────────────
-    func tb_insert(request: M::&[u8], response: M::*[u8]) -> Status;
-    func tb_count(request: M::&[u8], response: M::*[u8]) -> Status;
-    func tb_get(request: M::&[u8], response: M::*[u8]) -> Status;
-    func tb_list(request: M::&[u8], response: M::*[u8]) -> Status;
-    func tb_delete(request: M::&[u8]) -> Status;
-    func tb_append(request: M::&[u8]) -> Status;
+    func tb_insert(&request: M::*[u8], &mut response: M::*[u8]) -> Status;
+    func tb_count(&request: M::*[u8], &mut response: M::*[u8]) -> Status;
+    func tb_get(&request: M::*[u8], &mut response: M::*[u8]) -> Status;
+    func tb_list(&request: M::*[u8], &mut response: M::*[u8]) -> Status;
+    func tb_delete(&request: M::*[u8]) -> Status;
+    func tb_append(&request: M::*[u8]) -> Status;
 
     // ── Blob ─────────────────────────────────────────────────────────────────
     func blob_store(
-        request: M::&[u8],
-        blob: M::&[u8],
-        response: M::*[u8],
+        &request: M::*[u8],
+        &blob: M::*[u8],
+        &mut response: M::*[u8],
     ) -> Status;
-    func blob_link(request: M::&[u8]) -> Status;
-    func blob_unlink(request: M::&[u8]) -> Status;
-    func blob_move(request: M::&[u8]) -> Status;
-    func blob_resolve(request: M::&[u8], response: M::*[u8]) -> Status;
-    func path_resolve(request: M::&[u8], response: M::*[u8]) -> Status;
-    func paths_list(request: M::&[u8], response: M::*[u8]) -> Status;
+    func blob_link(&request: M::*[u8]) -> Status;
+    func blob_unlink(&request: M::*[u8]) -> Status;
+    func blob_move(&request: M::*[u8]) -> Status;
+    func blob_resolve(&request: M::*[u8], &mut response: M::*[u8]) -> Status;
+    func path_resolve(&request: M::*[u8], &mut response: M::*[u8]) -> Status;
+    func paths_list(&request: M::*[u8], &mut response: M::*[u8]) -> Status;
 
     // ── Semantic ─────────────────────────────────────────────────────────────
-    func sem_update(request: M::&[u8]) -> Status;
-    func sem_select(request: M::&[u8], response: M::*[u8]) -> Status;
+    func sem_update(&request: M::*[u8]) -> Status;
+    func sem_select(&request: M::*[u8], &mut response: M::*[u8]) -> Status;
 
     // ── Time-Series ──────────────────────────────────────────────────────────
-    func publish_measurement(request: M::&[u8]) -> Status;
-    func find_measurement(request: M::&[u8], response: M::*[u8]) -> Status;
+    func publish_measurement(&request: M::*[u8]) -> Status;
+    func find_measurement(&request: M::*[u8], &mut response: M::*[u8]) -> Status;
 }
 
 pub import "ble" as ble {
     use super::{ConnectionId, M, Passkey, RawHandle, Status, SubscriptionId};
 
-    func ble_scan(request: M::&[u8]) -> Status;
+    func ble_scan(&request: M::*[u8]) -> Status;
     func ble_stop_scan() -> Status;
-    func ble_connect(request: M::&[u8]) -> Status;
+    func ble_connect(&request: M::*[u8]) -> Status;
     func ble_disconnect(id: ConnectionId) -> Status;
-    func ble_subscribe(request: M::&[u8]) -> RawHandle<SubscriptionId>;
+    func ble_subscribe(&request: M::*[u8]) -> RawHandle<SubscriptionId>;
     func ble_unsubscribe(id: SubscriptionId) -> Status;
-    func ble_read(request: M::&[u8]) -> Status;
-    func ble_write(request: M::&[u8]) -> Status;
+    func ble_read(&request: M::*[u8]) -> Status;
+    func ble_write(&request: M::*[u8]) -> Status;
     func ble_set_pair_passkey(passkey: Passkey) -> Status;
 }

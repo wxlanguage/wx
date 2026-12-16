@@ -45,23 +45,23 @@ import "wasi_snapshot_preview1" as wasi {
     func path_open(
         dir_fd: FileDescriptor,
         dir_flags: u32,
-        path: heap::&[u8],
+        &path: heap::*[u8],
         o_flags: u32,
         fs_rights_base: u64,
         fs_rights_inheriting: u64,
         fd_flags: u32,
-        opened_fd: heap::*u32,
+        &mut opened_fd: heap::*u32,
     ) -> Errno;
 
     func fd_write(
         fd: FileDescriptor,
-        io_vecs: heap::&[heap::&[u8]],
-        bytes_written: heap::*u32,
+        &io_vecs: heap::*[heap::*[u8]],
+        &mut bytes_written: heap::*u32,
     ) -> Errno;
     func fd_read(
         fd: FileDescriptor,
-        io_vecs: heap::&[heap::*[u8]],
-        bytes_read: heap::*u32,
+        &io_vecs: heap::*[heap::*[u8]],
+        &mut bytes_read: heap::*u32,
     ) -> Errno;
     func fd_close(fd: FileDescriptor) -> Errno;
 }
@@ -72,12 +72,14 @@ func allocator() -> heap::*alloc::BumpAllocator<heap> {
     alloc::BumpAllocator::<Mem = heap>::bootstrap(heap)
 }
 
-func write_all(fd: FileDescriptor, bytes: heap::&[u8]) {
+func write_all(fd: FileDescriptor, bytes: heap::*[u8]) {
     local alloc = allocator();
-    local io_vecs = alloc.allocate_slice_uninit::<T = heap::&[u8]>(1);
+    local io_vecs = alloc.allocate_slice_uninit::<T = heap::*[u8]>(1);
     io_vecs[0] = bytes;
     local nwritten = alloc.allocate_value::<T = u32>(0);
-    if (wasi::fd_write(fd, io_vecs, nwritten) != Errno::Success) { trap() };
+    if (wasi::fd_write(fd, &io_vecs, &mut nwritten) != Errno::Success) {
+        trap()
+    }
 }
 
 func main() {
@@ -92,7 +94,7 @@ func main() {
         fs_rights_base = Rights::FD_WRITE,
         fs_rights_inheriting = 0,
         fd_flags = 0,
-        opened_fd = created_fd_ptr,
+        opened_fd = &mut created_fd_ptr,
     };
     if (create_result != Errno::Success) { trap() };
 
@@ -109,7 +111,7 @@ func main() {
         fs_rights_base = Rights::FD_READ,
         fs_rights_inheriting = 0,
         fd_flags = 0,
-        opened_fd = read_fd_ptr,
+        opened_fd = &mut read_fd_ptr,
     };
     if (open_result != Errno::Success) { trap() };
 
@@ -118,10 +120,12 @@ func main() {
     local io_vecs = alloc.allocate_slice_uninit::<T = heap::*[u8]>(1);
     io_vecs[0] = buf;
     local nread = alloc.allocate_value::<T = u32>(0);
-    if (wasi::fd_read(read_fd, io_vecs, nread) != Errno::Success) { trap() };
+    if (wasi::fd_read(read_fd, &io_vecs, &mut nread) != Errno::Success) {
+        trap()
+    }
     if (wasi::fd_close(read_fd) != Errno::Success) { trap() };
 
-    write_all(FileDescriptor::Stdout, buf.subslice(0, nread.*));
+    write_all(FileDescriptor::Stdout, io_vecs[0].subslice(0, nread.*));
 }
 
 export {

@@ -23,7 +23,7 @@ use std::fmt::Write as _;
 
 use string_interner::symbol::SymbolU32;
 
-use crate::ast::{Ownership, StringInterner};
+use crate::ast::StringInterner;
 
 use super::body::BodyOwner;
 use super::clauses::{
@@ -423,14 +423,9 @@ impl<'a> TypeFormatter<'a> {
 					self.sema.types.list(*type_args),
 				);
 			}
-			Type::Pointer {
-				to,
-				memory,
-				ownership,
-			} => {
+			Type::Pointer { to, memory } => {
 				self.write_part(f, limit, *memory);
-				f.push_str("::");
-				f.push(ownership_sigil(*ownership));
+				f.push_str("::*");
 				self.write_part(f, limit, *to);
 			}
 			Type::Slice { of } => {
@@ -677,13 +672,6 @@ impl<'a> TypeFormatter<'a> {
 			}
 			self.write_part(f, limit, item);
 		}
-	}
-}
-
-fn ownership_sigil(ownership: Ownership) -> char {
-	match ownership {
-		Ownership::Exclusive => '*',
-		Ownership::Shared => '&',
 	}
 }
 
@@ -967,32 +955,22 @@ mod tests {
 	}
 
 	#[test]
-	fn memory_qualified_types_preserve_ownership_and_shape() {
+	fn memory_qualified_types_preserve_shape() {
 		let mut case = TestCase::new("func allocate<M>() {}");
 		let memory = case.type_param("allocate", "M");
 		let slice = case.sema.types.intern(Type::Slice { of: TypeIndex::I32 });
-		let slice = case.sema.types.intern(Type::Pointer {
-			to: slice,
-			memory,
-			ownership: Ownership::Shared,
-		});
-		let pointer = case.sema.types.intern(Type::Pointer {
-			to: slice,
-			memory,
-			ownership: Ownership::Exclusive,
-		});
+		let slice = case.sema.types.intern(Type::Pointer { to: slice, memory });
+		let pointer =
+			case.sema.types.intern(Type::Pointer { to: slice, memory });
 		let four = case.sema.types.intern(Type::value(4));
 		let array = case.sema.types.intern(Type::Array {
 			of: TypeIndex::I32,
 			length: four,
 		});
-		let to_array = case.sema.types.intern(Type::Pointer {
-			to: array,
-			memory,
-			ownership: Ownership::Exclusive,
-		});
+		let to_array =
+			case.sema.types.intern(Type::Pointer { to: array, memory });
 		let formatter = case.type_formatter();
-		assert_eq!(formatter.display_type(pointer), "M::*M::&[i32]");
+		assert_eq!(formatter.display_type(pointer), "M::*M::*[i32]");
 		assert_eq!(formatter.display_type(to_array), "M::*[i32; 4]");
 		assert_eq!(formatter.display_type(array), "[i32; 4]");
 	}

@@ -17,7 +17,7 @@ expression: case.tree()
   (supertraits Format)
   (func shown
     (generic-params (M Memory))
-    (params (self M::&Self))
+    (params (self M::*Self))
     (where (Self Slice::{ Value: Sized })))
   (where (Self StackValue)))
 

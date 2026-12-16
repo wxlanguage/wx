@@ -666,8 +666,7 @@ impl FieldArena {
 				name.span
 			}),
 		);
-		self.mut_spans
-			.push(field.binding.mut_at.map(|at| Keyword::Mut.span_at(at)));
+		self.mut_spans.push(field.binding.mut_span());
 	}
 
 	/// The field named `name`: its first occurrence, as a duplicate is
@@ -1332,6 +1331,10 @@ pub struct IntrinsicDefs {
 	/// core's `Eq`, structural equality: the compiler implements it and,
 	/// for a type that has it, supplies `PartialEq`.
 	pub eq: Option<TraitIdx>,
+	/// core's `Copy`, bitwise duplication: the compiler implements it for
+	/// primitives, enums, items, references and tuples of `Copy`, and checks
+	/// empty `impl S: Copy;` declarations on structs.
+	pub copy: Option<TraitIdx>,
 	pub memory: Option<TraitIdx>,
 	/// `Memory`'s declaration of `Size`.
 	pub memory_size: Option<AliasIdx>,
@@ -1349,6 +1352,9 @@ pub struct IntrinsicDefs {
 	pub stack_value_repr: Option<AliasIdx>,
 	/// `StackValue`'s declaration of `Flat`, answered by a compiler rule too.
 	pub stack_value_flat: Option<AliasIdx>,
+	/// `StackValue`'s declaration of `CopyOut`, answered by a compiler rule
+	/// too: what a `&mut` parameter of the type gives back.
+	pub stack_value_copy_out: Option<AliasIdx>,
 	/// `Sized`, which the compiler answers from a type's linear-memory layout,
 	/// and its untyped `SIZE` and `ALIGN` constants.
 	pub sized: Option<TraitIdx>,
@@ -1532,6 +1538,7 @@ impl IntrinsicDefs {
 			"PartialEq" => &mut self.partial_eq,
 			"PartialOrd" => &mut self.partial_ord,
 			"Eq" => &mut self.eq,
+			"Copy" => &mut self.copy,
 			"Memory" => &mut self.memory,
 			"Global" => &mut self.global,
 			"GlobalMut" => &mut self.global_mut,
@@ -5198,6 +5205,7 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 				} else if self.intrinsics.stack_value == this {
 					self.intrinsics.stack_value_repr = declared("Repr");
 					self.intrinsics.stack_value_flat = declared("Flat");
+					self.intrinsics.stack_value_copy_out = declared("CopyOut");
 				} else if self.intrinsics.sized == this {
 					self.intrinsics.sized_size = constant("SIZE");
 					self.intrinsics.sized_align = constant("ALIGN");
@@ -7015,6 +7023,7 @@ mod tests {
 			trait PartialEq {}
 			trait PartialOrd {}
 			trait Eq {}
+			trait Copy {}
 		"});
 		case.diagnostics().assert_none();
 
@@ -7036,6 +7045,7 @@ mod tests {
 			(intrinsics.partial_eq, "PartialEq"),
 			(intrinsics.partial_ord, "PartialOrd"),
 			(intrinsics.eq, "Eq"),
+			(intrinsics.copy, "Copy"),
 		] {
 			let index = slot.unwrap_or_else(|| {
 				panic!("missing intrinsic `{expected_name}`")

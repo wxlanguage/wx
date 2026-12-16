@@ -214,7 +214,7 @@ impl Lowerer<'_> {
 			| Intrinsic::F64ReinterpretI64 => convert!(Reinterpret),
 			// Its bounds give both types the same Wasm values, which are one
 			// MIR type: the operand is the value.
-			Intrinsic::Transmute => {
+			Intrinsic::Transmute | Intrinsic::TransmuteCopy => {
 				let value = operand!();
 				debug_assert!(
 					state.ty(value) == ty,

@@ -19,7 +19,7 @@ expression: case.tree()
     (local letter 'a')
     (local ratio 1.5)
     (local call (call (. (call Wrap::<u8>::new x) get::<T>)))
-    (local qualified (+ <T as Shape>::SIDES (call <heap::&[u8]>::len s)))
+    (local qualified (+ <T as Shape>::SIDES (call <heap::*[u8]>::len s)))
     (;
       (if
         (tuple (< a b))
@@ -36,7 +36,7 @@ expression: case.tree()
             (=> _ (break))))))
     (+ a (* b 2))))
 
-(func declared (params (a heap::&[u8])) (result !))
+(func declared (params (a heap::*[u8])) (result !))
 
 (func pub clz (attr intrinsic) (params (value u32)) (result u32))
 
@@ -57,7 +57,7 @@ expression: case.tree()
 (enum Color (repr value u8) Red (= Green 1) Blue)
 
 (import "env" env
-  (func "Log" log (params (message heap::&[u8])))
+  (func "Log" log (params (message heap::*[u8])))
   (global mut ticks (type u64))
   (memory shared u32)
   (use pub super::Point))
@@ -101,6 +101,6 @@ expression: case.tree()
 
 (use (group math (as add plus) trig::*))
 
-(type Bytes (generic-params (M Memory)) M::&[u8; 4])
+(type Bytes (generic-params (M Memory)) M::*[u8; 4])
 
 (type Callback func(x: u32, u8) -> (u32, u64))

@@ -12,7 +12,7 @@
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-use crate::ast::{ConstCompareOp, Ownership, StringInterner};
+use crate::ast::{ConstCompareOp, StringInterner};
 #[cfg(test)]
 use crate::diagnostics::SourceSpan;
 
@@ -1751,6 +1751,9 @@ impl Semantics {
 		if member == intrinsics.stack_value_flat {
 			return self.compute_stack_value_flat(strings, request);
 		}
+		if member == intrinsics.stack_value_copy_out {
+			return self.compute_stack_value_copy_out(strings, request);
+		}
 		let value = match *self.types.resolve(base) {
 			Type::Slice { of } | Type::Array { of, .. }
 				if member == intrinsics.slice_value =>
@@ -2063,11 +2066,7 @@ impl Semantics {
 					facts,
 				)?,
 			},
-			Type::Pointer {
-				to,
-				memory,
-				ownership,
-			} => Type::Pointer {
+			Type::Pointer { to, memory } => Type::Pointer {
 				to: self.normalize(
 					strings,
 					assumption_context,
@@ -2082,7 +2081,6 @@ impl Semantics {
 					depth,
 					facts,
 				)?,
-				ownership,
 			},
 			Type::Array { of, length } => Type::Array {
 				of: self.normalize(
@@ -2247,6 +2245,14 @@ impl Semantics {
 		)? {
 			return Ok(holds.then_some(TraitImplLookup::Builtin));
 		}
+		if let Some(holds) = self.structural_copy(
+			strings,
+			assumption_context,
+			normalized,
+			required_trait,
+		)? {
+			return Ok(holds.then_some(TraitImplLookup::Builtin));
+		}
 		if let Some(target) =
 			ImplTarget::from_type(self.types.resolve(normalized))
 		{
@@ -2315,14 +2321,24 @@ impl Semantics {
 				if repr == TypeIndex::ERROR {
 					return Err(SolverError::Poisoned);
 				}
-				self.first_part_not_eq(strings, assumption_context, &[repr])
-					.map(|part| Some(part.is_none()))
+				self.first_part_without_trait(
+					strings,
+					assumption_context,
+					&[repr],
+					eq,
+				)
+				.map(|part| Some(part.is_none()))
 			}
 			Type::Tuple { elements } => {
 				let elements: SmallVec<[TypeIndex; 4]> =
 					self.types.list(elements).into();
-				self.first_part_not_eq(strings, assumption_context, &elements)
-					.map(|part| Some(part.is_none()))
+				self.first_part_without_trait(
+					strings,
+					assumption_context,
+					&elements,
+					eq,
+				)
+				.map(|part| Some(part.is_none()))
 			}
 			// Any other type is `Eq` through its impl (a struct's, an
 			// integer's), and with it `PartialEq`, whose `==` the compiler
@@ -2335,20 +2351,54 @@ impl Semantics {
 		}
 	}
 
-	/// The first of `parts` that is not `Eq` under `assumption_context`, by
-	/// position; `None` when every one is. The one check structural
-	/// equality makes of what a value holds: a tuple's elements, an enum's
-	/// repr, and the fields an `Eq` impl must cover.
-	pub(super) fn first_part_not_eq(
+	/// Whether `ty`, normalized, is `Copy` by the recursive tuple rule: a
+	/// tuple is `Copy` when every element is. Non-recursive builtin types
+	/// (primitives, enums, items, references, pointers, slices, arrays) are
+	/// already answered by `implements_structurally`; structs are answered by
+	/// their written `impl S: Copy;`.
+	fn structural_copy(
+		&mut self,
+		strings: &StringInterner,
+		assumption_context: AssumptionEnvIdx,
+		ty: TypeIndex,
+		required_trait: TraitIdx,
+	) -> Result<Option<bool>, SolverError> {
+		if self.decls.intrinsics.copy != Some(required_trait) {
+			return Ok(None);
+		}
+		let Type::Tuple { elements } = *self.types.resolve(ty) else {
+			return Ok(None);
+		};
+		let elements: SmallVec<[TypeIndex; 4]> =
+			self.types.list(elements).into();
+		self.first_part_without_trait(
+			strings,
+			assumption_context,
+			&elements,
+			required_trait,
+		)
+		.map(|part| Some(part.is_none()))
+	}
+
+	/// The first of `parts` that does not implement `required_trait` under
+	/// `assumption_context`, by position; `None` when every one does. Shared
+	/// by structural `Eq` and `Copy` for tuple elements, enum reprs, and
+	/// struct fields.
+	pub(super) fn first_part_without_trait(
 		&mut self,
 		strings: &StringInterner,
 		assumption_context: AssumptionEnvIdx,
 		parts: &[TypeIndex],
+		required_trait: TraitIdx,
 	) -> Result<Option<usize>, SolverError> {
-		let eq = self.decls.intrinsics.eq.expect("core declares `Eq`");
 		for (position, &part) in parts.iter().enumerate() {
 			if self
-				.find_trait_impl_query(strings, assumption_context, part, eq)?
+				.find_trait_impl_query(
+					strings,
+					assumption_context,
+					part,
+					required_trait,
+				)?
 				.is_none()
 			{
 				return Ok(Some(position));
@@ -2604,6 +2654,55 @@ impl Semantics {
 		Ok(base)
 	}
 
+	/// `<ty as StackValue>::CopyOut`, through the normalization cache as
+	/// `Repr`.
+	pub(super) fn stack_value_copy_out(
+		&mut self,
+		strings: &StringInterner,
+		assumption_context: AssumptionEnvIdx,
+		ty: TypeIndex,
+	) -> Result<TypeIndex, SolverError> {
+		let assoc_type_index = self
+			.decls
+			.intrinsics
+			.stack_value_copy_out
+			.expect("`StackValue` declares `CopyOut`");
+		let projection = self.types.intern_projection(assoc_type_index, ty);
+		self.normalize(
+			strings,
+			assumption_context,
+			projection,
+			NormalizationDepth::Deep,
+			RewriteMode::TypesAndValues,
+		)
+	}
+
+	/// Computes `<ty as StackValue>::CopyOut`, what a `&mut` parameter of
+	/// `ty` gives back: `()` for a pointer, which is the reference (its writes
+	/// go to memory), and `ty` itself for any other stack value, which is the
+	/// borrowed value. Being a `StackValue` is `Repr`'s judgement. A parameter
+	/// or a projection may be either, so unless a bound says which, the
+	/// answer stays symbolic until it is instantiated.
+	fn compute_stack_value_copy_out(
+		&mut self,
+		strings: &StringInterner,
+		request: Normalization,
+	) -> Result<TypeIndex, SolverError> {
+		let Some(Projection { base: ty, .. }) =
+			self.types.projection(request.ty)
+		else {
+			unreachable!("the request names StackValue::CopyOut")
+		};
+		self.stack_value_repr(strings, request.env, ty)?;
+		if self.types.is_param_or_projection(ty) {
+			return Ok(request.ty);
+		}
+		Ok(match *self.types.resolve(ty) {
+			Type::Pointer { .. } => TypeIndex::UNIT,
+			_ => ty,
+		})
+	}
+
 	/// Appends `ty` with its tuples spliced in place; true when an abstract
 	/// part stayed symbolic.
 	fn push_flat(
@@ -2801,7 +2900,7 @@ impl Semantics {
 		Ok(size)
 	}
 
-	/// `<M::&T as Pointer>::Metadata`, reduced by the ordinary normalization
+	/// `<M::*T as Pointer>::Metadata`, reduced by the ordinary normalization
 	/// query. Its projection supplies the cache key, active frame, recursion
 	/// budget and equality rollback; recursive element metadata goes through
 	/// that same query. Shared and exclusive pointers give one metadata type.
@@ -2833,12 +2932,8 @@ impl Semantics {
 			.intrinsics
 			.pointer_metadata
 			.expect("`Pointer` declares `Metadata`");
-		let shared = self.types.intern(Type::Pointer {
-			to,
-			memory,
-			ownership: Ownership::Shared,
-		});
-		self.types.intern_projection(assoc_type_index, shared)
+		let pointer = self.types.intern(Type::Pointer { to, memory });
+		self.types.intern_projection(assoc_type_index, pointer)
 	}
 
 	/// The query's known shape, for layout and constant evaluation: `None`

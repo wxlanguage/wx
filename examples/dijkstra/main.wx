@@ -19,7 +19,7 @@ struct Bump(mut next: RawPtr<heap, u8>);
 impl Bump: Allocator {
     type Mem = heap;
 
-    func allocate(self: heap::*Self, layout: Layout<heap>) -> heap::*u8 {
+    func allocate(&mut self: heap::*Self, layout: Layout<heap>) -> heap::*u8 {
         local aligned = self.next.align_up(layout.align());
         self.next = aligned.add(layout.size());
         aligned.as_ptr()
@@ -44,37 +44,40 @@ pub struct MinHeap<T>(
     mut items: RawPtr<heap, T>,
     mut len: u32,
     mut cap: u32,
-    alloc: heap::*Bump,
+    alloc: RawPtr<heap, Bump>,
 );
 
 impl<
     T:
+        + Copy
         + Ord
         + Default
         + Sized::{ const SIZE: heap::Size, const ALIGN: heap::Size },
 > MinHeap<T> {
     // Nothing here says what `T` is: the caller's first `push` does.
-    pub func new_in(alloc: heap::*Bump) -> heap::*Self {
+    pub func new_in(&mut alloc: heap::*Bump) -> heap::*Self {
+        local alloc_raw = RawPtr::from_ptr(&alloc);
         alloc.allocate_value(Self{
             items = RawPtr::null(),
             len = 0,
             cap = 0,
-            alloc,
+            alloc = alloc_raw,
         })
     }
 
-    pub func is_empty(self: heap::*Self) -> Bool {
+    pub func is_empty(&self: heap::*Self) -> Bool {
         self.len == 0
     }
 
-    pub func push(self: heap::*Self, value: T) {
+    pub func push(&mut self: heap::*Self, value: T) {
         if (self.len == self.cap) { self.grow() };
         // Sift up: move parents down until `value` fits.
         local at = loop (at = self.len) {
             if (at == 0) { break at };
             local parent = (at - 1) / 2;
-            if (self.get(parent) <= value) { break at };
-            self.set(at, self.get(parent));
+            local parent_val = self.get(parent);
+            if (parent_val <= value) { break at };
+            self.set(at, parent_val);
             continue parent;
         };
         self.set(at, value);
@@ -82,7 +85,7 @@ impl<
     }
 
     // The smallest item, or none once the heap is empty.
-    pub func pop(self: heap::*Self) -> Option<T> {
+    pub func pop(&mut self: heap::*Self) -> Option<T> {
         if (self.len == 0) { return None() };
         local top = self.get(0);
         self.len -= 1;
@@ -98,37 +101,42 @@ impl<
             } else {
                 left
             };
-            if (last <= self.get(child)) { break at };
-            self.set(at, self.get(child));
+            local child_val = self.get(child);
+            if (last <= child_val) { break at };
+            self.set(at, child_val);
             continue child;
         };
         self.set(at, last);
         Some(top)
     }
 
-    func grow(self: heap::*Self) {
+    func grow(&mut self: heap::*Self) {
         local cap = if (self.cap == 0) { 8 } else { self.cap * 2 };
-        local items = self.alloc.allocate(Layout::array::<T>(cap));
+        local alloc = self.alloc.as_ptr();
+        local items = alloc.allocate(Layout::array::<T>(cap));
+        local items_raw = RawPtr::from_ptr(&items).cast::<U = T>();
         intrinsics::memory_copy(
             items,
-            self.items.cast::<U = u8>().as_ref(),
+            self.items.cast::<U = u8>().as_ptr(),
             self.len * T::SIZE,
         );
-        self.items = RawPtr::from_ptr(intrinsics::transmute(items));
+        self.items = items_raw;
         self.cap = cap;
     }
 
-    func get(self: heap::*Self, at: u32) -> T {
+    func get(&self: heap::*Self, at: u32) -> T {
         self.items.add(at).as_ptr().*
     }
 
-    func set(self: heap::*Self, at: u32, value: T) {
+    func set(&mut self: heap::*Self, at: u32, value: T) {
         self.items.add(at).as_ptr().* = value;
     }
 }
 
 // One-way road between two towns, `km` long.
 struct Road(from: u32, to: u32, km: u32);
+
+impl Road: Copy;
 
 const TOWNS: u32 = 7;
 const UNREACHED: u32 = 0xFFFF_FFFF;
@@ -168,7 +176,7 @@ pub func shortest(start: u32, goal: u32) -> u32 {
     best[start] = 0;
 
     // `T` is open here...
-    local frontier = MinHeap::new_in(alloc);
+    local frontier = MinHeap::new_in(&mut alloc);
     // ...and this push makes it `u64`.
     frontier.push(key(0, start));
     loop {
@@ -194,10 +202,10 @@ pub func shortest(start: u32, goal: u32) -> u32 {
 
 // The sum of the `count` smallest sensor readings, through the same heap.
 pub func smallest(count: u32) -> u32 {
-    local readings: heap::&[u32; _] = [412, 97, 305, 12, 260, 88, 150, 999];
+    local readings: heap::*[u32; _] = [412, 97, 305, 12, 260, 88, 150, 999];
     local alloc = bootstrap();
     // Here `T` becomes `u32`, from the readings pushed into it.
-    local sorted = MinHeap::new_in(alloc);
+    local sorted = MinHeap::new_in(&mut alloc);
     loop (at: u32 = 0) {
         if (at == readings.len()) { break };
         sorted.push(readings[at]);

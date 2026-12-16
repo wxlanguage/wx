@@ -12,7 +12,7 @@ pub enum Fallback(pub value: u32) {
 
 /// Returns the blob `Scope` (`gw` / `gateway-assets` / `<sri>`) this cell
 /// serves its own gateway static assets from.
-pub func asset_scope(sri_str: M::&[u8]) -> Scope {
+pub func asset_scope(sri_str: M::*[u8]) -> Scope {
     Scope::public_in(
         "gw",
         Option::some("gateway-assets"),
@@ -22,33 +22,34 @@ pub func asset_scope(sri_str: M::&[u8]) -> Scope {
 
 /// Mounts an API/WebSocket route at `mount_path` (no static assets).
 pub func mount_api(
-    mount_path: M::&[u8],
-    api_path: Option<M::&[u8]>,
-    ws_path: Option<M::&[u8]>,
-    scratch: M::*[u8],
+    &mount_path: M::*[u8],
+    api_path: Option<M::*[u8]>,
+    ws_path: Option<M::*[u8]>,
+    &mut scratch: M::*[u8],
 ) -> Status {
-    local enc = Encoder::new(scratch)
-        .write_str(mount_path)
+    local enc = Encoder::new(&mut scratch)
+        .write_str(&mount_path)
         .write_opt_str(api_path)
         .write_opt_str(ws_path)
         .write_none()
         .finish();
     if (enc.is_err()) { return enc.status() };
-    host::gateway::gateway_mount(enc.unwrap())
+    local bytes = enc.unwrap();
+    host::gateway::gateway_mount(&bytes)
 }
 
 /// Mounts a route with static assets served from the cell's own asset scope
 /// (or an explicit `asset_scope` when `use_custom_scope` is `True`).
 pub func mount_with_assets(
-    mount_path: M::&[u8],
-    api_path: Option<M::&[u8]>,
-    ws_path: Option<M::&[u8]>,
-    index_path: Option<M::&[u8]>,
+    &mount_path: M::*[u8],
+    api_path: Option<M::*[u8]>,
+    ws_path: Option<M::*[u8]>,
+    index_path: Option<M::*[u8]>,
     fallback: Fallback,
-    scratch: M::*[u8],
+    &mut scratch: M::*[u8],
 ) -> Status {
-    local enc = Encoder::new(scratch)
-        .write_str(mount_path)
+    local enc = Encoder::new(&mut scratch)
+        .write_str(&mount_path)
         .write_opt_str(api_path)
         .write_opt_str(ws_path)
         .write_some_tag()
@@ -57,12 +58,14 @@ pub func mount_with_assets(
         .write_variant(fallback.value)
         .finish();
     if (enc.is_err()) { return enc.status() };
-    host::gateway::gateway_mount(enc.unwrap())
+    local bytes = enc.unwrap();
+    host::gateway::gateway_mount(&bytes)
 }
 
 /// Drops the gateway route owned by this cell at `mount_path`.
-pub func unmount(mount_path: M::&[u8], scratch: M::*[u8]) -> Status {
-    local enc = Encoder::new(scratch).write_str(mount_path).finish();
+pub func unmount(&mount_path: M::*[u8], &mut scratch: M::*[u8]) -> Status {
+    local enc = Encoder::new(&mut scratch).write_str(&mount_path).finish();
     if (enc.is_err()) { return enc.status() };
-    host::gateway::gateway_unmount(enc.unwrap())
+    local bytes = enc.unwrap();
+    host::gateway::gateway_unmount(&bytes)
 }

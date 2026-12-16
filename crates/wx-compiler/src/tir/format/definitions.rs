@@ -342,8 +342,13 @@ impl<'a> DefinitionFormatter<'a> {
 				if !body.params().contains(&Some(local)) {
 					f.push_str("local ");
 				}
-				if local_data.mut_span.is_some() {
-					f.push_str("mut ");
+				match local_data.mode {
+					super::super::ownership::BindingMode::Owned => {
+						if local_data.mut_span.is_some() {
+							f.push_str("mut ");
+						}
+					}
+					mode => f.push_str(mode.prefix()),
 				}
 				f.push_str(self.name(local_data.name));
 				f.push_str(": ");
@@ -374,6 +379,7 @@ impl<'a> DefinitionFormatter<'a> {
 					.names(decl.params)
 					.get(parameter)
 					.copied()??;
+				f.push_str(signature.param_mode(parameter).prefix());
 				f.push_str(self.symbol(name));
 				f.push_str(": ");
 				self.write_type(f, ty);
@@ -426,8 +432,10 @@ impl<'a> DefinitionFormatter<'a> {
 			.types
 			.list(signature.param_types().as_written())
 			.iter()
-			.zip(sema.decls.params.names(decl.params));
-		write_separated(f, params, |f, (&ty, &name)| {
+			.zip(sema.decls.params.names(decl.params))
+			.enumerate();
+		write_separated(f, params, |f, (index, (&ty, &name))| {
+			f.push_str(signature.param_mode(index).prefix());
 			if name == Some(Keyword::SelfLower.symbol()) {
 				f.push_str("self: ");
 			}
@@ -736,8 +744,10 @@ impl<'a> DefinitionFormatter<'a> {
 			.types
 			.list(signature.param_types().as_written())
 			.iter())
-		.zip(self.sema.decls.params.names(decl.params));
-		write_separated(f, params, |f, (&ty, name)| {
+		.zip(self.sema.decls.params.names(decl.params))
+		.enumerate();
+		write_separated(f, params, |f, (index, (&ty, name))| {
+			f.push_str(signature.param_mode(index).prefix());
 			if let Some(name) = name {
 				f.push_str(self.symbol(*name));
 				f.push_str(": ");
@@ -1108,7 +1118,7 @@ mod tests {
 			"trait Memory { type Size: StackValue; }\n\
 			 struct Wrap<T: StackValue>(value: T);\n\
 			 impl<M: Memory> Wrap<M::Size> {\n\
-			     func wrapped_size(self: Self) -> M::Size { self.value }\n\
+			     func wrapped_size(self: Self) -> M::Size { local Wrap(v) = self; v }\n\
 			 }",
 		);
 		let wrapped = case.item("wrapped_size");
@@ -1192,6 +1202,61 @@ mod tests {
 		assert_eq!(
 			case.formatter().signature(case.item("B")).as_deref(),
 			Some("Kind::B = 1")
+		);
+	}
+
+	#[test]
+	fn borrowed_parameters_show_their_binding_modes() {
+		let case = Checked::new(
+			"struct Counter(mut value: u32);\n\
+			 impl Counter {\n\
+			     func bump_by(&mut self: Self, &amount: u32, extra: u32) {}\n\
+			 }",
+		);
+		let bump_by = case.item("bump_by");
+		assert_eq!(
+			case.formatter().signature(bump_by).as_deref(),
+			Some(
+				"func bump_by(&mut self: Counter, &amount: u32, extra: u32) -> ()"
+			)
+		);
+		assert_eq!(
+			case.formatter().summary(bump_by).as_deref(),
+			Some("func bump_by(&mut self: Counter, &u32, u32) -> ()")
+		);
+		let Definition::Item(loc) = bump_by else {
+			unreachable!()
+		};
+		let DeclKind::Function(function) = case.sema.declaration_kind(loc)
+		else {
+			unreachable!()
+		};
+		assert_eq!(
+			case.formatter()
+				.signature(Definition::Parameter {
+					function,
+					parameter: crate::tir::ParamIdx::new(0),
+				})
+				.as_deref(),
+			Some("&mut self: Counter")
+		);
+		assert_eq!(
+			case.formatter()
+				.signature(Definition::Parameter {
+					function,
+					parameter: crate::tir::ParamIdx::new(1),
+				})
+				.as_deref(),
+			Some("&amount: u32")
+		);
+		assert_eq!(
+			case.formatter()
+				.signature(Definition::Parameter {
+					function,
+					parameter: crate::tir::ParamIdx::new(2),
+				})
+				.as_deref(),
+			Some("extra: u32")
 		);
 	}
 }

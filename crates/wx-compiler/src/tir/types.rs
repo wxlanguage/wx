@@ -406,10 +406,9 @@ pub enum Type {
 	Pointer {
 		to: TypeIndex,
 		memory: TypeIndex,
-		ownership: crate::ast::Ownership,
 	},
 	/// `[T; N]`: exactly `N` values of `T`, in no memory. Only a pointer or a
-	/// constant holds one (`M::&[T; N]` is a `Pointer` to it). The length is
+	/// constant holds one (`M::*[T; N]` is a `Pointer` to it). The length is
 	/// a count: a `Value`, a `ConstRef`, or an `InferVar` until its context gives one.
 	Array {
 		of: TypeIndex,
@@ -898,17 +897,9 @@ impl TypeInterner {
 				self.match_pattern(*xr, *yr, frames, frame, args)
 			}
 			(
-				Type::Pointer {
-					to: x,
-					memory: xm,
-					ownership: xo,
-				},
-				Type::Pointer {
-					to: y,
-					memory: ym,
-					ownership: yo,
-				},
-			) if xo == yo => {
+				Type::Pointer { to: x, memory: xm },
+				Type::Pointer { to: y, memory: ym },
+			) => {
 				self.match_pattern(*x, *y, frames, frame, args)?;
 				self.match_pattern(*xm, *ym, frames, frame, args)
 			}
@@ -1601,22 +1592,12 @@ impl TypeInterner {
 				self.learn_parts(frames, frame, slots, result, other_result);
 			}
 			(
-				Type::Pointer {
-					to,
-					memory,
-					ownership,
-				},
+				Type::Pointer { to, memory },
 				Type::Pointer {
 					to: other_to,
 					memory: other_memory,
-					ownership: other_ownership,
 				},
-			) if ownership == other_ownership
-				// An exclusive pointer is accepted where a shared one is
-				// declared (`expect` converts it), so it teaches as one.
-				|| (ownership == crate::ast::Ownership::Shared
-					&& other_ownership == crate::ast::Ownership::Exclusive) =>
-			{
+			) => {
 				self.learn_parts(frames, frame, slots, to, other_to);
 				self.learn_parts(frames, frame, slots, memory, other_memory);
 			}
@@ -1843,11 +1824,7 @@ impl TypeInterner {
 					})
 				}
 			}
-			Type::Pointer {
-				to,
-				memory,
-				ownership,
-			} => {
+			Type::Pointer { to, memory } => {
 				let next_to = self.substitute(to, substitution);
 				let next_memory = self.substitute(memory, substitution);
 				if next_to == to && next_memory == memory {
@@ -1856,7 +1833,6 @@ impl TypeInterner {
 					self.intern(Type::Pointer {
 						to: next_to,
 						memory: next_memory,
-						ownership,
 					})
 				}
 			}
@@ -2610,7 +2586,7 @@ impl IntrinsicDefs {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::ast::{Keyword, Ownership};
+	use crate::ast::Keyword;
 	use crate::diagnostics::{TextOffset, TextSpan};
 
 	#[test]
@@ -2647,11 +2623,7 @@ mod tests {
 		let in_tuple = types.intern_tuple(&[array, TypeIndex::U8]);
 		let nested = types.intern_tuple(&[in_tuple, TypeIndex::U16]);
 		let memory = types.intern_memory(MemoryIdx::new(0), &[]);
-		let pointer = types.intern(Type::Pointer {
-			to: array,
-			memory,
-			ownership: Ownership::Shared,
-		});
+		let pointer = types.intern(Type::Pointer { to: array, memory });
 		let pointers = types.intern_tuple(&[pointer, TypeIndex::U8]);
 		let boxed = types.intern_struct(StructIdx::new(0), &[memory, slice]);
 		for ty in [array, slice, in_tuple, nested] {
@@ -2770,27 +2742,15 @@ mod tests {
 		let wrapper = types.intern_struct(StructIdx::new(0), &[element]);
 		let item = types.intern_projection(AliasIdx::new(0), wrapper);
 		let next = types.intern_projection(AliasIdx::new(1), item);
-		let pointer = types.intern(Type::Pointer {
-			to: next,
-			memory,
-			ownership: Ownership::Shared,
-		});
+		let pointer = types.intern(Type::Pointer { to: next, memory });
 		let seven = types.intern(Type::value(7));
 		let array = types.intern(Type::Array {
 			of: pointer,
 			length: seven,
 		});
-		let array = types.intern(Type::Pointer {
-			to: array,
-			memory,
-			ownership: Ownership::Exclusive,
-		});
+		let array = types.intern(Type::Pointer { to: array, memory });
 		let slice = types.intern(Type::Slice { of: element });
-		let slice = types.intern(Type::Pointer {
-			to: slice,
-			memory,
-			ownership: Ownership::Shared,
-		});
+		let slice = types.intern(Type::Pointer { to: slice, memory });
 		let function_item =
 			types.intern_function(FunctionIdx::new(0), &[element, memory]);
 		let tuple = types.intern_tuple(&[array, slice, function_item]);

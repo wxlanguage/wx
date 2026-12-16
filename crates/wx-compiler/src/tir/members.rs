@@ -11,7 +11,7 @@
 use codespan_reporting::diagnostic::Diagnostic;
 use string_interner::symbol::SymbolU32;
 
-use crate::ast::{self, Ownership, Spanned, StringInterner};
+use crate::ast::{self, Spanned, StringInterner};
 use crate::diagnostics::{DiagnosticCode, SourceSpan, TextSpan};
 use crate::symbols::Keyword;
 use crate::vfs::FileId;
@@ -1163,16 +1163,10 @@ pub(super) fn report_type_does_not_implement_trait(
 #[derive(Clone, Copy)]
 pub(super) enum ReceiverFit {
 	/// As written: a value for a method taking `self` by value, a pointer
-	/// for one taking it by a pointer of the same ownership.
+	/// for one taking it by pointer.
 	Direct,
-	/// An exclusive pointer for a `self: M::&Self` method, given as
-	/// `receiver.*.&`: the one conversion. `to` and `memory` are the
-	/// pointer's.
-	Shared { to: TypeIndex, memory: TypeIndex },
 	/// A pointer for a method taking `self` by value.
 	ByValueThroughPointer,
-	/// A shared pointer for a `self: M::*Self` method.
-	SharedForExclusive,
 	/// A value for a method taking `self` by pointer. The call's argument
 	/// check reports it, as it would any argument of the wrong type.
 	ValueForPointer,
@@ -1441,7 +1435,7 @@ impl Semantics {
 			if self.member_accessible(member.provider(), scope.namespace)
 				&& matches!(
 					self.receiver_fit(receiver, method),
-					ReceiverFit::Direct | ReceiverFit::Shared { .. }
+					ReceiverFit::Direct
 				) {
 				found.push((
 					name,
@@ -1763,29 +1757,13 @@ impl Semantics {
 			.param_types()
 			.get(&self.types, 0)
 			.as_written();
-		let declared = match *self.types.resolve(first) {
-			Type::Pointer { ownership, .. } => Some(ownership),
-			_ => None,
-		};
-		let Type::Pointer {
-			to,
-			memory,
-			ownership,
-		} = *self.types.resolve(receiver)
-		else {
-			return match declared {
-				Some(_) => ReceiverFit::ValueForPointer,
-				None => ReceiverFit::Direct,
-			};
-		};
-		match (ownership, declared) {
-			(_, None) => ReceiverFit::ByValueThroughPointer,
-			(Ownership::Exclusive, Some(Ownership::Shared)) => {
-				ReceiverFit::Shared { to, memory }
-			}
-			(Ownership::Shared, Some(Ownership::Exclusive)) => {
-				ReceiverFit::SharedForExclusive
-			}
+		let declared_pointer =
+			matches!(*self.types.resolve(first), Type::Pointer { .. });
+		let receiver_pointer =
+			matches!(*self.types.resolve(receiver), Type::Pointer { .. });
+		match (receiver_pointer, declared_pointer) {
+			(false, true) => ReceiverFit::ValueForPointer,
+			(true, false) => ReceiverFit::ByValueThroughPointer,
 			_ => ReceiverFit::Direct,
 		}
 	}
@@ -2826,29 +2804,29 @@ mod tests {
 	const RECEIVERS: &str = indoc! {"
 		memory heap: u32;
 		trait Show: StackValue {
-		    func show(self: Self) -> u32;
+		    func show(&self: Self) -> u32;
 		}
 		trait Peek {
-		    func peek(self: heap::&Self) -> u32;
+		    func peek(&self: heap::*Self) -> u32;
 		}
 		struct Inner(pub mut v: u32);
 		impl Inner {
-		    pub func get(self: heap::&Self) -> u32 { self.v }
-		    pub func set(self: heap::*Self, v: u32) { self.v = v; }
-		    pub func double(self: Self) -> u32 { self.v + self.v }
+		    pub func get(&self: heap::*Self) -> u32 { self.v }
+		    pub func set(&mut self: heap::*Self, v: u32) { self.v = v; }
+		    pub func double(&self: Self) -> u32 { self.v + self.v }
 		    pub func make() -> Inner { Inner(0) }
 		}
 		impl Inner: Show {
-		    func show(self: Self) -> u32 { self.v }
+		    func show(&self: Self) -> u32 { self.v }
 		}
 		impl Inner: Peek {
-		    func peek(self: heap::&Self) -> u32 { self.v }
+		    func peek(&self: heap::*Self) -> u32 { self.v }
 		}
 		struct Outer(inner: Inner, n: u32);
-		func generic<T: Show + Peek>(t: T, r: heap::&T) -> u32 {
+		func generic<T: Show + Peek>(t: T, r: heap::*T) -> u32 {
 		    t.show() + r.peek()
 		}
-		func f(i: Inner, p: heap::*Inner, s: heap::&Inner, o: heap::*Outer) -> u32 {
+		func f(i: Inner, p: heap::*Inner, s: heap::*Inner, o: heap::*Outer) -> u32 {
 		    local a = i.v + i.double() + i.show();
 		    local b = p.get() + p.v + p.peek();
 		    p.set(1);
@@ -2900,7 +2878,7 @@ mod tests {
 		let mut case = Case::new(RECEIVERS);
 		assert_eq!(case.offered("i.double"), ["v", "double", "show"]);
 		assert_eq!(case.offered("p.get"), ["v", "get", "set", "peek"]);
-		assert_eq!(case.offered("s.get"), ["v", "get", "peek"]);
+		assert_eq!(case.offered("s.get"), ["v", "get", "set", "peek"]);
 		// A pointer to a struct with no impls: its fields.
 		assert_eq!(case.offered("o.inner"), ["inner", "n"]);
 		// A place of a struct value, through the pointer `o`: no pointer
@@ -3105,8 +3083,8 @@ mod tests {
 			package type M: Sized;
 			memory heap: u32;
 			trait Count { const N: u32; }
-			func unqualified<C: Count>(p: heap::&[u8; C::N]) {}
-			func qualified<C: Count>(p: heap::&[u8; <C as Count>::N]) {}
+			func unqualified<C: Count>(p: heap::*[u8; C::N]) {}
+			func qualified<C: Count>(p: heap::*[u8; <C as Count>::N]) {}
 		"});
 	}
 }

@@ -978,25 +978,38 @@ impl<'ctx> Parser<'ctx> {
 	}
 
 	/// What a parameter or a struct field is written as: `binding (: Type)?`,
-	/// a binding being `name` or `mut name`, and where its slot ends. A
-	/// binding alone (`func log(i32)`) has no type, which is no error here:
-	/// whether anything infers it is the checker's to say (E2036 in a
-	/// signature, `notes/binders.md`). A slot whose
-	/// name is missing, `_: u8` or a type alone (`(u8, u16)`, `*u8`), is
-	/// reported and kept with a missing name ([`Binding::missing`]), so the
-	/// item keeps its arity. Anything else where the binding or the `:` goes
-	/// is reported, and the list's recovery skips the slot. A slot ends at a
-	/// list's `,` or `)`, or at the `=` before a loop's parameter's initial
-	/// value, wherever it is written. `self` is parsed
-	/// like any name; the item it is in says whether it may stand there.
+	/// a binding being `name`, `mut name`, `&name`, or `&mut name`, and where
+	/// its slot ends. A binding alone (`func log(i32)`) has no type, which is
+	/// no error here: whether anything infers it is the checker's to say
+	/// (E2036 in a signature, `notes/binders.md`). A slot whose name is
+	/// missing, `_: u8` or a type alone (`(u8, u16)`, `*u8`), is reported and
+	/// kept with a missing name ([`Binding::missing`]), so the item keeps its
+	/// arity. Anything else where the binding or the `:` goes is reported, and
+	/// the list's recovery skips the slot. A slot ends at a list's `,` or `)`,
+	/// or at the `=` before a loop's parameter's initial value, wherever it is
+	/// written. `self` is parsed like any name; the item it is in says whether
+	/// it may stand there.
 	fn parse_binding_and_type(
 		parser: &mut Parser,
 	) -> Result<(Binding, Option<TypeId>, TextOffset), ()> {
 		let ends_slot = |token: Token| {
 			matches!(token, Token::Comma | Token::CloseParen | Token::Eq)
 		};
-		let mut_at = matches!(parser.peek_keyword(), Some(Keyword::Mut))
-			.then(|| parser.lexer.next().span.start);
+		let modifier = if let Some(amper) = parser.lexer.next_if(Token::Amper) {
+			if matches!(parser.peek_keyword(), Some(Keyword::Mut)) {
+				let mut_tok = parser.lexer.next();
+				BindingModifier::Exclusive(TextSpan::new(
+					amper.span.start,
+					mut_tok.span.end,
+				))
+			} else {
+				BindingModifier::Shared(amper.span.start)
+			}
+		} else if matches!(parser.peek_keyword(), Some(Keyword::Mut)) {
+			BindingModifier::Mut(parser.lexer.next().span.start)
+		} else {
+			BindingModifier::None
+		};
 		let token = parser.lexer.peek();
 		let binding = match token.inner {
 			Token::Identifier | Token::Keyword(Keyword::SelfLower) => {
@@ -1007,7 +1020,7 @@ impl<'ctx> Parser<'ctx> {
 						.get_or_intern(span.extract_str(parser.source)),
 					span,
 				};
-				Binding { mut_at, name }
+				Binding { modifier, name }
 			}
 			// `_: Type`: a parameter or a field is named, and a value is
 			// dropped with the `_` pattern instead (`_ = name;`).
@@ -1017,11 +1030,10 @@ impl<'ctx> Parser<'ctx> {
 					span: token.span,
 					found: BindingFound::Token(token.inner),
 				});
-				Binding::missing(mut_at, token.span.start)
+				Binding::missing(modifier, token.span.start)
 			}
 			// A type alone: kept, with its name missing.
 			Token::Star
-			| Token::Amper
 			| Token::Bang
 			| Token::OpenParen
 			| Token::OpenBracket
@@ -1035,7 +1047,7 @@ impl<'ctx> Parser<'ctx> {
 				});
 				let end = parser.ast.types.spans[usize::from(ty)].end;
 				return Ok((
-					Binding::missing(mut_at, token.span.start),
+					Binding::missing(modifier, token.span.start),
 					Some(ty),
 					end,
 				));
@@ -2025,9 +2037,7 @@ impl<'ctx> Parser<'ctx> {
 	fn parse_type_expression(&mut self) -> Result<TypeId, ()> {
 		let token = self.lexer.peek();
 		match token.inner {
-			Token::Star | Token::Amper => {
-				self.parse_pointer_type_expression(None)
-			}
+			Token::Star => self.parse_pointer_type_expression(None),
 			Token::Bang => {
 				let span = self.lexer.next().span;
 				Ok(self.ast.push_type(TypeExpression::Never, span))
@@ -2115,8 +2125,8 @@ impl<'ctx> Parser<'ctx> {
 				token if Self::is_segment_identifier(token) => {
 					ident = self.parse_segment_identifier()?;
 				}
-				Token::Star | Token::Amper => {
-					// `::` consumed, followed by a pointer/slice/array sigil —
+				Token::Star => {
+					// `::` consumed, followed by a pointer sigil —
 					// a memory-tagged type (`heap::*u8`), tagged with the path
 					// built up so far.
 					return self.parse_pointer_type_expression(Some(segments));
@@ -2202,9 +2212,9 @@ impl<'ctx> Parser<'ctx> {
 		Ok((root, colons.span.end))
 	}
 
-	/// Parses a leading `*`/`&` sigil (not yet consumed — the caller only
+	/// Parses a leading `*` sigil (not yet consumed — the caller only
 	/// peeks to route here) and the type it points at, a slice included
-	/// (`*[T]`, `&[T; N]`). `memory` is the path already parsed before an
+	/// (`*[T]`, `*[T; N]`). `memory` is the path already parsed before an
 	/// explicit `heap::` tag, if any — its first segment's start becomes the
 	/// whole expression's span start instead of the sigil's own, since the
 	/// tag is written before it.
@@ -2213,11 +2223,6 @@ impl<'ctx> Parser<'ctx> {
 		memory: Option<PathSegments>,
 	) -> Result<TypeId, ()> {
 		let sigil = self.lexer.next();
-		let ownership = if sigil.inner == Token::Star {
-			Ownership::Exclusive
-		} else {
-			Ownership::Shared
-		};
 		let start = memory
 			.as_ref()
 			.and_then(|segments| segments.first())
@@ -2227,14 +2232,9 @@ impl<'ctx> Parser<'ctx> {
 		let inner = self.parse_type_expression()?;
 		let span =
 			TextSpan::new(start, self.ast.types.spans[usize::from(inner)].end);
-		Ok(self.ast.push_type(
-			TypeExpression::Pointer {
-				ownership,
-				memory,
-				inner,
-			},
-			span,
-		))
+		Ok(self
+			.ast
+			.push_type(TypeExpression::Pointer { memory, inner }, span))
 	}
 
 	/// Parses a slice or an array, `[T]` or `[T; N]`, from its `[` (not yet
@@ -2371,6 +2371,7 @@ impl<'ctx> Parser<'ctx> {
 					| Token::Minus
 					| Token::Bang
 					| Token::Caret
+					| Token::Amper
 			)
 	}
 
@@ -2417,6 +2418,7 @@ impl<'ctx> Parser<'ctx> {
 			Token::Minus | Token::Bang | Token::Caret => {
 				self.parse_unary_expression()
 			}
+			Token::Amper => self.parse_borrow_expression(),
 			_ => unreachable!("the caller checked `starts_expression`"),
 		}
 	}
@@ -2740,7 +2742,20 @@ impl<'ctx> Parser<'ctx> {
 			}
 			Token::Amper => {
 				self.lexer.next();
-				(Expression::AddressOf { value: object }, span)
+				let (mode, end) =
+					if matches!(self.peek_keyword(), Some(Keyword::Mut)) {
+						let mut_tok = self.lexer.next();
+						(BorrowMode::Exclusive, mut_tok.span.end)
+					} else {
+						(BorrowMode::Shared, token.span.end)
+					};
+				(
+					Expression::AddressOf {
+						value: object,
+						mode,
+					},
+					TextSpan::new(start, end),
+				)
 			}
 			// A keyword is never a member: `x.` on a line of its own is
 			// followed by the next statement's `local`, `return`, ...
@@ -3017,6 +3032,35 @@ impl<'ctx> Parser<'ctx> {
 		Ok(self
 			.ast
 			.push_expr(Expression::Unary { operator, operand }, span))
+	}
+
+	/// `&expr` or `&mut expr`: borrows a place as a value view.
+	fn parse_borrow_expression(&mut self) -> Result<ExprId, ()> {
+		let amper = self.lexer.next();
+		let (mode, prefix_end) =
+			if matches!(self.peek_keyword(), Some(Keyword::Mut)) {
+				let mut_tok = self.lexer.next();
+				(BorrowMode::Exclusive, mut_tok.span.end)
+			} else {
+				(BorrowMode::Shared, amper.span.end)
+			};
+		let token = self.lexer.peek();
+		if !Self::starts_expression(token.inner) {
+			self.diagnostics.push(
+				SyntaxDiagnostic::IncompleteUnaryExpression {
+					span: TextSpan::new(amper.span.start, prefix_end),
+				},
+			);
+			return Err(());
+		}
+		let operand = self.parse_expression(BindingPower::Unary)?;
+		let span = TextSpan::new(
+			amper.span.start,
+			self.ast.exprs.spans[usize::from(operand)].end,
+		);
+		Ok(self
+			.ast
+			.push_expr(Expression::Borrow { mode, operand }, span))
 	}
 
 	/// `static::<Container> expr`: places a compile-time value in static
@@ -3676,7 +3720,7 @@ impl<'ctx> Parser<'ctx> {
 		let span = AST::path_span(&segments);
 		let kind = match &*segments {
 			[segment] if segment.type_args.is_none() => Pattern::Binding {
-				mutable: false,
+				modifier: ModifierKind::None,
 				name: segment.ident,
 			},
 			_ => Pattern::Constant {
@@ -3751,10 +3795,26 @@ impl<'ctx> Parser<'ctx> {
 				let name = parser.expect_identifier()?;
 				Ok(parser.ast.push_pattern(
 					Pattern::Binding {
-						mutable: true,
+						modifier: ModifierKind::Mut,
 						name,
 					},
 					TextSpan::new(mut_span.start, name.span.end),
+				))
+			}
+			// `&name` or `&mut name`: a binding that expects a borrow.
+			Token::Amper => {
+				let amper = parser.lexer.next().span;
+				let modifier =
+					if matches!(parser.peek_keyword(), Some(Keyword::Mut)) {
+						parser.lexer.next();
+						ModifierKind::Exclusive
+					} else {
+						ModifierKind::Shared
+					};
+				let name = parser.expect_identifier()?;
+				Ok(parser.ast.push_pattern(
+					Pattern::Binding { modifier, name },
+					TextSpan::new(amper.start, name.span.end),
 				))
 			}
 			Token::Keyword(Keyword::Const) => {

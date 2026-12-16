@@ -54,7 +54,7 @@ impl Node {
     pub func new(value: i32, next: RawPtr<heap, Node>) -> RawPtr<heap, Node> {
         local n = alloc::<T = Node>();
         n.* = Node{ value, next };
-        RawPtr::from_ptr(n)
+        RawPtr::from_ptr(&n)
     }
 }
 
@@ -67,7 +67,7 @@ pub func demo() -> i32 {
 
     loop (sum: i32 = 0, cur = n3) {
         if (cur.is_null()) { break sum };
-        local node = cur.as_ref();
+        local node = cur.as_ptr();
         (sum + node.value, node.next)
     }
 }

@@ -22,7 +22,7 @@ enum Action(value: u32) {
     Stats,
 }
 
-const COMMANDS: telegram::text::&[Command<Action>] = [
+const COMMANDS: telegram::text::*[Command<Action>] = [
     Command("start", "meet the duck", Action::Start),
     Command("help", "show this help", Action::Help),
     Command("quack", "a random quack", Action::Quack),
@@ -33,7 +33,7 @@ const COMMANDS: telegram::text::&[Command<Action>] = [
 ];
 
 func help_text(res: Response) -> Response {
-    telegram::help(res, COMMANDS)
+    telegram::help(res, &COMMANDS)
 }
 
 func start_message(res: Response) -> Response {
@@ -41,11 +41,11 @@ func start_message(res: Response) -> Response {
         res.text(
             "Quack. I am a second bot built from the same WX package.\n\n",
         ),
-        COMMANDS,
+        &COMMANDS,
     )
 }
 
-func ascii_upper(res: Response, text: Input) -> Response {
+func ascii_upper(res: Response, &text: Input) -> Response {
     loop (out = res, i: u32 = 0) {
         if (i == text.len()) { break out };
         (out.push(text[i].to_ascii_uppercase()), i + 1)
@@ -60,18 +60,18 @@ func quack(index: u32) -> telegram::Text {
     }
 }
 
-func show_repeat(res: Response, args: Input) -> Response {
-    local (count_word, text) = telegram::split_word(telegram::trim(args));
-    local count = telegram::parse_u32(count_word).unwrap_or(0);
+func show_repeat(res: Response, &args: Input) -> Response {
+    local (count_word, text) = telegram::split_word(&telegram::trim(&args));
+    local count = telegram::parse_u32(&count_word).unwrap_or(0);
     if (count < 1 || count > 20 || text.len() == 0) {
         return res.text("Usage: /repeat <n> <text>, with 1<=n<=20.");
     }
     loop (out = res, i: u32 = 0) {
         if (i == count) { break out };
         local next = if (i + 1 == count) {
-            out.input(text)
+            out.input(&text)
         } else {
-            out.input(text).newline()
+            out.input(&text).newline()
         };
         (next, i + 1)
     }
@@ -88,19 +88,19 @@ impl Duck: telegram::Bot {
         args: Input,
     ) -> Response {
         _ = ctx;
-        local text = telegram::trim(args);
+        local text = telegram::trim(&args);
         match (action) {
             Action::Start => start_message(res),
             Action::Help => help_text(res),
-            Action::Quack => res.text(quack(telegram::random() % 3)),
+            Action::Quack => res.text(&quack(telegram::random() % 3)),
             Action::Shout => {
                 if (text.len() == 0) {
                     res.text("Usage: /shout <text>")
                 } else {
-                    ascii_upper(res, text).text("!!!")
+                    ascii_upper(res, &text).text("!!!")
                 }
             },
-            Action::Repeat => show_repeat(res, text),
+            Action::Repeat => show_repeat(res, &text),
             Action::About => res.text(
                 "A minimal bot on the WX `telegram` framework: ",
             )
@@ -140,7 +140,7 @@ func handle(
     input: telegram::Input,
     output: telegram::Output,
 ) -> u32 {
-    telegram::serve(Duck(1), COMMANDS, chat_id, input, output)
+    telegram::serve(Duck(1), &COMMANDS, chat_id, input, output)
 }
 
 export {

@@ -20,51 +20,47 @@ memory wide: u64;
 
 /// Writes the 32-byte SHA-256 of `heap[addr .. addr + len]` at `heap[out]`.
 func hash(addr: u32, len: u32, out: u32) {
-    sha256(
-        ptr::slice_from_parts(
-            intrinsics::transmute::<Into = heap::&u8>(addr),
-            len,
-        ),
-        intrinsics::transmute::<Into = heap::*Digest>(out),
-    )
+    local data = ptr::slice_from_parts(
+        intrinsics::transmute::<Into = heap::*u8>(addr),
+        len,
+    );
+    local dst = intrinsics::transmute::<Into = heap::*Digest>(out);
+    sha256(&data, &mut dst)
 }
 
 /// Hashes a slice of the 64-bit `wide` memory; addresses are Wasm `i64`s.
 func hash_wide(addr: u64, len: u64, out: u64) {
-    sha256(
-        ptr::slice_from_parts(
-            RawPtr::<Mem = wide, T = u8>::from_addr(addr).as_ref(),
-            len,
-        ),
-        RawPtr::<Mem = wide, T = Digest>::from_addr(out).as_ptr(),
-    )
+    local data = ptr::slice_from_parts(
+        RawPtr::<Mem = wide, T = u8>::from_addr(addr).as_ptr(),
+        len,
+    );
+    local dst = RawPtr::<Mem = wide, T = Digest>::from_addr(out).as_ptr();
+    sha256(&data, &mut dst)
 }
 
 /// Reads from the 64-bit `wide` memory and writes the digest to the 32-bit
 /// `heap`, showing that source and destination need not be the same memory.
 func hash_cross(addr: u64, len: u64, out: u32) {
-    sha256(
-        ptr::slice_from_parts(
-            RawPtr::<Mem = wide, T = u8>::from_addr(addr).as_ref(),
-            len,
-        ),
-        intrinsics::transmute::<Into = heap::*Digest>(out),
-    )
+    local data = ptr::slice_from_parts(
+        RawPtr::<Mem = wide, T = u8>::from_addr(addr).as_ptr(),
+        len,
+    );
+    local dst = intrinsics::transmute::<Into = heap::*Digest>(out);
+    sha256(&data, &mut dst)
 }
 
 /// Writes the 32-byte HMAC-SHA-256 of a key and message in `heap` at `out`.
 func hmac(key_addr: u32, key_len: u32, msg_addr: u32, msg_len: u32, out: u32) {
-    hmac_sha256(
-        ptr::slice_from_parts(
-            intrinsics::transmute::<Into = heap::&u8>(key_addr),
-            key_len,
-        ),
-        ptr::slice_from_parts(
-            intrinsics::transmute::<Into = heap::&u8>(msg_addr),
-            msg_len,
-        ),
-        intrinsics::transmute::<Into = heap::*Digest>(out),
-    )
+    local key = ptr::slice_from_parts(
+        intrinsics::transmute::<Into = heap::*u8>(key_addr),
+        key_len,
+    );
+    local msg = ptr::slice_from_parts(
+        intrinsics::transmute::<Into = heap::*u8>(msg_addr),
+        msg_len,
+    );
+    local dst = intrinsics::transmute::<Into = heap::*Digest>(out);
+    hmac_sha256(&key, &msg, &mut dst)
 }
 
 /// Writes `out_len` bytes of PBKDF2-HMAC-SHA-256 at `out`.
@@ -77,35 +73,32 @@ func pbkdf2(
     out: u32,
     out_len: u32,
 ) {
-    pbkdf2_sha256(
-        ptr::slice_from_parts(
-            intrinsics::transmute::<Into = heap::&u8>(pass_addr),
-            pass_len,
-        ),
-        ptr::slice_from_parts(
-            intrinsics::transmute::<Into = heap::&u8>(salt_addr),
-            salt_len,
-        ),
-        iterations,
-        ptr::slice_from_parts_mut(
-            intrinsics::transmute::<Into = heap::*u8>(out),
-            out_len,
-        ),
-    )
+    local pass = ptr::slice_from_parts(
+        intrinsics::transmute::<Into = heap::*u8>(pass_addr),
+        pass_len,
+    );
+    local salt = ptr::slice_from_parts(
+        intrinsics::transmute::<Into = heap::*u8>(salt_addr),
+        salt_len,
+    );
+    local dst = ptr::slice_from_parts(
+        intrinsics::transmute::<Into = heap::*u8>(out),
+        out_len,
+    );
+    pbkdf2_sha256(&pass, &salt, iterations, &mut dst)
 }
 
 /// Compares two byte runs in `heap` without an early exit on contents.
 func bytes_eq(a: u32, a_len: u32, b: u32, b_len: u32) -> Bool {
-    constant_time_eq(
-        ptr::slice_from_parts(
-            intrinsics::transmute::<Into = heap::&u8>(a),
-            a_len,
-        ),
-        ptr::slice_from_parts(
-            intrinsics::transmute::<Into = heap::&u8>(b),
-            b_len,
-        ),
-    )
+    local sa = ptr::slice_from_parts(
+        intrinsics::transmute::<Into = heap::*u8>(a),
+        a_len,
+    );
+    local sb = ptr::slice_from_parts(
+        intrinsics::transmute::<Into = heap::*u8>(b),
+        b_len,
+    );
+    constant_time_eq(&sa, &sb)
 }
 
 export {

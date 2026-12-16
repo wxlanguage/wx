@@ -870,14 +870,12 @@ impl Semantics {
 					&Type::Pointer {
 						to: a_to,
 						memory: a_memory,
-						ownership: a,
 					},
 					&Type::Pointer {
 						to: b_to,
 						memory: b_memory,
-						ownership: b,
 					},
-				) if a == b => vec![
+				) => vec![
 					(TypePathStep::Pointee, a_to, b_to),
 					(TypePathStep::Memory, a_memory, b_memory),
 				],
@@ -1042,6 +1040,9 @@ impl<'ast> SemanticsBuilder<'ast> {
 		)?;
 		if Some(trait_index) == sema.decls.intrinsics.eq {
 			self.check_structural_eq(sema, target, frame, at_target)?;
+		}
+		if Some(trait_index) == sema.decls.intrinsics.copy {
+			self.check_structural_copy(sema, target, frame, at_target)?;
 		}
 
 		// The supertraits are the clauses on the trait's `Self`; the target
@@ -1211,6 +1212,64 @@ impl<'ast> SemanticsBuilder<'ast> {
 				);
 			sema.diagnostics.push(diagnostic);
 		}
+		let eq = sema.decls.intrinsics.eq.expect("core declares `Eq`");
+		self.check_structural_fields(sema, target, frame, at_target, eq, "Eq")
+	}
+
+	/// What a `Copy` impl owes beyond its trait: only structs opt into `Copy`
+	/// by impl (primitives, enums, items and references are `Copy` by compiler
+	/// rule), and every field of the struct must be `Copy` under the impl's
+	/// bounds.
+	fn check_structural_copy(
+		&mut self,
+		sema: &mut Semantics,
+		target: TypeIndex,
+		frame: GenericFrameIdx,
+		at_target: SourceSpan,
+	) -> Result<(), SolverError> {
+		let copy = sema.decls.intrinsics.copy.expect("core declares `Copy`");
+		if sema
+			.decls
+			.intrinsics
+			.implements_structurally(sema.types.resolve(target), copy)
+			== Some(true)
+		{
+			let ty = sema
+				.type_formatter_in(
+					self.strings,
+					sema.assumption_envs.written(frame),
+				)
+				.display_type(target);
+			sema.diagnostics.push(
+				Diagnostic::error()
+					.with_code(DiagnosticCode::DuplicateTraitImpl.code())
+					.with_message(format!(
+						"`{ty}` is already `Copy` by compiler rule"
+					))
+					.with_label(
+						at_target
+							.primary_label()
+							.with_message("remove this impl"),
+					),
+			);
+			return Ok(());
+		}
+		self.check_structural_fields(
+			sema, target, frame, at_target, copy, "Copy",
+		)
+	}
+
+	/// Checks that every field of a struct `target` satisfies `trait_index`
+	/// under `frame`'s bounds, reporting the first field that does not.
+	fn check_structural_fields(
+		&mut self,
+		sema: &mut Semantics,
+		target: TypeIndex,
+		frame: GenericFrameIdx,
+		at_target: SourceSpan,
+		trait_index: TraitIdx,
+		trait_name: &str,
+	) -> Result<(), SolverError> {
 		let Type::Struct {
 			struct_index,
 			type_args,
@@ -1241,10 +1300,11 @@ impl<'ast> SemanticsBuilder<'ast> {
 			(name, SourceSpan::new(struct_file, span))
 		};
 		let normalized_env = sema.normalize_env(self.strings, frame);
-		let at = match sema.first_part_not_eq(
+		let at = match sema.first_part_without_trait(
 			self.strings,
 			normalized_env,
 			&field_types,
+			trait_index,
 		) {
 			Ok(at) => at,
 			Err(error) => {
@@ -1266,21 +1326,18 @@ impl<'ast> SemanticsBuilder<'ast> {
 			let mut diagnostic = Diagnostic::error()
 				.with_code(DiagnosticCode::TraitBoundViolation.code())
 				.with_message(format!(
-					"`Eq` for `{ty}` needs field {name} to be `Eq`, but \
-					 `{field_ty}` is not known to be"
+					"`{trait_name}` for `{ty}` needs field {name} to be \
+					 `{trait_name}`, but `{field_ty}` is not known to be"
 				))
-				.with_label(
-					site.primary_label()
-						.with_message(format!("`{field_ty}` is not `Eq`")),
-				)
-				.with_label(
-					at_target
-						.secondary_label()
-						.with_message("`Eq` is implemented here"),
-				);
+				.with_label(site.primary_label().with_message(format!(
+					"`{field_ty}` is not `{trait_name}`"
+				)))
+				.with_label(at_target.secondary_label().with_message(format!(
+					"`{trait_name}` is implemented here"
+				)));
 			if sema.types.is_param_or_projection(field_types[at]) {
 				diagnostic = diagnostic.with_note(format!(
-					"require it on the impl: `{field_ty}: Eq`"
+					"require it on the impl: `{field_ty}: {trait_name}`"
 				));
 			}
 			sema.diagnostics.push(diagnostic);
@@ -1562,6 +1619,51 @@ impl<'ast> SemanticsBuilder<'ast> {
 						(declaration, function),
 						(expected, found),
 					);
+					return Ok(());
+				}
+				let expected_mode = sema.functions[usize::from(declaration)]
+					.param_mode(position);
+				let found_mode =
+					sema.functions[usize::from(function)].param_mode(position);
+				if expected_mode != found_mode {
+					let decl_file = sema.decls.file_id(
+						sema.decls.functions[usize::from(declaration)].loc,
+					);
+					let impl_file = sema.decls.file_id(
+						sema.decls.functions[usize::from(function)].loc,
+					);
+					let decl_params =
+						sema.decls.functions[usize::from(declaration)].params;
+					let impl_params =
+						sema.decls.functions[usize::from(function)].params;
+					let decl_span = SourceSpan::new(
+						decl_file,
+						sema.decls.params.name_span(decl_params, position),
+					);
+					let impl_span = SourceSpan::new(
+						impl_file,
+						sema.decls.params.name_span(impl_params, position),
+					);
+					let diagnostic = sema
+						.signature_mismatch(
+							self.strings,
+							trait_index,
+							member,
+							function,
+						)
+						.with_label(impl_span.primary_label().with_message(
+							format!(
+								"expected {} parameter here, found {}",
+								expected_mode.label(),
+								found_mode.label(),
+							),
+						))
+						.with_label(
+							decl_span
+								.secondary_label()
+								.with_message("declared in trait here"),
+						);
+					sema.diagnostics.push(diagnostic);
 					return Ok(());
 				}
 			}
@@ -1872,10 +1974,10 @@ mod tests {
 		let case = TestCase::new(indoc! {"
 			struct Errno(code: u16);
 			impl Errno: PartialEq {
-				func eq(self: Self, other: Self) -> Bool { self.code == other.code }
+				func eq(&self: Self, &other: Self) -> Bool { self.code == other.code }
 			}
 			impl Errno: Eq {
-				func eq(self: Self, other: Self) -> Bool { Bool::True }
+				func eq(&self: Self, &other: Self) -> Bool { Bool::True }
 			}
 		"});
 		case.diagnostics().assert_codes(&[
@@ -1885,6 +1987,127 @@ mod tests {
 		case.diagnostics().assert_error_saying(
 			"`Errno` is `Eq`, so its `PartialEq` is the compiler's",
 		);
+	}
+
+	#[test]
+	fn builtin_copy_types_and_tuples_satisfy_copy() {
+		let case = TestCase::new(indoc! {"
+			use ptr::RawPtr;
+
+			memory heap: u32;
+			global g: u32 = 0;
+			enum Color(value: u8) { Red = 0 }
+			struct Owned(p: heap::*u8);
+			struct Plain(x: u32);
+			func helper(x: i32) -> i32 { x }
+
+			func need_copy<T: Copy>(x: T) {}
+
+			func ok(
+				a: u8,
+				b: f64,
+				v: f32x4,
+				r: funcref,
+				tf: func(i32) -> i32,
+				c: Color,
+				ch: Char,
+				rp: RawPtr<heap, u8>,
+				opt: Option<u32>,
+				lay: Layout<heap>,
+			) {
+				need_copy(a);
+				need_copy(b);
+				need_copy(v);
+				need_copy(r);
+				need_copy(tf);
+				need_copy(c);
+				need_copy(ch);
+				need_copy(rp);
+				need_copy(opt);
+				need_copy(lay);
+				need_copy(heap);
+				need_copy(g);
+				need_copy(helper);
+				need_copy(());
+				need_copy((a, b, c, rp));
+			}
+
+			func rejected(
+				p: heap::*u8,
+				s: heap::*[u8],
+				arr: heap::*[u8; 4],
+				owned: Owned,
+				plain: Plain,
+			) {
+				need_copy(p);
+				need_copy(s);
+				need_copy(arr);
+				need_copy((1: u32, p));
+				need_copy(owned);
+				need_copy(plain);
+			}
+		"});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::TraitBoundViolation,
+			DiagnosticCode::TraitBoundViolation,
+			DiagnosticCode::TraitBoundViolation,
+			DiagnosticCode::TraitBoundViolation,
+			DiagnosticCode::TraitBoundViolation,
+			DiagnosticCode::TraitBoundViolation,
+		]);
+	}
+
+	#[test]
+	fn a_copy_impl_for_a_struct_requires_every_field_copy() {
+		let case = TestCase::new(indoc! {"
+			memory heap: u32;
+			enum Color(value: u8) { Red = 0 }
+			struct Good(code: u16, value: f32, color: Color, at: (u32, Char));
+			impl Good: Copy;
+
+			struct Pair<T>(a: T, b: T);
+			impl<T: Copy> Pair<T>: Copy;
+
+			func need_copy<T: Copy>(x: T) {}
+			func use_good(x: Pair<Good>) { need_copy(x); }
+
+			struct HoldsPtr(id: u32, ptr: heap::*u8);
+			impl HoldsPtr: Copy;
+
+			struct Unbounded<T>(x: T);
+			impl<T: StackValue> Unbounded<T>: Copy;
+		"});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::TraitBoundViolation,
+			DiagnosticCode::TraitBoundViolation,
+		]);
+		case.diagnostics().assert_error_saying(
+			"`Copy` for `HoldsPtr` needs field `ptr` to be `Copy`, but \
+			 `heap::*u8` is not known to be",
+		);
+		assert_eq!(
+			case.sema.diagnostics[1].notes,
+			["require it on the impl: `T: Copy`"]
+		);
+	}
+
+	#[test]
+	fn a_copy_impl_rejects_builtin_targets_and_members() {
+		let case = TestCase::new(indoc! {"
+			enum Color(value: u8) { Red = 0 }
+			impl Color: Copy;
+
+			struct Tag(id: u32);
+			impl Tag: Copy {
+				func extra(self: Self) {}
+			}
+		"});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::DuplicateTraitImpl,
+			DiagnosticCode::NotATraitMember,
+		]);
+		case.diagnostics()
+			.assert_error_saying("`Color` is already `Copy` by compiler rule");
 	}
 
 	#[test]

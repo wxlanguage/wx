@@ -17,7 +17,7 @@ const PORT_AT: u32 = 2;
 const IPV4_AT: u32 = 4;
 
 /// Writes `address`:`port` into a zeroed `ADDR_BYTES` buffer.
-pub func write_ipv4(buffer: M::*[u8; 110], address: Ipv4, port: u16) {
+pub func write_ipv4(&mut buffer: M::*[u8; 110], address: Ipv4, port: u16) {
     loop (i: u32 = 0) {
         if (i == ADDR_BYTES) { break };
         buffer[i] = 0;
@@ -34,7 +34,7 @@ pub func write_ipv4(buffer: M::*[u8; 110], address: Ipv4, port: u16) {
 
 /// Reads the IPv4 endpoint a host call wrote into `buffer`. The caller checks
 /// the tag first; this reads the IPv4 fields of the union unconditionally.
-pub func read_ipv4(buffer: M::*[u8; 110]) -> Ipv4Endpoint {
+pub func read_ipv4(&buffer: M::*[u8; 110]) -> Ipv4Endpoint {
     local port =
         (buffer[PORT_AT].extend_u32()
             | (buffer[PORT_AT + 1].extend_u32() << 8)).wrap_u16();
@@ -50,7 +50,7 @@ pub func read_ipv4(buffer: M::*[u8; 110]) -> Ipv4Endpoint {
 }
 
 /// Whether the host wrote the IPv4 tag into `buffer`.
-pub func is_ipv4(buffer: M::*[u8; 110]) -> Bool {
+pub func is_ipv4(&buffer: M::*[u8; 110]) -> Bool {
     buffer[TAG_AT] == AddressFamily::Inet4.value
 }
 
@@ -61,24 +61,32 @@ import "wasix_32v1" as sys {
         family: AddressFamily,
         ty: SocketType,
         protocol: SocketProtocol,
-        fd: M::*u32,
+        &mut fd: M::*u32,
     ) -> u16;
-    func sock_bind(fd: u32, address: M::*[u8; 110]) -> u16;
+    func sock_bind(fd: u32, &address: M::*[u8; 110]) -> u16;
     func sock_listen(fd: u32, backlog: u32) -> u16;
     func sock_accept_v2(
         fd: u32,
         flags: u16,
-        accepted: M::*u32,
-        peer: M::*[u8; 110],
+        &mut accepted: M::*u32,
+        &mut peer: M::*[u8; 110],
     ) -> u16;
-    func sock_connect(fd: u32, address: M::*[u8; 110]) -> u16;
-    func sock_status(fd: u32, status: M::*u8) -> u16;
-    func sock_addr_local(fd: u32, address: M::*[u8; 110]) -> u16;
-    func sock_addr_peer(fd: u32, address: M::*[u8; 110]) -> u16;
+    func sock_connect(fd: u32, &address: M::*[u8; 110]) -> u16;
+    func sock_status(fd: u32, &mut status: M::*u8) -> u16;
+    func sock_addr_local(fd: u32, &mut address: M::*[u8; 110]) -> u16;
+    func sock_addr_peer(fd: u32, &mut address: M::*[u8; 110]) -> u16;
     func sock_set_opt_flag(fd: u32, option: SocketOption, flag: Bool) -> u16;
-    func sock_get_opt_flag(fd: u32, option: SocketOption, flag: M::*u8) -> u16;
+    func sock_get_opt_flag(
+        fd: u32,
+        option: SocketOption,
+        &mut flag: M::*u8,
+    ) -> u16;
     func sock_set_opt_size(fd: u32, option: SocketOption, size: u64) -> u16;
-    func sock_get_opt_size(fd: u32, option: SocketOption, size: M::*u64) -> u16;
+    func sock_get_opt_size(
+        fd: u32,
+        option: SocketOption,
+        &mut size: M::*u64,
+    ) -> u16;
     func fd_close(fd: u32) -> u16;
 }
 

@@ -89,6 +89,19 @@ fn assigning_or_compound_assigning_is_not_a_read() {
 }
 
 #[test]
+fn a_mut_parameter_is_read_by_its_caller() {
+	let source = indoc! {"
+		func inc(&mut x: u32) {
+			x += 1;
+		}
+		func set(&mut x: u32, &unread: u32) {
+			x = 1;
+		}
+	"};
+	assert_eq!(lints(source), [(Lint::UnusedVariable, "unread")]);
+}
+
+#[test]
 fn dropping_a_local_uses_it() {
 	let source = indoc! {"
 		func f(unused: u32) {

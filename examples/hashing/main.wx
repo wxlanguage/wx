@@ -40,7 +40,7 @@ trait Hasher: StackValue {
 
     /// Absorb a run of bytes that already lives in a memory.
     #[inline]
-    func write_bytes<Mem: Memory>(self: Self, bytes: Mem::&[u8]) -> Self {
+    func write_bytes<Mem: Memory>(self: Self, bytes: Mem::*[u8]) -> Self {
         loop (state = self, i: Mem::Size = 0) {
             if (i == bytes.len()) { break state };
             (state.write_byte(bytes[i]), i + 1)
@@ -138,13 +138,14 @@ memory heap: u32;
 
 /// A string is a pointer into `heap`. The pointer is a stack value, so a
 /// `Str` is a `StackValue` and hashing one allocates nothing.
-struct Str(bytes: heap::&[u8]);
+struct Str(bytes: heap::*[u8]);
 
 impl Str: Hash {
     func hash<H: Hasher>(self: Self, state: H) -> H {
+        local Self{ bytes } = self;
         // Length-prefix variable-length data, so nested values stay distinct.
-        local s = state.write_u32(self.bytes.len());
-        s.write_bytes(self.bytes)
+        local s = state.write_u32(bytes.len());
+        s.write_bytes(bytes)
     }
 }
 
@@ -164,7 +165,7 @@ func hash_u64(value: u64) -> u64 {
 }
 
 /// Bytes that already live in memory: only the pointer is on the stack.
-func hash_str(bytes: heap::&[u8]) -> u64 {
+func hash_str(bytes: heap::*[u8]) -> u64 {
     Fnv::new().hash(Str(bytes)).finish()
 }
 

@@ -195,8 +195,8 @@ mod Rights {
 // No struct needed at all: wx's native slice ABI already lowers to
 // exactly `{ ptr: u32, len: u32 }` in linear memory (see
 // `examples/wasi_hello_world`), which is bit-for-bit `__wasi_ciovec_t`'s
-// layout. `heap::&[u8]` *is* `$ciovec` and `heap::*[u8]` *is* `$iovec`; `heap::&[heap::&[u8]]` /
-// `heap::&[heap::*[u8]]` are the `_array` list variants. Used inline below.
+// layout. `heap::*[u8]` *is* `$ciovec` and `heap::*[u8]` *is* `$iovec`; `heap::*[heap::*[u8]]` /
+// `heap::*[heap::*[u8]]` are the `_array` list variants. Used inline below.
 // ── `$whence` ────────────────────────────────────────────────────────────────
 enum Whence(value: u8) {
     Set = 0,
@@ -475,7 +475,7 @@ import "wasi_snapshot_preview1" as wasi {
     func fd_datasync(fd: super::Fd) -> super::Errno;
     func fd_fdstat_get(
         fd: super::Fd,
-        stat: super::heap::*super::Fdstat,
+        &mut stat: super::heap::*super::Fdstat,
     ) -> super::Errno;
     func fd_fdstat_set_flags(fd: super::Fd, flags: u16) -> super::Errno;
     func fd_fdstat_set_rights(
@@ -496,7 +496,7 @@ import "wasi_snapshot_preview1" as wasi {
     ) -> super::Errno;
     func fd_pread(
         fd: super::Fd,
-        iovs: super::heap::&[super::heap::*[u8]],
+        iovs: super::heap::*[super::heap::*[u8]],
         offset: u64,
         nread: super::heap::*u32,
     ) -> super::Errno;
@@ -511,13 +511,13 @@ import "wasi_snapshot_preview1" as wasi {
     ) -> super::Errno;
     func fd_pwrite(
         fd: super::Fd,
-        iovs: super::heap::&[super::heap::&[u8]],
+        iovs: super::heap::*[super::heap::*[u8]],
         offset: u64,
         nwritten: super::heap::*u32,
     ) -> super::Errno;
     func fd_read(
         fd: super::Fd,
-        iovs: super::heap::&[super::heap::*[u8]],
+        iovs: super::heap::*[super::heap::*[u8]],
         nread: super::heap::*u32,
     ) -> super::Errno;
     func fd_readdir(
@@ -538,23 +538,23 @@ import "wasi_snapshot_preview1" as wasi {
     func fd_tell(fd: super::Fd, offset: super::heap::*u64) -> super::Errno;
     func fd_write(
         fd: super::Fd,
-        iovs: super::heap::&[super::heap::&[u8]],
+        iovs: super::heap::*[super::heap::*[u8]],
         nwritten: super::heap::*u32,
     ) -> super::Errno;
     func path_create_directory(
         fd: super::Fd,
-        path: super::heap::&[u8],
+        path: super::heap::*[u8],
     ) -> super::Errno;
     func path_filestat_get(
         fd: super::Fd,
         flags: u32,
-        path: super::heap::&[u8],
+        path: super::heap::*[u8],
         stat: super::heap::*super::Filestat,
     ) -> super::Errno;
     func path_filestat_set_times(
         fd: super::Fd,
         flags: u32,
-        path: super::heap::&[u8],
+        path: super::heap::*[u8],
         atim: u64,
         mtim: u64,
         fst_flags: u16,
@@ -562,14 +562,14 @@ import "wasi_snapshot_preview1" as wasi {
     func path_link(
         old_fd: super::Fd,
         old_flags: u32,
-        old_path: super::heap::&[u8],
+        old_path: super::heap::*[u8],
         new_fd: super::Fd,
-        new_path: super::heap::&[u8],
+        new_path: super::heap::*[u8],
     ) -> super::Errno;
     func path_open(
         fd: super::Fd,
         dirflags: u32,
-        path: super::heap::&[u8],
+        path: super::heap::*[u8],
         oflags: u16,
         fs_rights_base: u64,
         fs_rights_inheriting: u64,
@@ -578,29 +578,29 @@ import "wasi_snapshot_preview1" as wasi {
     ) -> super::Errno;
     func path_readlink(
         fd: super::Fd,
-        path: super::heap::&[u8],
+        path: super::heap::*[u8],
         buf: super::heap::*u8,
         buf_len: u32,
         bufused: super::heap::*u32,
     ) -> super::Errno;
     func path_remove_directory(
         fd: super::Fd,
-        path: super::heap::&[u8],
+        path: super::heap::*[u8],
     ) -> super::Errno;
     func path_rename(
         fd: super::Fd,
-        old_path: super::heap::&[u8],
+        old_path: super::heap::*[u8],
         new_fd: super::Fd,
-        new_path: super::heap::&[u8],
+        new_path: super::heap::*[u8],
     ) -> super::Errno;
     func path_symlink(
-        old_path: super::heap::&[u8],
+        old_path: super::heap::*[u8],
         fd: super::Fd,
-        new_path: super::heap::&[u8],
+        new_path: super::heap::*[u8],
     ) -> super::Errno;
     func path_unlink_file(
         fd: super::Fd,
-        path: super::heap::&[u8],
+        path: super::heap::*[u8],
     ) -> super::Errno;
     // `$in`/`$out` are raw pointers to caller-managed arrays with the element
     // count passed separately (`nsubscriptions`), *not* witx `list`s — so
@@ -608,10 +608,10 @@ import "wasi_snapshot_preview1" as wasi {
     // ABI's implicit length would duplicate (and could disagree with)
     // `nsubscriptions`.
     func poll_oneoff(
-        in_: super::heap::&super::Subscription,
-        out: super::heap::*super::Event,
+        &in_: super::heap::*super::Subscription,
+        &mut out: super::heap::*super::Event,
         nsubscriptions: u32,
-        nevents: super::heap::*u32,
+        &mut nevents: super::heap::*u32,
     ) -> super::Errno;
     func proc_exit(rval: u32);
     func proc_raise(sig: super::Signal) -> super::Errno;
@@ -624,14 +624,14 @@ import "wasi_snapshot_preview1" as wasi {
     ) -> super::Errno;
     func sock_recv(
         fd: super::Fd,
-        ri_data: super::heap::&[super::heap::*[u8]],
+        ri_data: super::heap::*[super::heap::*[u8]],
         ri_flags: u16,
         ro_datalen: super::heap::*u32,
         ro_flags: super::heap::*u16,
     ) -> super::Errno;
     func sock_send(
         fd: super::Fd,
-        si_data: super::heap::&[super::heap::&[u8]],
+        si_data: super::heap::*[super::heap::*[u8]],
         si_flags: u16,
         so_datalen: super::heap::*u32,
     ) -> super::Errno;
@@ -654,12 +654,12 @@ func allocator() -> heap::*alloc::BumpAllocator<heap> {
     alloc::BumpAllocator::<Mem = heap>::bootstrap(heap)
 }
 
-func write_all(fd: Fd, bytes: heap::&[u8]) {
+func write_all(fd: Fd, bytes: heap::*[u8]) {
     local alloc = allocator();
-    local io_vecs = alloc.allocate_slice_uninit::<T = heap::&[u8]>(1);
+    local io_vecs = alloc.allocate_slice_uninit::<T = heap::*[u8]>(1);
     io_vecs[0] = bytes;
     local nwritten = alloc.allocate_value::<T = u32>(0);
-    if (wasi::fd_write(fd, io_vecs.*.&, nwritten) != Errno::Success) { trap() };
+    if (wasi::fd_write(fd, io_vecs, nwritten) != Errno::Success) { trap() };
 }
 
 // Decimal, not hex, so the demo output reads naturally; values here are all
@@ -674,7 +674,7 @@ func write_decimal(fd: Fd, value: u32) {
         if (rest == 0) { break i };
         (i, rest)
     };
-    write_all(fd, ptr::slice_from_parts(buf[i].&, 10 - i));
+    write_all(fd, buf.subslice(i, 10 - i));
 }
 
 func main() {
@@ -697,7 +697,9 @@ func main() {
         fs_rights_base = 0,
         fs_rights_inheriting = 0,
     });
-    if (wasi::fd_fdstat_get(Fd::Stdout, stat_ptr) != Errno::Success) { trap() };
+    if (wasi::fd_fdstat_get(Fd::Stdout, &mut stat_ptr) != Errno::Success) {
+        trap()
+    }
     write_all(Fd::Stdout, "fd_fdstat_get: fs_filetype=");
     write_decimal(Fd::Stdout, intrinsics::transmute(stat_ptr.fs_filetype));
     write_all(Fd::Stdout, "\n");
@@ -727,7 +729,8 @@ func main() {
         fd_readwrite = EventFdReadwrite{ nbytes = 0, flags = 0 },
     });
     local nevents_ptr = alloc.allocate_value::<T = u32>(0);
-    local poll_result = wasi::poll_oneoff(sub_ptr, event_ptr, 1, nevents_ptr);
+    local poll_result =
+        wasi::poll_oneoff(&sub_ptr, &mut event_ptr, 1, &mut nevents_ptr);
     write_all(Fd::Stdout, "poll_oneoff: errno=");
     write_decimal(Fd::Stdout, intrinsics::transmute(poll_result));
     write_all(Fd::Stdout, " nevents=");

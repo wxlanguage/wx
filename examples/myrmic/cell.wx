@@ -3,7 +3,7 @@ use super::{M, host};
 use super::host::{Option, Result, Status};
 pub use super::host::TimerHandle;
 use super::metadata::Sri;
-use super::postcard::{Decoder, Encoder};
+use super::postcard::{Decoded, Decoder, Encoder};
 
 // ── Commands & Events ────────────────────────────────────────────────────────
 
@@ -11,45 +11,47 @@ use super::postcard::{Decoder, Encoder};
 /// `scratch` holds the postcard-encoded `CommandRequest`.
 pub func send_command(
     target: Sri,
-    command: M::&[u8],
-    payload: Option<M::&[u8]>,
-    scratch: M::*[u8],
+    &command: M::*[u8],
+    payload: Option<M::*[u8]>,
+    &mut scratch: M::*[u8],
 ) -> Status {
-    local enc = target.encode(Encoder::new(scratch))
-        .write_str(command)
+    local enc = target.encode(Encoder::new(&mut scratch))
+        .write_str(&command)
         .write_opt_bytes(payload)
         .finish();
     if (enc.is_err()) { return enc.status() };
-    host::cell::send_command(enc.unwrap())
+    local bytes = enc.unwrap();
+    host::cell::send_command(&bytes)
 }
 
 /// Sends a payload-less command to `target`.
 pub func send_command_void(
     target: Sri,
-    command: M::&[u8],
-    scratch: M::*[u8],
+    &command: M::*[u8],
+    &mut scratch: M::*[u8],
 ) -> Status {
-    send_command(target, command, Option::none(""), scratch)
+    send_command(target, &command, Option::none(""), &mut scratch)
 }
 
 /// Publishes `event` to all subscribed cells with an optional raw payload.
 /// `scratch` holds the postcard-encoded `EventPublishRequest`.
 pub func publish_event(
-    event: M::&[u8],
-    payload: Option<M::&[u8]>,
-    scratch: M::*[u8],
+    &event: M::*[u8],
+    payload: Option<M::*[u8]>,
+    &mut scratch: M::*[u8],
 ) -> Status {
-    local enc = Encoder::new(scratch)
-        .write_str(event)
+    local enc = Encoder::new(&mut scratch)
+        .write_str(&event)
         .write_opt_bytes(payload)
         .finish();
     if (enc.is_err()) { return enc.status() };
-    host::cell::publish_event(enc.unwrap())
+    local bytes = enc.unwrap();
+    host::cell::publish_event(&bytes)
 }
 
 /// Publishes a payload-less event.
-pub func publish_event_void(event: M::&[u8], scratch: M::*[u8]) -> Status {
-    publish_event(event, Option::none(""), scratch)
+pub func publish_event_void(&event: M::*[u8], &mut scratch: M::*[u8]) -> Status {
+    publish_event(&event, Option::none(""), &mut scratch)
 }
 
 // ── Timers ───────────────────────────────────────────────────────────────────
@@ -63,54 +65,66 @@ impl TimerHandle {
 
 /// Schedules a one-shot delayed call to command export `export_name` after `delay_ms`.
 pub func create_delay(
-    export_name: M::&[u8],
+    &export_name: M::*[u8],
     delay_ms: u64,
-    scratch: M::*[u8],
+    &mut scratch: M::*[u8],
 ) -> Result<TimerHandle> {
-    create_timer_full(export_name, delay_ms, 0, Option::some(1), False, scratch)
+    create_timer_full(
+        &export_name,
+        delay_ms,
+        0,
+        Option::some(1),
+        False,
+        &mut scratch,
+    )
 }
 
 /// Schedules a periodic interval calling `export_name` every `period_ms`,
 /// starting after `delay_ms`. Pass `Option::none(0)` for `count` to run until
 /// the cell stops; set `fixed_delay = True` to measure period from handler return.
 pub func create_interval(
-    export_name: M::&[u8],
+    &export_name: M::*[u8],
     delay_ms: u64,
     period_ms: u64,
     count: Option<u32>,
     fixed_delay: Bool,
-    scratch: M::*[u8],
+    &mut scratch: M::*[u8],
 ) -> Result<TimerHandle> {
-    if (count.is_some() && count.unwrap() == 0) {
-        return Result::err(Status::EINVAL, TimerHandle(0));
-    }
+    local checked_count = if (count.is_some()) {
+        local c = count.unwrap();
+        if (c == 0) { return Result::err(Status::EINVAL, TimerHandle(0)) };
+        Option::some(c)
+    } else {
+        Option::<T = u32>::none(0)
+    };
     create_timer_full(
-        export_name,
+        &export_name,
         delay_ms,
         period_ms,
-        count,
+        checked_count,
         fixed_delay,
-        scratch,
+        &mut scratch,
     )
 }
 
 func create_timer_full(
-    export_name: M::&[u8],
+    &export_name: M::*[u8],
     delay_ms: u64,
     period_ms: u64,
     count: Option<u32>,
     fixed_delay: Bool,
-    scratch: M::*[u8],
+    &mut scratch: M::*[u8],
 ) -> Result<TimerHandle> {
-    local enc = Encoder::new(scratch)
-        .write_str(export_name)
+    local enc = Encoder::new(&mut scratch)
+        .write_str(&export_name)
         .write_u64(delay_ms)
         .write_u64(period_ms)
         .write_opt_u32(count)
         .write_bool(fixed_delay)
         .finish();
     if (enc.is_err()) { return Result::err(enc.status(), TimerHandle(0)) };
-    host::cell::create_timer(enc.unwrap()).into_result()
+    local bytes = enc.unwrap();
+    host::cell::create_timer(&bytes).into_result()
 }
 
 // ── Lifecycle & Spawning ─────────────────────────────────────────────────────
@@ -122,41 +136,42 @@ pub func stop_self(code: Option<u32>) -> Status {
 }
 
 /// Terminates the cell identified by a UTF-8 hyphenated SRI string.
-pub func terminate_cell_str(sri_utf8: M::&[u8]) -> Status {
-    host::cell::terminate_cell_host(sri_utf8)
+pub func terminate_cell_str(&sri_utf8: M::*[u8]) -> Status {
+    host::cell::terminate_cell_host(&sri_utf8)
 }
 
 /// Terminates `target`, formatting its UUID into `scratch` (at least 36 bytes).
-pub func terminate_cell(target: Sri, scratch: M::*[u8]) -> Status {
-    local formatted = target.format_uuid(scratch);
+pub func terminate_cell(target: Sri, &mut scratch: M::*[u8]) -> Status {
+    local formatted = target.format_uuid(&mut scratch);
     if (formatted.is_err()) { return formatted.status() };
-    terminate_cell_str(formatted.unwrap())
+    local s = formatted.unwrap();
+    terminate_cell_str(&s)
 }
 
 /// Spawns a child cell from a pre-encoded postcard `SpawnRequest`.
 /// `out_sri` receives the child's 16-byte big-endian UUID.
 pub func spawn_cell_raw(
-    encoded_request: M::&[u8],
-    out_sri: M::*[u8; 16],
+    &encoded_request: M::*[u8],
+    &mut out_sri: M::*[u8; 16],
 ) -> Result<Sri> {
-    local status = host::cell::spawn_cell_host(encoded_request, out_sri);
+    local status = host::cell::spawn_cell_host(&encoded_request, &mut out_sri);
     if (status.is_err()) { return Result::err(status, Sri::NIL) };
-    Result::ok(Sri::from_array(out_sri))
+    Result::ok(Sri::from_array(&out_sri))
 }
 
 /// Spawns a child cell identified by a registered class name (`ClassRef::Name`).
 /// `req_scratch` holds the encoded `SpawnRequest`; `out_sri` receives the child UUID.
 pub func spawn_by_name(
-    class_name: M::&[u8],
-    local_name: Option<M::&[u8]>,
-    arguments: Option<M::&[u8]>,
+    &class_name: M::*[u8],
+    local_name: Option<M::*[u8]>,
+    arguments: Option<M::*[u8]>,
     detached: Bool,
-    req_scratch: M::*[u8],
-    out_sri: M::*[u8; 16],
+    &mut req_scratch: M::*[u8],
+    &mut out_sri: M::*[u8; 16],
 ) -> Result<Sri> {
-    local enc = Encoder::new(req_scratch)
+    local enc = Encoder::new(&mut req_scratch)
         .write_variant(1)
-        .write_str(class_name)
+        .write_str(&class_name)
         .write_opt_str(local_name)
         .write_none()
         .write_opt_bytes(arguments)
@@ -165,21 +180,23 @@ pub func spawn_by_name(
         .write_none()
         .finish();
     if (enc.is_err()) { return Result::err(enc.status(), Sri::NIL) };
-    spawn_cell_raw(enc.unwrap(), out_sri)
+    local bytes = enc.unwrap();
+    spawn_cell_raw(&bytes, &mut out_sri)
 }
 
 /// Spawns a child cell identified by its 32-byte SHA-256 content hash (`ClassRef::Hash`).
 pub func spawn_by_hash(
-    class_hash: M::&[u8; 32],
-    local_name: Option<M::&[u8]>,
-    arguments: Option<M::&[u8]>,
+    &class_hash: M::*[u8; 32],
+    local_name: Option<M::*[u8]>,
+    arguments: Option<M::*[u8]>,
     detached: Bool,
-    req_scratch: M::*[u8],
-    out_sri: M::*[u8; 16],
+    &mut req_scratch: M::*[u8],
+    &mut out_sri: M::*[u8; 16],
 ) -> Result<Sri> {
-    local enc = Encoder::new(req_scratch)
+    local hash_slice = class_hash.subslice(0, 32);
+    local enc = Encoder::new(&mut req_scratch)
         .write_variant(0)
-        .write_raw_bytes(class_hash.subslice(0, 32))
+        .write_raw_bytes(&hash_slice)
         .write_opt_str(local_name)
         .write_none()
         .write_opt_bytes(arguments)
@@ -188,7 +205,8 @@ pub func spawn_by_hash(
         .write_none()
         .finish();
     if (enc.is_err()) { return Result::err(enc.status(), Sri::NIL) };
-    spawn_cell_raw(enc.unwrap(), out_sri)
+    local bytes = enc.unwrap();
+    spawn_cell_raw(&bytes, &mut out_sri)
 }
 
 // ── Naming ───────────────────────────────────────────────────────────────────
@@ -198,15 +216,16 @@ pub func spawn_by_hash(
 /// Returns `Ok(Option::none)` if no name is recorded (`ENOENT`).
 pub func name_of(
     target: Sri,
-    sri_scratch: M::*[u8],
-    out_buf: M::*[u8],
-) -> Result<Option<M::&[u8]>> {
-    local encoded = target.encode(Encoder::new(sri_scratch)).finish();
+    &mut sri_scratch: M::*[u8],
+    &mut out_buf: M::*[u8],
+) -> Result<Option<M::*[u8]>> {
+    local encoded = target.encode(Encoder::new(&mut sri_scratch)).finish();
     if (encoded.is_err()) {
         return Result::err(encoded.status(), Option::none(""));
     }
+    local sri_bytes = encoded.unwrap();
     local res =
-        host::cell::cell_name_host(encoded.unwrap(), out_buf).into_result();
+        host::cell::cell_name_host(&sri_bytes, &mut out_buf).into_result();
     if (res.is_err()) {
         if (res.status() == Status::ENOENT) {
             return Result::ok(Option::none(""));
@@ -234,78 +253,108 @@ pub enum LostReasonKind(pub value: u32) {
 /// Decoded payload of the `on_cell_lost` monitor export.
 pub struct CellLost(
     pub cell: Sri,
-    pub local_name: Option<M::&[u8]>,
+    pub local_name: Option<M::*[u8]>,
     pub reason: LostReasonKind,
     pub stopped_code: Option<u32>,
 );
 
 impl CellLost {
     /// Decodes a postcard-encoded `CellLost` from the `on_cell_lost` argument bytes.
-    pub func decode(bytes: M::&[u8]) -> Result<Self> {
-        local empty = Self{
-            cell = Sri::NIL,
-            local_name = Option::none(""),
-            reason = LostReasonKind::Crashed,
-            stopped_code = Option::none(0),
-        };
-        local sri = Sri::decode(Decoder::new(bytes));
-        if (sri.is_err()) { return Result::err(sri.status, empty) };
-        local name = sri.next.read_opt_bytes();
-        if (name.is_err()) { return Result::err(name.status, empty) };
-        local tag = name.next.read_variant();
-        if (tag.is_err()) { return Result::err(tag.status, empty) };
-        local variant = tag.value;
+    pub func decode(&bytes: M::*[u8]) -> Result<Self> {
+        local Decoded{
+            status as sri_status,
+            next as after_sri,
+            value as cell_sri,
+        } = Sri::decode(Decoder::new(&bytes));
+        if (sri_status.is_err()) {
+            return Result::err(sri_status, Self::empty());
+        }
+        local Decoded{
+            status as name_status,
+            next as after_name,
+            value as local_name,
+        } = after_sri.read_opt_bytes();
+        if (name_status.is_err()) {
+            return Result::err(name_status, Self::empty());
+        }
+        local Decoded{
+            status as tag_status,
+            next as after_tag,
+            value as variant,
+        } = after_name.read_variant();
+        if (tag_status.is_err()) {
+            return Result::err(tag_status, Self::empty());
+        }
         if (variant == 0) {
             return Result::ok(Self{
-                cell = sri.value,
-                local_name = name.value,
+                cell = cell_sri,
+                local_name,
                 reason = LostReasonKind::NodeLost,
                 stopped_code = Option::none(0),
             });
         }
         if (variant == 1) {
             return Result::ok(Self{
-                cell = sri.value,
-                local_name = name.value,
+                cell = cell_sri,
+                local_name,
                 reason = LostReasonKind::Crashed,
                 stopped_code = Option::none(0),
             });
         }
         if (variant == 2) {
-            local has_code = tag.next.read_option_tag();
-            if (has_code.is_err()) {
-                return Result::err(has_code.status, empty);
+            local Decoded{
+                status as has_status,
+                next as after_has,
+                value as has_code,
+            } = after_tag.read_option_tag();
+            if (has_status.is_err()) {
+                return Result::err(has_status, Self::empty());
             }
-            local code = if (has_code.value) {
-                local c = has_code.next.read_u32();
-                if (c.is_err()) { return Result::err(c.status, empty) };
-                Option::some(c.value)
+            local code = if (has_code) {
+                local Decoded{
+                    status as c_status,
+                    next = _,
+                    value as c_val,
+                } = after_has.read_u32();
+                if (c_status.is_err()) {
+                    return Result::err(c_status, Self::empty());
+                }
+                Option::some(c_val)
             } else {
                 Option::<T = u32>::none(0)
             };
             return Result::ok(Self{
-                cell = sri.value,
-                local_name = name.value,
+                cell = cell_sri,
+                local_name,
                 reason = LostReasonKind::Stopped,
                 stopped_code = code,
             });
         }
         if (variant == 3) {
             return Result::ok(Self{
-                cell = sri.value,
-                local_name = name.value,
+                cell = cell_sri,
+                local_name,
                 reason = LostReasonKind::Terminated,
                 stopped_code = Option::none(0),
             });
         }
         if (variant == 4) {
             return Result::ok(Self{
-                cell = sri.value,
-                local_name = name.value,
+                cell = cell_sri,
+                local_name,
                 reason = LostReasonKind::SpawnFailed,
                 stopped_code = Option::none(0),
             });
         }
-        Result::err(Status::ERR_SERIALISATION, empty)
+        Result::err(Status::ERR_SERIALISATION, Self::empty())
+    }
+
+    func empty() -> Self {
+        Self{
+            cell = Sri::NIL,
+            local_name = Option::none(""),
+            reason = LostReasonKind::Crashed,
+            stopped_code = Option::none(0),
+        }
     }
 }

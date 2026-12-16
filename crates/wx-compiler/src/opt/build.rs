@@ -2633,16 +2633,16 @@ mod tests {
 			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
 			func get(at: u32, len: u32, i: u32) -> u8 {
-				local bytes: heap::&[u8] = ptr::slice_from_parts(
-					intrinsics::transmute::<From = u32, Into = heap::&u8>(at),
+				local bytes: heap::*[u8] = ptr::slice_from_parts(
+					intrinsics::transmute::<From = u32, Into = heap::*u8>(at),
 					len,
 				);
 				if (i > 2 && i < bytes.len()) { bytes[i] } else { 0 }
 			}
 			// A false `||` makes both sides false: `i >= len` is not.
 			func get_else(at: u32, len: u32, i: u32) -> u8 {
-				local bytes: heap::&[u8] = ptr::slice_from_parts(
-					intrinsics::transmute::<From = u32, Into = heap::&u8>(at),
+				local bytes: heap::*[u8] = ptr::slice_from_parts(
+					intrinsics::transmute::<From = u32, Into = heap::*u8>(at),
 					len,
 				);
 				if (i <= 2 || i >= bytes.len()) { 0 } else { bytes[i] }

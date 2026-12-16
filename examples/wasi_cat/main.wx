@@ -8,12 +8,12 @@ use package("alloc")::BumpAllocator;
 
 func main() {
     local arena = BumpAllocator::bootstrap(heap);
-    local scratch = IoScratch::new_in(arena);
+    local mut scratch = IoScratch::new_in(&mut arena);
     local buffer = arena.allocate_slice_uninit::<T = u8>(4096);
     loop {
-        local chunk = Fd::STDIN.read(scratch, buffer).or_exit();
+        local chunk = Fd::STDIN.read(&mut scratch, &mut buffer).or_exit();
         if (chunk.len() == 0) { break };
-        Fd::STDOUT.write_all(scratch, chunk).or_exit();
+        Fd::STDOUT.write_all(&mut scratch, &chunk).or_exit();
     }
 }
 

@@ -57,9 +57,10 @@ impl BodyBuilder<'_, '_> {
 			// binds nothing.
 			let binding = param.binding;
 			let local = (!binding.is_missing()).then(|| {
-				let mut_span =
-					binding.mut_at.map(|at| Keyword::Mut.span_at(at));
-				self.declare_local(binding.name, ty, mut_span)
+				let mode = super::super::ownership::BindingMode::from_ast(
+					binding.borrow(),
+				);
+				self.declare_local(binding.name, ty, binding.mut_span(), mode)
 			});
 			self.body.push_param(local);
 		}
@@ -133,10 +134,17 @@ impl BodyBuilder<'_, '_> {
 		name: Spanned<SymbolU32>,
 		ty: TypeIndex,
 		mut_span: Option<TextSpan>,
+		mode: super::super::ownership::BindingMode,
 	) -> LocalIdx {
-		let local = self
-			.body
-			.push_local(self.current, body::Local { name, ty, mut_span });
+		let local = self.body.push_local(
+			self.current,
+			body::Local {
+				name,
+				ty,
+				mut_span,
+				mode,
+			},
+		);
 		self.lookup.insert((self.current, name.inner), local);
 		local
 	}
@@ -367,6 +375,13 @@ impl BodyBuilder<'_, '_> {
 	) -> ExprIdx {
 		let pattern_span = self.ast().pattern_span(pattern);
 		let (value, local_ty) = self.build_initial(ty, value, pattern_span);
+		// A mode written on the binding is expected of the value as a
+		// parameter's is of its argument, and borrows the same way.
+		let modifier = self.ast().pattern_modifier(pattern);
+		let value = self.implicit_borrow(
+			super::super::ownership::BindingMode::from_ast(modifier.borrow()),
+			value,
+		);
 		let ty = if self.body.ty(value) == TypeIndex::NEVER {
 			TypeIndex::NEVER
 		} else {
@@ -472,7 +487,11 @@ impl BodyBuilder<'_, '_> {
 			);
 			let body = self.build_branch(body, expected);
 			self.leave_scope(scope);
-			built.push(body::Arm { pattern, body });
+			built.push(body::Arm {
+				pattern,
+				body,
+				scope,
+			});
 		}
 		let bodies: Vec<ExprIdx> = built.iter().map(|arm| arm.body).collect();
 		let ty = self.join_arms(&bodies);
@@ -753,16 +772,20 @@ impl BodyBuilder<'_, '_> {
 					name: binding.name,
 					ty,
 					mut_span: None,
+					mode: super::super::ownership::BindingMode::Owned,
 				};
 				self.body.push_local(self.current, local);
 				continue;
 			}
-			let mut_span = binding.mut_at.map(|at| Keyword::Mut.span_at(at));
+			let mut_span = binding.mut_span();
+			let mode = super::super::ownership::BindingMode::from_ast(
+				binding.borrow(),
+			);
 			let first = (self.body.scope_locals(self.current))
 				.map(|param| self.body.local(param).name)
 				.find(|first| first.inner == binding.name.inner);
 			let Some(first) = first else {
-				self.declare_local(binding.name, ty, mut_span);
+				self.declare_local(binding.name, ty, mut_span, mode);
 				continue;
 			};
 			self.sema.diagnostics.push(report_duplicate_parameter(
@@ -775,6 +798,7 @@ impl BodyBuilder<'_, '_> {
 				name: binding.name,
 				ty,
 				mut_span,
+				mode: super::super::ownership::BindingMode::Owned,
 			};
 			self.body.push_local(self.current, local);
 		}

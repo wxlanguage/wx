@@ -264,11 +264,11 @@ fn vectors_are_loaded_and_stored_in_place() {
 		// Doubles `len` floats at `at` in place, a vector at a time, and the
 		// tail one at a time.
 		func double(at: u64, len: u64) {
-			local values: wide::*[f32] = ptr::slice_from_parts_mut(
+			local values: wide::*[f32] = ptr::slice_from_parts(
 				intrinsics::transmute::<From = u64, Into = wide::*f32>(at),
 				len,
 			);
-			local (vectors, tail) = values.as_vectors_mut();
+			local (vectors, tail) = values.as_vectors();
 			loop (i: u64 = 0) {
 				if (i == vectors.len()) { break };
 				vectors[i] = vectors[i] * f32x4::splat(2.0);
@@ -379,7 +379,7 @@ fn as_vectors_splits_without_a_bounds_check() {
 		memory heap: u32;
 		func split(at: u32, len: u32) -> (u32, u32) {
 			local values = ptr::slice_from_parts(
-				intrinsics::transmute::<From = u32, Into = heap::&u16>(at),
+				intrinsics::transmute::<From = u32, Into = heap::*u16>(at),
 				len,
 			);
 			local (vectors, tail) = values.as_vectors();

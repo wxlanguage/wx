@@ -1305,14 +1305,14 @@ mod tests {
 			#[fixed_order]
 			struct Fixed(first: [u8], after: u16);
 			func f(
-				a: heap::&[u32],
-				b: heap::&Text,
-				c: heap::&Message,
-				d: heap::&Pair,
-				e: heap::&Rows,
-				f: heap::&Doc,
-				g: heap::&[Message; 2],
-				h: heap::&Fixed,
+				a: heap::*[u32],
+				b: heap::*Text,
+				c: heap::*Message,
+				d: heap::*Pair,
+				e: heap::*Rows,
+				f: heap::*Doc,
+				g: heap::*[Message; 2],
+				h: heap::*Fixed,
 			) {}
 		"};
 		let mut case = TestCase::new(&with_memories(source));
@@ -1389,15 +1389,15 @@ mod tests {
 			#[fixed_order]
 			struct Fixed(first: [u8], after: u16, last: [[u32]]);
 			func f(
-				a: heap::&[[u8]],
-				b: heap::&Text,
-				c: heap::&Message,
-				d: heap::&Rows,
-				e: heap::&Doc,
-				f: heap::&[Message; 2],
-				g: heap::&Fixed,
-				h: heap::&(u8, [u16], Text),
-				i: wide::&Doc,
+				a: heap::*[[u8]],
+				b: heap::*Text,
+				c: heap::*Message,
+				d: heap::*Rows,
+				e: heap::*Doc,
+				f: heap::*[Message; 2],
+				g: heap::*Fixed,
+				h: heap::*(u8, [u16], Text),
+				i: wide::*Doc,
 			) {}
 		"};
 		let mut case = TestCase::new(&with_memories(source));
@@ -1485,7 +1485,7 @@ mod tests {
 		let mut case = TestCase::new(
 			"memory heap: u64;
 			 struct Huge(a: [u8; 18446744073709551615], b: u8);
-			 func f(p: heap::&Huge) {}",
+			 func f(p: heap::*Huge) {}",
 		);
 		case.diagnostics().assert_none();
 		let Type::Pointer { to, .. } =
@@ -1523,8 +1523,8 @@ mod tests {
 			enum Small(value: u16) { A = 0 }
 			func f(
 				a: u8, b: u16, c: u32, d: u64, e: Bool, g: f64,
-				h: heap::&u8, i: wide::*u64, j: heap::&[u8; 4],
-				k: heap::&[u8], l: wide::&[u8], m: (), n: Small,
+				h: heap::*u8, i: wide::*u64, j: heap::*[u8; 4],
+				k: heap::*[u8], l: wide::*[u8], m: (), n: Small,
 			) {}
 		"});
 		let mut case = TestCase::new(&source);
@@ -1616,9 +1616,9 @@ mod tests {
 	fn a_nested_aggregate_is_flattened_at_its_offset() {
 		let source = with_memories(indoc! {"
 			enum Small(value: u16) { A = 0 }
-			struct Text(len: u8, bytes: heap::&[u8]);
+			struct Text(len: u8, bytes: heap::*[u8]);
 			struct Outer(a: u8, inner: Text);
-			struct WideText(len: u8, bytes: wide::&[u8]);
+			struct WideText(len: u8, bytes: wide::*[u8]);
 			struct Tagged(tag: Small, x: u32);
 			struct Pair<T>(a: T, b: T);
 			func f(
@@ -1725,7 +1725,7 @@ mod tests {
 			struct Wrap<T>(a: T);
 			func f<T: Sized>(
 				a: Pair<u32, u8>, b: (u32, u8), c: Named, d: Swapped,
-				e: Wrap<heap::&T>, g: Wrap<heap::&u8>,
+				e: Wrap<heap::*T>, g: Wrap<heap::*u8>,
 			) {}
 		"});
 		let mut case = TestCase::new(&source);
@@ -1747,8 +1747,8 @@ mod tests {
 	fn a_pointer_holds_one_count_per_slice_level() {
 		let source = with_memories(indoc! {"
 			func f<S: Slice, A: Array + Sized>(
-				a: heap::&[[u8]], b: wide::*[[[u16]]], c: heap::&[[u8; 4]],
-				d: heap::&S, e: heap::&A,
+				a: heap::*[[u8]], b: wide::*[[[u16]]], c: heap::*[[u8; 4]],
+				d: heap::*S, e: heap::*A,
 			) {}
 		"});
 		let mut case = TestCase::new(&source);
@@ -1766,7 +1766,7 @@ mod tests {
 		let source = with_memories(indoc! {"
 			struct Wrap<T>(a: T);
 			func f<T: StackValue + Sized, Mem: Memory>(
-				a: T, b: Wrap<T>, c: heap::&T, d: Mem::&u8,
+				a: T, b: Wrap<T>, c: heap::*T, d: Mem::*u8,
 				e: func(u32) -> u32, g: (u8, func(u32) -> u32),
 			) {}
 		"});
@@ -1791,8 +1791,8 @@ mod tests {
 			struct Header(len: u8, data: [u16; 3], tail: u32);
 			struct Holder<A>(a: A);
 			func f(
-				a: heap::&Header, b: heap::&[[u8; 2]; 3],
-				c: heap::&Holder<[u8]>, d: heap::&Holder<[[u32; 2]; 0]>,
+				a: heap::*Header, b: heap::*[[u8; 2]; 3],
+				c: heap::*Holder<[u8]>, d: heap::*Holder<[[u32; 2]; 0]>,
 			) {}
 		"});
 		let mut case = TestCase::new(&source);

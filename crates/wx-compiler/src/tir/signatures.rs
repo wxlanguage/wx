@@ -62,6 +62,7 @@ use super::members::{
 use super::numbers::NumberStorage;
 use super::obligations::{BoundRequirements, TypeObligation};
 use super::operators::OperatorTraits;
+use super::ownership::{BindingMode, BorrowGraph, BorrowMode};
 use super::paths::{PathResolver, PathTarget, collect_package_instances};
 use super::resolutions::{NameResolutions, Reference, Route, Site};
 use super::satisfaction::{
@@ -209,6 +210,9 @@ pub struct FunctionSignature {
 	/// interner's lists, which the function's `Call::Args` tuple is built
 	/// from.
 	param_types: TypeList,
+	/// Per-parameter binding modes (`Owned`, `Shared`, `Exclusive`), aligned
+	/// with `param_types`. Empty when every parameter is `Owned`.
+	param_modes: Box<[BindingMode]>,
 	/// `TypeIndex::UNIT` when the source omits `-> Result`.
 	return_type: TypeIndex,
 }
@@ -216,6 +220,17 @@ pub struct FunctionSignature {
 impl FunctionSignature {
 	pub fn param_types(&self) -> FrameTypeList {
 		FrameTypeList::new(self.generic_params, self.param_types)
+	}
+
+	pub fn param_mode(&self, index: usize) -> BindingMode {
+		self.param_modes
+			.get(index)
+			.copied()
+			.unwrap_or(BindingMode::Owned)
+	}
+
+	pub fn has_borrow_params(&self) -> bool {
+		!self.param_modes.is_empty()
 	}
 
 	pub fn return_type(&self) -> FrameType {
@@ -761,6 +776,8 @@ pub struct Semantics {
 	/// `BodyOwner` column beside it, for the reverse lookup the LSP will
 	/// want, could be added when something needs it).
 	pub(super) bodies: Vec<Body>,
+	/// Per-body ownership and borrow graphs, parallel to `bodies`.
+	pub(super) body_ownership: Vec<Option<BorrowGraph>>,
 	/// Each constant's checked initializer, by `ConstIdx`; all built before
 	/// anything evaluates (`build_constant_bodies`). A trait constant without
 	/// a default has none.
@@ -1009,6 +1026,7 @@ impl Semantics {
 				.map(|_| FunctionSignature {
 					generic_params: GenericFrameIdx::ROOT,
 					param_types: TypeList::EMPTY,
+					param_modes: Box::new([]),
 					return_type: TypeIndex::ERROR,
 				})
 				.collect(),
@@ -1029,6 +1047,7 @@ impl Semantics {
 			function_implementations,
 			global_bodies: decls.globals.iter().map(|_| None).collect(),
 			bodies: Vec::new(),
+			body_ownership: Vec::new(),
 			global_values: decls.globals.iter().map(|_| None).collect(),
 			inherent_impls: decls.inherent_impls.iter().map(|_| None).collect(),
 			trait_impls: decls.trait_impls.iter().map(|_| None).collect(),
@@ -1208,20 +1227,22 @@ impl Semantics {
 	/// Fills a function's synthetic `impl Call` and `impl Function`: generic
 	/// over every parameter on the function's chain, with their bounds as
 	/// their assumptions. `Args` is the one parameter type (`func(..)`'s
-	/// rule), a method's `self` included.
+	/// rule), a method's `self` included; `Result` is what the function
+	/// returns to Wasm (`call_result`).
 	fn resolve_function_impls(
 		&mut self,
 		obligations: &mut Vec<TypeObligation>,
 		file_id: FileId,
 		function_index: FunctionIdx,
 		generic_frame: GenericFrameIdx,
-		param_types: TypeList,
+		(param_types, param_modes): (TypeList, &[BindingMode]),
 		return_type: TypeIndex,
 		(args_span, result_span): (Option<TextSpan>, Option<TextSpan>),
 	) {
 		let function_decl = &self.decls.functions[usize::from(function_index)];
 		let function_impls = function_decl.function_impls;
 		let name_span = self.decls.item(function_decl.loc).name.span;
+		let result = self.call_result(param_types, param_modes, return_type);
 		// The tuple is interned over the signature's own list, so nothing is
 		// copied; none is the empty tuple, `()`.
 		let args = match *self.types.list(param_types) {
@@ -1244,11 +1265,7 @@ impl Semantics {
 		);
 		for (provider, value, span) in [
 			(function_impls.args_assoc_type_index, args, args_span),
-			(
-				function_impls.result_assoc_type_index,
-				return_type,
-				result_span,
-			),
+			(function_impls.result_assoc_type_index, result, result_span),
 		] {
 			if value == TypeIndex::ERROR {
 				continue;
@@ -1270,7 +1287,7 @@ impl Semantics {
 		self.aliases[usize::from(function_impls.args_assoc_type_index)] =
 			Some(AliasSignature::impl_value(generic_frame, args));
 		self.aliases[usize::from(function_impls.result_assoc_type_index)] =
-			Some(AliasSignature::impl_value(generic_frame, return_type));
+			Some(AliasSignature::impl_value(generic_frame, result));
 		for trait_impl_index in [
 			function_impls.call_impl_index,
 			function_impls.function_impl_index,
@@ -1282,6 +1299,39 @@ impl Semantics {
 					target: function_type,
 				});
 		}
+	}
+
+	/// What a function returns to Wasm, its `Call::Result`: the declared
+	/// result, then what each `&mut` parameter gives back
+	/// (`StackValue::CopyOut`), flattened as Wasm's results are:
+	/// `(R, <P1 as StackValue>::CopyOut, ..)::Flat`. A function without
+	/// `&mut` parameters returns its declared result. Left as projections for
+	/// the solver, so a generic parameter's copy-out is known per instance.
+	fn call_result(
+		&mut self,
+		param_types: TypeList,
+		param_modes: &[BindingMode],
+		return_type: TypeIndex,
+	) -> TypeIndex {
+		let intrinsics = &self.decls.intrinsics;
+		let (Some(copy_out), Some(flat)) =
+			(intrinsics.stack_value_copy_out, intrinsics.stack_value_flat)
+		else {
+			return return_type;
+		};
+		let exclusive = BindingMode::Borrowed(BorrowMode::Exclusive);
+		let mut results = vec![return_type];
+		for (at, &mode) in param_modes.iter().enumerate() {
+			if mode == exclusive {
+				let param = self.types.list(param_types)[at];
+				results.push(self.types.intern_projection(copy_out, param));
+			}
+		}
+		if results.len() == 1 || results.contains(&TypeIndex::ERROR) {
+			return return_type;
+		}
+		let results = self.types.intern_tuple(&results);
+		self.types.intern_projection(flat, results)
 	}
 
 	/// A constant's body; `None` when it has none (a required trait
@@ -1297,8 +1347,23 @@ impl Semantics {
 		&self.bodies[usize::from(body)]
 	}
 
+	pub fn body_ownership(&self, owner: BodyOwner) -> Option<&BorrowGraph> {
+		let idx = match owner {
+			BodyOwner::Const(c) => match self.const_bodies[usize::from(c)] {
+				ConstBody::Built(b) => Some(b),
+				ConstBody::NotBuilt | ConstBody::Missing => None,
+			},
+			BodyOwner::Function(f) => {
+				self.function_implementations[usize::from(f)].body()
+			}
+			BodyOwner::Global(g) => self.global_bodies[usize::from(g)],
+		}?;
+		self.body_ownership[usize::from(idx)].as_ref()
+	}
+
 	fn push_body(&mut self, body: Body) -> BodyIdx {
 		self.bodies.push(body);
+		self.body_ownership.push(None);
 		BodyIdx::new(u32::try_from(self.bodies.len() - 1).unwrap())
 	}
 
@@ -1842,6 +1907,20 @@ fn report_mutable_enum_repr(
 				.with_message("its value is always one of the variants"),
 		)
 		.with_note("to change the value, assign a variant: `e = Name::Variant`")
+}
+
+fn report_borrowed_field(
+	file_id: FileId,
+	borrow_span: TextSpan,
+) -> Diagnostic<FileId> {
+	Diagnostic::error()
+		.with_code(DiagnosticCode::BorrowedField.code())
+		.with_message("borrowed fields are not supported")
+		.with_label(
+			SourceSpan::new(file_id, borrow_span)
+				.primary_label()
+				.with_message("fields must own their value"),
+		)
 }
 
 fn report_enum_repr_not_integer(
@@ -2988,8 +3067,22 @@ impl<'ast> SemanticsBuilder<'ast> {
 		BodyContext::new(sema, self.strings, &mut body, scope, env)
 			.decide(obligations);
 		let statics = body.statics().to_vec();
+		let ownership = if !sema.diagnostics[reported..].has_errors() {
+			Some(super::ownership::check_body_ownership(
+				sema,
+				self.strings,
+				&body,
+				function_index,
+				scope.file_id,
+				env,
+			))
+		} else {
+			None
+		};
+		let body_idx = sema.push_body(body);
+		sema.body_ownership[usize::from(body_idx)] = ownership;
 		sema.function_implementations[usize::from(function_index)] =
-			FunctionImplementation::Defined(sema.push_body(body));
+			FunctionImplementation::Defined(body_idx);
 		// Static data is evaluated at compile time, so what fails in it is
 		// reported here, for a function with no parameters. A generic one's
 		// may depend on its arguments: each instance is evaluated, and
@@ -3950,18 +4043,20 @@ impl<'ast> SemanticsBuilder<'ast> {
 		};
 
 		let param_types = sema.types.push_list(&param_types);
+		let param_modes = Self::collect_param_modes(self.ast(file_id), header);
 		sema.resolve_function_impls(
 			obligations,
 			file_id,
 			function_index,
 			generic_frame,
-			param_types,
+			(param_types, &param_modes),
 			return_type,
 			self.function_type_spans(file_id, header),
 		);
 		sema.functions[usize::from(function_index)] = FunctionSignature {
 			generic_params: generic_frame,
 			param_types,
+			param_modes,
 			return_type,
 		};
 		SignatureLocation::Function(function_index)
@@ -4066,21 +4161,37 @@ impl<'ast> SemanticsBuilder<'ast> {
 		};
 
 		let param_types = sema.types.push_list(&param_types);
+		let param_modes = Self::collect_param_modes(self.ast(file_id), header);
 		sema.resolve_function_impls(
 			obligations,
 			file_id,
 			function_index,
 			frame,
-			param_types,
+			(param_types, &param_modes),
 			return_type,
 			self.function_type_spans(file_id, header),
 		);
 		sema.functions[usize::from(function_index)] = FunctionSignature {
 			generic_params: frame,
 			param_types,
+			param_modes,
 			return_type,
 		};
 		SignatureLocation::Function(function_index)
+	}
+
+	fn collect_param_modes(
+		ast: &ast::AST,
+		header: &ast::FunctionHeader,
+	) -> Box<[BindingMode]> {
+		let params = ast.list(header.params);
+		if params.iter().all(|p| p.binding.borrow().is_none()) {
+			return Box::new([]);
+		}
+		params
+			.iter()
+			.map(|p| BindingMode::from_ast(p.binding.borrow()))
+			.collect()
 	}
 
 	/// Resolve a constant's required annotation in its declaration scope.
@@ -5010,6 +5121,10 @@ impl<'ast> SemanticsBuilder<'ast> {
 				let mut field_types: Vec<TypeIndex> =
 					Vec::with_capacity(fields.len());
 				for f in self.ast(file_id).list(*fields) {
+					if let Some(borrow) = f.binding.borrow() {
+						sema.diagnostics
+							.push(report_borrowed_field(file_id, borrow.span));
+					}
 					let policy = &mut InferPolicy::Reject;
 					// A type left out is `_`, which a signature rejects; a slot
 					// whose name is missing was reported by the parser.
@@ -5419,11 +5534,13 @@ impl<'ast> SemanticsBuilder<'ast> {
 				// The repr's value is one of the variants, so it is never
 				// written in place: changing it is assigning a variant.
 				for field in ast.list(*repr) {
-					if let Some(at) = field.binding.mut_at {
-						sema.diagnostics.push(report_mutable_enum_repr(
-							file_id,
-							Keyword::Mut.span_at(at),
-						));
+					if let Some(span) = field.binding.mut_span() {
+						sema.diagnostics
+							.push(report_mutable_enum_repr(file_id, span));
+					}
+					if let Some(borrow) = field.binding.borrow() {
+						sema.diagnostics
+							.push(report_borrowed_field(file_id, borrow.span));
 					}
 				}
 
@@ -7278,11 +7395,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 					result: result_type,
 				})
 			}
-			ast::TypeExpression::Pointer {
-				ownership,
-				memory,
-				inner,
-			} => {
+			ast::TypeExpression::Pointer { memory, inner } => {
 				// An array written here is checked against the memory's `Size`
 				// below, which implies it is a non-negative integer.
 				let to = match ast.ty(inner) {
@@ -7335,11 +7448,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 						SourceSpan::new(scope.file_id, site),
 					);
 				}
-				sema.types.intern(Type::Pointer {
-					to,
-					memory,
-					ownership,
-				})
+				sema.types.intern(Type::Pointer { to, memory })
 			}
 			ast::TypeExpression::Slice { inner } => {
 				let of = self.resolve_type_expression(
@@ -8564,6 +8673,14 @@ pub(super) mod tests {
 						render(case, body, lhs),
 						render(case, body, rhs)
 					),
+					ExprKind::Borrow { mode, place } => {
+						let inner = match body.place(place).kind {
+							crate::tir::PlaceKind::Temp(expr)
+							| crate::tir::PlaceKind::Static(expr) => render(case, body, expr),
+							other => format!("{other:?}"),
+						};
+						format!("({} {inner})", mode.as_str())
+					}
 					ExprKind::Call {
 						function: method,
 						args,
@@ -8786,7 +8903,7 @@ pub(super) mod tests {
 			let case = TestCase::new(
 				"struct V();
 					impl V: Add { func add(self: Self, rhs: Self) -> Self { self } }
-					impl V: PartialEq { func eq(self: Self, other: Self) -> Bool { True } }
+					impl V: PartialEq { func eq(&self: Self, &other: Self) -> Bool { True } }
 					const X: V = V();
 					const Y: V = X + X;
 					const Z: Bool = X != X;",
@@ -8800,7 +8917,10 @@ pub(super) mod tests {
 			assert_eq!(shape(&case, "X"), "(V):V");
 			assert_eq!(shape(&case, "Y"), "(call add X:V X:V):V");
 			// `ne` is the trait's default: dispatched through the declaration.
-			assert_eq!(shape(&case, "Z"), "(abstract ne X:V X:V):Bool");
+			assert_eq!(
+				shape(&case, "Z"),
+				"(abstract ne (& X:V):V (& X:V):V):Bool"
+			);
 		}
 
 		#[test]
@@ -9057,7 +9177,7 @@ pub(super) mod tests {
 		fn an_operator_call_is_not_a_constant() {
 			let case = TestCase::new(
 				"struct V();
-					impl V: PartialEq { func eq(self: Self, other: Self) -> Bool { True } }
+					impl V: PartialEq { func eq(&self: Self, &other: Self) -> Bool { True } }
 					const X: V = V();
 					const Y: Bool = X == X;",
 			);
@@ -12513,9 +12633,9 @@ pub(super) mod tests {
 			use params::{CAP, M};
 
 			struct Fixed<const N: u32>();
-			struct Buf(ptr: M::&[u8; CAP]);
-			struct Wrap<T>(val: T, ptr: M::&u8, fixed: Fixed<CAP>);
-			type Ptr = M::&u8;
+			struct Buf(ptr: M::*[u8; CAP]);
+			struct Wrap<T>(val: T, ptr: M::*u8, fixed: Fixed<CAP>);
+			type Ptr = M::*u8;
 			const LEN: u32 = CAP;
 			global G: u32 = CAP;
 			memory heap: u32;
@@ -12526,12 +12646,13 @@ pub(super) mod tests {
 			}
 
 			trait Reader: StackValue {
-				func read(self: Self) -> M::&[u8; CAP];
+				func read(self: Self) -> M::*[u8; CAP];
 			}
 
 			impl Buf: Reader {
-				func read(self: Self) -> M::&[u8; CAP] {
-					self.ptr
+				func read(self: Self) -> M::*[u8; CAP] {
+					local Buf(ptr) = self;
+					ptr
 				}
 			}
 
@@ -12549,7 +12670,8 @@ pub(super) mod tests {
 				local _ = b.read();
 				local _ = Buf::cap();
 				local _ = Flag::on();
-				local _ = w.ptr;
+				local Wrap(_, w_ptr, _) = w;
+				local _ = w_ptr;
 				(shadow::<M = u32>(0), Flag::On)
 			}
 		"});
@@ -13195,23 +13317,24 @@ pub(super) mod tests {
 			pub package const CAP: u32;
 			pub use package as me;
 
-			pub type Ptr = M::&u8;
-			pub type Fixed = M::&[u8; CAP];
-			pub struct Buf(pub ptr: M::&[u8; CAP]);
-			pub struct Wrap<T>(pub val: T, pub ptr: M::&u8);
+			pub type Ptr = M::*u8;
+			pub type Fixed = M::*[u8; CAP];
+			pub struct Buf(pub ptr: M::*[u8; CAP]);
+			pub struct Wrap<T>(pub val: T, pub ptr: M::*u8);
 			pub enum Flag(pub value: u8) { On = 0 }
 			pub const LEN: u32 = CAP;
 			pub global G: u32 = CAP;
 			pub memory scratch: u32;
 
-			pub func make(p: M::&[u8; CAP]) -> Buf {
+			pub func make(p: M::*[u8; CAP]) -> Buf {
 				Buf(p)
 			}
 			pub func id<T: StackValue>(x: T) -> T { x }
 
 			impl Buf {
-				pub func get(self: Self) -> M::&[u8; CAP] {
-					self.ptr
+				pub func get(self: Self) -> M::*[u8; CAP] {
+					local Buf(ptr) = self;
+					ptr
 				}
 			}
 		"};
@@ -13236,27 +13359,27 @@ pub(super) mod tests {
 					use package(\"dep\")::<M = heap1, CAP = 16> as a2;
 					use package(\"dep\")::<M = heap2, CAP = 32> as b;
 
-					func accept_a(x: a::Buf) -> heap1::&[u8; 16] {
+					func accept_a(x: a::Buf) -> heap1::*[u8; 16] {
 						x.get()
 					}
 
 					func exercise(
 						p1: a::Fixed,
-						p2: heap1::&u8,
+						p2: heap1::*u8,
 						flag: a::Flag,
-					) -> (heap1::&[u8; 16], u32, u8) {
+					) -> (heap1::*[u8; 16], u32, u8) {
 						local buf: a::Buf = a::make(p1);
 						local buf_alias: a2::Buf = buf;
 						local buf_me: a::me::Buf = buf_alias;
 						local a::Buf(inner_ptr) = buf_me;
-						local _: a::Ptr = p2;
-						local _: heap1::&[u8; a::CAP] = inner_ptr;
+						local p2: a::Ptr = p2;
+						local inner_ptr: heap1::*[u8; a::CAP] = inner_ptr;
 						local w: a::Wrap<u32> = a::Wrap::<T = u32>(a::CAP, p2);
 						local a::Flag(raw) = flag;
 						local _ = a::G;
 						local _ = a::scratch;
 						local _ = b::scratch;
-						(accept_a(buf_me), a::id::<T = u32>(w.val) + a::LEN, raw)
+						(accept_a(a::make(inner_ptr)), a::id::<T = u32>(w.val) + a::LEN, raw)
 					}
 				"},
 			),
@@ -13327,8 +13450,8 @@ pub(super) mod tests {
 			use package(\"dep\")::<N = FOUR> as b;
 			func literal(x: (a::Flag, a::heap, a::state)) {}
 			func named(x: (b::Flag, b::heap, b::state)) {}
-			func convert(x: a::Flag, p: a::heap::&u8, g: a::state)
-				-> (b::Flag, b::heap::&u8, b::state) {
+			func convert(x: a::Flag, p: a::heap::*u8, g: a::state)
+				-> (b::Flag, b::heap::*u8, b::state) {
 				local _: b::Flag = a::Flag::On;
 				(x, p, g)
 			}
@@ -13379,9 +13502,9 @@ pub(super) mod tests {
 			const FIVE: u32 = 2 + 3;
 			use package(\"dep\")::<N = 4> as a;
 			use package(\"dep\")::<N = FIVE> as b;
-			func bad(x: a::Flag, p: a::heap::&u8, g: a::state) {
+			func bad(x: a::Flag, p: a::heap::*u8, g: a::state) {
 				local _: b::Flag = x;
-				local _: b::heap::&u8 = p;
+				local _: b::heap::*u8 = p;
 				local _: b::state = g;
 			}
 		"});
@@ -13397,7 +13520,7 @@ pub(super) mod tests {
 		let leaf_src = indoc! {"
 			pub package type T: StackValue;
 			pub struct Box(pub value: T);
-			pub func unwrap(b: Box) -> T { b.value }
+			pub func unwrap(b: Box) -> T { local Box(value) = b; value }
 		"};
 		let mid_src = indoc! {"
 			package type X: StackValue;
@@ -13486,11 +13609,11 @@ pub(super) mod tests {
 		let dep_src = indoc! {"
 			pub package type M: Memory::{ Size == u32 };
 			pub trait Reader: StackValue {
-				func read(self: Self) -> M::&u8;
+				func read(self: Self) -> M::*u8;
 			}
-			pub struct Buf(pub ptr: M::&u8);
+			pub struct Buf(pub ptr: M::*u8);
 			impl Buf: Reader {
-				func read(self: Self) -> M::&u8 { self.ptr }
+				func read(self: Self) -> M::*u8 { local Buf(ptr) = self; ptr }
 			}
 		"};
 
@@ -13513,11 +13636,11 @@ pub(super) mod tests {
 					use package(\"dep\")::<M = heap1> as a;
 					use package(\"dep\")::<M = heap2> as b;
 
-					func use_a<T: a::Reader>(x: T) -> heap1::&u8 {
+					func use_a<T: a::Reader>(x: T) -> heap1::*u8 {
 						x.read()
 					}
 
-					func run(p: heap1::&u8) -> heap1::&u8 {
+					func run(p: heap1::*u8) -> heap1::*u8 {
 						local buf: a::Buf = a::Buf(p);
 						use_a::<T = a::Buf>(buf)
 					}
@@ -13546,11 +13669,11 @@ pub(super) mod tests {
 					use package(\"dep\")::<M = heap1> as a;
 					use package(\"dep\")::<M = heap2> as b;
 
-					func use_a<T: a::Reader>(x: T) -> heap1::&u8 {
+					func use_a<T: a::Reader>(x: T) -> heap1::*u8 {
 						x.read()
 					}
 
-					func bad(p: heap2::&u8) -> heap1::&u8 {
+					func bad(p: heap2::*u8) -> heap1::*u8 {
 						local buf: b::Buf = b::Buf(p);
 						use_a::<T = b::Buf>(buf)
 					}
@@ -15039,11 +15162,11 @@ pub(super) mod tests {
 			memory io: u64;
 			import "host" as host {
 				use super::*;
-				func report(bytes: io::&[u8]) -> io::Size;
+				func report(bytes: io::*[u8]) -> io::Size;
 				global cursor: io::*u8;
 				memory io: u32;
 			}
-			func expected(bytes: host::io::&[u8]) {}
+			func expected(bytes: host::io::*[u8]) {}
 			func cursor() -> host::io::*u8 { host::cursor.get() }
 		"#});
 		case.diagnostics().assert_none();
@@ -15059,9 +15182,9 @@ pub(super) mod tests {
 		let case = TestCase::new(indoc! {r#"
 			import "host" as host {
 				memory io: u32;
-				func report(bytes: io::&[u8]);
+				func report(bytes: io::*[u8]);
 			}
-			func forward(bytes: host::io::&[u8]) { host::report(bytes); }
+			func forward(bytes: host::io::*[u8]) { host::report(bytes); }
 		"#});
 		case.diagnostics().assert_none();
 	}
@@ -15214,10 +15337,10 @@ pub(super) mod tests {
 				type Width = u32;
 				struct Packet(value: u8);
 				import "host" as host {
-					func send(bytes: io::&[super::Packet], root: super::super::Root) -> io::Size;
+					func send(bytes: io::*[super::Packet], root: super::super::Root) -> io::Size;
 					memory io: super::Width;
 				}
-				func forward(bytes: host::io::&[Packet], root: package::Root) -> u32 {
+				func forward(bytes: host::io::*[Packet], root: package::Root) -> u32 {
 					host::send(bytes, root)
 				}
 			}
@@ -15240,7 +15363,7 @@ pub(super) mod tests {
 	fn import_signatures_do_not_make_siblings_visible_outside_the_block() {
 		let case = TestCase::new(indoc! {r#"
 			import "host" as host { memory io: u32; }
-			func wrong(bytes: io::&[u8]) {}
+			func wrong(bytes: io::*[u8]) {}
 		"#});
 		case.diagnostics()
 			.assert_error(DiagnosticCode::UndeclaredIdentifier);
@@ -15363,16 +15486,11 @@ pub(super) mod tests {
 		let &[param_type] = case.sema.types.list(signature.param_types) else {
 			panic!("expected exactly one parameter");
 		};
-		let Type::Pointer {
-			to,
-			memory,
-			ownership,
-		} = case.sema.types.resolve(param_type)
+		let Type::Pointer { to, memory } = case.sema.types.resolve(param_type)
 		else {
 			panic!("expected `x` to resolve to a pointer type");
 		};
 		assert_eq!(*to, TypeIndex::U32);
-		assert_eq!(*ownership, ast::Ownership::Exclusive);
 		assert!(matches!(
 			case.sema.types.resolve(*memory),
 			Type::Memory { memory_index: found, .. } if *found == memory_index
@@ -15404,7 +15522,7 @@ pub(super) mod tests {
 			typeset PointerSize { u32 }
 			trait Memory { type Size: PointerSize; }
 			memory heap: u32;
-			func f(x: *u32, y: &[u32], z: *[u32; 2]);
+			func f(x: *u32, y: *[u32], z: *[u32; 2]);
 		"});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::PointerWithoutMemory,
@@ -15432,7 +15550,7 @@ pub(super) mod tests {
 			typeset PointerSize { u32 }
 			trait Memory { type Size: PointerSize; }
 			memory heap: u32;
-			func f(s: heap::&[u32], a: heap::*[u32; 4]);
+			func f(s: heap::*[u32], a: heap::*[u32; 4]);
 		"});
 		assert!(
 			case.sema.diagnostics.is_empty(),
@@ -15451,11 +15569,7 @@ pub(super) mod tests {
 		else {
 			panic!("expected exactly two parameters");
 		};
-		let &Type::Pointer {
-			to,
-			memory,
-			ownership,
-		} = case.sema.types.resolve(slice_type)
+		let &Type::Pointer { to, memory } = case.sema.types.resolve(slice_type)
 		else {
 			panic!("expected `s` to resolve to a pointer");
 		};
@@ -15463,16 +15577,11 @@ pub(super) mod tests {
 			case.sema.types.resolve(to),
 			&Type::Slice { of: TypeIndex::U32 }
 		);
-		assert_eq!(ownership, ast::Ownership::Shared);
 		assert!(matches!(
 			case.sema.types.resolve(memory),
 			Type::Memory { memory_index: found, .. } if *found == memory_index
 		));
-		let &Type::Pointer {
-			to,
-			memory,
-			ownership,
-		} = case.sema.types.resolve(array_type)
+		let &Type::Pointer { to, memory } = case.sema.types.resolve(array_type)
 		else {
 			panic!("expected `a` to resolve to a pointer");
 		};
@@ -15481,7 +15590,6 @@ pub(super) mod tests {
 		};
 		assert_eq!(of, TypeIndex::U32);
 		assert_eq!(case.sema.types.resolve(length), &Type::value(4));
-		assert_eq!(ownership, ast::Ownership::Exclusive);
 		assert!(matches!(
 			case.sema.types.resolve(memory),
 			Type::Memory { memory_index: found, .. } if *found == memory_index
@@ -15551,7 +15659,7 @@ pub(super) mod tests {
             func test<M: Memory>(
                 value: M,
                 ptr: M::*u8,
-                slice: M::&[u8],
+                slice: M::*[u8],
                 array: M::*[u8; 4],
             ) {}
         "});
@@ -15565,7 +15673,6 @@ pub(super) mod tests {
 			&Type::Pointer {
 				to: TypeIndex::U8,
 				memory: params[0],
-				ownership: ast::Ownership::Exclusive
 			}
 		);
 		let Type::Pointer { to: slice, .. } =
@@ -15582,7 +15689,6 @@ pub(super) mod tests {
 			&Type::Pointer {
 				to: slice,
 				memory: params[0],
-				ownership: ast::Ownership::Shared
 			}
 		);
 		let Type::Pointer { to: array, .. } =
@@ -15599,7 +15705,6 @@ pub(super) mod tests {
 			&Type::Pointer {
 				to: array,
 				memory: params[0],
-				ownership: ast::Ownership::Exclusive
 			}
 		);
 	}
@@ -15629,7 +15734,6 @@ pub(super) mod tests {
 			&Type::Pointer {
 				to: TypeIndex::U8,
 				memory: params[0],
-				ownership: ast::Ownership::Exclusive
 			}
 		);
 		let params = &case
@@ -15641,7 +15745,6 @@ pub(super) mod tests {
 			&Type::Pointer {
 				to: TypeIndex::U8,
 				memory: params[0],
-				ownership: ast::Ownership::Exclusive
 			}
 		);
 	}
@@ -15669,7 +15772,6 @@ pub(super) mod tests {
 			&Type::Pointer {
 				to: TypeIndex::U8,
 				memory: params[0],
-				ownership: ast::Ownership::Exclusive
 			}
 		);
 	}
@@ -15691,7 +15793,6 @@ pub(super) mod tests {
 			&Type::Pointer {
 				to: TypeIndex::U8,
 				memory: params[0],
-				ownership: ast::Ownership::Exclusive
 			}
 		);
 	}
@@ -15725,7 +15826,6 @@ pub(super) mod tests {
 			&Type::Pointer {
 				to: TypeIndex::U8,
 				memory: params[0],
-				ownership: ast::Ownership::Exclusive
 			}
 		);
 		// Written differently, the same memory once normalized.
@@ -15788,7 +15888,6 @@ pub(super) mod tests {
 			&Type::Pointer {
 				to: TypeIndex::U8,
 				memory: params[0],
-				ownership: ast::Ownership::Exclusive
 			}
 		);
 	}
@@ -15826,7 +15925,6 @@ pub(super) mod tests {
 			&Type::Pointer {
 				to: TypeIndex::U8,
 				memory: params[0],
-				ownership: ast::Ownership::Exclusive
 			}
 		);
 	}
@@ -15858,7 +15956,6 @@ pub(super) mod tests {
 			&Type::Pointer {
 				to: TypeIndex::U8,
 				memory: TypeIndex::ERROR,
-				ownership: ast::Ownership::Exclusive
 			}
 		);
 	}
@@ -15890,7 +15987,6 @@ pub(super) mod tests {
 			&Type::Pointer {
 				to: TypeIndex::U8,
 				memory: params[0],
-				ownership: ast::Ownership::Exclusive
 			}
 		);
 	}
@@ -15922,7 +16018,6 @@ pub(super) mod tests {
 			&Type::Pointer {
 				to: TypeIndex::U8,
 				memory,
-				ownership: ast::Ownership::Exclusive
 			}
 		);
 	}
@@ -15953,7 +16048,6 @@ pub(super) mod tests {
 			&Type::Pointer {
 				to: TypeIndex::U8,
 				memory: TypeIndex::U32,
-				ownership: ast::Ownership::Exclusive
 			}
 		);
 	}
@@ -18070,7 +18164,6 @@ pub(super) mod tests {
 			struct Char(value: u32);
 		"},
 			|sema, builder| {
-				use crate::ast::Ownership;
 				let receiver = sema.types.intern_struct(StructIdx::new(0), &[]);
 				let (declaration, _, reference) =
 					selected_provider(sema, builder, receiver, "Item");
@@ -18115,12 +18208,10 @@ pub(super) mod tests {
 						sema.types.intern(Type::Pointer {
 							to: projection,
 							memory: projection,
-							ownership: Ownership::Shared,
 						}),
 						sema.types.intern(Type::Pointer {
 							to: TypeIndex::I32,
 							memory: TypeIndex::I32,
-							ownership: Ownership::Shared,
 						}),
 					),
 					(
@@ -20293,7 +20384,7 @@ pub(super) mod tests {
 		#[test]
 		fn an_associated_constant_is_not_selected_through_an_equality() {
 			let case =
-				case("func f<T: Tr::{ A == W }>(x: heap::&[u8; T::A::LEN]) {}");
+				case("func f<T: Tr::{ A == W }>(x: heap::*[u8; T::A::LEN]) {}");
 			case.diagnostics()
 				.assert_codes(&[DiagnosticCode::TypeMemberNeedsQualification]);
 			case.diagnostics()
@@ -21126,6 +21217,7 @@ pub(super) mod tests {
 				trait StackValue {
 					type Flat: StackValue::{ Repr == Self::Repr };
 					type Repr;
+					type CopyOut: StackValue;
 				}
 				typeset StackScalar { i32, i64, f32, f64, funcref }
 				typeset PointerSize: StackValue::{ Flat == Self } { u32 }
@@ -21143,6 +21235,7 @@ pub(super) mod tests {
 				>(value: From) -> Into;
 				struct Is<X: StackValue::{ Repr == R }, R>();
 				struct IsFlat<X: StackValue::{ Flat == F }, F>();
+				struct IsCopyOut<X: StackValue::{ CopyOut == C }, C>();
 				struct Needs<X: StackValue>();
 			"}
 			)
@@ -21161,12 +21254,63 @@ pub(super) mod tests {
 					e: IsFlat<(Point, ((), ())), Point>,
 					f: IsFlat<(u32, ((), !)), (u32, !)>,
 					g: IsFlat<(u32, S), (u32, S)>,
-					h: IsFlat<heap::&[u8], heap::&[u8]>,
+					h: IsFlat<heap::*[u8], heap::*[u8]>,
 					i: IsFlat<(<heap as Memory>::Size, ()), u32>,
 				) {}
 			"});
 			let case = TestCase::checked_core(&source);
 			case.diagnostics().assert_none();
+		}
+
+		/// A pointer is the reference a `&mut` parameter borrows through, so
+		/// nothing of it goes back; any other value is the borrowed value.
+		#[test]
+		fn a_copy_out_is_nothing_for_a_pointer_and_the_value_otherwise() {
+			let source = with_stack_value(indoc! {"
+				struct Point(x: u32, y: u32);
+				func f(
+					a: IsCopyOut<u32, u32>,
+					b: IsCopyOut<(), ()>,
+					c: IsCopyOut<Point, Point>,
+					d: IsCopyOut<(u32, heap::*u32), (u32, heap::*u32)>,
+					e: IsCopyOut<heap::*u32, ()>,
+					f: IsCopyOut<heap::*[u8], ()>,
+					g: IsCopyOut<<heap as Memory>::Size, u32>,
+				) {}
+			"});
+			let case = TestCase::checked_core(&source);
+			case.diagnostics().assert_none();
+		}
+
+		/// A parameter may be a pointer or a value: its copy-out is known
+		/// only when instantiated, unless a bound says which it is.
+		#[test]
+		fn an_abstract_copy_out_is_known_by_its_bounds() {
+			let source = with_stack_value(indoc! {"
+				func unknown<T: StackValue>(a: IsCopyOut<T, T::CopyOut>) {}
+				func value<T: StackValue::{ CopyOut == T }>(a: IsCopyOut<T, T>) {}
+				func pointer<M: Memory>(a: IsCopyOut<M::*u32, ()>) {}
+			"});
+			let case = TestCase::checked_core(&source);
+			case.diagnostics().assert_none();
+
+			let source = with_stack_value(indoc! {"
+				func f<T: StackValue>(a: IsCopyOut<T, T>) {}
+			"});
+			let case = TestCase::checked_core(&source);
+			case.diagnostics()
+				.assert_codes(&[DiagnosticCode::AssocTypeEqualityMismatch]);
+		}
+
+		#[test]
+		fn only_a_stack_value_has_a_copy_out() {
+			let source = with_stack_value(indoc! {"
+				struct HasCopyOut<X: StackValue::{ CopyOut: StackValue }>();
+				func f(a: HasCopyOut<[u8]>) {}
+			"});
+			let case = TestCase::checked_core(&source);
+			case.diagnostics()
+				.assert_codes(&[DiagnosticCode::TraitBoundViolation]);
 		}
 
 		#[test]
@@ -21244,7 +21388,7 @@ pub(super) mod tests {
 					g: Is<(u64, (), f32), (i64, f32)>,
 					h: Is<((u8, u64), u8), (i32, i64, i32)>,
 					i: Is<(u8, u64), (i32, i64)>,
-					j: Is<heap::&[u8], (i32, i32)>,
+					j: Is<heap::*[u8], (i32, i32)>,
 					k: Is<heap::*u64, i32>,
 					l: Is<func(u32) -> u32, funcref>,
 					m: Is<funcref, funcref>,
@@ -21342,7 +21486,7 @@ pub(super) mod tests {
 				// No constant of these exists yet, so they are imported: the
 				// host gives the value, and the type is checked the same way.
 				import \"env\" as env {
-					global pointer: heap::&u32;
+					global pointer: heap::*u32;
 					global reference: func(u32) -> u32;
 					global untyped: funcref;
 				}
@@ -21359,7 +21503,7 @@ pub(super) mod tests {
 				global pair: Pair = Pair(0, 0);
 				global unit: Unit = Unit();
 				global empty: () = ();
-				global slice: heap::&[u8] = loop {};
+				global slice: heap::*[u8] = loop {};
 			"});
 			let case = TestCase::checked_core(&source);
 			case.diagnostics().assert_codes(&[
@@ -22954,7 +23098,7 @@ pub(super) mod tests {
 		let case = TestCase::new(indoc! {"
 			memory heap: u32;
 			trait Marker {}
-			type Bytes = heap::&[u8];
+			type Bytes = heap::*[u8];
 			impl Bytes: Marker {}
 		"});
 		case.diagnostics()

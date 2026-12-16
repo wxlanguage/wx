@@ -37,7 +37,7 @@ impl<Mem: Memory> BumpAllocator<Mem> {
     pub func bootstrap(mem: Mem) -> Mem::*Self {
         local layout = Layout::<Mem>::of::<T = Mem::Size>();
         local align = layout.align();
-        local end = RawPtr::from_ptr(Mem::DATA_END).addr();
+        local end = RawPtr::from_ptr(&Mem::DATA_END).addr();
         // Address 0 is `RawPtr::null()`, so nothing is placed there: with no
         // static data the first usable address is 1, which aligns up to `align`.
         local start = if (end == 0) { 1 } else { end };
@@ -58,14 +58,14 @@ impl<Mem: Memory> BumpAllocator<Mem> {
     pub type Mark = RawPtr<Mem, u8>;
 
     /// The current end of the allocations, to give back to `release`.
-    pub func mark(self: Mem::*Self) -> Self::Mark {
+    pub func mark(&self: Mem::*Self) -> Self::Mark {
         self.next
     }
 
     /// Frees everything allocated since `mark` returned it, which makes the
     /// allocator a stack: scratch space a function needs for one call. A
     /// pointer into what was freed must not be used afterwards.
-    pub func release(self: Mem::*Self, mark: Self::Mark) {
+    pub func release(&mut self: Mem::*Self, mark: Self::Mark) {
         self.next = mark;
     }
 }
@@ -73,7 +73,7 @@ impl<Mem: Memory> BumpAllocator<Mem> {
 impl<Mem: Memory> BumpAllocator<Mem>: Allocator {
     type Mem = Mem;
 
-    func allocate(self: Mem::*Self, layout: Layout<Mem>) -> Mem::*u8 {
+    func allocate(&mut self: Mem::*Self, layout: Layout<Mem>) -> Mem::*u8 {
         local ptr = self.next.align_up(layout.align());
         local new_end = ptr.addr() + layout.size();
         // The addition wrapped: this allocation cannot fit in the address

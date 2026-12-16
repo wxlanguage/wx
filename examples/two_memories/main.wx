@@ -39,18 +39,18 @@ global mut dropped_count: u32 = 0;
 
 // The rules are a constant. Each use places the bytes in the memory its
 // context names, so the host never sees them.
-const RULES: policy::&[u8] = [
+const RULES: policy::*[u8] = [
     0, 0, 23, 0, 6, 0, 80, 1, 6, 1, 187, 1, 17, 0, 53, 1,
 ];
 
 // One definition reads a big-endian u16 from any memory's bytes. `at` is that
 // memory's own address type, so the same code serves a 32-bit and a 64-bit
 // memory.
-func be16<M: Memory>(bytes: M::&[u8], at: M::Size) -> u32 {
+func be16<M: Memory>(&bytes: M::*[u8], at: M::Size) -> u32 {
     bytes[at].extend_u32() * 256 + bytes[at + 1].extend_u32()
 }
 
-func decide(packet: host::io::&[u8]) -> Verdict {
+func decide(packet: host::io::*[u8]) -> Verdict {
     // Check lengths explicitly so a bad packet is a verdict, not a trap.
     if (packet.len() < HEADER_LEN) { return Verdict::Malformed };
     if (packet[0] != 1) { return Verdict::Malformed };
@@ -59,13 +59,13 @@ func decide(packet: host::io::&[u8]) -> Verdict {
     }
 
     local protocol = packet[1];
-    local port = be16(packet, 2);
+    local port = be16(&packet, 2);
 
     local table = RULES;
     loop (i: u32 = 0) {
         if (i == table.len()) { break Verdict::Drop };
         if ((table[i] == 0 || table[i] == protocol)
-            && be16(table, i + 1) == port) {
+            && be16(&table, i + 1) == port) {
             if (table[i + 3] == 1) { break Verdict::Accept };
             break Verdict::Drop;
         }
@@ -73,7 +73,7 @@ func decide(packet: host::io::&[u8]) -> Verdict {
     }
 }
 
-func filter(packet: host::io::&[u8]) -> Verdict {
+func filter(packet: host::io::*[u8]) -> Verdict {
     local verdict = decide(packet);
     match (verdict) {
         Verdict::Accept => accepted_count.set(accepted_count.get() + 1),

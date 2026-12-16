@@ -28,7 +28,7 @@ func hex_digit(nibble: u8) -> u8 {
     if (nibble < 10) { '0' + nibble } else { 'a' + (nibble - 10) }
 }
 
-func copy_into(src: heap::&[u8], dst: heap::*[u8], at: u32) {
+func copy_into(&src: heap::*[u8], &mut dst: heap::*[u8], at: u32) {
     loop (i: u32 = 0) {
         if (i == src.len()) { break };
         dst[at + i] = src[i];
@@ -39,14 +39,14 @@ func copy_into(src: heap::&[u8], dst: heap::*[u8], at: u32) {
 /// Streams one descriptor through the hasher and prints sha256sum's line.
 /// Memory use is constant: a 64 KiB input chunk and a 64-byte hash buffer.
 func hash_stream(
-    arena: heap::*Arena,
-    scratch: wasi::IoScratch,
+    &mut arena: heap::*Arena,
+    &mut scratch: wasi::IoScratch,
     fd: Fd,
-    name: heap::&[u8],
+    &name: heap::*[u8],
 ) {
     local mark = arena.mark();
 
-    local chunk = ptr::slice_from_parts_mut(
+    local chunk = ptr::slice_from_parts(
         arena.allocate(Layout::array::<T = u8>(CHUNK)),
         CHUNK,
     );
@@ -56,15 +56,15 @@ func hash_stream(
         sha256::hasher_at(arena.allocate(Layout::of::<T = sha256::Sha256>()));
     hasher.reset();
     loop {
-        local read = fd.read(scratch, chunk).or_exit();
+        local read = fd.read(&mut scratch, &mut chunk).or_exit();
         if (read.len() == 0) { break };
-        hasher.update(read);
+        hasher.update(&read);
     }
 
     local digest: heap::*sha256::Digest = intrinsics::transmute(
         arena.allocate(Layout::of::<T = sha256::Digest>()),
     );
-    hasher.finish(digest);
+    hasher.finish(&mut digest);
 
     local line = arena.allocate_slice_uninit::<T = u8>(64 + 2 + name.len() + 1);
     loop (i: u32 = 0) {
@@ -76,61 +76,58 @@ func hash_stream(
     }
     line[64] = ' ';
     line[65] = ' ';
-    copy_into(name, line, 66);
+    copy_into(&name, &mut line, 66);
     line[66 + name.len()] = '\n';
-    Fd::STDOUT
-        .write_all(scratch, ptr::slice_from_parts(line[0].&, line.len()))
-        .or_exit();
+    Fd::STDOUT.write_all(&mut scratch, &line).or_exit();
     arena.release(mark);
 }
 
 func hash_path(
-    arena: heap::*Arena,
-    scratch: wasi::IoScratch,
-    path: heap::&[u8],
+    &mut arena: heap::*Arena,
+    &mut scratch: wasi::IoScratch,
+    &path: heap::*[u8],
 ) {
     local mark = arena.mark();
     local opened = arena.allocate_value::<T = u32>(0);
     local error = wasi::raw::path_open(
         PREOPENED_DIR,
         0,
-        path,
+        &path,
         0,
         FD_READ_RIGHT,
         0,
         0,
-        opened,
+        &mut opened,
     );
     if (error != Errno::SUCCESS) {
-        _ = Fd::STDERR.write_all(scratch, "wx-sha256: cannot open input\n");
+        _ = Fd::STDERR.write_all(&mut scratch, "wx-sha256: cannot open input\n");
         wasi::exit(1);
     }
     local fd = Fd::from_raw_unchecked(opened.*);
-    hash_stream(arena, scratch, fd, path);
+    hash_stream(&mut arena, &mut scratch, fd, &path);
     wasi::raw::fd_close(fd.as_raw()).or_exit();
     arena.release(mark);
 }
 
 func main() {
     local arena = Arena::bootstrap(heap);
-    local scratch = wasi::IoScratch::new_in(arena);
-    local args = wasi::ArgsScratch::new_in(arena);
+    local mut scratch = wasi::IoScratch::new_in(&mut arena);
+    local mut args = wasi::ArgsScratch::new_in(&mut arena);
     local sizes = args.sizes().or_exit();
     local pointers = arena.allocate_slice_uninit::<T = u32>(sizes.count);
     local text = arena.allocate_slice_uninit::<T = u8>(sizes.text_bytes);
-    local views = arena.allocate_slice_uninit::<T = heap::&[u8]>(sizes.count);
-    local arguments = args.read(pointers, text, views).or_exit();
+    local views = arena.allocate_slice_uninit::<T = heap::*[u8]>(sizes.count);
+    local arguments = args.read(&mut pointers, &mut text, &mut views).or_exit();
     if (arguments.len() < 2) {
-        hash_stream(arena, scratch, Fd::STDIN, "-");
+        hash_stream(&mut arena, &mut scratch, Fd::STDIN, "-");
         return;
     }
     loop (i: u32 = 1) {
         if (i == arguments.len()) { break };
-        local path = arguments[i];
-        if (path.len() == 1 && path[0] == '-') {
-            hash_stream(arena, scratch, Fd::STDIN, path);
+        if (arguments[i].len() == 1 && arguments[i][0] == '-') {
+            hash_stream(&mut arena, &mut scratch, Fd::STDIN, &arguments[i]);
         } else {
-            hash_path(arena, scratch, path);
+            hash_path(&mut arena, &mut scratch, &arguments[i]);
         }
         continue i + 1;
     }

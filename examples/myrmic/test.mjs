@@ -284,7 +284,7 @@ func test_cell_ops() -> i32 {
     local child = myrmic::spawn_by_name(
         "worker",
         myrmic::Option::some("w1"),
-        myrmic::Option::<heap::&[u8]>::none(""),
+        myrmic::Option::<heap::*[u8]>::none(""),
         False,
         req,
         out_sri,
@@ -304,7 +304,7 @@ func test_db_gateway_ble() -> i32 {
     local eid = myrmic::db::tb_insert(
         scope,
         "items",
-        myrmic::Option::<heap::&[u8]>::none(""),
+        myrmic::Option::<heap::*[u8]>::none(""),
         "row1",
         req,
         rsp,
@@ -325,7 +325,7 @@ func test_db_gateway_ble() -> i32 {
         return -7
     }
     if (myrmic::db::blob_unlink(scope, "/app.html", req).is_err()) { return -8 };
-    if (myrmic::db::sem_update(scope, "INSERT DATA {}", myrmic::Option::<heap::&[u8]>::none(""), req).is_err()) {
+    if (myrmic::db::sem_update(scope, "INSERT DATA {}", myrmic::Option::<heap::*[u8]>::none(""), req).is_err()) {
         return -9
     }
     if (myrmic::db::publish_f64(scope, "temp", "c", 23.5, req).is_err()) {
@@ -334,7 +334,7 @@ func test_db_gateway_ble() -> i32 {
     if (myrmic::gateway::mount_with_assets(
         "/app",
         myrmic::Option::some("/api"),
-        myrmic::Option::<heap::&[u8]>::none(""),
+        myrmic::Option::<heap::*[u8]>::none(""),
         myrmic::Option::some("/index.html"),
         myrmic::gateway::Fallback::Spa,
         req,
@@ -408,7 +408,7 @@ use package("myrmic")::<M = heap> as myrmic;
 memory heap: u32;
 
 func touch_all(
-    r: heap::&[u8],
+    r: heap::*[u8],
     w: heap::*[u8],
     sri: heap::*[u8; 16],
     ts: heap::*u64,

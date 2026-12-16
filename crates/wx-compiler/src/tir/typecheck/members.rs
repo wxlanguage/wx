@@ -19,9 +19,9 @@ use string_interner::symbol::SymbolU32;
 
 use super::calls::{Callee, Dispatch};
 use super::{Arguments, BodyBuilder};
-use crate::ast::{self, Ownership};
+use crate::ast;
 use crate::diagnostics::{DiagnosticCode, SourceSpan, TextSpan};
-use crate::tir::body::{ExprIdx, ExprKind, Place, PlaceKind};
+use crate::tir::body::{ExprIdx, ExprKind};
 use crate::tir::clauses::TraitRef;
 use crate::tir::decls::{AliasIdx, ConstIdx, DeclKind, Declared, MemberKind};
 use crate::tir::impls::ImplTarget;
@@ -424,11 +424,8 @@ impl BodyBuilder<'_, '_> {
 			{
 				let expected = self.context().normalized(expected);
 				let instantiated = self.instantiate(declared, &type_args);
-				let _ = self.infer.unify_from_value(
-					&self.sema.types,
-					expected,
-					instantiated,
-				);
+				let _ =
+					self.infer.unify(&self.sema.types, expected, instantiated);
 			}
 			if expected == Some(TypeIndex::ERROR) {
 				for arg in &mut type_args {
@@ -534,7 +531,7 @@ impl BodyBuilder<'_, '_> {
 	/// pointer is not dereferenced: a method of the pointee is found only when
 	/// it takes `self` by pointer, as `self: Mem::*Self` does, and the pointer
 	/// itself is then `self`. The one conversion is an exclusive pointer
-	/// given to a method that takes a shared one, `self: Mem::&Self`, which
+	/// given to a method that takes a shared one, `self: Mem::*Self`, which
 	/// is `receiver.*.&`.
 	pub(super) fn build_method_call(
 		&mut self,
@@ -588,19 +585,10 @@ impl BodyBuilder<'_, '_> {
 				return self.body.push(ExprKind::Error, TypeIndex::ERROR, span);
 			}
 		};
-		let mut receiver = receiver;
 		match self.sema.receiver_fit(receiver_ty, callee.function) {
 			ReceiverFit::Direct | ReceiverFit::ValueForPointer => {}
-			ReceiverFit::Shared { to, memory } => {
-				receiver = self.shared_receiver(receiver, to, memory);
-			}
 			ReceiverFit::ByValueThroughPointer => {
 				self.report_by_value_through_pointer(receiver_ty, method);
-				self.build_unchecked_arguments(arguments);
-				return self.body.push(ExprKind::Error, TypeIndex::ERROR, span);
-			}
-			ReceiverFit::SharedForExclusive => {
-				self.report_shared_receiver(receiver, method);
 				self.build_unchecked_arguments(arguments);
 				return self.body.push(ExprKind::Error, TypeIndex::ERROR, span);
 			}
@@ -1165,60 +1153,6 @@ impl BodyBuilder<'_, '_> {
 				))
 				.with_note(format!(
 					"call it through its type: `{receiver}::{name}(..)`"
-				)),
-		);
-	}
-
-	/// The exclusive pointer `receiver` to `to` in `memory`, as a shared one:
-	/// `receiver.*.&`.
-	pub(super) fn shared_receiver(
-		&mut self,
-		receiver: ExprIdx,
-		to: TypeIndex,
-		memory: TypeIndex,
-	) -> ExprIdx {
-		let span = self.body.span(receiver);
-		let place = self.body.push_place(Place {
-			kind: PlaceKind::Deref {
-				pointer: receiver,
-				ownership: Ownership::Exclusive,
-			},
-			ty: to,
-			memory,
-			span,
-		});
-		let ty = self.sema.types.intern(Type::Pointer {
-			to,
-			memory,
-			ownership: Ownership::Shared,
-		});
-		self.body.push(ExprKind::AddressOf(place), ty, span)
-	}
-
-	/// A method that takes `self` by exclusive pointer, called on a shared
-	/// one.
-	fn report_shared_receiver(
-		&mut self,
-		receiver: ExprIdx,
-		method: &ast::PathSegment,
-	) {
-		let at = self.context().source_span(receiver);
-		let name = self.builder.strings.resolve(method.ident.inner).unwrap();
-		let found = self
-			.sema
-			.type_formatter_in(self.builder.strings, self.assumption_env)
-			.display_type(self.body.ty(receiver));
-		self.sema.diagnostics.push(
-			Diagnostic::error()
-				.with_code(DiagnosticCode::TypeMistmatch.code())
-				.with_message(format!(
-					"`{name}` takes `self` by exclusive pointer, but the \
-					 receiver is `{found}`"
-				))
-				.with_label(at.primary_label().with_message("a shared pointer"))
-				.with_label(Label::secondary(
-					self.scope.file_id,
-					method.ident.span,
 				)),
 		);
 	}

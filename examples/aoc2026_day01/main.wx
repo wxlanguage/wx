@@ -22,10 +22,10 @@ func hash_u64(mut x: u64) -> u32 {
 }
 
 // Iterator over unsigned decimal integers in an ASCII byte slice.
-struct Numbers(data: host::input::&[u8], pos: u32);
+struct Numbers(data: host::input::*[u8], mut pos: u32);
 
 impl Numbers {
-    func new(data: host::input::&[u8]) -> Self {
+    func new(data: host::input::*[u8]) -> Self {
         Self{ data, pos = 0 }
     }
 }
@@ -33,24 +33,27 @@ impl Numbers {
 impl Numbers: Iterator {
     type Item = u64;
 
-    func next(self: Self) -> (Self, Option<u64>) {
-        local data = self.data;
-        local mut pos = self.pos;
+    func next(&mut self: Self) -> Option<u64> {
+        local len = self.data.len();
 
         loop {
-            if (pos == data.len() || data[pos].is_ascii_digit()) { break };
-            pos += 1;
+            if (self.pos == len || self.data[self.pos].is_ascii_digit()) {
+                break;
+            }
+            self.pos += 1;
         }
-        if (pos == data.len()) { return (Self{ data, pos }, None()) };
+        if (self.pos == len) { return None() };
 
         local mut value: u64 = 0;
         loop {
-            if (pos == data.len() || !data[pos].is_ascii_digit()) { break };
-            local digit = (data[pos] - '0').extend_u64();
+            if (self.pos == len || !self.data[self.pos].is_ascii_digit()) {
+                break;
+            }
+            local digit = (self.data[self.pos] - '0').extend_u64();
             value = value * 10 + digit;
-            pos += 1;
+            self.pos += 1;
         }
-        (Self{ data, pos }, Some(value))
+        Some(value)
     }
 }
 
@@ -58,26 +61,27 @@ impl Numbers: Iterator {
 // `count >= 1`.
 struct Entry(id: u64, mut count: u32);
 
+impl Entry: Copy;
+
 impl Entry {
     const EMPTY: Self = Self{ id = 0, count = 0 };
 }
 
 // Open-addressing frequency table backed by a bump allocator.
-struct FreqTable(
-    mut slots: scratch::*[Entry],
-    mut len: u32,
-    alloc: scratch::*Bump,
-);
+struct FreqTable(mut slots: scratch::*[Entry], mut len: u32);
 
 impl FreqTable {
     const INITIAL_CAP: u32 = 16;
 
-    func new_in(alloc: scratch::*Bump) -> scratch::*Self {
-        local slots = Self::alloc_slots(alloc, Self::INITIAL_CAP);
-        alloc.allocate_value(Self{ slots, len = 0, alloc })
+    func new_in(&mut alloc: scratch::*Bump) -> scratch::*Self {
+        local slots = Self::alloc_slots(&mut alloc, Self::INITIAL_CAP);
+        alloc.allocate_value(Self{ slots, len = 0 })
     }
 
-    func alloc_slots(alloc: scratch::*Bump, cap: u32) -> scratch::*[Entry] {
+    func alloc_slots(
+        &mut alloc: scratch::*Bump,
+        cap: u32,
+    ) -> scratch::*[Entry] {
         local slots = alloc.allocate_slice_uninit::<T = Entry>(cap);
         loop (i: u32 = 0) {
             if (i == cap) { break slots };
@@ -89,7 +93,11 @@ impl FreqTable {
     // Inserts `id` with frequency `delta`, returning `True` if a new slot was
     // claimed. `slots.len()` must be a power of two with at least one empty
     // slot.
-    func insert_into(slots: scratch::*[Entry], id: u64, delta: u32) -> Bool {
+    func insert_into(
+        &mut slots: scratch::*[Entry],
+        id: u64,
+        delta: u32,
+    ) -> Bool {
         local mask = slots.len() - 1;
         loop (at = hash_u64(id) & mask) {
             if (slots[at].count == 0) {
@@ -104,34 +112,33 @@ impl FreqTable {
         }
     }
 
-    func grow(self: scratch::*Self) {
-        local old_slots = self.slots;
-        local new_slots = Self::alloc_slots(self.alloc, old_slots.len() * 2);
+    func grow(&mut self: scratch::*Self, &mut alloc: scratch::*Bump) {
+        local new_slots = Self::alloc_slots(&mut alloc, self.slots.len() * 2);
         loop (i: u32 = 0) {
-            if (i == old_slots.len()) { break };
-            local entry = old_slots[i];
+            if (i == self.slots.len()) { break };
+            local entry = self.slots[i];
             if (entry.count > 0) {
-                _ = Self::insert_into(new_slots, entry.id, entry.count);
+                _ = Self::insert_into(&mut new_slots, entry.id, entry.count);
             }
             continue i + 1;
         }
         self.slots = new_slots;
     }
 
-    func increment(self: scratch::*Self, id: u64) {
-        if ((self.len + 1) * 2 > self.slots.len()) { self.grow() };
-        if (Self::insert_into(self.slots, id, 1)) {
+    func increment(
+        &mut self: scratch::*Self,
+        &mut alloc: scratch::*Bump,
+        id: u64,
+    ) {
+        if ((self.len + 1) * 2 > self.slots.len()) { self.grow(&mut alloc) };
+        if (Self::insert_into(&mut self.slots, id, 1)) {
             self.len += 1;
         }
-    }
-
-    func entries(self: scratch::*Self) -> scratch::&[Entry] {
-        self.slots
     }
 }
 
 // Product of the three IDs with the highest counts.
-func most_common_product(entries: scratch::&[Entry]) -> u64 {
+func most_common_product(&entries: scratch::*[Entry]) -> u64 {
     local mut first = Entry::EMPTY;
     local mut second = Entry::EMPTY;
     local mut third = Entry::EMPTY;
@@ -158,7 +165,7 @@ func most_common_product(entries: scratch::&[Entry]) -> u64 {
 const MAX_COUNT: u32 = 0xFFFF_FFFF;
 
 // Product of the three IDs with the lowest non-zero counts.
-func least_common_product(entries: scratch::&[Entry]) -> u64 {
+func least_common_product(&entries: scratch::*[Entry]) -> u64 {
     local mut first = Entry{ id = 0, count = MAX_COUNT };
     local mut second = Entry{ id = 0, count = MAX_COUNT };
     local mut third = Entry{ id = 0, count = MAX_COUNT };
@@ -183,21 +190,20 @@ func least_common_product(entries: scratch::&[Entry]) -> u64 {
     first.id * second.id * third.id
 }
 
-pub func solve(data: host::input::&[u8]) -> (u64, u64) {
+pub func solve(data: host::input::*[u8]) -> (u64, u64) {
     local arena = Bump::bootstrap(scratch);
     local saved = arena.mark();
-    local table = FreqTable::new_in(arena);
+    local table = FreqTable::new_in(&mut arena);
 
-    loop (it = Numbers::new(data)) {
-        local (it, next) = it.next();
+    loop (mut iter = Numbers::new(data)) {
+        local next = iter.next();
         if (next.is_none()) { break };
-        table.increment(next.unwrap());
-        continue it;
+        table.increment(&mut arena, next.unwrap());
+        continue iter;
     }
 
-    local entries = table.entries();
     local answer =
-        (most_common_product(entries), least_common_product(entries));
+        (most_common_product(&table.slots), least_common_product(&table.slots));
     arena.release(saved);
     answer
 }

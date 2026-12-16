@@ -12,9 +12,9 @@ use codespan_reporting::diagnostic::{Diagnostic, Severity};
 use wx_compiler::diagnostics::SourceSpan;
 use wx_compiler::symbols::StringInterner;
 use wx_compiler::tir::{
-	Body, BodyOwner, ConstIdx, Declared as _, ExprIdx, ExprKind, FieldIdx,
-	FunctionIdx, GlobalIdx, PlaceIdx, PlaceKind, Semantics, Type, TypeIndex,
-	Visibility,
+	Body, BodyOwner, BorrowMode, ConstIdx, Declared as _, ExprIdx, ExprKind,
+	FieldIdx, FunctionIdx, GlobalIdx, PlaceIdx, PlaceKind, Semantics, Type,
+	TypeIndex, Visibility,
 };
 use wx_compiler::vfs::{FileId, PackageId};
 
@@ -124,7 +124,15 @@ impl<'a> Written<'a> {
 				ExprKind::Store { place, .. }
 				| ExprKind::PrimitiveCompoundStore { place, .. }
 				| ExprKind::ConcreteCompoundStore { place, .. }
-				| ExprKind::AbstractCompoundStore { place, .. } => {
+				| ExprKind::AbstractCompoundStore { place, .. }
+				| ExprKind::Borrow {
+					mode: BorrowMode::Exclusive,
+					place,
+				}
+				| ExprKind::AddressOf {
+					mode: BorrowMode::Exclusive,
+					place,
+				} => {
 					self.place_target(body, place);
 				}
 				_ => {}
@@ -160,7 +168,10 @@ impl<'a> Written<'a> {
 					place = object;
 				}
 				PlaceKind::Element { object, .. } => place = object,
-				PlaceKind::Deref { .. } => return,
+				PlaceKind::Deref { .. }
+				| PlaceKind::Local(_)
+				| PlaceKind::Temp(_)
+				| PlaceKind::Static(_) => return,
 			}
 		}
 	}

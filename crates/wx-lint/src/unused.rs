@@ -12,8 +12,8 @@ use codespan_reporting::diagnostic::Diagnostic;
 use wx_compiler::diagnostics::SourceSpan;
 use wx_compiler::symbols::{Keyword, StringInterner};
 use wx_compiler::tir::{
-	Body, BodyOwner, ConstIdx, Declared as _, ExprKind, FunctionIdx, GlobalIdx,
-	Reference, Semantics,
+	BindingMode, Body, BodyOwner, BorrowMode, ConstIdx, Declared as _,
+	ExprKind, FunctionIdx, GlobalIdx, PlaceKind, Reference, Semantics,
 };
 use wx_compiler::vfs::{FileId, PackageId};
 
@@ -32,7 +32,21 @@ pub(crate) fn report_unused(
 	for (owner, columns) in uses.owners() {
 		let body = sema.owner_body(owner).expect("a selected owner has a body");
 		let file = sema.decls.file_id(owner.loc(&sema.decls));
-		for (local, used) in body.locals().iter().zip(local_uses(body)) {
+		let mut uses_of_locals = local_uses(body);
+		// A `&mut` parameter's last value goes back to the caller, which
+		// reads it when the function returns.
+		if let BodyOwner::Function(function) = owner {
+			let signature = &sema.functions[usize::from(function)];
+			for (at, param) in body.params().iter().enumerate() {
+				if let Some(param) = param
+					&& signature.param_mode(at)
+						== BindingMode::Borrowed(BorrowMode::Exclusive)
+				{
+					uses_of_locals[usize::from(*param)].named += 1;
+				}
+			}
+		}
+		for (local, used) in body.locals().iter().zip(uses_of_locals) {
 			let name = strings.resolve(local.name.inner).expect("interned");
 			if let Some(severity) = config.severity(Lint::UnusedVariable)
 				&& !used.is_read()
@@ -99,6 +113,9 @@ struct LocalUse {
 	/// field chain starts at it. A write through a pointer it holds changes
 	/// memory, not the local, and only names it.
 	assigned: u32,
+	/// Whether an exclusive borrow (`&mut`) targets this local or one of its
+	/// fields directly on the stack.
+	borrowed_mut: bool,
 }
 
 /// How `body` uses each of its locals, index-aligned with `Body::locals`.
@@ -108,6 +125,27 @@ fn local_uses(body: &Body) -> Vec<LocalUse> {
 		let target = match kind {
 			ExprKind::Local(local) => {
 				locals[usize::from(local)].named += 1;
+				continue;
+			}
+			ExprKind::Borrow { mode, place } => {
+				let mut cur = place;
+				let root_local = loop {
+					match body.place(cur).kind {
+						PlaceKind::Local(local) => break Some(local),
+						PlaceKind::Field { object, .. } => cur = object,
+						PlaceKind::Temp(_)
+						| PlaceKind::Static(_)
+						| PlaceKind::Deref { .. }
+						| PlaceKind::Element { .. } => break None,
+					}
+				};
+				if let Some(local) = root_local {
+					let entry = &mut locals[usize::from(local)];
+					entry.named += 1;
+					if mode == BorrowMode::Exclusive {
+						entry.borrowed_mut = true;
+					}
+				}
 				continue;
 			}
 			ExprKind::Assign { target, .. }
@@ -134,9 +172,10 @@ impl LocalUse {
 		self.named > self.assigned
 	}
 
-	/// Whether an assignment changes it, which is what it needs `mut` for.
+	/// Whether an assignment or `&mut` borrow changes it, which is what it
+	/// needs `mut` for.
 	fn is_assigned(self) -> bool {
-		self.assigned > 0
+		self.assigned > 0 || self.borrowed_mut
 	}
 }
 

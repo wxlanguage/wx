@@ -83,8 +83,8 @@ use super::types::{
 	ImplKind, ParamKind, Type, TypeIndex, learn_slot,
 };
 use crate::ast::{
-	self, AST, ArgumentList, BinaryOp, Keyword, Ownership, Spanned,
-	StringInterner, UnaryOp,
+	self, AST, ArgumentList, BinaryOp, Keyword, Spanned, StringInterner,
+	UnaryOp,
 };
 use crate::diagnostics::{DiagnosticCode, SourceSpan, TextSpan};
 use crate::vfs::FileId;
@@ -323,15 +323,11 @@ impl<'a> BodyContext<'a> {
 	}
 
 	/// What a string or array literal can become, read off `target`: a
-	/// shared pointer to an array, a slice or core's `String`, or an array in
+	/// pointer to an array, a slice or core's `String`, or an array in
 	/// no memory (a constant's type).
 	fn static_target(&self, target: TypeIndex) -> Option<StaticTarget> {
 		let (to, memory) = match *self.sema.types.resolve(target) {
-			Type::Pointer {
-				to,
-				memory,
-				ownership: Ownership::Shared,
-			} => (to, Some(memory)),
+			Type::Pointer { to, memory } => (to, Some(memory)),
 			_ => (target, None),
 		};
 		match *self.sema.types.resolve(to) {
@@ -754,55 +750,12 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		{
 			let expected_norm = self.try_normalize(expected);
 			let actual_norm = self.try_normalize(actual);
-			if self.infer.unify_from_value(
-				&self.sema.types,
-				expected_norm,
-				actual_norm,
-			) {
-				let expected =
-					self.infer.resolve(&mut self.sema.types, expected_norm);
-				let actual =
-					self.infer.resolve(&mut self.sema.types, actual_norm);
-				if let (
-					Type::Pointer {
-						to: expected_to,
-						memory: expected_memory,
-						ownership: Ownership::Shared,
-					},
-					Type::Pointer {
-						to,
-						memory,
-						ownership: Ownership::Exclusive,
-					},
-				) = (
-					*self.sema.types.resolve(expected),
-					*self.sema.types.resolve(actual),
-				) && expected_to == to
-					&& expected_memory == memory
-				{
-					return self.shared_receiver(expr, to, memory);
-				}
+			if self
+				.infer
+				.unify(&self.sema.types, expected_norm, actual_norm)
+			{
 				return expr;
 			}
-		}
-		if let (
-			Type::Pointer {
-				to: expected_to,
-				memory: expected_memory,
-				ownership: Ownership::Shared,
-			},
-			Type::Pointer {
-				to,
-				memory,
-				ownership: Ownership::Exclusive,
-			},
-		) = (
-			*self.sema.types.resolve(expected),
-			*self.sema.types.resolve(actual),
-		) && expected_to == to
-			&& expected_memory == memory
-		{
-			return self.shared_receiver(expr, to, memory);
 		}
 		if let Type::Singleton { value } = *self.sema.types.resolve(actual)
 			&& !matches!(
@@ -1074,8 +1027,12 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			ast::Expression::Deref { .. }
 			| ast::Expression::ObjectAccess { .. }
 			| ast::Expression::Index { .. } => self.build_read(expr),
-			ast::Expression::AddressOf { value } => {
-				self.build_address_of(value, span)
+			ast::Expression::AddressOf { value, mode } => {
+				self.build_address_of(value, mode.into(), span)
+			}
+			ast::Expression::Borrow { mode, operand } => {
+				let inner = self.build(operand, expected);
+				self.wrap_borrow(mode.into(), inner, span)
 			}
 			ast::Expression::Placeholder => {
 				self.sema.diagnostics.push(
@@ -1280,7 +1237,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 
 	/// `static::<M> value`: resolves `M` (requiring `M: Memory`), checks
 	/// `value` in `ScopeKind::Static` (using `expected`'s pointee type when
-	/// known), requires `value: Sized`, and yields `M::&T`.
+	/// known), requires `value: Sized`, and yields `M::*T`.
 	fn build_static(
 		&mut self,
 		container: ast::TypeId,
@@ -1318,11 +1275,11 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			let exp = self.infer.resolve(&mut self.sema.types, exp);
 			let exp = self.context().normalized(exp);
 			match *self.sema.types.resolve(exp) {
-				Type::Pointer {
-					to,
-					ownership: Ownership::Shared,
-					..
-				} if !self.sema.types.has_infer_var(to) => Some(to),
+				Type::Pointer { to, .. }
+					if !self.sema.types.has_infer_var(to) =>
+				{
+					Some(to)
+				}
 				_ => None,
 			}
 		});
@@ -1353,7 +1310,6 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			let target = self.sema.types.intern(Type::Pointer {
 				to: target_to,
 				memory,
-				ownership: Ownership::Shared,
 			});
 			self.settle(value, target);
 			return value;
@@ -1388,7 +1344,6 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			self.sema.types.intern(Type::Pointer {
 				to: value_ty,
 				memory,
-				ownership: Ownership::Shared,
 			})
 		};
 		let expr = self.body.push(ExprKind::Static { value }, ty, span);
@@ -2323,11 +2278,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			let expected = self.context().normalized(expected);
 			let constructed =
 				self.sema.types.intern_struct(struct_index, &type_args);
-			let _ = self.infer.unify_from_value(
-				&self.sema.types,
-				expected,
-				constructed,
-			);
+			let _ = self.infer.unify(&self.sema.types, expected, constructed);
 			for arg in &mut type_args {
 				*arg = self.infer.resolve(&mut self.sema.types, *arg);
 			}
@@ -3255,12 +3206,38 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		receiver: ExprIdx,
 		operand: Option<ExprIdx>,
 	) -> ExprKind {
-		let args = operand.unwrap_or_else(|| {
-			let span = self.body.span(receiver);
-			self.pack([], ElementOrder::InOrder, TypeIndex::UNIT, span)
-		});
 		let span = self.body.span(receiver);
-		match self.select_operator_method(selected, ty, span) {
+		let selected_method = self.select_operator_method(selected, ty, span);
+		let callee = match selected_method {
+			SelectedMethod::Concrete { function, .. } => function,
+			SelectedMethod::Abstract { method, .. } => method,
+		};
+		let receiver = if let Some(mode) = self.sema.functions
+			[usize::from(callee)]
+		.param_mode(0)
+		.borrow_mode()
+			&& !matches!(self.body.kind(receiver), ExprKind::Borrow { .. })
+		{
+			let recv_span = self.body.span(receiver);
+			self.wrap_borrow(mode, receiver, recv_span)
+		} else {
+			receiver
+		};
+		let args = match operand {
+			Some(rhs) => {
+				if let Some(mode) = self.sema.functions[usize::from(callee)]
+					.param_mode(1)
+					.borrow_mode()
+				{
+					let rhs_span = self.body.span(rhs);
+					self.wrap_borrow(mode, rhs, rhs_span)
+				} else {
+					rhs
+				}
+			}
+			None => self.pack([], ElementOrder::InOrder, TypeIndex::UNIT, span),
+		};
+		match selected_method {
 			SelectedMethod::Concrete {
 				function,
 				type_args,
@@ -3331,7 +3308,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		if self.body.ty(expr) == TypeIndex::NEVER {
 			return;
 		}
-		// A target with an error anywhere in it (`heap::&[u8; NOPE]`), or a
+		// A target with an error anywhere in it (`heap::*[u8; NOPE]`), or a
 		// projection that failed to normalize (e.g. a poisoned `heap::Size`),
 		// was reported where it was written.
 		let span = self.body.span(expr);
@@ -3549,6 +3526,21 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 				let (kind, ty) = self.select_binary(op, lhs, rhs, target);
 				self.body.set_kind(expr, kind);
 				self.body.set_ty(expr, ty);
+			}
+			ExprKind::Borrow { place, .. } => {
+				if let super::body::PlaceKind::Temp(inner)
+				| super::body::PlaceKind::Static(inner) =
+					self.body.place(place).kind
+				{
+					self.coerce(inner, target);
+					let coerced = self.body.ty(inner);
+					self.body.set_place_ty(place, coerced);
+					self.body.set_ty(expr, coerced);
+				} else {
+					unreachable!(
+						"only temporary borrows can wrap untyped expressions"
+					);
+				}
 			}
 			_ => unreachable!(
 				"only literals and operators over them are untyped"
@@ -3865,11 +3857,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			let of = parts.of;
 			let mut ty = self.sema.types.intern(Type::Array { of, length });
 			if let Some(memory) = parts.memory {
-				ty = self.sema.types.intern(Type::Pointer {
-					to: ty,
-					memory,
-					ownership: Ownership::Shared,
-				});
+				ty = self.sema.types.intern(Type::Pointer { to: ty, memory });
 			}
 			return self.body.set_ty(expr, ty);
 		}
@@ -3962,11 +3950,11 @@ enum StaticShape {
 
 /// What a string literal can become, for the notes that reject one.
 pub(super) const STRING_TARGETS_NOTE: &str = "a string literal is placed in \
-	a memory as a shared string, byte slice or byte array: `heap::&String`, \
-	`heap::&[u8]` or `heap::&[u8; N]`";
+	a memory as a shared string, byte slice or byte array: `heap::*String`, \
+	`heap::*[u8]` or `heap::*[u8; N]`";
 
 pub(super) const ARRAY_TARGETS_NOTE: &str = "an array literal is placed in a \
-	memory as a shared array or slice: `heap::&[T; N]` or `heap::&[T]`";
+	memory as a shared array or slice: `heap::*[T; N]` or `heap::*[T]`";
 
 /// The method an operator dispatches to, with its type arguments.
 #[derive(Clone, Copy)]
@@ -4425,8 +4413,19 @@ mod tests {
 				ExprKind::Load(place) => {
 					format!("(load {})", self.render_place(body, place))
 				}
-				ExprKind::AddressOf(place) => {
-					format!("(.& {})", self.render_place(body, place))
+				ExprKind::AddressOf { place, mode } => {
+					format!(
+						"(.{} {})",
+						mode.as_str(),
+						self.render_place(body, place)
+					)
+				}
+				ExprKind::Borrow { mode, place } => {
+					format!(
+						"({} {})",
+						mode.as_str(),
+						self.render_place(body, place)
+					)
 				}
 				ExprKind::Block {
 					statements, result, ..
@@ -4637,6 +4636,14 @@ mod tests {
 
 		fn render_place(&self, body: &Body, place: PlaceIdx) -> String {
 			match body.place(place).kind {
+				PlaceKind::Local(local) => self
+					.strings
+					.resolve(body.local(local).name.inner)
+					.unwrap()
+					.to_string(),
+				PlaceKind::Temp(expr) | PlaceKind::Static(expr) => {
+					self.render(body, expr)
+				}
 				PlaceKind::Deref { pointer, .. } => {
 					format!("(* {})", self.render(body, pointer))
 				}
@@ -4888,10 +4895,10 @@ mod tests {
 			notes,
 			[
 				"`[int; 2]` is an array, which Wasm cannot hold on the \
-				 stack; hold a pointer to it instead: `M::&[i32; 2]`",
+				 stack; hold a pointer to it instead: `M::*[i32; 2]`",
 				"`[(float, char); 1]` is an array, which Wasm cannot \
 				 hold on the stack; hold a pointer to it instead: \
-				 `M::&[(f64, Char); 1]`",
+				 `M::*[(f64, Char); 1]`",
 			]
 		);
 	}
@@ -4941,6 +4948,7 @@ mod tests {
 		let case = TestCase::new(indoc! {"
 				memory heap: u32;
 				struct S();
+				impl S: Copy;
 				impl S {
 				    type X = u32;
 				    func next(x: Self::X) -> Self::X { x + 1 }
@@ -4948,12 +4956,12 @@ mod tests {
 				struct W<T>(value: T);
 				impl<T: StackValue> W<T> {
 				    type Inner = T;
-				    type Ptr = heap::&T;
+				    type Ptr = heap::*T;
 				}
 				func concrete(x: S::X) -> u32 { x }
 				func generic<T: StackValue>(x: W<T>::Inner) -> T { x }
 				func applied(x: W<u8>::Inner) -> u8 { local y: W<u8>::Inner = x; y }
-				func pointer(p: W<i32>::Ptr) -> heap::&i32 { p }
+				func pointer(p: W<i32>::Ptr) -> heap::*i32 { p }
 			"});
 		case.diagnostics().assert_none();
 	}
@@ -4971,6 +4979,7 @@ mod tests {
 				    const ZERO: u32 = 0;
 				}
 				struct S();
+				impl S: Copy;
 				impl S {
 				    type P = P;
 				    func make() -> P { Self::P::new(Self::P::ZERO) }
@@ -4991,6 +5000,7 @@ mod tests {
 				enum E(value: u8) { A = 1, B = 2 }
 				type F = E;
 				struct S();
+				impl S: Copy;
 				impl S { type G = E; }
 				impl E {
 				    func first() -> E { Self::A }
@@ -5952,13 +5962,17 @@ mod tests {
 					local mut x: u8 = 1;
 					x = 2;
 				}
-				func errors() {
+				func immutable() {
 					local x: u8 = 1;
 					x = 2;
+				}
+				func errors() {
 					errors() = ();
 					_ = 1;
 				}
 			"});
+		// Whether a local may be written depends on whether it holds a
+		// borrow, which the ownership pass decides, after the body checks.
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::CannotMutateImmutable,
 			DiagnosticCode::InvalidAssignmentTarget,
@@ -6058,9 +6072,10 @@ mod tests {
 	fn an_operator_call_carries_its_type_arguments() {
 		let case = TestCase::new(indoc! {"
 				struct W<T>(x: T);
+				impl<T: Copy> W<T>: Copy;
 				impl<T: StackValue> W<T>: Add { func add(self: Self, rhs: Self) -> Self { rhs } }
 				func concrete(w: W<u8>) -> W<u8> { w + w }
-				func generic<T: Add>(t: T) -> T { t + t }
+				func generic<T: Add + Copy>(t: T) -> T { t + t }
 				func assigned(w: W<u8>) { local mut v = w; v += w; }
 			"});
 		case.diagnostics().assert_none();
@@ -6079,10 +6094,11 @@ mod tests {
 	fn compound_assignment_dispatches_like_its_operator() {
 		let case = TestCase::new(indoc! {"
 				struct V(x: u32);
+				impl V: Copy;
 				impl V: Add { func add(self: Self, rhs: Self) -> Self { rhs } }
 				func scalar() { local mut a: u32 = 1; a += 2; a <<= 1; }
 				func overloaded(v: V) { local mut w = v; w += v; }
-				func generic<T: Add>(t: T) { local mut u = t; u += t; }
+				func generic<T: Add + Copy>(t: T) { local mut u = t; u += t; }
 				func missing(c: Bool) { local mut d = c; d -= c; }
 			"});
 		case.diagnostics()
@@ -6137,7 +6153,7 @@ mod tests {
 				struct Z(y: Y);
 				func root(y: Y) { y.s.x = 5; }
 				func nearest(mut z: Z) { z.y.s.x = 5; }
-				func pointer(p: heap::&Y) { p.s.x = 5; }
+				func pointer(p: heap::*Y) { p.s.x = 5; }
 			"};
 		let case = TestCase::new(source);
 		let errors: Vec<_> = case
@@ -6159,7 +6175,10 @@ mod tests {
 					"cannot assign to immutable field `y` of struct `Z`",
 					at("z.y.s.x", 2)
 				),
-				("cannot write through a shared pointer", at("p.s.x", 0)),
+				(
+					"cannot assign to immutable field `s` of struct `Y`",
+					at("p.s.x", 2)
+				),
 			]
 		);
 	}
@@ -6231,16 +6250,16 @@ mod tests {
 		let case = TestCase::new(indoc! {"
 				memory heap: u32;
 				struct Node(mut value: u32, next: heap::*Node);
-				func read(p: heap::&Node) -> u32 { p.*.value }
-				func write(p: heap::*Node) { p.* = Node(1, p); p.*.value += 2; }
-				func value_address(p: heap::*Node) -> heap::&u32 { p.*.value.& }
+				func read(p: heap::*Node) -> u32 { p.*.value }
+				func write(p: heap::*Node, q: heap::*Node) { p.* = Node(1, q); p.*.value += 2; }
+				func value_address(p: heap::*Node) -> heap::*u32 { p.*.value.& }
 				func next(p: heap::*Node) -> u32 { p.*.next.*.value }
 			"});
 		case.diagnostics().assert_none();
 		assert_eq!(case.shape("read"), "(block => (load (. (* p#0) value)))");
 		assert_eq!(
 			case.shape("write"),
-			"(block (store (* p#0) (Node 1 p#0)) (store += (. (* p#0) value) 2))"
+			"(block (store (* p#0) (Node 1 q#1)) (store += (. (* p#0) value) 2))"
 		);
 		assert_eq!(
 			case.shape("value_address"),
@@ -6253,15 +6272,13 @@ mod tests {
 	}
 
 	#[test]
-	fn a_place_is_written_only_through_an_exclusive_pointer() {
+	fn deref_and_address_of_require_a_pointer_and_place() {
 		let case = TestCase::new(indoc! {"
 				memory heap: u32;
-				func shared(p: heap::&u32) { p.* = 1; }
 				func not_a_pointer(x: u32) -> u32 { x.* }
-				func local_address(x: u32) -> heap::&u32 { x.& }
+				func local_address(x: u32) -> heap::*u32 { x.& }
 			"});
 		case.diagnostics().assert_codes(&[
-			DiagnosticCode::CannotMutateImmutable,
 			DiagnosticCode::CannotDerefNonPointer,
 			DiagnosticCode::InvalidAssignmentTarget,
 		]);
@@ -6647,26 +6664,26 @@ mod tests {
 	fn a_string_literal_takes_a_byte_slice_or_array_from_its_context() {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
-				func slice() -> heap::&[u8] { "hello" }
-				func array() -> heap::&[u8; 5] { "hello" }
-				func escaped() -> heap::&[u8; 2] { "a\n" }
-				func annotated() { local s: heap::&[u8; 3] = "abc"; }
-				func branches(c: Bool) -> heap::&[u8] { if (c) { "yes" } else { "no" } }
-				func tuple() -> (heap::&[u8], u8) { ("a", 1) }
-				func any_memory<Mem: Memory>() -> Mem::&[u8] { "abstract" }
+				func slice() -> heap::*[u8] { "hello" }
+				func array() -> heap::*[u8; 5] { "hello" }
+				func escaped() -> heap::*[u8; 2] { "a\n" }
+				func annotated() { local s: heap::*[u8; 3] = "abc"; }
+				func branches(c: Bool) -> heap::*[u8] { if (c) { "yes" } else { "no" } }
+				func tuple() -> (heap::*[u8], u8) { ("a", 1) }
+				func any_memory<Mem: Memory>() -> Mem::*[u8] { "abstract" }
 			"#});
 		case.diagnostics().assert_none();
 		assert_eq!(case.shape("slice"), r#"(block => "hello")"#);
-		assert_eq!(case.body_type("slice"), "heap::&[u8]");
-		assert_eq!(case.body_type("array"), "heap::&[u8; 5]");
+		assert_eq!(case.body_type("slice"), "heap::*[u8]");
+		assert_eq!(case.body_type("array"), "heap::*[u8; 5]");
 		assert_eq!(case.shape("escaped"), r#"(block => "a\n")"#);
 		assert_eq!(
 			case.locals("annotated"),
-			[("s".into(), "heap::&[u8; 3]".into())]
+			[("s".into(), "heap::*[u8; 3]".into())]
 		);
-		assert_eq!(case.body_type("branches"), "heap::&[u8]");
-		assert_eq!(case.body_type("tuple"), "(heap::&[u8], u8)");
-		assert_eq!(case.body_type("any_memory"), "Mem::&[u8]");
+		assert_eq!(case.body_type("branches"), "heap::*[u8]");
+		assert_eq!(case.body_type("tuple"), "(heap::*[u8], u8)");
+		assert_eq!(case.body_type("any_memory"), "Mem::*[u8]");
 	}
 
 	#[test]
@@ -6675,30 +6692,30 @@ mod tests {
 				memory heap: u32;
 				memory wide: u64;
 				const SIZE: u32 = 3;
-				func slice() -> heap::&[u32] { [1, 2, 3] }
-				func array() -> heap::&[u8; 2] { [1, 2] }
-				func empty() -> heap::&[u8] { [] }
-				func annotated() { local a: heap::&[u8; 1] = [9]; }
-				func nested() -> heap::&[heap::&[u8]] { [[1], [2, 3]] }
-				func repeat() -> heap::&[u16; 4] { [0; 4] }
-				func repeat_constant() -> heap::&[u16; 3] { [7; SIZE] }
-				func repeat_wide() -> wide::&[u8; 5] { [1; 5] }
-				func any_memory<Mem: Memory>() -> Mem::&[u8; 2] { [1; 2] }
+				func slice() -> heap::*[u32] { [1, 2, 3] }
+				func array() -> heap::*[u8; 2] { [1, 2] }
+				func empty() -> heap::*[u8] { [] }
+				func annotated() { local a: heap::*[u8; 1] = [9]; }
+				func nested() -> heap::*[heap::*[u8]] { [[1], [2, 3]] }
+				func repeat() -> heap::*[u16; 4] { [0; 4] }
+				func repeat_constant() -> heap::*[u16; 3] { [7; SIZE] }
+				func repeat_wide() -> wide::*[u8; 5] { [1; 5] }
+				func any_memory<Mem: Memory>() -> Mem::*[u8; 2] { [1; 2] }
 			"#});
 		case.diagnostics().assert_none();
 		assert_eq!(case.shape("slice"), "(block => (array 1 2 3))");
-		assert_eq!(case.body_type("slice"), "heap::&[u32]");
-		assert_eq!(case.body_type("array"), "heap::&[u8; 2]");
-		assert_eq!(case.body_type("empty"), "heap::&[u8]");
+		assert_eq!(case.body_type("slice"), "heap::*[u32]");
+		assert_eq!(case.body_type("array"), "heap::*[u8; 2]");
+		assert_eq!(case.body_type("empty"), "heap::*[u8]");
 		assert_eq!(
 			case.locals("annotated"),
-			[("a".into(), "heap::&[u8; 1]".into())]
+			[("a".into(), "heap::*[u8; 1]".into())]
 		);
-		assert_eq!(case.body_type("nested"), "heap::&[heap::&[u8]]");
+		assert_eq!(case.body_type("nested"), "heap::*[heap::*[u8]]");
 		assert_eq!(case.shape("repeat"), "(block => (repeat 0 4))");
-		assert_eq!(case.body_type("repeat_constant"), "heap::&[u16; 3]");
-		assert_eq!(case.body_type("repeat_wide"), "wide::&[u8; 5]");
-		assert_eq!(case.body_type("any_memory"), "Mem::&[u8; 2]");
+		assert_eq!(case.body_type("repeat_constant"), "heap::*[u16; 3]");
+		assert_eq!(case.body_type("repeat_wide"), "wide::*[u8; 5]");
+		assert_eq!(case.body_type("any_memory"), "Mem::*[u8; 2]");
 		// A repeat's count is a length in its memory, of its `Size`.
 		let body = case.body("repeat_wide");
 		let ExprKind::ArrayRepeat {
@@ -6726,20 +6743,18 @@ mod tests {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
 				const LONG: u64 = 2;
-				func exclusive() -> heap::*[u8] { [1] }
 				func number() -> u32 { [1] }
-				func too_long() -> heap::&[u8; 2] { [1, 2, 3] }
-				func repeat_too_long() -> heap::&[u8; 2] { [0; 3] }
-				func element() -> heap::&[u8] { [True] }
+				func too_long() -> heap::*[u8; 2] { [1, 2, 3] }
+				func repeat_too_long() -> heap::*[u8; 2] { [0; 3] }
+				func element() -> heap::*[u8] { [True] }
 				// A typed count is checked through its type: `u64` is too wide.
-				func count_type() -> heap::&[u8; 2] { [0; LONG] }
-				func computed(n: u32) -> heap::&[u8; 2] { [0; n] }
-				func computed_slice(n: u32) -> heap::&[u8] { [0; n] }
+				func count_type() -> heap::*[u8; 2] { [0; LONG] }
+				func computed(n: u32) -> heap::*[u8; 2] { [0; n] }
+				func computed_slice(n: u32) -> heap::*[u8] { [0; n] }
 				func untyped() { local a = [1]; }
-				func operator() -> heap::&[u8] { [1] + [2] }
+				func operator() -> heap::*[u8] { [1] + [2] }
 			"#});
 		case.diagnostics().assert_codes(&[
-			DiagnosticCode::TypeMistmatch,
 			DiagnosticCode::TypeMistmatch,
 			DiagnosticCode::ArraySizeMismatch,
 			DiagnosticCode::ArraySizeMismatch,
@@ -6761,10 +6776,10 @@ mod tests {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
 				const x: u8 = 5;
-				func param(x: u8) -> heap::&[u8] { [x, 1] }
-				func declared() -> heap::&[u8] { local y: u8 = 1; [y] }
-				func inner() -> heap::&[u8] { [block { local z: u8 = 1; z }] }
-				func outside(x: u8) -> heap::&[u8; 2] { [0; 2] }
+				func param(x: u8) -> heap::*[u8] { [x, 1] }
+				func declared() -> heap::*[u8] { local y: u8 = 1; [y] }
+				func inner() -> heap::*[u8] { [block { local z: u8 = 1; z }] }
+				func outside(x: u8) -> heap::*[u8; 2] { [0; 2] }
 			"#});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::LocalInStaticData,
@@ -6781,11 +6796,11 @@ mod tests {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
 				func one() -> u8 { 1 }
-				func call() -> heap::&[u8] { [one(), 1] }
-				func overflow() -> heap::&[u8] { [200 + 100] }
-				func nested() -> heap::&[heap::&[u8]] { [[one()]] }
-				func generic<T>() -> heap::&[u8] { [one()] }
-				func fine() -> heap::&[u16] { [1, 2 + 3, 4] }
+				func call() -> heap::*[u8] { [one(), 1] }
+				func overflow() -> heap::*[u8] { [200 + 100] }
+				func nested() -> heap::*[heap::*[u8]] { [[one()]] }
+				func generic<T>() -> heap::*[u8] { [one()] }
+				func fine() -> heap::*[u16] { [1, 2 + 3, 4] }
 			"#});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::NotConstEvaluatable,
@@ -6798,7 +6813,7 @@ mod tests {
 	fn a_body_records_its_string_literals_as_static_data() {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
-				func branches(c: Bool) -> heap::&[u8] { if (c) { "yes" } else { "no" } }
+				func branches(c: Bool) -> heap::*[u8] { if (c) { "yes" } else { "no" } }
 				func none() -> u32 { 1 }
 			"#});
 		case.diagnostics().assert_none();
@@ -6826,24 +6841,22 @@ mod tests {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
 				const BYTES: [u8; 2] = "ab";
-				func returned() -> heap::&String { "héllo" }
-				func annotated() { local s: heap::&String = "abc"; }
-				func passed(s: heap::&String) -> heap::&String { s }
-				func argument() -> heap::&String { passed("abc") }
-				func any_memory<Mem: Memory>() -> Mem::&String { "abstract" }
-				func array() -> heap::&String { [0x61] }
-				func exclusive() -> heap::*String { "x" }
-				func constant() -> heap::&String { BYTES }
+				func returned() -> heap::*String { "héllo" }
+				func annotated() { local s: heap::*String = "abc"; }
+				func passed(s: heap::*String) -> heap::*String { s }
+				func argument() -> heap::*String { passed("abc") }
+				func any_memory<Mem: Memory>() -> Mem::*String { "abstract" }
+				func array() -> heap::*String { [0x61] }
+				func constant() -> heap::*String { BYTES }
 			"#});
-		assert_eq!(case.body_type("returned"), "heap::&String");
+		assert_eq!(case.body_type("returned"), "heap::*String");
 		assert_eq!(
 			case.locals("annotated"),
-			[("s".into(), "heap::&String".into())]
+			[("s".into(), "heap::*String".into())]
 		);
-		assert_eq!(case.body_type("argument"), "heap::&String");
-		assert_eq!(case.body_type("any_memory"), "Mem::&String");
+		assert_eq!(case.body_type("argument"), "heap::*String");
+		assert_eq!(case.body_type("any_memory"), "Mem::*String");
 		case.diagnostics().assert_codes(&[
-			DiagnosticCode::TypeMistmatch,
 			DiagnosticCode::TypeMistmatch,
 			DiagnosticCode::TypeMistmatch,
 		]);
@@ -6853,8 +6866,8 @@ mod tests {
 	fn a_string_literal_waits_for_a_generic_call_to_learn_its_memory() {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
-				func take<Mem: Memory>(s: Mem::&[u8], p: Mem::&u8) {}
-				func call(p: heap::&u8) { take("abc", p); }
+				func take<Mem: Memory>(s: Mem::*[u8], p: Mem::*u8) {}
+				func call(p: heap::*u8) { take("abc", p); }
 			"#});
 		case.diagnostics().assert_none();
 	}
@@ -6863,19 +6876,17 @@ mod tests {
 	fn a_string_literal_is_a_shared_byte_type_of_its_length() {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
-				func length() -> heap::&[u8; 4] { "abc" }
-				func exclusive() -> heap::*[u8] { "abc" }
+				func length() -> heap::*[u8; 4] { "abc" }
 				func number() -> u32 { "abc" }
 				func untyped() { local s = "abc"; }
-				func operator() -> heap::&[u8] { "a" + "b" }
-				func negate() -> heap::&[u8] { -"a" }
-				func expected(c: Bool) -> heap::&[u8] { if (c) { "a" } else { 1 } }
+				func operator() -> heap::*[u8] { "a" + "b" }
+				func negate() -> heap::*[u8] { -"a" }
+				func expected(c: Bool) -> heap::*[u8] { if (c) { "a" } else { 1 } }
 				func joined(c: Bool) { local x = if (c) { "a" } else { 1 }; }
-				func escape() -> heap::&[u8] { "\q" }
+				func escape() -> heap::*[u8] { "\q" }
 			"#});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::ArraySizeMismatch,
-			DiagnosticCode::TypeMistmatch,
 			DiagnosticCode::TypeMistmatch,
 			DiagnosticCode::TraitBoundViolation,
 			DiagnosticCode::TraitBoundViolation,
@@ -6885,7 +6896,7 @@ mod tests {
 			DiagnosticCode::UnknownCharacterEscape,
 		]);
 		case.diagnostics().assert_error_saying(
-			"this string literal is 3 bytes long, but `heap::&[u8; 4]` holds 4",
+			"this string literal is 3 bytes long, but `heap::*[u8; 4]` holds 4",
 		);
 	}
 
@@ -6893,14 +6904,12 @@ mod tests {
 	fn a_string_literal_is_ascribed_what_it_can_become() {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
-				func array() -> heap::&[u8; 3] { ("abc": heap::&[u8; 3]) }
-				func slice() -> heap::&[u8] { ("abc": heap::&[u8]) }
+				func array() -> heap::*[u8; 3] { ("abc": heap::*[u8; 3]) }
+				func slice() -> heap::*[u8] { ("abc": heap::*[u8]) }
 				func number() -> u32 { ("abc": u32) }
-				func exclusive() -> heap::*[u8] { ("abc": heap::*[u8]) }
-				func length() -> heap::&[u8; 2] { ("abc": heap::&[u8; 2]) }
+				func length() -> heap::*[u8; 2] { ("abc": heap::*[u8; 2]) }
 			"#});
 		case.diagnostics().assert_codes(&[
-			DiagnosticCode::TypeMistmatch,
 			DiagnosticCode::TypeMistmatch,
 			DiagnosticCode::ArraySizeMismatch,
 		]);
@@ -6911,18 +6920,16 @@ mod tests {
 	fn an_array_literal_is_ascribed_what_it_can_become() {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
-				func array() -> heap::&[u8; 2] { ([1, 2]: heap::&[u8; 2]) }
-				func slice() -> heap::&[u32] { ([1, 2]: heap::&[u32]) }
-				func repeat() -> heap::&[u8; 3] { ([0; 3]: heap::&[u8; 3]) }
-				func inferred() { local a = ([1]: heap::&[u16]); }
+				func array() -> heap::*[u8; 2] { ([1, 2]: heap::*[u8; 2]) }
+				func slice() -> heap::*[u32] { ([1, 2]: heap::*[u32]) }
+				func repeat() -> heap::*[u8; 3] { ([0; 3]: heap::*[u8; 3]) }
+				func inferred() { local a = ([1]: heap::*[u16]); }
 				func number() -> u32 { ([1]: u32) }
 				func pointer() -> heap::*u32 { ([1]: heap::*u32) }
-				func exclusive() -> heap::*[u8] { ([1]: heap::*[u8]) }
-				func length() -> heap::&[u8; 2] { ([1]: heap::&[u8; 2]) }
-				func element() -> heap::&[u8] { ([True]: heap::&[u8]) }
+				func length() -> heap::*[u8; 2] { ([1]: heap::*[u8; 2]) }
+				func element() -> heap::*[u8] { ([True]: heap::*[u8]) }
 			"#});
 		case.diagnostics().assert_codes(&[
-			DiagnosticCode::TypeMistmatch,
 			DiagnosticCode::TypeMistmatch,
 			DiagnosticCode::TypeMistmatch,
 			DiagnosticCode::ArraySizeMismatch,
@@ -6931,7 +6938,7 @@ mod tests {
 		assert_eq!(case.shape("array"), "(block => (array 1 2))");
 		assert_eq!(
 			case.locals("inferred"),
-			[("a".into(), "heap::&[u16]".into())]
+			[("a".into(), "heap::*[u16]".into())]
 		);
 	}
 
@@ -6939,7 +6946,7 @@ mod tests {
 	fn a_constant_parameter_is_a_value_of_its_declared_type() {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
-				struct Buffer<const N: u32>(data: heap::&[u8; N]);
+				struct Buffer<const N: u32>(data: heap::*[u8; N]);
 				func scaled<const N: u32>(x: u32) -> u32 { x * N }
 				func flag<const F: Bool>() -> Bool { F }
 				func letter<const C: Char>() -> Char { C }
@@ -7048,12 +7055,12 @@ mod tests {
 		let case = TestCase::new(indoc! {r#"
 				memory wide: u64;
 				memory narrow: u32;
-				func fits<const N: u32>(p: narrow::&[u8; N]) {}
-				func widened<const N: u32>(p: wide::&[u8; N]) {}
-				func any<const N: u32, M: Memory>(p: M::&[u8; N]) {}
-				func unplaced<const N: u32>(p: narrow::&[[u8; N]; 2]) {}
-				func too_wide<const N: u64>(p: narrow::&[u8; N]) {}
-				func signed<const N: i32>(p: wide::&[u8; N]) {}
+				func fits<const N: u32>(p: narrow::*[u8; N]) {}
+				func widened<const N: u32>(p: wide::*[u8; N]) {}
+				func any<const N: u32, M: Memory>(p: M::*[u8; N]) {}
+				func unplaced<const N: u32>(p: narrow::*[[u8; N]; 2]) {}
+				func too_wide<const N: u64>(p: narrow::*[u8; N]) {}
+				func signed<const N: i32>(p: wide::*[u8; N]) {}
 			"#});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::TypeMistmatch,
@@ -7205,7 +7212,7 @@ mod tests {
 				func need<T: Sized::{ const SIZE: u8 }>() {}
 				func fits<T: Integer>() { need::<T>() }
 				func too_wide<T: Wide>() { need::<T>() }
-				func length<M: Memory, T: Integer>(p: M::&[u8; T::SIZE]) {}
+				func length<M: Memory, T: Integer>(p: M::*[u8; T::SIZE]) {}
 			"#});
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::UnrepresentableConstant]);
@@ -7234,7 +7241,7 @@ mod tests {
 				func need<T: Sized::{ const SIZE: u8 }>() {}
 				func pass<T: Wide::{ const SIZE: u8 }>() { need::<T>() }
 				func length<T: Wide::{ const SIZE: u8 }>(
-					p: heap::&[u8; T::SIZE],
+					p: heap::*[u8; T::SIZE],
 				) {}
 				#[memory_limits{ min_pages = 1 }]
 				memory heap: u32;
@@ -7340,10 +7347,10 @@ mod tests {
 	fn a_trait_function_bounding_self_assumes_it_in_its_body() {
 		// A `where` bound on `Self` is no parameter: `f` takes one argument.
 		let case = TestCase::new(indoc! {r#"
-				trait Show: StackValue { func show(self: Self); }
+				trait Show: StackValue { func show(&self: Self); }
 				trait Tr: StackValue {
-					func f<T: StackValue>(self: Self, t: T) where (Self: Show) { self.show() }
-					func g(self: Self) where (Self: Show) { self.show() }
+					func f<T: StackValue>(&self: Self, t: T) where (Self: Show) { self.show() }
+					func g(&self: Self) where (Self: Show) { self.show() }
 				}
 				func call<X: StackValue + Tr + Show>(x: X) { x.f::<T = u8>(1); x.g() }
 			"#});
@@ -7445,7 +7452,8 @@ mod tests {
 						func show_all(
 							self: Self,
 						) where (Self: Container::{ Item: Show }) {
-							self.inner.show()
+							local Wrap(inner) = self;
+							inner.show()
 						}
 					}
 				"#}
@@ -7591,7 +7599,8 @@ mod tests {
 				struct Shelf<C>(c: C);
 				impl<C: Container> Shelf<C> {
 					func show_first(self: Self) where (C::Item: Show) {
-						self.c.first().show()
+						local Shelf(c) = self;
+						c.first().show()
 					}
 				}
 				func show_first<C: Container>(
@@ -7666,7 +7675,8 @@ mod tests {
 				struct Wrap<T>(inner: T);
 				impl<T: StackValue> Wrap<T> {
 					func get(self: Self) -> T where (Wrap<T>: StackValue) {
-						self.inner
+						local Wrap(inner) = self;
+						inner
 					}
 				}
 				func holds() -> u32 where (u32: Eq) { 1 }
@@ -7741,7 +7751,8 @@ mod tests {
 						func show_all(
 							self: Self,
 						) where (Self: Container::{ Item: Show }) {
-							self.inner.show()
+							local Wrap(inner) = self;
+							inner.show()
 						}
 					}
 					struct No();
@@ -7822,7 +7833,8 @@ mod tests {
 						self: Self,
 						u: U,
 					) where (Self: Container::{ Item: Show }) {
-						self.inner.show()
+						local Wrap(inner) = self;
+						inner.show()
 					}
 					func single(self: Self) where (Self: Container::{ Item: Show + Eq }) {}
 				}
@@ -7887,8 +7899,8 @@ mod tests {
 	fn an_empty_array_takes_its_element_type_from_where_it_is_placed() {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
-				func placed() { local a: heap::&[u8; 0] = []; }
-				func repeated() { local b: heap::&[u8; 4] = [7; _]; }
+				func placed() { local a: heap::*[u8; 0] = []; }
+				func repeated() { local b: heap::*[u8; 4] = [7; _]; }
 				func unplaced() { local c = []; }
 			"#});
 		// Only the empty array with nothing to place it in is not known.
@@ -7914,11 +7926,11 @@ mod tests {
 				memory heap: u32;
 				memory wide: u64;
 				const N: u32 = 2;
-				func literal(a: heap::&[u8; 2]) {}
-				func constant(a: heap::&[u8; N]) {}
-				func not_integer(a: heap::&[u8; True]) {}
-				func too_long(a: heap::&[u8; 5000000000]) {}
-				func long(a: wide::&[u8; 5000000000]) {}
+				func literal(a: heap::*[u8; 2]) {}
+				func constant(a: heap::*[u8; N]) {}
+				func not_integer(a: heap::*[u8; True]) {}
+				func too_long(a: heap::*[u8; 5000000000]) {}
+				func long(a: wide::*[u8; 5000000000]) {}
 			"#});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::TypeMistmatch,
@@ -7930,12 +7942,12 @@ mod tests {
 	fn a_constant_length_means_its_value() {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
-				struct Buffer(data: heap::&[u8; TWO]);
+				struct Buffer(data: heap::*[u8; TWO]);
 				const TWO: u32 = 1 + 1;
-				func same(a: heap::&[u8; TWO]) -> heap::&[u8; 2] { a }
-				func text() { local s: heap::&[u8; TWO] = "ab"; }
-				func repeat() { local z: heap::&[u8; TWO] = [0; _]; }
-				func long() { local s: heap::&[u8; TWO] = "abc"; }
+				func same(a: heap::*[u8; TWO]) -> heap::*[u8; 2] { a }
+				func text() { local s: heap::*[u8; TWO] = "ab"; }
+				func repeat() { local z: heap::*[u8; TWO] = [0; _]; }
+				func long() { local s: heap::*[u8; TWO] = "abc"; }
 			"#});
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::ArraySizeMismatch]);
@@ -7954,13 +7966,13 @@ mod tests {
 				const SMALL: u64 = 2;
 				const FLAG: Bool = True;
 				const SIGNED: i32 = 4;
-				func narrow(a: heap::&[u8; SHORT]) {}
-				func widened(a: wide::&[u8; N]) {}
-				func abstract<M: Memory>(a: M::&[u8; N]) {}
-				func too_wide(a: heap::&[u8; SMALL]) {}
-				func fits_wide(a: wide::&[u8; SMALL]) {}
-				func flag(a: heap::&[u8; FLAG]) {}
-				func signed(a: wide::&[u8; SIGNED]) {}
+				func narrow(a: heap::*[u8; SHORT]) {}
+				func widened(a: wide::*[u8; N]) {}
+				func abstract<M: Memory>(a: M::*[u8; N]) {}
+				func too_wide(a: heap::*[u8; SMALL]) {}
+				func fits_wide(a: wide::*[u8; SMALL]) {}
+				func flag(a: heap::*[u8; FLAG]) {}
+				func signed(a: wide::*[u8; SIGNED]) {}
 			"#});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::TypeMistmatch,
@@ -7987,8 +7999,8 @@ mod tests {
 				func value() { local x: u8 = 300; }
 				func negated() { local x: u8 = -1; }
 				func constant() { local x: u8 = BIG; }
-				func length(p: heap::&[u8; 5000000000]) {}
-				func named_length(p: heap::&[u8; HUGE]) {}
+				func length(p: heap::*[u8; 5000000000]) {}
+				func named_length(p: heap::*[u8; HUGE]) {}
 				func param<const N: u8>() {}
 				func argument() { param::<N = 300>(); }
 				func named_argument() { param::<N = BIG>(); }
@@ -8238,9 +8250,9 @@ mod tests {
 				const BIG: u64 = 5000000000;
 				const TYPED: u32 = 2;
 				const FLAG: Bool = True;
-				func fits() { local a: wide::&[u8; TYPED] = [0; TYPED]; }
-				func too_big() { local a: heap::&[u8; _] = [0; BIG]; }
-				func flag() { local a: heap::&[u8; _] = [0; FLAG]; }
+				func fits() { local a: wide::*[u8; TYPED] = [0; TYPED]; }
+				func too_big() { local a: heap::*[u8; _] = [0; BIG]; }
+				func flag() { local a: heap::*[u8; _] = [0; FLAG]; }
 			"#});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::TypeMistmatch,
@@ -8264,9 +8276,9 @@ mod tests {
 				const NEGATIVE: [u8; NEG] = [1];
 				const UNTYPED: [u8; X] = [];
 				type Words = [u8; TYPED];
-				func via_alias(p: wide::&Words) {}
-				func nested(p: wide::&[[u8; FLAG]; 2]) {}
-				func literal(p: wide::&[u8; -2]) {}
+				func via_alias(p: wide::*Words) {}
+				func nested(p: wide::*[[u8; FLAG]; 2]) {}
+				func literal(p: wide::*[u8; -2]) {}
 			"#});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::ConstantOutOfRange,
@@ -8290,8 +8302,8 @@ mod tests {
 				memory heap: u32;
 				trait Sized { const SIZE: u32; }
 				func f() {}
-				func function(a: heap::&[u8; f]) {}
-				func missing(a: heap::&[u8; NOPE]) {}
+				func function(a: heap::*[u8; f]) {}
+				func missing(a: heap::*[u8; NOPE]) {}
 			"#});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::ArrayRepeatCountNotConst,
@@ -8308,26 +8320,26 @@ mod tests {
 				impl P: Sized { const SIZE: u32 = 3; }
 				impl P { const OWN: u32 = 2; }
 				type A = [u8; 4];
-				func of_param<T: Sized>(a: heap::&[u8; T::SIZE]) {
-					local b: heap::&[u8; T::SIZE] = a;
+				func of_param<T: Sized>(a: heap::*[u8; T::SIZE]) {
+					local b: heap::*[u8; T::SIZE] = a;
 				}
-				func of_impl(a: heap::&[u8; P::SIZE]) { local b: heap::&[u8; 3] = a; }
-				func inherent(a: heap::&[u8; P::OWN]) { local b: heap::&[u8; 2] = a; }
-				func of_array(a: heap::&[u8; A::LEN]) { local b: heap::&[u8; 4] = a; }
-				func caller(a: heap::&[u8; 3]) { of_param::<T = P>(a); }
-				func of_array_len<T: Array::{ const LEN: u32 }>(a: heap::&[u8; T::LEN]) {}
-				func call(x: heap::&[u8; 3]) { of_array_len::<T = [u16; 3]>(x); }
-				func abstract<M: Memory, T: Array::{ const LEN: u32 }>(a: M::&[u8; T::LEN]) {}
-				trait Takes: StackValue { const K: u32; func f(self: Self, a: heap::&[u8; Self::K]); }
-				impl P: Takes { const K: u32 = 1; func f(self: Self, a: heap::&[u8; 1]) {} }
-				func qualified<T: Sized>(a: heap::&[u8; <T as Sized>::SIZE]) {}
-				func of_written(a: heap::&[u8; <[u8; 4]>::LEN]) {
-					local b: heap::&[u8; 4] = a;
+				func of_impl(a: heap::*[u8; P::SIZE]) { local b: heap::*[u8; 3] = a; }
+				func inherent(a: heap::*[u8; P::OWN]) { local b: heap::*[u8; 2] = a; }
+				func of_array(a: heap::*[u8; A::LEN]) { local b: heap::*[u8; 4] = a; }
+				func caller(a: heap::*[u8; 3]) { of_param::<T = P>(a); }
+				func of_array_len<T: Array::{ const LEN: u32 }>(a: heap::*[u8; T::LEN]) {}
+				func call(x: heap::*[u8; 3]) { of_array_len::<T = [u16; 3]>(x); }
+				func abstract<M: Memory, T: Array::{ const LEN: u32 }>(a: M::*[u8; T::LEN]) {}
+				trait Takes: StackValue { const K: u32; func f(self: Self, a: heap::*[u8; Self::K]); }
+				impl P: Takes { const K: u32 = 1; func f(self: Self, a: heap::*[u8; 1]) {} }
+				func qualified<T: Sized>(a: heap::*[u8; <T as Sized>::SIZE]) {}
+				func of_written(a: heap::*[u8; <[u8; 4]>::LEN]) {
+					local b: heap::*[u8; 4] = a;
 				}
 				func counted() {
-					local a: heap::&[u8; 3] = [0; <P as Sized>::SIZE];
+					local a: heap::*[u8; 3] = [0; <P as Sized>::SIZE];
 				}
-				const C: heap::&[u8; <P as Sized>::SIZE] = [7; _];
+				const C: heap::*[u8; <P as Sized>::SIZE] = [7; _];
 			"#});
 		case.diagnostics().assert_none();
 	}
@@ -8340,11 +8352,11 @@ mod tests {
 				trait Wide { const N: u64; }
 				struct P();
 				impl P: Sized { const SIZE: u32 = 3; }
-				func of_param<T: Sized>(a: heap::&[u8; T::SIZE]) {}
-				func unbound<T>(a: heap::&[u8; T::SIZE]) {}
-				func no_such(a: heap::&[u8; P::NOPE]) {}
-				func wide<T: Wide>(a: heap::&[u8; T::N]) {}
-				func wrong(a: heap::&[u8; 2]) { of_param::<T = P>(a); }
+				func of_param<T: Sized>(a: heap::*[u8; T::SIZE]) {}
+				func unbound<T>(a: heap::*[u8; T::SIZE]) {}
+				func no_such(a: heap::*[u8; P::NOPE]) {}
+				func wide<T: Wide>(a: heap::*[u8; T::N]) {}
+				func wrong(a: heap::*[u8; 2]) { of_param::<T = P>(a); }
 			"#});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::NotATraitMember,
@@ -8364,7 +8376,7 @@ mod tests {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
 				const C: u32 = block {
-					local a: heap::&[u8; C] = [0; _];
+					local a: heap::*[u8; C] = [0; _];
 					1
 				};
 			"#});
@@ -8378,7 +8390,7 @@ mod tests {
 	fn a_constant_whose_value_needs_its_own_type_is_a_cycle() {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
-				const A: heap::&[u8; A] = [0; _];
+				const A: heap::*[u8; A] = [0; _];
 			"#});
 		// `[0; _]` is as long as `A`'s type says, which is `A`'s value. The
 		// constant owns the loop; the checks that met it are silent.
@@ -8390,11 +8402,11 @@ mod tests {
 	fn a_constant_body_may_name_a_later_constant_in_a_type() {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
-				struct Buf(data: heap::&[u8; N]);
+				struct Buf(data: heap::*[u8; N]);
 				const N: u32 = M * 2;
-				const TEXT: heap::&[u8; N] = "abcdefgh";
-				const COPY: heap::&[u8; 8] = TEXT;
-				const ZEROS: heap::&[u8; 8] = [0; N];
+				const TEXT: heap::*[u8; N] = "abcdefgh";
+				const COPY: heap::*[u8; 8] = TEXT;
+				const ZEROS: heap::*[u8; 8] = [0; N];
 				const M: u32 = 4;
 			"#});
 		case.diagnostics().assert_none();
@@ -8404,9 +8416,9 @@ mod tests {
 	fn a_length_named_by_a_later_constant_is_checked_once_it_is_known() {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
-				const TEXT: heap::&[u8; N] = "abc";
-				const COPY: heap::&[u8; 2] = TEXT;
-				const ZEROS: heap::&[u8; 2] = [0; N];
+				const TEXT: heap::*[u8; N] = "abc";
+				const COPY: heap::*[u8; 2] = TEXT;
+				const ZEROS: heap::*[u8; 2] = [0; N];
 				const N: u32 = 4;
 			"#});
 		case.diagnostics().assert_codes(&[
@@ -8425,7 +8437,7 @@ mod tests {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
 				const N: u32 = 4;
-				const IN_CONSTANT: (heap::&[u8; N], u8) = ("ab", True);
+				const IN_CONSTANT: (heap::*[u8; N], u8) = ("ab", True);
 			"#});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::TypeMistmatch,
@@ -8435,7 +8447,7 @@ mod tests {
 				memory heap: u32;
 				const N: u32 = 4;
 				func in_function() {
-					local t: (heap::&[u8; N], u8) = ("ab", True);
+					local t: (heap::*[u8; N], u8) = ("ab", True);
 				}
 			"#});
 		case.diagnostics().assert_codes(&[
@@ -8464,8 +8476,8 @@ mod tests {
 		let mut case = TestCase::new(indoc! {r#"
 				memory heap: u32;
 				const N: u32 = 4;
-				func named(a: heap::&[u8; N]) {}
-				func written(a: heap::&[u8; 4]) {}
+				func named(a: heap::*[u8; N]) {}
+				func written(a: heap::*[u8; 4]) {}
 			"#});
 		case.diagnostics().assert_none();
 		let (scope, named) = first_param(&case, "named");
@@ -8522,10 +8534,10 @@ mod tests {
 	#[test]
 	fn an_array_length_in_an_abstract_memory_is_representable_as_every_size() {
 		let case = TestCase::new(indoc! {r#"
-				func short<M: Memory>(a: M::&[u8; 5]) {}
-				func long<M: Memory>(a: M::&[u8; 5000000000]) {}
+				func short<M: Memory>(a: M::*[u8; 5]) {}
+				func long<M: Memory>(a: M::*[u8; 5000000000]) {}
 				func annotated_local<M: Memory>() {
-					local a: M::&[u8; 5000000000] = [0; _];
+					local a: M::*[u8; 5000000000] = [0; _];
 				}
 			"#});
 		case.diagnostics().assert_codes(&[
@@ -8539,15 +8551,15 @@ mod tests {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
 				func f() {
-					local s: heap::&[u8; _] = "abc";
-					local t: heap::&[u8; 3] = s;
-					local a: heap::&[u16; _] = [1, 2];
-					local b: heap::&[u16; 2] = a;
-					local z: heap::&[u8; 4] = [0; _];
+					local s: heap::*[u8; _] = "abc";
+					local t: heap::*[u8; 3] = s;
+					local a: heap::*[u16; _] = [1, 2];
+					local b: heap::*[u16; 2] = a;
+					local z: heap::*[u8; 4] = [0; _];
 				}
 				func mismatch() {
-					local s: heap::&[u8; _] = "abc";
-					local t: heap::&[u8; 4] = s;
+					local s: heap::*[u8; _] = "abc";
+					local t: heap::*[u8; 4] = s;
 				}
 			"#});
 		case.diagnostics()
@@ -8558,9 +8570,9 @@ mod tests {
 	fn an_inferred_length_needs_an_array_to_learn_from() {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
-				func signature(a: heap::&[u8; _]) {}
-				func slice() { local z: heap::&[u8] = [0; _]; }
-				func neither() { local z: heap::&[u8; _] = [0; _]; }
+				func signature(a: heap::*[u8; _]) {}
+				func slice() { local z: heap::*[u8] = [0; _]; }
+				func neither() { local z: heap::*[u8; _] = [0; _]; }
 			"#});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::InferOutsideBody,
@@ -8583,7 +8595,7 @@ mod tests {
 	fn a_pointer_has_no_equality() {
 		let case = TestCase::new(indoc! {"
 				memory heap: u32;
-				func same(a: heap::&u8, b: heap::&u8) -> Bool { a != b }
+				func same(a: heap::*u8, b: heap::*u8) -> Bool { a != b }
 			"});
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::TraitBoundViolation]);
@@ -8651,8 +8663,8 @@ mod tests {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
 				const N: u32 = 4;
-				const BAD: heap::&[u8; N] = "ab";
-				const READ: heap::&[u8; N] = BAD;
+				const BAD: heap::*[u8; N] = "ab";
+				const READ: heap::*[u8; N] = BAD;
 			"#});
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::ArraySizeMismatch]);
@@ -8674,7 +8686,7 @@ mod tests {
 		// checked on demand, and a mismatch in it is reported once.
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
-				const B: heap::&[u8; A] = [0; _];
+				const B: heap::*[u8; A] = [0; _];
 				const A: u32 = True;
 			"#});
 		case.diagnostics()
@@ -8863,7 +8875,7 @@ mod tests {
 			("func f(x: S::Out) {}", DiagnosticCode::NotATraitMember),
 			("const C: u32 = S::CODE;", DiagnosticCode::MethodNotFound),
 			(
-				"memory heap: u32; func f(x: heap::&[u8; S::CODE]) {}",
+				"memory heap: u32; func f(x: heap::*[u8; S::CODE]) {}",
 				DiagnosticCode::NotATraitMember,
 			),
 		] {
@@ -9185,13 +9197,13 @@ mod tests {
 				impl<M: Memory, T: Sized> P<M, T> {
 					pub func at(addr: M::Size) -> Self { Self{ addr } }
 					pub func get(self: Self) -> M::*T { intrinsics::transmute(self.addr) }
-					pub func peek(self: heap::&Self) -> M::&T { loop {} }
+					pub func peek(self: heap::*Self) -> M::*T { loop {} }
 				}
 				func by_value(n: u32) -> heap::*u8 { P::at(n).get() }
 				func make<M: Memory, T: Sized>(a: u32) -> M::*P<M, T> {
 					loop {}
 				}
-				func by_pointer(n: u32) -> heap::&u8 { make(n).peek() }
+				func by_pointer(n: u32) -> heap::*u8 { make(n).peek() }
 				func nothing_expected(n: u32) { P::at(n).get(); }
 				func written_wins(n: u32) -> heap::*u8 {
 					P::<M = heap, T = u16>::at(n).get()
@@ -9208,7 +9220,7 @@ mod tests {
 		);
 		assert_eq!(
 			case.shape("by_pointer"),
-			"(block => (call peek<heap, u8> (.& (* (call make<heap, u8> n#0)))))"
+			"(block => (call peek<heap, u8> (call make<heap, u8> n#0)))"
 		);
 	}
 
@@ -9282,6 +9294,66 @@ mod tests {
 		assert_eq!(case.shape("own_none"), "(block (call plain))");
 		// The impl's argument, known from the receiver, is kept.
 		assert_eq!(case.shape("method"), "(block => (call get<u8> w#0))");
+	}
+
+	/// A function's `Result` is what it returns to Wasm: its declared
+	/// result, then each `&mut` parameter's copy-out, flattened. Called by
+	/// its name it uses its modes; as a value, plain values and that whole
+	/// result.
+	#[test]
+	fn a_function_value_returns_its_copy_outs() {
+		let case = TestCase::new(indoc! {"
+			memory heap: u32;
+			func inc(&mut x: u32) -> u32 { x += 1; x }
+			func bump(&mut p: heap::*u32) { p.* += 1; }
+			func both(&mut x: u32, &mut y: u32) { x += y; }
+			func set<T: StackValue>(&mut x: T) {}
+			func call_mut<F: Function::{ Args == u32, Result == (u32, u32) }>(
+				f: F,
+				v: u32,
+			) -> (u32, u32) {
+				f(v)
+			}
+			func by_name() -> u32 { local mut a: u32 = 1; inc(&mut a) }
+			func generic() -> (u32, u32) { call_mut(inc, 1) }
+			func held() -> (u32, u32) { local f = inc; f(1) }
+			func pointer(p: heap::*u32) { local f = bump; f(p) }
+			func two() -> (u32, u32) { local f = both; f(1, 2) }
+			func instance() -> u32 { local f = set::<T = u32>; f(1) }
+		"});
+		case.diagnostics().assert_none();
+		assert_eq!(case.body_type("by_name"), "u32");
+		assert_eq!(case.body_type("held"), "(u32, u32)");
+		assert_eq!(case.body_type("pointer"), "()");
+		assert_eq!(case.body_type("two"), "(u32, u32)");
+		assert_eq!(case.body_type("instance"), "u32");
+
+		// A function with a `&mut` parameter does not satisfy a bound that
+		// would drop what it gives back, nor take a borrow as a value.
+		let case = TestCase::new(indoc! {"
+			func inc(&mut x: u32) -> u32 { x += 1; x }
+			func call<F: Function::{ Args == u32, Result == u32 }>(
+				f: F,
+				v: u32,
+			) -> u32 {
+				f(v)
+			}
+			func lost() -> u32 { call(inc, 1) }
+		"});
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::AssocTypeEqualityMismatch]);
+
+		let case = TestCase::new(indoc! {"
+			func inc(&mut x: u32) -> u32 { x += 1; x }
+			func held() -> u32 {
+				local mut a: u32 = 1;
+				local f = inc;
+				local (r, _) = f(&mut a);
+				r
+			}
+		"});
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::BorrowModeMismatch]);
 	}
 
 	#[test]
@@ -9534,6 +9606,7 @@ mod tests {
 		let case = TestCase::new(indoc! {"
 				memory heap: u32;
 				struct S();
+				impl S: Copy;
 				impl S {
 					pub func by_value(self: Self) {}
 					pub func associated() {}
@@ -9716,6 +9789,7 @@ mod tests {
 	fn a_call_by_name_reports_what_does_not_match_its_parameters() {
 		let case = TestCase::new(indoc! {"
 				struct S();
+				impl S: Copy;
 				impl S {
 					pub func m(self: Self, n: u32) {}
 				}
@@ -9793,6 +9867,7 @@ mod tests {
 	fn a_local_pattern_takes_its_value_apart() {
 		let case = TestCase::new(indoc! {"
 				struct Point(x: u32, y: i64);
+				impl Point: Copy;
 				struct W<T>(a: T, b: Bool);
 				func f(p: Point, t: (u8, (u16, u32)), w: W<u8>) {
 					local Point(x, y) = p;
@@ -9926,6 +10001,7 @@ mod tests {
 				struct P(x: u8, d: Dir);
 				trait Lim { const MAX: u8; }
 				struct S();
+				impl S: Copy;
 				impl S { const ZERO: u8 = 0; }
 				func f<T: Lim>(p: P) -> u8 {
 					match (p) {
@@ -10080,7 +10156,7 @@ mod tests {
 				func f(mut s: Signal, p: heap::*Signal) -> i32 {
 					s.number = 2;
 					p.number += 1;
-					local r: heap::&i32 = p.number.&;
+					local r: heap::*i32 = p.number.&;
 					s = Signal::Interrupt;
 					p.* = s;
 					r.*
@@ -10295,6 +10371,7 @@ mod tests {
 		// of them matches nothing new.
 		let case = TestCase::new(indoc! {"
 				struct Errno(pub code: u16);
+				impl Errno: Copy;
 				impl Errno { pub const BADF: Self = Self(8); }
 				impl Errno: Eq {}
 				func f(e: Errno) {
@@ -10363,7 +10440,7 @@ mod tests {
 		// declaration with its `Self`: the same one again is the same test, and
 		// the same declaration over another type is not.
 		let case = TestCase::new(indoc! {"
-				trait Limit: Eq { const MAX: Self; }
+				trait Limit: Eq + Copy { const MAX: Self; }
 				func f<T: Limit, U: Limit>(x: T, y: U) {
 					match (x) {
 						T::MAX => {},
@@ -10851,14 +10928,14 @@ mod tests {
 			(
 				"memory heap: u32;
 				const BAD: u32 = 1 / 0;
-				func f(a: heap::&[u8; BAD]) { local b: heap::&[u8; 4] = a; }",
+				func f(a: heap::*[u8; BAD]) { local b: heap::*[u8; 4] = a; }",
 				DiagnosticCode::ConstEvaluationFailed,
 			),
 			(
 				"memory heap: u32;
 				const A: u32 = B;
 				const B: u32 = A;
-				func f(a: heap::&[u8; A]) { local b: heap::&[u8; 4] = a; }",
+				func f(a: heap::*[u8; A]) { local b: heap::*[u8; 4] = a; }",
 				DiagnosticCode::CyclicConstant,
 			),
 			(
@@ -10879,27 +10956,27 @@ mod tests {
 	fn slices_and_arrays_have_the_slice_traits() {
 		let case = TestCase::new(indoc! {"
 				memory heap: u32;
-				func f(s: heap::&[u8], a: heap::*[u16; 4]) {
+				func f(s: heap::*[u8], a: heap::*[u16; 4]) {
 					local n: u32 = s.len();
 					local k: u32 = <[u16; 4] as Array>::LEN;
-					local t: heap::*[u16] = a.as_slice_mut();
+					local t: heap::*[u16] = a.as_slice();
 					local v: <[u8] as Slice>::Value = 5;
-					local w: heap::&u8 = s.last();
-					local u: heap::&[u16] = a.as_slice();
+					local w: heap::*u8 = s.last();
+					local u: heap::*[u16] = a.as_slice();
 				}
-				func g<M: Memory, T>(s: M::&[T]) -> M::Size { s.len() - 1 }
-				func h<M: Memory, S: Slice>(s: M::&S) -> M::&S::Value { s.first() }
+				func g<M: Memory, T>(s: M::*[T]) -> M::Size { s.len() - 1 }
+				func h<M: Memory, S: Slice>(s: M::*S) -> M::*S::Value { s.first() }
 			"});
 		case.diagnostics().assert_none();
 		assert_eq!(
 			case.shape("f"),
 			"(block \
-			 (local n#2 (abstract len<[u8], heap> s#0)) \
+			 (local n#2 (abstract len<[u8], heap> (& s))) \
 			 (local k#3 (abstract LEN<[u16; 4]>)) \
-			 (local t#4 (abstract as_slice_mut<[u16; 4], heap> a#1)) \
+			 (local t#4 (abstract as_slice<[u16; 4], heap> (& a))) \
 			 (local v#5 5) \
-			 (local w#6 (abstract last<[u8], heap> s#0)) \
-			 (local u#7 (abstract as_slice<[u16; 4], heap> (.& (* a#1)))))"
+			 (local w#6 (abstract last<[u8], heap> (& s))) \
+			 (local u#7 (abstract as_slice<[u16; 4], heap> (& a))))"
 		);
 	}
 
@@ -10913,12 +10990,12 @@ mod tests {
 					T,
 				>();
 				struct Needs<P: ptr::Pointer>();
-				func concrete(a: Is<heap::&u8, heap, u8>, b: Is<heap::*(u8, u64), heap, (u8, u64)>) {}
+				func concrete(a: Is<heap::*u8, heap, u8>, b: Is<heap::*(u8, u64), heap, (u8, u64)>) {}
 				func generic<M: Memory, T>(p: Is<M::*T, M, T>) {}
-				func pointee<M: Memory, T: StackValue>(x: <M::&T as ptr::Pointer>::Pointee) -> T { x }
+				func pointee<M: Memory, T: StackValue>(x: <M::*T as ptr::Pointer>::Pointee) -> T { x }
 				func size<P: ptr::Pointer>(n: <P::Memory as Memory>::Size) {}
-				func element<M: Memory, S: Slice>(p: M::&<M::*S as ptr::Pointer>::Pointee) -> M::&S::Value { p[0].& }
-				func not_pointers(a: Needs<u32>, b: Needs<(heap::&u8, u8)>) {}
+				func element<M: Memory, S: Slice>(p: M::*<M::*S as ptr::Pointer>::Pointee) -> M::*S::Value { p[0].& }
+				func not_pointers(a: Needs<u32>, b: Needs<(heap::*u8, u8)>) {}
 			"});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::TraitBoundViolation,
@@ -10932,21 +11009,21 @@ mod tests {
 				memory heap: u32;
 				trait Tr { type Item; }
 				func direct<T: Tr::{ Item == [T::Item] }>(
-					p: heap::&T::Item,
-				) -> <heap::&T::Item as ptr::Pointer>::Metadata {
-					ptr::metadata(p)
+					p: heap::*T::Item,
+				) -> <heap::*T::Item as ptr::Pointer>::Metadata {
+					ptr::metadata(&p)
 				}
 				func mutual<
 					T: Tr::{ Item == [U::Item] },
 					U: Tr::{ Item == [T::Item] },
-				>(p: heap::*T::Item) -> heap::&T::Item { intrinsics::transmute(p) }
+				>(p: heap::*T::Item) -> heap::*T::Item { intrinsics::transmute(p) }
 				func nested<T: Tr::{ Item == [[T::Item]] }>(
-					p: heap::&[T::Item],
-				) -> <heap::&[T::Item] as ptr::Pointer>::Metadata {
-					ptr::metadata(p)
+					p: heap::*[T::Item],
+				) -> <heap::*[T::Item] as ptr::Pointer>::Metadata {
+					ptr::metadata(&p)
 				}
 				func not_thin<T: Tr::{ Item == [T::Item] }>(
-					p: heap::&T::Item,
+					p: heap::*T::Item,
 				) -> u32 { intrinsics::transmute(p) }
 			"});
 		case.diagnostics()
@@ -10959,27 +11036,27 @@ mod tests {
 				memory heap: u32;
 				struct Is<P: ptr::Pointer::{ Metadata == X }, X: StackValue>();
 				func concrete(
-					a: Is<heap::&u8, ()>,
-					b: Is<heap::&[u8], (u32, ())>,
+					a: Is<heap::*u8, ()>,
+					b: Is<heap::*[u8], (u32, ())>,
 					c: Is<heap::*[u8; 4], ()>,
-					d: Is<heap::&[[u16]], (u32, (u32, ()))>,
-					e: Is<heap::&heap::&[u8], ()>,
+					d: Is<heap::*[[u16]], (u32, (u32, ()))>,
+					e: Is<heap::*heap::*[u8], ()>,
 				) {}
-				func abstract_memory<M: Memory>(a: Is<M::&[u8], (M::Size, ())>, b: Is<M::*u8, ()>) {}
+				func abstract_memory<M: Memory>(a: Is<M::*[u8], (M::Size, ())>, b: Is<M::*u8, ()>) {}
 				func any_element<M: Memory, T>(
-					a: Is<M::&[T], (M::Size, <M::&T as ptr::Pointer>::Metadata)>,
+					a: Is<M::*[T], (M::Size, <M::*T as ptr::Pointer>::Metadata)>,
 				) {}
 				func thin<M: Memory, T: Sized, A: Array + Sized>(
-					a: Is<M::&T, ()>,
+					a: Is<M::*T, ()>,
 					b: Is<M::*A, ()>,
 				) {}
-				func unknown<M: Memory, T>(x: <M::&T as ptr::Pointer>::Metadata) -> () { x }
+				func unknown<M: Memory, T>(x: <M::*T as ptr::Pointer>::Metadata) -> () { x }
 				func rigid<M: Memory, S: Slice>(
 					x: <M::*S as ptr::Pointer>::Metadata,
-				) -> <M::&S as ptr::Pointer>::Metadata {
+				) -> <M::*S as ptr::Pointer>::Metadata {
 					x
 				}
-				func not_thin<M: Memory, S: Slice>(x: <M::&S as ptr::Pointer>::Metadata) -> () { x }
+				func not_thin<M: Memory, S: Slice>(x: <M::*S as ptr::Pointer>::Metadata) -> () { x }
 			"});
 		// Neither an unbounded `T` nor a `Slice` that may not be an array is
 		// known to be thin.
@@ -11003,17 +11080,17 @@ mod tests {
 				struct Doc(title: String, body: Message);
 				struct Point(x: u32, y: u32);
 				func concrete(
-					a: Is<heap::&String, (u32, ())>,
-					b: Is<heap::&Message, ((), (u32, ()), (u32, ()))>,
-					c: Is<heap::&Image, ((u32, (u32, ())), (u32, ()))>,
-					d: Is<heap::&Doc, ((u32, ()), ((), (u32, ()), (u32, ())))>,
-					e: Is<heap::&Point, ()>,
-					f: Is<heap::&(u32, [u8]), ((), (u32, ()))>,
-					g: Is<heap::&[String; 3], (u32, ())>,
-					h: Is<heap::&[Point], (u32, ())>,
+					a: Is<heap::*String, (u32, ())>,
+					b: Is<heap::*Message, ((), (u32, ()), (u32, ()))>,
+					c: Is<heap::*Image, ((u32, (u32, ())), (u32, ()))>,
+					d: Is<heap::*Doc, ((u32, ()), ((), (u32, ()), (u32, ())))>,
+					e: Is<heap::*Point, ()>,
+					f: Is<heap::*(u32, [u8]), ((), (u32, ()))>,
+					g: Is<heap::*[String; 3], (u32, ())>,
+					h: Is<heap::*[Point], (u32, ())>,
 				) {}
 				func abstract_memory<M: Memory>(
-					a: Is<M::&Message, ((), (M::Size, ()), (M::Size, ()))>,
+					a: Is<M::*Message, ((), (M::Size, ()), (M::Size, ()))>,
 				) {}
 			"});
 		case.diagnostics().assert_none();
@@ -11030,11 +11107,11 @@ mod tests {
 				struct Tagged<T>(value: T, name: [u8]);
 				struct Wrap<T>(value: T);
 				func sized<M: Memory, T: Sized>(
-					a: Is<M::&Tagged<T>, ((), (M::Size, ()))>,
-					b: Is<M::&Wrap<T>, ()>,
+					a: Is<M::*Tagged<T>, ((), (M::Size, ()))>,
+					b: Is<M::*Wrap<T>, ()>,
 				) {}
-				func substituted(a: Is<heap::&Tagged<[u8]>, ((u32, ()), (u32, ()))>) {}
-				func unknown<M: Memory, T>(x: <M::&Wrap<T> as ptr::Pointer>::Metadata) -> () {
+				func substituted(a: Is<heap::*Tagged<[u8]>, ((u32, ()), (u32, ()))>) {}
+				func unknown<M: Memory, T>(x: <M::*Wrap<T> as ptr::Pointer>::Metadata) -> () {
 					x
 				}
 			"});
@@ -11050,11 +11127,11 @@ mod tests {
 		let case = TestCase::new(indoc! {"
 				memory heap: u32;
 				struct Message(header: u32, payload: [u8]);
-				func fields(p: heap::&Message) -> (u32, u8, heap::&[u8]) {
+				func fields(p: heap::*Message) -> (u32, u8, heap::*[u8]) {
 					(p.header, p.payload[0], p.*.payload.&)
 				}
-				func whole(p: heap::&Message) { local m = p.*; }
-				func unknown<M: Memory, T>(p: M::&T) { local x = p.*.&; }
+				func whole(p: heap::*Message) { local m = p.*; }
+				func unknown<M: Memory, T>(p: M::*T) { local x = p.*.&; }
 			"});
 		let diagnostics = case.diagnostics();
 		diagnostics.assert_codes(&[
@@ -11075,10 +11152,10 @@ mod tests {
 				struct String(bytes: [u8]);
 				struct Message(header: u32, payload: [u8]);
 				func into_bytes<M: Memory>(s: M::*String) -> M::*[u8] { intrinsics::transmute(s) }
-				func held(s: heap::&Message) -> (u32, u32) { intrinsics::transmute(s) }
+				func held(s: heap::*Message) -> (u32, u32) { intrinsics::transmute(s) }
 				func counts(
-					m: <heap::&Message as ptr::Pointer>::Metadata,
-				) -> <<heap::&Message as ptr::Pointer>::Metadata as StackValue>::Flat {
+					m: <heap::*Message as ptr::Pointer>::Metadata,
+				) -> <<heap::*Message as ptr::Pointer>::Metadata as StackValue>::Flat {
 					intrinsics::transmute(m)
 				}
 			"});
@@ -11090,10 +11167,10 @@ mod tests {
 		let case = TestCase::new(indoc! {"
 				memory heap: u32;
 				struct Needs<V: StackValue>();
-				func nested(p: heap::&[[u8]]) -> (u32, u32, u32) { intrinsics::transmute(p) }
-				func shared<M: Memory, S: Slice>(p: M::*S) -> M::&S { intrinsics::transmute(p) }
-				func held<M: Memory, S: Slice>(a: Needs<M::&S>, b: Needs<(M::*S, u8)>) {}
-				func not_thin<M: Memory, S: Slice>(p: M::&S) -> M::Size { intrinsics::transmute(p) }
+				func nested(p: heap::*[[u8]]) -> (u32, u32, u32) { intrinsics::transmute(p) }
+				func shared<M: Memory, S: Slice>(p: M::*S) -> M::*S { intrinsics::transmute(p) }
+				func held<M: Memory, S: Slice>(a: Needs<M::*S>, b: Needs<(M::*S, u8)>) {}
+				func not_thin<M: Memory, S: Slice>(p: M::*S) -> M::Size { intrinsics::transmute(p) }
 			"});
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::AssocTypeEqualityMismatch]);
@@ -11103,35 +11180,35 @@ mod tests {
 	fn a_pointer_is_built_from_and_taken_apart_into_its_parts() {
 		let case = TestCase::new(indoc! {"
 				memory heap: u32;
-				func slice(address: u32, len: u32) -> heap::&[u8] {
+				func slice(address: u32, len: u32) -> heap::*[u8] {
 					ptr::from_raw_parts(address, (len, ()))
 				}
 				func value(address: u32) -> heap::*u64 { ptr::from_raw_parts(address, ()) }
-				func len(s: heap::&[u8]) -> u32 {
-					local (len, _) = ptr::metadata(s);
+				func len(s: heap::*[u8]) -> u32 {
+					local (len, _) = ptr::metadata(&s);
 					len
 				}
-				func start(s: heap::&[u8]) -> u32 { ptr::address(s) }
-				func generic_address<M: Memory, T>(p: M::*T) -> M::Size { ptr::address(p) }
-				func thin(p: heap::*[u8; 4]) -> () { ptr::metadata(p) }
-				func generic_len<M: Memory, T>(s: M::&[T]) -> M::Size {
-					local (len, _) = ptr::metadata(s);
+				func start(s: heap::*[u8]) -> u32 { ptr::address(&s) }
+				func generic_address<M: Memory, T>(p: M::*T) -> M::Size { ptr::address(&p) }
+				func thin(p: heap::*[u8; 4]) -> () { ptr::metadata(&p) }
+				func generic_len<M: Memory, T>(s: M::*[T]) -> M::Size {
+					local (len, _) = ptr::metadata(&s);
 					len
 				}
-				func grid(at: u32, rows: u32, cols: u32) -> heap::&[[u8]] {
+				func grid(at: u32, rows: u32, cols: u32) -> heap::*[[u8]] {
 					ptr::from_flat_parts(at, (rows, cols))
 				}
-				func shape(g: heap::&[[u8]]) -> (u32, u32) { ptr::flat_metadata(g) }
-				func generic_flat<M: Memory, T>(s: M::&[T]) -> M::Size {
-					local (len, _) = ptr::flat_metadata(s);
+				func shape(g: heap::*[[u8]]) -> (u32, u32) { ptr::flat_metadata(&g) }
+				func generic_flat<M: Memory, T>(s: M::*[T]) -> M::Size {
+					local (len, _) = ptr::flat_metadata(&s);
 					len
 				}
 				func rebuild<P: ptr::Pointer>(p: P, at: <P::Memory as Memory>::Size) -> P {
-					ptr::from_raw_parts::<P>(at, ptr::metadata(p))
+					ptr::from_raw_parts::<P>(at, ptr::metadata(&p))
 				}
-				func round_trip<P: ptr::Pointer>(p: P) -> P { ptr::from_raw_parts(ptr::address(p), ptr::metadata(p)) }
+				func round_trip<P: ptr::Pointer>(p: P) -> P { ptr::from_raw_parts(ptr::address(&p), ptr::metadata(&p)) }
 				func passed<P: ptr::Pointer>(p: P) -> P { intrinsics::transmute(p) }
-				func no_length(address: u32) -> heap::&[u8] { ptr::from_raw_parts(address, ()) }
+				func no_length(address: u32) -> heap::*[u8] { ptr::from_raw_parts(address, ()) }
 			"});
 		// A generic element's metadata has no flat form yet: whether it is
 		// `()` decides what flattening drops. The structured one has its
@@ -11200,9 +11277,9 @@ mod tests {
 				func f(x: [u8]) {}
 				func g() -> R { trap() }
 				func h(t: ([u8], u8), c: func([u16; 2]) -> u8) {}
-				func k<M: Memory, T: Slice>(t: T, ok: M::&T) {}
-				func l(p: heap::&[u8]) { local v: [u8; 2] = trap(); }
-				func m<M: Memory, T>(t: T, p: M::&[T], q: M::*[T; 3], r: ([u8])) {}
+				func k<M: Memory, T: Slice>(t: T, ok: M::*T) {}
+				func l(p: heap::*[u8]) { local v: [u8; 2] = trap(); }
+				func m<M: Memory, T>(t: T, p: M::*[T], q: M::*[T; 3], r: ([u8])) {}
 				func n() -> S { trap() }
 			"});
 		case.diagnostics().assert_codes(&[
@@ -11218,7 +11295,7 @@ mod tests {
 		]);
 		case.diagnostics().assert_error_saying(
 			"`[u8]` is a slice, which Wasm cannot hold on the stack; hold a \
-			 pointer to it instead: `M::&[u8]`",
+			 pointer to it instead: `M::*[u8]`",
 		);
 		case.diagnostics().assert_error_saying(
 			"`T` is not known to be a `StackValue`; require `T: StackValue`",
@@ -11258,11 +11335,11 @@ mod tests {
 				memory heap: u32;
 				struct Box<T>(p: heap::*T);
 				struct Header(len: u32, data: [u8; 16]);
-				func id<M: Memory, T>(p: M::&T) -> M::&T { p }
-				func len<M: Memory, S: Slice>(p: M::&S) -> M::Size { p.len() }
+				func id<M: Memory, T>(p: M::*T) -> M::*T { p }
+				func len<M: Memory, S: Slice>(p: M::*S) -> M::Size { p.len() }
 				func of_array<A: Array>() {}
 				func value<T: StackValue>() {}
-				func f(s: heap::&[u8], b: Box<[u8]>, h: heap::&Header) {
+				func f(s: heap::*[u8], b: Box<[u8]>, h: heap::*Header) {
 					local p = id(s);
 					local n = len(s);
 					local b: Box<[u8]> = Box(b.p);
@@ -11284,36 +11361,29 @@ mod tests {
 		let case = TestCase::new(indoc! {"
 				memory heap: u32;
 				func ok(
-					ro: heap::&[u32],
+					ro: heap::*[u32],
 					rw: heap::*[u32],
-					arr_ro: heap::&[u16; 4],
+					arr_ro: heap::*[u16; 4],
 					arr_rw: heap::*[u16; 4],
 				) {
-					local s1: heap::&[u32] = ro.subslice(1, 2);
-					local s2: heap::&[u32] = rw.subslice(0, 1);
-					local s3: heap::*[u32] = rw.subslice_mut(1, 2);
-					local a1: heap::&[u16] = arr_ro.subslice(1, 2);
-					local a2: heap::*[u16] = arr_rw.subslice_mut(1, 2);
+					local s1: heap::*[u32] = ro.subslice(1, 2);
+					local s2: heap::*[u32] = rw.subslice(0, 1);
+					local s3: heap::*[u32] = rw.subslice(1, 2);
+					local a1: heap::*[u16] = arr_ro.subslice(1, 2);
+					local a2: heap::*[u16] = arr_rw.subslice(1, 2);
 					_ = (s1, s2, s3, a1, a2);
 				}
-				func bad(ro: heap::&[u32], arr_ro: heap::&[u16; 4]) {
-					_ = ro.subslice_mut(0, 1);
-					_ = arr_ro.subslice_mut(0, 1);
-				}
 			"});
-		case.diagnostics().assert_codes(&[
-			DiagnosticCode::TypeMistmatch,
-			DiagnosticCode::TypeMistmatch,
-		]);
+		case.diagnostics().assert_none();
 	}
 
 	#[test]
 	fn a_load_reads_a_stack_value() {
 		let case = TestCase::new(indoc! {"
 				memory heap: u32;
-				func f<M: Memory, T>(p: M::&T) { local x = p.*; }
-				func g<M: Memory, T: StackValue + Sized>(p: M::&T) -> T { p.* }
-				func h(p: heap::&[u8; 2]) { local x = p.*; }
+				func f<M: Memory, T>(p: M::*T) { local x = p.*; }
+				func g<M: Memory, T: Copy + Sized>(p: M::*T) -> T { p.* }
+				func h(p: heap::*[u8; 2]) { local x = p.*; }
 			"});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::TraitBoundViolation,
@@ -11326,11 +11396,11 @@ mod tests {
 	#[test]
 	fn a_pointer_to_an_unbounded_parameter_may_be_fat() {
 		let case = TestCase::new(indoc! {"
-				func thin<M: Memory, T: Sized>(p: M::&T) -> M::Size {
+				func thin<M: Memory, T: Sized>(p: M::*T) -> M::Size {
 					intrinsics::transmute(p)
 				}
-				func fat<M: Memory, T>(p: M::&T) -> M::Size { intrinsics::transmute(p) }
-				func any<M: Memory, T>(p: M::&T) -> M::&T { p }
+				func fat<M: Memory, T>(p: M::*T) -> M::Size { intrinsics::transmute(p) }
+				func any<M: Memory, T>(p: M::*T) -> M::*T { p }
 			"});
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::AssocTypeEqualityMismatch]);
@@ -11341,12 +11411,11 @@ mod tests {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
 				const GREETING: [u8; 5] = "hello";
-				const SHORT: heap::&[u8; 4] = GREETING;
-				const WORDS: heap::&[u16] = GREETING;
-				const MUTABLE: heap::*[u8] = GREETING;
+				const SHORT: heap::*[u8; 4] = GREETING;
+				const WORDS: heap::*[u16] = GREETING;
 				func f() {
-					local s: heap::&[u8] = GREETING;
-					local t: heap::&[u8; _] = "abc";
+					local s: heap::*[u8] = GREETING;
+					local t: heap::*[u8; _] = "abc";
 					local u = "abc";
 					local v = GREETING;
 					local w = "a" + "b";
@@ -11355,13 +11424,12 @@ mod tests {
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::ArraySizeMismatch,
 			DiagnosticCode::TypeMistmatch,
-			DiagnosticCode::TypeMistmatch,
 			DiagnosticCode::TraitBoundViolation,
 			DiagnosticCode::TraitBoundViolation,
 			DiagnosticCode::TraitBoundViolation,
 		]);
 		case.diagnostics().assert_error_saying(
-			"this constant holds 5 elements, but `heap::&[u8; 4]` holds 4",
+			"this constant holds 5 elements, but `heap::*[u8; 4]` holds 4",
 		);
 		case.diagnostics()
 			.assert_error_saying("cannot apply `+` to a string literal");
@@ -11377,27 +11445,17 @@ mod tests {
 	}
 
 	#[test]
-	fn a_method_of_a_slice_takes_its_ownership_from_the_receiver() {
-		let case = TestCase::new(indoc! {"
-				memory heap: u32;
-				func f(a: heap::&[u8; 2]) { a.as_slice_mut(); }
-			"});
-		case.diagnostics()
-			.assert_codes(&[DiagnosticCode::TypeMistmatch]);
-	}
-
-	#[test]
 	fn an_element_is_a_place_in_the_slice() {
 		let case = TestCase::new(indoc! {"
 				memory heap: u32;
-				func f(s: heap::&[u8], a: heap::*[u16; 4], m: heap::&[heap::&[u8]]) {
+				func f(s: heap::*[u8], a: heap::*[u16; 4], m: heap::*[heap::*[u8]]) {
 					local e: u8 = s[0];
 					a[1] = 5;
 					a[2] += 1;
-					local r: heap::&u8 = m[0][1].&;
+					local r: heap::*u8 = m[0][1].&;
 				}
-				func g<M: Memory, S: Slice::{ Value: StackValue }>(
-					s: M::&S,
+				func g<M: Memory, S: Slice::{ Value: Copy }>(
+					s: M::*S,
 					i: M::Size,
 				) -> S::Value {
 					s[i]
@@ -11423,18 +11481,15 @@ mod tests {
 		let case = TestCase::new(indoc! {"
 				memory heap: u32;
 				struct Header(len: u32, mut data: [u8; 4]);
-				func f(h: heap::*Header, s: heap::&[u8], m: heap::&[[u8; 2]]) {
+				func f(h: heap::*Header, s: heap::*[u8], m: heap::*[[u8; 2]]) {
 					h.data[1] = 5;
 					local a: u8 = s.*[0];
 					local b: u8 = m[1][0];
 				}
-				func g(h: heap::&Header) { h.data[0] = 1; }
-				func k(h: heap::&Header) { local x = h.len[0]; }
+				func k(h: heap::*Header) { local x = h.len[0]; }
 			"});
-		case.diagnostics().assert_codes(&[
-			DiagnosticCode::CannotMutateImmutable,
-			DiagnosticCode::CannotIndex,
-		]);
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::CannotIndex]);
 		assert_eq!(
 			case.shape("f"),
 			"(block \
@@ -11445,98 +11500,10 @@ mod tests {
 	}
 
 	#[test]
-	fn an_element_of_a_shared_slice_is_read_only() {
-		let case = TestCase::new(indoc! {"
-				memory heap: u32;
-				func f(s: heap::&[u8]) { s[0] = 1; }
-			"});
-		case.diagnostics()
-			.assert_codes(&[DiagnosticCode::CannotMutateImmutable]);
-	}
-
-	#[test]
-	fn an_exclusive_pointer_fits_a_shared_one() {
-		let case = TestCase::new(indoc! {"
-				memory heap: u32;
-				memory other: u32;
-				func read(s: heap::&[u8]) {}
-				func f(s: heap::*[u8]) {
-					read(s);
-					local t: heap::&[u8] = s;
-				}
-				func g(s: heap::&[u8]) -> heap::*[u8] { s }
-				func h(s: other::*[u8]) { read(s); }
-				func first<M: Memory>(s: M::&[u8]) {}
-				func i(s: heap::*[u8]) { first(s); }
-			"});
-		case.diagnostics().assert_codes(&[
-			DiagnosticCode::TypeMistmatch,
-			DiagnosticCode::TypeMistmatch,
-		]);
-	}
-
-	#[test]
-	fn a_tuple_element_is_a_coercion_site() {
-		let case = TestCase::new(indoc! {"
-				memory heap: u32;
-				func f(s: heap::*[u8]) -> (u8, heap::&[u8]) { (1, s) }
-				func g(s: heap::*[u8]) -> (Ordering, heap::&[u8]) {
-					(Ordering::Less, s)
-				}
-				func h(s: heap::&[u8]) -> (Ordering, heap::*[u8]) {
-					(Ordering::Less, s)
-				}
-			"});
-		case.diagnostics()
-			.assert_codes(&[DiagnosticCode::TypeMistmatch]);
-		// The element is replaced by the shared pointer, not only retyped.
-		assert_eq!(case.shape("f"), "(block => (tuple 1 (.& (* s#0))))");
-		assert_eq!(case.shape("g"), "(block => (tuple Less (.& (* s#0))))");
-	}
-
-	#[test]
-	fn a_value_handed_to_its_context_is_a_coercion_site() {
-		let case = TestCase::new(indoc! {"
-				memory heap: u32;
-				func read(s: heap::&[u8]) {}
-				func call(s: heap::*[u8]) { read(s); }
-				func result(s: heap::*[u8]) -> heap::&[u8] { block { s } }
-				func branches(
-					c: Bool,
-					s: heap::*[u8],
-					t: heap::&[u8],
-				) -> heap::&[u8] {
-					if (c) { s } else { t }
-				}
-				func arms(o: Ordering, s: heap::*[u8], t: heap::&[u8]) -> heap::&[u8] {
-					match (o) {
-						Ordering::Less => s,
-						Ordering::Equal => { s }
-						Ordering::Greater => t,
-					}
-				}
-				func early(c: Bool, s: heap::*[u8]) -> heap::&[u8] {
-					local r: heap::&[u8] = block :b {
-						if (c) { break :b s };
-						return s;
-					};
-					r
-				}
-			"});
-		case.diagnostics().assert_none();
-		assert_eq!(case.shape("call"), "(block (call read (.& (* s#0))))");
-		assert_eq!(case.shape("result"), "(block => (block => (.& (* s#0))))");
-		assert_eq!(
-			case.shape("branches"),
-			"(block => (if c#0 (block => (.& (* s#1))) (block => t#2)))"
-		);
-	}
-
-	#[test]
 	fn only_a_slice_or_an_array_is_indexed() {
 		let case = TestCase::new(indoc! {"
 				memory heap: u32;
-				func f(ps: heap::&heap::&[u8], o: Ordering) {
+				func f(ps: heap::*heap::*[u8], o: Ordering) {
 					local a: u8 = ps[0];
 					local b: u8 = o[0];
 					local c: u8 = 7[0];
@@ -11556,14 +11523,14 @@ mod tests {
 	fn a_field_is_reached_through_one_pointer() {
 		let case = TestCase::new(indoc! {"
 				memory heap: u32;
-				struct P(mut x: u32, next: heap::&P);
+				struct P(mut x: u32, next: heap::*P);
 				func f(p: heap::*P) {
 					local x: u32 = p.x;
 					p.x = 3;
 					local y: u32 = p.next.x;
 					local z: u32 = p.*.x;
 				}
-				func g(pp: heap::&heap::&P) -> u32 { pp.x }
+				func g(pp: heap::*heap::*P) -> u32 { pp.x }
 			"});
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::UnknownStructField]);
@@ -11582,10 +11549,10 @@ mod tests {
 	fn a_field_through_a_pointer_is_a_place() {
 		let case = TestCase::new(indoc! {"
 				memory heap: u32;
-				struct P(mut x: u32, next: heap::&P);
-				func f(p: heap::*P, s: heap::&[heap::&P], v: heap::&[P]) {
+				struct P(mut x: u32, next: heap::*P);
+				func f(p: heap::*P, s: heap::*[heap::*P], v: heap::*[P]) {
 					p.x += 1;
-					local r: heap::&u32 = p.x.&;
+					local r: heap::*u32 = p.x.&;
 					local a: u32 = (p.*).x;
 					local b: u32 = s[0].x;
 					local c: u32 = v[0].x;
@@ -11601,17 +11568,6 @@ mod tests {
 			 (local b#5 (load (. (* (load ([] (* s#1) 0))) x))) \
 			 (local c#6 (load (. ([] (* v#2) 0) x))))"
 		);
-	}
-
-	#[test]
-	fn a_field_through_a_shared_pointer_is_read_only() {
-		let case = TestCase::new(indoc! {"
-				memory heap: u32;
-				struct P(mut x: u32);
-				func f(p: heap::&P) { p.x = 1; }
-			"});
-		case.diagnostics()
-			.assert_codes(&[DiagnosticCode::CannotMutateImmutable]);
 	}
 
 	// ── Unfinished member accesses and paths ────────────────────────────
@@ -11753,7 +11709,7 @@ mod tests {
 	#[test]
 	fn a_type_with_an_error_inside_is_reported_once() {
 		let case = TestCase::new(
-			"memory heap: u32;\nfunc f() {\n    local a: heap::&[u8; NOPE] = [0; 4];\n}\n",
+			"memory heap: u32;\nfunc f() {\n    local a: heap::*[u8; NOPE] = [0; 4];\n}\n",
 		);
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::UndeclaredIdentifier]);
@@ -11805,15 +11761,15 @@ mod tests {
 		for source in [
 			"func f<T: Tr>() {\n    local a = <T as Tr>::\n}\n",
 			"func f<T: Tr>(a: <T as Tr>::) {}\n",
-			"memory heap: u32;\nfunc f<T: Array>(a: heap::&[u8; <T as Array>::]) {}\n",
+			"memory heap: u32;\nfunc f<T: Array>(a: heap::*[u8; <T as Array>::]) {}\n",
 		] {
 			assert_recovered(&format!("{qualified}{source}"), namespace);
 		}
 		// An array's length: in a signature, a local's type and a repeat.
 		for source in [
-			"memory heap: u32;\nfunc f(a: heap::&[u8; ]) {}\n",
-			"memory heap: u32;\nfunc f() {\n    local a: heap::&[u8; ] = [0; 4];\n}\n",
-			"memory heap: u32;\nfunc f() {\n    local a: heap::&[u8; 4] = [0; ];\n}\n",
+			"memory heap: u32;\nfunc f(a: heap::*[u8; ]) {}\n",
+			"memory heap: u32;\nfunc f() {\n    local a: heap::*[u8; ] = [0; 4];\n}\n",
+			"memory heap: u32;\nfunc f() {\n    local a: heap::*[u8; 4] = [0; ];\n}\n",
 		] {
 			assert_recovered(source, unexpected);
 		}
@@ -11933,7 +11889,7 @@ mod tests {
 				need::<T = Pair>();
 				need::<T = (u8, u64)>();
 				need::<T = [u16; 4]>();
-				need::<T = heap::&[u8]>();
+				need::<T = heap::*[u8]>();
 				need::<T = M::*T>();
 				need::<T = S>();
 			}
@@ -12010,9 +11966,9 @@ mod tests {
 		let case = TestCase::new(indoc! {"
 			memory heap: u32;
 			struct WithRef(f: funcref);
-			func deref_ref(p: heap::&funcref) -> funcref { p.* }
-			func field_ref(p: heap::&WithRef) -> funcref { p.f }
-			func deref_param<M: Memory, T>(p: M::&T) { local _ = p.*; }
+			func deref_ref(p: heap::*funcref) -> funcref { p.* }
+			func field_ref(p: heap::*WithRef) -> funcref { p.f }
+			func deref_param<M: Memory, T>(p: M::*T) { local _ = p.*; }
 		"});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::TraitBoundViolation,
@@ -12192,7 +12148,7 @@ mod tests {
 				pub func self_len() -> u32 { take::<N = Self::LEN>() }
 			}
 			impl S: HasLen { const LEN: u32 = 16; }
-			struct Buf<const N: u32>(data: heap::&[u8; N]);
+			struct Buf<const N: u32>(data: heap::*[u8; N]);
 			func take<const N: u32>() -> u32 { N }
 			func flag<const F: Bool>() -> Bool { F }
 			func from_trait<T: HasLen>() -> u32 {
@@ -12488,7 +12444,7 @@ mod tests {
 		let ok = TestCase::new(indoc! {"
 			memory heap: u32;
 			struct Node(next: Node::Ptr);
-			impl Node { pub type Ptr = heap::&Node; }
+			impl Node { pub type Ptr = heap::*Node; }
 
 			trait Iter { type Item; }
 			struct P<I>(it: I);
@@ -12613,8 +12569,8 @@ mod tests {
 			struct S();
 			impl S: HasLen { const LEN: u32 = 4; }
 			impl S: Outer { type Inner = S; }
-			func take<T: Outer>(x: heap::&[u8; <T as Outer>::Inner::LEN]) {}
-			func call(x: heap::&[u8; 4]) { take::<T = S>(x); }
+			func take<T: Outer>(x: heap::*[u8; <T as Outer>::Inner::LEN]) {}
+			func call(x: heap::*[u8; 4]) { take::<T = S>(x); }
 		"});
 		chained.diagnostics().assert_none();
 
@@ -12627,7 +12583,7 @@ mod tests {
 					pub const N: u32 = 4;
 				}
 			}
-			func f(x: heap::&[u8; m::Secret::N]) {}
+			func f(x: heap::*[u8; m::Secret::N]) {}
 		"});
 		private_prefix
 			.diagnostics()
@@ -12641,11 +12597,11 @@ mod tests {
 			type Alias = E;
 			trait HasLen { const LEN: u32; }
 			func f<const N: u32, T: HasLen>(
-				a: heap::&[u8; N::<u32>],
-				b: heap::&[u8; K::<u32>],
-				c: heap::&[u8; E::A::<u32>],
-				d: heap::&[u8; Alias::A::<u32>],
-				e: heap::&[u8; <T as HasLen>::LEN::<u32>],
+				a: heap::*[u8; N::<u32>],
+				b: heap::*[u8; K::<u32>],
+				c: heap::*[u8; E::A::<u32>],
+				d: heap::*[u8; Alias::A::<u32>],
+				e: heap::*[u8; <T as HasLen>::LEN::<u32>],
 			) {}
 		"});
 		bad_args.diagnostics().assert_codes(&[
@@ -12758,7 +12714,7 @@ mod tests {
 	fn infer_vars_select_trait_members_by_head_and_require_known_heads() {
 		let case = TestCase::new(indoc! {"
 			trait Tag: StackValue {
-				func tag(self: Self) -> u32;
+				func tag(&self: Self) -> u32;
 			}
 			struct W<T>(v: T);
 			impl<T: StackValue> W<T> {
@@ -12766,7 +12722,7 @@ mod tests {
 				func take(self: Self, v: T) {}
 			}
 			impl<T: StackValue> W<T>: Tag {
-				func tag(self: Self) -> u32 { 1 }
+				func tag(&self: Self) -> u32 { 1 }
 			}
 
 			func ok() -> u32 {
@@ -12837,7 +12793,7 @@ mod tests {
 
 			func take_size<M: Memory>(n: M::Size) -> M::Size { n }
 
-			func after(p: heap::&[i32], i: u32) -> u32 {
+			func after(p: heap::*[i32], i: u32) -> u32 {
 				_ = p[i];
 				_ = p[1];
 				p.len()
@@ -12929,22 +12885,22 @@ mod tests {
 			memory heap: u32;
 			memory rodata: u32;
 			struct Point(x: i32, y: i32);
-			struct Entry(name: rodata::&String, id: u32);
+			struct Entry(name: rodata::*String, id: u32);
 			const BYTES: [u8; 3] = "xyz";
-			const PT: heap::&Point = static::<heap> Point(1, 2);
-			global G: heap::&Entry = static::<heap> Entry(static::<rodata> "add", 7);
+			const PT: heap::*Point = static::<heap> Point(1, 2);
+			global G: heap::*Entry = static::<heap> Entry(static::<rodata> "add", 7);
 
-			func take_str<M: Memory>(s: M::&String) {}
-			func take_u32<M: Memory>(p: M::&u32) {}
+			func take_str<M: Memory>(s: M::*String) {}
+			func take_u32<M: Memory>(p: M::*u32) {}
 
 			func f() {
 				local p = static::<heap> Point(1, 2);
 				local s = static::<heap> "hello";
-				local t: heap::&String = static::<heap> "hello";
-				local b: heap::&[u8] = static::<heap> "hello";
+				local t: heap::*String = static::<heap> "hello";
+				local b: heap::*[u8] = static::<heap> "hello";
 				local a = static::<heap> [(1: u8), 2, 3];
-				local sl: heap::&[u16] = static::<heap> [1, 2];
-				local from_const: heap::&[u8] = static::<heap> BYTES;
+				local sl: heap::*[u16] = static::<heap> [1, 2];
+				local from_const: heap::*[u8] = static::<heap> BYTES;
 				take_str(static::<heap> "inferred");
 				take_u32(static::<heap> 42);
 			}
@@ -12953,13 +12909,13 @@ mod tests {
 		assert_eq!(
 			case.locals("f"),
 			[
-				("p".into(), "heap::&Point".into()),
-				("s".into(), "heap::&[u8; 5]".into()),
-				("t".into(), "heap::&String".into()),
-				("b".into(), "heap::&[u8]".into()),
-				("a".into(), "heap::&[u8; 3]".into()),
-				("sl".into(), "heap::&[u16]".into()),
-				("from_const".into(), "heap::&[u8]".into()),
+				("p".into(), "heap::*Point".into()),
+				("s".into(), "heap::*[u8; 5]".into()),
+				("t".into(), "heap::*String".into()),
+				("b".into(), "heap::*[u8]".into()),
+				("a".into(), "heap::*[u8; 3]".into()),
+				("sl".into(), "heap::*[u16]".into()),
+				("from_const".into(), "heap::*[u8]".into()),
 			]
 		);
 	}

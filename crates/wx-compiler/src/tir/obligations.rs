@@ -653,11 +653,11 @@ impl Semantics {
 		let (what, fix) = match self.types.resolve(part) {
 			Type::Slice { .. } => (
 				"a slice, which Wasm cannot hold on the stack",
-				format!("hold a pointer to it instead: `M::&{typed}`"),
+				format!("hold a pointer to it instead: `M::*{typed}`"),
 			),
 			Type::Array { .. } => (
 				"an array, which Wasm cannot hold on the stack",
-				format!("hold a pointer to it instead: `M::&{typed}`"),
+				format!("hold a pointer to it instead: `M::*{typed}`"),
 			),
 			Type::ConstInt | Type::ConstFloat | Type::ConstChar => (
 				"an untyped constant, with no value at runtime",
@@ -1251,8 +1251,8 @@ mod tests {
 			"u32",
 			"Other",
 			"Wrapper<Self>",
-			"heap::&heap::&Self",
-			"heap::&Other",
+			"heap::*heap::*Self",
+			"heap::*Other",
 		] {
 			let source = format!(
 				"memory heap: u32; struct S(); struct Other(); struct Wrapper<T>(a: T); \
@@ -1314,13 +1314,13 @@ mod tests {
 			impl<T: StackValue> S<T> {
 				func explicit(self: Self) {}
 				func named(self: S<T>) {}
-				func shared(self: heap::&Self) {}
+				func shared(self: heap::*Self) {}
 				func exclusive(self: heap::*Self) {}
-				func generic<M: Memory>(self: M::&Self) {}
+				func generic<M: Memory>(self: M::*Self) {}
 				func associated(x: u32) {}
 			}
 			trait Tr: StackValue {
-				func shared<M: Memory>(self: M::&Self);
+				func shared<M: Memory>(self: M::*Self);
 				func exclusive<M: Memory>(self: M::*Self);
 			}
 			func free(x: u32) {}
@@ -1337,10 +1337,10 @@ mod tests {
 				func alias(self: Alias) {}
 				func pointer_alias(self: Ref) {}
 				func projected(self: Self::This) {}
-				func pointer_projected(self: heap::&Self::This) {}
+				func pointer_projected(self: heap::*Self::This) {}
 			}
 			type Alias = S;
-			type Ref = heap::&S;
+			type Ref = heap::*S;
 			trait Identity { type This: StackValue; }
 			impl S: Identity { type This = S; }
 		"});

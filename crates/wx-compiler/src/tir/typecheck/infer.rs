@@ -10,7 +10,6 @@
 use smallvec::SmallVec;
 use string_interner::symbol::SymbolU32;
 
-use crate::ast::Ownership;
 use crate::diagnostics::TextSpan;
 use crate::tir::body::ExprIdx;
 use crate::tir::types::{InferVarIdx, Type, TypeIndex, TypeInterner, TypeList};
@@ -190,11 +189,7 @@ impl InferenceTable {
 					})
 				}
 			}
-			Type::Pointer {
-				to,
-				memory,
-				ownership,
-			} => {
+			Type::Pointer { to, memory } => {
 				let next_to = self.resolve_readonly(types, to);
 				let next_memory = self.resolve_readonly(types, memory);
 				if next_to == to && next_memory == memory {
@@ -203,7 +198,6 @@ impl InferenceTable {
 					types.intern(Type::Pointer {
 						to: next_to,
 						memory: next_memory,
-						ownership,
 					})
 				}
 			}
@@ -432,11 +426,7 @@ impl InferenceTable {
 					})
 				}
 			}
-			Type::Pointer {
-				to,
-				memory,
-				ownership,
-			} => {
+			Type::Pointer { to, memory } => {
 				let next_to = self.resolve(types, to);
 				let next_memory = self.resolve(types, memory);
 				if next_to == to && next_memory == memory {
@@ -445,7 +435,6 @@ impl InferenceTable {
 					types.intern(Type::Pointer {
 						to: next_to,
 						memory: next_memory,
-						ownership,
 					})
 				}
 			}
@@ -629,28 +618,6 @@ impl InferenceTable {
 		a: TypeIndex,
 		b: TypeIndex,
 	) -> bool {
-		self.unify_inner(types, a, b, false)
-	}
-
-	/// Directed structural unification where `actual` is a value checked
-	/// against `expected`: allows an exclusive pointer `M::*T` where a shared
-	/// pointer `M::&T` is expected (since `expect` coerces it).
-	pub(super) fn unify_from_value(
-		&mut self,
-		types: &TypeInterner,
-		expected: TypeIndex,
-		actual: TypeIndex,
-	) -> bool {
-		self.unify_inner(types, expected, actual, true)
-	}
-
-	fn unify_inner(
-		&mut self,
-		types: &TypeInterner,
-		a: TypeIndex,
-		b: TypeIndex,
-		allow_shared_from_exclusive: bool,
-	) -> bool {
 		let a = self.shallow_resolve(types, a);
 		let b = self.shallow_resolve(types, b);
 		if a == b {
@@ -753,42 +720,21 @@ impl InferenceTable {
 					param: pb,
 					result: rb,
 				},
-			) => {
-				self.unify_inner(types, pa, pb, false)
-					&& self.unify_inner(types, ra, rb, false)
-			}
+			) => self.unify(types, pa, pb) && self.unify(types, ra, rb),
 			(
-				Type::Pointer {
-					to: ta,
-					memory: ma,
-					ownership: oa,
-				},
-				Type::Pointer {
-					to: tb,
-					memory: mb,
-					ownership: ob,
-				},
-			) if oa == ob
-				|| (allow_shared_from_exclusive
-					&& oa == Ownership::Shared
-					&& ob == Ownership::Exclusive) =>
-			{
-				self.unify_inner(types, ta, tb, false)
-					&& self.unify_inner(types, ma, mb, false)
-			}
+				Type::Pointer { to: ta, memory: ma },
+				Type::Pointer { to: tb, memory: mb },
+			) => self.unify(types, ta, tb) && self.unify(types, ma, mb),
 			(Type::Slice { of: oa }, Type::Slice { of: ob }) => {
-				self.unify_inner(types, oa, ob, false)
+				self.unify(types, oa, ob)
 			}
 			(Type::Singleton { value: va }, Type::Singleton { value: vb }) => {
-				self.unify_inner(types, va, vb, false)
+				self.unify(types, va, vb)
 			}
 			(
 				Type::Array { of: oa, length: la },
 				Type::Array { of: ob, length: lb },
-			) => {
-				self.unify_inner(types, oa, ob, false)
-					&& self.unify_inner(types, la, lb, false)
-			}
+			) => self.unify(types, oa, ob) && self.unify(types, la, lb),
 			// Projections (`Type::Alias`) are not injective and never unify
 			// structurally here; they wait for normalization.
 			_ => false,
@@ -807,7 +753,7 @@ impl InferenceTable {
 		let xs: SmallVec<[TypeIndex; 4]> = SmallVec::from_slice(types.list(xs));
 		let ys: SmallVec<[TypeIndex; 4]> = SmallVec::from_slice(types.list(ys));
 		for (x, y) in xs.into_iter().zip(ys) {
-			if !self.unify_inner(types, x, y, false) {
+			if !self.unify(types, x, y) {
 				return false;
 			}
 		}

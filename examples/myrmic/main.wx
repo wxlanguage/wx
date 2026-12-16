@@ -59,8 +59,8 @@ pub use outlet::Outlet;
 
 /// Copies the payload of the command, event, or init call into `buffer`,
 /// returning a readonly slice of the initialized prefix.
-pub func get_arguments(buffer: M::*[u8]) -> Result<M::&[u8]> {
-    local res = host::arguments::get_arguments(buffer).into_result();
+pub func get_arguments(&mut buffer: M::*[u8]) -> Result<M::*[u8]> {
+    local res = host::arguments::get_arguments(&mut buffer).into_result();
     if (res.is_err()) { return Result::err(res.status(), "") };
     local len = res.unwrap();
     if (len > buffer.len()) { return Result::err(Status::ENOMEM, "") };
@@ -74,6 +74,6 @@ pub func expect_void_args(arg_size: u32) -> Status {
 }
 
 /// Records a UTF-8 error message in the host's error queue for this cell.
-pub func report_error(message: M::&[u8]) -> Status {
-    host::error::report_error(message)
+pub func report_error(&message: M::*[u8]) -> Status {
+    host::error::report_error(&message)
 }

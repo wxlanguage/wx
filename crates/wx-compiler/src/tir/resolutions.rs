@@ -2111,7 +2111,7 @@ mod tests {
 			memory heap: u32;
 			const x: u32 = 5;
 			const y: u32 = 6;
-			func f(x: u32) -> heap::&[u32] {
+			func f(x: u32) -> heap::*[u32] {
 			    [
 			        // here
 			        1,

@@ -229,7 +229,7 @@ fn test_format_uses_and_reexports_in_import_blocks() {
 			pub use super::types::*;
 
 			memory io: Width;
-			func send(bytes: io::&[Message]);
+			func send(bytes: io::*[Message]);
 		}
 
 		pub import "env" as env {
@@ -847,8 +847,8 @@ fn a_constant_parameter_and_arguments_format_without_const_on_arguments() {
 #[test]
 fn an_array_length_is_formatted_as_written() {
 	let case = TestCase::new(
-		"func f(a: heap::&[u8; N]) { local b = [0; T::SIZE]; \
-		 local c: heap::&[u8; _] = [0; _]; }\n",
+		"func f(a: heap::*[u8; N]) { local b = [0; T::SIZE]; \
+		 local c: heap::*[u8; _] = [0; _]; }\n",
 	);
 	let output = format(
 		&case.ast,
@@ -864,9 +864,9 @@ fn an_array_length_is_formatted_as_written() {
 	assert_eq!(
 		output,
 		indoc! {"
-            func f(a: heap::&[u8; N]) {
+            func f(a: heap::*[u8; N]) {
                 local b = [0; T::SIZE];
-                local c: heap::&[u8; _] = [0; _];
+                local c: heap::*[u8; _] = [0; _];
             }
         "}
 	);
@@ -875,8 +875,8 @@ fn an_array_length_is_formatted_as_written() {
 #[test]
 fn a_bracketed_constant_path_is_formatted_as_written() {
 	let source = indoc! {"
-        func f(a: heap::&[u8; <T as Array>::SIZE], b: Buffer<<A>::SIZE>) {
-            local c = [0; <heap::&[u8; 4]>::SIZE];
+        func f(a: heap::*[u8; <T as Array>::SIZE], b: Buffer<<A>::SIZE>) {
+            local c = [0; <heap::*[u8; 4]>::SIZE];
         }
     "};
 	let case = TestCase::new(source);
@@ -1223,6 +1223,9 @@ fn test_format_local_patterns() {
             local _ = 3;
             local (a,b) = pair;
             local (mut c,_) = pair;
+            local &  r = &x;
+            local &mut  w = &mut y;
+            local (&a,&mut b) = pair;
             local Point{mut x,y as renamed} = p;
             local Point{mut x as a,y=0} = p;
             local geom::Point{x,..} = p;
@@ -1250,6 +1253,9 @@ fn test_format_local_patterns() {
                 local _ = 3;
                 local (a, b) = pair;
                 local (mut c, _) = pair;
+                local &r = &x;
+                local &mut w = &mut y;
+                local (&a, &mut b) = pair;
                 local Point{ mut x, y as renamed } = p;
                 local Point{ mut x as a, y = 0 } = p;
                 local geom::Point{ x, .. } = p;
@@ -1933,12 +1939,12 @@ fn test_format_inline_blocks() {
 	// Single-statement if guard: fits → inline.
 	assert_eq!(
 		fmt(
-			"memory heap: Memory32; func check(data: heap::&[u8]) -> bool { if (data.len() < 4) { return false }; true }"
+			"memory heap: Memory32; func check(data: heap::*[u8]) -> bool { if (data.len() < 4) { return false }; true }"
 		),
 		indoc! {"
             memory heap: Memory32;
 
-            func check(data: heap::&[u8]) -> bool {
+            func check(data: heap::*[u8]) -> bool {
                 if (data.len() < 4) { return false };
                 true
             }
@@ -2088,12 +2094,12 @@ fn test_format_binary_chain_breaks_at_line_limit() {
 	// Long chain: exceeds 80 columns, each operand on its own line.
 	assert_eq!(
 		fmt(
-			"memory heap: Memory32; func read(data: heap::&[u8], off: u32) -> i32 { (data[off]: i32) | ((data[off + 1]: i32) << 8) | ((data[off + 2]: i32) << 16) | ((data[off + 3]: i32) << 24) }"
+			"memory heap: Memory32; func read(data: heap::*[u8], off: u32) -> i32 { (data[off]: i32) | ((data[off + 1]: i32) << 8) | ((data[off + 2]: i32) << 16) | ((data[off + 3]: i32) << 24) }"
 		),
 		indoc! {"
             memory heap: Memory32;
 
-            func read(data: heap::&[u8], off: u32) -> i32 {
+            func read(data: heap::*[u8], off: u32) -> i32 {
                 (data[off]: i32)
                     | ((data[off + 1]: i32) << 8)
                     | ((data[off + 2]: i32) << 16)
@@ -2448,7 +2454,7 @@ fn test_format_long_type_params_wrap() {
 	let case = TestCase::new(indoc! {"
         pub func memory_copy<Size: PointerSize, SrcMem: Memory::{
             Size == Size
-        }, DstMem: Memory::{ Size == Size }>(dst: DstMem::*u8, src: SrcMem::&u8, len: Size) {}
+        }, DstMem: Memory::{ Size == Size }>(dst: DstMem::*u8, src: SrcMem::*u8, len: Size) {}
     "});
 	let output = format(
 		&case.ast,
@@ -2468,7 +2474,7 @@ fn test_format_long_type_params_wrap() {
                 Size: PointerSize,
                 SrcMem: Memory::{ Size == Size },
                 DstMem: Memory::{ Size == Size },
-            >(dst: DstMem::*u8, src: SrcMem::&u8, len: Size) {}
+            >(dst: DstMem::*u8, src: SrcMem::*u8, len: Size) {}
         "},
 	);
 }
@@ -2476,7 +2482,7 @@ fn test_format_long_type_params_wrap() {
 #[test]
 fn test_format_address_of() {
 	let case = TestCase::new(indoc! {r#"
-        func f(ptr: &i32) {
+        func f(ptr: *i32) {
             local a = ptr.*.&;
         }
     "#});
@@ -2494,7 +2500,7 @@ fn test_format_address_of() {
 	assert_eq!(
 		output,
 		indoc! {r#"
-            func f(ptr: &i32) {
+            func f(ptr: *i32) {
                 local a = ptr.*.&;
             }
         "#}
@@ -3240,8 +3246,8 @@ fn where_clauses_end_item_headers() {
 			"import \"env\" as env {\n    func log(x: i32) where (Self: Eq);\n}\n",
 		),
 		(
-			"func as_ref<M: Memory>(self: M::&Self) -> M::&Self::Value where (Self: Slice::{ Value: Sized }, M: Eq) {}",
-			"func as_ref<M: Memory>(self: M::&Self) -> M::&Self::Value where (\n    Self: Slice::{ Value: Sized },\n    M: Eq,\n) {}\n",
+			"func as_ref<M: Memory>(self: M::*Self) -> M::*Self::Value where (Self: Slice::{ Value: Sized }, M: Eq) {}",
+			"func as_ref<M: Memory>(self: M::*Self) -> M::*Self::Value where (\n    Self: Slice::{ Value: Sized },\n    M: Eq,\n) {}\n",
 		),
 	] {
 		assert_eq!(checked_format(source, 80, 4), expected, "{source}");
@@ -3561,8 +3567,26 @@ impl Roles<'_> {
 				E::ObjectAccess { object: a, .. },
 				E::ObjectAccess { object: b, .. },
 			) => self.expr(a, b),
-			(E::Deref { pointer: a }, E::Deref { pointer: b })
-			| (E::AddressOf { value: a }, E::AddressOf { value: b }) => self.expr(a, b),
+			(E::Deref { pointer: a }, E::Deref { pointer: b }) => {
+				self.expr(a, b)
+			}
+			(
+				E::AddressOf { value: a, mode: ma },
+				E::AddressOf { value: b, mode: mb },
+			)
+			| (
+				E::Borrow {
+					operand: a,
+					mode: ma,
+				},
+				E::Borrow {
+					operand: b,
+					mode: mb,
+				},
+			) => {
+				assert_eq!(ma, mb);
+				self.expr(a, b);
+			}
 			(
 				E::Index {
 					object: a,
@@ -5051,7 +5075,7 @@ fn test_format_crlf_line_ending() {
         /// doc
         func f() {
             // c
-            local s: heap::&[u8] = \"a
+            local s: heap::*[u8] = \"a
         b\"; // trailing
         }
     "};
@@ -5168,12 +5192,12 @@ fn comments_in_type_lists_are_kept() {
 fn an_array_list_breaks_one_element_per_line_when_it_does_not_fit() {
 	assert_eq!(
 		checked_format(
-			"const C: heap::&[Command] = [Command(\"start\", \"greet and show this help\", Action::Start), Command(\"help\", \"show this help\", Action::Help)];",
+			"const C: heap::*[Command] = [Command(\"start\", \"greet and show this help\", Action::Start), Command(\"help\", \"show this help\", Action::Help)];",
 			80,
 			4,
 		),
 		indoc! {r#"
-            const C: heap::&[Command] = [
+            const C: heap::*[Command] = [
                 Command("start", "greet and show this help", Action::Start),
                 Command("help", "show this help", Action::Help),
             ];
@@ -5258,13 +5282,13 @@ fn a_broken_chain_keeps_its_first_method_on_a_plain_name_only() {
 fn a_number_table_fills_each_line() {
 	assert_eq!(
 		checked_format(
-			"const T: heap::&[i32] = [1, -2, 3]; const U: heap::&[u32] = [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5];",
+			"const T: heap::*[i32] = [1, -2, 3]; const U: heap::*[u32] = [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5];",
 			48,
 			4,
 		),
 		indoc! {"
-			const T: heap::&[i32] = [1, -2, 3];
-			const U: heap::&[u32] = [
+			const T: heap::*[i32] = [1, -2, 3];
+			const U: heap::*[u32] = [
 			    0x428a2f98, 0x71374491, 0xb5c0fbcf,
 			    0xe9b5dba5, 0x3956c25b, 0x59f111f1,
 			    0x923f82a4, 0xab1c5ed5,
@@ -5276,7 +5300,7 @@ fn a_number_table_fills_each_line() {
 	assert_eq!(
 		checked_format(
 			indoc! {"
-				const T: heap::&[u32] = [
+				const T: heap::*[u32] = [
 				    0, 0, 23, 0, // deny telnet
 				    6, 0, 80, 1, //
 				    // own line
@@ -5289,7 +5313,7 @@ fn a_number_table_fills_each_line() {
 			4,
 		),
 		indoc! {"
-			const T: heap::&[u32] = [
+			const T: heap::*[u32] = [
 			    0, 0, 23, 0, // deny telnet
 			    6, 0, 80, 1, //
 			    // own line
@@ -5392,17 +5416,17 @@ fn a_nested_use_group_packs_until_it_breaks() {
 fn a_filled_line_counts_the_trailing_comma() {
 	let format = |source| checked_format(source, 24, 4);
 	assert_eq!(
-		format("const T: heap::&[u16] = [100, 200, 300, 4000];"),
+		format("const T: heap::*[u16] = [100, 200, 300, 4000];"),
 		indoc! {"
-			const T: heap::&[u16] = [
+			const T: heap::*[u16] = [
 			    100, 200, 300, 4000,
 			];
 		"},
 	);
 	assert_eq!(
-		format("const T: heap::&[u32] = [100, 200, 300, 40000];"),
+		format("const T: heap::*[u32] = [100, 200, 300, 40000];"),
 		indoc! {"
-			const T: heap::&[u32] = [
+			const T: heap::*[u32] = [
 			    100, 200, 300,
 			    40000,
 			];

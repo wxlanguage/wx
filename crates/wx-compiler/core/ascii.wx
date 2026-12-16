@@ -1,6 +1,6 @@
 typeset AsciiScalar { Char, u8 }
 
-pub trait Ascii: AsciiScalar + PartialOrd {
+pub trait Ascii: AsciiScalar + PartialOrd + Copy {
     func to_ascii_uppercase(self: Self) -> Self;
     func to_ascii_lowercase(self: Self) -> Self;
 

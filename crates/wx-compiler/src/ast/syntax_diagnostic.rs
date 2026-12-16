@@ -249,7 +249,7 @@ impl SyntaxDiagnostic {
 					))
 					.with_label(
 						Label::primary(file_id, received.span)
-							.with_message("expected an identifier, `*`, or `&` here"),
+							.with_message("expected an identifier or `*` here"),
 					)
 			}
 			Self::ExpectedUsePath { received } => Diagnostic::error()

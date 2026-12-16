@@ -217,6 +217,14 @@ pub struct Spanned<T> {
 
 impl<T: Copy> Copy for Spanned<T> {}
 
+/// How a borrow accesses its operand: `&` (shared) or `&mut` (exclusive).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
+pub enum BorrowMode {
+	Shared,
+	Exclusive,
+}
+
 /// An expression, in its file's [`AST`]: children by id, lists by
 /// [`List`], its span in the column beside it.
 #[derive(Clone, Copy)]
@@ -278,9 +286,15 @@ pub enum Expression {
 	Deref {
 		pointer: ExprId,
 	},
-	/// `{expr}.&` — always produces a shared reference.
+	/// `{expr}.&` or `{expr}.&mut` — borrows the address of a memory place.
 	AddressOf {
 		value: ExprId,
+		mode: BorrowMode,
+	},
+	/// `&{expr}` or `&mut {expr}` — borrows a place as a value view.
+	Borrow {
+		mode: BorrowMode,
+		operand: ExprId,
 	},
 	/// `return {expr}`
 	Return {
@@ -667,7 +681,7 @@ pub enum ConstPath {
 		root: QualifiedRootId,
 		segments: List<PathSegment>,
 	},
-	/// `<Type>::NAME`, for a type no path names (`<heap::&[u8; 4]>::SIZE`).
+	/// `<Type>::NAME`, for a type no path names (`<heap::*[u8; 4]>::SIZE`).
 	Grouped {
 		inner: TypeId,
 		segments: List<PathSegment>,
@@ -768,16 +782,6 @@ pub enum GenericBindingKind {
 
 const _: () = assert!(size_of::<GenericBinding>() <= 24);
 
-/// `*T` = exclusive pointer/slice/array, `&T` = shared, always read-only.
-/// No enforcement of "only one exclusive value at a time" — this is a naming
-/// convention carried through the type system, not a move-checker.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
-pub enum Ownership {
-	Exclusive,
-	Shared,
-}
-
 #[derive(Clone, Copy)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
 pub enum TypeExpression {
@@ -808,15 +812,14 @@ pub enum TypeExpression {
 		params_span: TextSpan,
 		result: Option<TypeId>,
 	},
-	/// `*u8` or `&u8`; `heap::*u8` names the memory it points into, and
-	/// `heap::&[u8]` is a pointer to the slice `[u8]`. The parser accepts
+	/// `*u8`; `heap::*u8` names the memory it points into, and
+	/// `heap::*[u8]` is a pointer to the slice `[u8]`. The parser accepts
 	/// an untagged pointer and the type checker reports it, since a pointer
 	/// always needs its memory. The tag is carried on the pointer itself
 	/// (rather than as a separate wrapper node) so only a pointer can ever
 	/// be tagged, a constraint the parser otherwise has to enforce by hand
 	/// against an arbitrary inner type expression.
 	Pointer {
-		ownership: Ownership,
 		memory: Option<List<PathSegment>>,
 		inner: TypeId,
 	},
@@ -867,10 +870,11 @@ const _: () = assert!(size_of::<BoundExpression>() <= 24);
 pub enum Pattern {
 	/// `_`
 	Wildcard,
-	/// `[mut] name`. A binding written `mut` starts at it, so its span is
-	/// [`AST::pattern_mut_span`].
+	/// `name`, `mut name`, `&name` or `&mut name`: how it binds, as a
+	/// parameter is written. A binding with a modifier starts at it, so
+	/// its span gives it back ([`AST::pattern_modifier`]).
 	Binding {
-		mutable: bool,
+		modifier: ModifierKind,
 		name: Spanned<SymbolU32>,
 	},
 	/// A constant, named by a path: `const MAX`, `Ordering::Less`,
@@ -1014,14 +1018,61 @@ pub fn rest_span(at: TextOffset) -> TextSpan {
 	TextSpan::new(at, at + 2)
 }
 
+/// How a binding is modified before its name: plain (`x`), reassignable
+/// (`mut x`), shared borrow (`&x`), or exclusive borrow (`&mut x`).
+/// These four states are mutually exclusive: a borrowed binding is never
+/// itself reassignable.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
+pub enum BindingModifier {
+	None,
+	Mut(TextOffset),
+	Shared(TextOffset),
+	Exclusive(TextSpan),
+}
+
+/// A [`BindingModifier`] without where it is written, for a pattern, whose
+/// span starts at it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
+pub enum ModifierKind {
+	None,
+	Mut,
+	Shared,
+	Exclusive,
+}
+
+impl BindingModifier {
+	pub fn mut_span(self) -> Option<TextSpan> {
+		match self {
+			Self::Mut(at) => Some(Keyword::Mut.span_at(at)),
+			Self::None | Self::Shared(_) | Self::Exclusive(_) => None,
+		}
+	}
+
+	pub fn borrow(self) -> Option<Spanned<BorrowMode>> {
+		match self {
+			Self::Shared(at) => Some(Spanned {
+				inner: BorrowMode::Shared,
+				span: TextSpan::new(at, at + 1),
+			}),
+			Self::Exclusive(span) => Some(Spanned {
+				inner: BorrowMode::Exclusive,
+				span,
+			}),
+			Self::None | Self::Mut(_) => None,
+		}
+	}
+}
+
 #[derive(Clone, Copy)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
-/// What a parameter or a field is bound to, written before its `:`: `name`
-/// or `mut name`. There is no `_`: a parameter's or a field's name is part
-/// of its item's interface (a call or a construction by name, `.name`), and
-/// a value is dropped with the `_` pattern instead.
+/// What a parameter or a field is bound to, written before its `:`: `name`,
+/// `mut name`, `&name`, or `&mut name`. There is no `_`: a parameter's or a
+/// field's name is part of its item's interface (a call or a construction by
+/// name, `.name`), and a value is dropped with the `_` pattern instead.
 pub struct Binding {
-	pub mut_at: Option<TextOffset>,
+	pub modifier: BindingModifier,
 	pub name: Spanned<SymbolU32>,
 }
 
@@ -1030,14 +1081,22 @@ impl Binding {
 	/// the error symbol, at the empty span where the name goes. The parser
 	/// has reported it, so the slot is kept, unnamed, and nothing reports it
 	/// again.
-	pub fn missing(mut_at: Option<TextOffset>, at: TextOffset) -> Self {
+	pub fn missing(modifier: BindingModifier, at: TextOffset) -> Self {
 		Self {
-			mut_at,
+			modifier,
 			name: Spanned {
 				inner: Keyword::Error.symbol(),
 				span: TextSpan::new(at, at),
 			},
 		}
+	}
+
+	pub fn mut_span(self) -> Option<TextSpan> {
+		self.modifier.mut_span()
+	}
+
+	pub fn borrow(self) -> Option<Spanned<BorrowMode>> {
+		self.modifier.borrow()
 	}
 
 	/// Whether no name is written here: the parser reported it already.
@@ -1049,7 +1108,7 @@ impl Binding {
 #[derive(Clone, Copy)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
 /// A parameter, written like a struct field: `binding: Type`. The receiver
-/// is `self: Type`.
+/// is `self: Type` (or `&self: Type` / `&mut self: Type`).
 pub struct FunctionParam {
 	pub binding: Binding,
 	/// `None` when none is written: inferred where something gives it,
@@ -2108,15 +2167,26 @@ impl AST {
 		self.patterns.spans[usize::from(id)]
 	}
 
-	/// The `mut` of a binding written with one, which the pattern starts
-	/// at.
-	pub fn pattern_mut_span(&self, id: PatId) -> Option<TextSpan> {
-		match self.pattern(id) {
-			Pattern::Binding { mutable: true, .. } => {
-				Some(Keyword::Mut.span_at(self.pattern_span(id).start))
-			}
-			_ => None,
+	/// The modifier of a binding pattern, where it is written: the pattern
+	/// starts at it. `None` for any other pattern.
+	pub fn pattern_modifier(&self, id: PatId) -> BindingModifier {
+		let Pattern::Binding { modifier, .. } = self.pattern(id) else {
+			return BindingModifier::None;
+		};
+		let start = self.pattern_span(id).start;
+		match modifier {
+			ModifierKind::None => BindingModifier::None,
+			ModifierKind::Mut => BindingModifier::Mut(start),
+			ModifierKind::Shared => BindingModifier::Shared(start),
+			ModifierKind::Exclusive => BindingModifier::Exclusive(
+				TextSpan::new(start, start + "&mut".len() as u32),
+			),
 		}
+	}
+
+	/// The `mut` of a binding written with one.
+	pub fn pattern_mut_span(&self, id: PatId) -> Option<TextSpan> {
+		self.pattern_modifier(id).mut_span()
 	}
 
 	pub fn expr(&self, id: ExprId) -> Expression {

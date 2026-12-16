@@ -95,6 +95,8 @@ define_text! {
 		Dot              => ".",
 		DotStar          => ".*",
 		DotAmp           => ".&",
+		DotAmpMut        => ".&mut",
+		AmpMutSp         => "&mut ",
 		DotDot           => "..",
 		LBrace           => "{",
 		RBrace           => "}",
@@ -2113,12 +2115,20 @@ impl<'a> Builder<'a> {
 		ty: Option<ast::TypeId>,
 	) -> NodeId {
 		let name = self.symbol(binding.name.inner);
-		let binding = match binding.mut_at {
-			Some(_) => {
+		let binding = match binding.modifier {
+			ast::BindingModifier::None => name,
+			ast::BindingModifier::Mut(_) => {
 				let keyword = self.text(Text::Mut);
 				self.arena.concat(&[keyword, name])
 			}
-			None => name,
+			ast::BindingModifier::Shared(_) => {
+				let prefix = self.text(Text::Amp);
+				self.arena.concat(&[prefix, name])
+			}
+			ast::BindingModifier::Exclusive(_) => {
+				let prefix = self.text(Text::AmpMutSp);
+				self.arena.concat(&[prefix, name])
+			}
 		};
 		// A type left out is printed as written: the checker infers it or
 		// reports it.
@@ -3105,13 +3115,25 @@ impl<'a> Builder<'a> {
 				let dot_star = self.text(Text::DotStar);
 				self.arena.concat(&[ptr_id, dot_star])
 			}
-			ast::Expression::AddressOf { value } => {
+			ast::Expression::AddressOf { value, mode } => {
 				let val_id = self.build_expression_at(
 					value,
 					ExpressionPosition::PostfixReceiver,
 				);
-				let suffix = self.text(Text::DotAmp);
+				let suffix = self.text(match mode {
+					ast::BorrowMode::Shared => Text::DotAmp,
+					ast::BorrowMode::Exclusive => Text::DotAmpMut,
+				});
 				self.arena.concat(&[val_id, suffix])
+			}
+			ast::Expression::Borrow { mode, operand } => {
+				let prefix = self.text(match mode {
+					ast::BorrowMode::Shared => Text::Amp,
+					ast::BorrowMode::Exclusive => Text::AmpMutSp,
+				});
+				let operand_id = self
+					.build_expression_at(operand, ExpressionPosition::Operand);
+				self.arena.concat(&[prefix, operand_id])
 			}
 			ast::Expression::ArrayList { elements } => {
 				let span = ast.expr_span(expression);
@@ -3187,12 +3209,23 @@ impl<'a> Builder<'a> {
 		let ast = self.ast;
 		match ast.pattern(pattern) {
 			ast::Pattern::Wildcard => out.push(self.text(Text::Underscore)),
-			ast::Pattern::Binding { mutable, name } => {
-				if mutable {
+			ast::Pattern::Binding { modifier, name } => match modifier {
+				ast::ModifierKind::None => out.push(self.symbol(name.inner)),
+				ast::ModifierKind::Mut => {
 					out.push(self.text(Text::Mut));
+					out.push(self.symbol(name.inner));
 				}
-				out.push(self.symbol(name.inner));
-			}
+				ast::ModifierKind::Shared => {
+					let prefix = self.text(Text::Amp);
+					let name = self.symbol(name.inner);
+					out.push(self.arena.concat(&[prefix, name]));
+				}
+				ast::ModifierKind::Exclusive => {
+					let prefix = self.text(Text::AmpMutSp);
+					let name = self.symbol(name.inner);
+					out.push(self.arena.concat(&[prefix, name]));
+				}
+			},
 			ast::Pattern::Constant { path } => {
 				let path = ast.list(path);
 				// A path of one segment can only be a constant the author
@@ -3699,17 +3732,13 @@ impl<'a> Builder<'a> {
 					None => params,
 				}
 			}
-			ast::TypeExpression::Pointer {
-				ownership,
-				memory,
-				inner,
-			} => {
+			ast::TypeExpression::Pointer { memory, inner } => {
 				let mut items: Vec<NodeId> = Vec::new();
 				self.build_memory_tag(
 					&mut items,
 					memory.map(|memory| ast.list(memory)),
 				);
-				items.push(self.text(ownership_sigil(ownership)));
+				items.push(self.text(Text::Star));
 				items.push(self.build_type_expression(inner));
 				self.arena.concat(&items)
 			}
@@ -4202,13 +4231,6 @@ struct Command {
 	id: NodeId,
 	indent: usize,
 	mode: RenderMode,
-}
-
-fn ownership_sigil(ownership: ast::Ownership) -> Text {
-	match ownership {
-		ast::Ownership::Exclusive => Text::Star,
-		ast::Ownership::Shared => Text::Amp,
-	}
 }
 
 pub fn format(

@@ -19,23 +19,26 @@ func is_space(byte: u8) -> Bool {
 }
 
 func print(
-    scratch: wasi::IoScratch,
-    digits: heap::*[u8],
+    &mut scratch: wasi::IoScratch,
+    &mut digits: heap::*[u8],
     value: u32,
-    separator: heap::&[u8],
+    &separator: heap::*[u8],
 ) {
     Fd::STDOUT
         .write_all(
-            scratch,
-            value.format(string::Builder::new(digits)).finish().as_bytes(),
+            &mut scratch,
+            &value
+                .format(string::Builder::new(digits.subslice(0, DECIMAL_LEN)))
+                .finish()
+                .as_bytes(),
         )
         .or_exit();
-    Fd::STDOUT.write_all(scratch, separator).or_exit();
+    Fd::STDOUT.write_all(&mut scratch, &separator).or_exit();
 }
 
 func main() {
     local arena = alloc::BumpAllocator::<Mem = heap>::bootstrap(heap);
-    local scratch = wasi::IoScratch::new_in(arena);
+    local mut scratch = wasi::IoScratch::new_in(&mut arena);
     local buffer = arena.allocate_slice_uninit::<T = u8>(4096);
     local digits = arena.allocate_slice_uninit::<T = u8>(DECIMAL_LEN);
     // `in_word`: whether the previous byte, in this chunk or an earlier one,
@@ -46,7 +49,7 @@ func main() {
         bytes: u32 = 0,
         in_word = False,
     ) {
-        local chunk = Fd::STDIN.read(scratch, buffer).or_exit();
+        local chunk = Fd::STDIN.read(&mut scratch, &mut buffer).or_exit();
         if (chunk.len() == 0) { break (lines, words, bytes) };
         local (lines, words, in_word) = loop (
             i: u32 = 0,
@@ -62,9 +65,9 @@ func main() {
         };
         (lines, words, bytes + chunk.len(), in_word)
     };
-    print(scratch, digits, lines, " ");
-    print(scratch, digits, words, " ");
-    print(scratch, digits, bytes, "\n");
+    print(&mut scratch, &mut digits, lines, " ");
+    print(&mut scratch, &mut digits, words, " ");
+    print(&mut scratch, &mut digits, bytes, "\n");
 }
 
 export {
