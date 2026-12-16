@@ -8,6 +8,10 @@ the design for when something else needs one: a trait whose impls are
 written by users with a member that takes parameters (a collection family's
 `type Of<T>`, say). Nothing planned does yet.
 
+Revisited 2026-11-25: `pointee-and-sized.md` brings the pointee-side
+`Pointee` trait back, with `type Metadata<Size: PointerSize>`, as the
+planned first user.
+
 When to revisit: after generic constants (`const N<S: PointerSize>`), which
 need the same pieces (a frame for a member's own parameters, flat
 arguments `[Self, own…]`, per-instance values) and make GATs cheap. A GAT
@@ -127,3 +131,39 @@ What carries over from rustc:
 3. Conformance in `contract_env`: count, bounds no stronger than the
    declaration's, the value meeting the declared bounds for every argument;
    impl values and trait defaults instantiated by rebasing.
+
+## Higher-ranked `for<...>` clauses (types, memories, and `const` arrays)
+
+When revisiting GATs and generic associated members, `for<...>` binders in
+`where` clauses can serve as one uniform universal-quantifier mechanism across
+three related needs:
+
+1. **Higher-ranked `Memory` / GAT bounds** (WX's counterpart to Rust's
+   `for<'a>`):
+   ```wx
+   where (for<M: Memory> F: Fn(M::&[u8]) -> u32)
+   where (for<S: PointerSize> T::Metadata<S>: Sized)
+   ```
+2. **Universally quantified `const` array predicates**, such as `Vector::shuffle`
+   with a constant array mask (`Type::ValueArray(TypeList)` in `TypeInterner`,
+   zero-sized via `mask: const MASK`):
+   ```wx
+   func shuffle<const MASK: [u8; Self::LANES]>(
+       self: Self,
+       other: Self,
+       mask: const MASK,
+   ) -> Self where (
+       for<const I: int where (const I >= 0, const I < Self::LANES)>
+           const MASK[I] < Self::SHUFFLE_LANES,
+   )
+   ```
+   (Potentially with range shorthand `for<const I in 0..Self::LANES>` later.)
+
+Why an explicit guard on `I` instead of implicit array-domain inference:
+- It stays unambiguous when `I` appears in multiple places (e.g.
+  `const MASK[I] <= MASK[I + 1]` needs `I < LEN - 1`, not `I < LEN`).
+- It reuses the existing generic-parameter and `where`-clause grammar without
+  inventing array-only quantifier syntax (`MASK[_]`).
+- In `ConstGraph`, concrete `Type::ValueArray` arguments check the body for
+  every `I` in `0..N`, while abstract array parameters introduce a Skolem node
+  `I` (with `0 <= I < N`) and a symbolic `MASK[I]` node.

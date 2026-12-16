@@ -15,8 +15,9 @@
 use codespan_reporting::diagnostic::{Diagnostic, Label};
 use string_interner::symbol::SymbolU32;
 
+use super::infer::PendingCheck;
 use super::{BodyBuilder, SelectedMethod};
-use crate::ast::{self, BinaryOp, Ownership, Spanned};
+use crate::ast::{self, BinaryOp, Spanned};
 use crate::diagnostics::{DiagnosticCode, SourceSpan, TextSpan};
 use crate::symbols::Keyword;
 use crate::tir::body::{
@@ -80,30 +81,38 @@ impl BodyBuilder<'_, '_> {
 			ast::Expression::Index { object, index } => {
 				self.build_index(object, index, span)
 			}
-			ast::Expression::Path(segments) => Operand::Value(self.build_path(
-				ast.list(segments),
-				TypeIndex::INFER,
-				span,
-			)),
-			_ => Operand::Value(self.build(expr, TypeIndex::INFER)),
+			ast::Expression::Ident(name) => {
+				let segment =
+					ast::PathSegment::new(Spanned { inner: name, span });
+				Operand::Value(self.build_path(&[segment], None, span))
+			}
+			ast::Expression::Path(segments) => {
+				Operand::Value(self.build_path(ast.list(segments), None, span))
+			}
+			_ => Operand::Value(self.build(expr, None)),
 		}
 	}
 
 	/// `pointer.*`: the place the pointer points at, in its memory.
 	fn build_deref(&mut self, pointer: ast::ExprId, span: TextSpan) -> Operand {
-		let pointer = self.build(pointer, TypeIndex::INFER);
-		let pointer_ty = self.body.ty(pointer);
+		let pointer = self.build(pointer, None);
+		let pointer_ty = self.require_known_head(self.body.ty(pointer));
 		match *self.sema.types.resolve(pointer_ty) {
-			Type::Pointer {
-				to,
-				memory,
-				ownership,
-			} => Operand::Place(self.body.push_place(Place {
-				kind: PlaceKind::Deref { pointer, ownership },
-				ty: to,
-				memory,
-				span,
-			})),
+			Type::Pointer { to, memory } => {
+				let to = self.require_pointee(to, memory, span);
+				if to == TypeIndex::ERROR {
+					return Operand::Value(self.body.push(
+						ExprKind::Error,
+						TypeIndex::ERROR,
+						span,
+					));
+				}
+				Operand::Place(self.body.push_place(Place {
+					kind: PlaceKind::Deref { pointer, memory },
+					ty: to,
+					span,
+				}))
+			}
 			Type::Error => Operand::Value(self.body.push(
 				ExprKind::Error,
 				TypeIndex::ERROR,
@@ -112,7 +121,10 @@ impl BodyBuilder<'_, '_> {
 			_ => {
 				let found = self
 					.sema
-					.type_formatter(self.builder.strings)
+					.type_formatter_in(
+						self.builder.strings,
+						self.assumption_env,
+					)
 					.display_type(pointer_ty);
 				let at = self.context().source_span(pointer);
 				self.sema.diagnostics.push(
@@ -144,7 +156,7 @@ impl BodyBuilder<'_, '_> {
 		span: TextSpan,
 	) -> Operand {
 		let member = segment.ident;
-		if !segment.type_args.is_empty() {
+		if segment.type_args.is_some() {
 			self.sema.diagnostics.push(
 				Diagnostic::error()
 					.with_code(DiagnosticCode::TypeArgumentsNotAllowed.code())
@@ -159,21 +171,27 @@ impl BodyBuilder<'_, '_> {
 			);
 		}
 		let mut object = self.build_operand(object);
-		let mut object_ty = self.body.operand_ty(object);
-		if let Type::Pointer {
-			to,
-			memory,
-			ownership,
-		} = *self.sema.types.resolve(object_ty)
+		let mut object_ty =
+			self.require_known_head(self.body.operand_ty(object));
+		if let Type::Pointer { to, memory } =
+			*self.sema.types.resolve(object_ty)
 		{
+			let to = self.require_known_head(to);
+			let to = self.require_pointee(to, memory, span);
+			if to == TypeIndex::ERROR {
+				return Operand::Value(self.body.push(
+					ExprKind::Error,
+					TypeIndex::ERROR,
+					span,
+				));
+			}
 			let pointer = match object {
 				Operand::Place(place) => self.load(place),
 				Operand::Value(value) => value,
 			};
 			object = Operand::Place(self.body.push_place(Place {
-				kind: PlaceKind::Deref { pointer, ownership },
+				kind: PlaceKind::Deref { pointer, memory },
 				ty: to,
-				memory,
 				span: self.body.span(pointer),
 			}));
 			object_ty = to;
@@ -187,7 +205,6 @@ impl BodyBuilder<'_, '_> {
 		};
 		match object {
 			Operand::Place(object) => {
-				let memory = self.body.place(object).memory;
 				Operand::Place(self.body.push_place(Place {
 					kind: PlaceKind::Field {
 						object,
@@ -195,7 +212,6 @@ impl BodyBuilder<'_, '_> {
 						name: member.span,
 					},
 					ty,
-					memory,
 					span,
 				}))
 			}
@@ -226,29 +242,34 @@ impl BodyBuilder<'_, '_> {
 		let object_span = self.ast().expr_span(object);
 		let object = match self.build_operand(object) {
 			Operand::Place(place) => {
-				let ty = self.body.place(place).ty;
-				let ty = self.context().normalized(ty);
-				match *self.sema.types.resolve(ty) {
-					Type::Pointer { .. } => Some(self.load(place)),
-					_ => match self.sequence_element(ty, object_span) {
-						Ok(Some(element)) => {
-							return self
-								.build_element(place, element, index, span);
-						}
-						Ok(None) => {
-							self.report_cannot_index(ty, object_span, None);
-							None
-						}
-						Err(()) => None,
-					},
+				let ty = self.require_known_head(self.body.place(place).ty);
+				if ty == TypeIndex::ERROR {
+					None
+				} else {
+					let ty = self.context().normalized(ty);
+					match *self.sema.types.resolve(ty) {
+						Type::Pointer { .. } => Some(self.load(place)),
+						_ => match self.sequence_element(ty, object_span) {
+							Ok(Some(element)) => {
+								return self.build_element(
+									place, element, index, span,
+								);
+							}
+							Ok(None) => {
+								self.report_cannot_index(ty, object_span, None);
+								None
+							}
+							Err(()) => None,
+						},
+					}
 				}
 			}
 			Operand::Value(value) => Some(value),
 		};
-		let Some((pointer, (to, element, memory, ownership))) = object
+		let Some((pointer, (to, element, memory))) = object
 			.and_then(|pointer| Some((pointer, self.indexed_slice(pointer)?)))
 		else {
-			self.build(index, TypeIndex::ERROR);
+			self.build(index, Some(TypeIndex::ERROR));
 			return Operand::Value(self.body.push(
 				ExprKind::Error,
 				TypeIndex::ERROR,
@@ -256,9 +277,8 @@ impl BodyBuilder<'_, '_> {
 			));
 		};
 		let sequence = self.body.push_place(Place {
-			kind: PlaceKind::Deref { pointer, ownership },
+			kind: PlaceKind::Deref { pointer, memory },
 			ty: to,
-			memory,
 			span: self.body.span(pointer),
 		});
 		self.build_element(sequence, element, index, span)
@@ -272,7 +292,10 @@ impl BodyBuilder<'_, '_> {
 		index: ast::ExprId,
 		span: TextSpan,
 	) -> Operand {
-		let memory = self.body.place(sequence).memory;
+		let memory = self
+			.body
+			.place_memory(sequence)
+			.expect("indexed sequence is in linear memory");
 		let size = self.memory_size(memory);
 		let index = self.check(index, size);
 		Operand::Place(self.body.push_place(Place {
@@ -281,19 +304,18 @@ impl BodyBuilder<'_, '_> {
 				index,
 			},
 			ty: element,
-			memory,
 			span,
 		}))
 	}
 
 	/// The slice or array `pointer` points at, its element type, and the
-	/// pointer's memory and ownership. `None` when it is no pointer to one
-	/// (reported) or is already an error.
+	/// pointer's memory. `None` when it is no pointer to one (reported) or is
+	/// already an error.
 	fn indexed_slice(
 		&mut self,
 		pointer: ExprIdx,
-	) -> Option<(TypeIndex, TypeIndex, TypeIndex, Ownership)> {
-		let ty = self.body.ty(pointer);
+	) -> Option<(TypeIndex, TypeIndex, TypeIndex)> {
+		let ty = self.require_known_head(self.body.ty(pointer));
 		if ty == TypeIndex::ERROR {
 			return None;
 		}
@@ -303,17 +325,12 @@ impl BodyBuilder<'_, '_> {
 		}
 		let ty = self.context().normalized(ty);
 		let span = self.body.span(pointer);
-		let Type::Pointer {
-			to,
-			memory,
-			ownership,
-		} = *self.sema.types.resolve(ty)
-		else {
+		let Type::Pointer { to, memory } = *self.sema.types.resolve(ty) else {
 			self.report_cannot_index(ty, span, None);
 			return None;
 		};
 		match self.sequence_element(to, span) {
-			Ok(Some(element)) => Some((to, element, memory, ownership)),
+			Ok(Some(element)) => Some((to, element, memory)),
 			Ok(None) => {
 				self.report_cannot_index(ty, span, Some(to));
 				None
@@ -333,7 +350,7 @@ impl BodyBuilder<'_, '_> {
 		match *self.sema.types.resolve(ty) {
 			Type::Slice { of } | Type::Array { of, .. } => Ok(Some(of)),
 			Type::Error => Err(()),
-			Type::TypeParam { .. } | Type::TypeProjection { .. } => {
+			Type::GenericParam { .. } | Type::Alias { .. } => {
 				let intrinsics = &self.sema.decls.intrinsics;
 				let slice = intrinsics.slice.expect("core declares `Slice`");
 				let value =
@@ -341,11 +358,7 @@ impl BodyBuilder<'_, '_> {
 				if !self.implements(ty, slice, span).ok_or(())? {
 					return Ok(None);
 				}
-				let element = self.sema.types.intern(Type::TypeProjection {
-					trait_index: slice,
-					assoc_type_index: value,
-					base: ty,
-				});
+				let element = self.sema.types.intern_projection(value, ty);
 				Ok(Some(self.context().normalized(element)))
 			}
 			_ => Ok(None),
@@ -362,7 +375,7 @@ impl BodyBuilder<'_, '_> {
 	) {
 		let found_ty = self
 			.sema
-			.type_formatter(self.builder.strings)
+			.type_formatter_in(self.builder.strings, self.assumption_env)
 			.display_type(ty);
 		let mut diagnostic = Diagnostic::error()
 			.with_code(DiagnosticCode::CannotIndex.code())
@@ -397,7 +410,7 @@ impl BodyBuilder<'_, '_> {
 	) -> Option<bool> {
 		match self.sema.find_trait_impl_query(
 			self.builder.strings,
-			self.scope.assumption_env,
+			self.assumption_env,
 			ty,
 			trait_index,
 		) {
@@ -413,6 +426,7 @@ impl BodyBuilder<'_, '_> {
 					SolverError::Cycle(cycle) => {
 						let diagnostic = self.sema.cycle_diagnostic(
 							self.builder.strings,
+							self.assumption_env,
 							&cycle,
 							site,
 						);
@@ -429,6 +443,100 @@ impl BodyBuilder<'_, '_> {
 		}
 	}
 
+	/// `ty`, dereferenced through a pointer into `memory` at `span`: itself
+	/// when its bytes have a layout, which a `Sized` type has and an unsized
+	/// one has over the counts the pointer carries (a slice or an array,
+	/// which indexing steps into, or a struct holding one), else `ERROR`,
+	/// reported. Only a load needs the value itself to be one.
+	fn require_pointee(
+		&mut self,
+		ty: TypeIndex,
+		memory: TypeIndex,
+		span: TextSpan,
+	) -> TypeIndex {
+		if ty == TypeIndex::ERROR {
+			return ty;
+		}
+		let normalized = self.context().normalized(ty);
+		if matches!(
+			self.sema.types.resolve(normalized),
+			Type::Slice { .. } | Type::Array { .. }
+		) {
+			return ty;
+		}
+		let site = SourceSpan::new(self.scope.file_id, span);
+		match self.has_layout(normalized, memory) {
+			Ok(true) => return ty,
+			Ok(false) => {
+				let found = self
+					.sema
+					.type_formatter_in(
+						self.builder.strings,
+						self.assumption_env,
+					)
+					.display_type(ty);
+				let note = if self.sema.types.is_abstract(normalized) {
+					format!(
+						"`{found}` is not known to be `Sized`; require \
+						 `{found}: Sized`"
+					)
+				} else {
+					format!("`{found}` has no size in linear memory")
+				};
+				self.sema.diagnostics.push(
+					Diagnostic::error()
+						.with_code(DiagnosticCode::TraitBoundViolation.code())
+						.with_message(format!(
+							"the trait bound `{found}: Sized` is not satisfied"
+						))
+						.with_label(site.primary_label().with_message(
+							"required to access it in linear memory",
+						))
+						.with_note(note),
+				);
+			}
+			Err(SolverError::Overflow) => {
+				self.sema
+					.diagnostics
+					.push(self.sema.overflow_diagnostic(site));
+			}
+			Err(SolverError::Cycle(cycle)) => {
+				let diagnostic = self.sema.cycle_diagnostic(
+					self.builder.strings,
+					self.assumption_env,
+					&cycle,
+					site,
+				);
+				self.sema.diagnostics.push(diagnostic);
+			}
+			Err(SolverError::Poisoned) => {}
+			Err(SolverError::Pending) => {
+				unreachable!("every signature is final when bodies are checked")
+			}
+		}
+		TypeIndex::ERROR
+	}
+
+	/// Whether `ty`'s bytes have a layout through a pointer into `memory`:
+	/// it is `Sized`, or the pointer carries counts.
+	fn has_layout(
+		&mut self,
+		ty: TypeIndex,
+		memory: TypeIndex,
+	) -> Result<bool, SolverError> {
+		let strings = &*self.builder.strings;
+		if self.sema.is_sized(strings, self.assumption_env, ty)? {
+			return Ok(true);
+		}
+		let metadata = self.sema.pointer_metadata(
+			strings,
+			self.assumption_env,
+			ty,
+			memory,
+		)?;
+		Ok(metadata.is_some_and(|metadata| metadata != TypeIndex::UNIT))
+	}
+
 	/// `ty`, made at `span` as a value: itself when it is a `StackValue`, else
 	/// `ERROR`, reported.
 	pub(super) fn require_stack_value(
@@ -436,13 +544,19 @@ impl BodyBuilder<'_, '_> {
 		ty: TypeIndex,
 		span: TextSpan,
 	) -> TypeIndex {
+		let ty = self.infer.resolve(&mut self.sema.types, ty);
 		if ty == TypeIndex::ERROR {
+			return ty;
+		}
+		if self.sema.types.has_infer_var(ty) {
+			self.pending_checks
+				.push(PendingCheck::StackValue { ty, span });
 			return ty;
 		}
 		let site = SourceSpan::new(self.scope.file_id, span);
 		match self.sema.check_value_type(
 			self.builder.strings,
-			self.scope.assumption_env,
+			self.assumption_env,
 			ty,
 			site,
 		) {
@@ -455,6 +569,7 @@ impl BodyBuilder<'_, '_> {
 			Err(SolverError::Cycle(cycle)) => {
 				let diagnostic = self.sema.cycle_diagnostic(
 					self.builder.strings,
+					self.assumption_env,
 					&cycle,
 					site,
 				);
@@ -477,6 +592,7 @@ impl BodyBuilder<'_, '_> {
 		object_ty: TypeIndex,
 		member: Spanned<SymbolU32>,
 	) -> Option<(FieldIdx, TypeIndex)> {
+		let object_ty = self.require_known_head(object_ty);
 		// No name is written (`x.` unfinished): the parser reported it.
 		if object_ty == TypeIndex::ERROR
 			|| member.inner == Keyword::Error.symbol()
@@ -488,11 +604,14 @@ impl BodyBuilder<'_, '_> {
 			Type::Struct { struct_index, .. } => {
 				FieldOwner::Struct(struct_index)
 			}
-			Type::Enum { enum_index } => FieldOwner::Enum(enum_index),
+			Type::Enum { enum_index, .. } => FieldOwner::Enum(enum_index),
 			_ => {
 				let found = self
 					.sema
-					.type_formatter(self.builder.strings)
+					.type_formatter_in(
+						self.builder.strings,
+						self.assumption_env,
+					)
 					.display_type(object_ty);
 				let mut diagnostic = Diagnostic::error()
 					.with_code(DiagnosticCode::UnknownStructField.code())
@@ -541,7 +660,7 @@ impl BodyBuilder<'_, '_> {
 			return None;
 		};
 		self.sema.resolutions.record(
-			Site::Value(SourceSpan::new(self.scope.file_id, member.span)),
+			Site::Name(SourceSpan::new(self.scope.file_id, member.span)),
 			Reference::Field { owner, field },
 		);
 		if !self
@@ -567,22 +686,24 @@ impl BodyBuilder<'_, '_> {
 		Some((field, self.context().normalized(ty)))
 	}
 
-	/// `place.&`: a shared pointer to a place, in its memory. Only a place
-	/// has an address; a local or a call's result does not.
+	/// `place.&` or `place.&mut`: a pointer to a place, in its memory. Only a
+	/// place has an address; a local or a call's result does not.
 	pub(super) fn build_address_of(
 		&mut self,
 		value: ast::ExprId,
+		mode: super::super::ownership::BorrowMode,
 		span: TextSpan,
 	) -> ExprIdx {
 		match self.build_operand(value) {
 			Operand::Place(place) => {
-				let Place { ty: to, memory, .. } = *self.body.place(place);
-				let ty = self.sema.types.intern(Type::Pointer {
-					to,
-					memory,
-					ownership: Ownership::Shared,
-				});
-				self.body.push(ExprKind::AddressOf(place), ty, span)
+				let to = self.body.place(place).ty;
+				let memory = self
+					.body
+					.place_memory(place)
+					.expect("address-of operand is a linear-memory place");
+				let ty = self.sema.types.intern(Type::Pointer { to, memory });
+				self.body
+					.push(ExprKind::AddressOf { place, mode }, ty, span)
 			}
 			Operand::Value(value)
 				if self.body.ty(value) == TypeIndex::ERROR =>
@@ -618,7 +739,7 @@ impl BodyBuilder<'_, '_> {
 		span: TextSpan,
 	) -> ExprIdx {
 		if let ast::Expression::Placeholder = self.ast().expr(target) {
-			let value = self.build(value, TypeIndex::INFER);
+			let value = self.build(value, None);
 			let ty = self.body.ty(value);
 			if self.sema.types.needs_context(ty) {
 				self.report_annotation_required(value);
@@ -643,7 +764,7 @@ impl BodyBuilder<'_, '_> {
 			}
 			Operand::Value(target) => {
 				if !self.check_assignable(target) {
-					self.build(value, TypeIndex::ERROR);
+					self.build(value, Some(TypeIndex::ERROR));
 					return self.body.push(
 						ExprKind::Error,
 						TypeIndex::UNIT,
@@ -681,6 +802,7 @@ impl BodyBuilder<'_, '_> {
 					span: target_span,
 					..
 				} = *self.body.place(place);
+				let ty = self.require_known_head(ty);
 				let value = self.check(value, ty);
 				let Some(method) =
 					self.compound_method(op, plain, ty, target_span)
@@ -722,7 +844,7 @@ impl BodyBuilder<'_, '_> {
 			}
 			Operand::Value(target) => {
 				if !self.check_assignable(target) {
-					self.build(value, TypeIndex::ERROR);
+					self.build(value, Some(TypeIndex::ERROR));
 					return self.body.push(
 						ExprKind::Error,
 						TypeIndex::UNIT,
@@ -799,6 +921,63 @@ impl BodyBuilder<'_, '_> {
 		)))
 	}
 
+	/// Builds a unified [`PlaceIdx`] in `self.body` from any checked expression
+	/// (stack local/field, linear-memory `Load`, static data, or temporary).
+	pub(super) fn place_from_expr(&mut self, expr: ExprIdx) -> PlaceIdx {
+		let ty = self.body.ty(expr);
+		let span = self.body.span(expr);
+		match self.body.kind(expr) {
+			ExprKind::Load(place) | ExprKind::Borrow { place, .. } => place,
+			ExprKind::Local(local) => self.body.push_place(Place {
+				kind: PlaceKind::Local(local),
+				ty,
+				span,
+			}),
+			ExprKind::FieldAccess {
+				object,
+				field,
+				name,
+			} => {
+				let object_place = self.place_from_expr(object);
+				self.body.push_place(Place {
+					kind: PlaceKind::Field {
+						object: object_place,
+						field,
+						name,
+					},
+					ty,
+					span,
+				})
+			}
+			ExprKind::Static { .. }
+			| ExprKind::String(_)
+			| ExprKind::Array { .. }
+			| ExprKind::ArrayRepeat { .. } => self.body.push_place(Place {
+				kind: PlaceKind::Static(expr),
+				ty,
+				span,
+			}),
+			_ => self.body.push_place(Place {
+				kind: PlaceKind::Temp(expr),
+				ty,
+				span,
+			}),
+		}
+	}
+
+	/// Wraps `operand` in an `ExprKind::Borrow { mode, place }` node, reusing
+	/// `operand`'s place if it is already a place expression.
+	pub(super) fn wrap_borrow(
+		&mut self,
+		mode: super::super::ownership::BorrowMode,
+		operand: ExprIdx,
+		span: TextSpan,
+	) -> ExprIdx {
+		let ty = self.body.ty(operand);
+		let place = self.place_from_expr(operand);
+		self.body.push(ExprKind::Borrow { mode, place }, ty, span)
+	}
+
 	/// Reports what a write to `place` lacks permission for. The write
 	/// changes every step up to the pointer the place is reached through:
 	/// the pointer must be exclusive and each field on the way `mut`. What
@@ -812,7 +991,7 @@ impl BodyBuilder<'_, '_> {
 		let mut denied = None;
 		let mut at = place;
 		loop {
-			let Place { kind, span, .. } = *self.body.place(at);
+			let Place { kind, .. } = *self.body.place(at);
 			match kind {
 				PlaceKind::Field {
 					object,
@@ -830,27 +1009,11 @@ impl BodyBuilder<'_, '_> {
 					at = object;
 				}
 				PlaceKind::Element { object, .. } => at = object,
-				PlaceKind::Deref { ownership, .. } => {
-					if ownership == Ownership::Shared {
-						self.sema.diagnostics.push(
-							Diagnostic::error()
-								.with_code(
-									DiagnosticCode::CannotMutateImmutable
-										.code(),
-								)
-								.with_message(
-									"cannot write through a shared pointer",
-								)
-								.with_label(Label::primary(
-									self.scope.file_id,
-									span,
-								))
-								.with_note(
-									"a place reached through `&T` is \
-									 read-only; `*T` may be written",
-								),
-						);
-					} else if let Some(denied) = denied {
+				PlaceKind::Deref { .. }
+				| PlaceKind::Local(_)
+				| PlaceKind::Temp(_)
+				| PlaceKind::Static(_) => {
+					if let Some(denied) = denied {
 						self.report_immutable_field(denied);
 					}
 					return;
@@ -947,35 +1110,26 @@ impl BodyBuilder<'_, '_> {
 			ExprKind::Error => true,
 			ExprKind::Local(local) => {
 				let local = *self.body.local(local);
-				if local.mut_span.is_some() {
-					if let Some(denied) = denied {
-						self.report_immutable_field(denied);
-					}
-				} else {
-					let name =
-						self.builder.strings.resolve(local.name.inner).unwrap();
-					self.sema.diagnostics.push(
-						Diagnostic::error()
-							.with_code(
-								DiagnosticCode::CannotMutateImmutable.code(),
+				let is_exclusive_value_borrow = local.mode
+					== super::super::ownership::BindingMode::Borrowed(
+						super::super::ownership::BorrowMode::Exclusive,
+					)
+					&& !matches!(
+						self.sema.types.resolve(
+							self.body.shallow_resolve_ty(
+								&self.sema.types,
+								local.ty,
 							)
-							.with_message(format!(
-								"cannot assign to immutable local `{name}`"
-							))
-							.with_label(Label::primary(
-								self.scope.file_id,
-								self.body.span(root),
-							))
-							.with_label(
-								Label::secondary(
-									self.scope.file_id,
-									local.name.span,
-								)
-								.with_message(
-									format!("declare it `mut {name}`"),
-								),
-							),
+						),
+						Type::Pointer { .. }
 					);
+				// A local written without `mut` or `&mut` is reported by the
+				// ownership pass, which knows whether it holds a borrow and
+				// so which of the two it needs.
+				if (local.mut_span.is_some() || is_exclusive_value_borrow)
+					&& let Some(denied) = denied
+				{
+					self.report_immutable_field(denied);
 				}
 				true
 			}
@@ -1046,7 +1200,7 @@ fn field_owner(ty: &Type) -> Option<FieldOwner> {
 		Type::Struct { struct_index, .. } => {
 			Some(FieldOwner::Struct(struct_index))
 		}
-		Type::Enum { enum_index } => Some(FieldOwner::Enum(enum_index)),
+		Type::Enum { enum_index, .. } => Some(FieldOwner::Enum(enum_index)),
 		_ => None,
 	}
 }

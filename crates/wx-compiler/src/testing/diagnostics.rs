@@ -195,6 +195,24 @@ impl<'a> DiagnosticView<'a> {
 		}
 	}
 
+	/// An error with a label whose text contains `substring`.
+	pub fn assert_error_labeled(&self, substring: &str) {
+		let found = self.errors().any(|d| {
+			d.labels
+				.iter()
+				.any(|label| label.message.contains(substring))
+		});
+		if !found {
+			panic!(
+				"expected a {} error labeled {:?}, found {}:\n{}",
+				self.stage,
+				substring,
+				self.describe_count(),
+				self.render_items(self.items.iter()),
+			);
+		}
+	}
+
 	/// The exact codes reported, in order.
 	///
 	/// Stronger than [`Self::assert_error`], which says nothing about whatever

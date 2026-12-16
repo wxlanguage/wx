@@ -1,0 +1,17 @@
+{
+    "entry": "main.wx",
+    "dependencies": {
+        "alloc": {
+            "type": "local",
+            "path": "../../lib/alloc"
+        },
+        "wasi": {
+            "type": "local",
+            "path": "../../lib/wasi"
+        },
+        "wasix": {
+            "type": "local",
+            "path": "../../lib/wasix"
+        }
+    }
+}

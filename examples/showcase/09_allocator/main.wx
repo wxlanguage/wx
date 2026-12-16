@@ -1,0 +1,54 @@
+// 09 · The core has no allocator. Allocation is a library over a memory.
+//
+// Nothing in the language says how memory is managed. `lib/alloc` is ordinary
+// WX code: a bump allocator generic over `Mem: Memory`, implementing the
+// `Allocator` trait. This program uses two instances, one per memory, and the
+// pointers they return remember which memory they came from. Programs that
+// never allocate pay for no allocator.
+use package("alloc") as alloc;
+
+#[memory_limits{ min_pages = 1 }]
+memory heap: u32;
+#[memory_limits{ min_pages = 1 }]
+memory scratch: u32;
+
+// Sum of the first `n` squares, using temporary space in `scratch` that is
+// handed back with `release` when the function is done (the allocator as a stack).
+func sum_of_squares(n: u32) -> u32 {
+    local arena = alloc::BumpAllocator::<Mem = scratch>::bootstrap(scratch);
+    local mark = arena.mark();
+    local buf = arena.allocate_slice_uninit::<T = u32>(n);
+
+    loop (i: u32 = 0) {
+        if (i == n) { break };
+        buf[i] = i * i;
+        continue i + 1;
+    }
+
+    local total = loop (sum: u32 = 0, i: u32 = 0) {
+        if (i == n) { break sum };
+        (sum + buf[i], i + 1)
+    };
+    arena.release(mark);
+    total
+}
+
+// A second, independent allocator over `heap`.
+func heap_bytes_used() -> u32 {
+    local arena = alloc::BumpAllocator::<Mem = heap>::bootstrap(heap);
+    _ = arena.allocate_slice_uninit::<T = u8>(100);
+    arena.mark().addr()
+}
+
+export {
+    sum_of_squares,
+    heap_bytes_used,
+}
+
+// ── TOGGLE: wrong arena (uncomment the lines below to see the error) ──
+// // Memory returned by the `scratch` allocator is
+// // a `scratch` pointer; it cannot be used as heap memory.
+// func mixed() -> heap::*[u32] {
+//     local arena = alloc::BumpAllocator::<Mem = scratch>::bootstrap(scratch);
+//     arena.allocate_slice_uninit::<T = u32>(4)
+// }

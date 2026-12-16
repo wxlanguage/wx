@@ -22,7 +22,7 @@
 //      the union compiles to instead of the union itself: a tag field
 //      followed by a payload field typed as the *largest* variant, with
 //      every other (smaller) variant read by reinterpreting the payload
-//      field's address (`address(u.clock.&)`) as a pointer to that variant
+//      field's address (`ptr::address(u.clock.&)`) as a pointer to that variant
 //      (`RawPtr::from_addr`) — valid because union members always share the
 //      payload's base address. See `SubscriptionU` below.
 //
@@ -43,9 +43,11 @@
 // alignment-sorted layout) so that a WASI host writing raw struct bytes
 // through a pointer lines up with the fields wx code reads back.
 
-package "alloc" as alloc;
+use ptr::RawPtr;
 
-#[memory_limits{ min_pages: 1 }]
+use package("alloc") as alloc;
+
+#[memory_limits{ min_pages = 1 }]
 memory heap: u32;
 // ── Plain scalar typedefs ───────────────────────────────────────────────────
 type Size = u32;
@@ -193,8 +195,8 @@ mod Rights {
 // No struct needed at all: wx's native slice ABI already lowers to
 // exactly `{ ptr: u32, len: u32 }` in linear memory (see
 // `examples/wasi_hello_world`), which is bit-for-bit `__wasi_ciovec_t`'s
-// layout. `heap::&[u8]` *is* `$ciovec` and `heap::*[u8]` *is* `$iovec`; `heap::&[heap::&[u8]]` /
-// `heap::&[heap::*[u8]]` are the `_array` list variants. Used inline below.
+// layout. `heap::*[u8]` *is* `$ciovec` and `heap::*[u8]` *is* `$iovec`; `heap::*[heap::*[u8]]` /
+// `heap::*[heap::*[u8]]` are the `_array` list variants. Used inline below.
 // ── `$whence` ────────────────────────────────────────────────────────────────
 enum Whence(value: u8) {
     Set = 0,
@@ -342,7 +344,9 @@ struct SubscriptionU(tag: Eventtype, clock: SubscriptionClock);
 func subscription_u_as_fd_readwrite(
     u: heap::*SubscriptionU,
 ) -> heap::*SubscriptionFdReadwrite {
-    RawPtr::<heap, SubscriptionFdReadwrite>::from_addr(address(u.clock.&))
+    RawPtr::<Mem = heap, T = SubscriptionFdReadwrite>::from_addr(
+        ptr::address(u.clock.&),
+    )
         .as_ptr()
 }
 
@@ -471,7 +475,7 @@ import "wasi_snapshot_preview1" as wasi {
     func fd_datasync(fd: super::Fd) -> super::Errno;
     func fd_fdstat_get(
         fd: super::Fd,
-        stat: super::heap::*super::Fdstat,
+        &mut stat: super::heap::*super::Fdstat,
     ) -> super::Errno;
     func fd_fdstat_set_flags(fd: super::Fd, flags: u16) -> super::Errno;
     func fd_fdstat_set_rights(
@@ -492,7 +496,7 @@ import "wasi_snapshot_preview1" as wasi {
     ) -> super::Errno;
     func fd_pread(
         fd: super::Fd,
-        iovs: super::heap::&[super::heap::*[u8]],
+        iovs: super::heap::*[super::heap::*[u8]],
         offset: u64,
         nread: super::heap::*u32,
     ) -> super::Errno;
@@ -507,13 +511,13 @@ import "wasi_snapshot_preview1" as wasi {
     ) -> super::Errno;
     func fd_pwrite(
         fd: super::Fd,
-        iovs: super::heap::&[super::heap::&[u8]],
+        iovs: super::heap::*[super::heap::*[u8]],
         offset: u64,
         nwritten: super::heap::*u32,
     ) -> super::Errno;
     func fd_read(
         fd: super::Fd,
-        iovs: super::heap::&[super::heap::*[u8]],
+        iovs: super::heap::*[super::heap::*[u8]],
         nread: super::heap::*u32,
     ) -> super::Errno;
     func fd_readdir(
@@ -534,23 +538,23 @@ import "wasi_snapshot_preview1" as wasi {
     func fd_tell(fd: super::Fd, offset: super::heap::*u64) -> super::Errno;
     func fd_write(
         fd: super::Fd,
-        iovs: super::heap::&[super::heap::&[u8]],
+        iovs: super::heap::*[super::heap::*[u8]],
         nwritten: super::heap::*u32,
     ) -> super::Errno;
     func path_create_directory(
         fd: super::Fd,
-        path: super::heap::&[u8],
+        path: super::heap::*[u8],
     ) -> super::Errno;
     func path_filestat_get(
         fd: super::Fd,
         flags: u32,
-        path: super::heap::&[u8],
+        path: super::heap::*[u8],
         stat: super::heap::*super::Filestat,
     ) -> super::Errno;
     func path_filestat_set_times(
         fd: super::Fd,
         flags: u32,
-        path: super::heap::&[u8],
+        path: super::heap::*[u8],
         atim: u64,
         mtim: u64,
         fst_flags: u16,
@@ -558,14 +562,14 @@ import "wasi_snapshot_preview1" as wasi {
     func path_link(
         old_fd: super::Fd,
         old_flags: u32,
-        old_path: super::heap::&[u8],
+        old_path: super::heap::*[u8],
         new_fd: super::Fd,
-        new_path: super::heap::&[u8],
+        new_path: super::heap::*[u8],
     ) -> super::Errno;
     func path_open(
         fd: super::Fd,
         dirflags: u32,
-        path: super::heap::&[u8],
+        path: super::heap::*[u8],
         oflags: u16,
         fs_rights_base: u64,
         fs_rights_inheriting: u64,
@@ -574,29 +578,29 @@ import "wasi_snapshot_preview1" as wasi {
     ) -> super::Errno;
     func path_readlink(
         fd: super::Fd,
-        path: super::heap::&[u8],
+        path: super::heap::*[u8],
         buf: super::heap::*u8,
         buf_len: u32,
         bufused: super::heap::*u32,
     ) -> super::Errno;
     func path_remove_directory(
         fd: super::Fd,
-        path: super::heap::&[u8],
+        path: super::heap::*[u8],
     ) -> super::Errno;
     func path_rename(
         fd: super::Fd,
-        old_path: super::heap::&[u8],
+        old_path: super::heap::*[u8],
         new_fd: super::Fd,
-        new_path: super::heap::&[u8],
+        new_path: super::heap::*[u8],
     ) -> super::Errno;
     func path_symlink(
-        old_path: super::heap::&[u8],
+        old_path: super::heap::*[u8],
         fd: super::Fd,
-        new_path: super::heap::&[u8],
+        new_path: super::heap::*[u8],
     ) -> super::Errno;
     func path_unlink_file(
         fd: super::Fd,
-        path: super::heap::&[u8],
+        path: super::heap::*[u8],
     ) -> super::Errno;
     // `$in`/`$out` are raw pointers to caller-managed arrays with the element
     // count passed separately (`nsubscriptions`), *not* witx `list`s — so
@@ -604,10 +608,10 @@ import "wasi_snapshot_preview1" as wasi {
     // ABI's implicit length would duplicate (and could disagree with)
     // `nsubscriptions`.
     func poll_oneoff(
-        in_: super::heap::&super::Subscription,
-        out: super::heap::*super::Event,
+        &in_: super::heap::*super::Subscription,
+        &mut out: super::heap::*super::Event,
         nsubscriptions: u32,
-        nevents: super::heap::*u32,
+        &mut nevents: super::heap::*u32,
     ) -> super::Errno;
     func proc_exit(rval: u32);
     func proc_raise(sig: super::Signal) -> super::Errno;
@@ -620,14 +624,14 @@ import "wasi_snapshot_preview1" as wasi {
     ) -> super::Errno;
     func sock_recv(
         fd: super::Fd,
-        ri_data: super::heap::&[super::heap::*[u8]],
+        ri_data: super::heap::*[super::heap::*[u8]],
         ri_flags: u16,
         ro_datalen: super::heap::*u32,
         ro_flags: super::heap::*u16,
     ) -> super::Errno;
     func sock_send(
         fd: super::Fd,
-        si_data: super::heap::&[super::heap::&[u8]],
+        si_data: super::heap::*[super::heap::*[u8]],
         si_flags: u16,
         so_datalen: super::heap::*u32,
     ) -> super::Errno;
@@ -647,37 +651,37 @@ import "wasi_snapshot_preview1" as wasi {
 /// The shared bump allocator for `heap`. `bootstrap` places it right after
 /// static data on first use and returns the same allocator afterwards.
 func allocator() -> heap::*alloc::BumpAllocator<heap> {
-    alloc::BumpAllocator::<heap>::bootstrap(heap)
+    alloc::BumpAllocator::<Mem = heap>::bootstrap(heap)
 }
 
-func write_all(fd: Fd, bytes: heap::&[u8]) {
+func write_all(fd: Fd, bytes: heap::*[u8]) {
     local alloc = allocator();
-    local io_vecs = alloc.allocate_slice_uninit::<heap::&[u8]>(1);
+    local io_vecs = alloc.allocate_slice_uninit::<T = heap::*[u8]>(1);
     io_vecs[0] = bytes;
-    local nwritten = alloc.allocate_value::<u32>(0);
-    if (wasi::fd_write(fd, io_vecs.*.&, nwritten) != Errno::Success) { trap() };
+    local nwritten = alloc.allocate_value::<T = u32>(0);
+    if (wasi::fd_write(fd, io_vecs, nwritten) != Errno::Success) { trap() };
 }
 
 // Decimal, not hex, so the demo output reads naturally; values here are all
 // small (enum tags, event counts), so a 10-digit buffer is more than enough.
 func write_decimal(fd: Fd, value: u32) {
     local alloc = allocator();
-    local buf = alloc.allocate_slice_uninit::<u8>(10);
+    local buf = alloc.allocate_slice_uninit::<T = u8>(10);
     local i = loop (mut i: u32 = 10, value = value) {
         i -= 1;
-        buf[i] = '0' + transmute::<_, u8>(value % 10);
+        buf[i] = '0' + intrinsics::transmute::<Into = u8>(value % 10);
         local rest = value / 10;
         if (rest == 0) { break i };
         (i, rest)
     };
-    write_all(fd, slice_from_parts(buf[i].&, 10 - i));
+    write_all(fd, buf.subslice(i, 10 - i));
 }
 
 func main() {
     local alloc = allocator();
 
     // clock_time_get: a plain scalar (u64) out-param.
-    local time_ptr = alloc.allocate_value::<u64>(0);
+    local time_ptr = alloc.allocate_value::<T = u64>(0);
     if (wasi::clock_time_get(ClockId::Monotonic, 0, time_ptr)
         != Errno::Success) {
         trap()
@@ -688,14 +692,16 @@ func main() {
     // real host wrote into — proves the struct's byte layout actually lines
     // up, not just that wx accepted the declaration.
     local stat_ptr = alloc.allocate_value(Fdstat{
-        fs_filetype: Filetype::Unknown,
-        fs_flags: 0,
-        fs_rights_base: 0,
-        fs_rights_inheriting: 0,
+        fs_filetype = Filetype::Unknown,
+        fs_flags = 0,
+        fs_rights_base = 0,
+        fs_rights_inheriting = 0,
     });
-    if (wasi::fd_fdstat_get(Fd::Stdout, stat_ptr) != Errno::Success) { trap() };
+    if (wasi::fd_fdstat_get(Fd::Stdout, &mut stat_ptr) != Errno::Success) {
+        trap()
+    }
     write_all(Fd::Stdout, "fd_fdstat_get: fs_filetype=");
-    write_decimal(Fd::Stdout, transmute(stat_ptr.fs_filetype));
+    write_decimal(Fd::Stdout, intrinsics::transmute(stat_ptr.fs_filetype));
     write_all(Fd::Stdout, "\n");
 
     // poll_oneoff: one clock subscription (relative 5ms timeout), read back
@@ -705,27 +711,28 @@ func main() {
     // `Subscription` nests two levels deep (`u.clock`) — plain nested struct
     // literals, same as any other struct.
     local sub_ptr = alloc.allocate_value(Subscription{
-        userdata: 0,
-        u: SubscriptionU{
-            tag: Eventtype::Clock,
-            clock: SubscriptionClock{
-                id: ClockId::Monotonic,
-                timeout: 5000000,
-                precision: 0,
-                flags: 0,
+        userdata = 0,
+        u = SubscriptionU{
+            tag = Eventtype::Clock,
+            clock = SubscriptionClock{
+                id = ClockId::Monotonic,
+                timeout = 5000000,
+                precision = 0,
+                flags = 0,
             },
         },
     });
     local event_ptr = alloc.allocate_value(Event{
-        userdata: 0,
-        error: Errno::Success,
-        event_type: Eventtype::Clock,
-        fd_readwrite: EventFdReadwrite{ nbytes: 0, flags: 0 },
+        userdata = 0,
+        error = Errno::Success,
+        event_type = Eventtype::Clock,
+        fd_readwrite = EventFdReadwrite{ nbytes = 0, flags = 0 },
     });
-    local nevents_ptr = alloc.allocate_value::<u32>(0);
-    local poll_result = wasi::poll_oneoff(sub_ptr, event_ptr, 1, nevents_ptr);
+    local nevents_ptr = alloc.allocate_value::<T = u32>(0);
+    local poll_result =
+        wasi::poll_oneoff(&sub_ptr, &mut event_ptr, 1, &mut nevents_ptr);
     write_all(Fd::Stdout, "poll_oneoff: errno=");
-    write_decimal(Fd::Stdout, transmute(poll_result));
+    write_decimal(Fd::Stdout, intrinsics::transmute(poll_result));
     write_all(Fd::Stdout, " nevents=");
     write_decimal(Fd::Stdout, nevents_ptr.*);
     write_all(Fd::Stdout, "\n");
@@ -735,17 +742,17 @@ func main() {
     // read the same bytes back through the smaller one
     // (`SubscriptionFdReadwrite`), which must see 1.
     local scratch = alloc.allocate_value(SubscriptionU{
-        tag: Eventtype::FdRead,
-        clock: SubscriptionClock{
-            id: ClockId::Monotonic,
-            timeout: 0,
-            precision: 0,
-            flags: 0,
+        tag = Eventtype::FdRead,
+        clock = SubscriptionClock{
+            id = ClockId::Monotonic,
+            timeout = 0,
+            precision = 0,
+            flags = 0,
         },
     });
     local recovered = subscription_u_as_fd_readwrite(scratch).file_descriptor;
     write_all(Fd::Stdout, "union round-trip: file_descriptor=");
-    write_decimal(Fd::Stdout, transmute(recovered));
+    write_decimal(Fd::Stdout, intrinsics::transmute(recovered));
     write_all(Fd::Stdout, "\n");
 }
 

@@ -1,0 +1,5 @@
+//! Cryptographic primitives, each generic over the memories it reads and
+//! writes, with any working state in a private memory of its own.
+
+/// SHA-256, HMAC-SHA-256 and PBKDF2-HMAC-SHA-256.
+pub mod sha256;

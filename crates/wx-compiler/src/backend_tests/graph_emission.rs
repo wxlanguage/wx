@@ -1208,8 +1208,7 @@ fn an_exit_value_crosses_the_end_of_an_inlined_call() {
 		export { run as "run" }
 	"#;
 	let (strings, mut mir) = lower_source(source);
-	mir::inline::run(&mut mir, mir::inline::Policy::DEFAULT);
-	opt::emit_for_tests(&mut mir);
+	opt::inline::run_and_optimize(&mut mir, opt::inline::Policy::DEFAULT);
 	for index in 0..mir.functions.len() {
 		let Some(code) =
 			mir.function(mir::FunctionId::new(index as u32)).code()

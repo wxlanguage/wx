@@ -1,6 +1,8 @@
 # Pattern types — value-restricted primitive types
 
-Status: **parked idea, not scheduled.** Written up for later reference after a
+Status: **parked idea, not scheduled.** Its range form is superseded by
+`notes/constant-clauses.md` (2026-12-10); sets of values stay a type
+reached through a `:` clause. Written up for later reference after a
 detour while designing `Alignment32`/`Alignment64` in `std/main.wx`.
 
 ## Where this came from

@@ -11,7 +11,7 @@ use tower_lsp_server::ls_types::{
 	SemanticTokensRangeParams, SemanticTokensRangeResult, SemanticTokensResult,
 	TextEdit, Uri,
 };
-use wx_compiler::diagnostics::Diagnostics as _;
+use wx_compiler::ast::SyntaxDiagnostic;
 use wx_compiler::symbols::Keyword;
 
 use crate::convert::{
@@ -90,30 +90,26 @@ pub(crate) fn hover(
 	let offset = position_to_offset(files, file, position.position)?;
 	// A jump is a use of what it leaves with a signature of its own, and a
 	// branch has one without referring to anything.
+	let formatter = snapshot.sema.definition_formatter(&snapshot.strings);
 	let construct = query::symbol_at(&snapshot.references, file, offset)
 		.and_then(|(name, reference)| {
-			hover::jump(&snapshot.sema, &snapshot.strings, reference)
-				.map(|signature| (name, signature))
+			formatter.jump(reference).map(|signature| (name, signature))
 		})
 		.or_else(|| hover::branch(snapshot, file, offset));
 	let (name, signature, doc) = match construct {
 		Some((name, signature)) => (name, signature, None),
 		None => {
 			let (name, definition) = snapshot.definition_at(file, offset)?;
-			let signature = hover::signature(
-				&snapshot.sema,
-				&snapshot.strings,
-				definition,
-			)?;
-			let signature = match hover::owner(
-				&snapshot.sema,
-				&snapshot.strings,
-				definition,
-			) {
+			let signature = formatter.signature(definition)?;
+			let signature = match formatter.owner(definition) {
 				Some(owner) => format!("{owner}\n{signature}"),
 				None => signature,
 			};
-			let doc = hover::documentation(&snapshot.sema, files, definition);
+			let doc = hover::documentation(
+				&snapshot.sema,
+				&snapshot.compilation,
+				definition,
+			);
 			(name, signature, doc)
 		}
 	};
@@ -188,7 +184,11 @@ pub(crate) fn format(
 			Path::new(module.file_path.as_str()) == path.as_path()
 		})?;
 	let ast = compilation.ast(module.file_id);
-	if compilation.parse_diagnostics(module.file_id).has_errors() {
+	if compilation
+		.parse_diagnostics(module.file_id)
+		.iter()
+		.any(SyntaxDiagnostic::is_error)
+	{
 		return None;
 	}
 	let file = compilation.files.get(module.file_id).ok()?;

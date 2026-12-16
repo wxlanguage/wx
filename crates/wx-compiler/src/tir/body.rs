@@ -20,19 +20,21 @@
 //! and resolved: the mode it was written in is gone, and destructuring has
 //! one child per element or field of its type, in declaration order.
 
+use rustc_hash::FxHashSet;
 use string_interner::symbol::SymbolU32;
 
 use super::decls::{
 	ConstIdx, FieldIdx, FieldOwner, FunctionIdx, GlobalIdx, ImportIdx,
 	MemoryIdx, StructIdx,
 };
+use super::intrinsics::Intrinsic;
 use super::numbers::DecimalFloat;
 use super::obligations::TypeObligation;
+use super::ownership::{BindingMode, BorrowMode};
 use super::signatures::Semantics;
-use super::types::{GenericArgs, TypeIndex};
-use crate::ast::{
-	self, AST, BinaryOp, ExprId, Expression, Ownership, Spanned, UnaryOp,
-};
+use super::typecheck::InferenceTable;
+use super::types::{GenericArgs, TypeIndex, TypeInterner};
+use crate::ast::{self, AST, BinaryOp, ExprId, Expression, Spanned, UnaryOp};
 use crate::diagnostics::{TextOffset, TextSpan};
 use crate::index::index_newtype;
 use crate::symbols::Keyword;
@@ -51,7 +53,7 @@ index_newtype!(PatIdx);
 impl ScopeIdx {
 	/// Every body's outermost scope: a function's parameters are declared in
 	/// it, and `return` leaves it.
-	pub(super) const ROOT: ScopeIdx = ScopeIdx(0);
+	pub(super) const ROOT: ScopeIdx = ScopeIdx::new(0);
 }
 
 /// The definition a body belongs to.
@@ -72,9 +74,8 @@ pub(super) enum FunctionImplementation {
 	/// Its checked block, in `Semantics::bodies`.
 	Defined(BodyIdx),
 	Imported(ImportIdx),
-	/// A package function parameter: whoever instantiates its package
-	/// supplies it (for core, the compiler, when lowering).
-	Parameter,
+	/// Implemented by the compiler: a core `#[intrinsic]`.
+	Intrinsic(Intrinsic),
 	Declaration,
 }
 
@@ -82,7 +83,7 @@ impl FunctionImplementation {
 	pub(super) fn body(self) -> Option<BodyIdx> {
 		match self {
 			Self::Defined(body) => Some(body),
-			Self::Imported(_) | Self::Parameter | Self::Declaration => None,
+			Self::Imported(_) | Self::Intrinsic(_) | Self::Declaration => None,
 		}
 	}
 }
@@ -121,7 +122,7 @@ pub(super) enum ExprObligation {
 	/// A `match`'s exhaustiveness and unreachable arms: a pattern compares
 	/// with a constant's value.
 	Match(ExprIdx),
-	/// An untyped constant `expr` (`const X: const_int`) was given the type
+	/// An untyped constant `expr` (`const X: int`) was given the type
 	/// `target`: its value is representable as it, as a literal's would be.
 	Representable { expr: ExprIdx, target: TypeIndex },
 }
@@ -189,6 +190,9 @@ pub struct ArmRange {
 pub(super) struct Arm {
 	pub(super) pattern: PatIdx,
 	pub(super) body: ExprIdx,
+	/// The arm's own scope. It holds exactly the names `pattern` binds: a
+	/// block body has a scope of its own inside it.
+	pub(super) scope: ScopeIdx,
 }
 
 #[derive(Clone, Copy)]
@@ -266,7 +270,7 @@ pub enum ExprKind {
 	/// (a shared pointer to it or to the slice of its bytes).
 	String(SymbolU32),
 	/// An array literal `[a, b, c]`. Its type is the array of its elements and
-	/// its length (`[const_int; 3]`), data in no memory until its context
+	/// its length (`[int; 3]`), data in no memory until its context
 	/// places it, and each element has that type's element type.
 	Array {
 		elements: ExprRange,
@@ -277,6 +281,12 @@ pub enum ExprKind {
 	ArrayRepeat {
 		value: ExprIdx,
 		count: Option<ExprIdx>,
+	},
+	/// `static::<M> value`: places a compile-time value in static storage of
+	/// memory `M`, yielding a shared pointer (`M::*T`, or `M::*[T]` /
+	/// `M::*String` when coerced).
+	Static {
+		value: ExprIdx,
 	},
 	/// A known constant's value: a free one, a variant, or an impl's (an
 	/// inherent impl's, or the one a concrete trait impl defines), with its
@@ -290,6 +300,19 @@ pub enum ExprKind {
 	AbstractConst {
 		constant: ConstIdx,
 		type_args: GenericArgs,
+	},
+	/// A constant parameter's value: `param` is its `Type::GenericParam`, which
+	/// an instance's arguments replace with the constant they give.
+	ConstParam {
+		param: TypeIndex,
+	},
+	/// Materializes a zero-sized singleton value (`expr: const V`) as a
+	/// concrete runtime scalar of this expression's coerced type. `expr` is
+	/// evaluated first for any side effects, then `value` is emitted as a
+	/// constant of the target type.
+	MaterializeSingleton {
+		expr: ExprIdx,
+		value: TypeIndex,
 	},
 	/// An enum variant written without a value: the value of the variant
 	/// before it, plus one, in the enum's repr.
@@ -395,8 +418,18 @@ pub enum ExprKind {
 	},
 	/// Reads the value stored at a place in linear memory: `p.*`, `p.*.x`.
 	Load(PlaceIdx),
-	/// `place.&`: the address of a place, a shared pointer into its memory.
-	AddressOf(PlaceIdx),
+	/// `place.&` or `place.&mut`: the address of a memory place, borrowing its
+	/// origin as a pointer into its memory.
+	AddressOf {
+		place: PlaceIdx,
+		mode: BorrowMode,
+	},
+	/// `&place` or `&mut place`: borrows a place (stack or linear memory) as a
+	/// value view.
+	Borrow {
+		mode: BorrowMode,
+		place: PlaceIdx,
+	},
 	/// `{ statements; result }`, owning `scope`. Its type is its result's, or
 	/// `()` without one; `!` when a statement diverges and nothing else gives
 	/// it a value. A labelled block's `break`s give it a value too.
@@ -588,32 +621,34 @@ pub struct Local {
 	pub name: Spanned<SymbolU32>,
 	pub ty: TypeIndex,
 	pub mut_span: Option<TextSpan>,
+	pub mode: BindingMode,
 }
 
-/// A location in linear memory. Every place is reached through a pointer, so
-/// the memory it is in is known when it is built, from that pointer's type.
+/// A location on the stack or in linear memory. A place is in linear memory
+/// iff its chain passes through [`PlaceKind::Deref`] (see
+/// [`Body::place_memory`]).
 #[derive(Clone, Copy)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug))]
 pub struct Place {
 	pub kind: PlaceKind,
 	/// The type of the value stored there.
 	pub ty: TypeIndex,
-	/// The `Type::Memory` it is in.
-	pub memory: TypeIndex,
 	pub span: TextSpan,
 }
 
 #[derive(Clone, Copy)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug))]
 pub enum PlaceKind {
-	/// `pointer.*`, the only way into linear memory, with the pointer's
-	/// ownership: only through an exclusive one (`*T`) may it be written.
-	Deref {
-		pointer: ExprIdx,
-		ownership: Ownership,
-	},
-	/// `place.field`; in the same memory as `object`. The field is its
-	/// declared index, `name` where it is written.
+	/// A parameter or `local` binding on the stack.
+	Local(LocalIdx),
+	/// An unnamed temporary value created by borrowing a non-place expression.
+	Temp(ExprIdx),
+	/// Static / deduplicated constant data (never movable, never writable).
+	Static(ExprIdx),
+	/// `pointer.*`, the entry into linear memory `memory`.
+	Deref { pointer: ExprIdx, memory: TypeIndex },
+	/// `place.field`; in the same memory (or stack) as `object`. The field is
+	/// its declared index, `name` where it is written.
 	Field {
 		object: PlaceIdx,
 		field: FieldIdx,
@@ -733,6 +768,10 @@ pub struct Body {
 	/// The string and array literals, in arena order (an inner one before the one
 	/// holding it): the static data lowering evaluates.
 	statics: Vec<ExprIdx>,
+	/// This body's settled inference variables. Its types are stored as
+	/// checked, `InferVar`s included: every reader resolves them here
+	/// (`resolve_ty`, `TypeFormatter::with_infer`).
+	infer: InferenceTable,
 }
 
 impl Body {
@@ -845,13 +884,13 @@ impl Body {
 	/// in the body.
 	pub fn locals_at(&self, offset: TextOffset) -> Vec<LocalIdx> {
 		let mut found: Vec<LocalIdx> = Vec::new();
+		let mut seen = FxHashSet::default();
 		for (scope, locals) in self.scopes_from(offset) {
 			for local in locals {
 				let name = self.local(local).name.inner;
-				if !found
-					.iter()
-					.any(|&kept| self.local(kept).name.inner == name)
-				{
+				// Lookup order chooses the binding; the set only records
+				// names already chosen, without rescanning the output.
+				if seen.insert(name) {
 					found.push(local);
 				}
 			}
@@ -1056,6 +1095,45 @@ impl Body {
 		&self.places[usize::from(place)]
 	}
 
+	/// The linear memory `place` lives in, or `None` if it is on the stack or
+	/// static.
+	pub fn place_memory(&self, place: PlaceIdx) -> Option<TypeIndex> {
+		match self.place(place).kind {
+			PlaceKind::Local(_) | PlaceKind::Temp(_) | PlaceKind::Static(_) => {
+				None
+			}
+			PlaceKind::Deref { memory, .. } => Some(memory),
+			PlaceKind::Field { object, .. }
+			| PlaceKind::Element { object, .. } => self.place_memory(object),
+		}
+	}
+
+	/// The root [`LocalIdx`] that `place` originates from, if any (following
+	/// fields, elements, and dereferenced pointer expressions).
+	pub fn place_root_local(&self, place: PlaceIdx) -> Option<LocalIdx> {
+		match self.place(place).kind {
+			PlaceKind::Local(local) => Some(local),
+			PlaceKind::Temp(_) | PlaceKind::Static(_) => None,
+			PlaceKind::Deref { pointer, .. } => self.expr_root_local(pointer),
+			PlaceKind::Field { object, .. }
+			| PlaceKind::Element { object, .. } => self.place_root_local(object),
+		}
+	}
+
+	/// The root [`LocalIdx`] of a place-like expression, if any.
+	pub fn expr_root_local(&self, expr: ExprIdx) -> Option<LocalIdx> {
+		match self.kind(expr) {
+			ExprKind::Local(local) => Some(local),
+			ExprKind::FieldAccess { object, .. } => {
+				self.expr_root_local(object)
+			}
+			ExprKind::Load(place) | ExprKind::Borrow { place, .. } => {
+				self.place_root_local(place)
+			}
+			_ => None,
+		}
+	}
+
 	pub(super) fn pattern(&self, pattern: PatIdx) -> PatternKind {
 		self.pat_kinds[usize::from(pattern)]
 	}
@@ -1220,6 +1298,39 @@ impl Body {
 	pub(super) fn set_ty(&mut self, expr: ExprIdx, ty: TypeIndex) {
 		self.types[usize::from(expr)] = ty;
 	}
+
+	pub(super) fn set_place_ty(&mut self, place: PlaceIdx, ty: TypeIndex) {
+		self.places[usize::from(place)].ty = ty;
+	}
+
+	pub(super) fn set_infer(&mut self, infer: InferenceTable) {
+		self.infer = infer;
+	}
+
+	/// The settled inference variable table for this body.
+	pub fn infer(&self) -> &InferenceTable {
+		&self.infer
+	}
+
+	/// Resolves any `Type::InferVar`s in `ty` using this body's inference
+	/// table, interning substituted compound types into `types` on demand.
+	pub fn resolve_ty(
+		&self,
+		types: &mut TypeInterner,
+		ty: TypeIndex,
+	) -> TypeIndex {
+		let resolved = self.infer.resolve_readonly(types, ty);
+		types.collapse_error(resolved)
+	}
+
+	/// Resolves a top-level `Type::InferVar` in `ty` without mutating `types`.
+	pub fn shallow_resolve_ty(
+		&self,
+		types: &TypeInterner,
+		ty: TypeIndex,
+	) -> TypeIndex {
+		self.infer.shallow_resolve_readonly(types, ty)
+	}
 }
 
 #[cfg(test)]
@@ -1230,7 +1341,7 @@ mod tests {
 	use crate::diagnostics::{DiagnosticCode, SourceSpan};
 	use crate::symbols::{Keyword, StringInterner};
 	use crate::testing::DiagnosticView;
-	use crate::tir::decls::{FunctionIdx, Scope};
+	use crate::tir::decls::FunctionIdx;
 	use crate::tir::resolutions::{Reference, Site};
 	use crate::tir::signatures::Semantics;
 	use crate::tir::signatures::tests::source_graph;
@@ -1278,10 +1389,12 @@ mod tests {
 			mut strings: StringInterner,
 		) -> Self {
 			let sema = crate::tir::check(&graph, &mut strings);
-			let file = sema
-				.decls
-				.namespaces
-				.file_id(Scope::Package(sema.decls.root_package).into());
+			let file = sema.decls.namespaces.file_id(
+				sema.decls
+					.namespaces
+					.package_scope(sema.decls.root_package)
+					.into(),
+			);
 			Self {
 				source,
 				file,
@@ -1422,6 +1535,39 @@ mod tests {
 		assert!(checked > 20, "only {checked} uses checked");
 	}
 
+	#[test]
+	fn many_visible_locals_keep_lookup_order_and_the_nearest_binding() {
+		let mut source = String::from("func f() {\n");
+		for index in 0..128 {
+			source.push_str(&format!("local v{index}: u32 = 1;\n"));
+		}
+		source.push_str("local v64: u32 = 2;\n// cursor\n}\n");
+		let case = Case::new(&source);
+		DiagnosticView::new(
+			"checking",
+			case.sema.diagnostics(),
+			&case.graph.files,
+		)
+		.assert_none();
+		let body = case.body("f");
+		let offset = TextOffset::from(source.find("// cursor").unwrap() as u32);
+		let expected: Vec<_> = (0..129)
+			.rev()
+			.filter(|&index| index != 64)
+			.map(LocalIdx::new)
+			.collect();
+		for _ in 0..3 {
+			let found = body.locals_at(offset);
+			assert_eq!(found, expected);
+			for local in found {
+				assert_eq!(
+					body.local_named_at(offset, body.local(local).name.inner),
+					Some(local),
+				);
+			}
+		}
+	}
+
 	/// What `operand_with_span` finds in `function` at `object`, which
 	/// starts the one occurrence of `written` in the source, and its type.
 	fn operand(
@@ -1445,7 +1591,7 @@ mod tests {
 			.iter()
 			.enumerate()
 			.filter(|&(_, &at)| at == span)
-			.map(|(index, _)| ExprId(index as u32))
+			.map(|(index, _)| ExprId::new(index as u32))
 			.next_back()
 			.unwrap_or_else(|| panic!("no expression `{object}`"));
 		let body = case.body(function);
@@ -1470,7 +1616,7 @@ mod tests {
 		memory heap: u32;
 		struct Inner(v: u32);
 		impl Inner {
-		    pub func get(self: heap::&Self) -> u32 { self.*.v }
+		    pub func get(self: heap::*Self) -> u32 { self.*.v }
 		}
 		struct Outer(inner: Inner, n: u32);
 	"};
@@ -1523,7 +1669,7 @@ mod tests {
 
 	/// A method's receiver is the value written, not what the checker adds
 	/// around it at its span: `q.*.&` for an exclusive `q` given to a
-	/// `self: heap::&Self` method.
+	/// `self: heap::*Self` method.
 	#[test]
 	fn a_receiver_is_the_value_written() {
 		let source = format!(
@@ -1545,7 +1691,7 @@ mod tests {
 		    struct Empty();
 		    impl Empty { pub func id(self: Self) -> Self { self } }
 		    struct Caller();
-		    impl Call for Caller {
+		    impl Caller: Call {
 		        type Args = ();
 		        type Result = f32;
 		        func call(self: Self, args: ()) -> f32 { 1.0 }
@@ -1607,7 +1753,7 @@ mod tests {
 				.spans
 				.iter()
 				.position(|&span| span == body.span(value))
-				.map(|index| ExprId(index as u32))
+				.map(|index| ExprId::new(index as u32))
 				.unwrap();
 			let Expression::Call { arguments, .. } = ast.expr(expr) else {
 				panic!("`{object}` is not written as a call");
@@ -1741,7 +1887,7 @@ mod tests {
 		let case = Case::new(indoc! {"
 			memory heap: u32;
 			func f(a: u32) {
-			    local s: heap::&[u32] = [
+			    local s: heap::*[u32] = [
 			        // element
 			        1,
 			    ];
@@ -1757,7 +1903,7 @@ mod tests {
 		let source = indoc! {"
 			memory heap: u32;
 			const x: u32 = 5;
-			func f(x: u32) -> heap::&[u32] {
+			func f(x: u32) -> heap::*[u32] {
 			    [x]
 			}
 		"};
@@ -1875,7 +2021,7 @@ mod tests {
 					..
 				}) => ast.list(fields).iter().find_map(|item| match item {
 					ast::PatternFieldItem::Field(field) => {
-						field.pattern.and_then(|child| find(ast, child, span))
+						field.pattern().and_then(|child| find(ast, child, span))
 					}
 					_ => None,
 				}),
@@ -1921,7 +2067,7 @@ mod tests {
 	fn pattern_lookup_prefers_written_destructures_over_synthetic_nodes() {
 		for pattern in [
 			"Pair(a, b)",
-			"Pair{ first: a, second: b }",
+			"Pair{ first as a, second as b }",
 			"Pair{..}",
 			"Pair(..)",
 		] {
@@ -2006,7 +2152,7 @@ mod tests {
 			case.sema.diagnostics(),
 			&case.graph.files,
 		)
-		.assert_codes(&[DiagnosticCode::IntegerLiteralOutOfRange]);
+		.assert_codes(&[DiagnosticCode::ConstantOutOfRange]);
 		assert_eq!(error_pattern_types(&case, "999"), ["u8"]);
 		let mut sema = case.sema;
 		assert!(crate::tir::lower(&mut sema, &case.strings).is_err());
@@ -2082,7 +2228,7 @@ mod tests {
 		.assert_codes(&[DiagnosticCode::RefutablePatternInLocal]);
 		assert_eq!(error_pattern_types(&case, "const N"), ["Bool"]);
 		let start = case.source.rfind("N =").unwrap() as u32;
-		let site = Site::Value(SourceSpan::new(
+		let site = Site::Name(SourceSpan::new(
 			case.file,
 			TextSpan::from(start..start + 1),
 		));

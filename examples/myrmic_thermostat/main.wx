@@ -1,0 +1,591 @@
+// Smart Thermostat cell built on the WX Myrmic SDK (`examples/myrmic`).
+//
+// Zero-allocator, single-page (64 KiB) WebAssembly cell suitable for both edge
+// hosts and constrained embedded WAMR nodes. Demonstrates:
+//   - Typed cell handler exports (`Metadata`, `HandlerResult`)
+//   - Signal Layer tap reading (`room_temp_c`: f32) and outlet control
+//     (`heater_on`: bool, `fan_pwm`: f32) with wire type verification
+//   - Optional GPIO status LED (pin 2) with graceful fallback when unavailable
+//   - Durable KV state + time-series telemetry (`climate.temp_c`)
+//   - Periodic control timer (`command_tick`) with dynamic rescheduling
+//   - Swarm event publishing (`thermostat_mode_changed`, `overheat_alert`) and
+//     event handling (`event_window_opened`, `event_window_closed`)
+
+/// Single 64 KiB page — fixed scratch workspace after static data, no allocator.
+#[memory_limits{ min_pages = 1, max_pages = 1 }]
+memory heap: u32;
+
+use package("myrmic")::<M = heap> as myrmic;
+
+mod config;
+
+use ptr::RawPtr;
+use config::{
+    Config, Mode, OVERHEAT_DELTA_C, State, decide, encode_mode_changed,
+    encode_overheat_alert,
+};
+use myrmic::{
+    HandlerResult, Kv, Metadata, Option, Outlet, Pin, Result, Scope, Status,
+    Tap, TimerHandle,
+};
+use myrmic::postcard::{Decoded, Decoder, Encoder};
+
+const KEY_CONFIG: heap::*[u8] = "config";
+const KEY_STATE: heap::*[u8] = "state";
+const KEY_TIMER: heap::*[u8] = "timer_id";
+const KEY_PAUSED: heap::*[u8] = "paused";
+
+const TAP_ROOM_TEMP: heap::*[u8] = "room_temp_c";
+const OUTLET_HEATER: heap::*[u8] = "heater_on";
+const OUTLET_FAN_PWM: heap::*[u8] = "fan_pwm";
+
+const EVENT_MODE_CHANGED: heap::*[u8] = "thermostat_mode_changed";
+const EVENT_OVERHEAT: heap::*[u8] = "overheat_alert";
+
+const STATUS_LED_PIN: u32 = 2;
+
+/// Non-overlapping scratch slots carved once right after `heap::DATA_END`.
+/// Total footprint: 528 bytes, reused across every handler invocation.
+///
+/// Ideally this would be a single contiguous struct with inline arrays (e.g.
+/// `req_buf: [u8; 256]`) passed around as one `heap::*Workspace` pointer via
+/// `Layout::of::<T = Workspace>()`. WX currently only provides shared place
+/// address-of (`.&` -> `heap::*T`), not safe exclusive field projection
+/// (`heap::*T`), so each mutable scratch region is carved out explicitly here
+/// instead of using `RawPtr::from_ptr(...).as_ptr()`.
+struct Workspace(
+    ts_slot: heap::*u64,
+    mut id_slot: heap::*u32,
+    mut req_buf: heap::*[u8],
+    rsp_buf: heap::*[u8],
+    mut val_buf: heap::*[u8],
+    mut arg_buf: heap::*[u8],
+);
+
+func workspace() -> Workspace {
+    local end = RawPtr::from_ptr(&heap::DATA_END).addr();
+    local start = if (end == 0) { 8 } else { end };
+    local base = RawPtr::<Mem = heap, T = u8>::from_addr(start).align_up(8);
+    Workspace{
+        ts_slot = base.cast::<U = u64>().as_ptr(),
+        id_slot = base.add(8).cast::<U = u32>().as_ptr(),
+        req_buf = ptr::slice_from_parts(base.add(16).as_ptr(), 256),
+        rsp_buf = ptr::slice_from_parts(base.add(272).as_ptr(), 128),
+        val_buf = ptr::slice_from_parts(base.add(400).as_ptr(), 64),
+        arg_buf = ptr::slice_from_parts(base.add(464).as_ptr(), 64),
+    }
+}
+
+func kv_get(
+    &mut ws: Workspace,
+    &key: heap::*[u8],
+) -> Result<Option<heap::*[u8]>> {
+    local req = ptr::slice_from_parts(
+        RawPtr::from_slice(&ws.req_buf).as_ptr(),
+        ws.req_buf.len(),
+    );
+    local rsp = ptr::slice_from_parts(
+        RawPtr::from_slice(&ws.rsp_buf).as_ptr(),
+        ws.rsp_buf.len(),
+    );
+    Kv::private().get(&key, &mut req, &mut rsp)
+}
+
+// ── Datalayer KV helpers ─────────────────────────────────────────────────────
+
+func load_config(&mut ws: Workspace) -> Result<Config> {
+    local raw = kv_get(&mut ws, &KEY_CONFIG);
+    if (raw.is_err()) { return Result::err(raw.status(), Config::DEFAULT) };
+    local opt = raw.unwrap();
+    if (opt.is_none()) { return Result::ok(Config::DEFAULT) };
+    local bytes = opt.unwrap();
+    Config::decode(&bytes)
+}
+
+func save_config(cfg: Config, &mut ws: Workspace) -> Status {
+    local encoded = cfg.encode(&mut ws.val_buf);
+    if (encoded.is_err()) { return encoded.status() };
+    local bytes = encoded.unwrap();
+    Kv::private().put(&KEY_CONFIG, &bytes, &mut ws.req_buf)
+}
+
+func load_state(&mut ws: Workspace) -> Result<State> {
+    local raw = kv_get(&mut ws, &KEY_STATE);
+    if (raw.is_err()) { return Result::err(raw.status(), State::INITIAL) };
+    local opt = raw.unwrap();
+    if (opt.is_none()) { return Result::ok(State::INITIAL) };
+    local bytes = opt.unwrap();
+    State::decode(&bytes)
+}
+
+func save_state(state: State, &mut ws: Workspace) -> Status {
+    local encoded = state.encode(&mut ws.val_buf);
+    if (encoded.is_err()) { return encoded.status() };
+    local bytes = encoded.unwrap();
+    Kv::private().put(&KEY_STATE, &bytes, &mut ws.req_buf)
+}
+
+func load_timer(&mut ws: Workspace) -> Result<Option<TimerHandle>> {
+    local raw = kv_get(&mut ws, &KEY_TIMER);
+    if (raw.is_err()) {
+        return Result::err(raw.status(), Option::none(TimerHandle(0)));
+    }
+    local opt = raw.unwrap();
+    if (opt.is_none()) { return Result::ok(Option::none(TimerHandle(0))) };
+    local bytes = opt.unwrap();
+    local Decoded{ status, next, value } = Decoder::new(&bytes).read_u32();
+    if (status.is_err() || !next.is_eof()) {
+        return Result::err(
+            Status::ERR_SERIALISATION,
+            Option::none(TimerHandle(0)),
+        );
+    }
+    Result::ok(Option::some(TimerHandle(value)))
+}
+
+func save_timer(handle: TimerHandle, &mut ws: Workspace) -> Status {
+    local encoded = Encoder::new(&mut ws.val_buf).write_u32(handle.id).finish();
+    if (encoded.is_err()) { return encoded.status() };
+    local bytes = encoded.unwrap();
+    Kv::private().put(&KEY_TIMER, &bytes, &mut ws.req_buf)
+}
+
+func is_paused(&mut ws: Workspace) -> Result<Bool> {
+    local raw = kv_get(&mut ws, &KEY_PAUSED);
+    if (raw.is_err()) { return Result::err(raw.status(), False) };
+    local opt = raw.unwrap();
+    if (opt.is_none()) { return Result::ok(False) };
+    local bytes = opt.unwrap();
+    local Decoded{ status, next, value } = Decoder::new(&bytes).read_bool();
+    if (status.is_err() || !next.is_eof()) {
+        return Result::err(Status::ERR_SERIALISATION, False);
+    }
+    Result::ok(value)
+}
+
+func set_paused(paused: Bool, &mut ws: Workspace) -> Status {
+    local encoded = Encoder::new(&mut ws.val_buf).write_bool(paused).finish();
+    if (encoded.is_err()) { return encoded.status() };
+    local bytes = encoded.unwrap();
+    Kv::private().put(&KEY_PAUSED, &bytes, &mut ws.req_buf)
+}
+
+// ── Signal Layer actuators & optional GPIO LED ───────────────────────────────
+
+func apply_actuators(mode: Mode, fan_duty: f32, &mut ws: Workspace) -> Status {
+    local heater_on = mode == Mode::Heating;
+
+    // Drive required/optional heater outlet (`bool`).
+    local heater = Outlet::resolve(&OUTLET_HEATER, &mut ws.id_slot);
+    if (heater.is_err()) { return heater.status() };
+    local heater_opt = heater.unwrap();
+    if (heater_opt.is_some()) {
+        local st = heater_opt.unwrap().write_bool(heater_on, &mut ws.val_buf);
+        if (st.is_err()) { return st };
+    }
+
+    // Drive cooling fan PWM outlet (`f32`, 0.0..=1.0) if wired in pipeline.
+    local fan = Outlet::resolve(&OUTLET_FAN_PWM, &mut ws.id_slot);
+    if (fan.is_err()) { return fan.status() };
+    local fan_opt = fan.unwrap();
+    if (fan_opt.is_some()) {
+        local st = fan_opt.unwrap().write_f32(fan_duty, &mut ws.val_buf);
+        if (st.is_err()) { return st };
+    }
+
+    // Mirror active heating on status LED pin when running on GPIO hardware.
+    local led = Pin::try_get(STATUS_LED_PIN);
+    if (led.is_ok()) {
+        local led_opt = led.unwrap();
+        if (led_opt.is_some()) {
+            local pin = led_opt.unwrap();
+            _ = if (heater_on) { pin.set_high() } else { pin.set_low() };
+        }
+    }
+
+    Status::SUCCESS
+}
+
+func publish_mode_change(
+    prev: Mode,
+    next: Mode,
+    temp_c: f32,
+    target_c: f32,
+    &mut ws: Workspace,
+) -> Status {
+    local payload =
+        encode_mode_changed(prev, next, temp_c, target_c, &mut ws.val_buf);
+    if (payload.is_err()) { return payload.status() };
+    myrmic::publish_event(
+        &EVENT_MODE_CHANGED,
+        Option::some(payload.unwrap()),
+        &mut ws.req_buf,
+    )
+}
+
+// ── Core control step ────────────────────────────────────────────────────────
+
+func run_control_step(&mut ws: Workspace) -> HandlerResult {
+    local cfg_res = load_config(&mut ws);
+    if (cfg_res.is_err()) { return myrmic::fail("failed to load config") };
+    local cfg = cfg_res.unwrap();
+
+    local st_res = load_state(&mut ws);
+    if (st_res.is_err()) { return myrmic::fail("failed to load state") };
+    local prev = st_res.unwrap();
+
+    local paused_res = is_paused(&mut ws);
+    if (paused_res.is_err()) {
+        return myrmic::fail("failed to load paused flag");
+    }
+    if (paused_res.unwrap()) {
+        if (apply_actuators(Mode::Paused, 0.0, &mut ws).is_err()) {
+            return myrmic::fail("failed to hold actuators off while paused");
+        }
+        return HandlerResult::Ok;
+    }
+
+    // Resolve and read room temperature tap (`f32`).
+    local tap_res = Tap::resolve(&TAP_ROOM_TEMP, &mut ws.id_slot);
+    if (tap_res.is_err()) {
+        return myrmic::fail("failed to resolve temp tap");
+    }
+    local tap_opt = tap_res.unwrap();
+    if (tap_opt.is_none()) {
+        return handle_missing_sensor(cfg, prev, &mut ws);
+    }
+
+    local val_buf = ptr::slice_from_parts(
+        RawPtr::from_slice(&ws.val_buf).as_ptr(),
+        ws.val_buf.len(),
+    );
+    local ts_slot = RawPtr::from_ptr(&ws.ts_slot).as_ptr();
+    local sample_res = tap_opt.unwrap().read_f32(&mut val_buf, &mut ts_slot);
+    if (sample_res.is_err()) {
+        return myrmic::fail("failed to read room temperature");
+    }
+    local sample_opt = sample_res.unwrap();
+    if (sample_opt.is_none()) {
+        return handle_missing_sensor(cfg, prev, &mut ws);
+    }
+
+    local temp_c = sample_opt.unwrap();
+
+    // Record telemetry into the cell's private time-series store.
+    if (myrmic::db::publish_f64(
+        Scope::private(),
+        "climate",
+        "temp_c",
+        temp_c.promote(),
+        &mut ws.req_buf,
+    )
+        .is_err()) {
+        return myrmic::fail("failed to record temperature telemetry");
+    }
+
+    local decision = decide(cfg, prev.mode, temp_c);
+    if (apply_actuators(decision.mode, decision.fan_duty, &mut ws).is_err()) {
+        return myrmic::fail("failed to update HVAC actuators");
+    }
+
+    local next_state = State{
+        mode = decision.mode,
+        last_temp_c = temp_c,
+        fan_duty = decision.fan_duty,
+        samples = prev.samples + 1,
+    };
+    if (save_state(next_state, &mut ws).is_err()) {
+        return myrmic::fail("failed to persist thermostat state");
+    }
+
+    if (decision.mode != prev.mode) {
+        if (publish_mode_change(
+            prev.mode,
+            decision.mode,
+            temp_c,
+            cfg.target_c,
+            &mut ws,
+        )
+            .is_err()) {
+            return myrmic::fail("failed to publish mode change event");
+        }
+    }
+
+    if (temp_c >= cfg.target_c + OVERHEAT_DELTA_C) {
+        _ = myrmic::warn("room temperature exceeded overheat threshold");
+        local alert =
+            encode_overheat_alert(temp_c, cfg.target_c, &mut ws.val_buf);
+        if (alert.is_err()) {
+            return myrmic::fail("failed to encode overheat alert");
+        }
+        if (myrmic::publish_event(
+            &EVENT_OVERHEAT,
+            Option::some(alert.unwrap()),
+            &mut ws.req_buf,
+        )
+            .is_err()) {
+            return myrmic::fail("failed to publish overheat alert");
+        }
+    }
+
+    HandlerResult::Ok
+}
+
+func handle_missing_sensor(
+    cfg: Config,
+    prev: State,
+    &mut ws: Workspace,
+) -> HandlerResult {
+    _ = myrmic::warn("room_temp_c tap unavailable; entering safe shutoff");
+    if (apply_actuators(Mode::SensorMissing, 0.0, &mut ws).is_err()) {
+        return myrmic::fail("failed to shut off actuators");
+    }
+    local next_state = State{
+        mode = Mode::SensorMissing,
+        last_temp_c = prev.last_temp_c,
+        fan_duty = 0.0,
+        samples = prev.samples,
+    };
+    if (save_state(next_state, &mut ws).is_err()) {
+        return myrmic::fail("failed to persist safe-shutoff state");
+    }
+    if (prev.mode != Mode::SensorMissing) {
+        if (publish_mode_change(
+            prev.mode,
+            Mode::SensorMissing,
+            prev.last_temp_c,
+            cfg.target_c,
+            &mut ws,
+        )
+            .is_err()) {
+            return myrmic::fail("failed to publish sensor-missing event");
+        }
+    }
+    HandlerResult::Ok
+}
+
+func schedule_poll_timer(
+    poll_ms: u64,
+    &mut ws: Workspace,
+) -> Result<TimerHandle> {
+    myrmic::create_interval(
+        "command_tick",
+        poll_ms,
+        poll_ms,
+        Option::<T = u32>::none(0),
+        True,
+        &mut ws.req_buf,
+    )
+}
+
+// ── Myrmic cell exports ──────────────────────────────────────────────────────
+
+/// Initializes the thermostat cell with optional postcard-encoded `Config`
+/// arguments (falling back to `Config::DEFAULT` when called with void args).
+func init(meta: Metadata, arg_size: u32) -> HandlerResult {
+    _ = meta;
+    local mut ws = workspace();
+
+    local cfg = if (arg_size == 0) {
+        Config::DEFAULT
+    } else {
+        if (arg_size > ws.arg_buf.len()) {
+            return myrmic::fail("init config argument too large");
+        }
+        local raw = myrmic::get_arguments(&mut ws.arg_buf);
+        if (raw.is_err()) { return myrmic::fail("failed to read init args") };
+        local raw_bytes = raw.unwrap();
+        local decoded = Config::decode(&raw_bytes);
+        if (decoded.is_err()) {
+            return myrmic::fail("invalid postcard Config in init args");
+        }
+        local c = decoded.unwrap();
+        if (!c.is_valid()) {
+            return myrmic::fail("init Config fields out of valid range");
+        }
+        c
+    };
+
+    if (save_config(cfg, &mut ws).is_err()) {
+        return myrmic::fail("failed to save initial config");
+    }
+    if (save_state(State::INITIAL, &mut ws).is_err()) {
+        return myrmic::fail("failed to save initial state");
+    }
+    if (set_paused(False, &mut ws).is_err()) {
+        return myrmic::fail("failed to initialize paused flag");
+    }
+
+    local timer = schedule_poll_timer(cfg.poll_ms, &mut ws);
+    if (timer.is_err()) {
+        return myrmic::fail("failed to schedule control loop timer");
+    }
+    if (save_timer(timer.unwrap(), &mut ws).is_err()) {
+        return myrmic::fail("failed to persist timer handle");
+    }
+
+    _ = myrmic::info("thermostat cell initialized");
+    HandlerResult::Ok
+}
+
+/// Periodic (or manually invoked) control step reading temperature and updating HVAC.
+func tick(meta: Metadata, arg_size: u32) -> HandlerResult {
+    _ = meta;
+    if (myrmic::expect_void_args(arg_size).is_err()) {
+        return myrmic::fail("tick takes no arguments");
+    }
+    local mut ws = workspace();
+    run_control_step(&mut ws)
+}
+
+/// Updates target temperature (`f32` in °C, `5.0..=35.0`) and immediately re-evaluates.
+func set_target(meta: Metadata, arg_size: u32) -> HandlerResult {
+    _ = meta;
+    local mut ws = workspace();
+    if (arg_size == 0 || arg_size > ws.arg_buf.len()) {
+        return myrmic::fail("invalid set_target argument size");
+    }
+    local raw = myrmic::get_arguments(&mut ws.arg_buf);
+    if (raw.is_err()) {
+        return myrmic::fail("failed to read set_target args");
+    }
+    local raw_bytes = raw.unwrap();
+    local Decoded{ status, next, value as target_c } =
+        Decoder::new(&raw_bytes).read_f32();
+    if (status.is_err() || !next.is_eof()) {
+        return myrmic::fail("set_target expects a postcard f32");
+    }
+    if (!Config::is_valid_target(target_c)) {
+        return myrmic::fail("target temperature must be within 5.0..=35.0 C");
+    }
+
+    local cfg_res = load_config(&mut ws);
+    if (cfg_res.is_err()) { return myrmic::fail("failed to load config") };
+    local old_cfg = cfg_res.unwrap();
+    local new_cfg = Config{
+        target_c,
+        hysteresis_c = old_cfg.hysteresis_c,
+        poll_ms = old_cfg.poll_ms,
+    };
+    if (save_config(new_cfg, &mut ws).is_err()) {
+        return myrmic::fail("failed to save updated target");
+    }
+    _ = myrmic::info("updated thermostat target temperature");
+    run_control_step(&mut ws)
+}
+
+/// Replaces full `Config` and reschedules the polling timer if `poll_ms` changed.
+func set_config(meta: Metadata, arg_size: u32) -> HandlerResult {
+    _ = meta;
+    local mut ws = workspace();
+    if (arg_size == 0 || arg_size > ws.arg_buf.len()) {
+        return myrmic::fail("invalid set_config argument size");
+    }
+    local raw = myrmic::get_arguments(&mut ws.arg_buf);
+    if (raw.is_err()) {
+        return myrmic::fail("failed to read set_config args");
+    }
+    local raw_bytes = raw.unwrap();
+    local decoded = Config::decode(&raw_bytes);
+    if (decoded.is_err()) {
+        return myrmic::fail("set_config expects a postcard Config");
+    }
+    local new_cfg = decoded.unwrap();
+    if (!new_cfg.is_valid()) {
+        return myrmic::fail("Config values out of valid range");
+    }
+
+    local old_cfg_res = load_config(&mut ws);
+    if (old_cfg_res.is_err()) { return myrmic::fail("failed to load config") };
+    local old_cfg = old_cfg_res.unwrap();
+
+    if (save_config(new_cfg, &mut ws).is_err()) {
+        return myrmic::fail("failed to save config");
+    }
+
+    if (new_cfg.poll_ms != old_cfg.poll_ms) {
+        local old_timer = load_timer(&mut ws);
+        if (old_timer.is_ok()) {
+            local opt = old_timer.unwrap();
+            if (opt.is_some()) { _ = opt.unwrap().cancel() };
+        }
+        local next_timer = schedule_poll_timer(new_cfg.poll_ms, &mut ws);
+        if (next_timer.is_err()) {
+            return myrmic::fail("failed to reschedule control timer");
+        }
+        if (save_timer(next_timer.unwrap(), &mut ws).is_err()) {
+            return myrmic::fail("failed to save rescheduled timer handle");
+        }
+    }
+
+    _ = myrmic::info("updated thermostat configuration");
+    run_control_step(&mut ws)
+}
+
+/// Swarm event handler: pauses HVAC immediately when a window sensor opens.
+func on_window_opened(meta: Metadata, arg_size: u32) -> HandlerResult {
+    _ = meta;
+    _ = arg_size;
+    local mut ws = workspace();
+
+    local cfg_res = load_config(&mut ws);
+    if (cfg_res.is_err()) { return myrmic::fail("failed to load config") };
+    local cfg = cfg_res.unwrap();
+
+    local st_res = load_state(&mut ws);
+    if (st_res.is_err()) { return myrmic::fail("failed to load state") };
+    local prev = st_res.unwrap();
+
+    if (set_paused(True, &mut ws).is_err()) {
+        return myrmic::fail("failed to persist paused state");
+    }
+    if (apply_actuators(Mode::Paused, 0.0, &mut ws).is_err()) {
+        return myrmic::fail("failed to shut off actuators on window open");
+    }
+
+    local next_state = State{
+        mode = Mode::Paused,
+        last_temp_c = prev.last_temp_c,
+        fan_duty = 0.0,
+        samples = prev.samples,
+    };
+    if (save_state(next_state, &mut ws).is_err()) {
+        return myrmic::fail("failed to save paused state");
+    }
+    if (prev.mode != Mode::Paused) {
+        if (publish_mode_change(
+            prev.mode,
+            Mode::Paused,
+            prev.last_temp_c,
+            cfg.target_c,
+            &mut ws,
+        )
+            .is_err()) {
+            return myrmic::fail("failed to publish paused mode change");
+        }
+    }
+    _ = myrmic::info("window opened; HVAC paused");
+    HandlerResult::Ok
+}
+
+/// Swarm event handler: resumes HVAC control when the window closes.
+func on_window_closed(meta: Metadata, arg_size: u32) -> HandlerResult {
+    _ = meta;
+    _ = arg_size;
+    local mut ws = workspace();
+    if (set_paused(False, &mut ws).is_err()) {
+        return myrmic::fail("failed to clear paused state");
+    }
+    _ = myrmic::info("window closed; resuming HVAC control");
+    run_control_step(&mut ws)
+}
+
+export {
+    heap as "memory",
+    init as "init_cell",
+    tick as "command_tick",
+    set_target as "command_set_target",
+    set_config as "command_set_config",
+    on_window_opened as "event_window_opened",
+    on_window_closed as "event_window_closed",
+}

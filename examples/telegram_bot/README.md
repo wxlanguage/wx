@@ -1,9 +1,9 @@
 # WX quiz bot
 
-A stateful Telegram bot built on the [`telegram`](../telegram) framework and
-the [`utf8`](../utf8) package. It demonstrates that the framework has no
-built-in commands: this bot's `/ping`, `/help`, `/id`, `/stats` and everything
-else are rows in its own declarative table.
+A stateful Telegram bot built on the [`telegram`](../telegram) framework. It
+demonstrates that the framework has no built-in commands: this bot's `/ping`,
+`/help`, `/id`, `/stats` and everything else are rows in its own declarative
+table.
 
 ## Commands
 
@@ -18,7 +18,7 @@ else are rows in its own declarative table.
 /score                /reset              /quit
 ```
 
-`/reverse`, `/len` and `/codepoints` use `utf8::Str`, so they work with
+`/reverse`, `/len` and `/codepoints` use core's `String`, so they work with
 multi-byte scalar values rather than bytes. `/reverse héllo 🦀` returns
 `🦀 olléh`, and invalid UTF-8 is reported without trapping.
 
@@ -74,8 +74,6 @@ and a 60 KB echo. It never touches the network.
 
 - [`telegram`](../telegram) owns the host ABI, `Response`, command parser,
   declarative routing and generated help. It knows no command names.
-- [`utf8`](../utf8) owns strict UTF-8 validation and the borrowed `Str<M>`
-  type. It knows nothing about Telegram.
 - This package owns the quiz, the text tools and the command table.
 
 [`telegram_duck_bot`](../telegram_duck_bot) is a second, much smaller bot on the

@@ -182,12 +182,12 @@ fn compilation_units_share_a_caller_owned_interner() {
 	fn function_name(unit: &CompilationUnit) -> SymbolU32 {
 		let package = &unit.packages[unit.root_package.as_usize()];
 		let module = &package.modules[package.root.as_usize()];
-		let ast::Item::Function { signature, .. } =
+		let ast::Item::Function { header, .. } =
 			unit.ast(module.file_id).list(unit.ast(module.file_id).root)[0]
 		else {
 			panic!("expected a function");
 		};
-		unit.ast(module.file_id).signature(signature).name.inner
+		header.name.inner
 	}
 
 	let mut strings = Keyword::create_interner();
@@ -307,6 +307,53 @@ fn load_package_resolves_module_directory_file() {
 		child.file_path.as_str(),
 		child_path.to_str().unwrap().replace('\\', "/")
 	);
+}
+
+/// Parse diagnostics are kept per file and built for reporting against the
+/// file they came from; a missing `;` alone is no error.
+#[test]
+fn parse_diagnostics_are_reported_against_their_own_file() {
+	let load = |math: &str| {
+		let mut strings = Keyword::create_interner();
+		let mut builder = CompilationUnitBuilder::new(&mut strings);
+		builder.load_core();
+		let root_id = builder
+			.load_package(
+				AbsolutePath::new("/src/main.wx"),
+				&workspace(&[
+					(
+						"/src/main.wx",
+						"mod math;\nfunc f() { local x: u32 = 1 x; }",
+					),
+					("/src/math.wx", math),
+				]),
+			)
+			.expect("failed to load package");
+		builder.build(root_id)
+	};
+
+	let warned = load("func add() {}");
+	assert!(!warned.has_errors());
+	let diagnostics = warned.collect_parser_diagnostics();
+	DiagnosticView::new("parse", &diagnostics, &warned.files)
+		.assert_codes(&[DiagnosticCode::MissingSemicolon]);
+
+	let broken = load("func add(a: u32 b: u32) {}");
+	assert!(broken.has_errors());
+	let diagnostics = broken.collect_diagnostics();
+	DiagnosticView::new("parse", &diagnostics, &broken.files).assert_codes(&[
+		DiagnosticCode::MissingSemicolon,
+		DiagnosticCode::MissingComma,
+	]);
+	let math = &broken.packages[1].modules[1];
+	assert_eq!(math.file_path.as_str(), "/src/math.wx");
+	let comma = diagnostics
+		.iter()
+		.find(|d| {
+			d.code.as_deref() == Some(DiagnosticCode::MissingComma.code())
+		})
+		.unwrap();
+	assert_eq!(comma.labels[0].file_id, math.file_id);
 }
 
 #[test]

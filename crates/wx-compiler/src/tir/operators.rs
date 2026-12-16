@@ -10,9 +10,7 @@
 //! name exactly the primitive impls the core defines; a test holds the two
 //! together.
 
-use super::decls::{
-	BindingKey, Declarations, FunctionIdx, MemberKind, TraitIdx,
-};
+use super::decls::{Declarations, FunctionIdx, MemberKind, TraitIdx};
 use super::types::{Primitive, TypeIndex};
 use crate::ast::{BinaryOp, StringInterner, UnaryOp};
 
@@ -124,7 +122,7 @@ impl OperatorTraits {
 		let intrinsics = &decls.intrinsics;
 		let method = |trait_index: Option<TraitIdx>, name: &str| {
 			let trait_index = trait_index?;
-			let key = BindingKey::value(strings.get(name)?);
+			let key = strings.get(name)?;
 			match decls.declared_trait_member(trait_index, key)? {
 				MemberKind::Method(method) | MemberKind::Function(method) => {
 					Some(OperatorMethod {

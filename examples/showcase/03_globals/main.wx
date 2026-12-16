@@ -1,0 +1,50 @@
+// 03 · Globals are items with capabilities.
+//
+// `global` creates a Wasm global. The compiler implements `Global` for it, and
+// `GlobalMut` too if it is declared `mut`. So "can this be written?" is a
+// trait bound, not a runtime or a convention.
+import "host" as host {
+    global step: i32; // immutable: the host fixes it
+    global mut shared: i32; // mutable: both sides may write it
+}
+
+global mut count: i32 = 0;
+
+// Generic over *any* mutable i32 global: defined here, imported or exported.
+func bump<G: GlobalMut::{ Value == i32 }>(g: G, by: i32) -> i32 {
+    local next = g.get() + by;
+    g.set(next);
+    next
+}
+
+func tick() -> i32 {
+    bump(count, host::step.get())
+}
+
+func tick_shared() -> i32 {
+    bump(host::shared, 1)
+}
+
+export {
+    count,
+    tick,
+    tick_shared,
+}
+
+// ── TOGGLE: struct global (uncomment the lines below to see the error) ──
+// // One WX global is exactly one Wasm global, so
+// // its value must fit in a single Wasm value. A two-field struct does not.
+// struct Point(x: i32, y: f64);
+
+// global origin: Point = Point(0, 0.0);
+
+// func read_origin() -> Point {
+//     origin.get()
+// }
+
+// ── TOGGLE: write immutable (uncomment the lines below to see the error) ──
+// // `step` is not `mut`, so it has no `GlobalMut`
+// // impl and `bump` rejects it at compile time.
+// func oops() -> i32 {
+//     bump(host::step, 1)
+// }

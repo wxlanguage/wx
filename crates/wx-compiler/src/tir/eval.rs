@@ -32,33 +32,68 @@
 //! instance, so its failure is reported by the reader that first asks for it.
 
 use codespan_reporting::diagnostic::Diagnostic;
+use smallvec::SmallVec;
 use string_interner::symbol::SymbolU32;
 
 use super::body::{
-	Body, ConstBody, ElementOrder, ExprIdx, ExprKind, ExprRange,
-	FunctionImplementation,
+	Body, BodyOwner, ConstBody, ElementOrder, ExprIdx, ExprKind, ExprRange,
 };
-use super::bounds::AssumptionEnvIdx;
+use super::clauses::AssumptionEnvIdx;
 use super::decls::{
 	ConstIdx, EnumIdx, FunctionIdx, GlobalIdx, MemberKind, MemberOwner,
-	MemoryIdx,
+	MemoryIdx, TraitIdx,
 };
-use super::literals::ConcreteType;
+use super::finiteness::FiniteType;
+use super::layout::MemoryValue;
 use super::members::{TraitImplLookup, TraitMemberSelection};
 use super::numbers::DecimalFloat;
 use super::signatures::Semantics;
 use super::solver::{
-	NormalizationDepth, RewriteFlags, Solver, SolverError, SolverFrame,
-	metadata_len,
+	ImplMember, NormalizationDepth, RewriteMode, Solver, SolverError,
+	SolverFrame, metadata_len,
 };
-use super::types::{
-	GenericEnvIdx, Primitive, Substitution, Type, TypeIndex, TypeList,
-};
+use super::types::{Primitive, Substitution, Type, TypeIndex, TypeList};
 use crate::ast::{BinaryOp, StringInterner, UnaryOp};
 use crate::diagnostics::{DiagnosticCode, Diagnostics, SourceSpan, TextSpan};
 use crate::index::index_newtype;
 
 index_newtype!(AllocIdx);
+
+/// A declared memory with its package instance's concrete arguments; empty for
+/// a memory in an unparameterized package.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(any(debug_assertions, test), derive(Debug))]
+pub struct MemoryInstance {
+	pub memory: MemoryIdx,
+	pub args: TypeList,
+}
+
+impl MemoryInstance {
+	pub(super) fn of(memory: MemoryIdx) -> Self {
+		Self {
+			memory,
+			args: TypeList::EMPTY,
+		}
+	}
+}
+
+/// A declared global with its package instance's concrete arguments; empty for
+/// a global in an unparameterized package.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(any(debug_assertions, test), derive(Debug))]
+pub(super) struct GlobalInstance {
+	pub(super) global: GlobalIdx,
+	pub(super) args: TypeList,
+}
+
+impl GlobalInstance {
+	pub(super) fn of(global: GlobalIdx) -> Self {
+		Self {
+			global,
+			args: TypeList::EMPTY,
+		}
+	}
+}
 
 /// A Wasm value, as its bits. An address into linear memory has no bits
 /// yet: it is an offset into an allocation, and its number is known once
@@ -80,7 +115,7 @@ pub enum Val {
 	/// known once the program's data is laid out. As wide as the memory's
 	/// `Size`.
 	DataEnd {
-		memory: MemoryIdx,
+		memory: MemoryInstance,
 	},
 }
 
@@ -91,7 +126,7 @@ pub(super) enum AddressTarget {
 	/// The bytes hold the offset into the allocation.
 	Allocation(AllocIdx),
 	/// The memory's data end; the bytes hold zero.
-	DataEnd(MemoryIdx),
+	DataEnd(MemoryInstance),
 }
 
 /// Bytes a constant's value points into, placed in `memory`'s data when
@@ -100,7 +135,7 @@ pub(super) enum AddressTarget {
 #[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug))]
 pub(super) struct Allocation {
-	pub(super) memory: MemoryIdx,
+	pub(super) memory: MemoryInstance,
 	pub(super) align: u32,
 	pub(super) bytes: Box<[u8]>,
 	/// The addresses written in `bytes`, sorted by offset, with what each
@@ -154,6 +189,43 @@ pub(super) enum Operation {
 	Negate,
 }
 
+/// The evaluated value of a constant, typed or untyped.
+#[derive(Clone, PartialEq)]
+#[cfg_attr(any(debug_assertions, test), derive(Debug))]
+pub(super) enum EvaluatedConst {
+	/// Typed Wasm scalars, in declaration order.
+	Scalars(ConstValue),
+	/// An untyped integer or char constant (`int` / `char`),
+	/// exact until a use gives it a concrete type.
+	Int(i128),
+	/// An untyped floating constant (`float`), exact decimal until a
+	/// use gives it `f32` or `f64`.
+	Float(DecimalFloat),
+}
+
+impl EvaluatedConst {
+	pub(super) fn as_scalars(&self) -> Result<&[ConstScalar], Unevaluable> {
+		match self {
+			Self::Scalars(scalars) => Ok(scalars),
+			Self::Int(_) | Self::Float(_) => Err(Unevaluable::NoValue),
+		}
+	}
+
+	pub(super) fn as_int(&self) -> Result<i128, Unevaluable> {
+		match self {
+			Self::Int(value) => Ok(*value),
+			Self::Scalars(_) | Self::Float(_) => Err(Unevaluable::NoValue),
+		}
+	}
+
+	pub(super) fn as_float(&self) -> Result<DecimalFloat, Unevaluable> {
+		match self {
+			Self::Float(value) => Ok(*value),
+			Self::Scalars(_) | Self::Int(_) => Err(Unevaluable::NoValue),
+		}
+	}
+}
+
 /// The value query's state for one constant.
 #[derive(Clone, PartialEq)]
 #[cfg_attr(any(debug_assertions, test), derive(Debug))]
@@ -166,13 +238,7 @@ pub(super) enum ConstValueState {
 	Checked,
 	/// Being checked or evaluated; asking for it again closes a loop.
 	InProgress,
-	Evaluated(ConstValue),
-	/// The value of an untyped constant (`const X: const_int`): a number of
-	/// its kind, exact, with no type until a use gives it one
-	/// (`Semantics::exact_value`).
-	Exact(i128),
-	/// Exact decimal value and sign, with no concrete precision yet.
-	FloatLiteral(DecimalFloat),
+	Evaluated(EvaluatedConst),
 	/// Not evaluated at all: the evaluator holds no values of its type
 	/// (`check_value_type`), or it has no initializer. A constant that reads
 	/// it is not a constant expression.
@@ -186,15 +252,11 @@ pub(super) enum ConstValueState {
 
 impl ConstValueState {
 	/// What a reader of the constant learns, once the state is final.
-	fn answer(&self) -> Option<Result<&[ConstScalar], Unevaluable>> {
+	fn answer(&self) -> Option<Result<&EvaluatedConst, Unevaluable>> {
 		match self {
 			Self::Unchecked | Self::Checked | Self::InProgress => None,
 			Self::Evaluated(value) => Some(Ok(value)),
-			// Read as a number of a type only through `exact_value`, by the
-			// use that gives it one.
-			Self::NoValue | Self::Exact(_) | Self::FloatLiteral(_) => {
-				Some(Err(Unevaluable::NoValue))
-			}
+			Self::NoValue => Some(Err(Unevaluable::NoValue)),
 			Self::Poisoned | Self::Failed(_) => Some(Err(Unevaluable::Silent)),
 		}
 	}
@@ -213,6 +275,63 @@ pub(super) fn value_bits(value: &[ConstScalar]) -> Option<u64> {
 		},
 		_ => None,
 	}
+}
+
+/// The primitive a constant parameter's value is held as: an integer as
+/// itself, `Bool` and `Char` as their fields.
+fn const_param_primitive(ty: TypeIndex) -> Primitive {
+	match ty {
+		TypeIndex::BOOL => Primitive::U8,
+		TypeIndex::CHAR => Primitive::U32,
+		_ => Primitive::of(ty)
+			.expect("a constant parameter is an integer, `Bool` or `Char`"),
+	}
+}
+
+/// `value`, representable as the constant parameter type `ty`, as the bits
+/// of the argument that gives it (`Type::IntValue`): its scalar's, as a named
+/// constant normalizes to, so each value has one argument.
+pub(super) fn const_param_bits(value: i128, ty: TypeIndex) -> u64 {
+	let scalar = exact_scalar(value, ty)
+		.expect("a constant argument is representable as its parameter");
+	value_bits(&[scalar]).expect("a constant parameter is one scalar")
+}
+
+/// The scalar of `target_ty` produced by a constant parameter argument `arg`
+/// (`Type::IntValue` or `Type::CharValue`) whose declared parameter type is
+/// `param_ty`.
+pub(super) fn const_param_value_scalar(
+	arg: Type,
+	param_ty: Option<TypeIndex>,
+	target_ty: TypeIndex,
+) -> Option<ConstScalar> {
+	match arg {
+		Type::IntValue { bits, negative } => {
+			if negative || param_ty.is_none_or(|ty| ty == TypeIndex::CONST_INT)
+			{
+				exact_scalar(Type::exact_int_value(bits, negative), target_ty)
+			} else {
+				Some(const_param_scalar(bits, target_ty))
+			}
+		}
+		Type::CharValue(ch) => {
+			exact_scalar(i128::from(u32::from(ch)), target_ty)
+		}
+		_ => None,
+	}
+}
+
+/// The scalar of the constant parameter type `ty` an argument's `bits`
+/// give (`const_param_bits`).
+pub(super) fn const_param_scalar(bits: u64, ty: TypeIndex) -> ConstScalar {
+	let scalar = const_param_primitive(ty);
+	let val = match scalar {
+		Primitive::I64 | Primitive::U64 => Val::I64(bits),
+		_ => Val::I32(
+			u32::try_from(bits).expect("a narrow scalar's bits fit 32 bits"),
+		),
+	};
+	ConstScalar { val, scalar }
 }
 
 /// Why `const_value` has no value for its caller.
@@ -267,81 +386,36 @@ pub(super) struct StaticInstance {
 /// The body evaluated, with its instance's arguments.
 #[derive(Clone, Copy)]
 struct Owner<'a> {
-	body: Evaluated,
+	/// A constant's body, a global's initializer, which must be a constant
+	/// expression and has no parameters, or a function's, of which only
+	/// static data is evaluated.
+	body: BodyOwner,
 	args: &'a [TypeIndex],
-}
-
-/// Whose body is evaluated: a constant's, a global's initializer, which
-/// must be a constant expression and has no parameters, or a function's,
-/// of which only static data is.
-#[derive(Clone, Copy)]
-enum Evaluated {
-	Constant(ConstIdx),
-	Global(GlobalIdx),
-	Function(FunctionIdx),
 }
 
 /// What a constant named with arguments reads.
 pub(super) enum ResolvedConstant {
 	/// This instance's value.
 	Instance(Instance),
-	/// `Array::SIZE`: the array type's length.
+	/// A compiler-computed exact integer (`Sized::SIZE`, `Sized::ALIGN`).
+	Exact(i128),
+	/// `Array::LEN`: the array type's length.
 	Length(TypeIndex),
 	/// `Memory::DATA_END` of a declared memory, which its synthetic impl
 	/// does not hold: it is known once the program's data is laid out.
-	DataEnd(MemoryIdx),
-	/// A trait's declaration whose `Self` is not known here.
+	DataEnd(MemoryInstance),
+	/// The `SELF` of a function, global or memory: the item's own value,
+	/// which is zero-sized.
+	Item,
+	/// Not known here: a trait's declaration over a `Self` that is not, or
+	/// another constant read with arguments that are still parameters.
 	Abstract,
 }
 
 /// The checked body `owner` evaluates, as built.
 fn body_of<'a>(sema: &'a Semantics, owner: Owner<'_>) -> &'a Body {
-	match owner.body {
-		Evaluated::Constant(const_index) => {
-			match sema.const_bodies[usize::from(const_index)] {
-				ConstBody::Built(body) => sema.body(body),
-				_ => unreachable!("an evaluated constant's body is built"),
-			}
-		}
-		Evaluated::Global(global_index) => sema.body(
-			sema.global_bodies[usize::from(global_index)]
-				.expect("an evaluated global's body is built"),
-		),
-		Evaluated::Function(function_index) => {
-			match sema.function_implementations[usize::from(function_index)] {
-				FunctionImplementation::Defined(body) => sema.body(body),
-				_ => unreachable!("an evaluated function's body is checked"),
-			}
-		}
-	}
-}
-
-/// The type scope `owner`'s body is checked in: a global's is the root.
-fn body_env(sema: &Semantics, owner: Owner<'_>) -> GenericEnvIdx {
-	match owner.body {
-		Evaluated::Constant(const_index) => {
-			sema.constants[usize::from(const_index)].env
-		}
-		Evaluated::Global(_) => GenericEnvIdx::ROOT,
-		Evaluated::Function(function_index) => {
-			sema.functions[usize::from(function_index)].type_params
-		}
-	}
-}
-
-/// The file `owner`'s body is written in.
-fn body_file(sema: &Semantics, owner: Owner<'_>) -> crate::vfs::FileId {
-	match owner.body {
-		Evaluated::Constant(const_index) => sema
-			.decls
-			.file_id(sema.decls.constants[usize::from(const_index)].loc),
-		Evaluated::Global(global_index) => sema
-			.decls
-			.file_id(sema.decls.globals[usize::from(global_index)].loc),
-		Evaluated::Function(function_index) => sema
-			.decls
-			.file_id(sema.decls.functions[usize::from(function_index)].loc),
-	}
+	sema.owner_body(owner.body)
+		.expect("an evaluated body is built")
 }
 
 impl Semantics {
@@ -353,8 +427,8 @@ impl Semantics {
 		strings: &StringInterner,
 		const_index: ConstIdx,
 	) {
-		let env = self.constants[usize::from(const_index)].env;
-		if self.generic_envs.generic_count(env) > 0 {
+		let frame = self.constants[usize::from(const_index)].generic_params;
+		if self.generic_frames.generic_count(frame) > 0 {
 			if self.solver.const_values[usize::from(const_index)]
 				== ConstValueState::Unchecked
 			{
@@ -387,7 +461,7 @@ impl Semantics {
 		global_index: GlobalIdx,
 	) {
 		let owner = Owner {
-			body: Evaluated::Global(global_index),
+			body: BodyOwner::Global(global_index),
 			args: &[],
 		};
 		let root = body_of(self, owner).root();
@@ -396,13 +470,7 @@ impl Semantics {
 		// A value type of other than one Wasm value is reported by the type's
 		// check (`Global::Value`'s bounds).
 		if self
-			.push_scalars(
-				strings,
-				AssumptionEnvIdx::ROOT,
-				ty,
-				&mut scalars,
-				&mut Vec::new(),
-			)
+			.root_scalars(strings, AssumptionEnvIdx::ROOT, ty, &mut scalars)
 			.is_err()
 			|| scalars.len() != 1
 		{
@@ -421,6 +489,62 @@ impl Semantics {
 				self.diagnostics.push(diagnostic);
 			}
 		}
+	}
+
+	/// The evaluated initializer value of `global` for its package instance.
+	/// Unparameterized globals are evaluated during checking (`global_values`);
+	/// globals in parameterized packages are evaluated on demand per instance
+	/// and cached in `solver.global_instance_values`.
+	pub(super) fn global_instance_value(
+		&mut self,
+		strings: &StringInterner,
+		global: GlobalInstance,
+	) -> Option<&[ConstScalar]> {
+		if global.args.is_empty() {
+			return self.global_values[usize::from(global.global)].as_deref();
+		}
+		if !self.solver.global_instance_values.contains_key(&global) {
+			let args: Box<[TypeIndex]> = self.types.list(global.args).into();
+			let owner = Owner {
+				body: BodyOwner::Global(global.global),
+				args: &args,
+			};
+			let root = body_of(self, owner).root();
+			let ty = self.global_value_type(global.global);
+			let ty = self.instance_type(strings, owner, ty);
+			let mut scalars = Vec::new();
+			let value = if self
+				.root_scalars(strings, AssumptionEnvIdx::ROOT, ty, &mut scalars)
+				.is_ok()
+				&& scalars.len() == 1
+			{
+				let mut stack = Vec::new();
+				match self.eval(strings, owner, root, &mut stack) {
+					Ok(())
+						if stack
+							.iter()
+							.map(|value| value.scalar)
+							.eq(scalars) =>
+					{
+						Some(stack.into_boxed_slice())
+					}
+					Ok(()) | Err(Halt::Silent) => None,
+					Err(Halt::Own(error)) => {
+						let diagnostic = self.report_global_failure(
+							strings,
+							global.global,
+							&error,
+						);
+						self.diagnostics.push(diagnostic);
+						None
+					}
+				}
+			} else {
+				None
+			};
+			self.solver.global_instance_values.insert(global, value);
+		}
+		self.solver.global_instance_values[&global].as_deref()
 	}
 
 	/// The value of the static data `expr` of `function`'s body (one of
@@ -484,7 +608,7 @@ impl Semantics {
 	) -> Option<ConstValue> {
 		let args: Box<[TypeIndex]> = self.types.list(key.args).into();
 		let owner = Owner {
-			body: Evaluated::Function(key.function),
+			body: BodyOwner::Function(key.function),
 			args: &args,
 		};
 		let ty = self.instance_type(
@@ -509,7 +633,7 @@ impl Semantics {
 			Ok(()) => Some(stack.into_boxed_slice()),
 			Err(Halt::Silent) => None,
 			Err(Halt::Own(error)) => {
-				let file_id = body_file(self, owner);
+				let file_id = self.owner_scope(owner.body).file_id;
 				let diagnostic = report_static_failure(file_id, &error);
 				self.diagnostics.push(diagnostic);
 				None
@@ -600,59 +724,31 @@ impl Semantics {
 		strings: &StringInterner,
 		instance: Instance,
 	) -> Option<u64> {
-		// An untyped constant is a count where a type reads it.
-		if self.constants[usize::from(instance.constant)]
-			.ty
-			.is_const_kind()
-		{
-			return self
-				.exact_value(strings, instance.constant)
-				.ok()
-				.and_then(|value| u64::try_from(value).ok());
+		match self.instance_value(strings, instance, None).ok()? {
+			EvaluatedConst::Int(value) => u64::try_from(*value).ok(),
+			EvaluatedConst::Scalars(scalars) => value_bits(scalars),
+			EvaluatedConst::Float(_) => None,
 		}
-		self.instance_value(strings, instance, None)
-			.ok()
-			.and_then(value_bits)
 	}
 
-	/// The value of an untyped constant (`const X: const_int`), memoized and
-	/// read on the solver's stack as any constant's is. `Err` as
-	/// `const_value`'s.
-	pub(super) fn exact_value(
+	pub(super) fn exact_instance_value(
 		&mut self,
 		strings: &StringInterner,
-		const_index: ConstIdx,
+		instance: Instance,
 	) -> Result<i128, Unevaluable> {
-		let instance = Instance::of(const_index);
-		if let Err(Unevaluable::Silent) =
-			self.instance_value(strings, instance, None)
-		{
-			return Err(Unevaluable::Silent);
-		}
-		match *self.solver.const_state(instance) {
-			ConstValueState::Exact(value) => Ok(value),
-			ConstValueState::NoValue => Err(Unevaluable::NoValue),
-			_ => Err(Unevaluable::Silent),
-		}
+		self.instance_value(strings, instance, None)
+			.and_then(EvaluatedConst::as_int)
 	}
 
-	/// A `const_float` instance's exact decimal value, with no default
+	/// A `float` instance's exact decimal value, with no default
 	/// precision. Only its typed use converts that value to f32 or f64.
 	pub(super) fn float_value(
 		&mut self,
 		strings: &StringInterner,
 		instance: Instance,
 	) -> Result<DecimalFloat, Unevaluable> {
-		if let Err(Unevaluable::Silent) =
-			self.instance_value(strings, instance, None)
-		{
-			return Err(Unevaluable::Silent);
-		}
-		match *self.solver.const_state(instance) {
-			ConstValueState::FloatLiteral(value) => Ok(value),
-			ConstValueState::NoValue => Err(Unevaluable::NoValue),
-			_ => Err(Unevaluable::Silent),
-		}
+		self.instance_value(strings, instance, None)
+			.and_then(EvaluatedConst::as_float)
 	}
 
 	/// A constant's value as a pattern compares with it: the bits of its one
@@ -765,32 +861,106 @@ impl Semantics {
 		diagnostic
 	}
 
+	pub(super) fn is_sized_constant(&self, constant: ConstIdx) -> bool {
+		Some(constant) == self.decls.intrinsics.sized_size
+			|| Some(constant) == self.decls.intrinsics.sized_align
+	}
+
+	/// Evaluates `<receiver as Sized>::SIZE` or `<receiver as Sized>::ALIGN`
+	/// under `env`, pushing a `SolverFrame::Evaluation` frame so layout cycles
+	/// (concrete or generic) close on the shared stack. Concrete receivers
+	/// memoize through `instance_values`.
+	pub(super) fn sized_constant_value(
+		&mut self,
+		strings: &StringInterner,
+		env: AssumptionEnvIdx,
+		constant: ConstIdx,
+		receiver: TypeIndex,
+	) -> Result<Option<u64>, SolverError> {
+		if !self.types.has_param(receiver) {
+			let instance = self.instance(constant, &[receiver]);
+			return match self.exact_instance_value(strings, instance) {
+				Ok(value) => Ok(u64::try_from(value).ok()),
+				Err(Unevaluable::NoValue) => Ok(None),
+				Err(Unevaluable::Silent) => Err(SolverError::Poisoned),
+			};
+		}
+		let instance = self.instance(constant, &[receiver]);
+		if matches!(
+			self.solver.const_state(instance),
+			ConstValueState::Poisoned
+		) {
+			return Err(SolverError::Poisoned);
+		}
+		if self.solver.state.frames.iter().any(|frame| {
+			matches!(frame, SolverFrame::Evaluation { instance: on, .. } if *on == instance)
+		}) {
+			self.close_const_loop(strings, instance);
+			return Err(SolverError::Poisoned);
+		}
+		self.solver.state.frames.push(SolverFrame::Evaluation {
+			instance,
+			outer_budget: std::mem::replace(
+				&mut self.solver.state.recursion_budget,
+				self.solver.recursion_limit,
+			),
+		});
+		let layout = self.memory_layout(strings, env, receiver);
+		let Some(SolverFrame::Evaluation { outer_budget, .. }) =
+			self.solver.state.frames.pop()
+		else {
+			unreachable!(
+				"the evaluation is the innermost frame once it is done"
+			)
+		};
+		self.solver.state.recursion_budget = outer_budget;
+		match layout? {
+			Some(layout) => Ok(Some(
+				if Some(constant) == self.decls.intrinsics.sized_size {
+					layout.size
+				} else {
+					u64::from(layout.align)
+				},
+			)),
+			None => Ok(None),
+		}
+	}
+
+	fn instance_span(&self, instance: Instance) -> SourceSpan {
+		if self.is_sized_constant(instance.constant)
+			&& let Some(&ty) = self.types.list(instance.args).first()
+			&& let Type::Struct { struct_index, .. } = *self.types.resolve(ty)
+		{
+			return self.decls.declaration_span(
+				self.decls.structs[usize::from(struct_index)].loc,
+			);
+		}
+		let decl = &self.decls.constants[usize::from(instance.constant)];
+		self.decls.declaration_span(decl.loc)
+	}
+
 	fn report_const_cycle(
 		&self,
 		strings: &StringInterner,
 		cycle: &[Instance],
 	) -> Diagnostic<crate::vfs::FileId> {
-		let decl = &self.decls.constants[usize::from(cycle[0].constant)];
 		let mut diagnostic = Diagnostic::error()
 			.with_code(DiagnosticCode::CyclicConstant.code())
 			.with_message(format!(
 				"cycle detected when evaluating constant `{}`",
 				self.instance_name(strings, cycle[0])
 			))
-			.with_label(self.decls.declaration_span(decl.loc).primary_label());
+			.with_label(self.instance_span(cycle[0]).primary_label());
 		for (at, &member) in cycle.iter().enumerate() {
 			let next = cycle[(at + 1) % cycle.len()];
-			let member_decl =
-				&self.decls.constants[usize::from(member.constant)];
 			diagnostic = diagnostic.with_label(
-				self.decls
-					.declaration_span(member_decl.loc)
-					.secondary_label()
-					.with_message(format!(
+				self.instance_span(member).secondary_label().with_message(
+					format!(
 						"`{}` requires evaluating `{}`",
 						self.instance_name(strings, member),
 						self.instance_name(strings, next)
-					)),
+					),
+				),
 			);
 		}
 		diagnostic
@@ -802,7 +972,9 @@ impl Semantics {
 	/// has not been evaluated (or has no compile-time value).
 	pub fn constant_value(&self, constant: ConstIdx) -> Option<&[ConstScalar]> {
 		match &self.solver.const_values[usize::from(constant)] {
-			ConstValueState::Evaluated(value) => Some(value),
+			ConstValueState::Evaluated(EvaluatedConst::Scalars(value)) => {
+				Some(value)
+			}
 			_ => None,
 		}
 	}
@@ -839,10 +1011,9 @@ impl Solver {
 	}
 
 	/// `instance` was asked for again while it is evaluated: the loop is
-	/// the constants evaluated on the stack from its own evaluation, read
-	/// from its first-defined member: each requires the next, and the last
-	/// requires the first.
-	fn const_cycle(&mut self, instance: Instance) -> Box<[Instance]> {
+	/// the constants evaluated on the stack from its own evaluation, each
+	/// requiring the next, and the last requiring the first.
+	fn const_cycle(&mut self, instance: Instance) -> Vec<Instance> {
 		let start = self
 			.state
 			.frames
@@ -851,35 +1022,18 @@ impl Solver {
 				matches!(frame, SolverFrame::Evaluation { instance: on, .. } if *on == instance)
 			})
 			.expect("an in-progress constant is on the stack");
-		self.state.lowest_frame_read = self.state.lowest_frame_read.min(start);
-		let mut members: Vec<Instance> = self.state.frames[start..]
+		self.state.read_frame(start);
+		self.state.frames[start..]
 			.iter()
 			.filter_map(|frame| match *frame {
 				SolverFrame::Evaluation { instance, .. } => Some(instance),
 				_ => None,
 			})
-			.collect();
-		let owner = (0..members.len())
-			.min_by_key(|&at| usize::from(members[at].constant))
-			.unwrap();
-		members.rotate_left(owner);
-		members.into_boxed_slice()
+			.collect()
 	}
 }
 
 impl Semantics {
-	/// A constant's memoized value, read without evaluating anything: `None`
-	/// until `const_value` has evaluated it, and for one that has no value.
-	pub(super) fn evaluated_value(
-		&self,
-		const_index: ConstIdx,
-	) -> Option<&[ConstScalar]> {
-		match &self.solver.const_values[usize::from(const_index)] {
-			ConstValueState::Evaluated(value) => Some(value),
-			_ => None,
-		}
-	}
-
 	/// The memoized value of a constant, evaluated on first use. The
 	/// evaluation is a frame on the solver's own stack, with a budget of its
 	/// own, as an impl member's judgement is: reaching the constant again
@@ -891,6 +1045,7 @@ impl Semantics {
 		const_index: ConstIdx,
 	) -> Result<&[ConstScalar], Unevaluable> {
 		self.instance_value(strings, Instance::of(const_index), None)
+			.and_then(EvaluatedConst::as_scalars)
 	}
 
 	/// The memoized value of `instance`, as `const_value`. An instance of a
@@ -902,7 +1057,7 @@ impl Semantics {
 		strings: &StringInterner,
 		instance: Instance,
 		used_at: Option<SourceSpan>,
-	) -> Result<&[ConstScalar], Unevaluable> {
+	) -> Result<&EvaluatedConst, Unevaluable> {
 		let const_index = instance.constant;
 		if self.solver.const_values[usize::from(const_index)]
 			== ConstValueState::Unchecked
@@ -936,6 +1091,11 @@ impl Semantics {
 					.expect("a state past evaluation is final");
 			}
 		}
+		if Some(const_index) == self.decls.intrinsics.sized_size
+			|| Some(const_index) == self.decls.intrinsics.sized_align
+		{
+			return self.evaluate_sized_constant(strings, instance, used_at);
+		}
 		let root = match self.const_bodies[usize::from(const_index)] {
 			ConstBody::Built(body) => self.body(body).root(),
 			// A required trait constant, with no initializer at all. An
@@ -954,7 +1114,7 @@ impl Semantics {
 			}
 		};
 		// In progress before its declared type is read: the type may name
-		// the constant itself (`const A: heap::&[u8; A]`).
+		// the constant itself (`const A: heap::*[u8; A]`).
 		*self.solver.const_state_mut(instance) = ConstValueState::InProgress;
 		self.solver.state.frames.push(SolverFrame::Evaluation {
 			instance,
@@ -965,11 +1125,12 @@ impl Semantics {
 		});
 		let args: Box<[TypeIndex]> = self.types.list(instance.args).into();
 		let owner = Owner {
-			body: Evaluated::Constant(const_index),
+			body: BodyOwner::Const(const_index),
 			args: &args,
 		};
 		// An untyped constant's value is one exact number of its kind.
-		let declared = self.constants[usize::from(const_index)].ty;
+		let declared =
+			self.constants[usize::from(const_index)].ty().as_written();
 		let untyped = declared.is_const_kind();
 		let scalars = if untyped {
 			Ok(Vec::new())
@@ -1006,22 +1167,70 @@ impl Semantics {
 
 		let state = match evaluated {
 			Ok(()) if let Some(value) = float_literal => {
-				ConstValueState::FloatLiteral(value)
+				ConstValueState::Evaluated(EvaluatedConst::Float(value))
 			}
-			Ok(()) if let Some(value) = exact => ConstValueState::Exact(value),
+			Ok(()) if let Some(value) = exact => {
+				ConstValueState::Evaluated(EvaluatedConst::Int(value))
+			}
 			Ok(())
 				if stack
 					.iter()
 					.map(|value| value.scalar)
 					.eq(scalars.iter().copied()) =>
 			{
-				ConstValueState::Evaluated(stack.into_boxed_slice())
+				ConstValueState::Evaluated(EvaluatedConst::Scalars(
+					stack.into_boxed_slice(),
+				))
 			}
 			// A root of another type is `ERROR` once the checker reports it, so
 			// this is a value the checker accepted in another scalar.
 			Ok(()) => ConstValueState::Poisoned,
 			Err(Halt::Own(error)) => ConstValueState::Failed(error),
 			Err(Halt::Silent) => ConstValueState::Poisoned,
+		};
+		self.settle_constant(strings, instance, state, used_at)
+	}
+
+	/// Evaluates `<T as Sized>::SIZE` or `<T as Sized>::ALIGN` inside an
+	/// `Evaluation` frame so layout cycles (`struct A(x: [u8; A::SIZE])`)
+	/// close on the shared stack.
+	fn evaluate_sized_constant(
+		&mut self,
+		strings: &StringInterner,
+		instance: Instance,
+		used_at: Option<SourceSpan>,
+	) -> Result<&EvaluatedConst, Unevaluable> {
+		*self.solver.const_state_mut(instance) = ConstValueState::InProgress;
+		self.solver.state.frames.push(SolverFrame::Evaluation {
+			instance,
+			outer_budget: std::mem::replace(
+				&mut self.solver.state.recursion_budget,
+				self.solver.recursion_limit,
+			),
+		});
+		let ty = self.types.list(instance.args)[0];
+		let layout = self.memory_layout(strings, AssumptionEnvIdx::ROOT, ty);
+		let Some(SolverFrame::Evaluation { outer_budget, .. }) =
+			self.solver.state.frames.pop()
+		else {
+			unreachable!(
+				"the evaluation is the innermost frame once it is done"
+			)
+		};
+		self.solver.state.recursion_budget = outer_budget;
+		let state = match layout {
+			Ok(Some(layout)) => {
+				let value = if Some(instance.constant)
+					== self.decls.intrinsics.sized_size
+				{
+					i128::from(layout.size)
+				} else {
+					i128::from(layout.align)
+				};
+				ConstValueState::Evaluated(EvaluatedConst::Int(value))
+			}
+			Ok(None) => ConstValueState::NoValue,
+			Err(_) => ConstValueState::Poisoned,
 		};
 		self.settle_constant(strings, instance, state, used_at)
 	}
@@ -1035,7 +1244,7 @@ impl Semantics {
 		instance: Instance,
 		state: ConstValueState,
 		used_at: Option<SourceSpan>,
-	) -> Result<&[ConstScalar], Unevaluable> {
+	) -> Result<&EvaluatedConst, Unevaluable> {
 		self.solver.set_const_state(instance, state);
 		if !instance.args.is_empty()
 			&& let ConstValueState::Failed(error) =
@@ -1060,10 +1269,17 @@ impl Semantics {
 		strings: &StringInterner,
 		instance: Instance,
 	) -> Unevaluable {
-		let cycle = self.solver.const_cycle(instance);
+		let mut cycle = self.solver.const_cycle(instance);
+		let owner = (0..cycle.len())
+			.min_by_key(|&at| {
+				let c = cycle[at].constant;
+				(self.is_sized_constant(c), usize::from(c))
+			})
+			.unwrap();
+		cycle.rotate_left(owner);
 		let diagnostic = self.report_const_cycle(strings, &cycle);
 		self.diagnostics.push(diagnostic);
-		for &member in &*cycle {
+		for &member in &cycle {
 			*self.solver.const_state_mut(member) = ConstValueState::Poisoned;
 		}
 		Unevaluable::Silent
@@ -1127,6 +1343,24 @@ impl Semantics {
 		let own = |kind| Halt::Own(EvalError { span, kind });
 		match kind {
 			ExprKind::Error => return Err(Halt::Silent),
+			// `==` and `!=` of a structurally equal type, which the compiler
+			// supplies: equal exactly when every scalar is.
+			ExprKind::AbstractMethodCall {
+				method: function,
+				receiver,
+				args,
+				..
+			} if let Some(ne) =
+				self.supplied_equality(strings, owner, function, receiver) =>
+			{
+				let start = stack.len();
+				self.eval(strings, owner, receiver, stack)?;
+				let len = stack.len() - start;
+				self.eval(strings, owner, args, stack)?;
+				let equal = stack[start..start + len] == stack[start + len..];
+				stack.truncate(start);
+				stack.push(ConstScalar::bool(equal != ne));
+			}
 			// Locals, calls, control flow and memory are not evaluated (yet).
 			ExprKind::AbstractCall { .. }
 			| ExprKind::Local(_)
@@ -1137,7 +1371,7 @@ impl Semantics {
 			| ExprKind::CallRef { .. }
 			| ExprKind::FieldAccess { .. }
 			| ExprKind::Load(_)
-			| ExprKind::AddressOf(_)
+			| ExprKind::AddressOf { .. }
 			| ExprKind::Block { .. }
 			| ExprKind::LocalDeclaration { .. }
 			| ExprKind::Match { .. }
@@ -1156,17 +1390,22 @@ impl Semantics {
 			| ExprKind::AbstractCompoundStore { .. } => {
 				return Err(own(EvalErrorKind::NotConst));
 			}
-			ExprKind::Int(value) => match Primitive::of(ty) {
-				Some(scalar) => {
-					stack.push(literal(value, false, scalar).expect(
-						"the checker keeps a literal in its type's range",
-					))
+			ExprKind::Int(value) => {
+				if matches!(*self.types.resolve(ty), Type::Singleton { .. }) {
+					return Ok(());
 				}
-				None => return Err(own(EvalErrorKind::NotConst)),
-			},
+				match Primitive::of(ty) {
+					Some(scalar) => {
+						stack.push(literal(value, false, scalar).expect(
+							"the checker keeps a literal in its type's range",
+						))
+					}
+					None => return Err(own(EvalErrorKind::NotConst)),
+				}
+			}
 			ExprKind::Float(literal) => {
 				let value = self
-					.read_float_literal(literal, ConcreteType::Target(ty))
+					.read_float_literal(literal, ty)
 					.ok()
 					.ok_or(own(EvalErrorKind::NotConst))?;
 				stack.push(match Primitive::of(ty) {
@@ -1174,6 +1413,46 @@ impl Semantics {
 					Some(Primitive::F64) => ConstScalar::f64(value),
 					_ => return Err(own(EvalErrorKind::NotConst)),
 				});
+			}
+			// The instance's argument; in a body not instantiated here, the
+			// parameter has no value.
+			// Its node's type is the parameter's declared one.
+			ExprKind::ConstParam { param } => {
+				if matches!(*self.types.resolve(ty), Type::Singleton { .. }) {
+					return Ok(());
+				}
+				let arg = self.instance_type(strings, owner, param);
+				let arg_ty = *self.types.resolve(arg);
+				if arg_ty == Type::Error {
+					return Err(Halt::Silent);
+				}
+				let param_ty = self.types.const_param_type(param);
+				match const_param_value_scalar(arg_ty, param_ty, ty) {
+					Some(scalar) => stack.push(scalar),
+					None => return Err(own(EvalErrorKind::NotConst)),
+				}
+			}
+			ExprKind::Borrow { place, .. } => {
+				match body_of(self, owner).place(place).kind {
+					super::body::PlaceKind::Temp(expr)
+					| super::body::PlaceKind::Static(expr) => {
+						self.eval(strings, owner, expr, stack)?;
+					}
+					_ => return Err(own(EvalErrorKind::NotConst)),
+				}
+			}
+			ExprKind::MaterializeSingleton { expr, value } => {
+				self.eval(strings, owner, expr, stack)?;
+				let arg = self.instance_type(strings, owner, value);
+				let arg_ty = *self.types.resolve(arg);
+				if arg_ty == Type::Error {
+					return Err(Halt::Silent);
+				}
+				let param_ty = self.types.const_param_type(value);
+				match const_param_value_scalar(arg_ty, param_ty, ty) {
+					Some(scalar) => stack.push(scalar),
+					None => return Err(own(EvalErrorKind::NotConst)),
+				}
 			}
 			// A function item and a global's or a memory's handle are
 			// zero-sized: the type says everything.
@@ -1185,7 +1464,8 @@ impl Semantics {
 			ExprKind::String(_)
 			| ExprKind::Array { .. }
 			| ExprKind::ArrayRepeat { .. }
-				if let Evaluated::Function(function) = owner.body =>
+			| ExprKind::Static { .. }
+				if let BodyOwner::Function(function) = owner.body =>
 			{
 				self.push_static_value(
 					strings, function, owner.args, expr, stack,
@@ -1196,15 +1476,18 @@ impl Semantics {
 			| ExprKind::ArrayRepeat { .. } => {
 				self.eval_static(strings, owner, expr, ty, stack)?;
 			}
+			ExprKind::Static { .. } => {
+				self.place_data(strings, owner, expr, ty, stack)?;
+			}
 			// A constant holding data in no memory, placed here: a copy of
 			// its data in the memory `ty` names.
 			ExprKind::Const { constant, .. }
 				if matches!(self.types.resolve(ty), Type::Pointer { .. })
 					&& self.types.is_unplaced(
-						self.constants[usize::from(constant)].ty,
+						self.constants[usize::from(constant)].ty().as_written(),
 					) =>
 			{
-				if let Evaluated::Function(function) = owner.body {
+				if let BodyOwner::Function(function) = owner.body {
 					self.push_static_value(
 						strings, function, owner.args, expr, stack,
 					)?;
@@ -1216,9 +1499,9 @@ impl Semantics {
 			// other data it is its elements, read from its body as each
 			// placed use reads it.
 			ExprKind::Const { constant, .. }
-				if self
-					.types
-					.is_unplaced(self.constants[usize::from(constant)].ty) =>
+				if self.types.is_unplaced(
+					self.constants[usize::from(constant)].ty().as_written(),
+				) =>
 			{
 				let root = match self.const_bodies[usize::from(constant)] {
 					ConstBody::Built(body) => self.body(body).root(),
@@ -1226,7 +1509,7 @@ impl Semantics {
 					_ => return Err(Halt::Silent),
 				};
 				let owner = Owner {
-					body: Evaluated::Constant(constant),
+					body: BodyOwner::Const(constant),
 					args: &[],
 				};
 				self.eval(strings, owner, root, stack)?;
@@ -1314,6 +1597,37 @@ impl Semantics {
 		Ok(())
 	}
 
+	/// Whether a call of `function` on `receiver` is `PartialEq`'s `ne`
+	/// (`Some(true)`) or `eq` (`Some(false)`) of a structurally equal type,
+	/// which the compiler supplies; `None` for any other call.
+	fn supplied_equality(
+		&mut self,
+		strings: &StringInterner,
+		owner: Owner<'_>,
+		function: FunctionIdx,
+		receiver: ExprIdx,
+	) -> Option<bool> {
+		let operators = &self.operators;
+		let method = |op| operators.binary(op);
+		let (ne, method) = [(false, BinaryOp::Eq), (true, BinaryOp::NotEq)]
+			.into_iter()
+			.find_map(|(ne, op)| {
+				method(op).filter(|m| m.method == function).map(|m| (ne, m))
+			})?;
+		let ty = body_of(self, owner).ty(receiver);
+		let ty = self.instance_type(strings, owner, ty);
+		matches!(
+			self.find_trait_impl_query(
+				strings,
+				AssumptionEnvIdx::ROOT,
+				ty,
+				method.trait_index,
+			),
+			Ok(Some(TraitImplLookup::Builtin))
+		)
+		.then_some(ne)
+	}
+
 	/// Preserve a floating literal through references and sign changes.
 	/// Binary arithmetic requires a precision-independent evaluator; calls
 	/// and other unsupported expressions follow the normal constant rules.
@@ -1354,8 +1668,12 @@ impl Semantics {
 					.into_iter()
 					.map(|arg| self.instance_type(strings, owner, arg))
 					.collect();
+				let env = self.normalize_env(
+					strings,
+					self.owner_scope(owner.body).generic_frame,
+				);
 				let resolved = self
-					.resolve_constant(strings, constant, &args)
+					.resolve_constant(strings, env, constant, &args)
 					.map_err(|_| Halt::Silent)?;
 				let ResolvedConstant::Instance(instance) = resolved else {
 					return Err(own(EvalErrorKind::NotConst));
@@ -1396,12 +1714,42 @@ impl Semantics {
 		match kind {
 			ExprKind::Int(value) => Ok(i128::from(value)),
 			ExprKind::Char(value) => Ok(i128::from(u32::from(value))),
-			ExprKind::Const { constant, .. } => self
-				.exact_value(strings, constant)
-				.map_err(|error| match error {
-					Unevaluable::NoValue => own(EvalErrorKind::NotConst),
-					Unevaluable::Silent => Halt::Silent,
-				}),
+			ExprKind::Const {
+				constant,
+				type_args,
+			}
+			| ExprKind::AbstractConst {
+				constant,
+				type_args,
+			} => {
+				let args = self.generic_args.types(type_args).to_vec();
+				let args: Vec<_> = args
+					.into_iter()
+					.map(|arg| self.instance_type(strings, owner, arg))
+					.collect();
+				let env = self.normalize_env(
+					strings,
+					self.owner_scope(owner.body).generic_frame,
+				);
+				let resolved = self
+					.resolve_constant(strings, env, constant, &args)
+					.map_err(|_| Halt::Silent)?;
+				match resolved {
+					ResolvedConstant::Instance(instance) => self
+						.exact_instance_value(strings, instance)
+						.map_err(|error| match error {
+							Unevaluable::NoValue => {
+								own(EvalErrorKind::NotConst)
+							}
+							Unevaluable::Silent => Halt::Silent,
+						}),
+					ResolvedConstant::Exact(value) => Ok(value),
+					ResolvedConstant::Length(length) => self
+						.length_value(strings, owner, length)
+						.map(i128::from),
+					_ => Err(own(EvalErrorKind::NotConst)),
+				}
+			}
 			ExprKind::PrimitiveUnary {
 				op: UnaryOp::InvertSign,
 				operand,
@@ -1438,6 +1786,18 @@ impl Semantics {
 			| ExprKind::ArrayRepeat { .. } => {
 				self.eval_static(strings, owner, expr, ty, stack)
 			}
+			ExprKind::Static { value } => {
+				let start = stack.len();
+				self.eval(strings, owner, value, stack)?;
+				let value_ty = self.instance_type(
+					strings,
+					owner,
+					body_of(self, owner).ty(value),
+				);
+				self.place_static_value(
+					strings, owner, ty, value_ty, span, start, stack,
+				)
+			}
 			ExprKind::Const { constant, .. } => {
 				let root = match self.const_bodies[usize::from(constant)] {
 					ConstBody::Built(body) => self.body(body).root(),
@@ -1445,7 +1805,7 @@ impl Semantics {
 					_ => return Err(Halt::Silent),
 				};
 				let owner = Owner {
-					body: Evaluated::Constant(constant),
+					body: BodyOwner::Const(constant),
 					args: &[],
 				};
 				self.place_data(strings, owner, root, ty, stack)
@@ -1535,8 +1895,9 @@ impl Semantics {
 		}
 	}
 
-	/// A repeat's `count`, a node of `owner`'s body: an integer literal or a
-	/// free constant (`repeat_length`), a count whatever type it was given.
+	/// A repeat's `count`, a node of `owner`'s body: an integer literal, a
+	/// free constant or a constant parameter (`repeat_length`), a count
+	/// whatever type it was given.
 	fn repeat_count(
 		&mut self,
 		strings: &StringInterner,
@@ -1548,6 +1909,9 @@ impl Semantics {
 			ExprKind::Const { constant, .. } => {
 				let length = self.types.intern_const_ref(constant, &[]);
 				self.length_value(strings, owner, length)
+			}
+			ExprKind::ConstParam { param } => {
+				self.length_value(strings, owner, param)
 			}
 			// Reported where the count is written.
 			_ => Err(Halt::Silent),
@@ -1601,23 +1965,22 @@ impl Semantics {
 		};
 		// Elements whose bytes are not known yet (of an abstract type) cannot
 		// be written.
-		let (layout, places) = match self.memory_values(
-			strings,
-			self.assumption_envs.of_frame(body_env(self, owner)),
-			of,
-		) {
-			Ok(Some(layout)) => layout,
-			Ok(None) => {
-				return Err(Halt::Own(EvalError {
-					span,
-					kind: EvalErrorKind::NotConst,
-				}));
-			}
-			Err(_) => return Err(Halt::Silent),
-		};
+		let normalized_env = self
+			.normalize_env(strings, self.owner_scope(owner.body).generic_frame);
+		let (layout, places) =
+			match self.memory_values(strings, normalized_env, of) {
+				Ok(Some(layout)) => layout,
+				Ok(None) => {
+					return Err(Halt::Own(EvalError {
+						span,
+						kind: EvalErrorKind::NotConst,
+					}));
+				}
+				Err(_) => return Err(Halt::Silent),
+			};
 		// An offset into an allocation is a `u32`.
 		let Some(size) = count
-			.checked_mul(u64::from(layout.size))
+			.checked_mul(layout.size)
 			.and_then(|size| u32::try_from(size).ok())
 		else {
 			return Err(Halt::Own(EvalError {
@@ -1630,12 +1993,13 @@ impl Semantics {
 		// A zero-sized element has no values to write.
 		if !places.is_empty() {
 			let elements = stack[start..].chunks_exact(places.len()).cycle();
+			let elem_size = u32::try_from(layout.size).unwrap();
 			for (at, value) in (0..u32::try_from(count).unwrap()).zip(elements)
 			{
 				write_value(
 					&mut bytes,
 					&mut relocations,
-					at * layout.size,
+					at * elem_size,
 					value,
 					&places,
 				);
@@ -1654,6 +2018,62 @@ impl Semantics {
 		Ok(())
 	}
 
+	/// Replaces `stack[start..]` with the address of a single `Sized` value
+	/// (`value_ty`) placed in the memory `ty` names.
+	#[allow(clippy::too_many_arguments)]
+	fn place_static_value(
+		&mut self,
+		strings: &StringInterner,
+		owner: Owner<'_>,
+		ty: TypeIndex,
+		value_ty: TypeIndex,
+		span: TextSpan,
+		start: usize,
+		stack: &mut Vec<ConstScalar>,
+	) -> Result<(), Halt> {
+		let (memory, width) = self.static_memory(strings, owner, ty, span)?;
+		let normalized_env = self
+			.normalize_env(strings, self.owner_scope(owner.body).generic_frame);
+		let (layout, places) =
+			match self.memory_values(strings, normalized_env, value_ty) {
+				Ok(Some(layout)) => layout,
+				Ok(None) => {
+					return Err(Halt::Own(EvalError {
+						span,
+						kind: EvalErrorKind::NotConst,
+					}));
+				}
+				Err(_) => return Err(Halt::Silent),
+			};
+		let Ok(size) = u32::try_from(layout.size) else {
+			return Err(Halt::Own(EvalError {
+				span,
+				kind: EvalErrorKind::TooLarge,
+			}));
+		};
+		let mut bytes = vec![0; size as usize];
+		let mut relocations = Vec::new();
+		if !places.is_empty() {
+			write_value(
+				&mut bytes,
+				&mut relocations,
+				0,
+				&stack[start..],
+				&places,
+			);
+		}
+		stack.truncate(start);
+		relocations.sort_unstable_by_key(|&(offset, _)| offset);
+		let allocation = Allocation {
+			memory,
+			align: layout.align,
+			bytes: bytes.into_boxed_slice(),
+			relocations: relocations.into_boxed_slice(),
+		};
+		self.push_static(allocation, width, ty, 0, stack);
+		Ok(())
+	}
+
 	/// The slice or array static data of type `ty`, a pointer to it, points
 	/// at.
 	fn static_pointee(&self, ty: TypeIndex) -> TypeIndex {
@@ -1663,8 +2083,8 @@ impl Semantics {
 		to
 	}
 
-	/// The memory static data of type `ty` (a shared pointer to an array or
-	/// a slice) is placed in, and the scalar its address is held as. In a
+	/// The memory static data of type `ty` (a shared pointer to an array, a
+	/// slice or a `String`) is placed in, and the scalar its address is held as. In a
 	/// memory not known yet there is nowhere to place it.
 	fn static_memory(
 		&mut self,
@@ -1672,12 +2092,15 @@ impl Semantics {
 		owner: Owner<'_>,
 		ty: TypeIndex,
 		span: TextSpan,
-	) -> Result<(MemoryIdx, Primitive), Halt> {
-		let scope = self.assumption_envs.of_frame(body_env(self, owner));
+	) -> Result<(MemoryInstance, Primitive), Halt> {
+		let normalized_env = self
+			.normalize_env(strings, self.owner_scope(owner.body).generic_frame);
 		let Type::Pointer { memory, .. } = *self.types.resolve(ty) else {
 			unreachable!("static data is behind a pointer")
 		};
-		let Some(memory_index) = self.memory_of(strings, scope, memory) else {
+		let Some(memory_instance) =
+			self.memory_of(strings, normalized_env, memory)
+		else {
 			return Err(Halt::Own(EvalError {
 				span,
 				kind: EvalErrorKind::NotConst,
@@ -1685,13 +2108,13 @@ impl Semantics {
 		};
 		// The memory is known, so its `Size` is: a failure was reported.
 		let width = self
-			.address_scalar(strings, scope, memory)
+			.address_scalar(strings, normalized_env, memory)
 			.map_err(|_| Halt::Silent)?;
-		Ok((memory_index, width))
+		Ok((memory_instance, width))
 	}
 
 	/// Stores `allocation` and pushes its address, followed by `len` for a
-	/// slice (`ty`).
+	/// slice or a `String` (`ty`), which carries its bytes' length.
 	fn push_static(
 		&mut self,
 		allocation: Allocation,
@@ -1708,8 +2131,15 @@ impl Semantics {
 			val: Val::MemoryOffset { alloc, offset: 0 },
 			scalar: width,
 		});
-		if let Type::Slice { .. } = self.types.resolve(self.static_pointee(ty))
+		let carries_length = match *self.types.resolve(self.static_pointee(ty))
 		{
+			Type::Slice { .. } => true,
+			Type::Struct { struct_index, .. } => {
+				Some(struct_index) == self.decls.intrinsics.string
+			}
+			_ => false,
+		};
+		if carries_length {
 			stack.push(match width {
 				Primitive::U32 => ConstScalar::u32(u32::try_from(len).unwrap()),
 				Primitive::U64 => ConstScalar::u64(len),
@@ -1726,16 +2156,19 @@ impl Semantics {
 		owner: Owner<'_>,
 		length: TypeIndex,
 	) -> Result<u64, Halt> {
-		let env = body_env(self, owner);
+		// With the instance's arguments, a constant parameter is its value.
+		let length = self.instance_type(strings, owner, length);
+		let frame = self.owner_scope(owner.body).generic_frame;
+		let normalized_env = self.normalize_env(strings, frame);
 		match self.normalize(
 			strings,
-			self.assumption_envs.of_frame(env),
+			normalized_env,
 			length,
 			NormalizationDepth::Shallow,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		) {
 			Ok(length) => match *self.types.resolve(length) {
-				Type::Value { bits } => Ok(bits),
+				Type::IntValue { bits, negative } if !negative => Ok(bits),
 				_ => Err(Halt::Silent),
 			},
 			Err(_) => Err(Halt::Silent),
@@ -1749,24 +2182,47 @@ impl Semantics {
 		owner: Owner<'_>,
 		ty: TypeIndex,
 	) -> TypeIndex {
+		let ty = if self.types.has_infer_var(ty) {
+			let body_idx = match owner.body {
+				BodyOwner::Const(c) => {
+					match self.const_bodies[usize::from(c)] {
+						ConstBody::Built(idx) => Some(idx),
+						_ => None,
+					}
+				}
+				BodyOwner::Function(f) => {
+					self.function_implementations[usize::from(f)].body()
+				}
+				BodyOwner::Global(g) => self.global_bodies[usize::from(g)],
+			};
+			if let Some(body_idx) = body_idx {
+				let Self { bodies, types, .. } = self;
+				bodies[usize::from(body_idx)].resolve_ty(types, ty)
+			} else {
+				ty
+			}
+		} else {
+			ty
+		};
 		if owner.args.is_empty() {
 			return ty;
 		}
-		let env = body_env(self, owner);
+		let frame = self.owner_scope(owner.body).generic_frame;
 		let ty = self.types.substitute(
 			ty,
 			Substitution {
-				envs: &self.generic_envs,
-				env,
+				frames: &self.generic_frames,
+				frame,
 				args: owner.args,
 			},
 		);
+		let normalized_env = self.normalize_env(strings, frame);
 		self.normalize(
 			strings,
-			self.assumption_envs.of_frame(env),
+			normalized_env,
 			ty,
 			NormalizationDepth::Deep,
-			RewriteFlags::ALL,
+			RewriteMode::TypesAndValues,
 		)
 		.unwrap_or(TypeIndex::ERROR)
 	}
@@ -1792,54 +2248,112 @@ impl Semantics {
 	/// declaration, the member of the impl its `Self` selects, the trait's
 	/// default when the impl inherits it, or the compiler's answer for a
 	/// trait it implements (`Array::LEN`).
+	/// Whether `constant` is the `SELF` of the item `receiver` is the type
+	/// of, which its synthesized impl leaves to the compiler.
+	fn is_item_self(&self, constant: ConstIdx, receiver: TypeIndex) -> bool {
+		let intrinsics = &self.decls.intrinsics;
+		let declaration = match *self.types.resolve(receiver) {
+			Type::Function { .. } => intrinsics.function_self,
+			Type::Global { .. } => intrinsics.global_self,
+			Type::Memory { .. } => intrinsics.memory_self,
+			_ => return false,
+		};
+		declaration == Some(constant)
+	}
+
+	/// Where a trait member's arguments hold its `Self`: after the arguments
+	/// of the trait's package.
+	pub(super) fn trait_receiver_position(
+		&self,
+		trait_index: TraitIdx,
+	) -> usize {
+		let trait_pkg = self
+			.decls
+			.package_id(self.decls.traits[usize::from(trait_index)].loc);
+		self.generic_frames
+			.generic_count(self.package_frame(trait_pkg))
+	}
+
 	pub(super) fn resolve_constant(
 		&mut self,
 		strings: &StringInterner,
+		env: AssumptionEnvIdx,
 		constant: ConstIdx,
 		args: &[TypeIndex],
 	) -> Result<ResolvedConstant, SolverError> {
 		let MemberOwner::Trait(trait_index) =
 			self.decls.constants[usize::from(constant)].owner
 		else {
+			// Generic over its frame's parameters: not evaluated before they
+			// are known.
+			if args.iter().any(|&arg| self.types.has_param(arg)) {
+				return Ok(ResolvedConstant::Abstract);
+			}
 			return Ok(ResolvedConstant::Instance(
 				self.instance(constant, args),
 			));
 		};
-		let receiver = args[0];
-		if self.types.has_param(receiver) {
+		let pkg_count = self.trait_receiver_position(trait_index);
+		let trait_args_slice = &args[..pkg_count];
+		let receiver = args[pkg_count];
+		if self.is_sized_constant(constant) {
+			if !self.is_sized(strings, env, receiver)? {
+				return Err(SolverError::Poisoned);
+			}
+			return Ok(
+				match self
+					.sized_constant_value(strings, env, constant, receiver)?
+				{
+					Some(value) => ResolvedConstant::Exact(i128::from(value)),
+					None => ResolvedConstant::Abstract,
+				},
+			);
+		}
+		if self.types.has_param(receiver)
+			|| trait_args_slice.iter().any(|&a| self.types.has_param(a))
+		{
 			return Ok(ResolvedConstant::Abstract);
 		}
+		let trait_args = if trait_args_slice.is_empty() {
+			TypeList::EMPTY
+		} else {
+			self.types.push_list(trait_args_slice)
+		};
 		Ok(
-			match self.find_trait_impl_query(
+			match self.find_applied_trait_impl_query(
 				strings,
 				AssumptionEnvIdx::ROOT,
 				receiver,
 				trait_index,
+				trait_args,
 			)? {
-				Some(TraitImplLookup::Concrete { impl_index }) => {
+				Some(TraitImplLookup::Concrete {
+					impl_index,
+					args: impl_args,
+				}) => {
 					match self.decls.select_trait_member(
 						impl_index,
 						MemberKind::Constant(constant),
 					) {
 						TraitMemberSelection::Impl(MemberKind::Constant(
 							own,
-						)) => {
-							let impl_args = self.trait_impl_args(
-								strings,
-								AssumptionEnvIdx::ROOT,
-								impl_index,
-								receiver,
-							);
-							ResolvedConstant::Instance(
-								self.instance(own, &impl_args),
-							)
-						}
+						)) => ResolvedConstant::Instance(
+							self.instance(own, &impl_args),
+						),
 						_ if Some(constant)
 							== self.decls.intrinsics.memory_data_end
-							&& let Type::Memory { memory_index } =
-								*self.types.resolve(receiver) =>
+							&& let Type::Memory {
+								memory_index,
+								type_args,
+							} = *self.types.resolve(receiver) =>
 						{
-							ResolvedConstant::DataEnd(memory_index)
+							ResolvedConstant::DataEnd(MemoryInstance {
+								memory: memory_index,
+								args: type_args,
+							})
+						}
+						_ if self.is_item_self(constant, receiver) => {
+							ResolvedConstant::Item
 						}
 						_ => ResolvedConstant::Instance(
 							self.instance(constant, args),
@@ -1847,18 +2361,26 @@ impl Semantics {
 					}
 				}
 				Some(TraitImplLookup::Builtin) => {
-					let Type::Array { length, .. } =
-						*self.types.resolve(receiver)
-					else {
-						unreachable!(
-							"the compiler implements only `Array::LEN`"
-						)
-					};
-					debug_assert_eq!(
-						Some(constant),
-						self.decls.intrinsics.array_len
-					);
-					ResolvedConstant::Length(length)
+					match *self.types.resolve(receiver) {
+						Type::Array { length, .. } => {
+							debug_assert_eq!(
+								Some(constant),
+								self.decls.intrinsics.array_len
+							);
+							ResolvedConstant::Length(length)
+						}
+						Type::Vector { lane } => {
+							debug_assert_eq!(
+								Some(constant),
+								self.decls.intrinsics.vector_lane_count
+							);
+							ResolvedConstant::Exact(i128::from(lane.lanes()))
+						}
+						_ => unreachable!(
+							"the compiler implements only `Array::LEN` and \
+							 `Vector::LANES` here"
+						),
+					}
 				}
 				Some(TraitImplLookup::Abstract) => ResolvedConstant::Abstract,
 				// The unmet bound was reported where the constant is named.
@@ -1879,60 +2401,53 @@ impl Semantics {
 		span: TextSpan,
 		stack: &mut Vec<ConstScalar>,
 	) -> Result<(), Halt> {
-		match self.resolve_constant(strings, constant, args) {
-			Ok(ResolvedConstant::Instance(instance))
-				if self.constants[usize::from(instance.constant)].ty
-					== TypeIndex::CONST_FLOAT =>
-			{
+		let env = self
+			.normalize_env(strings, self.owner_scope(owner.body).generic_frame);
+		match self.resolve_constant(strings, env, constant, args) {
+			Ok(ResolvedConstant::Instance(instance)) => {
+				let used_at =
+					SourceSpan::new(self.owner_scope(owner.body).file_id, span);
 				let value =
-					self.float_value(strings, instance).map_err(|error| {
-						match error {
-							Unevaluable::NoValue => Halt::Own(EvalError {
+					match self.instance_value(strings, instance, Some(used_at))
+					{
+						Ok(value) => value.clone(),
+						Err(Unevaluable::NoValue) => {
+							return Err(Halt::Own(EvalError {
 								span,
 								kind: EvalErrorKind::NotConst,
-							}),
-							Unevaluable::Silent => Halt::Silent,
+							}));
 						}
-					})?;
-				let read = self
-					.read_float_literal(value, ConcreteType::Target(ty))
-					.ok()
-					.ok_or(Halt::Silent)?;
-				stack.push(match ty {
-					TypeIndex::F32 => ConstScalar::f32(read as f32),
-					TypeIndex::F64 => ConstScalar::f64(read),
-					_ => return Err(Halt::Silent),
-				});
-				Ok(())
-			}
-			Ok(ResolvedConstant::Instance(instance))
-				if self.constants[usize::from(instance.constant)]
-					.ty
-					.is_const_kind() =>
-			{
-				let value = match self.exact_value(strings, instance.constant) {
-					Ok(value) => value,
-					Err(Unevaluable::NoValue) => {
-						return Err(Halt::Own(EvalError {
-							span,
-							kind: EvalErrorKind::NotConst,
-						}));
+						Err(Unevaluable::Silent) => return Err(Halt::Silent),
+					};
+				match value {
+					EvaluatedConst::Scalars(scalars) => {
+						stack.extend_from_slice(&scalars);
+						Ok(())
 					}
-					Err(Unevaluable::Silent) => return Err(Halt::Silent),
-				};
+					EvaluatedConst::Int(value) => {
+						// Its use checked that the value is representable.
+						stack
+							.push(exact_scalar(value, ty).ok_or(Halt::Silent)?);
+						Ok(())
+					}
+					EvaluatedConst::Float(value) => {
+						let read = self
+							.read_float_literal(value, ty)
+							.ok()
+							.ok_or(Halt::Silent)?;
+						stack.push(match ty {
+							TypeIndex::F32 => ConstScalar::f32(read as f32),
+							TypeIndex::F64 => ConstScalar::f64(read),
+							_ => return Err(Halt::Silent),
+						});
+						Ok(())
+					}
+				}
+			}
+			Ok(ResolvedConstant::Exact(value)) => {
 				// Its use checked that the value is representable.
 				stack.push(exact_scalar(value, ty).ok_or(Halt::Silent)?);
 				Ok(())
-			}
-			Ok(ResolvedConstant::Instance(instance)) => {
-				let used_at = SourceSpan::new(body_file(self, owner), span);
-				self.read_constant(
-					strings,
-					instance,
-					Some(used_at),
-					span,
-					stack,
-				)
 			}
 			Ok(ResolvedConstant::Length(length)) => {
 				let length = self.length_value(strings, owner, length)?;
@@ -1944,9 +2459,10 @@ impl Semantics {
 				Ok(())
 			}
 			Ok(ResolvedConstant::DataEnd(memory)) => {
-				let memory_type = self.types.intern(Type::Memory {
-					memory_index: memory,
-				});
+				let mem_args: Box<[TypeIndex]> =
+					self.types.list(memory.args).into();
+				let memory_type =
+					self.types.intern_memory(memory.memory, &mem_args);
 				let scalar = self
 					.address_scalar(
 						strings,
@@ -1960,6 +2476,8 @@ impl Semantics {
 				});
 				Ok(())
 			}
+			// Zero-sized: no scalars.
+			Ok(ResolvedConstant::Item) => Ok(()),
 			Ok(ResolvedConstant::Abstract) => Err(Halt::Own(EvalError {
 				span,
 				kind: EvalErrorKind::NotConst,
@@ -1979,7 +2497,10 @@ impl Semantics {
 		span: TextSpan,
 		stack: &mut Vec<ConstScalar>,
 	) -> Result<(), Halt> {
-		match self.instance_value(strings, instance, used_at) {
+		match self
+			.instance_value(strings, instance, used_at)
+			.and_then(EvaluatedConst::as_scalars)
+		{
 			Ok(value) => {
 				stack.extend_from_slice(value);
 				Ok(())
@@ -2002,16 +2523,12 @@ impl Semantics {
 		owner: Owner<'_>,
 	) -> Result<Vec<Primitive>, ConstValueState> {
 		let signature = &self.constants[usize::from(const_index)];
-		let (ty, scope) = (signature.ty, signature.env);
+		let (ty, frame) =
+			(signature.ty().in_own_frame(), signature.generic_params);
 		let ty = self.instance_type(strings, owner, ty);
 		let mut scalars = Vec::new();
-		self.push_scalars(
-			strings,
-			self.assumption_envs.of_frame(scope),
-			ty,
-			&mut scalars,
-			&mut Vec::new(),
-		)?;
+		let normalized_env = self.normalize_env(strings, frame);
+		self.root_scalars(strings, normalized_env, ty, &mut scalars)?;
 		Ok(scalars)
 	}
 
@@ -2022,41 +2539,42 @@ impl Semantics {
 	/// final state of a constant of a type the evaluator holds no values of:
 	/// no value (`!`, a function reference, an abstract type, an address into
 	/// a memory not known), or poisoned when the type, or a field's, failed to
-	/// resolve, which was reported where it is written. A struct reached
-	/// again through `visiting`, the structs being looked through as
-	/// instantiated, contains itself, which is reported on the struct.
-	fn push_scalars(
+	/// resolve, which was reported where it is written, or an infinite type,
+	/// reported where its cycle closed.
+	fn root_scalars(
 		&mut self,
 		strings: &StringInterner,
 		scope: AssumptionEnvIdx,
 		ty: TypeIndex,
 		out: &mut Vec<Primitive>,
-		visiting: &mut Vec<TypeIndex>,
 	) -> Result<(), ConstValueState> {
 		let ty = self
-			.normalize(
-				strings,
-				scope,
-				ty,
-				NormalizationDepth::Deep,
-				RewriteFlags::ALL,
-			)
+			.finite(strings, scope, ty)
+			.map_err(|_| ConstValueState::Poisoned)?;
+		self.push_scalars(strings, ty, out)
+	}
+
+	fn push_scalars(
+		&mut self,
+		strings: &StringInterner,
+		ty: FiniteType,
+		out: &mut Vec<Primitive>,
+	) -> Result<(), ConstValueState> {
+		let ty = self
+			.normalize_finite(strings, ty, NormalizationDepth::Deep)
 			.unwrap_or(ty);
-		if ty == TypeIndex::ERROR {
+		let scope = ty.env();
+		if ty.ty() == TypeIndex::ERROR {
 			return Err(ConstValueState::Poisoned);
 		}
-		if let Some(scalar) = Primitive::of(ty) {
+		if let Some(scalar) = Primitive::of(ty.ty()) {
 			out.push(scalar);
 			return Ok(());
 		}
-		match *self.types.resolve(ty) {
+		match *self.types.resolve(ty.ty()) {
 			Type::Function { .. }
 			| Type::Memory { .. }
 			| Type::Global { .. } => Ok(()),
-			Type::Enum { enum_index } => {
-				let repr = self.enums[usize::from(enum_index)].repr;
-				self.push_scalars(strings, scope, repr, out, visiting)
-			}
 			// An address, then the pointee's counts.
 			Type::Pointer { to, memory, .. } => {
 				let scalar = self.address_scalar(strings, scope, memory)?;
@@ -2070,58 +2588,14 @@ impl Semantics {
 				out.extend(std::iter::repeat_n(scalar, 1 + count));
 				Ok(())
 			}
-			Type::Tuple { elements } => {
+			Type::Enum { .. } | Type::Tuple { .. } | Type::Struct { .. } => {
 				let mut held = Ok(());
-				for at in 0..self.types.list(elements).len() {
-					let element = self.types.list(elements)[at];
-					held = merge(
-						held,
-						self.push_scalars(
-							strings, scope, element, out, visiting,
-						),
-					);
+				for part in self.parts(ty) {
+					held = merge(held, self.push_scalars(strings, part, out));
 					if held == Err(ConstValueState::Poisoned) {
 						break;
 					}
 				}
-				held
-			}
-			Type::Struct {
-				struct_index,
-				type_args,
-			} => {
-				if visiting.contains(&ty)
-					|| visiting.len() > self.solver.state.recursion_budget
-				{
-					return Err(ConstValueState::Poisoned);
-				}
-				let env = self.structs[usize::from(struct_index)].type_params;
-				visiting.push(ty);
-				let args: Box<[TypeIndex]> = self.types.list(type_args).into();
-				let mut held = Ok(());
-				let count =
-					self.structs[usize::from(struct_index)].field_types.len();
-				for at in 0..count {
-					let fields =
-						self.structs[usize::from(struct_index)].field_types;
-					let field = self.types.list(fields)[at];
-					let field = self.types.substitute(
-						field,
-						Substitution {
-							envs: &self.generic_envs,
-							env,
-							args: &args,
-						},
-					);
-					held = merge(
-						held,
-						self.push_scalars(strings, scope, field, out, visiting),
-					);
-					if held == Err(ConstValueState::Poisoned) {
-						break;
-					}
-				}
-				visiting.pop();
 				held
 			}
 			_ => Err(ConstValueState::NoValue),
@@ -2136,22 +2610,19 @@ impl Semantics {
 		scope: AssumptionEnvIdx,
 		memory: TypeIndex,
 	) -> Result<Primitive, ConstValueState> {
-		let Some(memory_index) = self.memory_of(strings, scope, memory) else {
+		let Some(memory) = self.memory_of(strings, scope, memory) else {
 			return Err(ConstValueState::NoValue);
 		};
-		let size = self.decls.memories[usize::from(memory_index)]
-			.size_assoc_type_index;
-		let size = self.assoc_types[usize::from(size)]
-			.as_ref()
-			.and_then(|signature| signature.value)
-			.ok_or(ConstValueState::Poisoned)?;
+		let size = self
+			.memory_size_type(strings, memory.memory, memory.args)
+			.map_err(|_| ConstValueState::Poisoned)?;
 		let size = self
 			.normalize(
 				strings,
 				scope,
 				size,
 				NormalizationDepth::Deep,
-				RewriteFlags::ALL,
+				RewriteMode::TypesAndValues,
 			)
 			.unwrap_or(size);
 		Primitive::of(size).ok_or(ConstValueState::Poisoned)
@@ -2163,20 +2634,68 @@ impl Semantics {
 		strings: &StringInterner,
 		scope: AssumptionEnvIdx,
 		memory: TypeIndex,
-	) -> Option<MemoryIdx> {
+	) -> Option<MemoryInstance> {
 		let memory = self
 			.normalize(
 				strings,
 				scope,
 				memory,
 				NormalizationDepth::Deep,
-				RewriteFlags::ALL,
+				RewriteMode::TypesAndValues,
 			)
 			.unwrap_or(memory);
 		match *self.types.resolve(memory) {
-			Type::Memory { memory_index } => Some(memory_index),
+			Type::Memory {
+				memory_index,
+				type_args,
+			} => Some(MemoryInstance {
+				memory: memory_index,
+				args: type_args,
+			}),
 			_ => None,
 		}
+	}
+
+	/// The `Size` type declared for `memory_index`, judged via `assoc_value`
+	/// and substituted with its package instance's `type_args` when
+	/// parameterized.
+	pub(super) fn memory_size_type(
+		&mut self,
+		strings: &StringInterner,
+		memory_index: MemoryIdx,
+		type_args: TypeList,
+	) -> Result<TypeIndex, SolverError> {
+		let decl = &self.decls.memories[usize::from(memory_index)];
+		let trait_impl_index = decl.trait_impl_index;
+		let size_alias = decl.size_assoc_type_index;
+		let Some(declaration) = self.decls.intrinsics.memory_size else {
+			return Err(SolverError::Poisoned);
+		};
+		let value = self.assoc_value(
+			strings,
+			ImplMember {
+				impl_index: trait_impl_index,
+				declaration,
+			},
+			None,
+		)?;
+		if type_args.is_empty() {
+			return Ok(value);
+		}
+		let frame = self
+			.alias(size_alias)
+			.ok_or(SolverError::Pending)?
+			.generic_params;
+		let args: SmallVec<[TypeIndex; 4]> =
+			SmallVec::from_slice(self.types.list(type_args));
+		Ok(self.types.substitute(
+			value,
+			Substitution {
+				frames: &self.generic_frames,
+				frame,
+				args: &args,
+			},
+		))
 	}
 }
 
@@ -2184,9 +2703,7 @@ impl EvalErrorKind {
 	fn code(self) -> DiagnosticCode {
 		match self {
 			Self::NotConst => DiagnosticCode::NotConstEvaluatable,
-			Self::UnsupportedFloatArithmetic => {
-				DiagnosticCode::UnsupportedExpression
-			}
+			Self::UnsupportedFloatArithmetic => DiagnosticCode::Unsupported,
 			_ => DiagnosticCode::ConstEvaluationFailed,
 		}
 	}
@@ -2317,6 +2834,22 @@ impl ConstScalar {
 	/// A `Char`, held as its field.
 	pub(super) fn char(value: char) -> Self {
 		Self::u32(u32::from(value))
+	}
+
+	/// Its exact value, when it is an integer: read signed or not as its
+	/// scalar is.
+	pub(super) fn exact_integer(self) -> Option<i128> {
+		Some(match self.scalar {
+			Primitive::U8 => i128::from(self.expect_u8()),
+			Primitive::I8 => i128::from(self.expect_i8()),
+			Primitive::U16 => i128::from(self.expect_u16()),
+			Primitive::I16 => i128::from(self.expect_i16()),
+			Primitive::U32 => i128::from(self.expect_u32()),
+			Primitive::I32 => i128::from(self.expect_i32()),
+			Primitive::U64 => i128::from(self.expect_u64()),
+			Primitive::I64 => i128::from(self.expect_i64()),
+			Primitive::F32 | Primitive::F64 => return None,
+		})
 	}
 
 	pub(super) fn expect_u8(self) -> u8 {
@@ -2450,11 +2983,11 @@ fn write_value(
 	relocations: &mut Vec<(u32, AddressTarget)>,
 	base: u32,
 	value: &[ConstScalar],
-	places: &[(Primitive, u32)],
+	places: &[(MemoryValue, u64)],
 ) {
 	debug_assert_eq!(value.len(), places.len());
-	for (number, &(primitive, offset)) in value.iter().zip(places) {
-		let at = base + offset;
+	for (number, &(place, offset)) in value.iter().zip(places) {
+		let at = base + u32::try_from(offset).unwrap();
 		let bits = match number.val {
 			Val::I32(bits) | Val::F32(bits) => u128::from(bits),
 			Val::I64(bits) | Val::F64(bits) => u128::from(bits),
@@ -2467,7 +3000,7 @@ fn write_value(
 				0
 			}
 		};
-		let size = primitive.size() as usize;
+		let size = place.size() as usize;
 		bytes[at as usize..][..size]
 			.copy_from_slice(&bits.to_le_bytes()[..size]);
 	}
@@ -2904,7 +3437,7 @@ mod tests {
 	use crate::diagnostics::DiagnosticCode;
 	use crate::diagnostics::TextOffset;
 	use crate::testing::DiagnosticView;
-	use crate::tir::decls::{DeclKind, Scope, Tier};
+	use crate::tir::decls::DeclKind;
 	use crate::tir::paths::PathResolver;
 	use crate::tir::resolutions::NameResolutions;
 	use crate::vfs::{self, Files};
@@ -2951,10 +3484,12 @@ mod tests {
 			let mut sema = crate::tir::check(&graph, &mut strings);
 			// The core's own bodies use forms the checker does not cover
 			// yet; those reports are not what this suite is about.
-			let root_file = sema
-				.decls
-				.namespaces
-				.file_id(Scope::Package(sema.decls.root_package).into());
+			let root_file = sema.decls.namespaces.file_id(
+				sema.decls
+					.namespaces
+					.package_scope(sema.decls.root_package)
+					.into(),
+			);
 			sema.diagnostics.retain(|diagnostic| {
 				let in_core = diagnostic
 					.labels
@@ -2962,7 +3497,7 @@ mod tests {
 					.is_some_and(|label| label.file_id != root_file);
 				!(in_core
 					&& diagnostic.code.as_deref()
-						== Some(DiagnosticCode::UnsupportedExpression.code()))
+						== Some(DiagnosticCode::Unsupported.code()))
 			});
 			Self {
 				files: graph.files,
@@ -2975,10 +3510,13 @@ mod tests {
 			DiagnosticView::new("eval", &self.sema.diagnostics, &self.files)
 		}
 
-		/// What a root-level `name` resolves to in `tier`, by real path
-		/// resolution.
-		fn resolve(&self, tier: Tier, name: &str) -> DeclKind {
-			let root = Scope::Package(self.sema.decls.root_package);
+		/// What a root-level `name` resolves to, by real path resolution.
+		fn resolve(&self, name: &str) -> DeclKind {
+			let root = self
+				.sema
+				.decls
+				.namespaces
+				.package_scope(self.sema.decls.root_package);
 			let file_id = self.sema.decls.namespaces.file_id(root.into());
 			let segment = ast::PathSegment::new(Spanned {
 				inner: self.strings.get(name).unwrap(),
@@ -2993,14 +3531,14 @@ mod tests {
 				&self.sema.decls,
 				&[],
 			)
-			.resolve_path(file_id, root, &[segment], tier)
+			.resolve_path(file_id, root, &[segment])
 			.loc()
 			.unwrap_or_else(|| panic!("expected `{name}` to resolve"))
 			.symbol_kind(&self.sema.decls)
 		}
 
 		fn state(&self, name: &str) -> &ConstValueState {
-			let DeclKind::Const(index) = self.resolve(Tier::Value, name) else {
+			let DeclKind::Const(index) = self.resolve(name) else {
 				panic!("expected `{name}` to be a constant");
 			};
 			&self.sema.solver.const_values[usize::from(index)]
@@ -3008,17 +3546,18 @@ mod tests {
 
 		fn value(&self, name: &str) -> &[ConstScalar] {
 			match self.state(name) {
-				ConstValueState::Evaluated(value) => value,
+				ConstValueState::Evaluated(EvaluatedConst::Scalars(value)) => {
+					value
+				}
 				state => panic!("expected `{name}` to have a value: {state:?}"),
 			}
 		}
 
-		fn memory(&self, name: &str) -> MemoryIdx {
-			let DeclKind::Memory(index) = self.resolve(Tier::Value, name)
-			else {
+		fn memory(&self, name: &str) -> MemoryInstance {
+			let DeclKind::Memory(index) = self.resolve(name) else {
 				panic!("expected `{name}` to be a memory");
 			};
-			index
+			MemoryInstance::of(index)
 		}
 
 		/// The allocation an address points into, and the offset there.
@@ -3036,14 +3575,14 @@ mod tests {
 				trait Tr { const X: u32 = Self::Y + 1; const Y: u32; }
 				struct P();
 				struct Q();
-				impl Tr for P { const Y: u32 = 7; }
-				impl Tr for Q { const X: u32 = 2; const Y: u32 = 3; }
+				impl P: Tr { const Y: u32 = 7; }
+				impl Q: Tr { const X: u32 = 2; const Y: u32 = 3; }
 				struct W<T>(a: T);
-				impl<T: Tr> Tr for W<T> { const Y: u32 = T::X * 10; }
+				impl<T: Tr> W<T>: Tr { const Y: u32 = T::X * 10; }
 				const INHERITED: u32 = P::X;
 				const OVERRIDDEN: u32 = <Q as Tr>::X;
 				const OF_GENERIC_IMPL: u32 = <W<P> as Tr>::Y;
-				const INHERITED_BY_GENERIC_IMPL: u32 = W::<Q>::X;
+				const INHERITED_BY_GENERIC_IMPL: u32 = W::<T = Q>::X;
 			"#});
 		case.diagnostics().assert_none();
 		assert_eq!(case.value("INHERITED"), [ConstScalar::u32(8)]);
@@ -3060,7 +3599,7 @@ mod tests {
 		let case = TestCase::new(indoc! {r#"
 				trait Loop { const A: u32 = Self::A + 1; }
 				struct P();
-				impl Loop for P {}
+				impl P: Loop {}
 				const FIRST: u32 = P::A;
 				const SECOND: u32 = P::A;
 			"#});
@@ -3077,8 +3616,8 @@ mod tests {
 				trait Fail { const F: u8 = Self::G + 200; const G: u8; }
 				struct P();
 				struct Q();
-				impl Fail for P { const G: u8 = 100; }
-				impl Fail for Q { const G: u8 = 1; }
+				impl P: Fail { const G: u8 = 100; }
+				impl Q: Fail { const G: u8 = 1; }
 				const FIRST: u8 = P::F;
 				const SECOND: u8 = P::F;
 				const FITS: u8 = Q::F;
@@ -3107,7 +3646,7 @@ mod tests {
 				const NAMED: u32 = <[u16; N] as Array>::LEN + 1;
 				const WIDE: u64 = <[u8; 9] as Array>::LEN;
 				const NARROW: u8 = <[u8; 9] as Array>::LEN;
-				const FILLED: heap::&[u8; A::LEN] = [7; _];
+				const FILLED: heap::*[u8; A::LEN] = [7; _];
 			"#});
 		case.diagnostics().assert_none();
 		let [address] = case.value("FILLED") else {
@@ -3131,8 +3670,8 @@ mod tests {
 	fn a_string_constant_points_into_an_allocation_of_its_contents() {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
-				const SLICE: heap::&[u8] = "hello";
-				const ARRAY: heap::&[u8; 2] = "a\n";
+				const SLICE: heap::*[u8] = "hello";
+				const ARRAY: heap::*[u8; 2] = "a\n";
 			"#});
 		case.diagnostics().assert_none();
 
@@ -3170,11 +3709,11 @@ mod tests {
 				const NUMBERS: [u16; 3] = [1, 2, 3];
 				const FILLED: [u8; 4] = [7; 4];
 				const ALIAS: [u8; 5] = GREETING;
-				const HEAP: heap::&[u8] = GREETING;
-				const WIDE: wide::&[u8; 5] = ALIAS;
-				const AGAIN: heap::&[u8; 5] = GREETING;
-				const WORDS: heap::&[u16] = NUMBERS;
-				const SEVENS: heap::&[u8; 4] = FILLED;
+				const HEAP: heap::*[u8] = GREETING;
+				const WIDE: wide::*[u8; 5] = ALIAS;
+				const AGAIN: heap::*[u8; 5] = GREETING;
+				const WORDS: heap::*[u16] = NUMBERS;
+				const SEVENS: heap::*[u8; 4] = FILLED;
 			"#});
 		case.diagnostics().assert_none();
 		// Data in no memory has no value of its own: each use places it.
@@ -3211,7 +3750,7 @@ mod tests {
 	fn an_address_into_a_64_bit_memory_is_64_bits_wide() {
 		let case = TestCase::new(indoc! {r#"
 				memory wide: u64;
-				const TEXT: wide::&[u8] = "abc";
+				const TEXT: wide::*[u8] = "abc";
 			"#});
 		case.diagnostics().assert_none();
 		let [address, length] = case.value("TEXT") else {
@@ -3248,8 +3787,8 @@ mod tests {
 	fn a_constant_naming_another_shares_its_allocation() {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
-				const ORIGINAL: heap::&[u8] = "shared";
-				const COPY: heap::&[u8] = ORIGINAL;
+				const ORIGINAL: heap::*[u8] = "shared";
+				const COPY: heap::*[u8] = ORIGINAL;
 			"#});
 		case.diagnostics().assert_none();
 		assert_eq!(case.value("COPY"), case.value("ORIGINAL"));
@@ -3259,7 +3798,7 @@ mod tests {
 	fn an_aggregate_holds_an_address_among_its_values() {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
-				struct Text(len: u8, bytes: heap::&[u8]);
+				struct Text(len: u8, bytes: heap::*[u8]);
 				const GREETING: Text = Text(5, "hello");
 			"#});
 		case.diagnostics().assert_none();
@@ -3277,8 +3816,8 @@ mod tests {
 	fn a_pointer_constant_with_no_constant_initializer_is_reported() {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
-				func make() -> heap::&u8 { loop {} }
-				const P: heap::&u8 = make();
+				func make() -> heap::*u8 { loop {} }
+				const P: heap::*u8 = make();
 			"#});
 		case.diagnostics()
 			.assert_error(DiagnosticCode::NotConstEvaluatable);
@@ -3318,10 +3857,10 @@ mod tests {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
 				struct Mixed(a: u8, b: u32);
-				const WORDS: heap::&[u32] = [1, 2, 0x01020304];
-				const SIGNED: heap::&[i8] = [-1, 2];
-				const FLAGS: heap::&[Bool] = [True, False];
-				const STRUCTS: heap::&[Mixed; 2] = [Mixed(1, 2), Mixed(3, 4)];
+				const WORDS: heap::*[u32] = [1, 2, 0x01020304];
+				const SIGNED: heap::*[i8] = [-1, 2];
+				const FLAGS: heap::*[Bool] = [True, False];
+				const STRUCTS: heap::*[Mixed; 2] = [Mixed(1, 2), Mixed(3, 4)];
 			"#});
 		case.diagnostics().assert_none();
 
@@ -3350,8 +3889,8 @@ mod tests {
 	fn a_nested_literal_is_an_allocation_its_outer_one_points_to() {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
-				const NESTED: heap::&[heap::&[u8]] = [[1], [2, 3]];
-				const NAMES: heap::&[heap::&[u8]] = ["ab", "c"];
+				const NESTED: heap::*[heap::*[u8]] = [[1], [2, 3]];
+				const NAMES: heap::*[heap::*[u8]] = ["ab", "c"];
 			"#});
 		case.diagnostics().assert_none();
 		for (name, inner) in
@@ -3392,9 +3931,9 @@ mod tests {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
 				const SIZE: u32 = 2;
-				const SEVENS: heap::&[u16; 3] = [7; 3];
-				const ZEROS: heap::&[u8] = [0; SIZE];
-				const NINES: heap::&[u8; TWO] = [9; _];
+				const SEVENS: heap::*[u16; 3] = [7; 3];
+				const ZEROS: heap::*[u8] = [0; SIZE];
+				const NINES: heap::*[u8; TWO] = [9; _];
 				const TWO: u32 = SIZE;
 			"#});
 		case.diagnostics().assert_none();
@@ -3415,7 +3954,7 @@ mod tests {
 	fn an_address_in_64_bit_static_data_is_8_bytes_wide() {
 		let case = TestCase::new(indoc! {r#"
 				memory wide: u64;
-				const NAMES: wide::&[wide::&[u8]] = ["a"];
+				const NAMES: wide::*[wide::*[u8]] = ["a"];
 			"#});
 		case.diagnostics().assert_none();
 		let (names, len) = slice(&case, "NAMES");
@@ -3432,7 +3971,7 @@ mod tests {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
 				func one() -> u8 { 1 }
-				const BAD: heap::&[u8] = [1, one()];
+				const BAD: heap::*[u8] = [1, one()];
 			"#});
 		case.diagnostics()
 			.assert_error(DiagnosticCode::NotConstEvaluatable);
@@ -3442,7 +3981,7 @@ mod tests {
 	fn a_repeat_of_a_zero_sized_value_takes_no_bytes() {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
-				const UNITS: heap::&[()] = [(); 3];
+				const UNITS: heap::*[()] = [(); 3];
 			"#});
 		case.diagnostics().assert_none();
 		let (units, len) = slice(&case, "UNITS");
@@ -3454,7 +3993,7 @@ mod tests {
 	fn static_data_of_more_than_4_gib_is_reported() {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
-				const BIG: heap::&[u64] = [0; 1000000000];
+				const BIG: heap::*[u64] = [0; 1000000000];
 			"#});
 		case.diagnostics()
 			.assert_error(DiagnosticCode::ConstEvaluationFailed);
@@ -3462,7 +4001,7 @@ mod tests {
 
 	fn exact(case: &TestCase, name: &str) -> i128 {
 		match case.state(name) {
-			ConstValueState::Exact(value) => *value,
+			ConstValueState::Evaluated(EvaluatedConst::Int(value)) => *value,
 			state => panic!("expected `{name}` to be untyped: {state:?}"),
 		}
 	}
@@ -3472,10 +4011,12 @@ mod tests {
 		const TEXT: &str =
 			"1.0000000596046447753906250000000000000000000000000000001";
 		let mut case = TestCase::new(&format!(
-			"const F: const_float = {TEXT};\nconst NEG: const_float = -F;\nconst A: f32 = F;\nconst B: f64 = NEG;\nconst ZERO: const_float = -0.0e100;\nconst Z: f32 = ZERO;"
+			"const F: float = {TEXT};\nconst NEG: float = -F;\nconst A: f32 = F;\nconst B: f64 = NEG;\nconst ZERO: float = -0.0e100;\nconst Z: f32 = ZERO;"
 		));
 		case.diagnostics().assert_none();
-		let ConstValueState::FloatLiteral(literal) = *case.state("F") else {
+		let ConstValueState::Evaluated(EvaluatedConst::Float(literal)) =
+			*case.state("F")
+		else {
 			panic!("an untyped float must retain its literal");
 		};
 
@@ -3496,7 +4037,7 @@ mod tests {
 		);
 		assert_eq!(case.value("Z"), [ConstScalar::f32(-0.0)]);
 		// The numeric value must not depend on retaining the original source.
-		let DeclKind::Const(index) = case.resolve(Tier::Value, "F") else {
+		let DeclKind::Const(index) = case.resolve("F") else {
 			unreachable!()
 		};
 		let file = case
@@ -3507,10 +4048,7 @@ mod tests {
 
 		assert_eq!(
 			case.sema
-				.read_float_literal(
-					literal,
-					ConcreteType::Target(TypeIndex::F32)
-				)
+				.read_float_literal(literal, TypeIndex::F32)
 				.unwrap(),
 			f64::from(direct)
 		);
@@ -3519,52 +4057,44 @@ mod tests {
 	#[test]
 	fn an_untyped_float_is_checked_at_each_use() {
 		for (literal, target, code) in [
-			("1e39", "f32", DiagnosticCode::FloatLiteralOverflow),
-			("1e-50", "f32", DiagnosticCode::FloatLiteralUnderflow),
-			("1e400", "f64", DiagnosticCode::FloatLiteralOverflow),
-			("1e-400", "f64", DiagnosticCode::FloatLiteralUnderflow),
+			("1e39", "f32", DiagnosticCode::ConstantTooLarge),
+			("1e-50", "f32", DiagnosticCode::ConstantTooSmall),
+			("1e400", "f64", DiagnosticCode::ConstantTooLarge),
+			("1e-400", "f64", DiagnosticCode::ConstantTooSmall),
 			(
 				"1e999999999999999999999999999999999999999999",
 				"f64",
-				DiagnosticCode::FloatLiteralOverflow,
+				DiagnosticCode::ConstantTooLarge,
 			),
 			(
 				"1e-999999999999999999999999999999999999999999",
 				"f64",
-				DiagnosticCode::FloatLiteralUnderflow,
+				DiagnosticCode::ConstantTooSmall,
 			),
 		] {
 			let case = TestCase::new(&format!(
-				"const F: const_float = {literal}; const A: {target} = F;"
+				"const F: float = {literal}; const A: {target} = F;"
 			));
 			case.diagnostics().assert_codes(&[code]);
 		}
-		TestCase::new(
-			"const HUGE: const_float = 1e400; const TINY: const_float = 1e-400;",
-		)
-		.diagnostics()
-		.assert_none();
+		TestCase::new("const HUGE: float = 1e400; const TINY: float = 1e-400;")
+			.diagnostics()
+			.assert_none();
 	}
 
 	#[test]
 	fn an_untyped_float_has_no_default_and_no_binary_arithmetic_yet() {
 		for (source, code) in [
 			(
-				"const F: const_float = 1.25; func f() { local x = F; }",
-				DiagnosticCode::TypeAnnotationRequired,
+				"const F: float = 1.25; func f() { local x = F; }",
+				DiagnosticCode::TraitBoundViolation,
 			),
+			("const F: float = 1.0 + 2.0;", DiagnosticCode::Unsupported),
+			("const F: float = 1.0 / 3.0;", DiagnosticCode::Unsupported),
+			("const F: float = 1;", DiagnosticCode::TypeMistmatch),
 			(
-				"const F: const_float = 1.0 + 2.0;",
-				DiagnosticCode::UnsupportedExpression,
-			),
-			(
-				"const F: const_float = 1.0 / 3.0;",
-				DiagnosticCode::UnsupportedExpression,
-			),
-			("const F: const_float = 1;", DiagnosticCode::TypeMistmatch),
-			(
-				"const F: const_float = 1.25; const BAD: u32 = F;",
-				DiagnosticCode::UnableToCoerce,
+				"const F: float = 1.25; const BAD: u32 = F;",
+				DiagnosticCode::TypeMistmatch,
 			),
 			(
 				"func f() -> f64 { 1.25 } const F: f64 = f();",
@@ -3577,7 +4107,7 @@ mod tests {
 
 	#[test]
 	fn untyped_float_references_keep_cycle_detection() {
-		TestCase::new("const A: const_float = B; const B: const_float = A;")
+		TestCase::new("const A: float = B; const B: float = A;")
 			.diagnostics()
 			.assert_codes(&[DiagnosticCode::CyclicConstant]);
 	}
@@ -3585,12 +4115,12 @@ mod tests {
 	#[test]
 	fn an_untyped_constant_takes_the_type_of_each_use() {
 		let case = TestCase::new(indoc! {r#"
-				const X: const_int = 200 + 55;
+				const X: int = 200 + 55;
 				const A: u8 = X;
 				const B: i64 = -X;
 				const C: u32 = X * 2;
 				const F: f32 = X;
-				const U: const_char = 'u';
+				const U: char = 'u';
 				const CODE: u8 = U;
 				const LETTER: Char = U;
 			"#});
@@ -3611,20 +4141,20 @@ mod tests {
 	#[test]
 	fn an_untyped_constant_is_computed_exactly() {
 		let case = TestCase::new(indoc! {r#"
-				const BIG: const_int = 1 << 70;
-				const SHIFTED: const_int = BIG >> 66;
+				const BIG: int = 1 << 70;
+				const SHIFTED: int = BIG >> 66;
 				const SMALL: u8 = SHIFTED;
 				const TYPED_OPERAND: u8 = BIG >> 66;
-				const MINUS_ONE: const_int = 0 - 1;
+				const MINUS_ONE: int = 0 - 1;
 				const SIGNED: i8 = MINUS_ONE;
-				const TOO_BIG: const_int = 1 << 127;
+				const TOO_BIG: int = 1 << 127;
 			"#});
 		case.diagnostics().assert_codes(&[
-			DiagnosticCode::IntegerLiteralOutOfRange,
+			DiagnosticCode::ConstantOutOfRange,
 			DiagnosticCode::ConstEvaluationFailed,
 		]);
 		case.diagnostics().assert_error_saying(
-			"constant `BIG` cannot be represented as `u8`",
+			"constant `BIG = 1180591620717411303424` cannot be represented as `u8`",
 		);
 		case.diagnostics()
 			.assert_error_saying("evaluation of constant `TOO_BIG` failed");
@@ -3636,20 +4166,21 @@ mod tests {
 	#[test]
 	fn an_untyped_constant_is_checked_where_it_is_used() {
 		let case = TestCase::new(indoc! {r#"
-				const X: const_int = 300;
-				const MINUS: const_int = -1;
+				const X: int = 300;
+				const MINUS: int = -1;
 				const A: u8 = X;
 				const B: u16 = X;
 				func f() -> u32 { MINUS }
 			"#});
 		case.diagnostics().assert_codes(&[
-			DiagnosticCode::IntegerLiteralOutOfRange,
-			DiagnosticCode::IntegerLiteralOutOfRange,
+			DiagnosticCode::ConstantOutOfRange,
+			DiagnosticCode::ConstantOutOfRange,
 		]);
-		case.diagnostics()
-			.assert_error_saying("constant `X` cannot be represented as `u8`");
 		case.diagnostics().assert_error_saying(
-			"constant `MINUS` cannot be represented as `u32`",
+			"constant `X = 300` cannot be represented as `u8`",
+		);
+		case.diagnostics().assert_error_saying(
+			"constant `MINUS = -1` cannot be represented as `u32`",
 		);
 		assert_eq!(case.value("B"), [ConstScalar::u16(300)]);
 	}
@@ -3659,20 +4190,20 @@ mod tests {
 	#[test]
 	fn an_untyped_constant_has_no_default_type() {
 		let case = TestCase::new(indoc! {r#"
-				const X: const_int = 4;
+				const X: int = 4;
 				func f() { local x = X; }
 			"#});
 		case.diagnostics()
-			.assert_codes(&[DiagnosticCode::TypeAnnotationRequired]);
+			.assert_codes(&[DiagnosticCode::TraitBoundViolation]);
 	}
 
 	#[test]
 	fn an_untyped_constant_holds_only_its_kind() {
 		let case = TestCase::new(indoc! {r#"
-				const LETTER: const_int = 'a';
+				const LETTER: int = 'a';
 				const TYPED: u32 = 4;
-				const NAMED: const_int = TYPED;
-				const NUMBER: const_char = 'a' + 1;
+				const NAMED: int = TYPED;
+				const NUMBER: char = 'a' + 1;
 			"#});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::TypeMistmatch,
@@ -3687,23 +4218,534 @@ mod tests {
 	fn an_untyped_constant_is_an_array_length() {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
-				const N: const_int = 2 * 2;
-				const NEGATIVE: const_int = -4;
-				const HUGE: const_int = 1 << 40;
-				const S: heap::&[u8; N] = "abcd";
-				const T: heap::&[u8; NEGATIVE] = "abcd";
-				func g(p: heap::&[u8; HUGE]) {}
+				const N: int = 2 * 2;
+				const NEGATIVE: int = -4;
+				const HUGE: int = 1 << 40;
+				const S: heap::*[u8; N] = "abcd";
+				const T: heap::*[u8; NEGATIVE] = "abcd";
+				func g(p: heap::*[u8; HUGE]) {}
 			"#});
 		case.diagnostics().assert_codes(&[
-			DiagnosticCode::IntegerLiteralOutOfRange,
-			DiagnosticCode::IntegerLiteralOutOfRange,
+			DiagnosticCode::ConstantOutOfRange,
+			DiagnosticCode::ConstantOutOfRange,
 		]);
 		case.diagnostics().assert_error_saying(
-			"an array's length is a count, but `NEGATIVE` is `-4`",
+			"constant `NEGATIVE = -4` cannot be represented as `u32`",
 		);
 		let [address, ..] = case.value("S") else {
 			panic!("expected an address");
 		};
 		assert_eq!(*case.pointee(*address).0.bytes, *b"abcd");
+	}
+
+	/// An impl's untyped constant has one value per instance of the impl,
+	/// typed at each use.
+	#[test]
+	fn an_impl_constant_may_be_untyped() {
+		let case = TestCase::new(indoc! {r#"
+				trait Count { const N: int; }
+				struct One();
+				struct Wrap<T>(value: T);
+				impl One: Count { const N: int = 3; }
+				impl<T: Sized> Wrap<T>: Count { const N: int = T::SIZE * 2; }
+				impl<T: Sized> Wrap<T> { const K: int = T::SIZE - 2; }
+				const A: u8 = One::N;
+				const B: u64 = <Wrap<u32> as Count>::N;
+				const C: i8 = Wrap::<T = u8>::K;
+				const D: heap::*[u8; <Wrap<u16> as Count>::N] = "abcd";
+				memory heap: u32;
+			"#});
+		case.diagnostics().assert_none();
+		assert_eq!(case.value("A"), [ConstScalar::u8(3)]);
+		assert_eq!(case.value("B"), [ConstScalar::u64(8)]);
+		assert_eq!(case.value("C"), [ConstScalar::i8(-1)]);
+	}
+
+	/// Each use checks the value of the instance it reads, in a body and in
+	/// a constant.
+	#[test]
+	fn an_untyped_impl_constant_is_checked_per_instance_where_it_is_used() {
+		let case = TestCase::new(indoc! {r#"
+				trait Count { const N: int; }
+				struct Wrap<T>(value: T);
+				impl<T: Sized> Wrap<T>: Count { const N: int = T::SIZE - 2; }
+				impl<T: Sized> Wrap<T> { const K: int = T::SIZE * 100; }
+				const FITS: u32 = <Wrap<u64> as Count>::N;
+				const NEGATIVE: u32 = <Wrap<u8> as Count>::N;
+				func wide() -> u8 { Wrap::<T = u32>::K }
+				func bounded<C: Count::{ const N: u8 }>() -> u8 { C::N }
+				func call() -> u8 { bounded::<C = Wrap<u8>>() }
+			"#});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::ConstantOutOfRange,
+			DiagnosticCode::ConstantOutOfRange,
+			DiagnosticCode::UnrepresentableConstant,
+		]);
+		case.diagnostics().assert_error_saying(
+			"constant `N = -1` cannot be represented as `u32`",
+		);
+		case.diagnostics().assert_error_saying(
+			"constant `K = 400` cannot be represented as `u8`",
+		);
+		case.diagnostics().assert_error_saying(
+			"constant `<Wrap<u8> as Count>::N` cannot be represented as `u8`",
+		);
+		assert_eq!(case.value("FITS"), [ConstScalar::u32(6)]);
+	}
+
+	/// An impl's constant is generic over the impl's parameters, whether its
+	/// value reads them or not: a generic body reads it without a value, and
+	/// the use is reported, not the constant's definition.
+	#[test]
+	fn an_impl_constant_has_no_value_where_its_parameters_are_not_known() {
+		let case = TestCase::new(indoc! {r#"
+				struct Wrap<T>(value: T);
+				impl<T: Sized> Wrap<T> {
+					const FIXED: int = 7;
+					const SIZED: int = T::SIZE * 2;
+				}
+				func fixed<T: Sized>() -> u32 { Wrap::<T = T>::FIXED }
+				func sized<T: Sized>() -> u32 { Wrap::<T = T>::SIZED }
+				func known() -> u32 { Wrap::<T = u16>::SIZED }
+			"#});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::UnrepresentableConstant,
+			DiagnosticCode::UnrepresentableConstant,
+		]);
+		case.diagnostics().assert_error_saying(
+			"constant `FIXED` cannot be represented as `u32`",
+		);
+		case.diagnostics().assert_error_saying(
+			"constant `SIZED` cannot be represented as `u32`",
+		);
+	}
+
+	/// `where (const C: T)` is assumed in the body, a length's included, and
+	/// proved at each use: by a caller's own clause for a type that implies
+	/// it, by the value for concrete arguments.
+	#[test]
+	fn a_constant_clause_is_assumed_in_the_body_and_proved_at_each_use() {
+		let case = TestCase::new(indoc! {r#"
+				struct Wrap<T>(value: T);
+				impl<T: Sized> Wrap<T> { const SIZED: int = T::SIZE * 100; }
+				memory heap: u32;
+				func small<T: Sized>() -> u8 where (const <Wrap<T>>::SIZED: u8) {
+					Wrap::<T = T>::SIZED
+				}
+				func wide<T: Sized>() -> u64 where (const Wrap::<T = T>::SIZED: u32) {
+					Wrap::<T = T>::SIZED
+				}
+				func length<T: Sized>(p: heap::*[u8; Wrap::<T = T>::SIZED])
+					where (const <Wrap<T>>::SIZED: u32) {}
+				func narrower<T: Sized>() -> u64 where (const <Wrap<T>>::SIZED: u16) {
+					wide::<T = T>()
+				}
+				func wider<T: Sized>() -> u64 where (const <Wrap<T>>::SIZED: u64) {
+					wide::<T = T>()
+				}
+				func fits() -> u8 { small::<T = u16>() }
+				func overflows() -> u8 { small::<T = u64>() }
+			"#});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::UnrepresentableConstant,
+			DiagnosticCode::UnrepresentableConstant,
+		]);
+		case.diagnostics()
+			.assert_error_labeled("its value `800` is out of range for `u8`");
+		case.diagnostics().assert_error_saying(
+			"constant `SIZED` cannot be represented as `u32`",
+		);
+	}
+
+	/// A use without the clause is told the clause to write, its constant
+	/// named as a clause names it.
+	#[test]
+	fn a_constant_without_a_clause_suggests_one() {
+		let case = TestCase::new(indoc! {r#"
+				struct Wrap<T>(value: T);
+				impl<T: Sized> Wrap<T> { const SIZED: int = T::SIZE; }
+				func open<T: Sized>() -> u32 { Wrap::<T = T>::SIZED }
+			"#});
+		let diagnostics = case.diagnostics();
+		diagnostics.assert_codes(&[DiagnosticCode::UnrepresentableConstant]);
+		let note = &diagnostics.errors().next().unwrap().notes;
+		assert_eq!(
+			note,
+			&["state it in a clause: `where (const <Wrap<T>>::SIZED: u32)`"]
+		);
+	}
+
+	/// A `const` clause names an untyped constant: not a constant parameter,
+	/// not a typed constant.
+	#[test]
+	fn a_constant_clause_names_an_untyped_constant() {
+		let case = TestCase::new(indoc! {r#"
+				const TYPED: u32 = 4;
+				func parameter<const N: u32>() where (const N: u8) {}
+				func typed() where (const TYPED: u8) {}
+			"#});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::ConstantParameterPredicate,
+			DiagnosticCode::TypedConstantBound,
+		]);
+	}
+
+	/// A trait's own constants are not stated in its `where` yet.
+	#[test]
+	fn a_constant_clause_on_a_trait_is_not_supported_yet() {
+		let case = TestCase::new(indoc! {r#"
+				trait Count where (const Self::N: u8) { const N: int; }
+			"#});
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::Unsupported]);
+	}
+
+	/// In a package with parameters, a clause about a trait constant is
+	/// found under either spelling, as a value and as a length. A constant
+	/// declared in such a package's frame stays opaque (its arguments still
+	/// name the package parameter), so a use states the clause rather than
+	/// proving it by a value.
+	#[test]
+	fn a_trait_constant_clause_holds_in_a_package_with_parameters() {
+		let case = TestCase::new(indoc! {r#"
+				package type M: Sized;
+				memory heap: u32;
+				trait Count { const N: int; }
+				func value<C: Count>() -> u8 where (const <C as Count>::N: u8) {
+					C::N
+				}
+				func qualified<C: Count>() -> u8 where (const <C as Count>::N: u8) {
+					<C as Count>::N
+				}
+				func length<C: Count>(p: heap::*[u8; C::N])
+					where (const <C as Count>::N: u32) {}
+				func bound<C: Count::{ const N: u8 }>() -> u8 { <C as Count>::N }
+				struct Big();
+				impl Big: Count { const N: int = 300; }
+				func call() -> u8 { value::<C = Big>() }
+			"#});
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::UnrepresentableConstant]);
+		case.diagnostics()
+			.assert_error_labeled("its value is not known here");
+	}
+
+	#[test]
+	fn a_constant_comparison_checks_concrete_arguments() {
+		let case = TestCase::new(indoc! {r#"
+				func at_least_four<const N: u32>() -> u32 where (const N >= 4) { N }
+				func below_four<const N: u32>() -> u32 where (const N < 4) { N }
+				func exact_eight<const N: u32>() -> u32 where (const N == 8) { N }
+				func signed_min<const K: i32>() -> i32 where (const K >= -4) { K }
+				struct NonEmpty<const N: u32>() where (const N > 0);
+
+				func ok() -> u32 {
+					local _a: NonEmpty<1> = NonEmpty();
+					local _b = signed_min::<K = -4>();
+					at_least_four::<N = 4>() + below_four::<N = 3>() + exact_eight::<N = 8>()
+				}
+
+				func bad_ge() -> u32 { at_least_four::<N = 3>() }
+				func bad_lt() -> u32 { below_four::<N = 4>() }
+				func bad_eq() -> u32 { exact_eight::<N = 7>() }
+				func bad_signed() -> i32 { signed_min::<K = -5>() }
+				func bad_struct(_x: NonEmpty<0>) {}
+			"#});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::ConstComparisonUnsatisfied,
+			DiagnosticCode::ConstComparisonUnsatisfied,
+			DiagnosticCode::ConstComparisonUnsatisfied,
+			DiagnosticCode::ConstComparisonUnsatisfied,
+			DiagnosticCode::ConstComparisonUnsatisfied,
+		]);
+	}
+
+	#[test]
+	fn a_constant_comparison_proves_generic_transitivity_and_compiler_facts() {
+		let case = TestCase::new(indoc! {r#"
+				func positive<const X: u32>() -> u32 where (const X > 0) { X }
+				func at_least_four<const X: u32>() -> u32 where (const X >= 4) { X }
+				func at_least_five<const X: u32>() -> u32 where (const X >= 5) { X }
+
+				func chain<const N: u32, const M: u32>() -> u32
+					where (const N >= 4, const M >= N)
+				{
+					positive::<X = M>() + at_least_four::<X = M>()
+				}
+
+				func chain_too_strong<const N: u32, const M: u32>() -> u32
+					where (const N >= 4, const M >= N)
+				{
+					at_least_five::<X = M>()
+				}
+
+				func needs_lane<V: Vector, const L: u32>(v: V) -> V
+					where (const L < <V as Vector>::LANES)
+				{
+					v
+				}
+
+				func lane_from_fact<V: Vector, const L: u32>(v: V) -> V
+					where (const L < 2)
+				{
+					needs_lane::<V = V, L = L>(v)
+				}
+
+				func lane_unproved<V: Vector, const L: u32>(v: V) -> V
+					where (const L < 4)
+				{
+					needs_lane::<V = V, L = L>(v)
+				}
+
+				func needs_sized_facts<T: Sized>()
+					where (const <T as Sized>::ALIGN >= 1, const <T as Sized>::SIZE >= 0)
+				{}
+
+				func sized_caller<T: Sized>() {
+					needs_sized_facts::<T = T>()
+				}
+
+				func needs_u8_bound<const N: u8>() where (const N <= 255) {}
+				func needs_lt_255<const N: u8>() where (const N < 255) {}
+
+				func u8_caller<const N: u8>() {
+					needs_u8_bound::<N = N>();
+					needs_lt_255::<N = N>();
+				}
+			"#});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::ConstComparisonUnsatisfied,
+			DiagnosticCode::ConstComparisonUnsatisfied,
+			DiagnosticCode::ConstComparisonUnsatisfied,
+		]);
+	}
+
+	#[test]
+	fn a_trait_binding_comparison_constrains_associated_constants() {
+		let case = TestCase::new(indoc! {r#"
+				func wide<V: Vector::{ const LANES >= 4 }>(v: V) -> V { v }
+				func quad<V: Vector::{ const LANES == 4 }>(v: V) -> V { v }
+
+				func ok(a: f32x4, b: u8x16) {
+					local _ = wide(a);
+					local _ = wide(b);
+					local _ = quad(a);
+				}
+
+				func bad(a: f64x2, b: u8x16) {
+					local _ = wide(a);
+					local _ = quad(b);
+				}
+			"#});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::ConstComparisonUnsatisfied,
+			DiagnosticCode::ConstComparisonUnsatisfied,
+		]);
+	}
+
+	#[test]
+	fn a_constant_comparison_rejects_non_integer_constants() {
+		let case = TestCase::new(indoc! {r#"
+				func bad<const B: Bool>() where (const B == 1) {}
+			"#});
+		case.diagnostics()
+			.assert_codes(&[DiagnosticCode::InvalidConstParamType]);
+	}
+
+	#[test]
+	fn untyped_const_int_parameters_and_range_representability() {
+		let case = TestCase::new(indoc! {r#"
+				memory heap: u32;
+
+				func need_u8<const N: int>() -> u8 where (const N: u8) { N }
+				func from_range<const N: int>() -> u8
+					where (const N >= 0, const N <= 255)
+				{
+					// Comparison range proves `const N: u8` both for value use
+					// and for forwarding to a `:` clause.
+					local _ = need_u8::<N = N>();
+					N
+				}
+				func from_lane<V: Vector, const L: int>() -> u8
+					where (const L >= 0, const L < <V as Vector>::LANES)
+				{
+					// Compiler fact `LANES <= 16` proves `0 <= L <= 15`, which fits `u8`.
+					L
+				}
+				func signed_only<const N: int>() -> i8
+					where (const N >= -128, const N <= 127)
+				{
+					N
+				}
+				func signed_as_u8_fails<const N: int>() -> u8
+					where (const N >= -128, const N <= 127)
+				{
+					N
+				}
+				func array_len_from_range<const N: int>(_p: heap::*[u8; N])
+					where (const N >= 0, const N <= 64)
+				{}
+				func need_u32<const N: int>() -> u32 where (const N: u32) { N }
+				func from_typed_u8<const M: u8>() -> u32 { need_u32::<N = M>() }
+				func from_typed_i8_fails<const M: i8>() -> u32 { need_u32::<N = M>() }
+				func neg_vs_u64_max<const N: int>() where (const N >= 0) {}
+
+				func calls() {
+					local _ = need_u8::<N = 200>();
+					local _ = need_u8::<N = 300>();
+					local _ = need_u8::<N = -1>();
+					local _ = signed_only::<N = -128>();
+					neg_vs_u64_max::<N = 18446744073709551615>();
+					neg_vs_u64_max::<N = -1>();
+				}
+			"#});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::UnrepresentableConstant, // signed_as_u8_fails
+			DiagnosticCode::UnrepresentableConstant, // from_typed_i8_fails
+			DiagnosticCode::UnrepresentableConstant, // need_u8::<N = 300>
+			DiagnosticCode::UnrepresentableConstant, // need_u8::<N = -1>
+			DiagnosticCode::ConstComparisonUnsatisfied, // neg_vs_u64_max::<N = -1>
+		]);
+	}
+
+	#[test]
+	fn singleton_const_types_and_vector_lane_checking() {
+		let case = TestCase::new(indoc! {r#"
+				const TWO: int = 2;
+
+				func get_lane<V: Vector, const L: int>(v: V, lane: const L) -> V::Lane
+					where (const L >= 0, const L < V::LANES)
+				{
+					v.extract_lane(lane)
+				}
+
+				func materialize_lane<V: Vector, const L: int>(lane: const L) -> u8
+					where (const L >= 0, const L < V::LANES)
+				{
+					lane
+				}
+
+				func materialize_unbounded<const L: int>(lane: const L) -> u8 {
+					lane
+				}
+
+				func checks(v: f32x4, runtime_lane: u32) {
+					local _ = v.extract_lane(0);
+					local _ = v.extract_lane(TWO);
+					local _ = v.replace_lane(3, 9.0);
+					local _ = get_lane(v, 1);
+					local fixed: const 1 = 1;
+					local _ = v.extract_lane(fixed);
+					local _ = materialize_lane::<V = f32x4>(2);
+					local _: u32 = <const 1 as Sized>::SIZE;
+
+					// Errors:
+					local _ = v.extract_lane(4);
+					local _ = v.extract_lane(-1);
+					local _ = v.extract_lane(runtime_lane);
+					local _bad: const 1 = 2;
+					local _bad_runtime: const 1 = runtime_lane;
+				}
+			"#});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::UnrepresentableConstant, // materialize_unbounded
+			DiagnosticCode::TypeMistmatch, // v.extract_lane(runtime_lane)
+			DiagnosticCode::TypeMistmatch, // local _bad: const 1 = 2
+			DiagnosticCode::TypeMistmatch, // local _bad_runtime: const 1 = runtime_lane
+			DiagnosticCode::ConstComparisonUnsatisfied, // v.extract_lane(4)
+			DiagnosticCode::ConstComparisonUnsatisfied, // v.extract_lane(-1)
+		]);
+		assert!(case.sema.diagnostics.iter().any(|d| {
+			d.labels
+				.iter()
+				.any(|l| l.message == "expected `const L`, found `u32`")
+		}));
+	}
+
+	#[test]
+	fn char_in_const_comparison_clauses() {
+		let case = TestCase::new(indoc! {r#"
+			func digit_char<const C: Char>(c: const C) -> Char
+				where (const C >= '0', const C <= '9')
+			{
+				c
+			}
+
+			func digit_byte<const C: char>(c: const C) -> u8
+				where (const C >= '0', const C <= '9')
+			{
+				local _as_char: Char = c;
+				local b: u8 = c;
+				b - '0'
+			}
+
+			func any_char_as_char_and_u32<const C: char>(c: const C) -> u32 {
+				local _ch: Char = c;
+				c
+			}
+
+			func unbounded_char_as_u8<const C: char>(c: const C) -> u8 {
+				c
+			}
+
+			func ascii_byte<const B: u8>(b: const B) -> u8
+				where (const B >= '0', const B <= '9')
+			{
+				b
+			}
+
+			// One-way rule: int does not coerce to Char or char in comparisons.
+			func bad_int_rhs<const C: Char>() where (const C < 0x80) {}
+			func bad_int_param_rhs<const C: Char, const N: u32>() where (const C == N) {}
+			func bad_char_param_on_int<const B: u8, const C: Char>() where (const B == C) {}
+
+			func use_valid() {
+				local _: Char = digit_char('5');
+				local _: u8 = digit_byte('7');
+				local _: u32 = any_char_as_char_and_u32('🦀');
+				local _: u8 = ascii_byte('3');
+				local _: const 'a' = 'a';
+			}
+
+			func use_invalid() {
+				local _ = digit_char('a');
+				local _bad: const 'a' = 97;
+			}
+		"#});
+		case.diagnostics().assert_codes(&[
+			DiagnosticCode::TypeMistmatch, // bad_int_rhs: const C < 0x80
+			DiagnosticCode::TypeMistmatch, // bad_int_param_rhs: const C == N
+			DiagnosticCode::TypeMistmatch, // bad_char_param_on_int: const B == C
+			DiagnosticCode::UnrepresentableConstant, // unbounded_char_as_u8
+			DiagnosticCode::TypeMistmatch, // local _bad: const 'a' = 97
+			DiagnosticCode::ConstComparisonUnsatisfied, // digit_char('a')
+		]);
+		let cmp_diag = case
+			.sema
+			.diagnostics
+			.iter()
+			.find(|d| {
+				d.code
+					== Some(
+						DiagnosticCode::ConstComparisonUnsatisfied
+							.code()
+							.to_owned(),
+					)
+			})
+			.expect("expected unsatisfied char comparison diagnostic");
+		assert!(
+			cmp_diag.message.contains("'a'")
+				&& cmp_diag.message.contains("'9'"),
+			"expected char literals preserved in message: {}",
+			cmp_diag.message,
+		);
+		assert!(
+			cmp_diag
+				.labels
+				.iter()
+				.any(|l| l.message.contains("'a' <= '9'")),
+			"expected char literals preserved in label: {:?}",
+			cmp_diag.labels,
+		);
 	}
 }

@@ -1,10 +1,10 @@
 # `<<` opening a generic argument list
 
-Status as of 2026-10-29, branch `tir-refactor`: open bug, not fixed. Pinned
-by two `#[ignore]`d tests in `crates/wx-compiler/src/ast/tests.rs`
-(`a_type_argument_list_may_open_with_a_qualified_type`,
-`every_generic_argument_site_may_open_with_a_qualified_type`); run them with
-`cargo test -p wx-compiler -- --ignored`.
+Status: fixed 2026-12-06. Found 2026-10-29 on branch `tir-refactor`; the two
+tests that pinned it (`a_type_argument_list_may_open_with_a_qualified_type`,
+`every_generic_argument_site_may_open_with_a_qualified_type` in
+`crates/wx-compiler/src/ast/tests.rs`) run now, with
+`a_shift_after_an_operand_is_not_an_argument_list` beside them.
 
 ## The bug
 
@@ -34,13 +34,17 @@ supplied", because `TestCase::new` does not assert a clean parse
 
 ## The fix
 
-- `parse_type_args` accepts an opening `<<`: split it, the first `<` opens
-  the list, the second (left in `peeked`) starts the first argument.
-- The sites that open an argument list on `<` also open it on `<<`
-  (`ast/mod.rs`, at the time of writing): the type path walks
-  (`parse_type_path`, `parse_type_path_from`) and the turbofish sites (value
-  paths, expression paths, `x.m::<..>` / `f::<..>` type application, pattern
-  paths).
+- `Parser::at_open_angle` and `Parser::expect_open_angle` (`ast/parser.rs`)
+  take `<` or `<<` as an opening angle, splitting `<<` so its second `<` is
+  the next token. Every site that opens one before a path uses them:
+  `parse_type_args`, the type path walks (`parse_type_path_ending`,
+  `parse_type_path_from`), the turbofish sites (value paths, expression
+  paths, `x.m::<..>` / `f::<..>` type application, pattern paths), a type
+  and a constant argument that start with a qualified path, and an
+  expression that does (`<<T as A>::C as B>::f()`, missing from the table
+  above when it was written: `starts_expression` now lists `<<` as it lists
+  `<`).
+- Where a left operand stands, `<<` stays a shift (`x << 2`, `a::b << 2`).
 
 The turbofish sites are unambiguous: nothing but an argument list follows
 `::`, so `::<<` can only open one.

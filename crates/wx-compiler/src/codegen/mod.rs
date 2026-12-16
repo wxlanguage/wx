@@ -760,8 +760,34 @@ impl Builder {
 			SI::Unary(op, ty) => sink.push(unary_opcode(op, ty) as u8),
 			SI::Binary(op, ty) => sink.push(binary_opcode(op, ty) as u8),
 			SI::Compare(op, ty) => sink.push(compare_opcode(op, ty) as u8),
+			SI::Convert {
+				op: op @ (mir::ConvertOp::TruncSatS | mir::ConvertOp::TruncSatU),
+				from,
+				to,
+			} => {
+				sink.push(Opcode::MiscPrefix as u8);
+				trunc_sat_opcode(op, from, to).encode(sink);
+			}
 			SI::Convert { op, from, to } => {
 				sink.push(convert_opcode(op, from, to) as u8)
+			}
+			SI::Load(mir::LoadAccess::V128 { .. }, m) => {
+				encode_simd(simd::V128_LOAD, sink);
+				encode_memarg(
+					m.align,
+					m.offset,
+					self.memories[&m.memory].wasm_index,
+					sink,
+				);
+			}
+			SI::Store(mir::StoreAccess::V128 { .. }, m) => {
+				encode_simd(simd::V128_STORE, sink);
+				encode_memarg(
+					m.align,
+					m.offset,
+					self.memories[&m.memory].wasm_index,
+					sink,
+				);
 			}
 			SI::Load(access, m) => encode_memory_access(
 				load_opcode(access),
@@ -777,6 +803,21 @@ impl Builder {
 				self.memories[&m.memory].wasm_index,
 				sink,
 			),
+			SI::V128Const(bytes) => {
+				encode_simd(simd::V128_CONST, sink);
+				sink.extend_from_slice(&bytes);
+			}
+			SI::SimdUnary(op) => encode_simd(simd::unary(op), sink),
+			SI::SimdBinary(op) => encode_simd(simd::binary(op), sink),
+			SI::Splat(shape) => encode_simd(simd::splat(shape), sink),
+			SI::ExtractLane(read, lane) => {
+				encode_simd(simd::extract_lane(read), sink);
+				sink.push(lane);
+			}
+			SI::ReplaceLane(shape, lane) => {
+				encode_simd(simd::replace_lane(shape), sink);
+				sink.push(lane);
+			}
 			SI::Block { ty } => {
 				sink.push(Opcode::Block as u8);
 				self.encode_block_type(ty, mir, sink);
@@ -844,14 +885,14 @@ impl Builder {
 			}
 			SI::MemoryFill(id) => {
 				let mi = self.memories[&id].wasm_index;
-				sink.push(Opcode::BulkMemoryPrefix as u8);
+				sink.push(Opcode::MiscPrefix as u8);
 				0x0Bu32.encode(sink); // memory.fill secondary opcode
 				mi.encode(sink);
 			}
 			SI::MemoryCopy { dst, src } => {
 				let dst_mi = self.memories[&dst].wasm_index;
 				let src_mi = self.memories[&src].wasm_index;
-				sink.push(Opcode::BulkMemoryPrefix as u8);
+				sink.push(Opcode::MiscPrefix as u8);
 				0x0Au32.encode(sink); // memory.copy secondary opcode
 				dst_mi.encode(sink);
 				src_mi.encode(sink);
@@ -1142,9 +1183,16 @@ enum Opcode {
 	I64ReinterpretF64 = 0xBD,
 	F32ReinterpretI32 = 0xBE,
 	F64ReinterpretI64 = 0xBF,
-	// Bulk memory extension prefix (memory.copy, memory.fill, etc.).
-	// Secondary opcode is a separate LEB128 u32 immediately following.
-	BulkMemoryPrefix = 0xFC,
+	// - Sign extension
+	I32Extend8S = 0xC0,
+	I32Extend16S = 0xC1,
+	I64Extend8S = 0xC2,
+	I64Extend16S = 0xC3,
+	I64Extend32S = 0xC4,
+	// The prefix of bulk memory (memory.copy, memory.fill) and saturating
+	// truncation; the secondary opcode, a LEB128 u32, follows it.
+	MiscPrefix = 0xFC,
+	SimdPrefix = 0xFD,
 }
 
 trait Encode {
@@ -1169,6 +1217,151 @@ fn encode_memarg(
 	offset.encode(sink);
 }
 
+/// A SIMD instruction's opcode: the `0xFD` prefix, then its number.
+fn encode_simd(opcode: u32, sink: &mut Vec<u8>) {
+	sink.push(Opcode::SimdPrefix as u8);
+	opcode.encode(sink);
+}
+
+/// The numbers of the `0xFD`-prefixed instructions, one per MIR operation.
+mod simd {
+	use crate::mir::{LaneRead, Shape, SimdBinaryOp, SimdUnaryOp};
+
+	pub(super) const V128_LOAD: u32 = 0x00;
+	pub(super) const V128_STORE: u32 = 0x0B;
+	pub(super) const V128_CONST: u32 = 0x0C;
+
+	/// A row's entry for `shape`, in `Shape` order.
+	fn column(shape: Shape) -> usize {
+		match shape {
+			Shape::I8x16 => 0,
+			Shape::I16x8 => 1,
+			Shape::I32x4 => 2,
+			Shape::I64x2 => 3,
+			Shape::F32x4 => 4,
+			Shape::F64x2 => 5,
+		}
+	}
+
+	/// `None` where the shape has no such instruction, which lowering never
+	/// asks for (`SimdUnaryOp::is_instruction`).
+	fn of(row: [Option<u32>; 6], shape: Shape) -> u32 {
+		row[column(shape)].expect("a SIMD instruction of a shape it has")
+	}
+
+	pub(super) fn splat(shape: Shape) -> u32 {
+		0x0F + column(shape) as u32
+	}
+
+	pub(super) fn extract_lane(read: LaneRead) -> u32 {
+		match read {
+			LaneRead::I8x16S => 0x15,
+			LaneRead::I8x16U => 0x16,
+			LaneRead::I16x8S => 0x18,
+			LaneRead::I16x8U => 0x19,
+			LaneRead::I32x4 => 0x1B,
+			LaneRead::I64x2 => 0x1D,
+			LaneRead::F32x4 => 0x1F,
+			LaneRead::F64x2 => 0x21,
+		}
+	}
+
+	pub(super) fn replace_lane(shape: Shape) -> u32 {
+		of(
+			[
+				Some(0x17),
+				Some(0x1A),
+				Some(0x1C),
+				Some(0x1E),
+				Some(0x20),
+				Some(0x22),
+			],
+			shape,
+		)
+	}
+
+	pub(super) fn unary(op: SimdUnaryOp) -> u32 {
+		match op {
+			SimdUnaryOp::Not => 0x4D,
+			SimdUnaryOp::Abs(shape) => of(
+				[
+					Some(0x60),
+					Some(0x80),
+					Some(0xA0),
+					Some(0xC0),
+					Some(0xE0),
+					Some(0xEC),
+				],
+				shape,
+			),
+			SimdUnaryOp::Neg(shape) => of(
+				[
+					Some(0x61),
+					Some(0x81),
+					Some(0xA1),
+					Some(0xC1),
+					Some(0xE1),
+					Some(0xED),
+				],
+				shape,
+			),
+			SimdUnaryOp::Sqrt(shape) => {
+				of([None, None, None, None, Some(0xE3), Some(0xEF)], shape)
+			}
+		}
+	}
+
+	pub(super) fn binary(op: SimdBinaryOp) -> u32 {
+		match op {
+			SimdBinaryOp::And => 0x4E,
+			SimdBinaryOp::Or => 0x50,
+			SimdBinaryOp::Xor => 0x51,
+			SimdBinaryOp::Add(shape) => of(
+				[
+					Some(0x6E),
+					Some(0x8E),
+					Some(0xAE),
+					Some(0xCE),
+					Some(0xE4),
+					Some(0xF0),
+				],
+				shape,
+			),
+			SimdBinaryOp::Sub(shape) => of(
+				[
+					Some(0x71),
+					Some(0x91),
+					Some(0xB1),
+					Some(0xD1),
+					Some(0xE5),
+					Some(0xF1),
+				],
+				shape,
+			),
+			SimdBinaryOp::Mul(shape) => of(
+				[
+					None,
+					Some(0x95),
+					Some(0xB5),
+					Some(0xD5),
+					Some(0xE6),
+					Some(0xF2),
+				],
+				shape,
+			),
+			SimdBinaryOp::Div(shape) => {
+				of([None, None, None, None, Some(0xE7), Some(0xF3)], shape)
+			}
+			SimdBinaryOp::Min(shape) => {
+				of([None, None, None, None, Some(0xE8), Some(0xF4)], shape)
+			}
+			SimdBinaryOp::Max(shape) => {
+				of([None, None, None, None, Some(0xE9), Some(0xF5)], shape)
+			}
+		}
+	}
+}
+
 /// A memory instruction: its opcode, then its `memarg`.
 fn encode_memory_access(
 	opcode: Opcode,
@@ -1181,83 +1374,89 @@ fn encode_memory_access(
 	encode_memarg(align, offset, memory_index, sink);
 }
 
-// An operation's opcode is a row indexed by its operand type: one entry per
-// type its opcode takes (`Operands`), in `ScalarType` order.
-
-fn column(operands: mir::Operands, ty: ScalarType) -> usize {
-	use ScalarType::*;
-	match (operands, ty) {
-		(mir::Operands::Any, I32) => 0,
-		(mir::Operands::Any, I64) => 1,
-		(mir::Operands::Any, F32) => 2,
-		(mir::Operands::Any, F64) => 3,
-		(mir::Operands::Integer, I32) | (mir::Operands::Float, F32) => 0,
-		(mir::Operands::Integer, I64) | (mir::Operands::Float, F64) => 1,
-		_ => unreachable!("an opcode given a type it does not take"),
-	}
+/// An operation's opcode at `ty`, from its row: one entry per scalar type,
+/// in `ScalarType` order, `None` where the instruction does not exist.
+/// MIR admits an operation only where it exists (`exists_at`).
+fn scalar_opcode(row: [Option<Opcode>; 4], ty: ScalarType) -> Opcode {
+	let column = match ty {
+		ScalarType::I32 => 0,
+		ScalarType::I64 => 1,
+		ScalarType::F32 => 2,
+		ScalarType::F64 => 3,
+		ScalarType::V128 => unreachable!("a scalar operation on a vector"),
+	};
+	row[column].expect("an operation at a type it exists at")
 }
 
 fn unary_opcode(op: mir::UnaryOp, ty: ScalarType) -> Opcode {
 	use Opcode::*;
 	use mir::UnaryOp as U;
-	let row: &[Opcode] = match op {
-		U::Eqz => &[I32Eqz, I64Eqz],
-		U::Neg => &[F32Neg, F64Neg],
-		U::Abs => &[F32Abs, F64Abs],
-		U::Sqrt => &[F32Sqrt, F64Sqrt],
-		U::Floor => &[F32Floor, F64Floor],
-		U::Ceil => &[F32Ceil, F64Ceil],
-		U::Trunc => &[F32Trunc, F64Trunc],
-		U::Nearest => &[F32Nearest, F64Nearest],
+	let row = match op {
+		U::Eqz => [Some(I32Eqz), Some(I64Eqz), None, None],
+		U::Clz => [Some(I32Clz), Some(I64Clz), None, None],
+		U::Ctz => [Some(I32Ctz), Some(I64Ctz), None, None],
+		U::Popcnt => [Some(I32Popcnt), Some(I64Popcnt), None, None],
+		U::SignExtend8 => [Some(I32Extend8S), Some(I64Extend8S), None, None],
+		U::SignExtend16 => [Some(I32Extend16S), Some(I64Extend16S), None, None],
+		U::SignExtend32 => [None, Some(I64Extend32S), None, None],
+		U::Neg => [None, None, Some(F32Neg), Some(F64Neg)],
+		U::Abs => [None, None, Some(F32Abs), Some(F64Abs)],
+		U::Sqrt => [None, None, Some(F32Sqrt), Some(F64Sqrt)],
+		U::Floor => [None, None, Some(F32Floor), Some(F64Floor)],
+		U::Ceil => [None, None, Some(F32Ceil), Some(F64Ceil)],
+		U::Trunc => [None, None, Some(F32Trunc), Some(F64Trunc)],
+		U::Nearest => [None, None, Some(F32Nearest), Some(F64Nearest)],
 	};
-	row[column(op.operands(), ty)]
+	scalar_opcode(row, ty)
 }
 
 fn binary_opcode(op: mir::BinaryOp, ty: ScalarType) -> Opcode {
 	use Opcode::*;
 	use mir::BinaryOp as B;
-	let row: &[Opcode] = match op {
-		B::Add => &[I32Add, I64Add, F32Add, F64Add],
-		B::Sub => &[I32Sub, I64Sub, F32Sub, F64Sub],
-		B::Mul => &[I32Mul, I64Mul, F32Mul, F64Mul],
-		B::And => &[I32And, I64And],
-		B::Or => &[I32Or, I64Or],
-		B::Xor => &[I32Xor, I64Xor],
-		B::Shl => &[I32Shl, I64Shl],
-		B::ShrS => &[I32ShrS, I64ShrS],
-		B::ShrU => &[I32ShrU, I64ShrU],
-		B::DivS => &[I32DivS, I64DivS],
-		B::DivU => &[I32DivU, I64DivU],
-		B::RemS => &[I32RemS, I64RemS],
-		B::RemU => &[I32RemU, I64RemU],
-		B::Div => &[F32Div, F64Div],
-		B::Min => &[F32Min, F64Min],
-		B::Max => &[F32Max, F64Max],
-		B::Copysign => &[F32Copysign, F64Copysign],
+	let row = match op {
+		B::Add => [Some(I32Add), Some(I64Add), Some(F32Add), Some(F64Add)],
+		B::Sub => [Some(I32Sub), Some(I64Sub), Some(F32Sub), Some(F64Sub)],
+		B::Mul => [Some(I32Mul), Some(I64Mul), Some(F32Mul), Some(F64Mul)],
+		B::And => [Some(I32And), Some(I64And), None, None],
+		B::Or => [Some(I32Or), Some(I64Or), None, None],
+		B::Xor => [Some(I32Xor), Some(I64Xor), None, None],
+		B::Shl => [Some(I32Shl), Some(I64Shl), None, None],
+		B::ShrS => [Some(I32ShrS), Some(I64ShrS), None, None],
+		B::ShrU => [Some(I32ShrU), Some(I64ShrU), None, None],
+		B::Rotl => [Some(I32Rotl), Some(I64Rotl), None, None],
+		B::Rotr => [Some(I32Rotr), Some(I64Rotr), None, None],
+		B::DivS => [Some(I32DivS), Some(I64DivS), None, None],
+		B::DivU => [Some(I32DivU), Some(I64DivU), None, None],
+		B::RemS => [Some(I32RemS), Some(I64RemS), None, None],
+		B::RemU => [Some(I32RemU), Some(I64RemU), None, None],
+		B::Div => [None, None, Some(F32Div), Some(F64Div)],
+		B::Min => [None, None, Some(F32Min), Some(F64Min)],
+		B::Max => [None, None, Some(F32Max), Some(F64Max)],
+		B::Copysign => [None, None, Some(F32Copysign), Some(F64Copysign)],
 	};
-	row[column(op.operands(), ty)]
+	scalar_opcode(row, ty)
 }
 
 fn compare_opcode(op: mir::CompareOp, ty: ScalarType) -> Opcode {
 	use Opcode::*;
 	use mir::CompareOp as C;
-	let row: &[Opcode] = match op {
-		C::Eq => &[I32Eq, I64Eq, F32Eq, F64Eq],
-		C::Ne => &[I32Ne, I64Ne, F32Ne, F64Ne],
-		C::LtS => &[I32LtS, I64LtS],
-		C::LtU => &[I32LtU, I64LtU],
-		C::LeS => &[I32LeS, I64LeS],
-		C::LeU => &[I32LeU, I64LeU],
-		C::GtS => &[I32GtS, I64GtS],
-		C::GtU => &[I32GtU, I64GtU],
-		C::GeS => &[I32GeS, I64GeS],
-		C::GeU => &[I32GeU, I64GeU],
-		C::Lt => &[F32Lt, F64Lt],
-		C::Le => &[F32Le, F64Le],
-		C::Gt => &[F32Gt, F64Gt],
-		C::Ge => &[F32Ge, F64Ge],
+	let row = match op {
+		C::Eq => [Some(I32Eq), Some(I64Eq), Some(F32Eq), Some(F64Eq)],
+		C::Ne => [Some(I32Ne), Some(I64Ne), Some(F32Ne), Some(F64Ne)],
+		C::LtS => [Some(I32LtS), Some(I64LtS), None, None],
+		C::LtU => [Some(I32LtU), Some(I64LtU), None, None],
+		C::LeS => [Some(I32LeS), Some(I64LeS), None, None],
+		C::LeU => [Some(I32LeU), Some(I64LeU), None, None],
+		C::GtS => [Some(I32GtS), Some(I64GtS), None, None],
+		C::GtU => [Some(I32GtU), Some(I64GtU), None, None],
+		C::GeS => [Some(I32GeS), Some(I64GeS), None, None],
+		C::GeU => [Some(I32GeU), Some(I64GeU), None, None],
+		C::Lt => [None, None, Some(F32Lt), Some(F64Lt)],
+		C::Le => [None, None, Some(F32Le), Some(F64Le)],
+		C::Gt => [None, None, Some(F32Gt), Some(F64Gt)],
+		C::Ge => [None, None, Some(F32Ge), Some(F64Ge)],
 	};
-	row[column(op.operands(), ty)]
+	scalar_opcode(row, ty)
 }
 
 fn convert_opcode(
@@ -1298,6 +1497,27 @@ fn convert_opcode(
 	}
 }
 
+/// A saturating truncation's secondary opcode, after the `0xFC` prefix.
+fn trunc_sat_opcode(
+	op: mir::ConvertOp,
+	from: ScalarType,
+	to: ScalarType,
+) -> u32 {
+	use ScalarType::{F32, F64, I32, I64};
+	use mir::ConvertOp::{TruncSatS, TruncSatU};
+	match (op, from, to) {
+		(TruncSatS, F32, I32) => 0x00,
+		(TruncSatU, F32, I32) => 0x01,
+		(TruncSatS, F64, I32) => 0x02,
+		(TruncSatU, F64, I32) => 0x03,
+		(TruncSatS, F32, I64) => 0x04,
+		(TruncSatU, F32, I64) => 0x05,
+		(TruncSatS, F64, I64) => 0x06,
+		(TruncSatU, F64, I64) => 0x07,
+		_ => unreachable!("a saturating truncation from a float to an integer"),
+	}
+}
+
 fn load_opcode(access: mir::LoadAccess) -> Opcode {
 	use mir::LoadAccess as L;
 	match access {
@@ -1309,6 +1529,7 @@ fn load_opcode(access: mir::LoadAccess) -> Opcode {
 		L::I64 => Opcode::I64Load,
 		L::F32 => Opcode::F32Load,
 		L::F64 => Opcode::F64Load,
+		L::V128 { .. } => unreachable!("a `v128.load` has a prefixed opcode"),
 	}
 }
 
@@ -1321,6 +1542,9 @@ fn store_opcode(access: mir::StoreAccess) -> Opcode {
 		S::I64 => Opcode::I64Store,
 		S::F32 => Opcode::F32Store,
 		S::F64 => Opcode::F64Store,
+		S::V128 { .. } => {
+			unreachable!("a `v128.store` has a prefixed opcode")
+		}
 	}
 }
 
@@ -1371,6 +1595,7 @@ impl Encode for ScalarType {
 			ScalarType::I64 => 0x7E,
 			ScalarType::F32 => 0x7D,
 			ScalarType::F64 => 0x7C,
+			ScalarType::V128 => 0x7B,
 		};
 
 		sink.push(opcode);
@@ -1478,7 +1703,7 @@ enum ExportKind {
 
 impl Encode for ExportItem {
 	fn encode(&self, sink: &mut Vec<u8>) {
-		match self.clone() {
+		match self {
 			ExportItem::Function { name, func_index } => {
 				(name.len() as u32).encode(sink);
 				sink.extend_from_slice(name.as_bytes());
@@ -1584,37 +1809,33 @@ impl FunctionBody {
 		module: &WasmModule,
 		func_index: FuncIndex,
 	) {
-		let mut body_content: Vec<u8> = Vec::new();
-
 		let type_index = module.functions.types[func_index.0 as usize];
-		let signature = module.types.signatures[type_index.0 as usize].clone();
-
-		let mut grouped_locals = Vec::<(ScalarType, u32)>::new();
-		for local in self.locals.iter().skip(signature.param_count) {
-			match grouped_locals.last_mut() {
-				Some((last_ty, count)) if *last_ty == local.ty => {
-					*count += 1;
-				}
-				_ => {
-					grouped_locals.push((local.ty, 1));
-				}
-			}
+		let param_count =
+			module.types.signatures[type_index.0 as usize].param_count;
+		let locals = &self.locals[param_count..];
+		let groups = || locals.chunk_by(|a, b| a.ty == b.ty);
+		let encoded_size = |value| leb128fmt::encode_u32(value).unwrap().1;
+		let mut group_count = 0u32;
+		let mut declarations_size = 0;
+		for group in groups() {
+			group_count += 1;
+			// A local group is a LEB128 count and one scalar-type byte.
+			declarations_size += encoded_size(group.len() as u32) + 1;
 		}
-
-		(grouped_locals.len() as u32).encode(&mut body_content);
-		for (group_type, count) in grouped_locals {
-			count.encode(&mut body_content);
-			group_type.encode(&mut body_content);
+		// Compute the prefix before writing, instead of assembling and
+		// copying a temporary body. Instructions are already encoded.
+		let body_size = encoded_size(group_count)
+			+ declarations_size
+			+ self.expressions.len()
+			+ 1; // final `end`
+		(body_size as u32).encode(sink);
+		group_count.encode(sink);
+		for group in groups() {
+			(group.len() as u32).encode(sink);
+			group[0].ty.encode(sink);
 		}
-
-		body_content.extend_from_slice(
-			&module.code.functions[func_index.0 as usize].expressions,
-		);
-		body_content.push(Opcode::End as u8);
-
-		let body_size = body_content.len() as u32;
-		body_size.encode(sink);
-		sink.extend_from_slice(&body_content);
+		sink.extend_from_slice(&self.expressions);
+		sink.push(Opcode::End as u8);
 	}
 }
 

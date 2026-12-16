@@ -1,8 +1,7 @@
-use codespan_reporting::diagnostic::Diagnostic;
 use wx_compiler::ast;
 use wx_compiler::vfs::{
-	AbsolutePath, CompilationUnitBuilder, FileId, FileSource, Files,
-	PackageManifest, RelativePath, SourceModule,
+	AbsolutePath, CompilationUnitBuilder, FileSource, Files, PackageManifest,
+	RelativePath, SourceModule,
 };
 use wx_fmt::RendererConfig;
 
@@ -16,7 +15,7 @@ pub struct FormatSelection {
 	pub files: Files,
 	pub asts: Vec<ast::AST>,
 	pub comments: Vec<ast::CommentMap>,
-	pub parse_diagnostics: Vec<Vec<Diagnostic<FileId>>>,
+	pub parse_diagnostics: Vec<Vec<ast::SyntaxDiagnostic>>,
 	pub interner: ast::StringInterner,
 	pub modules: Vec<SourceModule>,
 	pub config: RendererConfig,

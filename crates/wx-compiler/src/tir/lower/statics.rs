@@ -12,7 +12,6 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use super::{Body, ExprIdx, FunctionState, Lowerer, mir};
 use crate::tir::eval::{AddressTarget, AllocIdx};
-use crate::tir::types::TypeIndex;
 
 /// The entries lowering has made, indexed by `StaticEntryId`.
 #[derive(Default)]
@@ -62,9 +61,13 @@ impl Lowerer<'_> {
 		expr: ExprIdx,
 		ty: mir::ValueType,
 	) -> Result<mir::ExprId, ()> {
-		let args: Box<[TypeIndex]> = state.args.clone();
 		let value = (self.sema)
-			.static_value(self.strings, state.instance.function, &args, expr)
+			.static_value(
+				self.strings,
+				state.instance.function,
+				&state.args,
+				expr,
+			)
 			.ok_or(())?
 			.to_vec();
 		self.materialize_constant(

@@ -41,6 +41,25 @@ func pair<T>(a: W<T>, b: W<T>) -> (W<T>, W<T>) { .. }
 pair(W::empty(), W::new(5: u8));   // `W::empty()` settles before `b` is seen
 ```
 
+A related soundness bug comes from the single stateless `Type::Infer` sentinel
+whenever a written `_` is substituted into a generic type alias whose parameter
+appears more than once or carries bounds (in type annotations, constructors, or
+patterns):
+
+```wx
+struct Pair<A, B>(first: A, second: B);
+type Same<T> = Pair<T, T>;
+type Bounded<T: Ord> = Pair<T, T>;
+
+local p = Same::<_>(1: i32, 2: u32);   // expands to Pair<INFER, INFER> (two independent holes!)
+local q = Bounded::<_>(a, b);          // records `INFER: Ord` instead of checking the inferred `T`
+```
+
+With a real inference variable, `Same::<_>` substitutes `T -> ?0` to produce
+`Pair<?0, ?0>`: unifying the first field binds `?0 = i32`, holding the second
+field to `i32`, and writeback rewrites `Bounded`'s recorded bound check from
+`?0: Ord` to `i32: Ord`.
+
 ## The model
 
 A call no longer settles. An argument it cannot learn becomes an **inference
@@ -84,9 +103,13 @@ variables.
 
 ### Inference variables
 
-- A new type variant, `Type::Var(VarIdx)`, with `HAS_INFER`. `INFER` (slot 0)
-  stays what it is today: "nothing is expected" in an expectation. A variable
-  is a specific unknown that two places can share; `INFER` never is.
+- A new type variant, `Type::Var(VarIdx)`, with `HAS_INFER` (or `HAS_VAR`).
+  Once every unknown hole (call/constructor args, written `_`, array length `_`)
+  uses `Type::Var`, `Type::Infer` is only left as "no expectation" in
+  `build(expr, expected)` — and can be removed from `Type` altogether by
+  passing `Option<TypeIndex>` (or `Expected`) for expectations instead. Removing
+  `Type::Infer` eliminates any ambiguity between "no expectation" and "an
+  unknown type to solve".
 - An `InferenceTable` on `BodyContext`: a union-find over `VarIdx`, each root
   holding `Unbound` or `Bound(TypeIndex)`, plus each variable's origin (the
   span and the parameter name that E2003 needs) and its level (below).
@@ -101,6 +124,15 @@ variables.
 - Variables are interned in the global `TypeInterner` like any type. The
   interner may keep `RawPtr<?0, ?1>` forever; that is harmless, since the
   invariant is about what the *body* holds, not what the interner holds.
+  **Monotonic numbering vs. resetting to 0:** numbering `VarIdx` monotonically
+  across the compilation (never reusing an ID, indexing the per-statement table
+  by `var - base` or keeping a body-scoped table) avoids reusing IDs across
+  statements, makes any leaked variable immediately obvious (out-of-range
+  rather than silently aliasing a new `?0`), and needs no reset coordination.
+  The alternative — resetting at 0 on each outermost `;` — bounds interner
+  growth to distinct shapes (`RawPtr<?0, ?1>`) at the cost of reusing IDs.
+  Monotonic `VarIdx` is the preferred default unless interner memory shows up
+  in profiling.
 
 ### Where variables are made
 
@@ -317,10 +349,10 @@ again in `select_member`), and the model selects once.
   left, so `Body` keeps its layout and size, and lowering, MIR and codegen see
   what they see today.
 - **The interner grows a little.** Types with variables (`RawPtr<?0, ?1>`,
-  `?0::*?1`) are interned and never freed. Variable numbering restarts at 0
-  at each outermost statement, so the same shapes are the same entries for
-  the whole compilation: growth is bounded by the distinct shapes, not by
-  the number of statements.
+  `?0::*?1`) are interned and never freed. With monotonic `VarIdx`, each
+  distinct statement that allocates variables adds its temporary shapes to the
+  interner; if profiling ever shows that matters, resetting `VarIdx` to 0 at
+  each outermost `;` bounds growth to distinct shapes instead.
 
 ### Engineering
 
@@ -375,5 +407,8 @@ Each step leaves the suite passing:
 - a literal argument against a variable's projection (`add(1)`) gets its type
   at the `;` and is checked for representability then;
 - one E2003 per variable, however many sites waited on it;
+- `type Same<T> = Pair<T, T>; Same::<_>(1: i32, 2: u32)` rejects the mismatch
+  and `type Bounded<T: Ord> = Pair<T, T>; Bounded::<_>(...)` proves `T: Ord`
+  on the inferred type (in type annotations, constructors, and patterns);
 - no type with `HAS_INFER` in a finished body (debug assertion over every
   test).

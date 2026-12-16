@@ -6,17 +6,17 @@
 // state machine.
 //
 // Application state lives in `quiz`, a memory this module declares and does
-// not export. Its slots sit after any static data (there is none), and Wasm
-// zero-initialises a fresh memory, so slot 0 means "empty" without a
+// not export. Its slots sit after the static question bank (`quiz::DATA_END`),
+// and Wasm zero-initialises a fresh memory, so slot 0 means "empty" without a
 // bootstrap step.
 
-package "telegram" as telegram;
-package "utf8" as utf8;
+use package("telegram") as telegram;
 
+use ptr::RawPtr;
 use telegram::{Command, Input, Response, Text};
 
 // Private: the chat table. String literals live in the framework's `text`.
-#[memory_limits{ min_pages: 1 }]
+#[memory_limits{ min_pages = 1 }]
 memory quiz: u32;
 
 const MAX_CHATS: u32 = 32;
@@ -33,7 +33,17 @@ struct ChatSlot(
     mut answered: u32,
 );
 
+impl ChatSlot: Copy;
+
 struct Roll(count: u32, sides: u32);
+
+impl Roll: Copy;
+
+impl Roll: Default {
+    func default() -> Self {
+        Roll{ count = 0, sides = 0 }
+    }
+}
 
 struct Question(prompt: Text, one: Text, two: Text, three: Text, answer: u8);
 
@@ -67,7 +77,7 @@ enum Action(value: u32) {
 
 /// The declarative route table. The framework uses it for lookup and generated
 /// help; it never hardcodes a command name.
-const COMMANDS: telegram::text::&[Command<Action>] = [
+const COMMANDS: telegram::text::*[Command<Action>] = [
     Command("start", "greet and show this help", Action::Start),
     Command("help", "show this help", Action::Help),
     Command("ping", "health check", Action::Ping),
@@ -92,10 +102,10 @@ const COMMANDS: telegram::text::&[Command<Action>] = [
 
 // ── state table ──────────────────────────────────────────────────────────────
 func chats() -> quiz::*[ChatSlot] {
-    local base = RawPtr::<quiz, u8>::from_ptr(quiz::DATA_END)
-        .align_up(align_of::<ChatSlot, quiz>());
-    slice_from_parts_mut(
-        transmute::<_, quiz::*ChatSlot>(base.as_ptr()),
+    local base = RawPtr::<Mem = quiz, T = u8>::from_ptr(&quiz::DATA_END)
+        .align_up(<ChatSlot as Sized>::ALIGN);
+    ptr::slice_from_parts(
+        intrinsics::transmute::<Into = quiz::*ChatSlot>(base.as_ptr()),
         MAX_CHATS,
     )
 }
@@ -140,33 +150,21 @@ func active_quizzes() -> u32 {
 func start_message(res: Response) -> Response {
     telegram::help(
         res.text("Hi! I run entirely in a WebAssembly module.\n\n"),
-        COMMANDS,
+        &COMMANDS,
     )
 }
 
-func ascii_upper(res: Response, text: Input) -> Response {
+func ascii_upper(res: Response, &text: Input) -> Response {
     loop (o = res, i: u32 = 0) {
         if (i == text.len()) { break o };
-        local b = text[i];
-        local next = if (b >= 'a' && b <= 'z') {
-            o.push(b - 32)
-        } else {
-            o.push(b)
-        };
-        (next, i + 1)
+        (o.push(text[i].to_ascii_uppercase()), i + 1)
     }
 }
 
-func ascii_lower(res: Response, text: Input) -> Response {
+func ascii_lower(res: Response, &text: Input) -> Response {
     loop (o = res, i: u32 = 0) {
         if (i == text.len()) { break o };
-        local b = text[i];
-        local next = if (b >= 'A' && b <= 'Z') {
-            o.push(b + 32)
-        } else {
-            o.push(b)
-        };
-        (next, i + 1)
+        (o.push(text[i].to_ascii_lowercase()), i + 1)
     }
 }
 
@@ -175,26 +173,33 @@ func codepoint_width(value: u32) -> u32 {
     if (value <= 0xFFFF) { 4 } else if (value <= 0xFFFFF) { 5 } else { 6 }
 }
 
-func reverse_utf8(res: Response, text: Input) -> Response {
-    local (valid, message) = utf8::Str::from_bytes(text);
-    if (!valid) { return res.text("That is not valid UTF-8.") };
-    local bytes = message.as_bytes();
-    loop (o = res, at = bytes.len()) {
-        if (at == 0) { break o };
-        local start = utf8::previous_start(bytes, at);
-        local next = o.input(slice_from_parts(bytes[start].&, at - start));
-        (next, start)
+func reverse_utf8(res: Response, &text: Input) -> Response {
+    if (!String::is_utf8(&text)) {
+        return res.text("That is not valid UTF-8.");
+    }
+    // Each character's own bytes: what `next_back` takes off the end.
+    local bytes = text.subslice(0, text.len());
+    local mut it = String::from_utf8_unchecked(bytes).chars();
+    loop (o = res, end = text.len()) {
+        local step = it.next_back();
+        if (step.is_none()) { break o };
+        local width = step.unwrap().len_utf8();
+        local start = end - width;
+        continue (o.input(&text.subslice(start, width)), start);
     }
 }
 
-func show_utf8(res: Response, text: Input) -> Response {
-    local (valid, message) = utf8::Str::from_bytes(text);
+func show_utf8(res: Response, &text: Input) -> Response {
+    local valid = String::is_utf8(&text);
     local o = res.text("bytes: ")
-        .decimal(message.byte_len())
+        .decimal(text.len())
         .newline()
         .text("scalar values: ");
     local o = if (valid) {
-        o.decimal(message.char_count())
+        o.decimal(
+            String::from_utf8_unchecked(text.subslice(0, text.len()))
+                .char_count(),
+        )
     } else {
         o.text("?")
     };
@@ -202,49 +207,56 @@ func show_utf8(res: Response, text: Input) -> Response {
     if (valid) { o.text("valid") } else { o.text("invalid") }
 }
 
-func show_codepoints(res: Response, text: Input) -> Response {
-    local (valid, message) = utf8::Str::from_bytes(text);
-    if (!valid) { return res.text("That is not valid UTF-8.") };
-    local bytes = message.as_bytes();
+func show_codepoints(res: Response, &text: Input) -> Response {
+    if (!String::is_utf8(&text)) {
+        return res.text("That is not valid UTF-8.");
+    }
+    local message = String::from_utf8_unchecked(text.subslice(0, text.len()));
     local total = message.char_count();
     local limit = if (total > 32) { 32 } else { total };
-    local o = res;
-    local o = loop (o = o, at: u32 = 0, shown: u32 = 0) {
+    local mut it = message.chars();
+    local o = loop (o = res, shown: u32 = 0) {
         if (shown == limit) { break o };
-        local (value, size) = utf8::decode_at(bytes, at);
+        local step = it.next();
+        local value: u32 = intrinsics::transmute(step.unwrap());
         local next = o.text("U+").hex_width(value, codepoint_width(value));
         local spaced = if (shown + 1 == limit) { next } else { next.space() };
-        (spaced, at + size, shown + 1)
+        (spaced, shown + 1)
     };
     if (total > limit) { o.text(" ...") } else { o }
 }
 
-func parse_roll(args: Input) -> (Bool, Roll) {
-    local text = telegram::trim(args);
-    if (text.len() == 0) { return (True, Roll{ count: 1, sides: 6 }) };
-    local at = telegram::find_char(text, 'd');
-    if (at == text.len()) {
-        local (ok, sides) = telegram::parse_u32(text);
-        if (!ok || sides < 2 || sides > 1000000) {
-            return (False, Roll{ count: 0, sides: 0 })
-        }
-        return (True, Roll{ count: 1, sides })
-    }
-    local (ok_count, count) = telegram::parse_u32(telegram::prefix(text, at));
-    local (ok_sides, sides) = telegram::parse_u32(telegram::tail(text, at + 1));
-    if (!ok_count || !ok_sides) { return (False, Roll{ count: 0, sides: 0 }) };
+func parse_roll(&args: Input) -> Option<Roll> {
+    local text = telegram::trim(&args);
+    if (text.len() == 0) { return Some(Roll{ count = 1, sides = 6 }) };
+    local at = telegram::find_char(&text, 'd');
+    // A count or side that is not a number is 0, which the bounds reject.
+    local (count, sides) = if (at == text.len()) {
+        (1, telegram::parse_u32(&text).unwrap_or(0))
+    } else {
+        (
+            telegram::parse_u32(&telegram::prefix(&text, at)).unwrap_or(0),
+            telegram::parse_u32(&telegram::tail(&text, at + 1)).unwrap_or(0),
+        )
+    };
     if (count < 1 || count > 100 || sides < 2 || sides > 1000000) {
-        return (False, Roll{ count: 0, sides: 0 })
+        return None();
     }
-    (True, Roll{ count, sides })
+    Some(Roll{ count, sides })
 }
 
-func show_roll(res: Response, args: Input) -> Response {
-    local (ok, roll) = parse_roll(args);
-    if (!ok) {
-        return res.text("Usage: /roll [NdM], with 1<=N<=100 and 2<=M<=1000000.")
+func show_roll(res: Response, &args: Input) -> Response {
+    local parsed = parse_roll(&args);
+    if (parsed.is_none()) {
+        return res.text(
+            "Usage: /roll [NdM], with 1<=N<=100 and 2<=M<=1000000.",
+        );
     }
-    local o = res.decimal(roll.count).text("d").decimal(roll.sides).text(": ");
+    local roll = parsed.unwrap();
+    local o = res.decimal(roll.count)
+        .text("d")
+        .decimal(roll.sides)
+        .text(": ");
     local (o, total) = loop (o = o, i: u32 = 0, total: u64 = 0) {
         if (i == roll.count) { break (o, total) };
         local value = telegram::random() % roll.sides + 1;
@@ -253,43 +265,45 @@ func show_roll(res: Response, args: Input) -> Response {
         } else {
             o.text(" + ").decimal(value)
         };
-        (next_o, i + 1, total + u64_extend_u32(value))
+        (next_o, i + 1, total + value.extend_u64())
     };
     if (roll.count > 1) { o.text(" = ").decimal64(total) } else { o }
 }
 
-func choice_count(text: Input) -> u32 {
-    loop (rest = text, count: u32 = 0) {
+func choice_count(&text: Input) -> u32 {
+    loop (rest = text.subslice(0, text.len()), count: u32 = 0) {
         if (rest.len() == 0) { break count };
-        local at = telegram::find_char(rest, '|');
-        local piece = telegram::trim(telegram::prefix(rest, at));
+        local at = telegram::find_char(&rest, '|');
+        local piece = telegram::trim(&telegram::prefix(&rest, at));
         local next = if (piece.len() == 0) { count } else { count + 1 };
         if (at == rest.len()) { break next };
-        (telegram::tail(rest, at + 1), next)
+        (telegram::tail(&rest, at + 1), next)
     }
 }
 
-func choice_at(text: Input, wanted: u32) -> Input {
-    loop (rest = text, index: u32 = 0) {
+func choice_at(&text: Input, wanted: u32) -> Input {
+    loop (rest = text.subslice(0, text.len()), index: u32 = 0) {
         if (rest.len() == 0) { break "" };
-        local at = telegram::find_char(rest, '|');
-        local piece = telegram::trim(telegram::prefix(rest, at));
+        local at = telegram::find_char(&rest, '|');
+        local piece = telegram::trim(&telegram::prefix(&rest, at));
         if (piece.len() != 0) {
             if (index == wanted) { break piece };
             if (at == rest.len()) { break "" };
-            (telegram::tail(rest, at + 1), index + 1)
+            (telegram::tail(&rest, at + 1), index + 1)
         } else {
             if (at == rest.len()) { break "" };
-            (telegram::tail(rest, at + 1), index)
+            (telegram::tail(&rest, at + 1), index)
         }
     }
 }
 
-func show_choose(res: Response, args: Input) -> Response {
-    local count = choice_count(args);
-    if (count < 2) { return res.text("Usage: /choose first | second | third") };
-    local picked = choice_at(args, telegram::random() % count);
-    res.text("I choose: ").input(picked)
+func show_choose(res: Response, &args: Input) -> Response {
+    local count = choice_count(&args);
+    if (count < 2) {
+        return res.text("Usage: /choose first | second | third");
+    }
+    local picked = choice_at(&args, telegram::random() % count);
+    res.text("I choose: ").input(&picked)
 }
 
 func oracle(index: u32) -> Text {
@@ -305,75 +319,77 @@ func oracle(index: u32) -> Text {
     }
 }
 
-func show_oracle(res: Response, args: Input) -> Response {
-    if (telegram::trim(args).len() == 0) {
-        return res.text("Ask a question: /8ball will it compile?")
+func show_oracle(res: Response, &args: Input) -> Response {
+    if (telegram::trim(&args).len() == 0) {
+        return res.text("Ask a question: /8ball will it compile?");
     }
-    res.text("🎱 ").text(oracle(telegram::random() % 8))
+    res.text("🎱 ").text(&oracle(telegram::random() % 8))
 }
 
 // ── quiz ─────────────────────────────────────────────────────────────────────
-// A match keeps the question bank as ordinary static data, without needing an
-// array of structs. `index` is already reduced modulo QUESTION_COUNT.
-func question_at(index: u32) -> Question {
-    match (index) {
-        0 => Question{
-            prompt: "What does Wasm call its linear address space?",
-            one: "A stack",
-            two: "A memory",
-            three: "A table",
-            answer: 2,
+// The question bank is placed in `quiz` as a static array of structs, with
+// string pointers relocated into the framework's `text` memory. `index` is
+// already reduced modulo QUESTION_COUNT.
+func question_at(index: u32) -> quiz::*Question {
+    local questions = static::<quiz> [
+        Question{
+            prompt = "What does Wasm call its linear address space?",
+            one = "A stack",
+            two = "A memory",
+            three = "A table",
+            answer = 2,
         },
-        1 => Question{
-            prompt: "Which WX type names a pointer into a specific memory?",
-            one: "Addr<T>",
-            two: "Mem::&T",
-            three: "Box<T>",
-            answer: 2,
+        Question{
+            prompt = "Which WX type names a pointer into a specific memory?",
+            one = "Addr<T>",
+            two = "Mem::*T",
+            three = "Box<T>",
+            answer = 2,
         },
-        2 => Question{
-            prompt: "How many memories can one Wasm module use?",
-            one: "Exactly one",
-            two: "At most two",
-            three: "More than one",
-            answer: 3,
+        Question{
+            prompt = "How many memories can one Wasm module use?",
+            one = "Exactly one",
+            two = "At most two",
+            three = "More than one",
+            answer = 3,
         },
-        3 => Question{
-            prompt: "What runs WX code after it is compiled?",
-            one: "A WebAssembly host",
-            two: "A JVM",
-            three: "A browser only",
-            answer: 1,
+        Question{
+            prompt = "What runs WX code after it is compiled?",
+            one = "A WebAssembly host",
+            two = "A JVM",
+            three = "A browser only",
+            answer = 1,
         },
-        4 => Question{
-            prompt: "Which WASI Preview 1 call reads a file descriptor?",
-            one: "fd_read",
-            two: "socket_read",
-            three: "fs_open",
-            answer: 1,
+        Question{
+            prompt = "Which WASI Preview 1 call reads a file descriptor?",
+            one = "fd_read",
+            two = "socket_read",
+            three = "fs_open",
+            answer = 1,
         },
-        5 => Question{
-            prompt: "What does a WX `funcref` refer to?",
-            one: "A memory page",
-            two: "A Wasm function",
-            three: "A global",
-            answer: 2,
+        Question{
+            prompt = "What does a WX `funcref` refer to?",
+            one = "A memory page",
+            two = "A Wasm function",
+            three = "A global",
+            answer = 2,
         },
-        6 => Question{
-            prompt: "What is WX's baseline runtime policy?",
-            one: "A garbage collector",
-            two: "A mandatory allocator",
-            three: "No built-in allocator",
-            answer: 3,
+        Question{
+            prompt = "What is WX's baseline runtime policy?",
+            one = "A garbage collector",
+            two = "A mandatory allocator",
+            three = "No built-in allocator",
+            answer = 3,
         },
-        _ => Question{
-            prompt: "What is one WX memory page worth?",
-            one: "4 KiB",
-            two: "64 KiB",
-            three: "1 MiB",
-            answer: 2,
+        Question{
+            prompt = "What is one WX memory page worth?",
+            one = "4 KiB",
+            two = "64 KiB",
+            three = "1 MiB",
+            answer = 2,
         },
-    }
+    ];
+    questions[index].&
 }
 
 func next_question(current: u32) -> u32 {
@@ -385,13 +401,13 @@ func ask(res: Response, index: u32) -> Response {
     local slot = chats()[index];
     local q = question_at(slot.question);
     res.text("Question: ")
-        .text(q.prompt)
+        .text(&q.prompt)
         .text("\n1) ")
-        .text(q.one)
+        .text(&q.one)
         .text("\n2) ")
-        .text(q.two)
+        .text(&q.two)
         .text("\n3) ")
-        .text(q.three)
+        .text(&q.three)
         .text("\n\nReply 1, 2 or 3. /quit to stop.")
 }
 
@@ -403,7 +419,7 @@ func start_quiz(res: Response, chat_id: i64) -> Response {
         if (index == NO_SLOT) {
             return res.text(
                 "State table is full; I am tracking too many chats.",
-            )
+            );
         }
         slots[index].chat_id = chat_id;
         slots[index].active = 0;
@@ -412,35 +428,35 @@ func start_quiz(res: Response, chat_id: i64) -> Response {
         slots[index].answered = 0;
     }
     if (slots[index].active != 0) {
-        return ask(res.text("A quiz is running.\n\n"), index)
+        return ask(res.text("A quiz is running.\n\n"), index);
     }
     slots[index].active = 1;
     slots[index].question = telegram::random() % QUESTION_COUNT;
     ask(res.text("New quiz! "), index)
 }
 
-func answer_quiz(res: Response, chat_id: i64, answer: Input) -> Response {
+func answer_quiz(res: Response, chat_id: i64, &answer: Input) -> Response {
     local index = find_slot(chat_id);
     if (index == NO_SLOT) {
-        return res.text("No quiz is running. Send /quiz to start one.")
+        return res.text("No quiz is running. Send /quiz to start one.");
     }
     local slots = chats();
     if (slots[index].active == 0) {
-        return res.text("No quiz is running. Send /quiz to start one.")
+        return res.text("No quiz is running. Send /quiz to start one.");
     }
-    local (ok, choice) = telegram::parse_u32(telegram::trim(answer));
-    if (!ok || choice < 1 || choice > 3) {
-        return res.text("Reply with 1, 2 or 3.")
+    local choice = telegram::parse_u32(&telegram::trim(&answer)).unwrap_or(0);
+    if (choice < 1 || choice > 3) {
+        return res.text("Reply with 1, 2 or 3.");
     }
     local q = question_at(slots[index].question);
-    local correct = choice == transmute::<u8, u32>(q.answer);
+    local correct = choice == q.answer.extend_u32();
     if (correct) { slots[index].score = slots[index].score + 1 };
     slots[index].answered = slots[index].answered + 1;
     local o = if (correct) {
         res.text("Correct!")
     } else {
         res.text("Nope. The answer was ")
-            .decimal(transmute::<u8, u32>(q.answer))
+            .decimal(q.answer.extend_u32())
             .text(".")
     };
     local o = o.text(" Score: ")
@@ -455,15 +471,15 @@ func answer_quiz(res: Response, chat_id: i64, answer: Input) -> Response {
 func skip_question(res: Response, chat_id: i64) -> Response {
     local index = find_slot(chat_id);
     if (index == NO_SLOT) {
-        return res.text("No quiz is running. Send /quiz to start one.")
+        return res.text("No quiz is running. Send /quiz to start one.");
     }
     local slots = chats();
     if (slots[index].active == 0) {
-        return res.text("No quiz is running. Send /quiz to start one.")
+        return res.text("No quiz is running. Send /quiz to start one.");
     }
     local q = question_at(slots[index].question);
     local o = res.text("Skipped. The answer was ")
-        .decimal(transmute::<u8, u32>(q.answer))
+        .decimal(q.answer.extend_u32())
         .text(".\n\n");
     slots[index].question = next_question(slots[index].question);
     ask(o, index)
@@ -494,7 +510,7 @@ func reset_quiz(res: Response, chat_id: i64) -> Response {
 func show_score(res: Response, chat_id: i64) -> Response {
     local index = find_slot(chat_id);
     if (index == NO_SLOT) {
-        return res.text("No quiz yet. Send /quiz to start one.")
+        return res.text("No quiz yet. Send /quiz to start one.");
     }
     local slot = chats()[index];
     local o = res.text("Score: ")
@@ -510,7 +526,7 @@ func show_score(res: Response, chat_id: i64) -> Response {
 }
 
 // ── application ──────────────────────────────────────────────────────────────
-impl telegram::Bot for App {
+impl App: telegram::Bot {
     type Action = Action;
 
     func command(
@@ -520,56 +536,56 @@ impl telegram::Bot for App {
         action: Action,
         args: Input,
     ) -> Response {
-        local text = telegram::trim(args);
+        local text = telegram::trim(&args);
         match (action) {
             Action::Start => start_message(res),
-            Action::Help => telegram::help(res, COMMANDS),
+            Action::Help => telegram::help(res, &COMMANDS),
             Action::Ping => res.text("pong"),
             Action::Echo => {
                 if (text.len() == 0) {
                     res.text("Usage: /echo <text>")
                 } else {
-                    res.input(text)
+                    res.input(&text)
                 }
             },
             Action::Upper => {
                 if (text.len() == 0) {
                     res.text("Usage: /upper <text>")
                 } else {
-                    ascii_upper(res, text)
+                    ascii_upper(res, &text)
                 }
             },
             Action::Lower => {
                 if (text.len() == 0) {
                     res.text("Usage: /lower <text>")
                 } else {
-                    ascii_lower(res, text)
+                    ascii_lower(res, &text)
                 }
             },
             Action::Reverse => {
                 if (text.len() == 0) {
                     res.text("Usage: /reverse <text>")
                 } else {
-                    reverse_utf8(res, text)
+                    reverse_utf8(res, &text)
                 }
             },
             Action::Len => {
                 if (text.len() == 0) {
                     res.text("Usage: /len <text>")
                 } else {
-                    show_utf8(res, text)
+                    show_utf8(res, &text)
                 }
             },
             Action::Codepoints => {
                 if (text.len() == 0) {
                     res.text("Usage: /codepoints <text>")
                 } else {
-                    show_codepoints(res, text)
+                    show_codepoints(res, &text)
                 }
             },
-            Action::Roll => show_roll(res, text),
-            Action::Choose => show_choose(res, text),
-            Action::Oracle => show_oracle(res, text),
+            Action::Roll => show_roll(res, &text),
+            Action::Choose => show_choose(res, &text),
+            Action::Oracle => show_oracle(res, &text),
             Action::Id => res.text("chat id: ").signed64(ctx.chat_id()),
             Action::Stats => telegram::stats(res)
                 .newline()
@@ -585,7 +601,7 @@ impl telegram::Bot for App {
                 .decimal(quiz.size_pages())
                 .text(" page(s)"),
             Action::Quiz => start_quiz(res, ctx.chat_id()),
-            Action::Answer => answer_quiz(res, ctx.chat_id(), text),
+            Action::Answer => answer_quiz(res, ctx.chat_id(), &text),
             Action::Skip => skip_question(res, ctx.chat_id()),
             Action::Score => show_score(res, ctx.chat_id()),
             Action::Reset => reset_quiz(res, ctx.chat_id()),
@@ -601,11 +617,11 @@ impl telegram::Bot for App {
     ) -> Response {
         local chat_id = ctx.chat_id();
         if (text.len() == 0) {
-            return res.text("Send /help to see what I can do.")
+            return res.text("Send /help to see what I can do.");
         }
         local index = find_slot(chat_id);
         if (index != NO_SLOT && chats()[index].active != 0) {
-            return answer_quiz(res, chat_id, text)
+            return answer_quiz(res, chat_id, &text);
         }
         res.text("Hi! Send /help to see what I can do.")
     }
@@ -613,7 +629,6 @@ impl telegram::Bot for App {
     func unknown(
         self: Self,
         res: Response,
-
         ctx: telegram::Context,
         name: Input,
     ) -> Response {
@@ -629,7 +644,7 @@ func handle(
     input: telegram::Input,
     output: telegram::Output,
 ) -> u32 {
-    telegram::serve(App(1), COMMANDS, chat_id, input, output)
+    telegram::serve(App(1), &COMMANDS, chat_id, input, output)
 }
 
 export {

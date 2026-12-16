@@ -12,23 +12,28 @@ use rustc_hash::FxBuildHasher;
 
 use crate::index::index_newtype;
 use crate::mir::{
-	BinaryOp, CompareOp, ConvertOp, FunctionId, GlobalId, LoadAccess,
-	LocalIndex, MemoryId, StaticEntryId, StoreAccess, UnaryOp,
+	BinaryOp, CompareOp, ConvertOp, FunctionId, GlobalId, LaneRead, LoadAccess,
+	LocalIndex, MemoryId, Shape, SimdBinaryOp, SimdUnaryOp, StaticEntryId,
+	StoreAccess, UnaryOp,
 };
 use crate::wasm::ScalarType;
 
 mod build;
 mod dominators;
 mod emit;
+mod fold;
 mod function;
+pub mod inline;
 mod locations;
 mod placement;
+pub mod prune;
 mod reachability;
 mod uses;
 #[cfg(test)]
 mod verify;
 
 pub use build::build;
+use build::{WriteSetCache, build_with_inlining};
 pub use dominators::Dominators;
 pub use emit::emit;
 #[cfg(test)]
@@ -57,7 +62,7 @@ index_newtype!(
 );
 
 /// `len` entries of a column from `start`.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(test, derive(Debug))]
 pub struct Run {
 	start: u32,
@@ -96,9 +101,21 @@ pub enum NodeKind {
 	Float(u64),
 	Param(u32),
 	Unary(UnaryOp, NodeId),
+	/// A pure binary op. A division or remainder is one only when its
+	/// divisor rules out a trap (`fold_trapping_binary`); otherwise it is
+	/// an `Effect::Trapping`.
 	Binary(BinaryOp, NodeId, NodeId),
 	Compare(CompareOp, NodeId, NodeId),
 	Convert(ConvertOp, NodeId),
+	SimdUnary(SimdUnaryOp, NodeId),
+	SimdBinary(SimdBinaryOp, NodeId, NodeId),
+	Splat(Shape, NodeId),
+	ExtractLane(LaneRead, u8, NodeId),
+	ReplaceLane(Shape, u8, NodeId, NodeId),
+	/// A vector of the lanes in its run of `Function::operands`. Equal
+	/// lanes in another run make another node: a construction is not
+	/// shared.
+	VectorNew(Shape, Run),
 	DataEnd(MemoryId),
 	MemoryIndex(MemoryId),
 	StaticPointer {
@@ -234,6 +251,22 @@ pub enum Column {
 	Result(u32),
 }
 
+/// Arena lengths of a [`Function`] saved before a speculative inline, so the
+/// partial graph can be discarded in O(added) time if the inline exceeds its
+/// budget.
+#[derive(Clone, Copy)]
+pub(super) struct FunctionCheckpoint {
+	nodes: usize,
+	operands: usize,
+	effects: usize,
+	sequence: usize,
+	regions: usize,
+	cases: usize,
+	joins: usize,
+	columns: usize,
+	rows: usize,
+}
+
 pub struct Function {
 	kinds: Vec<NodeKind>,
 	types: Vec<ScalarType>,
@@ -277,6 +310,68 @@ impl Function {
 			columns: Vec::new(),
 			rows: Vec::new(),
 		}
+	}
+
+	pub(super) fn checkpoint(&self) -> FunctionCheckpoint {
+		FunctionCheckpoint {
+			nodes: self.kinds.len(),
+			operands: self.operands.len(),
+			effects: self.effects.len(),
+			sequence: self.sequence.len(),
+			regions: self.regions.len(),
+			cases: self.cases.len(),
+			joins: self.joins.len(),
+			columns: self.columns.len(),
+			rows: self.rows.len(),
+		}
+	}
+
+	/// Number of graph nodes and effects added since `mark`.
+	pub(super) fn added_cost_since(&self, mark: &FunctionCheckpoint) -> u32 {
+		((self.kinds.len() - mark.nodes) + (self.effects.len() - mark.effects))
+			as u32
+	}
+
+	/// Truncate every column back to `mark` and evict newly interned nodes.
+	/// Sound because an inner speculative build only mutates
+	/// `node_replacements` for its own loop placeholders (`>= mark.nodes`).
+	pub(super) fn rollback(&mut self, mark: FunctionCheckpoint) {
+		for index in mark.nodes..self.kinds.len() {
+			let id = NodeId::new(index as u32);
+			let hash = self
+				.node_hasher
+				.hash_one((self.kinds[index], self.types[index]));
+			if let Ok(entry) =
+				self.interned_nodes.find_entry(hash, |&n| n == id)
+			{
+				entry.remove();
+			}
+		}
+		self.kinds.truncate(mark.nodes);
+		self.types.truncate(mark.nodes);
+		self.node_replacements.truncate(mark.nodes);
+		self.operands.truncate(mark.operands);
+		self.effects.truncate(mark.effects);
+		self.sequence.truncate(mark.sequence);
+		self.regions.truncate(mark.regions);
+		self.cases.truncate(mark.cases);
+		self.joins.truncate(mark.joins);
+		self.columns.truncate(mark.columns);
+		self.rows.truncate(mark.rows);
+	}
+
+	/// Add a region of `kind` over the run `effects` of the sequence.
+	fn push_region(&mut self, kind: RegionKind, effects: Run) -> RegionId {
+		let id = RegionId::new(u32::try_from(self.regions.len()).unwrap());
+		self.regions.push(Region { kind, effects });
+		id
+	}
+
+	/// Add `effect`; the caller places it in a region's run.
+	fn push_effect(&mut self, effect: Effect) -> EffectId {
+		let id = EffectId::new(u32::try_from(self.effects.len()).unwrap());
+		self.effects.push(effect);
+		id
 	}
 
 	/// The node `kind` of type `ty`: an equal one if there is one.
@@ -376,12 +471,22 @@ impl Function {
 			| NodeKind::MemoryIndex(_)
 			| NodeKind::StaticPointer { .. }
 			| NodeKind::Result { .. } => {}
-			NodeKind::Unary(_, value) | NodeKind::Convert(_, value) => {
-				input(value)
-			}
-			NodeKind::Binary(_, lhs, rhs) | NodeKind::Compare(_, lhs, rhs) => {
+			NodeKind::Unary(_, value)
+			| NodeKind::Convert(_, value)
+			| NodeKind::SimdUnary(_, value)
+			| NodeKind::Splat(_, value)
+			| NodeKind::ExtractLane(_, _, value) => input(value),
+			NodeKind::Binary(_, lhs, rhs)
+			| NodeKind::Compare(_, lhs, rhs)
+			| NodeKind::SimdBinary(_, lhs, rhs)
+			| NodeKind::ReplaceLane(_, _, lhs, rhs) => {
 				input(lhs);
 				input(rhs);
+			}
+			NodeKind::VectorNew(_, lanes) => {
+				for &lane in &self.operands[lanes.range()] {
+					input(lane);
+				}
 			}
 			NodeKind::Phi { join, column } => {
 				for row in 0..self.edges(join) {

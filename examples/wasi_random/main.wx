@@ -1,9 +1,9 @@
 // WASI Preview 1 randomness — fills a buffer via random_get and prints it
 // to stdout as a hex string.
 
-package "alloc" as alloc;
+use package("alloc") as alloc;
 
-#[memory_limits{ min_pages: 1 }]
+#[memory_limits{ min_pages = 1 }]
 memory heap: u32;
 
 enum FileDescriptor(value: u32) {
@@ -21,10 +21,10 @@ enum Errno(code: i32) {
 
 import "wasi_snapshot_preview1" as wasi {
     use super::{heap, Errno, FileDescriptor};
-    func random_get(buf: heap::*[u8]) -> Errno;
+    func random_get(&mut buf: heap::*[u8]) -> Errno;
     func fd_write(
         fd: FileDescriptor,
-        io_vecs: heap::&[heap::&[u8]],
+        io_vecs: heap::*[heap::*[u8]],
         bytes_written: heap::*u32,
     ) -> Errno;
 }
@@ -32,17 +32,17 @@ import "wasi_snapshot_preview1" as wasi {
 /// The shared bump allocator for `heap`. `bootstrap` places it right after
 /// static data on first use and returns the same allocator afterwards.
 func allocator() -> heap::*alloc::BumpAllocator<heap> {
-    alloc::BumpAllocator::<heap>::bootstrap(heap)
+    alloc::BumpAllocator::<Mem = heap>::bootstrap(heap)
 }
 
 const RANDOM_BYTES: u32 = 16;
 
-func write_all(fd: FileDescriptor, bytes: heap::&[u8]) {
+func write_all(fd: FileDescriptor, bytes: heap::*[u8]) {
     local alloc = allocator();
-    local io_vecs = alloc.allocate_slice_uninit::<heap::&[u8]>(1);
+    local io_vecs = alloc.allocate_slice_uninit::<T = heap::*[u8]>(1);
     io_vecs[0] = bytes;
-    local nwritten = alloc.allocate_value::<u32>(0);
-    if (wasi::fd_write(fd, io_vecs.*.&, nwritten) != Errno::Success) { trap() };
+    local nwritten = alloc.allocate_value::<T = u32>(0);
+    if (wasi::fd_write(fd, io_vecs, nwritten) != Errno::Success) { trap() };
 }
 
 func hex_digit(nibble: u8) -> u8 {
@@ -51,11 +51,11 @@ func hex_digit(nibble: u8) -> u8 {
 
 func main() {
     local alloc = allocator();
-    local random_bytes = alloc.allocate_slice_uninit::<u8>(RANDOM_BYTES);
-    if (wasi::random_get(random_bytes) != Errno::Success) { trap() };
+    local random_bytes = alloc.allocate_slice_uninit::<T = u8>(RANDOM_BYTES);
+    if (wasi::random_get(&mut random_bytes) != Errno::Success) { trap() };
 
     // Two hex digits per random byte, plus a trailing newline.
-    local text = alloc.allocate_slice_uninit::<u8>(RANDOM_BYTES * 2 + 1);
+    local text = alloc.allocate_slice_uninit::<T = u8>(RANDOM_BYTES * 2 + 1);
     loop (i: u32 = 0) {
         if (i == RANDOM_BYTES) { break };
         local byte = random_bytes[i];
@@ -65,7 +65,7 @@ func main() {
     }
     text[RANDOM_BYTES * 2] = '\n';
 
-    write_all(FileDescriptor::Stdout, text.*.&);
+    write_all(FileDescriptor::Stdout, text);
 }
 
 export {

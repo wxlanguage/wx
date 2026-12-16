@@ -1,0 +1,364 @@
+//! Writing text and bytes: the sinks `WriteStr` and `WriteBytes`, and
+//! `Format`, how a value writes itself into a text sink.
+//!
+//! A sink is passed by value: each write returns the sink that holds what
+//! was written. A sink knows only what it accepts, text or bytes; how a
+//! value becomes text is the value's `Format`.
+
+/// A sink for text, which only ever receives well-formed UTF-8.
+pub trait WriteStr: StackValue {
+    /// The memory the sink takes text from. Text in another memory is
+    /// converted by the caller.
+    type Mem: Memory;
+
+    /// `self` with `text` written after what it holds.
+    func write_str(self: Self, &text: Self::Mem::*String) -> Self;
+
+    /// `self` with `c` written after what it holds.
+    // NOTE: required rather than a default over `write_str`, since a
+    // default has no memory to encode `c` into.
+    func write_char(self: Self, c: Char) -> Self;
+
+    /// `self` with `value` written after what it holds, as its `Format`
+    /// writes it.
+    #[inline]
+    func write<T: Format>(self: Self, value: T) -> Self {
+        value.format(self)
+    }
+}
+
+/// A sink for bytes. Text is bytes, so a byte sink is a text sink too.
+pub trait WriteBytes: WriteStr {
+    /// `self` with `bytes` written after what it holds.
+    func write_bytes(self: Self, &bytes: Self::Mem::*[u8]) -> Self;
+}
+
+/// A value that writes itself as text.
+// NOTE: `M::*String` has no impl, since a pointer type cannot be the target
+// of an impl; it is written with `write_str`.
+pub trait Format: StackValue {
+    func format<W: WriteStr>(self: Self, w: W) -> W;
+}
+
+impl Bool: Format {
+    /// `true` or `false`.
+    func format<W: WriteStr>(self: Self, w: W) -> W {
+        if (self) { w.write_str(&"true") } else { w.write_str(&"false") }
+    }
+}
+
+impl Char: Format {
+    #[inline]
+    func format<W: WriteStr>(self: Self, w: W) -> W {
+        w.write_char(self)
+    }
+}
+
+impl u64: Format {
+    /// In decimal, without leading zeros.
+    func format<W: WriteStr>(self: Self, w: W) -> W {
+        // The largest power of ten not above `self`, then each digit from it.
+        local start = loop (power: u64 = 1) {
+            if (self / power < 10) { break power };
+            continue power * 10;
+        };
+        loop (w = w, power = start) {
+            local digit = (self / power % 10).wrap_u32();
+            // SAFETY: `digit` is below 10, so this is an ASCII digit.
+            local w = w.write_char(Char::from_u32_unchecked(0x30 + digit));
+            if (power == 1) { break w };
+            continue (w, power / 10);
+        }
+    }
+}
+
+impl u32: Format {
+    #[inline]
+    func format<W: WriteStr>(self: Self, w: W) -> W {
+        self.extend_u64().format(w)
+    }
+}
+
+impl u16: Format {
+    #[inline]
+    func format<W: WriteStr>(self: Self, w: W) -> W {
+        self.extend_u32().format(w)
+    }
+}
+
+impl u8: Format {
+    #[inline]
+    func format<W: WriteStr>(self: Self, w: W) -> W {
+        self.extend_u32().format(w)
+    }
+}
+
+impl i64: Format {
+    /// In decimal, with `-` before a negative value.
+    func format<W: WriteStr>(self: Self, w: W) -> W {
+        if (self >= 0) {
+            return transmute::<Into = u64>(self).format(w);
+        }
+        // `0 - self` wraps for `i64::MIN`, to the magnitude as a `u64`.
+        transmute::<Into = u64>(0 - self).format(w.write_char('-'))
+    }
+}
+
+impl i32: Format {
+    #[inline]
+    func format<W: WriteStr>(self: Self, w: W) -> W {
+        self.extend_i64().format(w)
+    }
+}
+
+impl i16: Format {
+    #[inline]
+    func format<W: WriteStr>(self: Self, w: W) -> W {
+        self.extend_i64().format(w)
+    }
+}
+
+impl i8: Format {
+    #[inline]
+    func format<W: WriteStr>(self: Self, w: W) -> W {
+        self.extend_i64().format(w)
+    }
+}
+
+/// An integer as `Format` writes it in hexadecimal: lowercase, without leading
+/// zeros or a prefix (`255` is `ff`). Obtain one with `.format_hex()` on any
+/// integer type; a signed integer is formatted as its two's-complement bits at
+/// its own width.
+pub struct Hex(pub value: u64);
+
+impl Hex: Copy;
+
+impl Hex: Format {
+    func format<W: WriteStr>(self: Self, w: W) -> W {
+        local start = (63 - (self.value | 1).clz()) & 60;
+        loop (w = w, shift = start) {
+            local digit = (self.value >> shift & 0xF).wrap_u32();
+            local code = if (digit < 10) { 0x30 + digit } else { 0x57 + digit };
+            // SAFETY: `code` is an ASCII digit or a letter from `a` to `f`.
+            local w = w.write_char(Char::from_u32_unchecked(code));
+            if (shift == 0) { break w };
+            continue (w, shift - 4);
+        }
+    }
+}
+
+/// An integer as `Format` writes it in octal, without leading zeros or a
+/// prefix (`255` is `377`). Obtain one with `.format_octal()` on any integer
+/// type; a signed integer is formatted as its two's-complement bits at its own
+/// width.
+pub struct Octal(pub value: u64);
+
+impl Octal: Copy;
+
+impl Octal: Format {
+    func format<W: WriteStr>(self: Self, w: W) -> W {
+        local start = ((63 - (self.value | 1).clz()) / 3) * 3;
+        loop (w = w, shift = start) {
+            local digit = (self.value >> shift & 0x7).wrap_u32();
+            // SAFETY: `digit` is in `0..=7`, so `0x30 + digit` is `'0'..='7'`.
+            local w = w.write_char(Char::from_u32_unchecked(0x30 + digit));
+            if (shift == 0) { break w };
+            continue (w, shift - 3);
+        }
+    }
+}
+
+/// An integer as `Format` writes it in binary, without leading zeros or a
+/// prefix (`5` is `101`). Obtain one with `.format_binary()` on any integer
+/// type; a signed integer is formatted as its two's-complement bits at its own
+/// width.
+pub struct Binary(pub value: u64);
+
+impl Binary: Copy;
+
+impl Binary: Format {
+    func format<W: WriteStr>(self: Self, w: W) -> W {
+        local start = 63 - (self.value | 1).clz();
+        loop (w = w, shift = start) {
+            local digit = (self.value >> shift & 0x1).wrap_u32();
+            // SAFETY: `digit` is `0` or `1`, so `0x30 + digit` is `'0'` or `'1'`.
+            local w = w.write_char(Char::from_u32_unchecked(0x30 + digit));
+            if (shift == 0) { break w };
+            continue (w, shift - 1);
+        }
+    }
+}
+
+impl u64 {
+    /// `self` formatted in lowercase hexadecimal without leading zeros.
+    #[inline]
+    pub func format_hex(self: Self) -> Hex {
+        Hex(self)
+    }
+
+    /// `self` formatted in octal without leading zeros.
+    #[inline]
+    pub func format_octal(self: Self) -> Octal {
+        Octal(self)
+    }
+
+    /// `self` formatted in binary without leading zeros.
+    #[inline]
+    pub func format_binary(self: Self) -> Binary {
+        Binary(self)
+    }
+}
+
+impl u32 {
+    /// `self` formatted in lowercase hexadecimal without leading zeros.
+    #[inline]
+    pub func format_hex(self: Self) -> Hex {
+        Hex(self.extend_u64())
+    }
+
+    /// `self` formatted in octal without leading zeros.
+    #[inline]
+    pub func format_octal(self: Self) -> Octal {
+        Octal(self.extend_u64())
+    }
+
+    /// `self` formatted in binary without leading zeros.
+    #[inline]
+    pub func format_binary(self: Self) -> Binary {
+        Binary(self.extend_u64())
+    }
+}
+
+impl u16 {
+    /// `self` formatted in lowercase hexadecimal without leading zeros.
+    #[inline]
+    pub func format_hex(self: Self) -> Hex {
+        Hex(self.extend_u64())
+    }
+
+    /// `self` formatted in octal without leading zeros.
+    #[inline]
+    pub func format_octal(self: Self) -> Octal {
+        Octal(self.extend_u64())
+    }
+
+    /// `self` formatted in binary without leading zeros.
+    #[inline]
+    pub func format_binary(self: Self) -> Binary {
+        Binary(self.extend_u64())
+    }
+}
+
+impl u8 {
+    /// `self` formatted in lowercase hexadecimal without leading zeros.
+    #[inline]
+    pub func format_hex(self: Self) -> Hex {
+        Hex(self.extend_u64())
+    }
+
+    /// `self` formatted in octal without leading zeros.
+    #[inline]
+    pub func format_octal(self: Self) -> Octal {
+        Octal(self.extend_u64())
+    }
+
+    /// `self` formatted in binary without leading zeros.
+    #[inline]
+    pub func format_binary(self: Self) -> Binary {
+        Binary(self.extend_u64())
+    }
+}
+
+impl i64 {
+    /// `self`'s two's-complement bits formatted in lowercase hexadecimal
+    /// without leading zeros.
+    #[inline]
+    pub func format_hex(self: Self) -> Hex {
+        Hex(transmute::<Into = u64>(self))
+    }
+
+    /// `self`'s two's-complement bits formatted in octal without leading zeros.
+    #[inline]
+    pub func format_octal(self: Self) -> Octal {
+        Octal(transmute::<Into = u64>(self))
+    }
+
+    /// `self`'s two's-complement bits formatted in binary without leading
+    /// zeros.
+    #[inline]
+    pub func format_binary(self: Self) -> Binary {
+        Binary(transmute::<Into = u64>(self))
+    }
+}
+
+impl i32 {
+    /// `self`'s two's-complement bits formatted in lowercase hexadecimal
+    /// without leading zeros.
+    #[inline]
+    pub func format_hex(self: Self) -> Hex {
+        Hex(transmute::<Into = u32>(self).extend_u64())
+    }
+
+    /// `self`'s two's-complement bits formatted in octal without leading zeros.
+    #[inline]
+    pub func format_octal(self: Self) -> Octal {
+        Octal(transmute::<Into = u32>(self).extend_u64())
+    }
+
+    /// `self`'s two's-complement bits formatted in binary without leading
+    /// zeros.
+    #[inline]
+    pub func format_binary(self: Self) -> Binary {
+        Binary(transmute::<Into = u32>(self).extend_u64())
+    }
+}
+
+impl i16 {
+    /// `self`'s two's-complement bits formatted in lowercase hexadecimal
+    /// without leading zeros.
+    #[inline]
+    pub func format_hex(self: Self) -> Hex {
+        Hex(transmute::<Into = u32>(self.extend_i32()).wrap_u16().extend_u64())
+    }
+
+    /// `self`'s two's-complement bits formatted in octal without leading zeros.
+    #[inline]
+    pub func format_octal(self: Self) -> Octal {
+        Octal(
+            transmute::<Into = u32>(self.extend_i32()).wrap_u16().extend_u64(),
+        )
+    }
+
+    /// `self`'s two's-complement bits formatted in binary without leading
+    /// zeros.
+    #[inline]
+    pub func format_binary(self: Self) -> Binary {
+        Binary(
+            transmute::<Into = u32>(self.extend_i32()).wrap_u16().extend_u64(),
+        )
+    }
+}
+
+impl i8 {
+    /// `self`'s two's-complement bits formatted in lowercase hexadecimal
+    /// without leading zeros.
+    #[inline]
+    pub func format_hex(self: Self) -> Hex {
+        Hex(transmute::<Into = u32>(self.extend_i32()).wrap_u8().extend_u64())
+    }
+
+    /// `self`'s two's-complement bits formatted in octal without leading zeros.
+    #[inline]
+    pub func format_octal(self: Self) -> Octal {
+        Octal(transmute::<Into = u32>(self.extend_i32()).wrap_u8().extend_u64())
+    }
+
+    /// `self`'s two's-complement bits formatted in binary without leading
+    /// zeros.
+    #[inline]
+    pub func format_binary(self: Self) -> Binary {
+        Binary(
+            transmute::<Into = u32>(self.extend_i32()).wrap_u8().extend_u64(),
+        )
+    }
+}

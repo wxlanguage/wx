@@ -25,7 +25,7 @@ impl TestCase {
 				vfs::FileOrigin::Local,
 			)
 			.unwrap();
-		let parsed = ast::Parser::parse(file_id, &files, &mut interner);
+		let parsed = ast::Parser::parse(source, &mut interner);
 
 		TestCase {
 			interner,
@@ -33,7 +33,11 @@ impl TestCase {
 			file_id,
 			ast: parsed.ast,
 			comments: parsed.comments,
-			diagnostics: parsed.diagnostics,
+			diagnostics: parsed
+				.diagnostics
+				.into_iter()
+				.map(|diagnostic| diagnostic.diagnostic(file_id, source))
+				.collect(),
 		}
 	}
 }
@@ -68,6 +72,32 @@ fn optional_node_ids_keep_the_compact_index_representation() {
 fn empty_files_have_no_document_content() {
 	assert_eq!(checked_format("", 80, 4), "");
 	assert_eq!(checked_format(" \n\t", 80, 4), "");
+}
+
+#[test]
+fn expression_buffers_preserve_short_and_spilled_lists() {
+	for count in [1, 2, 3, 4, 5, 8, 9, 16] {
+		let names: Vec<_> = (0..count).map(|i| format!("v{i}")).collect();
+		let arguments = names.join(", ");
+		let path = names.join("::");
+		let chain = format!("root{}", ".step()".repeat(count));
+		let binary = names.join(" + ");
+		for expression in [
+			format!("call({arguments})"),
+			format!("make::<{arguments}>()"),
+			path,
+			chain,
+			binary,
+		] {
+			let source = format!("func f() {{ {expression} }}");
+			assert_eq!(
+				checked_format(&source, 4096, 4),
+				format!("func f() {{\n    {expression}\n}}\n"),
+			);
+			// Also exercise broken layouts on both sides of inline capacity.
+			checked_format(&source, 24, 4);
+		}
+	}
 }
 
 #[test]
@@ -107,12 +137,42 @@ fn test_format_simple_function() {
 }
 
 #[test]
+fn test_format_declared_type_bounds() {
+	let source = indoc! {"
+        type A: Ord = u32;
+
+        type B<T: Ord>: Ord + Eq = T;
+
+        pub package type P: Memory::{ Size == u32 };
+
+        impl S: Tr {
+            type Item: Ord = u32;
+        }
+    "};
+	let case = TestCase::new(source);
+	assert!(case.diagnostics.is_empty());
+	let output = format(
+		&case.ast,
+		&case.comments,
+		&case.interner,
+		&case.files.get(case.file_id).unwrap().source,
+		RendererConfig {
+			max_line_width: 80,
+			indent_width: 4,
+			line_ending: LineEnding::Lf,
+		},
+	);
+	assert_eq!(output, source);
+}
+
+#[test]
 fn test_format_crate_contract_items() {
 	let source = indoc! {"
         pub package type Word;
         package const LIMIT: Word;
-        pub package func choose<T>(value: T) -> T;
-        package \"math\" as math;
+        #[intrinsic]
+        pub func choose<T>(value: T) -> T;
+        use package(\"math\") as math;
     "};
 	let case = TestCase::new(source);
 	assert!(case.diagnostics.is_empty());
@@ -169,7 +229,11 @@ fn test_format_uses_and_reexports_in_import_blocks() {
 			pub use super::types::*;
 
 			memory io: Width;
-			func send(bytes: io::&[Message]);
+			func send(bytes: io::*[Message]);
+		}
+
+		pub import "env" as env {
+			func ping(x: i32) -> i32;
 		}
 	"#};
 	let expected = source.replace('\t', "    ");
@@ -425,6 +489,92 @@ fn test_format_trait_items() {
 }
 
 #[test]
+fn a_pub_checking_rejects_is_kept() {
+	// Whether a `pub` is allowed is checking's question; the formatter keeps
+	// every one that was written.
+	let source = indoc! {r#"
+        trait Widget {
+            pub func render(self: Self);
+        }
+        pub impl Button: Widget {}
+        pub impl Button: Eq;
+        import "host" as host {
+            pub func send();
+        }
+        pub export run as "go";
+    "#};
+	assert_eq!(
+		checked_format(source, 80, 4),
+		indoc! {r#"
+            trait Widget {
+                pub func render(self: Self);
+            }
+
+            pub impl Button: Widget;
+            pub impl Button: Eq;
+
+            import "host" as host {
+                pub func send();
+            }
+
+            pub export run as "go";
+        "#}
+	);
+}
+
+#[test]
+fn an_impl_with_no_members_is_written_without_a_block() {
+	// `impl T: Eq;` and `impl T: Eq {}` mean the same, and the first is
+	// how an impl with no members is written. Without a block, the impl ends
+	// in `;` and keeps the author's grouping, as a `struct` does.
+	let source = indoc! {"
+        struct Errno(code: u16);
+        impl Errno: Eq
+        struct Pair<T>(a: T, b: T);
+        impl<T: Eq>  Pair<T>: Eq;
+        impl Char: Eq {}
+        impl Bool: Eq {
+        }
+    "};
+	assert_eq!(
+		checked_format(source, 80, 4),
+		indoc! {"
+            struct Errno(code: u16);
+            impl Errno: Eq;
+            struct Pair<T>(a: T, b: T);
+            impl<T: Eq> Pair<T>: Eq;
+            impl Char: Eq;
+            impl Bool: Eq;
+        "}
+	);
+}
+
+#[test]
+fn an_empty_impl_holding_a_comment_keeps_its_block() {
+	// Only a block can hold the comment, so it stays, and the impl stands
+	// apart as one ending in `}` does.
+	let source = indoc! {"
+        struct Errno(code: u16);
+        impl Errno {
+            // Constants come with the errno table.
+        }
+        impl Errno: Eq {} // structural
+    "};
+	assert_eq!(
+		checked_format(source, 80, 4),
+		indoc! {"
+            struct Errno(code: u16);
+
+            impl Errno {
+                // Constants come with the errno table.
+            }
+
+            impl Errno: Eq; // structural
+        "}
+	);
+}
+
+#[test]
 fn a_declaration_ending_in_a_brace_stands_apart_and_others_keep_their_grouping()
 {
 	// An impl's constants keep the author's grouping (at most one blank line);
@@ -501,25 +651,23 @@ fn test_format_where_clause_assoc_type_bound() {
 
 	// `Assoc: Bound` alongside the existing `Assoc = Type` equality form.
 	assert_eq!(
-		fmt(
-			"func grow<Mem: Memory where { Size: Unsigned }>(mem: Mem) -> Mem {}"
-		),
-		"func grow<Mem: Memory where { Size: Unsigned }>(mem: Mem) -> Mem {}\n",
+		fmt("func grow<Mem: Memory::{ Size: Unsigned }>(mem: Mem) -> Mem {}"),
+		"func grow<Mem: Memory::{ Size: Unsigned }>(mem: Mem) -> Mem {}\n",
 	);
 
 	assert_eq!(
 		fmt(
-			"func f<Mem: Memory where { Size = u32, Size: Unsigned }>(mem: Mem) -> Mem {}"
+			"func f<Mem: Memory::{ Size == u32, Size: Unsigned }>(mem: Mem) -> Mem {}"
 		),
-		"func f<Mem: Memory where { Size = u32, Size: Unsigned }>(mem: Mem) -> Mem {}\n",
+		"func f<Mem: Memory::{ Size == u32, Size: Unsigned }>(mem: Mem) -> Mem {}\n",
 	);
 
-	// A constant's entries keep their `const`; `Self` is printed as written.
+	// A constant's entries keep their `const`, in parameters and in `where`.
 	assert_eq!(
 		fmt(
-			"func f<Self: A where { const N: u8 }, B: A where { const N = 4 }>() {}"
+			"func f<B: A::{ const N == 4 }>() where (Self: A::{ const N: u8 }) {}"
 		),
-		"func f<Self: A where { const N: u8 }, B: A where { const N = 4 }>() {}\n",
+		"func f<B: A::{ const N == 4 }>() where (Self: A::{ const N: u8 }) {}\n",
 	);
 }
 
@@ -671,9 +819,9 @@ fn an_enum_repr_is_formatted_as_a_struct_field() {
 }
 
 #[test]
-fn a_constant_parameter_and_arguments_keep_only_the_meaningful_const() {
+fn a_constant_parameter_and_arguments_format_without_const_on_arguments() {
 	let case = TestCase::new(
-		"func f<T: Add, const N: u32>(b: Buffer<u8, const N>) { g::<const 5, const SIZE, const _>(); }\n",
+		"func f<T: Add, const N: u32>(b: Buffer<u8, N>) { g::<N = 5, S = SIZE, T = _>(); }\n",
 	);
 	let output = format(
 		&case.ast,
@@ -689,18 +837,18 @@ fn a_constant_parameter_and_arguments_keep_only_the_meaningful_const() {
 	assert_eq!(
 		output,
 		indoc! {"
-            func f<T: Add, const N: u32>(b: Buffer<u8, const N>) {
-                g::<5, const SIZE, _>();
+            func f<T: Add, const N: u32>(b: Buffer<u8, N>) {
+                g::<N = 5, S = SIZE, T = _>();
             }
         "}
 	);
 }
 
 #[test]
-fn an_array_length_is_formatted_without_a_marker() {
+fn an_array_length_is_formatted_as_written() {
 	let case = TestCase::new(
-		"func f(a: heap::&[u8; const N]) { local b = [0; const T::SIZE]; \
-		 local c: heap::&[u8; const _] = [0; _]; }\n",
+		"func f(a: heap::*[u8; N]) { local b = [0; T::SIZE]; \
+		 local c: heap::*[u8; _] = [0; _]; }\n",
 	);
 	let output = format(
 		&case.ast,
@@ -716,9 +864,9 @@ fn an_array_length_is_formatted_without_a_marker() {
 	assert_eq!(
 		output,
 		indoc! {"
-            func f(a: heap::&[u8; N]) {
+            func f(a: heap::*[u8; N]) {
                 local b = [0; T::SIZE];
-                local c: heap::&[u8; _] = [0; _];
+                local c: heap::*[u8; _] = [0; _];
             }
         "}
 	);
@@ -727,8 +875,8 @@ fn an_array_length_is_formatted_without_a_marker() {
 #[test]
 fn a_bracketed_constant_path_is_formatted_as_written() {
 	let source = indoc! {"
-        func f(a: heap::&[u8; <T as Array>::SIZE], b: Buffer<const <A>::SIZE>) {
-            local c = [0; <heap::&[u8; 4]>::SIZE];
+        func f(a: heap::*[u8; <T as Array>::SIZE], b: Buffer<<A>::SIZE>) {
+            local c = [0; <heap::*[u8; 4]>::SIZE];
         }
     "};
 	let case = TestCase::new(source);
@@ -749,11 +897,11 @@ fn a_bracketed_constant_path_is_formatted_as_written() {
 #[test]
 fn a_literal_kind_is_formatted_as_a_path() {
 	let source = indoc! {"
-        const X: const_int = 4;
+        const X: int = 4;
 
-        const F: const_float = -1.25;
+        const F: float = -1.25;
 
-        const U: const_char = 'u';
+        const U: char = 'u';
     "};
 	let case = TestCase::new(source);
 	let output = format(
@@ -1003,8 +1151,8 @@ fn test_format_generic_function() {
 fn test_format_struct_init() {
 	let case = TestCase::new(indoc! {"
         func main() {
-            local a = Point{ x: 1, y: 2 };
-            local b = Point{ x: 1, y: 2, z: 3, w: 4, extra_long_field: 99 }
+            local a = Point{ x = 1, y = 2 };
+            local b = Point{ x = 1, y = 2, z = 3, w = 4, extra_long_field = 99 }
         }
     "});
 	let output = format(
@@ -1022,13 +1170,13 @@ fn test_format_struct_init() {
 		output,
 		indoc! {"
             func main() {
-                local a = Point{ x: 1, y: 2 };
+                local a = Point{ x = 1, y = 2 };
                 local b = Point{
-                    x: 1,
-                    y: 2,
-                    z: 3,
-                    w: 4,
-                    extra_long_field: 99,
+                    x = 1,
+                    y = 2,
+                    z = 3,
+                    w = 4,
+                    extra_long_field = 99,
                 };
             }
         "}
@@ -1039,7 +1187,7 @@ fn test_format_struct_init() {
 fn test_format_struct_init_block_value() {
 	let case = TestCase::new(indoc! {"
         func main() -> i32 {
-            local p = Point{ x: block :g { break :g 5 }, y: 10 }
+            local p = Point{ x = block :g { break :g 5 }, y = 10 }
         }
     "});
 	let output = format(
@@ -1058,8 +1206,8 @@ fn test_format_struct_init_block_value() {
 		indoc! {"
             func main() -> i32 {
                 local p = Point{
-                    x: block :g { break :g 5 },
-                    y: 10,
+                    x = block :g { break :g 5 },
+                    y = 10,
                 };
             }
         "}
@@ -1075,7 +1223,11 @@ fn test_format_local_patterns() {
             local _ = 3;
             local (a,b) = pair;
             local (mut c,_) = pair;
-            local Point{x,y:renamed} = p;
+            local &  r = &x;
+            local &mut  w = &mut y;
+            local (&a,&mut b) = pair;
+            local Point{mut x,y as renamed} = p;
+            local Point{mut x as a,y=0} = p;
             local geom::Point{x,..} = p;
             local Point{..} = p;
             local (a,b): (i32,i32) = pair;
@@ -1101,7 +1253,11 @@ fn test_format_local_patterns() {
                 local _ = 3;
                 local (a, b) = pair;
                 local (mut c, _) = pair;
-                local Point{ x, y: renamed } = p;
+                local &r = &x;
+                local &mut w = &mut y;
+                local (&a, &mut b) = pair;
+                local Point{ mut x, y as renamed } = p;
+                local Point{ mut x as a, y = 0 } = p;
                 local geom::Point{ x, .. } = p;
                 local Point{ .. } = p;
                 local (a, b): (i32, i32) = pair;
@@ -1157,7 +1313,7 @@ fn test_format_pattern_constants() {
 #[test]
 fn test_format_impl_trait_items() {
 	let case = TestCase::new(indoc! {"
-        impl Iterator for Range {
+        impl Range: Iterator {
             type Item = i32;
 
             func next(self: Self) -> Self::Item {
@@ -1179,7 +1335,7 @@ fn test_format_impl_trait_items() {
 	assert_eq!(
 		output,
 		indoc! {"
-            impl Iterator for Range {
+            impl Range: Iterator {
                 type Item = i32;
 
                 func next(self: Self) -> Self::Item {
@@ -1187,6 +1343,42 @@ fn test_format_impl_trait_items() {
                 }
             }
         "}
+	);
+}
+
+#[test]
+fn jumps_end_in_a_semicolon_once_their_block_breaks() {
+	let source = indoc! {"
+        func f(n: u32) -> Bool {
+            loop (at = n) {
+                if (at == 0) { break True }
+                if (at == 1) {
+                    g();
+                    break False
+                }
+                continue at - 1
+            }
+        }
+    "};
+	assert_eq!(
+		checked_format(source, 80, 4),
+		indoc! {"
+            func f(n: u32) -> Bool {
+                loop (at = n) {
+                    if (at == 0) { break True };
+                    if (at == 1) {
+                        g();
+                        break False;
+                    }
+                    continue at - 1;
+                }
+            }
+        "}
+	);
+	// A value block that fits keeps its jump unterminated.
+	assert_formatted_body(
+		"local x = if (c) { return 1 } else { 2 };",
+		"local x = if (c) { return 1 } else { 2 };",
 	);
 }
 
@@ -1321,13 +1513,13 @@ fn short_method_chains_stay_inline_and_long_chains_break_before_each_method() {
 	);
 	assert_eq!(
 		checked_format(
-			"func f() { local value = source.decode::<Packet>().validate().finish(); }",
+			"func f() { local value = source.decode::<M = Packet>().validate().finish(); }",
 			48,
 			4,
 		),
 		indoc! {"
 			func f() {
-			    local value = source.decode::<Packet>()
+			    local value = source.decode::<M = Packet>()
 			        .validate()
 			        .finish();
 			}
@@ -1415,7 +1607,7 @@ fn allocator_assignments_keep_their_call_and_receiver_chain_attached() {
 		checked_format(
 			indoc! {"
 				func alloc<T: StackValue>() -> heap::*T {
-				    local ptr = RawPtr::<heap, T>::from_addr(bump.get()).align_up(align_of::<T, heap>());
+				    local ptr = RawPtr::<Mem = heap, T>::from_addr(bump.get()).align_up(align_of::<T, heap>());
 				    if (new_end > cur_end) {
 				        _ = heap.grow((new_end - cur_end + heap::PAGE_SIZE - 1) / heap::PAGE_SIZE);
 				    }
@@ -1427,7 +1619,7 @@ fn allocator_assignments_keep_their_call_and_receiver_chain_attached() {
 		),
 		indoc! {"
 			func alloc<T: StackValue>() -> heap::*T {
-			    local ptr = RawPtr::<heap, T>::from_addr(bump.get())
+			    local ptr = RawPtr::<Mem = heap, T>::from_addr(bump.get())
 			        .align_up(align_of::<T, heap>());
 			    if (new_end > cur_end) {
 			        _ = heap.grow(
@@ -1495,10 +1687,10 @@ fn assignment_values_move_below_equals_only_when_they_fit_there_whole() {
 		checked_format(
 			indoc! {"
 				func f() {
-				    local (address, _) = transmute::<P, (P::Memory::Size, P::Metadata)>(pointer);
+				    local (address, _) = transmute::<Into = (P::Size, P::Metadata)>(pointer);
 				    local result = transform(first_long_argument, second_long_argument, third);
 				    total = first_value + second_value + third_value + fourth_value;
-				    local ptr = RawPtr::<heap, T>::from_addr(bump.get()).align_up(align_of::<T, heap>());
+				    local ptr = RawPtr::<Mem = heap>::from_addr(bump.get()).align_up(align_of::<T>());
 				}
 			"},
 			64,
@@ -1507,7 +1699,7 @@ fn assignment_values_move_below_equals_only_when_they_fit_there_whole() {
 		indoc! {"
 			func f() {
 			    local (address, _) =
-			        transmute::<P, (P::Memory::Size, P::Metadata)>(pointer);
+			        transmute::<Into = (P::Size, P::Metadata)>(pointer);
 			    local result = transform(
 			        first_long_argument,
 			        second_long_argument,
@@ -1515,8 +1707,8 @@ fn assignment_values_move_below_equals_only_when_they_fit_there_whole() {
 			    );
 			    total =
 			        first_value + second_value + third_value + fourth_value;
-			    local ptr = RawPtr::<heap, T>::from_addr(bump.get())
-			        .align_up(align_of::<T, heap>());
+			    local ptr = RawPtr::<Mem = heap>::from_addr(bump.get())
+			        .align_up(align_of::<T>());
 			}
 		"},
 	);
@@ -1690,14 +1882,14 @@ fn test_format_local_definition_wraps() {
 	// Block-like value (call by name): = stays on the same line, the braces break inside.
 	assert_eq!(
 		fmt(
-			"func f() { local p = Point{ x: very_long_name_one, y: very_long_name_two, z: very_long_name_three }; }"
+			"func f() { local p = Point{ x = very_long_name_one, y = very_long_name_two, z = very_long_name_three }; }"
 		),
 		indoc! {"
             func f() {
                 local p = Point{
-                    x: very_long_name_one,
-                    y: very_long_name_two,
-                    z: very_long_name_three,
+                    x = very_long_name_one,
+                    y = very_long_name_two,
+                    z = very_long_name_three,
                 };
             }
         "},
@@ -1714,13 +1906,13 @@ fn test_format_local_definition_wraps() {
 	// it's in is actually rendered Flat or Break.
 	assert_eq!(
 		fmt(
-			"func f() { local p = alloc(Outer{ tag: 10001, inner: Inner{ id: 20002, timeout: 30003 } }); }"
+			"func f() { local p = alloc(Outer{ tag = 10001, inner = Inner{ id = 20002, timeout = 30003 } }); }"
 		),
 		indoc! {"
             func f() {
                 local p = alloc(Outer{
-                    tag: 10001,
-                    inner: Inner{ id: 20002, timeout: 30003 },
+                    tag = 10001,
+                    inner = Inner{ id = 20002, timeout = 30003 },
                 });
             }
         "},
@@ -1747,12 +1939,12 @@ fn test_format_inline_blocks() {
 	// Single-statement if guard: fits → inline.
 	assert_eq!(
 		fmt(
-			"memory heap: Memory32; func check(data: heap::&[u8]) -> bool { if (data.len() < 4) { return false }; true }"
+			"memory heap: Memory32; func check(data: heap::*[u8]) -> bool { if (data.len() < 4) { return false }; true }"
 		),
 		indoc! {"
             memory heap: Memory32;
 
-            func check(data: heap::&[u8]) -> bool {
+            func check(data: heap::*[u8]) -> bool {
                 if (data.len() < 4) { return false };
                 true
             }
@@ -1781,7 +1973,7 @@ fn test_format_inline_blocks() {
 		indoc! {"
             func f() -> i32 {
                 if (some_very_long_condition_variable) {
-                    return some_very_long_return_value_here
+                    return some_very_long_return_value_here;
                 }
                 0
             }
@@ -1822,8 +2014,8 @@ fn test_format_keeps_pub_on_memory_and_global() {
 		"pub memory heap: Memory32;\n"
 	);
 	assert_eq!(
-		fmt("#[memory_limits{ min_pages: 4 }] pub memory heap: Memory32;"),
-		"#[memory_limits{ min_pages: 4 }]\npub memory heap: Memory32;\n",
+		fmt("#[memory_limits{ min_pages = 4 }] pub memory heap: Memory32;"),
+		"#[memory_limits{ min_pages = 4 }]\npub memory heap: Memory32;\n",
 	);
 	assert_eq!(
 		fmt("pub global mut g: u32 = 0;"),
@@ -1853,22 +2045,22 @@ fn test_format_memory_config() {
 
 	// min_pages only
 	assert_eq!(
-		fmt("#[memory_limits{ min_pages: 4 }] memory heap: Memory32;"),
-		"#[memory_limits{ min_pages: 4 }]\nmemory heap: Memory32;\n",
+		fmt("#[memory_limits{ min_pages = 4 }] memory heap: Memory32;"),
+		"#[memory_limits{ min_pages = 4 }]\nmemory heap: Memory32;\n",
 	);
 
 	// max_pages only
 	assert_eq!(
-		fmt("#[memory_limits{ max_pages: 10 }] memory heap: Memory32;"),
-		"#[memory_limits{ max_pages: 10 }]\nmemory heap: Memory32;\n",
+		fmt("#[memory_limits{ max_pages = 10 }] memory heap: Memory32;"),
+		"#[memory_limits{ max_pages = 10 }]\nmemory heap: Memory32;\n",
 	);
 
 	// both fields
 	assert_eq!(
 		fmt(
-			"#[memory_limits{ min_pages: 1, max_pages: 10 }] memory heap: Memory32;"
+			"#[memory_limits{ min_pages = 1, max_pages = 10 }] memory heap: Memory32;"
 		),
-		"#[memory_limits{ min_pages: 1, max_pages: 10 }]\nmemory heap: Memory32;\n",
+		"#[memory_limits{ min_pages = 1, max_pages = 10 }]\nmemory heap: Memory32;\n",
 	);
 }
 
@@ -1902,12 +2094,12 @@ fn test_format_binary_chain_breaks_at_line_limit() {
 	// Long chain: exceeds 80 columns, each operand on its own line.
 	assert_eq!(
 		fmt(
-			"memory heap: Memory32; func read(data: heap::&[u8], off: u32) -> i32 { (data[off]: i32) | ((data[off + 1]: i32) << 8) | ((data[off + 2]: i32) << 16) | ((data[off + 3]: i32) << 24) }"
+			"memory heap: Memory32; func read(data: heap::*[u8], off: u32) -> i32 { (data[off]: i32) | ((data[off + 1]: i32) << 8) | ((data[off + 2]: i32) << 16) | ((data[off + 3]: i32) << 24) }"
 		),
 		indoc! {"
             memory heap: Memory32;
 
-            func read(data: heap::&[u8], off: u32) -> i32 {
+            func read(data: heap::*[u8], off: u32) -> i32 {
                 (data[off]: i32)
                     | ((data[off + 1]: i32) << 8)
                     | ((data[off + 2]: i32) << 16)
@@ -2198,7 +2390,7 @@ fn test_format_comments_preserved() {
 		fmt(indoc! {"
             trait T {}
             struct Foo();
-            impl T for Foo {
+            impl Foo: T {
                 // methods tbd
             }
         "}),
@@ -2207,7 +2399,7 @@ fn test_format_comments_preserved() {
 
             struct Foo();
 
-            impl T for Foo {
+            impl Foo: T {
                 // methods tbd
             }
         "},
@@ -2260,9 +2452,9 @@ fn test_format_comments_preserved() {
 #[test]
 fn test_format_long_type_params_wrap() {
 	let case = TestCase::new(indoc! {"
-        pub func memory_copy<Size: PointerSize, SrcMem: Memory where {
-            Size = Size
-        }, DstMem: Memory where { Size = Size }>(dst: DstMem::*u8, src: SrcMem::&u8, len: Size) {}
+        pub func memory_copy<Size: PointerSize, SrcMem: Memory::{
+            Size == Size
+        }, DstMem: Memory::{ Size == Size }>(dst: DstMem::*u8, src: SrcMem::*u8, len: Size) {}
     "});
 	let output = format(
 		&case.ast,
@@ -2280,9 +2472,9 @@ fn test_format_long_type_params_wrap() {
 		indoc! {"
             pub func memory_copy<
                 Size: PointerSize,
-                SrcMem: Memory where { Size = Size },
-                DstMem: Memory where { Size = Size },
-            >(dst: DstMem::*u8, src: SrcMem::&u8, len: Size) {}
+                SrcMem: Memory::{ Size == Size },
+                DstMem: Memory::{ Size == Size },
+            >(dst: DstMem::*u8, src: SrcMem::*u8, len: Size) {}
         "},
 	);
 }
@@ -2290,7 +2482,7 @@ fn test_format_long_type_params_wrap() {
 #[test]
 fn test_format_address_of() {
 	let case = TestCase::new(indoc! {r#"
-        func f(ptr: &i32) {
+        func f(ptr: *i32) {
             local a = ptr.*.&;
         }
     "#});
@@ -2308,7 +2500,7 @@ fn test_format_address_of() {
 	assert_eq!(
 		output,
 		indoc! {r#"
-            func f(ptr: &i32) {
+            func f(ptr: *i32) {
                 local a = ptr.*.&;
             }
         "#}
@@ -2321,7 +2513,7 @@ fn test_format_impl_trait_multi_segment() {
 	// rendered with `::` separators (exercises build_path_segments for
 	// the ImplTrait trait_name field).
 	let case = TestCase::new(indoc! {"
-        impl module::Drawable for Point {
+        impl Point: module::Drawable {
             func draw(self: Self) {}
         }
     "});
@@ -2339,7 +2531,7 @@ fn test_format_impl_trait_multi_segment() {
 	assert_eq!(
 		output,
 		indoc! {"
-            impl module::Drawable for Point {
+            impl Point: module::Drawable {
                 func draw(self: Self) {}
             }
         "}
@@ -2349,10 +2541,10 @@ fn test_format_impl_trait_multi_segment() {
 #[test]
 fn test_format_impl_trait_generic_type_params() {
 	// Regression test: build_impl_trait_definition previously dropped the
-	// impl's own type_params (e.g. `impl<T> Trait for Type<T>` lost `<T>`),
+	// impl's own generic_params (e.g. `impl<T> Type<T>: Trait` lost `<T>`),
 	// silently changing the code's meaning.
 	let case = TestCase::new(indoc! {"
-        impl<T> Trait for Wrapper<T> {
+        impl<T> Wrapper<T>: Trait {
             func get(self: Self) -> T {
                 self.value
             }
@@ -2372,7 +2564,7 @@ fn test_format_impl_trait_generic_type_params() {
 	assert_eq!(
 		output,
 		indoc! {"
-            impl<T> Trait for Wrapper<T> {
+            impl<T> Wrapper<T>: Trait {
                 func get(self: Self) -> T {
                     self.value
                 }
@@ -2986,7 +3178,7 @@ fn raw_ast_strings_preserve_original_spelling_when_formatted() {
 		)
 	};
 	let source = indoc! {"
-        #[other{ value: \"line\\nslash\\\\n\" }]
+        #[other{ value = \"line\\nslash\\\\n\" }]
         func f() {
             local text = \"line\\nslash\\\\n\";
         }
@@ -3008,6 +3200,75 @@ fn raw_ast_strings_preserve_original_spelling_when_formatted() {
 // the output reparses cleanly, formats to itself, and every block keeps the
 // role of its statements (see `preserve_roles`). The tests below go through
 // `checked_format` so each case gets all three checks.
+
+/// A `where (...)` ends its item's header, written as a list; it breaks
+/// like one, a predicate per line.
+#[test]
+fn where_clauses_end_item_headers() {
+	for (source, expected) in [
+		(
+			"func f<T>(x:T)->T where(T:Eq+Hash,){x}",
+			"func f<T>(x: T) -> T where (T: Eq + Hash) {\n    x\n}\n",
+		),
+		("func g() where (Self: Eq);", "func g() where (Self: Eq);\n"),
+		(
+			"struct Pair<T>(a: T, b: T) where (T: Eq);",
+			"struct Pair<T>(a: T, b: T) where (T: Eq);\n",
+		),
+		(
+			"trait Show: Format where (Self: StackValue) {}",
+			"trait Show: Format where (Self: StackValue) {}\n",
+		),
+		// An empty block is dropped, as for any impl.
+		(
+			"impl<T> Pair<T>: Show where (T: Show) {}",
+			"impl<T> Pair<T>: Show where (T: Show);\n",
+		),
+		(
+			"impl<T> Pair<T> where (T: Eq);",
+			"impl<T> Pair<T> where (T: Eq);\n",
+		),
+		(
+			"type Same<T> = Pair<T> where (T: Eq);",
+			"type Same<T> = Pair<T> where (T: Eq);\n",
+		),
+		(
+			"package type Item where (Item: Eq);",
+			"package type Item where (Item: Eq);\n",
+		),
+		// A constant's clause keeps its `const` and its constant as written.
+		(
+			"func f<T>() where(const <Wrap<T>>::K:u8,const W::<T = T>::K :u8){}",
+			"func f<T>() where (const <Wrap<T>>::K: u8, const W::<T = T>::K: u8) {}\n",
+		),
+		(
+			"import \"env\" as env { func log(x: i32) where (Self: Eq); }",
+			"import \"env\" as env {\n    func log(x: i32) where (Self: Eq);\n}\n",
+		),
+		(
+			"func as_ref<M: Memory>(self: M::*Self) -> M::*Self::Value where (Self: Slice::{ Value: Sized }, M: Eq) {}",
+			"func as_ref<M: Memory>(self: M::*Self) -> M::*Self::Value where (\n    Self: Slice::{ Value: Sized },\n    M: Eq,\n) {}\n",
+		),
+	] {
+		assert_eq!(checked_format(source, 80, 4), expected, "{source}");
+	}
+}
+
+/// A comment inside a clause stays with its predicate, and is not taken
+/// for one of a struct's fields or an impl's or trait's members.
+#[test]
+fn comments_in_a_where_clause_are_kept() {
+	for source in [
+		"func f<T>() where (\n    // ordered\n    T: Ord,\n) {}\n",
+		"struct Pair<T>(a: T, b: T) where (\n    // equal\n    T: Eq,\n);\n",
+		"trait Show where (\n    // stack\n    Self: StackValue,\n) {\n    func show(self: Self);\n}\n",
+		"trait Show where (\n    // stack\n    Self: StackValue,\n) {}\n",
+		"impl<T> Pair<T>: Show where (\n    // shown\n    T: Show,\n) {\n    func show(self: Self) {}\n}\n",
+		"impl<T> Pair<T>: Show where (\n    // shown\n    T: Show,\n) {\n    // inside\n}\n",
+	] {
+		assert_eq!(checked_format(source, 80, 4), source);
+	}
+}
 
 fn checked_format(source: &str, width: u32, indent: u8) -> String {
 	let case = TestCase::new(source);
@@ -3044,8 +3305,8 @@ fn checked_format(source: &str, width: u32, indent: u8) -> String {
 	let reparsed_items = reparsed.ast.list(reparsed.ast.root);
 	for (before, after) in items.iter().zip(reparsed_items) {
 		if let (
-			ast::Item::Function { block: a, .. },
-			ast::Item::Function { block: b, .. },
+			ast::Item::Function { body: Some(a), .. },
+			ast::Item::Function { body: Some(b), .. },
 		) = (*before, *after)
 		{
 			Roles {
@@ -3068,11 +3329,23 @@ struct Roles<'t> {
 }
 
 impl Roles<'_> {
+	/// A jump in tail position gains `;` when its block breaks, so it may
+	/// come back as the block's last statement.
 	fn block(&self, a: ast::BlockId, b: ast::BlockId) {
 		let (a, b) = (self.a.block(a), self.b.block(b));
-		let (sa, sb) = (self.a.list(a.statements), self.b.list(b.statements));
+		let sa = self.a.list(a.statements);
+		let mut sb = self.b.list(b.statements);
+		let mut ta = a.tail;
+		if let (Some(x), None) = (ta, b.tail)
+			&& self.a.expr(x).is_jump()
+			&& let Some((&last, rest)) = sb.split_last()
+			&& let ast::Statement::Expression(y) = self.b.statement(last)
+		{
+			self.expr(x, y);
+			(ta, sb) = (None, rest);
+		}
 		assert_eq!(sa.len(), sb.len(), "statement count changed");
-		assert_eq!(a.tail.is_some(), b.tail.is_some(), "tail changed");
+		assert_eq!(ta.is_some(), b.tail.is_some(), "tail changed");
 		for (&x, &y) in sa.iter().zip(sb) {
 			match (self.a.statement(x), self.b.statement(y)) {
 				(
@@ -3086,7 +3359,7 @@ impl Roles<'_> {
 				_ => panic!("statement kind changed"),
 			}
 		}
-		if let (Some(x), Some(y)) = (a.tail, b.tail) {
+		if let (Some(x), Some(y)) = (ta, b.tail) {
 			self.expr(x, y);
 		}
 	}
@@ -3277,20 +3550,43 @@ impl Roles<'_> {
 				E::NamedList { arguments: a, .. },
 				E::NamedList { arguments: b, .. },
 			) => {
-				let (a, b) = (self.a.list(a), self.b.list(b));
-				assert_eq!(a.len(), b.len());
-				for (a, b) in a.iter().zip(b) {
-					if let (Some(a), Some(b)) = (a.value, b.value) {
-						self.expr(a, b);
-					}
+				let (a_values, b_values) =
+					(self.a.list(a.values), self.b.list(b.values));
+				assert_eq!(a_values.len(), b_values.len());
+				for (at, (&va, &vb)) in
+					a_values.iter().zip(b_values).enumerate()
+				{
+					assert_eq!(
+						self.a.is_shorthand(a, at),
+						self.b.is_shorthand(b, at)
+					);
+					self.expr(va, vb);
 				}
 			}
 			(
 				E::ObjectAccess { object: a, .. },
 				E::ObjectAccess { object: b, .. },
 			) => self.expr(a, b),
-			(E::Deref { pointer: a }, E::Deref { pointer: b })
-			| (E::AddressOf { value: a }, E::AddressOf { value: b }) => self.expr(a, b),
+			(E::Deref { pointer: a }, E::Deref { pointer: b }) => {
+				self.expr(a, b)
+			}
+			(
+				E::AddressOf { value: a, mode: ma },
+				E::AddressOf { value: b, mode: mb },
+			)
+			| (
+				E::Borrow {
+					operand: a,
+					mode: ma,
+				},
+				E::Borrow {
+					operand: b,
+					mode: mb,
+				},
+			) => {
+				assert_eq!(ma, mb);
+				self.expr(a, b);
+			}
 			(
 				E::Index {
 					object: a,
@@ -3371,7 +3667,7 @@ fn function_bodies_always_break() {
 			assert!(output.ends_with("{\n    x\n}\n"), "{output}");
 			assert!(output.starts_with("func f(x: i32) -> i32 {"));
 		}
-		for body in ["foo()", "foo();", "a + b", "return 1", "_ = foo()"] {
+		for body in ["foo()", "foo();", "a + b", "return 1;", "_ = foo()"] {
 			assert_eq!(
 				checked_format(&format!("func f() {{ {body} }}"), 120, 4),
 				format!("func f() {{\n    {body}\n}}\n"),
@@ -3411,7 +3707,7 @@ fn function_bodies_always_break() {
 		for source in [
 			"impl Point { func f(self: Self) -> i32 { 1 } }",
 			"trait T { func f(self: Self) -> i32 { 1 } }",
-			"impl T for Point { func f(self: Self) -> i32 { 1 } }",
+			"impl Point: T { func f(self: Self) -> i32 { 1 } }",
 		] {
 			let output = checked_format(source, 80, 4);
 			assert!(
@@ -3673,7 +3969,7 @@ fn chained_if_keeps_nested_expressions_independent() {
                     b()
                 } else {
                     c()
-                }
+                };
             }
         "},
 	);
@@ -3697,7 +3993,7 @@ fn redundant_else_if_wrappers_become_chains() {
                         b()
                     } else {
                         c()
-                    }
+                    };
                 }
             "},
 		),
@@ -3736,18 +4032,17 @@ fn mandatory_lines_prevent_flat_layout() {
 		);
 		assert!(output.starts_with("func f() {\n"), "{output}");
 		assert!(output.contains("} else {\n"), "{output}");
-		// The top-level rule deliberately allows an unterminated return whose
-		// operand is block-like when the whole thing is physically one line.
+		// A function body breaks, so its tail `return` ends in `;`.
 		assert_eq!(
 			checked_format(
 				"func f() { return if (true) { a() } else { b() } }",
 				120,
 				4
 			),
-			"func f() {\n    return if (true) { a() } else { b() }\n}\n"
+			"func f() {\n    return if (true) { a() } else { b() };\n}\n"
 		);
 		let output = checked_format(
-			"func f() { wrap(Point{ x: block { a(); } }) }",
+			"func f() { wrap(Point{ x = block { a(); } }) }",
 			120,
 			4,
 		);
@@ -3777,16 +4072,16 @@ fn a_call_by_name_that_fits_stays_on_one_line() {
 		checked_format(
 			indoc! {"
                 func f() {
-                    g{b:1,a};
-                    geom::make{ x : 1 , y };
-                    <T as Make>::make{self: x};
+                    g{b=1,a};
+                    geom::make{ x = 1 , y };
+                    <T as Make>::make{self= x};
                     Self::m{ self };
-                    x.m{ y , z:2 };
+                    x.m{ y , z=2 };
                     x.m::<u32>{ a };
                     h{};
                     g{
-                        a: 1,
-                        b: 2,
+                        a = 1,
+                        b = 2,
                     };
                 }
             "},
@@ -3795,14 +4090,14 @@ fn a_call_by_name_that_fits_stays_on_one_line() {
 		),
 		indoc! {"
             func f() {
-                g{ b: 1, a };
-                geom::make{ x: 1, y };
-                <T as Make>::make{ self: x };
+                g{ b = 1, a };
+                geom::make{ x = 1, y };
+                <T as Make>::make{ self = x };
                 Self::m{ self };
-                x.m{ y, z: 2 };
+                x.m{ y, z = 2 };
                 x.m::<u32>{ a };
                 h{};
-                g{ a: 1, b: 2 };
+                g{ a = 1, b = 2 };
             }
         "},
 	);
@@ -3818,11 +4113,11 @@ fn a_call_by_name_that_does_not_fit_breaks_one_argument_per_line() {
 		checked_format(
 			indoc! {"
                 func f() -> u32 {
-                    connect{ host: primary_host, port: 8080, retries: 3 };
-                    local c = connect{ host: primary_host, port: 8080 };
-                    socket.send{ payload: buffer, flags: 0, timeout: 30 };
-                    open{ path: read_path{ dir: a, name: b }, mode: 0 };
-                    return connect{ host: primary_host, port: 8080 };
+                    connect{ host = primary_host, port = 8080, retries = 3 };
+                    local c = connect{ host = primary_host, port = 8080 };
+                    socket.send{ payload = buffer, flags = 0, timeout = 30 };
+                    open{ path = read_path{ dir = a, name = b }, mode = 0 };
+                    return connect{ host = primary_host, port = 8080 };
                 }
             "},
 			50,
@@ -3831,26 +4126,26 @@ fn a_call_by_name_that_does_not_fit_breaks_one_argument_per_line() {
 		indoc! {"
             func f() -> u32 {
                 connect{
-                    host: primary_host,
-                    port: 8080,
-                    retries: 3,
+                    host = primary_host,
+                    port = 8080,
+                    retries = 3,
                 };
                 local c = connect{
-                    host: primary_host,
-                    port: 8080,
+                    host = primary_host,
+                    port = 8080,
                 };
                 socket.send{
-                    payload: buffer,
-                    flags: 0,
-                    timeout: 30,
+                    payload = buffer,
+                    flags = 0,
+                    timeout = 30,
                 };
                 open{
-                    path: read_path{ dir: a, name: b },
-                    mode: 0,
+                    path = read_path{ dir = a, name = b },
+                    mode = 0,
                 };
                 return connect{
-                    host: primary_host,
-                    port: 8080,
+                    host = primary_host,
+                    port = 8080,
                 };
             }
         "},
@@ -3865,8 +4160,8 @@ fn a_call_by_name_hugs_the_call_it_is_the_only_argument_of() {
 		checked_format(
 			indoc! {"
                 func f() {
-                    wrap(make{ alpha: 1000000, beta: 2000000, gamma: 3 });
-                    wrap(x.m{ alpha: 1000000, beta: 2000000, gamma: 3 });
+                    wrap(make{ alpha = 1000000, beta = 2000000, gamma = 3 });
+                    wrap(x.m{ alpha = 1000000, beta = 2000000, gamma = 3 });
                 }
             "},
 			50,
@@ -3875,14 +4170,14 @@ fn a_call_by_name_hugs_the_call_it_is_the_only_argument_of() {
 		indoc! {"
             func f() {
                 wrap(make{
-                    alpha: 1000000,
-                    beta: 2000000,
-                    gamma: 3,
+                    alpha = 1000000,
+                    beta = 2000000,
+                    gamma = 3,
                 });
                 wrap(x.m{
-                    alpha: 1000000,
-                    beta: 2000000,
-                    gamma: 3,
+                    alpha = 1000000,
+                    beta = 2000000,
+                    gamma = 3,
                 });
             }
         "},
@@ -3897,9 +4192,9 @@ fn a_block_value_breaks_a_call_by_name() {
 		checked_format(
 			indoc! {"
                 func f() {
-                    g{ a: block { y(); }, b: 2 };
-                    x.m{ a: if (c) { 1 } else { 2 } };
-                    g{ a: match (v) { _ => { 1 } } };
+                    g{ a = block { y(); }, b = 2 };
+                    x.m{ a = if (c) { 1 } else { 2 } };
+                    g{ a = match (v) { _ => { 1 } } };
                 }
             "},
 			80,
@@ -3908,16 +4203,16 @@ fn a_block_value_breaks_a_call_by_name() {
 		indoc! {"
             func f() {
                 g{
-                    a: block {
+                    a = block {
                         y();
                     },
-                    b: 2,
+                    b = 2,
                 };
                 x.m{
-                    a: if (c) { 1 } else { 2 },
+                    a = if (c) { 1 } else { 2 },
                 };
                 g{
-                    a: match (v) {
+                    a = match (v) {
                         _ => { 1 },
                     },
                 };
@@ -3934,13 +4229,13 @@ fn comments_in_a_call_by_name_are_kept() {
 	let source = indoc! {"
         func f() {
             g{
-                a: 1,
-                // b: 2,
-                c: 3, // three
-                // d: 4,
+                a = 1,
+                // b = 2,
+                c = 3, // three
+                // d = 4,
             };
-            g{ a: 1, // one
-                c: 3 };
+            g{ a = 1, // one
+                c = 3 };
         }
     "};
 	assert_eq!(
@@ -3948,14 +4243,14 @@ fn comments_in_a_call_by_name_are_kept() {
 		indoc! {"
             func f() {
                 g{
-                    a: 1,
-                    // b: 2,
-                    c: 3, // three
-                    // d: 4,
+                    a = 1,
+                    // b = 2,
+                    c = 3, // three
+                    // d = 4,
                 };
                 g{
-                    a: 1, // one
-                    c: 3,
+                    a = 1, // one
+                    c = 3,
                 };
             }
         "},
@@ -3966,13 +4261,13 @@ fn comments_in_a_call_by_name_are_kept() {
 fn attributes_format_direct_named_lists_without_parentheses() {
 	for (source, expected) in [
 		(
-			"#[memory_limits {min_pages:1,max_pages:2,}] memory heap:u32;",
-			"#[memory_limits{ min_pages: 1, max_pages: 2 }]\nmemory heap: u32;\n",
+			"#[memory_limits {min_pages=1,max_pages=2,}] memory heap:u32;",
+			"#[memory_limits{ min_pages = 1, max_pages = 2 }]\nmemory heap: u32;\n",
 		),
 		("#[custom {}] func f(){}", "#[custom{}]\nfunc f() {}\n"),
 		(
-			"#[custom{value:Point {x:(1:u8)}, shorthand,}] func f(){}",
-			"#[custom{ value: Point{ x: (1: u8) }, shorthand }]\nfunc f() {}\n",
+			"#[custom{value=Point {x=(1:u8)}, shorthand,}] func f(){}",
+			"#[custom{ value = Point{ x = (1: u8) }, shorthand }]\nfunc f() {}\n",
 		),
 	] {
 		assert_eq!(checked_format(source, 80, 4), expected);
@@ -3988,8 +4283,8 @@ fn comments_among_attributes_are_kept() {
         // before
         #[memory_limits{
             // first
-            min_pages: 1,
-            // max_pages: 4,
+            min_pages = 1,
+            // max_pages = 4,
         }]
         memory heap: u32;
 
@@ -4033,8 +4328,8 @@ fn test_format_current_syntax_forms() {
 	let source = indoc! {"
         memory heap: Memory32;
 
-        package \"math\" as math;
-        pub package \"math\" as math2;
+        use package(\"math\") as math;
+        pub use package(\"math\") as math2;
 
         export main;
 
@@ -4053,8 +4348,8 @@ fn test_format_current_syntax_forms() {
 
         func main() {
             local Pair(a, ..) = p;
-            local Named{ x, y: (q, _), .. } = n;
-            local v = obj.method::<u32>{ a: 1, b };
+            local Named{ x, y = (q, _), .. } = n;
+            local v = obj.method::<u32>{ a = 1, b };
             local w = <Vec<u32> as Tr>::A::f::<u8>(x);
             local z = <u32>::MAX;
             local f: func(a: i32, i32) -> heap::*u8 = g;
@@ -4074,8 +4369,8 @@ fn test_format_current_syntax_forms() {
 		indoc! {"
             memory heap: Memory32;
 
-            package \"math\" as math;
-            pub package \"math\" as math2;
+            use package(\"math\") as math;
+            pub use package(\"math\") as math2;
 
             export main;
 
@@ -4094,8 +4389,8 @@ fn test_format_current_syntax_forms() {
 
             func main() {
                 local Pair(a, ..) = p;
-                local Named{ x, y: (q, _), .. } = n;
-                local v = obj.method::<u32>{ a: 1, b };
+                local Named{ x, y = (q, _), .. } = n;
+                local v = obj.method::<u32>{ a = 1, b };
                 local w = <Vec<u32> as Tr>::A::f::<u8>(x);
                 local z = <u32>::MAX;
                 local f: func(a: i32, i32) -> heap::*u8 = g;
@@ -4312,9 +4607,9 @@ fn singleton_value_wrappers_are_removed() {
 	for (source, expected) in [
 		("((x))", "x"),
 		("(x,)", "x"),
-		("continue (x + 1)", "continue x + 1"),
-		("return (f(x))", "return f(x)"),
-		("break (x)", "break x"),
+		("continue (x + 1)", "continue x + 1;"),
+		("return (f(x))", "return f(x);"),
+		("break (x)", "break x;"),
 		("local y = (a + b);", "local y = a + b;"),
 		("(())", "()"),
 	] {
@@ -4395,12 +4690,14 @@ fn callee_and_receiver_parentheses_preserve_syntax_and_dispatch() {
 
 #[test]
 fn tuple_values_and_named_arguments_keep_their_delimiters() {
-	for source in ["((a, b), c)", "continue (a, b)"] {
-		assert_formatted_body(source, source);
-	}
+	assert_formatted_body("((a, b), c)", "((a, b), c)");
+	assert_formatted_body("continue (a, b)", "continue (a, b);");
 	// Keep named arguments distinct from positional values, even when the
 	// positional form will later be rejected by checking.
-	for source in ["continue ({ i })", "continue { i }", "f({})", "f{}"] {
+	for source in ["continue ({ i })", "continue { i }"] {
+		assert_formatted_body(source, &format!("{source};"));
+	}
+	for source in ["f({})", "f{}"] {
 		assert_formatted_body(source, source);
 	}
 }
@@ -4508,7 +4805,7 @@ fn grouped_subjects_and_brace_calls_preserve_expression_structure() {
 		    if (ready: Bool) { return Point{ x, y }.x };
 		    loop (i: i32 = 0) {
 		        match (Point{ x, y }) {
-		            Point{ x, y } => continue { i: i + x + y },
+		            Point{ x, y } => continue { i = i + x + y },
 		        }
 		    }
 		}
@@ -4517,7 +4814,7 @@ fn grouped_subjects_and_brace_calls_preserve_expression_structure() {
 	assert!(formatted.contains("if (ready: Bool)"));
 	assert!(formatted.contains("match (Point{ x, y })"));
 	assert!(formatted.contains("Point{ x, y }.x"));
-	assert!(formatted.contains("continue { i: i + x + y }"));
+	assert!(formatted.contains("continue { i = i + x + y }"));
 	assert_eq!(checked_format(&formatted, 80, 4), formatted);
 }
 
@@ -4583,8 +4880,8 @@ fn loop_parameters_too_long_for_a_line_are_printed_one_per_line() {
 #[test]
 fn a_named_list_is_printed_as_a_call_by_names_arguments() {
 	for (source, expected) in [
-		("({i:i+1,total})", "({ i: i + 1, total })"),
-		("continue :l { i }", "continue :l { i }"),
+		("({i=i+1,total})", "({ i = i + 1, total })"),
+		("continue :l { i }", "continue :l { i };"),
 	] {
 		assert_eq!(
 			checked_format(&format!("func f() {{ {source} }}"), 80, 4),
@@ -4595,10 +4892,10 @@ fn a_named_list_is_printed_as_a_call_by_names_arguments() {
 	let source = indoc! {"
         func f() {
             continue {
-                next: next_index + 1,
-                start: at_position + 1,
-                at: at_position + 1,
-            }
+                next = next_index + 1,
+                start = at_position + 1,
+                at = at_position + 1,
+            };
         }
     "};
 	assert_eq!(checked_format(source, 40, 4), source);
@@ -4661,15 +4958,15 @@ fn a_bound_list_breaks_with_each_bound_led_by_its_plus() {
 fn a_where_binding_block_breaks_one_binding_per_line() {
 	assert_eq!(
 		checked_format(
-			"func g<M: Memory where { Size: Add + Sub + PartialEq, Item = u32 }>() {}",
+			"func g<M: Memory::{ Size: Add + Sub + PartialEq, Item == u32 }>() {}",
 			40,
 			4,
 		),
 		indoc! {"
 			func g<
-			    M: Memory where {
+			    M: Memory::{
 			        Size: Add + Sub + PartialEq,
-			        Item = u32,
+			        Item == u32,
 			    },
 			>() {}
 		"},
@@ -4778,7 +5075,7 @@ fn test_format_crlf_line_ending() {
         /// doc
         func f() {
             // c
-            local s: heap::&[u8] = \"a
+            local s: heap::*[u8] = \"a
         b\"; // trailing
         }
     "};
@@ -4862,8 +5159,8 @@ fn comments_in_type_lists_are_kept() {
 		trait Sized {
 		    type Size;
 		}
-		func f<P: Sized where {
-		    Size = u32, // a wasm32 address
+		func f<P: Sized::{
+		    Size == u32, // a wasm32 address
 		}>() {}
 	"};
 	assert_eq!(
@@ -4883,8 +5180,8 @@ fn comments_in_type_lists_are_kept() {
 			}
 
 			func f<
-			    P: Sized where {
-			        Size = u32, // a wasm32 address
+			    P: Sized::{
+			        Size == u32, // a wasm32 address
 			    },
 			>() {}
 		"},
@@ -4895,12 +5192,12 @@ fn comments_in_type_lists_are_kept() {
 fn an_array_list_breaks_one_element_per_line_when_it_does_not_fit() {
 	assert_eq!(
 		checked_format(
-			"const C: heap::&[Command] = [Command(\"start\", \"greet and show this help\", Action::Start), Command(\"help\", \"show this help\", Action::Help)];",
+			"const C: heap::*[Command] = [Command(\"start\", \"greet and show this help\", Action::Start), Command(\"help\", \"show this help\", Action::Help)];",
 			80,
 			4,
 		),
 		indoc! {r#"
-            const C: heap::&[Command] = [
+            const C: heap::*[Command] = [
                 Command("start", "greet and show this help", Action::Start),
                 Command("help", "show this help", Action::Help),
             ];
@@ -4985,13 +5282,13 @@ fn a_broken_chain_keeps_its_first_method_on_a_plain_name_only() {
 fn a_number_table_fills_each_line() {
 	assert_eq!(
 		checked_format(
-			"const T: heap::&[i32] = [1, -2, 3]; const U: heap::&[u32] = [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5];",
+			"const T: heap::*[i32] = [1, -2, 3]; const U: heap::*[u32] = [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5];",
 			48,
 			4,
 		),
 		indoc! {"
-			const T: heap::&[i32] = [1, -2, 3];
-			const U: heap::&[u32] = [
+			const T: heap::*[i32] = [1, -2, 3];
+			const U: heap::*[u32] = [
 			    0x428a2f98, 0x71374491, 0xb5c0fbcf,
 			    0xe9b5dba5, 0x3956c25b, 0x59f111f1,
 			    0x923f82a4, 0xab1c5ed5,
@@ -5003,7 +5300,7 @@ fn a_number_table_fills_each_line() {
 	assert_eq!(
 		checked_format(
 			indoc! {"
-				const T: heap::&[u32] = [
+				const T: heap::*[u32] = [
 				    0, 0, 23, 0, // deny telnet
 				    6, 0, 80, 1, //
 				    // own line
@@ -5016,7 +5313,7 @@ fn a_number_table_fills_each_line() {
 			4,
 		),
 		indoc! {"
-			const T: heap::&[u32] = [
+			const T: heap::*[u32] = [
 			    0, 0, 23, 0, // deny telnet
 			    6, 0, 80, 1, //
 			    // own line
@@ -5119,20 +5416,139 @@ fn a_nested_use_group_packs_until_it_breaks() {
 fn a_filled_line_counts_the_trailing_comma() {
 	let format = |source| checked_format(source, 24, 4);
 	assert_eq!(
-		format("const T: heap::&[u16] = [100, 200, 300, 4000];"),
+		format("const T: heap::*[u16] = [100, 200, 300, 4000];"),
 		indoc! {"
-			const T: heap::&[u16] = [
+			const T: heap::*[u16] = [
 			    100, 200, 300, 4000,
 			];
 		"},
 	);
 	assert_eq!(
-		format("const T: heap::&[u32] = [100, 200, 300, 40000];"),
+		format("const T: heap::*[u32] = [100, 200, 300, 40000];"),
 		indoc! {"
-			const T: heap::&[u32] = [
+			const T: heap::*[u32] = [
 			    100, 200, 300,
 			    40000,
 			];
+		"},
+	);
+}
+
+#[test]
+fn formats_package_instance_with_named_generic_args() {
+	assert_eq!(
+		checked_format(
+			indoc! {"
+				use package(\"dep\") as dep;
+				use package(\"alloc\")::<M = heap, CAP = 64> as alloc;
+				pub use package(\"empty\")::<> as empty;
+			"},
+			80,
+			4,
+		),
+		indoc! {"
+			use package(\"dep\") as dep;
+			use package(\"alloc\")::<M = heap, CAP = 64> as alloc;
+			pub use package(\"empty\")::<> as empty;
+		"},
+	);
+
+	assert_eq!(
+		checked_format(
+			"use package(\"alloc\")::<M = heap, CAP = 64, MAX = LIMIT> as alloc;",
+			80,
+			4,
+		),
+		"use package(\"alloc\")::<M = heap, CAP = 64, MAX = LIMIT> as alloc;\n",
+	);
+
+	assert_eq!(
+		checked_format(
+			"func f<M: Memory::{ Size: UnsignedInt == u32, const ALIGN: u32 == 8 }>() {}",
+			80,
+			4,
+		),
+		"func f<M: Memory::{ Size: UnsignedInt == u32, const ALIGN: u32 == 8 }>() {}\n",
+	);
+
+	assert_eq!(
+		checked_format(
+			indoc! {"
+				use package(\"math\") as math;
+				pub use package(\"math\")::add;
+				use package(\"math\")::{add, sub as minus};
+				use package(\"math\")::*;
+				pub package type T: StackValue = u32;
+				package const CAP: u32 = 64;
+			"},
+			80,
+			4,
+		),
+		indoc! {"
+			use package(\"math\") as math;
+			pub use package(\"math\")::add;
+			use package(\"math\")::{add, sub as minus};
+			use package(\"math\")::*;
+			pub package type T: StackValue = u32;
+			package const CAP: u32 = 64;
+		"},
+	);
+}
+
+#[test]
+fn formats_constant_comparison_clauses() {
+	assert_eq!(
+		checked_format(
+			"func f<V: Vector::{const LANES>=4}, const L: u32>() where (const L>=0, const L<V::LANES, const L==2) {}",
+			120,
+			4,
+		),
+		"func f<V: Vector::{ const LANES >= 4 }, const L: u32>() where (const L >= 0, const L < V::LANES, const L == 2) {}\n",
+	);
+}
+
+#[test]
+fn formats_singleton_const_types() {
+	assert_eq!(
+		checked_format(
+			"func f<const L: int>(lane: const L, fixed: const 1, neg: const -2) -> const L { lane }",
+			120,
+			4,
+		),
+		"func f<const L: int>(lane: const L, fixed: const 1, neg: const -2) -> const L {\n    lane\n}\n",
+	);
+}
+
+#[test]
+fn formats_static_expressions() {
+	assert_eq!(
+		checked_format(
+			"func f() { local a = static::<heap> Point(1, 2); local b = static::<heap> (1 + 2); local c = static::<heap> (x); local d = static::<heap> a == static::<heap> b; }",
+			120,
+			4,
+		),
+		indoc! {"
+			func f() {
+			    local a = static::<heap> Point(1, 2);
+			    local b = static::<heap> (1 + 2);
+			    local c = static::<heap> x;
+			    local d = static::<heap> a == static::<heap> b;
+			}
+		"},
+	);
+	assert_eq!(
+		checked_format(
+			"func f() { local a = static::<heap> [Point{ x = 1, y = 2 }, Point{ x = 3, y = 4 }]; }",
+			45,
+			4,
+		),
+		indoc! {"
+			func f() {
+			    local a = static::<heap> [
+			        Point{ x = 1, y = 2 },
+			        Point{ x = 3, y = 4 },
+			    ];
+			}
 		"},
 	);
 }

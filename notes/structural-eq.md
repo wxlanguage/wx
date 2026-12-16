@@ -1,7 +1,9 @@
 # `Eq` is structural equality, implemented by the compiler
 
-Status: decided 2026-11-14, not implemented. It changes what a constant
-pattern means, so `notes/open-enums.md` builds on it.
+Status: decided 2026-11-14, revised 2026-12-04 (integers keep their empty
+impls; an impl only in the type's module; slice contents deferred);
+implemented (2026-12-05). It changes what a
+constant pattern means, so `notes/open-enums.md` builds on it.
 
 ## Problem
 
@@ -22,6 +24,34 @@ that `eq` (`check_pattern_equality`, `tir/typecheck/patterns.rs`), so:
   pattern means the same, so nothing separates "these are the same value" from
   "these compare equal by some rule", the shallow address check of a pointer
   included.
+
+### State at `24919cc` (2026-12-04)
+
+Part of this is already in place:
+
+- Enums are `Eq` and `PartialEq` by rule (`implements_structurally`,
+  `tir/impls.rs`).
+- A constant pattern requires `Eq` (`check_pattern_equality`). A scalar one
+  lowers by comparing values; a struct or tuple one still called the
+  type's written `eq` (`equality_test`, `tir/lower/patterns.rs`).
+- `==` on a primitive or an enum lowers to a primitive comparison, not through
+  core's written impls.
+- Usefulness treated a struct constant as opaque; it is now its value's
+  constructor pattern (step 5).
+
+And one bug follows from the gap: an enum is `PartialEq` by rule, but nothing
+supplies its `eq`, so generic code fails to lower:
+
+```wx
+func same<T: PartialEq>(a: T, b: T) -> Bool { a == b }
+func f(x: Color, y: Color) -> Bool { same(x, y) }
+// bug[E2085]: lowering a function declaration without an implementation
+```
+
+Every hand-written `PartialEq` + `Eq` pair in the examples compares field by
+field, so each migrates by deleting its `PartialEq`: `Errno`
+(`examples/hello_wasi`, `examples/wasi`), `Duration`, `Sri`, `Status` and
+`LogLevel` (`examples/myrmic`), `Mode` (`examples/myrmic_thermostat`).
 
 ## Decision
 
@@ -48,8 +78,8 @@ never gives that last property: `Fraction(1, 2) == Fraction(2, 4)`, but
 
 | Type | `Eq`? |
 | --- | --- |
-| Integers | By compiler rule |
-| An enum | By compiler rule: it holds one of its variants' values, and its repr is `Eq` (see "Enum reprs") |
+| Integers | Through core's empty impls (`impl Eq for u8 {}`), stated like any other type's |
+| An enum | By compiler rule: it holds one of its variants' values, so it is `Eq` when its repr is (see "Enum reprs") |
 | A tuple | By compiler rule, when every element is `Eq` |
 | A struct | When it has an `Eq` impl (below) |
 | `f32`, `f64` | Never. They keep their written `PartialEq` (IEEE comparison) |
@@ -57,8 +87,13 @@ never gives that last property: `Fraction(1, 2) == Fraction(2, 4)`, but
 | `funcref`, `func(A) -> R`, a function's item type | Never |
 
 `Bool` is an enum, so it is `Eq` by rule. `Char` is a struct, so core writes
-its impl. Core's written `PartialEq` and `Eq` impls for the integers and
-`Bool` go away.
+its impl. Core keeps the integers' empty `Eq` impls and drops their written
+`PartialEq` impls, `Bool`'s and `Char`'s: an `Eq` impl is the statement, and
+the compiler supplies `PartialEq` from it.
+
+One check covers what a value holds (`Solver::first_part_not_eq`): a
+tuple's elements, an enum's repr, and the fields an `Eq` impl must cover
+all go through it.
 
 ### A struct declares `Eq` with an empty impl
 
@@ -89,6 +124,14 @@ impl<T: Eq> Eq for Pair<T> {}
 - **Without an `Eq` impl**, the author may write `impl PartialEq` (the type has
   `==`, but no constant patterns and no `T: Eq`) or nothing (the type has no
   `==`).
+
+### Where an `Eq` impl may be written
+
+Only in the module that declares the type. The compiler compares every
+field, private ones included, so the module that owns the representation is
+the one that may ask for it; that is where the impl is written in practice
+anyway, and it is one rule rather than a per-field visibility question. It
+is checked with the orphan rule (`check_trait_impl_locality`, E2121).
 
 This keeps the coherence rule (one impl per trait per type constructor), and
 the syntax is the one core already uses (`impl Eq for u8 {}`). What changes is
@@ -134,21 +177,16 @@ name.contents_eq(other)                  // equal contents of a slice
   shallow check read as one.
 - **Contents** of one value: load it, then compare (`T: PartialEq`, whatever
   `T`'s `==` means).
-- **Contents** of a slice or an array, which cannot be loaded: a default method
-  of `Slice`, requiring `Value: PartialEq` (so a slice of floats compares as
-  `==` does on each element):
-
-  ```wx
-  func contents_eq<Self: Slice where { Value: PartialEq }, M: Memory>(
-      self: M::&Self, other: M::&Self,
-  ) -> Bool
-  ```
-
-  The name is a placeholder. Both slices are in one memory, since comparing
-  lengths in two memories compares an `M::Size` with an `N::Size`.
+- **Contents** of a slice or an array, which cannot be loaded: deferred
+  (2026-12-04). The wish is to reuse `PartialEq` rather than add a method,
+  but `eq` takes both operands by value, and a slice is not a value. Borrow
+  modes (`notes/borrow-bindings.md`) would allow `func eq(&self: Self,
+  &other: Self)`: a borrow of a memory place is its address, so `PartialEq`
+  could drop its `StackValue` supertrait and hold for `[T]` when `T` does.
+  Settle it with borrow modes; until then contents are compared by a loop.
 - `==` on a pointer is the ordinary E2046 ("the trait bound `heap::&[u8]:
   PartialEq` is not satisfied"), with a help naming `address(..)` for identity
-  and `.*`/`.contents_eq(..)` for contents. Users cannot write `PartialEq` for a
+  and `.*` for the contents of one value. Users cannot write `PartialEq` for a
   pointer: an impl's target is a nominal type.
 - A struct holding a pointer is never `Eq`; its author may write `PartialEq`
   and decide there whether it means identity or contents.
@@ -245,25 +283,40 @@ nearly always be canonical.
 
 ## Implementation
 
-1. **Core**: `Eq`'s doc comment says what it is; drop the written `PartialEq`
-   and `Eq` impls for the integers and `Bool`; keep `f32`/`f64`'s `PartialEq`;
-   `impl Eq for Char {}` stays and now means the structural one.
-2. **Solver**: answer `T: Eq` and `T: PartialEq` structurally
-   (`TraitImplLookup::Builtin`) for integers, enums and tuples of `Eq` types;
-   for a struct, select its `Eq` impl as usual and answer `PartialEq` from it.
-3. **Conformance** (`tir/conformance.rs`): an `Eq` impl with a member; a field
-   not `Eq` under the impl's bounds; a written `PartialEq` for a type with an
-   `Eq` impl. New diagnostics, each pointing at what to change.
-4. **Patterns**: a constant of a type that is not `Eq` is an error; one of an
-   `Eq` type with a value lowers in usefulness as its value's constructor
-   pattern; `Ctor::Opaque` only without a value.
-5. **Lowering**: the compiler's `eq` compares scalar by scalar; a constant
-   pattern compares values; an enum `match` is unchanged.
-6. **Diagnostics**: E2046's help for `==` on a pointer.
-7. **`Slice::contents_eq`** in core.
-8. **`examples/hello_wasi`**: when `notes/open-enums.md`'s Change 2 turns its
-   `Errno` into a struct, it gets `impl Eq for Errno {}` (written `PartialEq`
-   and `Eq` impls in between, if Change 2 lands first).
+Steps 1–4, 6 and 7 are done (2026-12-04), step 5 on 2026-12-05.
+
+1. **Core** (done): `Eq`'s doc comment says what it is; the written
+   `PartialEq` impls of the integers, `Bool` and `Char` are gone, and so is
+   `impl Eq for Bool {}`; the integers' and `Char`'s empty `Eq` impls stay;
+   `f32`/`f64` keep their `PartialEq`.
+2. **Solver** (done, `Solver::structural_equality`): an enum is `Eq` and
+   `PartialEq` when its repr is `Eq`, a tuple when its elements are; any
+   other type is `PartialEq` (`TraitImplLookup::Builtin`) when its `Eq` impl
+   applies, and `Eq` through that impl as usual. Method lookup offers
+   `PartialEq` on those targets (`Semantics::trait_candidates`).
+3. **Supplied `eq` and `ne`** (done): `IntrinsicDefs::supplies` names them,
+   lowering compares scalar by scalar (`lower_supplied_equality`), and
+   constant evaluation does the same (`supplied_equality` in `tir/eval.rs`).
+   This fixes the E2085 bug. A struct or tuple constant pattern compares
+   every scalar against the constant's, not through a written `eq`.
+4. **Conformance** (done, `check_structural_eq`): a member in an `Eq` impl is
+   E2056 with a note that the impl is empty; a field not `Eq` under the
+   impl's bounds is E2046, naming the field, with a help for a parameter; a
+   written `PartialEq` beside an `Eq` impl is E2044. No new codes. An impl
+   outside the type's module is E2121, with the orphan rule.
+5. **Patterns** (done, `constant_pattern` in
+   `tir/typecheck/exhaustiveness.rs`): a constant with a value lowers in
+   usefulness as its value's pattern, walking its type over the value's
+   scalars: an integer or an enum is `Ctor::Value`, a struct or a tuple
+   `Ctor::Single` over its fields. Witnesses name concrete values
+   (`Errno(1)`). `Ctor::Opaque`, with an identity of constant and type
+   arguments, is left for constants with no value here.
+6. **Diagnostics** (done): E2046's help for `==` on a pointer names
+   `address(..)` and `.*`. `==` on a pointer no longer compares addresses.
+7. **Examples** (done): the written `PartialEq` of every type with an `Eq`
+   impl is deleted (17, all field by field: `Errno` in `hello_wasi` and
+   `wasi`, `Sri`, `Duration`, `Mode`, and twelve in `myrmic/host.wx`); every
+   example checks, and the changed ones build.
 
 ## Tests
 
@@ -274,9 +327,12 @@ Write each where the code under test is (`CLAUDE.md`, "Testing patterns").
   struct, but an enum's variants still do.
 - `impl<T: Eq> Eq for Pair<T> {}`: `Pair<u32>` is `Eq`, `Pair<f32>` is a valid
   type without `==`; without the bound, the field error.
-- Errors: a member in an `Eq` impl, a field of a type never `Eq`, a written
-  `PartialEq` beside an `Eq` impl, a constant pattern of a type with only a
-  written `PartialEq`, `==` on a pointer (E2046 and its help).
+- Errors: a member in an `Eq` impl, a field of a type never `Eq`, an impl
+  outside the type's module, a written `PartialEq` beside an `Eq` impl, a
+  constant pattern of a type with only a written `PartialEq`, `==` on a
+  pointer (E2046 and its help).
 - `f32` keeps `==`, has no `Eq`, and its constants are not patterns.
-- Lowering, under wasmtime: `==` on an `Eq` struct, a `match` on struct
-  constants, `contents_eq` on two byte slices.
+- Lowering, under wasmtime: `==` on an `Eq` struct and a tuple, a `match` on
+  struct constants, and `same::<T: PartialEq>` instantiated with an integer,
+  an enum and an `Eq` struct (the E2085 regression).
+- Constant evaluation: `==` on `Eq` structs in a constant.

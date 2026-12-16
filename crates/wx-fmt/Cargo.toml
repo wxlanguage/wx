@@ -14,9 +14,14 @@ workspace = true
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+smallvec = "1.15.1"
 string-interner = { workspace = true }
 wx-compiler = { path = "../wx-compiler" }
 
 [dev-dependencies]
 codespan-reporting = { workspace = true }
 indoc = "2"
+
+[[bench]]
+name = "format"
+harness = false

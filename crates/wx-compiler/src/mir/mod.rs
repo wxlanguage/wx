@@ -7,13 +7,13 @@ use string_interner::symbol::SymbolU32;
 use crate::index::index_newtype;
 
 pub mod body;
-pub mod inline;
 pub mod references;
 mod signatures;
 
 pub use body::{
 	BinaryOp, Body, Case, CaseList, CompareOp, ConvertOp, ExprId, ExprKind,
-	ExprList, LabelId, LoadAccess, Operands, StoreAccess, TargetList, UnaryOp,
+	ExprList, LabelId, LaneRead, LoadAccess, Shape, SimdBinaryOp, SimdUnaryOp,
+	StoreAccess, TargetList, UnaryOp,
 };
 pub use signatures::Signatures;
 
@@ -60,7 +60,7 @@ index_newtype!(
 impl SignatureIndex {
 	/// `[] -> []`, every table's first entry: the type of a loop without
 	/// parameters.
-	pub const EMPTY: Self = Self(0);
+	pub const EMPTY: Self = Self::new(0);
 }
 
 // `Debug` is gated on `debug_assertions` as well as `test`, so that panics in
@@ -77,6 +77,8 @@ pub enum ValueType {
 	I64,
 	F32,
 	F64,
+	/// 128 bits, which each SIMD operation reads in its own `Shape`.
+	V128,
 	Unit,
 	Never,
 	/// Several scalars as one value: the results of a signature with no
@@ -89,7 +91,10 @@ pub enum ValueType {
 impl ValueType {
 	/// One Wasm value.
 	pub fn is_scalar(self) -> bool {
-		matches!(self, Self::I32 | Self::I64 | Self::F32 | Self::F64)
+		matches!(
+			self,
+			Self::I32 | Self::I64 | Self::F32 | Self::F64 | Self::V128
+		)
 	}
 
 	pub fn is_integer(self) -> bool {

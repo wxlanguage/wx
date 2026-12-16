@@ -1,0 +1,117 @@
+// Many writing scopes share a diamond of glob imports and the core prelude.
+// Their non-trait declarations must not be rescanned for each member lookup.
+mod extensions {
+    pub struct Value(pub value: u32);
+    pub trait Read: StackValue {
+        func read(self: Self) -> u32;
+    }
+    pub trait Twice: Read {
+        func twice(self: Self) -> u32 { self.read() + self.read() }
+    }
+    impl Value: Read {
+        func read(self: Self) -> u32 { self.value }
+    }
+    impl Value: Twice {}
+}
+mod left { pub use super::extensions::*; }
+mod right { pub use super::extensions::*; }
+mod facade {
+    pub use super::left::*;
+    pub use super::right::*;
+}
+mod a {
+    use package::facade::*;
+    struct Local(a: u32, b: u32);
+    const ZERO: u32 = 0;
+    func run(x: Value) -> u32 { x.read() + x.twice() + ZERO }
+}
+mod b {
+    use package::facade::*;
+    struct Local(a: u32, b: u32);
+    const ZERO: u32 = 0;
+    func run(x: Value) -> u32 { x.read() + x.twice() + ZERO }
+}
+mod c {
+    use package::facade::*;
+    struct Local(a: u32, b: u32);
+    const ZERO: u32 = 0;
+    func run(x: Value) -> u32 { x.read() + x.twice() + ZERO }
+}
+mod d {
+    use package::facade::*;
+    struct Local(a: u32, b: u32);
+    const ZERO: u32 = 0;
+    func run(x: Value) -> u32 { x.read() + x.twice() + ZERO }
+}
+mod e {
+    use package::facade::*;
+    struct Local(a: u32, b: u32);
+    const ZERO: u32 = 0;
+    func run(x: Value) -> u32 { x.read() + x.twice() + ZERO }
+}
+mod f {
+    use package::facade::*;
+    struct Local(a: u32, b: u32);
+    const ZERO: u32 = 0;
+    func run(x: Value) -> u32 { x.read() + x.twice() + ZERO }
+}
+mod g {
+    use package::facade::*;
+    struct Local(a: u32, b: u32);
+    const ZERO: u32 = 0;
+    func run(x: Value) -> u32 { x.read() + x.twice() + ZERO }
+}
+mod h {
+    use package::facade::*;
+    struct Local(a: u32, b: u32);
+    const ZERO: u32 = 0;
+    func run(x: Value) -> u32 { x.read() + x.twice() + ZERO }
+}
+mod i {
+    use package::facade::*;
+    struct Local(a: u32, b: u32);
+    const ZERO: u32 = 0;
+    func run(x: Value) -> u32 { x.read() + x.twice() + ZERO }
+}
+mod j {
+    use package::facade::*;
+    struct Local(a: u32, b: u32);
+    const ZERO: u32 = 0;
+    func run(x: Value) -> u32 { x.read() + x.twice() + ZERO }
+}
+mod k {
+    use package::facade::*;
+    struct Local(a: u32, b: u32);
+    const ZERO: u32 = 0;
+    func run(x: Value) -> u32 { x.read() + x.twice() + ZERO }
+}
+mod l {
+    use package::facade::*;
+    struct Local(a: u32, b: u32);
+    const ZERO: u32 = 0;
+    func run(x: Value) -> u32 { x.read() + x.twice() + ZERO }
+}
+mod m {
+    use package::facade::*;
+    struct Local(a: u32, b: u32);
+    const ZERO: u32 = 0;
+    func run(x: Value) -> u32 { x.read() + x.twice() + ZERO }
+}
+mod n {
+    use package::facade::*;
+    struct Local(a: u32, b: u32);
+    const ZERO: u32 = 0;
+    func run(x: Value) -> u32 { x.read() + x.twice() + ZERO }
+}
+mod o {
+    use package::facade::*;
+    struct Local(a: u32, b: u32);
+    const ZERO: u32 = 0;
+    func run(x: Value) -> u32 { x.read() + x.twice() + ZERO }
+}
+mod p {
+    use package::facade::*;
+    struct Local(a: u32, b: u32);
+    const ZERO: u32 = 0;
+    func run(x: Value) -> u32 { x.read() + x.twice() + ZERO }
+}

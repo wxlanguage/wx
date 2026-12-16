@@ -342,7 +342,7 @@ pub struct CompilationUnit {
 	/// editor; the checker never reads them.
 	pub comments: Vec<ast::CommentMap>,
 	/// What parsing each file reported, by its [`FileId`].
-	pub parse_diagnostics: Vec<Vec<Diagnostic<FileId>>>,
+	pub parse_diagnostics: Vec<Vec<ast::SyntaxDiagnostic>>,
 	pub packages: Vec<Package>,
 	pub root_package: PackageId,
 	/// The package providing the items the language requires (its
@@ -372,12 +372,25 @@ impl CompilationUnit {
 	}
 
 	/// What parsing `file` reported.
-	pub fn parse_diagnostics(&self, file: FileId) -> &[Diagnostic<FileId>] {
+	pub fn parse_diagnostics(&self, file: FileId) -> &[ast::SyntaxDiagnostic] {
 		&self.parse_diagnostics[file.as_usize()]
 	}
 
+	/// What parsing `file` reported, built for reporting.
+	fn build_parse_diagnostics(
+		&self,
+		file: FileId,
+	) -> impl Iterator<Item = Diagnostic<FileId>> {
+		let source = &self.files.get(file).unwrap().source;
+		self.parse_diagnostics(file)
+			.iter()
+			.map(move |diagnostic| diagnostic.diagnostic(file, source))
+	}
+
 	pub fn collect_parser_diagnostics(&self) -> Vec<Diagnostic<FileId>> {
-		self.parse_diagnostics.iter().flatten().cloned().collect()
+		(0..self.parse_diagnostics.len() as u32)
+			.flat_map(|index| self.build_parse_diagnostics(FileId(index)))
+			.collect()
 	}
 
 	pub fn collect_linker_diagnostics(&self) -> Vec<Diagnostic<FileId>> {
@@ -395,20 +408,20 @@ impl CompilationUnit {
 			|| self
 				.parse_diagnostics
 				.iter()
-				.any(|diagnostics| diagnostics.has_errors())
+				.flatten()
+				.any(ast::SyntaxDiagnostic::is_error)
 	}
 
 	pub fn collect_diagnostics(&self) -> Vec<Diagnostic<FileId>> {
 		self.packages
 			.iter()
 			.flat_map(|package| {
-				package.diagnostics.iter().chain(
+				package.diagnostics.iter().cloned().chain(
 					package.modules.iter().flat_map(|module| {
-						self.parse_diagnostics(module.file_id).iter()
+						self.build_parse_diagnostics(module.file_id)
 					}),
 				)
 			})
-			.cloned()
 			.collect()
 	}
 }
@@ -421,7 +434,7 @@ pub struct CompilationUnitBuilder<'strings> {
 	/// the file is added, so their position is the file's id.
 	pub asts: Vec<ast::AST>,
 	pub comments: Vec<ast::CommentMap>,
-	pub parse_diagnostics: Vec<Vec<Diagnostic<FileId>>>,
+	pub parse_diagnostics: Vec<Vec<ast::SyntaxDiagnostic>>,
 	strings: &'strings mut StringInterner,
 	pub packages: Vec<Package>,
 	/// Set once the core exists, and seeded into every package loaded
@@ -695,23 +708,23 @@ impl<'ctx, 'src, 'strings, Source: FileSource>
 			.expect(
 				"file count should never realistically approach FileId's limit",
 			);
+		let source = &self.ctx.files.get(file_id).unwrap().source;
 		let ast::Parsed {
 			ast,
 			comments,
 			diagnostics,
-		} = ast::Parser::parse(file_id, &self.ctx.files, self.ctx.strings);
+		} = ast::Parser::parse(source, self.ctx.strings);
 		debug_assert_eq!(self.ctx.asts.len(), file_id.as_usize());
 
 		let module_id = ModuleId(self.modules.len() as u32);
 		let child_decls: Box<[ModuleDeclaration]> = ast
-			.list(ast.root)
-			.iter()
-			.filter_map(|item| match *item {
-				ast::Item::ModuleDeclaration { name, pub_at } => {
+			.ids(ast.root)
+			.filter_map(|id| match ast.item(id) {
+				ast::Item::ModuleDeclaration { name } => {
 					Some(ModuleDeclaration {
 						parent: module_id,
 						name,
-						pub_at,
+						pub_at: ast.item_prefix(id).pub_at,
 					})
 				}
 				ast::Item::Module { items, .. } => {

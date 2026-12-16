@@ -1,6 +1,9 @@
 {
-  "entry": "main.wx",
-  "dependencies": {
-    "binary": { "type": "local", "path": "../binary" }
-  }
+    "entry": "main.wx",
+    "dependencies": {
+        "binary": {
+            "type": "local",
+            "path": "../../lib/binary"
+        }
+    }
 }

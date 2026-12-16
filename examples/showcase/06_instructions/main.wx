@@ -1,0 +1,67 @@
+// 06 · Wasm instructions are typed functions in a library, not compiler magic.
+//
+// `core/intrinsics.wx` declares each instruction as a bodiless function marked
+// `#[intrinsic]`, with a doc comment naming its proposal (Wasm 1.0, sign-ext,
+// bulk-memory, SIMD...). Methods like `popcnt` wrap them, operators are traits,
+// and a program's own types implement the same traits. A call inlines to the
+// single instruction.
+#[memory_limits{ min_pages = 1 }]
+memory heap: u32;
+
+// `i32.popcnt`, `i32.clz`, `i32.rotl`: one instruction each.
+func popcount(x: u32) -> u32 {
+    x.popcnt()
+}
+
+func leading_zeros(x: u32) -> u32 {
+    x.clz()
+}
+
+func rotate(x: u32, by: u32) -> u32 {
+    x.rotl(by)
+}
+
+// `+` is a call of the `Add` trait. A user type gets the operator the same way
+// `u32` and `f32` do.
+struct Vec2(x: f32, y: f32);
+
+impl Vec2: Add {
+    func add(self: Self, rhs: Self) -> Self {
+        Vec2(self.x + rhs.x, self.y + rhs.y)
+    }
+}
+
+func sum_x(a: Vec2, b: Vec2) -> f32 {
+    local c = a + b;
+    c.x
+}
+
+// Bulk-memory `memory.fill`, as a function that takes the memory's pointer.
+// The extension it needs is written in the documentation of the declaration.
+func clear(start: heap::*u8, len: u32) {
+    intrinsics::memory_fill(start, 0, len)
+}
+
+// Reading and writing memory is syntax on places: `p.*` and `bytes[i]`.
+func load_store(p: heap::*u32) -> u32 {
+    p.* = p.* + 1;
+    p.*
+}
+
+export {
+    popcount,
+    leading_zeros,
+    rotate,
+    sum_x,
+    clear,
+    load_store,
+    heap as "memory",
+}
+
+// ── TOGGLE: wrong type (uncomment the lines below to see the error) ──
+// // `popcnt` is `i32.popcnt` / `i64.popcnt`: the
+// // library only defines it for integers, so asking a float for it is a type
+// // error instead of a miscompiled instruction.
+// func nonsense(x: f32) -> f32 {
+//     x.popcnt()
+// }

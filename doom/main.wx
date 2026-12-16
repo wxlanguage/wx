@@ -1,7 +1,7 @@
 use core::*;
 
 #[memory_limits{ min_pages: 1 }]
-memory heap: Memory where { Size = u32 };
+memory heap: Memory::{ Size == u32 };
 
 trait Allocator {
     type M: Memory;
@@ -21,7 +21,7 @@ impl<M: Memory> BumpAllocator<M> {
     func new() {}
 }
 
-impl Allocator for BumpAllocator<heap> {
+impl BumpAllocator<heap>: Allocator {
     type M = heap;
 
     func alloc(self: Self::M::*Self, layout: Layout<Self::M>) -> *u8 {
