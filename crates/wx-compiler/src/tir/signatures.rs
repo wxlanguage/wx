@@ -36,6 +36,7 @@ use crate::vfs::{FileId, Files, PackageId};
 
 use super::body::{
 	Body, BodyIdx, BodyOwner, ConstBody, FunctionImplementation, Obligations,
+	ParamIdx,
 };
 use super::clauses::{
 	AssumptionEnvArena, AssumptionEnvIdx, BindingRequirement, Clause,
@@ -213,8 +214,34 @@ pub struct FunctionSignature {
 	/// Per-parameter binding modes (`Owned`, `Shared`, `Exclusive`), aligned
 	/// with `param_types`. Empty when every parameter is `Owned`.
 	param_modes: Box<[BindingMode]>,
-	/// `TypeIndex::UNIT` when the source omits `-> Result`.
+	/// `TypeIndex::UNIT` when the source omits `-> Result`. For a borrowed
+	/// result, `-> &{p} T`, the content type `T`.
 	return_type: TypeIndex,
+	/// `-> &{p} T` or `-> &mut{p} T`: the result borrows the parameter `p`.
+	/// `None` for an owned result, and for a borrowed one that was reported.
+	result_borrow: Option<ResultBorrow>,
+}
+
+/// What a function's result borrows: one of its borrowing parameters, in a
+/// mode no stronger than the parameter's, or static data, shared
+/// (`notes/borrow-bindings.md`, 5.1). The origin stands for the parameter's
+/// whole value, and for a pointer, the memory reached through it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(any(debug_assertions, test), derive(Debug))]
+pub struct ResultBorrow {
+	pub mode: BorrowMode,
+	pub origin: ResultOrigin,
+}
+
+/// The origin a result names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(any(debug_assertions, test), derive(Debug))]
+pub enum ResultOrigin {
+	/// The parameter at this position, `self` included.
+	Parameter(ParamIdx),
+	/// `&{static}`: data in a memory's data segment, which every evaluation
+	/// of a literal or `static::<M>` reaches and nothing ends.
+	Static,
 }
 
 impl FunctionSignature {
@@ -235,6 +262,10 @@ impl FunctionSignature {
 
 	pub fn return_type(&self) -> FrameType {
 		FrameType::new(self.generic_params, self.return_type)
+	}
+
+	pub fn result_borrow(&self) -> Option<ResultBorrow> {
+		self.result_borrow
 	}
 }
 
@@ -1028,6 +1059,7 @@ impl Semantics {
 					param_types: TypeList::EMPTY,
 					param_modes: Box::new([]),
 					return_type: TypeIndex::ERROR,
+					result_borrow: None,
 				})
 				.collect(),
 			constants: decls
@@ -1784,6 +1816,136 @@ fn report_unsupported_where_subject(
 		.with_message("this `where` subject is not supported yet")
 		.with_label(subject.primary_label().with_message("bounded here"))
 		.with_note(why.to_string())
+}
+
+/// `-> &{_} T`: a result cannot borrow a temporary of its callee.
+fn report_unnamed_result_origin(at: SourceSpan) -> Diagnostic<FileId> {
+	Diagnostic::error()
+		.with_code(DiagnosticCode::BorrowEscape.code())
+		.with_message("a result cannot borrow an unnamed origin")
+		.with_label(at.primary_label().with_message("unnamed origin"))
+		.with_note(
+			"a result borrows one of the function's parameters, by name"
+				.to_string(),
+		)
+}
+
+/// `-> &mut{static} T`: every evaluation of static data reaches the same
+/// bytes, so no borrow of it is exclusive.
+fn report_exclusive_static_result(at: SourceSpan) -> Diagnostic<FileId> {
+	Diagnostic::error()
+		.with_code(DiagnosticCode::OwnershipMismatch.code())
+		.with_message("a `&mut` result cannot borrow static data")
+		.with_label(at.primary_label().with_message("static origin"))
+		.with_note(
+			"static data is shared by every use of it: `&{static} T`"
+				.to_string(),
+		)
+}
+
+/// `-> &{static}`: the short form takes a parameter's type, and static
+/// data has none.
+fn report_static_result_without_content(at: SourceSpan) -> Diagnostic<FileId> {
+	Diagnostic::error()
+		.with_code(DiagnosticCode::TypeAnnotationRequired.code())
+		.with_message("a static result needs its type")
+		.with_label(at.primary_label().with_message("no type after the origin"))
+		.with_note("write the type it borrows: `&{static} M::*T`".to_string())
+}
+
+/// `-> &{p.a} T`: path origins come with 5.4.
+fn report_unsupported_origin_path(at: SourceSpan) -> Diagnostic<FileId> {
+	Diagnostic::error()
+		.with_code(DiagnosticCode::Unsupported.code())
+		.with_message("a field in a result's origin is not supported yet")
+		.with_label(at.primary_label().with_message("field written here"))
+		.with_note("borrow the whole parameter: `&{p}`".to_string())
+}
+
+/// `-> &{q} T` where no parameter is named `q`.
+fn report_unknown_result_origin(
+	strings: &StringInterner,
+	at: SourceSpan,
+	name: SymbolU32,
+) -> Diagnostic<FileId> {
+	Diagnostic::error()
+		.with_code(DiagnosticCode::UndeclaredIdentifier.code())
+		.with_message(format!(
+			"no parameter named `{}` for the result to borrow",
+			strings.resolve(name).unwrap_or("?")
+		))
+		.with_label(at.primary_label().with_message("not a parameter"))
+}
+
+/// `-> &{p} T` where `p` is owned: the callee would hand out a borrow of
+/// its own value.
+fn report_owned_result_origin(
+	strings: &StringInterner,
+	at: SourceSpan,
+	param: SourceSpan,
+	name: SymbolU32,
+) -> Diagnostic<FileId> {
+	let name = strings.resolve(name).unwrap_or("?");
+	Diagnostic::error()
+		.with_code(DiagnosticCode::OwnershipMismatch.code())
+		.with_message(format!(
+			"the result borrows `{name}`, which is not borrowed"
+		))
+		.with_label(at.primary_label().with_message("borrowed here"))
+		.with_label(
+			param
+				.secondary_label()
+				.with_message(format!("declare it `&{name}` or `&mut {name}`")),
+		)
+}
+
+/// `-> &mut{p} T` where `p` is `&p`: a result cannot be stronger than its
+/// source.
+fn report_stronger_result_borrow(
+	strings: &StringInterner,
+	at: SourceSpan,
+	param: SourceSpan,
+	name: SymbolU32,
+) -> Diagnostic<FileId> {
+	let name = strings.resolve(name).unwrap_or("?");
+	Diagnostic::error()
+		.with_code(DiagnosticCode::OwnershipMismatch.code())
+		.with_message(format!(
+			"a `&mut` result cannot borrow `{name}`, which is borrowed shared"
+		))
+		.with_label(
+			at.primary_label().with_message("borrowed exclusively here"),
+		)
+		.with_label(
+			param
+				.secondary_label()
+				.with_message(format!("declare it `&mut {name}`")),
+		)
+}
+
+/// `-> &mut{p} T` with a value `T`: its write-back when the loan ends is
+/// not built yet.
+fn report_exclusive_value_result(at: SourceSpan) -> Diagnostic<FileId> {
+	Diagnostic::error()
+		.with_code(DiagnosticCode::Unsupported.code())
+		.with_message("a `&mut` result must be an address for now")
+		.with_label(
+			at.primary_label()
+				.with_message("a value borrowed exclusively"),
+		)
+		.with_note(
+			"return a pointer into memory, `&mut{p} M::*T`, or a `&` result"
+				.to_string(),
+		)
+}
+
+/// A borrow type, `&{place} T`: parsed, not yet checked anywhere
+/// (`notes/borrow-bindings.md`, step 5).
+fn report_unsupported_borrow_type(at: SourceSpan) -> Diagnostic<FileId> {
+	Diagnostic::error()
+		.with_code(DiagnosticCode::Unsupported.code())
+		.with_message("borrow types are not supported yet")
+		.with_label(at.primary_label().with_message("borrow type written here"))
 }
 
 /// A `where (const ...)` predicate about a constant parameter, whose type
@@ -4027,23 +4189,20 @@ impl<'ast> SemanticsBuilder<'ast> {
 			})
 			.collect();
 
-		let return_type = match &header.result {
-			Some(result) => self.resolve_value_type(
-				sema,
-				obligations,
-				LexicalScope {
-					file_id,
-					namespace,
-					generic_frame,
-				},
-				*result,
-				&mut InferPolicy::Reject,
-			),
-			None => TypeIndex::UNIT,
-		};
+		let param_modes = Self::collect_param_modes(self.ast(file_id), header);
+		let (return_type, result_borrow) = self.resolve_function_result(
+			sema,
+			obligations,
+			LexicalScope {
+				file_id,
+				namespace,
+				generic_frame,
+			},
+			header,
+			(&param_types, &param_modes),
+		);
 
 		let param_types = sema.types.push_list(&param_types);
-		let param_modes = Self::collect_param_modes(self.ast(file_id), header);
 		sema.resolve_function_impls(
 			obligations,
 			file_id,
@@ -4058,6 +4217,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			param_types,
 			param_modes,
 			return_type,
+			result_borrow,
 		};
 		SignatureLocation::Function(function_index)
 	}
@@ -4145,23 +4305,20 @@ impl<'ast> SemanticsBuilder<'ast> {
 			});
 		}
 
-		let return_type = match &header.result {
-			Some(result) => self.resolve_value_type(
-				sema,
-				obligations,
-				LexicalScope {
-					file_id,
-					namespace,
-					generic_frame: frame,
-				},
-				*result,
-				&mut InferPolicy::Reject,
-			),
-			None => TypeIndex::UNIT,
-		};
+		let param_modes = Self::collect_param_modes(self.ast(file_id), header);
+		let (return_type, result_borrow) = self.resolve_function_result(
+			sema,
+			obligations,
+			LexicalScope {
+				file_id,
+				namespace,
+				generic_frame: frame,
+			},
+			header,
+			(&param_types, &param_modes),
+		);
 
 		let param_types = sema.types.push_list(&param_types);
-		let param_modes = Self::collect_param_modes(self.ast(file_id), header);
 		sema.resolve_function_impls(
 			obligations,
 			file_id,
@@ -4176,8 +4333,132 @@ impl<'ast> SemanticsBuilder<'ast> {
 			param_types,
 			param_modes,
 			return_type,
+			result_borrow,
 		};
 		SignatureLocation::Function(function_index)
+	}
+
+	/// A function's result: its type, and for `-> &{p} T`, what it borrows.
+	/// A borrowed result's origin is one borrowing parameter, by name, in a
+	/// mode no stronger than the parameter's; a `&mut` result is an address
+	/// (`notes/borrow-bindings.md`, 5.1). Without a written type it is the
+	/// parameter's. A result reported here is owned, of its content type.
+	fn resolve_function_result(
+		&mut self,
+		sema: &mut Semantics,
+		obligations: &mut Vec<TypeObligation>,
+		scope: LexicalScope,
+		header: &ast::FunctionHeader,
+		(param_types, param_modes): (&[TypeIndex], &[BindingMode]),
+	) -> (TypeIndex, Option<ResultBorrow>) {
+		let Some(result) = header.result else {
+			return (TypeIndex::UNIT, None);
+		};
+		let ast = self.ast(scope.file_id);
+		let ast::TypeExpression::Borrow {
+			mode,
+			origin,
+			content,
+		} = ast.ty(result)
+		else {
+			let ty = self.resolve_value_type(
+				sema,
+				obligations,
+				scope,
+				result,
+				&mut InferPolicy::Reject,
+			);
+			return (ty, None);
+		};
+		let mode = BorrowMode::from(mode);
+		let site = |span| SourceSpan::new(scope.file_id, span);
+		let origin = ast.list(origin);
+		let params = ast.list(header.params);
+		let found = params
+			.iter()
+			.position(|param| param.binding.name.inner == origin[0].inner);
+		let checked = match (origin, found) {
+			([root], _) if root.inner == Keyword::Underscore.symbol() => {
+				Err(report_unnamed_result_origin(site(root.span)))
+			}
+			([_, field, ..], _) => {
+				Err(report_unsupported_origin_path(site(field.span)))
+			}
+			([root], _) if root.inner == Keyword::Static.symbol() => {
+				match (mode, content) {
+					(BorrowMode::Exclusive, _) => {
+						Err(report_exclusive_static_result(site(root.span)))
+					}
+					(_, None) => Err(report_static_result_without_content(
+						site(ast.type_span(result)),
+					)),
+					_ => Ok(ResultOrigin::Static),
+				}
+			}
+			([root], None) => Err(report_unknown_result_origin(
+				self.strings,
+				site(root.span),
+				root.inner,
+			)),
+			([root], Some(at)) => {
+				let param_mode =
+					param_modes.get(at).copied().unwrap_or(BindingMode::Owned);
+				match (param_mode, mode) {
+					(BindingMode::Owned, _) => Err(report_owned_result_origin(
+						self.strings,
+						site(root.span),
+						site(params[at].binding.name.span),
+						root.inner,
+					)),
+					(
+						BindingMode::Borrowed(BorrowMode::Shared),
+						BorrowMode::Exclusive,
+					) => Err(report_stronger_result_borrow(
+						self.strings,
+						site(root.span),
+						site(params[at].binding.name.span),
+						root.inner,
+					)),
+					_ => Ok(ResultOrigin::Parameter(ParamIdx::new(at as u32))),
+				}
+			}
+			([], _) => unreachable!("the parser reads an origin's root"),
+		};
+		let content = match content {
+			Some(content) => self.resolve_value_type(
+				sema,
+				obligations,
+				scope,
+				content,
+				&mut InferPolicy::Reject,
+			),
+			None => match checked {
+				Ok(ResultOrigin::Parameter(at)) => param_types[usize::from(at)],
+				Ok(ResultOrigin::Static) => {
+					unreachable!("a static result is checked for content")
+				}
+				Err(_) => TypeIndex::ERROR,
+			},
+		};
+		let origin = match checked {
+			Ok(origin) => origin,
+			Err(diagnostic) => {
+				sema.diagnostics.push(diagnostic);
+				return (content, None);
+			}
+		};
+		// A `&mut` result of a value would need a write-back when its loan
+		// ends; only an address, which writes through, is supported yet.
+		if mode == BorrowMode::Exclusive
+			&& content != TypeIndex::ERROR
+			&& !matches!(sema.types.resolve(content), Type::Pointer { .. })
+		{
+			sema.diagnostics.push(report_exclusive_value_result(site(
+				ast.type_span(result),
+			)));
+			return (content, None);
+		}
+		(content, Some(ResultBorrow { mode, origin }))
 	}
 
 	fn collect_param_modes(
@@ -7505,6 +7786,12 @@ impl<'ast> SemanticsBuilder<'ast> {
 					elems.push(ty);
 				}
 				sema.types.intern_tuple(&elems)
+			}
+			ast::TypeExpression::Borrow { .. } => {
+				sema.diagnostics.push(report_unsupported_borrow_type(
+					SourceSpan::new(scope.file_id, ast.type_span(type_expr)),
+				));
+				TypeIndex::ERROR
 			}
 		}
 	}
@@ -23421,6 +23708,111 @@ pub(super) mod tests {
 			let case = TestCase::new(source);
 			case.diagnostics()
 				.assert_codes(&[DiagnosticCode::InvalidMemoryLimits]);
+			case.diagnostics().assert_error_saying(message);
+		}
+	}
+
+	/// `-> &{p} T` records what the result borrows: the parameter's
+	/// position and the mode; the result's type is the content, or the
+	/// parameter's own without one.
+	#[test]
+	fn a_borrowed_result_names_one_borrowing_parameter() {
+		let case = TestCase::new(indoc! {"
+			memory heap: u32;
+			struct Pair(a: u32);
+			func shared(x: u32, &p: Pair) -> &{p} u32 { p.a }
+			func implied(&p: Pair) -> &{p} { p }
+			func exclusive(&mut p: heap::*Pair) -> &mut{p} heap::*Pair { p }
+			func weaker(&mut p: heap::*Pair) -> &{p} heap::*Pair { p }
+			func owned(&p: Pair) -> u32 { p.a }
+			func greeting() -> &{static} heap::*[u8] { \"hi\" }
+		"});
+		case.diagnostics().assert_none();
+		let borrow = |name| case.function_signature(name).result_borrow();
+		assert_eq!(
+			borrow("greeting"),
+			Some(ResultBorrow {
+				mode: BorrowMode::Shared,
+				origin: ResultOrigin::Static,
+			})
+		);
+		assert_eq!(
+			borrow("shared"),
+			Some(ResultBorrow {
+				mode: BorrowMode::Shared,
+				origin: ResultOrigin::Parameter(ParamIdx::new(1)),
+			})
+		);
+		assert_eq!(
+			case.function_signature("shared").return_type,
+			TypeIndex::U32
+		);
+		assert_eq!(
+			borrow("implied"),
+			Some(ResultBorrow {
+				mode: BorrowMode::Shared,
+				origin: ResultOrigin::Parameter(ParamIdx::new(0)),
+			})
+		);
+		assert_eq!(
+			case.function_signature("implied").return_type,
+			case.param_types("implied")[0],
+		);
+		assert_eq!(
+			borrow("exclusive"),
+			Some(ResultBorrow {
+				mode: BorrowMode::Exclusive,
+				origin: ResultOrigin::Parameter(ParamIdx::new(0)),
+			})
+		);
+		assert_eq!(
+			borrow("weaker"),
+			Some(ResultBorrow {
+				mode: BorrowMode::Shared,
+				origin: ResultOrigin::Parameter(ParamIdx::new(0)),
+			})
+		);
+		assert_eq!(borrow("owned"), None);
+	}
+
+	#[test]
+	fn a_borrowed_result_rejects_what_it_cannot_borrow() {
+		for (source, code, message) in [
+			(
+				"struct Pair(a: u32); func f(&p: Pair) -> &{q} u32 { p.a }",
+				DiagnosticCode::UndeclaredIdentifier,
+				"no parameter named `q` for the result to borrow",
+			),
+			(
+				"struct Pair(a: u32); func f(p: Pair) -> &{p} u32 { p.a }",
+				DiagnosticCode::OwnershipMismatch,
+				"the result borrows `p`, which is not borrowed",
+			),
+			(
+				"memory heap: u32; func f(&p: heap::*u32) -> &mut{p} heap::*u32 { loop {} }",
+				DiagnosticCode::OwnershipMismatch,
+				"a `&mut` result cannot borrow `p`, which is borrowed shared",
+			),
+			(
+				"struct Pair(a: u32); func f(&p: Pair) -> &{_} u32 { p.a }",
+				DiagnosticCode::BorrowEscape,
+				"a result cannot borrow an unnamed origin",
+			),
+			// Every use of static data reaches the same bytes.
+			(
+				"memory heap: u32; func f() -> &mut{static} heap::*[u8] { loop {} }",
+				DiagnosticCode::OwnershipMismatch,
+				"a `&mut` result cannot borrow static data",
+			),
+			// No parameter gives the short form its type.
+			(
+				"func f() -> &{static} { loop {} }",
+				DiagnosticCode::TypeAnnotationRequired,
+				"a static result needs its type",
+			),
+		] {
+			let case = TestCase::new(source);
+			case.diagnostics().assert_codes(&[code]);
 			case.diagnostics().assert_error_saying(message);
 		}
 	}

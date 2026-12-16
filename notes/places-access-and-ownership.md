@@ -139,6 +139,62 @@ write through the handle cannot invalidate anyone's pointer.
 An interior-mutable type for memory would follow the same principle: values
 in and out, never a pointer into it.
 
+### `Cell` in memory (proposed 2026-12-16)
+
+Not implemented. Motivated by allocators under borrow bindings
+(`notes/borrow-bindings.md`):
+
+| Allocator | Its results name | Interior mutability |
+|---|---|---|
+| static, state in a `global mut` (`examples/bump_allocator`) | nothing, or the memory item | the global already is a cell |
+| passed by `&mut`, results owned (`alloc_slots(&mut alloc, n)` in `examples/aoc2026_day01`) | nothing | none, but nothing ties the results to the allocator |
+| an arena value whose results borrow it (`&{a} M::*T`), allocated from again | the arena | needed: `alloc(&self)` changes state behind a shared borrow |
+
+The third is what keeps borrows into an arena checked, including a struct
+that owns its arena and borrows into it (self-relative origins). Rust's
+`typed_arena` and `bumpalo` take the same route.
+
+`Cell<T>` is the memory counterpart of `global mut`:
+
+- **Values in and out only**: `get` for `Copy` values, `set`, `replace`,
+  `take`. No borrow into the cell is ever created, which is what makes it
+  sound.
+- **Memory only.** A shared borrow of a stack value is lowered as a copy,
+  which is sound because the origin is frozen. A cell on the stack would
+  break that: the callee's `set` changes its copy and the caller never sees
+  the write, and with no shadow stack there is no address to pass instead.
+  So `Cell<T>` is not a `StackValue`; it lives behind an `M::*` (or is a
+  global). Rust has no such rule because `&T` is always an address.
+- **One compiler hook**, the role of Rust's `UnsafeCell`: the cell's interior
+  may be written through a shared borrow. Today a write through a deref with a
+  shared root is rejected (`is_place_writable` in `tir/ownership.rs`); the
+  loan check skips the cell's interior, and a shared loan still freezes
+  everything else.
+- **One thread.** Under shared memory and Wasm threads a cell needs to be kept
+  to one thread (Rust's `!Sync`); WX has no `Send`/`Sync` yet. Same issue as
+  shared globals below.
+
+With it, an arena is a library type:
+
+```wx
+func alloc<T>(&self: M::*Arena) -> &{self} M::*T;   // bump state in a Cell
+```
+
+The static global allocator stays as it is.
+
+Rejected: an origin that only blocks destroying the allocator, not `&mut`
+access to it, so that `alloc(&mut self)` results can name it without a cell.
+It is a new mode, and every `&mut self` method of the allocator must then
+promise not to reclaim memory already handed out: the same trust as a
+`Cell`-based arena, with more language.
+
+**Known hole:** `reset()` in `examples/bump_allocator` rewinds the bump pointer
+while `heap::*T` values may be live; nothing ties them to the allocator, so
+no check can object. The global allocator should have no reset (Rust's
+global allocator has none). Resettable allocators are arena values: their
+results name the arena, and `reset` consumes it or takes `&mut`, which
+conflicts with live results.
+
 ## Open questions
 
 - What loading an exclusive pointer from a read-only place gives: a shared

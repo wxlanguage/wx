@@ -1509,6 +1509,8 @@ impl Cursor<'_> {
 					NameUse::Type,
 				),
 			TypeExpression::Const(value) => self.const_argument(value),
+			// The origin names a place, not a type: no completion there yet.
+			TypeExpression::Borrow { content, .. } => self.ty(content?),
 			TypeExpression::Infer | TypeExpression::Never => None,
 		}
 	}

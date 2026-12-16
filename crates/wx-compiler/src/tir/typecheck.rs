@@ -6252,7 +6252,7 @@ mod tests {
 				struct Node(mut value: u32, next: heap::*Node);
 				func read(p: heap::*Node) -> u32 { p.*.value }
 				func write(p: heap::*Node, q: heap::*Node) { p.* = Node(1, q); p.*.value += 2; }
-				func value_address(p: heap::*Node) -> heap::*u32 { p.*.value.& }
+				func value_address(&p: heap::*Node) -> &{p} heap::*u32 { p.*.value.& }
 				func next(p: heap::*Node) -> u32 { p.*.next.*.value }
 			"});
 		case.diagnostics().assert_none();
@@ -6664,13 +6664,13 @@ mod tests {
 	fn a_string_literal_takes_a_byte_slice_or_array_from_its_context() {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
-				func slice() -> heap::*[u8] { "hello" }
-				func array() -> heap::*[u8; 5] { "hello" }
-				func escaped() -> heap::*[u8; 2] { "a\n" }
-				func annotated() { local s: heap::*[u8; 3] = "abc"; }
-				func branches(c: Bool) -> heap::*[u8] { if (c) { "yes" } else { "no" } }
-				func tuple() -> (heap::*[u8], u8) { ("a", 1) }
-				func any_memory<Mem: Memory>() -> Mem::*[u8] { "abstract" }
+				func slice() -> &{static} heap::*[u8] { "hello" }
+				func array() -> &{static} heap::*[u8; 5] { "hello" }
+				func escaped() -> &{static} heap::*[u8; 2] { "a\n" }
+				func annotated() { local &s: heap::*[u8; 3] = "abc"; }
+				func branches(c: Bool) -> &{static} heap::*[u8] { if (c) { "yes" } else { "no" } }
+				func tuple() -> &{static} (heap::*[u8], u8) { ("a", 1) }
+				func any_memory<Mem: Memory>() -> &{static} Mem::*[u8] { "abstract" }
 			"#});
 		case.diagnostics().assert_none();
 		assert_eq!(case.shape("slice"), r#"(block => "hello")"#);
@@ -6692,15 +6692,15 @@ mod tests {
 				memory heap: u32;
 				memory wide: u64;
 				const SIZE: u32 = 3;
-				func slice() -> heap::*[u32] { [1, 2, 3] }
-				func array() -> heap::*[u8; 2] { [1, 2] }
-				func empty() -> heap::*[u8] { [] }
-				func annotated() { local a: heap::*[u8; 1] = [9]; }
-				func nested() -> heap::*[heap::*[u8]] { [[1], [2, 3]] }
-				func repeat() -> heap::*[u16; 4] { [0; 4] }
-				func repeat_constant() -> heap::*[u16; 3] { [7; SIZE] }
-				func repeat_wide() -> wide::*[u8; 5] { [1; 5] }
-				func any_memory<Mem: Memory>() -> Mem::*[u8; 2] { [1; 2] }
+				func slice() -> &{static} heap::*[u32] { [1, 2, 3] }
+				func array() -> &{static} heap::*[u8; 2] { [1, 2] }
+				func empty() -> &{static} heap::*[u8] { [] }
+				func annotated() { local &a: heap::*[u8; 1] = [9]; }
+				func nested() -> &{static} heap::*[heap::*[u8]] { [[1], [2, 3]] }
+				func repeat() -> &{static} heap::*[u16; 4] { [0; 4] }
+				func repeat_constant() -> &{static} heap::*[u16; 3] { [7; SIZE] }
+				func repeat_wide() -> &{static} wide::*[u8; 5] { [1; 5] }
+				func any_memory<Mem: Memory>() -> &{static} Mem::*[u8; 2] { [1; 2] }
 			"#});
 		case.diagnostics().assert_none();
 		assert_eq!(case.shape("slice"), "(block => (array 1 2 3))");
@@ -6778,8 +6778,8 @@ mod tests {
 				const x: u8 = 5;
 				func param(x: u8) -> heap::*[u8] { [x, 1] }
 				func declared() -> heap::*[u8] { local y: u8 = 1; [y] }
-				func inner() -> heap::*[u8] { [block { local z: u8 = 1; z }] }
-				func outside(x: u8) -> heap::*[u8; 2] { [0; 2] }
+				func inner() -> &{static} heap::*[u8] { [block { local z: u8 = 1; z }] }
+				func outside(x: u8) -> &{static} heap::*[u8; 2] { [0; 2] }
 			"#});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::LocalInStaticData,
@@ -6796,11 +6796,11 @@ mod tests {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
 				func one() -> u8 { 1 }
-				func call() -> heap::*[u8] { [one(), 1] }
-				func overflow() -> heap::*[u8] { [200 + 100] }
-				func nested() -> heap::*[heap::*[u8]] { [[one()]] }
-				func generic<T>() -> heap::*[u8] { [one()] }
-				func fine() -> heap::*[u16] { [1, 2 + 3, 4] }
+				func call() -> &{static} heap::*[u8] { [one(), 1] }
+				func overflow() -> &{static} heap::*[u8] { [200 + 100] }
+				func nested() -> &{static} heap::*[heap::*[u8]] { [[one()]] }
+				func generic<T>() -> &{static} heap::*[u8] { [one()] }
+				func fine() -> &{static} heap::*[u16] { [1, 2 + 3, 4] }
 			"#});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::NotConstEvaluatable,
@@ -6813,7 +6813,7 @@ mod tests {
 	fn a_body_records_its_string_literals_as_static_data() {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
-				func branches(c: Bool) -> heap::*[u8] { if (c) { "yes" } else { "no" } }
+				func branches(c: Bool) -> &{static} heap::*[u8] { if (c) { "yes" } else { "no" } }
 				func none() -> u32 { 1 }
 			"#});
 		case.diagnostics().assert_none();
@@ -6841,11 +6841,11 @@ mod tests {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
 				const BYTES: [u8; 2] = "ab";
-				func returned() -> heap::*String { "héllo" }
-				func annotated() { local s: heap::*String = "abc"; }
-				func passed(s: heap::*String) -> heap::*String { s }
-				func argument() -> heap::*String { passed("abc") }
-				func any_memory<Mem: Memory>() -> Mem::*String { "abstract" }
+				func returned() -> &{static} heap::*String { "héllo" }
+				func annotated() { local &s: heap::*String = "abc"; }
+				func passed(&s: heap::*String) -> &{s} heap::*String { s }
+				func argument() -> &{static} heap::*String { passed("abc") }
+				func any_memory<Mem: Memory>() -> &{static} Mem::*String { "abstract" }
 				func array() -> heap::*String { [0x61] }
 				func constant() -> heap::*String { BYTES }
 			"#});
@@ -6866,7 +6866,7 @@ mod tests {
 	fn a_string_literal_waits_for_a_generic_call_to_learn_its_memory() {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
-				func take<Mem: Memory>(s: Mem::*[u8], p: Mem::*u8) {}
+				func take<Mem: Memory>(&s: Mem::*[u8], p: Mem::*u8) {}
 				func call(p: heap::*u8) { take("abc", p); }
 			"#});
 		case.diagnostics().assert_none();
@@ -6904,8 +6904,8 @@ mod tests {
 	fn a_string_literal_is_ascribed_what_it_can_become() {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
-				func array() -> heap::*[u8; 3] { ("abc": heap::*[u8; 3]) }
-				func slice() -> heap::*[u8] { ("abc": heap::*[u8]) }
+				func array() -> &{static} heap::*[u8; 3] { ("abc": heap::*[u8; 3]) }
+				func slice() -> &{static} heap::*[u8] { ("abc": heap::*[u8]) }
 				func number() -> u32 { ("abc": u32) }
 				func length() -> heap::*[u8; 2] { ("abc": heap::*[u8; 2]) }
 			"#});
@@ -6920,10 +6920,10 @@ mod tests {
 	fn an_array_literal_is_ascribed_what_it_can_become() {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
-				func array() -> heap::*[u8; 2] { ([1, 2]: heap::*[u8; 2]) }
-				func slice() -> heap::*[u32] { ([1, 2]: heap::*[u32]) }
-				func repeat() -> heap::*[u8; 3] { ([0; 3]: heap::*[u8; 3]) }
-				func inferred() { local a = ([1]: heap::*[u16]); }
+				func array() -> &{static} heap::*[u8; 2] { ([1, 2]: heap::*[u8; 2]) }
+				func slice() -> &{static} heap::*[u32] { ([1, 2]: heap::*[u32]) }
+				func repeat() -> &{static} heap::*[u8; 3] { ([0; 3]: heap::*[u8; 3]) }
+				func inferred() { local &a = ([1]: heap::*[u16]); }
 				func number() -> u32 { ([1]: u32) }
 				func pointer() -> heap::*u32 { ([1]: heap::*u32) }
 				func length() -> heap::*[u8; 2] { ([1]: heap::*[u8; 2]) }
@@ -7899,8 +7899,8 @@ mod tests {
 	fn an_empty_array_takes_its_element_type_from_where_it_is_placed() {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
-				func placed() { local a: heap::*[u8; 0] = []; }
-				func repeated() { local b: heap::*[u8; 4] = [7; _]; }
+				func placed() { local &a: heap::*[u8; 0] = []; }
+				func repeated() { local &b: heap::*[u8; 4] = [7; _]; }
 				func unplaced() { local c = []; }
 			"#});
 		// Only the empty array with nothing to place it in is not known.
@@ -7945,9 +7945,9 @@ mod tests {
 				struct Buffer(data: heap::*[u8; TWO]);
 				const TWO: u32 = 1 + 1;
 				func same(a: heap::*[u8; TWO]) -> heap::*[u8; 2] { a }
-				func text() { local s: heap::*[u8; TWO] = "ab"; }
-				func repeat() { local z: heap::*[u8; TWO] = [0; _]; }
-				func long() { local s: heap::*[u8; TWO] = "abc"; }
+				func text() { local &s: heap::*[u8; TWO] = "ab"; }
+				func repeat() { local &z: heap::*[u8; TWO] = [0; _]; }
+				func long() { local &s: heap::*[u8; TWO] = "abc"; }
 			"#});
 		case.diagnostics()
 			.assert_codes(&[DiagnosticCode::ArraySizeMismatch]);
@@ -8210,6 +8210,86 @@ mod tests {
 	}
 
 	#[test]
+	fn borrow_types_are_supported_only_as_results_yet() {
+		// A borrow type is checked as a function's result (5.1); anywhere
+		// else, and in the forms 5.1 leaves out, it is reported once.
+		for (source, message) in [
+			(
+				"struct S(f: &{x} u32);",
+				"borrow types are not supported yet",
+			),
+			("type T = &mut{p};", "borrow types are not supported yet"),
+			(
+				"struct Pair(a: u32); func f(&p: &{q} Pair) {}",
+				"borrow types are not supported yet",
+			),
+			(
+				"struct Pair(a: u32); func f(&p: Pair, &q: Pair) -> &{p} &{q} u32 { loop {} }",
+				"borrow types are not supported yet",
+			),
+			(
+				"struct Pair(a: u32); func f(&p: Pair) -> &{p.a} u32 { loop {} }",
+				"a field in a result's origin is not supported yet",
+			),
+			(
+				"func f(&mut x: u32) -> &mut{x} u32 { loop {} }",
+				"a `&mut` result must be an address for now",
+			),
+		] {
+			let case = TestCase::new(source);
+			case.diagnostics()
+				.assert_codes(&[DiagnosticCode::Unsupported]);
+			case.diagnostics().assert_error_saying(message);
+		}
+	}
+
+	/// An impl's result borrows what the trait's does: the same mode of the
+	/// same parameter, or owned in both.
+	#[test]
+	fn an_impl_result_borrows_what_the_trait_result_borrows() {
+		let header = "memory heap: u32; struct S(x: u32);";
+		let ok = TestCase::new(&format!(
+			"{header} trait Tr {{ func get(&self: heap::*Self) -> &{{self}} heap::*u32; }} \
+			 impl S: Tr {{ func get(&self: heap::*Self) -> &{{self}} heap::*u32 {{ loop {{}} }} }}"
+		));
+		ok.diagnostics().assert_none();
+		for (declared, implemented, label) in [
+			(
+				"-> &{self} heap::*u32",
+				"-> heap::*u32",
+				"expected a result borrowing `self` (&), found an owned result",
+			),
+			(
+				"-> heap::*u32",
+				"-> &{self} heap::*u32",
+				"expected an owned result, found a result borrowing `self` (&)",
+			),
+			(
+				"-> &{self} heap::*u32",
+				"-> &mut{self} heap::*u32",
+				"expected a result borrowing `self` (&), found a result borrowing `self` (&mut)",
+			),
+		] {
+			let case = TestCase::new(&format!(
+				"{header} trait Tr {{ func get(&mut self: heap::*Self) {declared}; }} \
+				 impl S: Tr {{ func get(&mut self: heap::*Self) {implemented} {{ loop {{}} }} }}"
+			));
+			case.diagnostics()
+				.assert_codes(&[DiagnosticCode::TraitImplSignatureMismatch]);
+			case.diagnostics().assert_error_with(
+				DiagnosticCode::TraitImplSignatureMismatch,
+				|diagnostic| {
+					assert!(
+						diagnostic.labels.iter().any(|l| l.message == label),
+						"{:?}",
+						diagnostic.labels
+					);
+				},
+			);
+		}
+	}
+
+	#[test]
 	fn generic_associated_types_are_not_supported_yet() {
 		// Parsed as any generic alias, and reported once where checking
 		// would need them: in a trait, a trait impl and an inherent impl.
@@ -8250,9 +8330,9 @@ mod tests {
 				const BIG: u64 = 5000000000;
 				const TYPED: u32 = 2;
 				const FLAG: Bool = True;
-				func fits() { local a: wide::*[u8; TYPED] = [0; TYPED]; }
-				func too_big() { local a: heap::*[u8; _] = [0; BIG]; }
-				func flag() { local a: heap::*[u8; _] = [0; FLAG]; }
+				func fits() { local &a: wide::*[u8; TYPED] = [0; TYPED]; }
+				func too_big() { local &a: heap::*[u8; _] = [0; BIG]; }
+				func flag() { local &a: heap::*[u8; _] = [0; FLAG]; }
 			"#});
 		case.diagnostics().assert_codes(&[
 			DiagnosticCode::TypeMistmatch,
@@ -8337,7 +8417,7 @@ mod tests {
 					local b: heap::*[u8; 4] = a;
 				}
 				func counted() {
-					local a: heap::*[u8; 3] = [0; <P as Sized>::SIZE];
+					local &a: heap::*[u8; 3] = [0; <P as Sized>::SIZE];
 				}
 				const C: heap::*[u8; <P as Sized>::SIZE] = [7; _];
 			"#});
@@ -8551,14 +8631,14 @@ mod tests {
 		let case = TestCase::new(indoc! {r#"
 				memory heap: u32;
 				func f() {
-					local s: heap::*[u8; _] = "abc";
-					local t: heap::*[u8; 3] = s;
-					local a: heap::*[u16; _] = [1, 2];
-					local b: heap::*[u16; 2] = a;
-					local z: heap::*[u8; 4] = [0; _];
+					local &s: heap::*[u8; _] = "abc";
+					local &t: heap::*[u8; 3] = s;
+					local &a: heap::*[u16; _] = [1, 2];
+					local &b: heap::*[u16; 2] = a;
+					local &z: heap::*[u8; 4] = [0; _];
 				}
 				func mismatch() {
-					local s: heap::*[u8; _] = "abc";
+					local &s: heap::*[u8; _] = "abc";
 					local t: heap::*[u8; 4] = s;
 				}
 			"#});
@@ -9353,7 +9433,7 @@ mod tests {
 			}
 		"});
 		case.diagnostics()
-			.assert_codes(&[DiagnosticCode::BorrowModeMismatch]);
+			.assert_codes(&[DiagnosticCode::OwnershipMismatch]);
 	}
 
 	#[test]
@@ -10959,13 +11039,13 @@ mod tests {
 				func f(s: heap::*[u8], a: heap::*[u16; 4]) {
 					local n: u32 = s.len();
 					local k: u32 = <[u16; 4] as Array>::LEN;
-					local t: heap::*[u16] = a.as_slice();
+					local &t: heap::*[u16] = a.as_slice();
 					local v: <[u8] as Slice>::Value = 5;
-					local w: heap::*u8 = s.last();
-					local u: heap::*[u16] = a.as_slice();
+					local &w: heap::*u8 = s.last();
+					local &u: heap::*[u16] = a.as_slice();
 				}
 				func g<M: Memory, T>(s: M::*[T]) -> M::Size { s.len() - 1 }
-				func h<M: Memory, S: Slice>(s: M::*S) -> M::*S::Value { s.first() }
+				func h<M: Memory, S: Slice>(&s: M::*S) -> &{s} M::*S::Value { s.first() }
 			"});
 		case.diagnostics().assert_none();
 		assert_eq!(
@@ -10973,10 +11053,10 @@ mod tests {
 			"(block \
 			 (local n#2 (abstract len<[u8], heap> (& s))) \
 			 (local k#3 (abstract LEN<[u16; 4]>)) \
-			 (local t#4 (abstract as_slice<[u16; 4], heap> (& a))) \
+			 (local t#4 (& (abstract as_slice<[u16; 4], heap> (& a)))) \
 			 (local v#5 5) \
-			 (local w#6 (abstract last<[u8], heap> (& s))) \
-			 (local u#7 (abstract as_slice<[u16; 4], heap> (& a))))"
+			 (local w#6 (& (abstract last<[u8], heap> (& s)))) \
+			 (local u#7 (& (abstract as_slice<[u16; 4], heap> (& a)))))"
 		);
 	}
 
@@ -10994,7 +11074,7 @@ mod tests {
 				func generic<M: Memory, T>(p: Is<M::*T, M, T>) {}
 				func pointee<M: Memory, T: StackValue>(x: <M::*T as ptr::Pointer>::Pointee) -> T { x }
 				func size<P: ptr::Pointer>(n: <P::Memory as Memory>::Size) {}
-				func element<M: Memory, S: Slice>(p: M::*<M::*S as ptr::Pointer>::Pointee) -> M::*S::Value { p[0].& }
+				func element<M: Memory, S: Slice>(&p: M::*<M::*S as ptr::Pointer>::Pointee) -> &{p} M::*S::Value { p[0].& }
 				func not_pointers(a: Needs<u32>, b: Needs<(heap::*u8, u8)>) {}
 			"});
 		case.diagnostics().assert_codes(&[
@@ -11127,7 +11207,7 @@ mod tests {
 		let case = TestCase::new(indoc! {"
 				memory heap: u32;
 				struct Message(header: u32, payload: [u8]);
-				func fields(p: heap::*Message) -> (u32, u8, heap::*[u8]) {
+				func fields(&p: heap::*Message) -> &{p} (u32, u8, heap::*[u8]) {
 					(p.header, p.payload[0], p.*.payload.&)
 				}
 				func whole(p: heap::*Message) { local m = p.*; }
@@ -11366,11 +11446,11 @@ mod tests {
 					arr_ro: heap::*[u16; 4],
 					arr_rw: heap::*[u16; 4],
 				) {
-					local s1: heap::*[u32] = ro.subslice(1, 2);
-					local s2: heap::*[u32] = rw.subslice(0, 1);
-					local s3: heap::*[u32] = rw.subslice(1, 2);
-					local a1: heap::*[u16] = arr_ro.subslice(1, 2);
-					local a2: heap::*[u16] = arr_rw.subslice(1, 2);
+					local &s1: heap::*[u32] = ro.subslice(1, 2);
+					local &s2: heap::*[u32] = rw.subslice(0, 1);
+					local &s3: heap::*[u32] = rw.subslice(1, 2);
+					local &a1: heap::*[u16] = arr_ro.subslice(1, 2);
+					local &a2: heap::*[u16] = arr_rw.subslice(1, 2);
 					_ = (s1, s2, s3, a1, a2);
 				}
 			"});
@@ -11452,7 +11532,7 @@ mod tests {
 					local e: u8 = s[0];
 					a[1] = 5;
 					a[2] += 1;
-					local r: heap::*u8 = m[0][1].&;
+					local &r: heap::*u8 = m[0][1].&;
 				}
 				func g<M: Memory, S: Slice::{ Value: Copy }>(
 					s: M::*S,
@@ -11552,7 +11632,7 @@ mod tests {
 				struct P(mut x: u32, next: heap::*P);
 				func f(p: heap::*P, s: heap::*[heap::*P], v: heap::*[P]) {
 					p.x += 1;
-					local r: heap::*u32 = p.x.&;
+					local &r: heap::*u32 = p.x.&;
 					local a: u32 = (p.*).x;
 					local b: u32 = s[0].x;
 					local c: u32 = v[0].x;
@@ -12890,17 +12970,17 @@ mod tests {
 			const PT: heap::*Point = static::<heap> Point(1, 2);
 			global G: heap::*Entry = static::<heap> Entry(static::<rodata> "add", 7);
 
-			func take_str<M: Memory>(s: M::*String) {}
-			func take_u32<M: Memory>(p: M::*u32) {}
+			func take_str<M: Memory>(&s: M::*String) {}
+			func take_u32<M: Memory>(&p: M::*u32) {}
 
 			func f() {
-				local p = static::<heap> Point(1, 2);
-				local s = static::<heap> "hello";
-				local t: heap::*String = static::<heap> "hello";
-				local b: heap::*[u8] = static::<heap> "hello";
-				local a = static::<heap> [(1: u8), 2, 3];
-				local sl: heap::*[u16] = static::<heap> [1, 2];
-				local from_const: heap::*[u8] = static::<heap> BYTES;
+				local &p = static::<heap> Point(1, 2);
+				local &s = static::<heap> "hello";
+				local &t: heap::*String = static::<heap> "hello";
+				local &b: heap::*[u8] = static::<heap> "hello";
+				local &a = static::<heap> [(1: u8), 2, 3];
+				local &sl: heap::*[u16] = static::<heap> [1, 2];
+				local &from_const: heap::*[u8] = static::<heap> BYTES;
 				take_str(static::<heap> "inferred");
 				take_u32(static::<heap> 42);
 			}

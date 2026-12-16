@@ -1167,6 +1167,29 @@ impl<'a> Printer<'a> {
 				format!("{memory}*{}", self.ty(inner))
 			}
 			TypeExpression::Slice { inner } => format!("[{}]", self.ty(inner)),
+			TypeExpression::Borrow {
+				mode,
+				origin,
+				content,
+			} => {
+				let mode = match mode {
+					BorrowMode::Shared => "&",
+					BorrowMode::Exclusive => "&mut",
+				};
+				let origin = self
+					.ast
+					.list(origin)
+					.iter()
+					.map(|name| self.name(name.inner).to_string())
+					.collect::<Vec<_>>()
+					.join(".");
+				match content {
+					Some(content) => {
+						format!("{mode}{{{origin}}} {}", self.ty(content))
+					}
+					None => format!("{mode}{{{origin}}}"),
+				}
+			}
 			TypeExpression::Array { inner, length } => {
 				format!("[{}; {}]", self.ty(inner), self.constant(length))
 			}

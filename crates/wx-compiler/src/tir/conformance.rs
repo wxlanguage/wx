@@ -41,7 +41,9 @@ use super::members::TraitMemberSelection;
 use super::obligations::BoundRequirements;
 use super::resolutions::{Reference, Site};
 use super::satisfaction::bound_type_args;
-use super::signatures::{Semantics, SemanticsBuilder};
+use super::signatures::{
+	ResultBorrow, ResultOrigin, Semantics, SemanticsBuilder,
+};
 use super::solver::{
 	Definition, ImplMember, NormalizationDepth, RewriteMode, SolverError,
 	Subjects, UnsatisfiedClause, Verdict,
@@ -1736,7 +1738,76 @@ impl<'ast> SemanticsBuilder<'ast> {
 			);
 			return Ok(());
 		}
+		self.compare_result_borrow(
+			sema,
+			trait_index,
+			member,
+			(declaration, function),
+		);
 		Ok(())
+	}
+
+	/// What the impl's result borrows against the trait's: the same mode of
+	/// the same parameter, or owned in both. A call through the trait reads
+	/// the declaration's, so an impl that differs would hand out a borrow its
+	/// callers do not track, or track one it does not hand out.
+	fn compare_result_borrow(
+		&self,
+		sema: &mut Semantics,
+		trait_index: TraitIdx,
+		member: MemberKind,
+		(declaration, function): (FunctionIdx, FunctionIdx),
+	) {
+		let borrow = |function: FunctionIdx| {
+			sema.functions[usize::from(function)].result_borrow()
+		};
+		let (expected, found) = (borrow(declaration), borrow(function));
+		if expected == found {
+			return;
+		}
+		let describe = |function: FunctionIdx, borrow: Option<ResultBorrow>| {
+			let Some(borrow) = borrow else {
+				return "an owned result".to_string();
+			};
+			let at = match borrow.origin {
+				ResultOrigin::Parameter(at) => usize::from(at),
+				ResultOrigin::Static => {
+					return "a result borrowing static data".to_string();
+				}
+			};
+			let params = sema.decls.functions[usize::from(function)].params;
+			let name = sema.decls.params.names(params)[at];
+			format!(
+				"a result borrowing `{}` ({})",
+				name.and_then(|name| self.strings.resolve(name))
+					.unwrap_or("?"),
+				borrow.mode.as_str(),
+			)
+		};
+		let site = |function: FunctionIdx| {
+			let file_id = sema
+				.decls
+				.file_id(sema.decls.functions[usize::from(function)].loc);
+			let syntax = self.function_syntax(function);
+			let span = syntax.result.map_or(syntax.name.span, |result| {
+				self.ast(file_id).type_span(result)
+			});
+			SourceSpan::new(file_id, span)
+		};
+		let (expected_text, found_text) =
+			(describe(declaration, expected), describe(function, found));
+		let (expected_site, found_site) = (site(declaration), site(function));
+		let diagnostic = sema
+			.signature_mismatch(self.strings, trait_index, member, function)
+			.with_label(found_site.primary_label().with_message(format!(
+				"expected {expected_text}, found {found_text}"
+			)))
+			.with_label(
+				expected_site
+					.secondary_label()
+					.with_message("declared in trait here"),
+			);
+		sema.diagnostics.push(diagnostic);
 	}
 
 	/// The impl's constant against the trait's `declaration`, with `Self` as

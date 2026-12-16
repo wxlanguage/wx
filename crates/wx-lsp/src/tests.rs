@@ -1098,6 +1098,25 @@ fn hover_renders_a_type_alias_with_its_bounds() {
 	assert_eq!(hover("Plain", 1), wx("type Plain = u32"));
 }
 
+/// A function whose result borrows a parameter hovers with the origin.
+#[test]
+fn hover_shows_what_a_result_borrows() {
+	let root = PathBuf::from("/test/main.wx");
+	let source = indoc::indoc! {"
+		memory heap: u32;
+		func first(&items: heap::*[u32]) -> &{items} heap::*u32 { loop {} }
+		func g(&v: heap::*[u32]) { _ = first(&v); }
+	"};
+	let (state, _) = analyzed(&root, source);
+	let uri = Uri::from_file_path(root).unwrap();
+	let hover = hover_text(&state, &uri, source, "first", 1)
+		.expect("a hover on the call");
+	assert_eq!(
+		hover,
+		"```wx\nfunc first(&items: heap::*[u32]) -> &{items} heap::*u32\n```"
+	);
+}
+
 /// An inherent alias named off its impl's target hovers as written, under
 /// the impl, and goes to its declaration.
 #[test]

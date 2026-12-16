@@ -2063,6 +2063,7 @@ impl<'ctx> Parser<'ctx> {
 				let first = self.expect_path_root()?;
 				self.parse_type_path_from(first)
 			}
+			Token::Amper => self.parse_borrow_type_expression(),
 			Token::OpenParen => self.parse_tuple_or_paren_type_expression(),
 			Token::OpenBracket => self.parse_slice_type_expression(),
 			// `<<A as B>::C as D>::E` opens two at once.
@@ -2235,6 +2236,78 @@ impl<'ctx> Parser<'ctx> {
 		Ok(self
 			.ast
 			.push_type(TypeExpression::Pointer { memory, inner }, span))
+	}
+
+	/// Parses a borrow type from its `&` (not yet consumed): `&{place} T`,
+	/// `&mut{place} T`, or `&{place}` with no type after it. The place is
+	/// names only, `root(.field)*`, where the root may be `self` or `_`;
+	/// anything else between the braces is reported, and the type fails as
+	/// another malformed type does. A type follows only if the next token
+	/// starts one, so `-> &{p} { … }` and `-> &{p} where (…)` end the type
+	/// at the brace.
+	fn parse_borrow_type_expression(&mut self) -> Result<TypeId, ()> {
+		let start = self.lexer.next().span.start; // consume `&`
+		let mode = if matches!(self.peek_keyword(), Some(Keyword::Mut)) {
+			self.lexer.next();
+			BorrowMode::Exclusive
+		} else {
+			BorrowMode::Shared
+		};
+		self.next_expect(Token::OpenBrace)?;
+		let root = match self.lexer.peek().inner {
+			Token::Keyword(
+				keyword @ (Keyword::SelfLower
+				| Keyword::Underscore
+				| Keyword::Static),
+			) => Spanned {
+				inner: keyword.symbol(),
+				span: self.lexer.next().span,
+			},
+			_ => self.expect_identifier()?,
+		};
+		let mut names: SmallVec<[Spanned<SymbolU32>; 4]> = smallvec![root];
+		while self.lexer.next_if(Token::Dot).is_some() {
+			names.push(self.expect_identifier()?);
+		}
+		let close = self.next_expect(Token::CloseBrace)?;
+		let origin = self.ast.push_list(names);
+		let content = if Self::starts_type(self.lexer.peek().inner) {
+			Some(self.parse_type_expression()?)
+		} else {
+			None
+		};
+		let end = content.map_or(close.span.end, |content| {
+			self.ast.types.spans[usize::from(content)].end
+		});
+		Ok(self.ast.push_type(
+			TypeExpression::Borrow {
+				mode,
+				origin,
+				content,
+			},
+			TextSpan::new(start, end),
+		))
+	}
+
+	/// Whether `token` starts a type, as `parse_type_expression` reads one,
+	/// with a keyword only where a type starts with it: a path root, `_`,
+	/// `func` or `const`. An optional type after a borrow's origin is read
+	/// only then, so a keyword that ends the type (`where`) is left alone.
+	fn starts_type(token: Token) -> bool {
+		Self::starts_path(token)
+			|| matches!(
+				token,
+				Token::Star
+					| Token::Bang
+					| Token::Amper
+					| Token::OpenParen
+					| Token::OpenBracket
+					| Token::LeftArrow
+					| Token::DoubleLeftArrow
+					| Token::Keyword(
+						Keyword::Underscore | Keyword::Func | Keyword::Const
+					)
+			)
 	}
 
 	/// Parses a slice or an array, `[T]` or `[T; N]`, from its `[` (not yet

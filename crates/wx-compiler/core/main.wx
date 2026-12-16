@@ -405,13 +405,13 @@ pub trait Slice {
     func len<M: Memory>(&self: M::*Self) -> M::Size;
 
     #[inline]
-    func first<M: Memory>(&self: M::*Self) -> M::*Self::Value {
+    func first<M: Memory>(&self: M::*Self) -> &{self} M::*Self::Value {
         if (self.len() == 0) { trap() };
         self[0].&
     }
 
     #[inline]
-    func last<M: Memory>(&self: M::*Self) -> M::*Self::Value {
+    func last<M: Memory>(&self: M::*Self) -> &{self} M::*Self::Value {
         if (self.len() == 0) { trap() };
         self[self.len() - 1].&
     }
@@ -422,7 +422,7 @@ pub trait Slice {
         &self: M::*Self,
         start: M::Size,
         length: M::Size,
-    ) -> M::*[Self::Value] where (
+    ) -> &{self} M::*[Self::Value] where (
         Self: Slice::{ Value: Sized::{ const SIZE: M::Size } },
     ) {
         if (start > self.len() || length > self.len() - start) { trap() };
@@ -466,7 +466,7 @@ pub trait Slice {
     /// `self` as consecutive chunks of `len` values, and the values left
     /// over at its end, fewer than `len`. Traps if `len` is zero.
     #[inline]
-    func as_chunks<M: Memory>(&self: M::*Self, len: M::Size) -> (
+    func as_chunks<M: Memory>(&self: M::*Self, len: M::Size) -> &{self} (
         M::*[[Self::Value]],
         M::*[Self::Value],
     ) where (Self: Slice::{ Value: Sized::{ const SIZE: M::Size } }) {
@@ -487,7 +487,7 @@ pub trait Slice {
     /// its end, fewer than a vector's lanes. A vector is laid out as its
     /// lanes' array, so this is `self` in place, wherever it starts.
     #[inline]
-    func as_vectors<M: Memory>(&self: M::*Self) -> (
+    func as_vectors<M: Memory>(&self: M::*Self) -> &{self} (
         M::*[Self::Value::Vector],
         M::*[Self::Value],
     ) where (
@@ -518,7 +518,7 @@ pub trait Slice {
     #[inline]
     func as_flattened<M: Memory>(
         &self: M::*Self,
-    ) -> M::*[<Self::Value as Slice>::Value] where (
+    ) -> &{self} M::*[<Self::Value as Slice>::Value] where (
         Self: Slice::{ Value: Slice::{ Value: Sized } },
     ) {
         local cols = if (self.len() == 0) { 0 } else { self[0].&.len() };
@@ -535,7 +535,7 @@ pub trait Slice {
 pub trait Array: Slice {
     const LEN: int;
 
-    func as_slice<Mem: Memory>(&self: Mem::*Self) -> Mem::*[Self::Value] where (
+    func as_slice<Mem: Memory>(&self: Mem::*Self) -> &{self} Mem::*[Self::Value] where (
         Self: Sized + Array::{ const LEN: Mem::Size, Value: Sized },
     ) {
         // SAFETY: an array's pointer is its first value's address, and `LEN`

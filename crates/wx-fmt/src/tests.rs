@@ -5552,3 +5552,26 @@ fn formats_static_expressions() {
 		"},
 	);
 }
+
+#[test]
+fn borrow_types_print_their_origin_without_spaces() {
+	let source = indoc! {"
+        func first(&self: heap::*[u8]) -> & { self } heap::*u8 { self }
+        func a(&mut p: Pair) -> & mut { p . a }u32 { p }
+        type E = Encoder<&mut{ buf }>;
+    "};
+	assert_eq!(
+		checked_format(source, 80, 4),
+		indoc! {"
+            func first(&self: heap::*[u8]) -> &{self} heap::*u8 {
+                self
+            }
+
+            func a(&mut p: Pair) -> &mut{p.a} u32 {
+                p
+            }
+
+            type E = Encoder<&mut{buf}>;
+        "}
+	);
+}

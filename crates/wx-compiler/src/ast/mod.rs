@@ -850,6 +850,17 @@ pub enum TypeExpression {
 	/// `const 1`, `const L`, `const Self::LANES` — the zero-sized singleton
 	/// type inhabited only by that compile-time constant.
 	Const(ConstId),
+	/// `&{place} Type` or `&mut{place} Type`: a borrow of `place` whose
+	/// value is a `Type`; without a type (`&{place}`), the place's own.
+	/// `origin` is the place as written, names only: a root (`p`, `self`,
+	/// `_`, `static`), then fields (`p.a.b`), each with its span. It stands for the
+	/// whole value at that place, and for a pointer, the memory reached
+	/// through it as well: no borrow depends on a pointer's value alone.
+	Borrow {
+		mode: BorrowMode,
+		origin: List<Spanned<SymbolU32>>,
+		content: Option<TypeId>,
+	},
 }
 
 const _: () = assert!(size_of::<TypeExpression>() <= 24);

@@ -97,6 +97,8 @@ define_text! {
 		DotAmp           => ".&",
 		DotAmpMut        => ".&mut",
 		AmpMutSp         => "&mut ",
+		AmpLBrace        => "&{",
+		AmpMutLBrace     => "&mut{",
 		DotDot           => "..",
 		LBrace           => "{",
 		RBrace           => "}",
@@ -3740,6 +3742,29 @@ impl<'a> Builder<'a> {
 				);
 				items.push(self.text(Text::Star));
 				items.push(self.build_type_expression(inner));
+				self.arena.concat(&items)
+			}
+			// `&mut{p.a} T`: no space inside the braces, one before the type.
+			ast::TypeExpression::Borrow {
+				mode,
+				origin,
+				content,
+			} => {
+				let mut items = vec![self.text(match mode {
+					ast::BorrowMode::Shared => Text::AmpLBrace,
+					ast::BorrowMode::Exclusive => Text::AmpMutLBrace,
+				})];
+				for (at, name) in ast.list(origin).iter().enumerate() {
+					if at > 0 {
+						items.push(self.text(Text::Dot));
+					}
+					items.push(self.symbol(name.inner));
+				}
+				items.push(self.text(Text::RBrace));
+				if let Some(content) = content {
+					items.push(self.text(Text::Space));
+					items.push(self.build_type_expression(content));
+				}
 				self.arena.concat(&items)
 			}
 			ast::TypeExpression::Slice { inner } => {

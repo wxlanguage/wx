@@ -50,7 +50,7 @@ func parse_bytes64(address: u64, length: u64) -> (Bool, u32, u64) {
 }
 
 // A caller-owned buffer avoids choosing an allocator or owning string type.
-func format<M: Memory>(address: u32, output: M::*[u8; 15]) -> M::*[u8] {
+func format<M: Memory>(address: u32, &mut output: M::*[u8; 15]) -> &{output} M::*[u8] {
     local count = loop (part: u32 = 0, count: M::Size = 0) {
         if (part == 4) { break count };
         local octet = (address >> ((3 - part) * 8)) & 255;
@@ -77,12 +77,12 @@ func format<M: Memory>(address: u32, output: M::*[u8; 15]) -> M::*[u8] {
 
 func format_bytes(value: u32, address: u32) -> u32 {
     local output: heap::*[u8; 15] = intrinsics::transmute(address);
-    format(value, output).len()
+    format(value, &mut output).len()
 }
 
 func format_bytes64(value: u32, address: u64) -> u64 {
     local output: wide::*[u8; 15] = intrinsics::transmute(address);
-    format(value, output).len()
+    format(value, &mut output).len()
 }
 
 export {

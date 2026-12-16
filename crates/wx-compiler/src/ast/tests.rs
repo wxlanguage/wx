@@ -526,6 +526,100 @@ fn a_slice_is_a_type_of_its_own() {
 	assert!(matches!(case.ast.ty(*body), TypeExpression::Slice { .. }));
 }
 
+/// The type each `type` alias of `case` stands for, printed.
+fn alias_bodies(case: &TestCase) -> Vec<String> {
+	case.ast
+		.ids(case.ast.root)
+		.filter_map(|item| match case.ast.item(item) {
+			Item::TypeAlias {
+				body: Some(body), ..
+			} => Some(case.printer().ty(body)),
+			_ => None,
+		})
+		.collect()
+}
+
+#[test]
+fn a_borrow_type_names_its_origin_place_in_braces() {
+	let case = TestCase::new(indoc! {"
+        type A = &{p} u8;
+        type B = &mut{p.a.b} heap::*u8;
+        type C = &{self};
+        type D = &{_};
+        type E = Encoder<&mut{buf}, u8>;
+        type F = &{a} &{b} u8;
+        type G = & mut { p . a }u32;
+    "});
+	case.diagnostics().assert_none();
+	assert_eq!(
+		alias_bodies(&case),
+		[
+			"&{p} u8",
+			"&mut{p.a.b} heap::*u8",
+			"&{self}",
+			"&{_}",
+			"Encoder<&mut{buf}, u8>",
+			"&{a} &{b} u8",
+			"&mut{p.a} u32",
+		]
+	);
+	let Item::TypeAlias {
+		body: Some(body), ..
+	} = case.item(1)
+	else {
+		panic!("expected a type alias")
+	};
+	let TypeExpression::Borrow { mode, origin, .. } = case.ast.ty(*body) else {
+		panic!("expected a borrow type")
+	};
+	assert_eq!(mode, BorrowMode::Exclusive);
+	let origin = case.ast.list(origin);
+	assert_eq!(
+		origin
+			.iter()
+			.map(|n| case.name(n.inner))
+			.collect::<Vec<_>>(),
+		["p", "a", "b"]
+	);
+	// Each name keeps its own span, for diagnostics about one step.
+	let source = &case.files.get(case.file_id).unwrap().source;
+	assert_eq!(origin[2].span.extract_str(source), "b");
+}
+
+#[test]
+fn a_borrow_type_without_content_ends_where_no_type_starts() {
+	let case = TestCase::new(indoc! {"
+        func f(&p: Pair) -> &{p} { p }
+        func g<T>(&p: T) -> &{p} where (T: Eq) { p }
+        func h(&p: Pair) -> &{p} Pair { p }
+    "});
+	case.diagnostics().assert_none();
+	let results = (0..3)
+		.map(|at| case.printer().ty(case.function_header(at).result.unwrap()))
+		.collect::<Vec<_>>();
+	assert_eq!(results, ["&{p}", "&{p}", "&{p} Pair"]);
+}
+
+#[test]
+fn a_borrow_origin_is_names_only() {
+	// A malformed origin fails its type, and the item is skipped, as for
+	// another malformed type (`[u8 x]`).
+	for source in [
+		"type T = &{} u8;",
+		"type T = &{p.} u8;",
+		"type T = &{p.*} u8;",
+		"type T = &{p[0]} u8;",
+		"type T = &{f(x)} u8;",
+		"type T = &{a, b} u8;",
+		"type T = &p u8;",
+	] {
+		TestCase::new(source).diagnostics().assert_codes(&[
+			DiagnosticCode::UnexpectedToken,
+			DiagnosticCode::InvalidItem,
+		]);
+	}
+}
+
 #[test]
 fn test_type_expression_forms() {
 	let case = TestCase::new(indoc! {"

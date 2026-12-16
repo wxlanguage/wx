@@ -1212,7 +1212,8 @@ impl<'a> Lowerer<'a> {
 					};
 					let loan = graph.loan(loan);
 					(loan.mode == BorrowMode::Exclusive && !loan.is_address)
-						.then_some((at, loan.origin))
+						.then_some(())
+						.and_then(|()| Some((at, loan.place()?)))
 				})
 				.collect()
 		})
@@ -5251,13 +5252,13 @@ mod tests {
 			memory heap: u32;
 			struct Text(bytes: [u8]);
 			impl Text {
-				func as_bytes<M: Memory>(&self: M::*Self) -> M::*[u8] {
+				func as_bytes<M: Memory>(&self: M::*Self) -> &{self} M::*[u8] {
 					self.bytes.&
 				}
 			}
 			struct Message(payload: [u8], header: u32);
 			func run() -> (u32, u8, u8, u32, u32) {
-				local data: heap::*[u8] = "hello";
+				local &data: heap::*[u8] = "hello";
 				local text = ptr::from_raw_parts::<P = heap::*Text>(
 					ptr::address(&data),
 					ptr::metadata(&data),
@@ -5308,13 +5309,13 @@ mod tests {
 			struct Rows(tag: u8, rows: [[u8]]);
 			func run() -> (u8, u32, u32, u8, u8, u32) {
 				// `first` is 3 bytes, `second` starts at 4.
-				local data: heap::*[u8] = [7, 8, 9, 0, 1, 0, 0, 0, 2, 0, 0, 0];
+				local &data: heap::*[u8] = [7, 8, 9, 0, 1, 0, 0, 0, 2, 0, 0, 0];
 				local pair = ptr::from_flat_parts::<P = heap::*Pair>(
 					ptr::address(&data),
 					(3, 2),
 				);
 				// `tag` at 0, then 3 rows of 2 bytes from offset 1.
-				local grid: heap::*[u8] = [5, 10, 11, 20, 21, 30, 31];
+				local &grid: heap::*[u8] = [5, 10, 11, 20, 21, 30, 31];
 				local rows = ptr::from_flat_parts::<P = heap::*Rows>(
 					ptr::address(&grid),
 					(3, 2),
@@ -5356,13 +5357,13 @@ mod tests {
 			func run() -> (u8, u32, u8, u32, u8, u8) {
 				// `title` is 2 bytes, `body` starts at 4: `header`, then
 				// `payload`'s 3 bytes.
-				local data: heap::*[u8] = [1, 2, 0, 0, 9, 0, 0, 0, 30, 31, 32];
+				local &data: heap::*[u8] = [1, 2, 0, 0, 9, 0, 0, 0, 30, 31, 32];
 				local doc = ptr::from_flat_parts::<P = heap::*Doc>(
 					ptr::address(&data),
 					(2, 3),
 				);
 				// Three texts of two bytes each.
-				local words: heap::*[u8] = [10, 11, 20, 21, 30, 31];
+				local &words: heap::*[u8] = [10, 11, 20, 21, 30, 31];
 				local texts = ptr::from_flat_parts::<P = heap::*[Text]>(
 					ptr::address(&words),
 					(3, 2),
@@ -5465,8 +5466,8 @@ mod tests {
 				(tagged.value, tagged.name.&.len(), tagged.name[1])
 			}
 			func run() -> (u8, u32, u8, u64, u32, u8) {
-				local small: heap::*[u8] = [3, 10, 11];
-				local wide: heap::*[u8] = [9, 0, 0, 0, 0, 0, 0, 0, 20, 21, 22];
+				local &small: heap::*[u8] = [3, 10, 11];
+				local &wide: heap::*[u8] = [9, 0, 0, 0, 0, 0, 0, 0, 20, 21, 22];
 				local (a, b, c) = read(
 					ptr::from_flat_parts::<P = heap::*Tagged<u8>>(
 						ptr::address(&small),
@@ -5507,7 +5508,7 @@ mod tests {
 			/// The code points of `bytes` from the end, folded as
 			/// `sum * 31 + c`, and how many there were.
 			func backwards(bytes: heap::*[u8]) -> (u32, u32) {
-				local mut it = String::from_utf8(bytes).chars().rev();
+				local mut it = String::from_utf8(&bytes).chars().rev();
 				loop (n: u32 = 0, sum: u32 = 0) {
 					local step = it.next();
 					if (step.is_none()) { break (n, sum) };
@@ -5517,7 +5518,7 @@ mod tests {
 			/// The first and last characters, then whether the iterator
 			/// left between them is done after one more from either end.
 			func ends(bytes: heap::*[u8]) -> (u32, u32, u32, u32) {
-				local mut it = String::from_utf8(bytes).chars();
+				local mut it = String::from_utf8(&bytes).chars();
 				local first = it.next();
 				local last = it.next_back();
 				local middle = it.next();
@@ -5607,7 +5608,7 @@ mod tests {
 				local narrow8: i8 = -128;
 				local byte: u8 = 255;
 				local accent: Char = 'é';
-				local near: heap::*[u8] = "|heap|";
+				local &near: heap::*[u8] = "|heap|";
 				string::Builder::new(ptr::from_flat_parts::<P = heap::*[u8]>(
 					at,
 					capacity,
@@ -5626,7 +5627,7 @@ mod tests {
 					.write_char(' ')
 					.write(byte)
 					.write(accent)
-					.write_str(&String::from_utf8_unchecked(near))
+					.write_str(&String::from_utf8_unchecked(&near))
 					.len()
 			}
 			export { write, heap as "heap" }
@@ -5916,7 +5917,7 @@ mod tests {
 			#[memory_limits{ min_pages = 1 }]
 			memory wide: u64;
 			const GREETING: heap::*String = "héllo";
-			func count<M: Memory>() -> M::Size { local s: M::*String = "wörld!"; s.char_count() }
+			func count<M: Memory>() -> M::Size { local &s: M::*String = "wörld!"; s.char_count() }
 			func run() -> (u32, u32, u32, u64, u32) {
 				local last = GREETING.chars().rev().next();
 				(
@@ -5927,7 +5928,7 @@ mod tests {
 					intrinsics::transmute(last.unwrap()),
 				)
 			}
-			func greeting() -> heap::*String { GREETING }
+			func greeting() -> &{static} heap::*String { GREETING }
 			export { run, greeting, heap as "heap" }
 		"#;
 		each_policy(source, |store, instance, memory| {
@@ -6014,14 +6015,14 @@ mod tests {
 		let source = r#"
 			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
-			func text(bytes: heap::*[u8]) -> heap::*String {
-				String::from_utf8(bytes)
+			func text(&bytes: heap::*[u8]) -> &{bytes} heap::*String {
+				String::from_utf8(&bytes)
 			}
 			func n(b: Bool) -> u32 { if (b) { 1 } else { 0 } }
 			func code(c: Char) -> u32 { intrinsics::transmute(c) }
 			func measures() -> (u32, u32, u32, u32, u32, u32, u32) {
-				local s = text(" héllo wörld ");
-				local emoji = text("a😀");
+				local &s = text(" héllo wörld ");
+				local &emoji = text("a😀");
 				(
 					s.len(),
 					s.char_count(),
@@ -6033,9 +6034,9 @@ mod tests {
 				)
 			}
 			func searches() -> (u32, u32, u32, u32, u32, u32, u32, u32) {
-				local s = text(" héllo wörld ");
-				local trimmed = s.trim_ascii();
-				local (left, right) = s.split_at(7);
+				local &s = text(" héllo wörld ");
+				local &trimmed = s.trim_ascii();
+				local (&left, &right) = s.split_at(7);
 				(
 					trimmed.len(),
 					n(trimmed.starts_with(&text("hé"))),
@@ -6104,8 +6105,8 @@ mod tests {
 		let source = r#"
 			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
-			func text(bytes: heap::*[u8]) -> heap::*String {
-				String::from_utf8(bytes)
+			func text(&bytes: heap::*[u8]) -> &{bytes} heap::*String {
+				String::from_utf8(&bytes)
 			}
 			use fmt::WriteStr;
 			func code(c: Char) -> u32 { intrinsics::transmute(c) }
@@ -6183,7 +6184,7 @@ mod tests {
 			struct String(bytes: [u8]);
 			func as_bytes<M: Memory>(s: M::*String) -> M::*[u8] { intrinsics::transmute(s) }
 			func run() -> (u32, u8) {
-				local data: heap::*[u8] = "hello";
+				local &data: heap::*[u8] = "hello";
 				local s = ptr::from_raw_parts::<P = heap::*String>(ptr::address(&data), ptr::metadata(&data));
 				local bytes = as_bytes(s);
 				(bytes.len(), bytes[4])
@@ -10791,12 +10792,12 @@ mod tests {
 				p.len()
 			}
 			func typed_repeat() -> u64 {
-				local a: wide::*[u8; TYPED] = [7; TYPED];
+				local &a: wide::*[u8; TYPED] = [7; TYPED];
 				a.len()
 			}
 			func repeat<const N: u32>() -> u64 {
-				local a: wide::*[u8; N] = [7; N];
-				local b: wide::*[u8; N] = [8; _];
+				local &a: wide::*[u8; N] = [7; N];
+				local &b: wide::*[u8; N] = [8; _];
 				a.len() * 10 + b.len()
 			}
 			func repeated() -> u64 { repeat::<N = 5>() }
@@ -10937,7 +10938,7 @@ mod tests {
 			}
 			func through_address(address: u32) -> i32 {
 				local p: heap::*Slot = intrinsics::transmute(address);
-				local number: heap::*i16 = p.signal.number.&;
+				local &number: heap::*i16 = p.signal.number.&;
 				intrinsics::transmute::<From = i16, Into = i32>(number.*)
 			}
 			func address(address: u32) -> u32 {
@@ -11207,7 +11208,7 @@ mod tests {
 		let source = r#"
 			memory heap: u32;
 			const GREETING: heap::*[u8] = "hello";
-			func greeting() -> heap::*[u8] { GREETING }
+			func greeting() -> &{static} heap::*[u8] { GREETING }
 			export { greeting as "greeting", heap as "heap" }
 		"#;
 		each_policy(source, |store, instance, memory| {
@@ -11249,7 +11250,7 @@ mod tests {
 				r#"
 				memory heap: {size};
 				const WORDS: heap::*[heap::*[u8]] = ["ab", "cde"];
-				func words() -> heap::*[heap::*[u8]] {{ WORDS }}
+				func words() -> &{{static}} heap::*[heap::*[u8]] {{ WORDS }}
 				export {{ words as "words", heap as "heap" }}
 				"#
 			);
@@ -11289,7 +11290,7 @@ mod tests {
 			memory heap: u32;
 			const A: heap::*[u8] = "same";
 			const B: heap::*[u8] = "same";
-			func both() -> (heap::*[u8], heap::*[u8]) { (A, B) }
+			func both() -> &{static} (heap::*[u8], heap::*[u8]) { (A, B) }
 			export { both as "both", heap as "heap" }
 		"#;
 		let mut strings = crate::symbols::Keyword::create_interner();
@@ -11329,11 +11330,11 @@ mod tests {
 		let source = r#"
 			memory heap: u32;
 			const WORD: [u8; 3] = "xyz";
-			func string() -> heap::*[u8] { "hi" }
-			func array() -> heap::*[u16; 3] { [1, 2, 3] }
-			func repeat() -> heap::*[u8] { [7; 4] }
-			func placed() -> heap::*[u8] { WORD }
-			func words() -> heap::*[heap::*[u8]] { ["ab", WORD] }
+			func string() -> &{static} heap::*[u8] { "hi" }
+			func array() -> &{static} heap::*[u16; 3] { [1, 2, 3] }
+			func repeat() -> &{static} heap::*[u8] { [7; 4] }
+			func placed() -> &{static} heap::*[u8] { WORD }
+			func words() -> &{static} heap::*[heap::*[u8]] { ["ab", WORD] }
 			export {
 				string as "string", array as "array", repeat as "repeat",
 				placed as "placed", words as "words", heap as "heap"
@@ -11375,9 +11376,9 @@ mod tests {
 			memory heap: u32;
 			#[memory_limits{ min_pages = 1 }]
 			memory wide: u64;
-			func hello<M: Memory>() -> M::*[u8] { "hello" }
-			func narrow() -> heap::*[u8] { hello::<M = heap>() }
-			func broad() -> wide::*[u8] { hello::<M = wide>() }
+			func hello<M: Memory>() -> &{static} M::*[u8] { "hello" }
+			func narrow() -> &{static} heap::*[u8] { hello::<M = heap>() }
+			func broad() -> &{static} wide::*[u8] { hello::<M = wide>() }
 			export { narrow as "narrow", broad as "broad", heap as "heap", wide as "wide" }
 		"#;
 		each_policy(source, |store, instance, memory| {
@@ -11400,8 +11401,8 @@ mod tests {
 		let source = r#"
 			memory heap: u32;
 			func one() -> u8 { 1 }
-			func data<T>() -> heap::*[u8] { [one()] }
-			func run() -> heap::*[u8] { data::<T = u8>() }
+			func data<T>() -> &{static} heap::*[u8] { [one()] }
+			func run() -> &{static} heap::*[u8] { data::<T = u8>() }
 			export { run as "run" }
 		"#;
 		let mut strings = crate::symbols::Keyword::create_interner();
@@ -11430,8 +11431,8 @@ mod tests {
 				const ENDS: heap::*[heap::*u8; 1] = [heap::DATA_END];
 				func end() -> heap::*u8 {{ heap::DATA_END }}
 				func next() -> heap::*u8 {{ bump.get() }}
-				func text() -> heap::*[u8] {{ TEXT }}
-				func ends() -> heap::*[heap::*u8; 1] {{ ENDS }}
+				func text() -> &{{static}} heap::*[u8] {{ TEXT }}
+				func ends() -> &{{static}} heap::*[heap::*u8; 1] {{ ENDS }}
 				func nothing() -> empty::*u8 {{ empty::DATA_END }}
 				export {{
 					end as "end", next as "next", text as "text",
@@ -11493,25 +11494,25 @@ mod tests {
 			memory heap: u32;
 			struct P(a: u8, b: u32);
 			func slice(i: u32) -> u16 {
-				local s: heap::*[u16] = [10, 20, 30];
+				local &s: heap::*[u16] = [10, 20, 30];
 				s[i]
 			}
 			func array(i: u32) -> u8 {
-				local a: heap::*[u8; 3] = "abc";
+				local &a: heap::*[u8; 3] = "abc";
 				a[i]
 			}
 			func field(i: u32) -> u32 {
-				local ps: heap::*[P] = [P(1, 2), P(3, 4)];
+				local &ps: heap::*[P] = [P(1, 2), P(3, 4)];
 				ps[i].b
 			}
-			func base() -> heap::*[u16] { [10, 20, 30] }
-			func address(i: u32) -> heap::*u16 {
-				local s: heap::*[u16] = [10, 20, 30];
-				s[i].&
+			func base() -> &{static} heap::*[u16] { [10, 20, 30] }
+			func element_address(i: u32) -> u32 {
+				local &s: heap::*[u16] = [10, 20, 30];
+				ptr::address(&s[i].&)
 			}
 			export {
 				slice as "slice", array as "array", field as "field",
-				base as "base", address as "address", heap as "heap"
+				base as "base", element_address as "address", heap as "heap"
 			}
 		"#;
 		each_policy(source, |store, instance, _| {
@@ -11607,11 +11608,11 @@ mod tests {
 			memory heap: u32;
 			memory wide: u64;
 			func at(i: u64) -> u8 {
-				local s: wide::*[u8] = "xyz";
+				local &s: wide::*[u8] = "xyz";
 				s[i]
 			}
 			func array(i: u64) -> u8 {
-				local a: wide::*[u8; 3] = "xyz";
+				local &a: wide::*[u8; 3] = "xyz";
 				a[i]
 			}
 			export { at as "at", array as "array", heap as "heap" }
@@ -11640,22 +11641,24 @@ mod tests {
 			func slice_len(s: heap::*[u32]) -> u32 { s.len() }
 			func by_path(s: heap::*[u32]) -> u32 { <[u32] as Slice>::len(&s) }
 			func array_len() -> u32 {
-				local a: heap::*[u16; 3] = [1, 2, 3];
+				local &a: heap::*[u16; 3] = [1, 2, 3];
 				a.len()
 			}
 			func first(s: heap::*[u32]) -> u32 { s.first().* }
 			func last(s: heap::*[u32]) -> u32 { s.last().* }
 			func second() -> u16 {
-				local a: heap::*[u16; 3] = [4, 5, 6];
+				local &a: heap::*[u16; 3] = [4, 5, 6];
 				a.as_slice()[1]
 			}
 			func slice_of_array_len() -> u32 {
-				local a: heap::*[u16; 3] = [4, 5, 6];
+				local &a: heap::*[u16; 3] = [4, 5, 6];
 				a.as_slice().len()
 			}
 			func overwrite(address: u32, v: u8) {
 				local a: heap::*[u8; 2] = intrinsics::transmute(address);
-				a.as_slice()[1] = v;
+				// TODO(borrow-bindings 5.3): a `&mut` result instead.
+				local slice: heap::*[u8] = intrinsics::transmute_copy(&a.as_slice());
+				slice[1] = v;
 			}
 			export {
 				slice_len as "slice_len", by_path as "by_path",
@@ -11728,17 +11731,22 @@ mod tests {
 				idx: u32,
 				v: u32,
 			) {
-				local sub = s.subslice(start, len);
+				// TODO(borrow-bindings 5.3): a `&mut` result instead.
+				local sub: heap::*[u32] =
+					intrinsics::transmute_copy(&s.subslice(start, len));
 				sub[idx] = v;
 			}
 			func arr_sub() -> u16 {
-				local a: heap::*[u16; 4] = [10, 20, 30, 40];
-				local sub = a.subslice(1, 2);
+				local &a: heap::*[u16; 4] = [10, 20, 30, 40];
+				local &sub = a.subslice(1, 2);
 				sub[0] + sub[1]
 			}
 			func arr_sub_mut(address: u32, v: u16) {
 				local a: heap::*[u16; 3] = intrinsics::transmute(address);
-				a.subslice(1, 2)[1] = v;
+				// TODO(borrow-bindings 5.3): a `&mut` result instead.
+				local sub: heap::*[u16] =
+					intrinsics::transmute_copy(&a.subslice(1, 2));
+				sub[1] = v;
 			}
 			export {
 				write_first as "write_first",
@@ -11927,7 +11935,7 @@ mod tests {
 			func chunks(len: u32, chunk: u32) -> (u32, u32, u32) {
 				local flat: heap::*[u16] =
 					ptr::slice_from_parts(intrinsics::transmute::<From = u32, Into = heap::*u16>(64), len);
-				local (m, rest) = flat.as_chunks(chunk);
+				local (&m, &rest) = flat.as_chunks(chunk);
 				(m.len(), rest.len(), m.as_flattened().len())
 			}
 			// Writes through the chunks and the rest land in the flat slice.
@@ -11935,22 +11943,28 @@ mod tests {
 				local flat: heap::*[u16] =
 					ptr::slice_from_parts(intrinsics::transmute::<From = u32, Into = heap::*u16>(64), 12);
 				flat.fill(0);
-				local (m, rest) = flat.as_chunks(chunk);
+				// TODO(borrow-bindings 5.3): `&mut` results instead.
+				local (m, rest): (heap::*[[u16]], heap::*[u16]) =
+					intrinsics::transmute_copy(&flat.as_chunks(chunk));
 				m[1][2] = 100;
-				m.as_flattened()[0] = 5;
+				local flattened: heap::*[u16] =
+					intrinsics::transmute_copy(&m.as_flattened());
+				flattened[0] = 5;
 				if (rest.len() != 0) { rest[rest.len() - 1] = 7 };
 				(flat[chunk + 2] + flat[0], flat[11])
 			}
 			func arrays() -> (u32, u8) {
-				local a: heap::*[[u8; 3]; 2] = [[1, 2, 3], [4, 5, 6]];
-				local f = a.as_flattened();
+				local &a: heap::*[[u8; 3]; 2] = [[1, 2, 3], [4, 5, 6]];
+				local &f = a.as_flattened();
 				(f.len(), f[4])
 			}
 			func wide_rows() -> (u64, u64, i64) {
 				local flat: wide::*[i64] =
 					ptr::slice_from_parts(intrinsics::transmute::<From = u64, Into = wide::*i64>(64), 6);
 				flat.fill(3);
-				local (m, _) = flat.as_chunks(3);
+				// TODO(borrow-bindings 5.3): a `&mut` result instead.
+				local (m, _): (wide::*[[i64]], wide::*[i64]) =
+					intrinsics::transmute_copy(&flat.as_chunks(3));
 				m[1][0] = 10;
 				(m.len(), m[1].&.len(), m.as_flattened()[3])
 			}
@@ -12004,7 +12018,7 @@ mod tests {
 		let source = r#"
 			#[memory_limits{ min_pages = 1 }]
 			memory heap: u32;
-			func sum<M: Memory, T: Integer>(s: M::*[T]) -> T {
+			func sum<M: Memory, T: Integer>(&s: M::*[T]) -> T {
 				loop (acc: T = 0, i: M::Size = 0) {
 					if (i == s.len()) { break acc };
 					(acc + s[i], i + 1)
@@ -12012,8 +12026,8 @@ mod tests {
 			}
 			func rem<S: PointerSize>(a: S, b: S) -> S { a % b }
 			func run() -> (i8, u64, u32, u64) {
-				local bytes: heap::*[i8] = [1, 2, 3];
-				local wides: heap::*[u64] = [10, 20];
+				local &bytes: heap::*[i8] = [1, 2, 3];
+				local &wides: heap::*[u64] = [10, 20];
 				(sum(bytes), sum(wides), rem::<S = u32>(17, 5), rem::<S = u64>(17, 5))
 			}
 			export { run as "run", heap as "heap" }
@@ -12034,11 +12048,11 @@ mod tests {
 			memory wide: u64;
 			func len(s: wide::*[u8]) -> u64 { s.len() }
 			func array_len() -> u64 {
-				local a: wide::*[u8; 5] = "hello";
+				local &a: wide::*[u8; 5] = "hello";
 				a.len()
 			}
 			func first() -> u8 {
-				local a: wide::*[u8; 5] = "hello";
+				local &a: wide::*[u8; 5] = "hello";
 				a.as_slice().first().*
 			}
 			export {
@@ -12084,7 +12098,7 @@ mod tests {
 			func implicit(x: heap::*A) -> u32 { x.y.next.z }
 			func inner_explicit(x: heap::*A) -> u32 { x.*.y.*.c.z }
 			func inner(x: heap::*A) -> u32 { x.y.c.z }
-			func address(x: heap::*A) -> heap::*u32 { x.y.next.z.& }
+			func address(&x: heap::*A) -> &{x} heap::*u32 { x.y.next.z.& }
 			func write(d: heap::*D, v: u32) { d.e.z = v; }
 			func bump(d: heap::*D) { d.e.z += 1; }
 			export {
@@ -12147,7 +12161,7 @@ mod tests {
 			func set(h: heap::*Header, i: u32, v: u16) { h.data[i] = v; }
 			func bump(h: heap::*Header, i: u32) { h.data[i] += 1; }
 			func count(h: heap::*Header) -> u32 { h.data.&.len() }
-			func address(h: heap::*Header) -> heap::*[u16; 3] { h.data.& }
+			func address(&h: heap::*Header) -> &{h} heap::*[u16; 3] { h.data.& }
 			func nth(hs: heap::*[Header], i: u32, j: u32) -> u16 {
 				hs[i].data[j]
 			}
@@ -12215,10 +12229,10 @@ mod tests {
 		let source = r#"
 			memory heap: u32;
 			const ROW: [u16; 2] = [7, 8];
-			func grid() -> heap::*[[u16; 2]] { [[1, 2], [3, 4], ROW] }
+			func grid() -> &{static} heap::*[[u16; 2]] { [[1, 2], [3, 4], ROW] }
 			func at(i: u32, j: u32) -> u16 { grid()[i][j] }
-			func words() -> heap::*[[u8; 3]; 2] { ["abc", "xyz"] }
-			func fives() -> heap::*[[u8; 2]] { [[5; 2]; 3] }
+			func words() -> &{static} heap::*[[u8; 3]; 2] { ["abc", "xyz"] }
+			func fives() -> &{static} heap::*[[u8; 2]] { [[5; 2]; 3] }
 			export {
 				grid as "grid", at as "at", words as "words", fives as "fives",
 				heap as "heap"
@@ -13035,7 +13049,7 @@ mod tests {
 				p.add(2).sub(1).addr()
 			}
 			func buf_len() -> u32 {
-				local r: heap::*[u8; PAIR_BYTES] = BUF;
+				local &r: heap::*[u8; PAIR_BYTES] = BUF;
 				r.len() * 10 + PAIR_ALIGN
 			}
 			export {
@@ -13251,21 +13265,21 @@ mod tests {
 			const PT: heap::*Point = static::<heap> Point(10, 20);
 			global G: heap::*Entry = static::<heap> Entry(static::<wide> "add", 42);
 
-			func place<M: Memory>() -> M::*Point {
+			func place<M: Memory>() -> &{static} M::*Point {
 				static::<M> Point(3, 4)
 			}
 
 			func read_const() -> i32 { PT.x + PT.y }
 			func read_global_id() -> u32 { G.get().id }
 			func read_global_name() -> wide::*String { intrinsics::transmute_copy(&G.get().name) }
-			func addr_a() -> heap::*Point { static::<heap> Point(10, 20) }
-			func addr_pt() -> heap::*Point { PT }
+			func addr_a() -> &{static} heap::*Point { static::<heap> Point(10, 20) }
+			func addr_pt() -> &{static} heap::*Point { PT }
 			func generic_sum() -> i32 {
-				local a = place::<M = heap>();
-				local b = place::<M = wide>();
+				local &a = place::<M = heap>();
+				local &b = place::<M = wide>();
 				a.x + a.y + b.x + b.y
 			}
-			func string_bytes() -> heap::*[u8; 5] {
+			func string_bytes() -> &{static} heap::*[u8; 5] {
 				static::<heap> "hello"
 			}
 			export {

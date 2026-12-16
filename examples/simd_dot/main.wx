@@ -11,8 +11,8 @@ memory data: u32;
 
 func dot<M: Memory>(a: M::*[f32], b: M::*[f32]) -> f32 {
     if (a.len() != b.len()) { trap() };
-    local (va, ta) = a.as_vectors();
-    local (vb, tb) = b.as_vectors();
+    local (&va, &ta) = a.as_vectors();
+    local (&vb, &tb) = b.as_vectors();
     local acc = loop (acc = f32x4::splat(0.0), i: M::Size = 0) {
         if (i == va.len()) { break acc };
         (acc + va[i] * vb[i], i + 1)

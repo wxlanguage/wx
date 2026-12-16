@@ -6,6 +6,14 @@ mod utf8;
 
 pub use utf8::Utf8Char;
 
+/// TEMPORARY until struct place parameters (borrow-bindings 5.2/5.3): what
+/// `value` borrows, as an owned copy the borrow checker no longer ties to its
+/// origin. `Chars` and `Builder` keep pointers derived from a borrow, and
+/// writing through a subslice needs a `&mut` result.
+func unborrowed<P: StackValue>(&value: P) -> P {
+    transmute_copy(&value)
+}
+
 /// Well-formed UTF-8, held through a pointer like the slice it wraps:
 /// `M::*String` is an address and a byte length. Its bytes are reached only
 /// through the constructors, which check them or say they need no check, so
@@ -22,16 +30,18 @@ impl String {
     /// `bytes` must be well-formed UTF-8 and stay unchanged while the string
     /// is used.
     #[inline]
-    pub func from_utf8_unchecked<M: Memory>(bytes: M::*[u8]) -> M::*Self {
-        transmute(bytes)
+    pub func from_utf8_unchecked<M: Memory>(
+        &bytes: M::*[u8],
+    ) -> &{bytes} M::*Self {
+        transmute_copy(&bytes)
     }
 
     /// `bytes` as a string. Traps unless they are well-formed UTF-8.
     #[inline]
-    pub func from_utf8<M: Memory>(bytes: M::*[u8]) -> M::*Self {
+    pub func from_utf8<M: Memory>(&bytes: M::*[u8]) -> &{bytes} M::*Self {
         if (!String::is_utf8(&bytes)) { trap() };
         // SAFETY: checked just above.
-        transmute(bytes)
+        transmute_copy(&bytes)
     }
 
     /// Whether `bytes` are well-formed UTF-8: no overlong forms, surrogates
@@ -50,7 +60,7 @@ impl String {
 
     /// The bytes of `self`.
     #[inline]
-    pub func as_bytes<M: Memory>(&self: M::*Self) -> M::*[u8] {
+    pub func as_bytes<M: Memory>(&self: M::*Self) -> &{self} M::*[u8] {
         self.bytes.&
     }
 
@@ -90,7 +100,7 @@ impl String {
     #[inline]
     pub func char_at<M: Memory>(&self: M::*Self, at: M::Size) -> Char {
         if (at >= self.len() || !self.is_char_boundary(at)) { trap() };
-        local bytes = self.as_bytes();
+        local &bytes = self.as_bytes();
         local (value, _) = utf8::decode(&bytes, at);
         value
     }
@@ -98,7 +108,7 @@ impl String {
     /// The characters of `self`, from the first.
     #[inline]
     pub func chars<M: Memory>(&self: M::*Self) -> Chars<M> {
-        Chars{ rest = self.as_bytes() }
+        Chars{ rest = unborrowed(&self.as_bytes()) }
     }
 
     /// Whether every byte of `self` is ASCII.
@@ -118,19 +128,19 @@ impl String {
         &self: M::*Self,
         start: M::Size,
         length: M::Size,
-    ) -> M::*Self {
-        local bytes = self.bytes.&.subslice(start, length);
+    ) -> &{self} M::*Self {
+        local &bytes = self.bytes.&.subslice(start, length);
         if (!self.is_char_boundary(start)) { trap() };
         if (!self.is_char_boundary(start + length)) { trap() };
         // SAFETY: the bytes of valid UTF-8 between two character boundaries
         // are valid UTF-8.
-        transmute(bytes)
+        String::from_utf8_unchecked(&bytes)
     }
 
     /// `self` split at byte `mid`: the bytes before it, then from it. Traps
     /// unless `mid` falls between characters.
     #[inline]
-    pub func split_at<M: Memory>(&self: M::*Self, mid: M::Size) -> (
+    pub func split_at<M: Memory>(&self: M::*Self, mid: M::Size) -> &{self} (
         M::*Self,
         M::*Self,
     ) {
@@ -141,8 +151,8 @@ impl String {
     #[inline]
     pub func equals<M: Memory>(&self: M::*Self, &other: M::*Self) -> Bool {
         if (self.len() != other.len()) { return False };
-        local a = self.as_bytes();
-        local b = other.as_bytes();
+        local &a = self.as_bytes();
+        local &b = other.as_bytes();
         bytes_match(&a, 0, &b)
     }
 
@@ -150,8 +160,8 @@ impl String {
     #[inline]
     pub func starts_with<M: Memory>(&self: M::*Self, &prefix: M::*Self) -> Bool {
         if (prefix.len() > self.len()) { return False };
-        local a = self.as_bytes();
-        local b = prefix.as_bytes();
+        local &a = self.as_bytes();
+        local &b = prefix.as_bytes();
         bytes_match(&a, 0, &b)
     }
 
@@ -159,8 +169,8 @@ impl String {
     #[inline]
     pub func ends_with<M: Memory>(&self: M::*Self, &suffix: M::*Self) -> Bool {
         if (suffix.len() > self.len()) { return False };
-        local a = self.as_bytes();
-        local b = suffix.as_bytes();
+        local &a = self.as_bytes();
+        local &b = suffix.as_bytes();
         bytes_match(&a, self.len() - suffix.len(), &b)
     }
 
@@ -168,8 +178,8 @@ impl String {
     pub func contains<M: Memory>(&self: M::*Self, &target: M::*Self) -> Bool {
         if (target.len() > self.len()) { return False };
         local last = self.len() - target.len();
-        local a = self.as_bytes();
-        local b = target.as_bytes();
+        local &a = self.as_bytes();
+        local &b = target.as_bytes();
         loop (at: M::Size = 0) {
             if (bytes_match(&a, at, &b)) {
                 break True;
@@ -197,7 +207,7 @@ impl String {
     }
 
     /// `self` without the ASCII whitespace it starts with.
-    pub func trim_ascii_start<M: Memory>(&self: M::*Self) -> M::*Self {
+    pub func trim_ascii_start<M: Memory>(&self: M::*Self) -> &{self} M::*Self {
         local len = self.len();
         local start = loop (at: M::Size = 0) {
             if (at == len || !self.bytes[at].is_ascii_whitespace()) {
@@ -209,7 +219,7 @@ impl String {
     }
 
     /// `self` without the ASCII whitespace it ends with.
-    pub func trim_ascii_end<M: Memory>(&self: M::*Self) -> M::*Self {
+    pub func trim_ascii_end<M: Memory>(&self: M::*Self) -> &{self} M::*Self {
         local end = loop (at: M::Size = self.len()) {
             if (at == 0 || !self.bytes[at - 1].is_ascii_whitespace()) {
                 break at;
@@ -221,7 +231,7 @@ impl String {
 
     /// `self` without the ASCII whitespace at either end.
     #[inline]
-    pub func trim_ascii<M: Memory>(&self: M::*Self) -> M::*Self {
+    pub func trim_ascii<M: Memory>(&self: M::*Self) -> &{self} M::*Self {
         self.trim_ascii_start().trim_ascii_end()
     }
 }
@@ -251,7 +261,7 @@ impl<M: Memory> Chars<M> {
     pub func rest(self: Self) -> M::*String {
         local Chars(rest) = self;
         // SAFETY: `rest` is whole characters of a valid string.
-        String::from_utf8_unchecked(rest)
+        transmute(rest)
     }
 }
 
@@ -264,7 +274,7 @@ impl<M: Memory> Chars<M>: Iterator {
         if (len == 0) { return None() };
         // SAFETY: `rest` is valid UTF-8 and starts with a character.
         local (value, width) = utf8::decode(&self.rest, 0);
-        self.rest = self.rest.subslice(width, len - width);
+        self.rest = unborrowed(&self.rest.subslice(width, len - width));
         Some(value)
     }
 }
@@ -282,7 +292,7 @@ impl<M: Memory> Chars<M>: DoubleEndedIterator {
         // SAFETY: `start` is a byte that continues no sequence, so a
         // character of valid UTF-8 starts there.
         local (value, _) = utf8::decode(&self.rest, start);
-        self.rest = self.rest.subslice(0, start);
+        self.rest = unborrowed(&self.rest.subslice(0, start));
         Some(value)
     }
 }
@@ -325,7 +335,7 @@ impl<M: Memory> Builder<M> {
     pub func finish(self: Self) -> M::*String {
         local Builder(buffer, len) = self;
         // SAFETY: the first `len` bytes are valid UTF-8 (see `Builder`).
-        String::from_utf8_unchecked(buffer.subslice(0, len))
+        transmute(unborrowed(&buffer.subslice(0, len)))
     }
 
     /// `self` with `text` written after its text, its ASCII lowercase
@@ -349,9 +359,9 @@ impl<M: Memory> Builder<M> {
         last: u8,
     ) -> Self {
         local Builder(buffer, cur_len) = self;
-        local bytes = text.as_bytes();
+        local &bytes = text.as_bytes();
         local len = bytes.len();
-        local free = buffer.subslice(cur_len, len);
+        local free = unborrowed(&buffer.subslice(cur_len, len));
         loop (at: M::Size = 0) {
             if (at == len) { break };
             local b = bytes[at];
@@ -370,8 +380,8 @@ impl<M: Memory> Builder<M>: fmt::WriteStr {
     /// One `memory.copy`; traps if `text` does not fit.
     func write_str(self: Self, &text: M::*String) -> Self {
         local Builder(buffer, len) = self;
-        local bytes = text.as_bytes();
-        local dst = buffer.subslice(len, bytes.len());
+        local &bytes = text.as_bytes();
+        local dst = unborrowed(&buffer.subslice(len, bytes.len()));
         dst.copy_from(&bytes);
         Builder{ buffer, len = len + bytes.len() }
     }
@@ -379,7 +389,7 @@ impl<M: Memory> Builder<M>: fmt::WriteStr {
     /// In UTF-8. Traps if `c` does not fit, without writing partial bytes.
     func write_char(self: Self, c: Char) -> Self {
         local Builder(buffer, len) = self;
-        local rest = buffer.subslice(len, buffer.len() - len);
+        local rest = unborrowed(&buffer.subslice(len, buffer.len() - len));
         local written = c.encode_utf8().write_to(&mut rest);
         Builder{ buffer, len = len + written }
     }

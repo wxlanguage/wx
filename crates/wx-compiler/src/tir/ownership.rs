@@ -13,8 +13,8 @@ use super::body::{
 	PatternKind, PlaceIdx, PlaceKind, ScopeIdx, TargetIdx,
 };
 use super::clauses::AssumptionEnvIdx;
-use super::decls::{FieldOwner, FunctionIdx};
-use super::signatures::Semantics;
+use super::decls::{FieldIdx, FieldOwner, FunctionIdx};
+use super::signatures::{ResultBorrow, ResultOrigin, Semantics};
 use super::types::{Type, TypeIndex};
 use crate::ast::BinaryOp;
 use crate::diagnostics::{DiagnosticCode, SourceSpan, TextSpan};
@@ -113,14 +113,41 @@ impl BindingMode {
 #[cfg_attr(any(debug_assertions, test), derive(Debug))]
 pub struct Loan {
 	pub mode: BorrowMode,
-	/// The place in `Body::places` being borrowed.
-	pub origin: PlaceIdx,
+	/// What is borrowed: a place of this body, or the caller's.
+	pub origin: LoanOrigin,
 	/// Parent loan if this loan reborrows another borrowed binding.
 	pub parent: Option<LoanId>,
-	/// Expression that created this loan (`&x`, `x.&mut`, or a method call).
-	pub site: ExprIdx,
 	/// `true` for `.&` / `.&mut` (address borrow `M::*T`), `false` for `&` / `&mut`.
 	pub is_address: bool,
+}
+
+/// What a [`Loan`] borrows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(any(debug_assertions, test), derive(Debug))]
+pub enum LoanOrigin {
+	/// A place in `Body::places`, borrowed at `site`: `&x`, `x.&mut`, a
+	/// receiver, or a call whose result borrows the place of an argument.
+	Place { place: PlaceIdx, site: ExprIdx },
+	/// What a borrowing parameter holds from its caller: a place outside
+	/// the body, so nothing in the body conflicts with it. Whatever the
+	/// body derives from the parameter reborrows it, so a value carrying it
+	/// came from that parameter.
+	Parameter(ParamIdx),
+	/// Data in a memory's data segment, at `site`: a literal, `static::<M>`,
+	/// or a call whose result is `&{static}`. Every evaluation reaches the
+	/// same bytes and nothing ends them, so the loan is shared, conflicts
+	/// with nothing in the body, and may be returned as any shared result.
+	Static { site: ExprIdx },
+}
+
+impl Loan {
+	/// The place of this body the loan borrows, if it borrows one.
+	pub fn place(&self) -> Option<PlaceIdx> {
+		match self.origin {
+			LoanOrigin::Place { place, .. } => Some(place),
+			LoanOrigin::Parameter(_) | LoanOrigin::Static { .. } => None,
+		}
+	}
 }
 
 /// A contiguous run of [`LoanSlot`]s in [`BorrowGraph::compound_slots`].
@@ -172,7 +199,6 @@ pub struct WriteBack {
 pub struct BorrowGraph {
 	loans: Vec<Loan>,
 	compound_slots: Vec<LoanSlot>,
-	local_modes: Vec<BindingMode>,
 	local_slots: Vec<LoanSlot>,
 	write_backs: Vec<WriteBack>,
 }
@@ -182,7 +208,6 @@ impl BorrowGraph {
 		Self {
 			loans: Vec::new(),
 			compound_slots: Vec::new(),
-			local_modes: vec![BindingMode::Owned; local_count],
 			local_slots: vec![LoanSlot::Owned; local_count],
 			write_backs: Vec::new(),
 		}
@@ -212,14 +237,6 @@ impl BorrowGraph {
 	pub fn compound_slots(&self, range: SlotRange) -> &[LoanSlot] {
 		&self.compound_slots
 			[range.start as usize..(range.start + range.len) as usize]
-	}
-
-	pub fn set_local_mode(&mut self, local: LocalIdx, mode: BindingMode) {
-		self.local_modes[usize::from(local)] = mode;
-	}
-
-	pub fn local_mode(&self, local: LocalIdx) -> BindingMode {
-		self.local_modes[usize::from(local)]
 	}
 
 	pub fn set_local_slot(&mut self, local: LocalIdx, slot: LoanSlot) {
@@ -738,14 +755,6 @@ pub(super) fn check_body_ownership(
 	let liveness = Liveness::compute(body);
 	let mut graph = BorrowGraph::new(local_count);
 
-	// Initialize parameter binding modes from `FunctionSignature::param_mode`.
-	for (idx, &local_opt) in body.params().iter().enumerate() {
-		let mode = sema.functions[usize::from(function)].param_mode(idx);
-		if let Some(local) = local_opt {
-			graph.set_local_mode(local, mode);
-		}
-	}
-
 	let mut target_for_construct = vec![None; expr_count];
 	for (idx, target) in body.targets().iter().enumerate() {
 		let t = TargetIdx::new(idx as u32);
@@ -763,6 +772,7 @@ pub(super) fn check_body_ownership(
 		sema,
 		strings,
 		body,
+		function,
 		file_id,
 		env,
 		liveness: &liveness,
@@ -781,10 +791,10 @@ pub(super) fn check_body_ownership(
 		for local in body.params().iter().flatten() {
 			state.initialized.insert(*local);
 		}
+		checker.hold_incoming_loans();
 		let root = body.root();
 		let root_slot = checker.check_expr(root, &mut state, UseKind::Move);
-		// Returning a borrow from the function tail is disallowed in v1.
-		checker.check_no_escape(root_slot, body.span(root), Escape::Return);
+		checker.check_return(root_slot, body.span(root));
 	}
 
 	graph
@@ -861,11 +871,25 @@ impl FlowState {
 	}
 }
 
+/// Why a place cannot be written through a `&mut` borrow.
+#[derive(Clone, Copy)]
+enum WriteDenial {
+	Static,
+	/// The place is reached through a binding declared `&`.
+	SharedBorrow(LocalIdx),
+	/// An owned binding without `mut`.
+	ImmutableBinding(LocalIdx),
+	/// A field without `mut`, of a struct or an enum's repr.
+	ImmutableField {
+		owner: FieldOwner,
+		field: FieldIdx,
+	},
+}
+
 /// Where a value goes that may not hold a borrow: v1 has no origins in
 /// types, so a borrow cannot be returned or stored.
 #[derive(Clone, Copy)]
 enum Escape {
-	Return,
 	ArrayElement,
 	ArrayRepeat,
 	Static,
@@ -880,7 +904,6 @@ enum Escape {
 impl Escape {
 	fn message(self) -> &'static str {
 		match self {
-			Self::Return => "cannot return a borrowed value",
 			Self::ArrayElement => {
 				"cannot store a borrowed value in an array literal"
 			}
@@ -1006,6 +1029,9 @@ struct OwnershipChecker<'a> {
 	sema: &'a mut Semantics,
 	strings: &'a StringInterner,
 	body: &'a Body,
+	/// The function whose body this is: its result says what may be
+	/// returned borrowed.
+	function: FunctionIdx,
 	file_id: FileId,
 	env: AssumptionEnvIdx,
 	liveness: &'a Liveness,
@@ -1058,6 +1084,22 @@ impl OwnershipChecker<'_> {
 			.filter(|&copy_out| copy_out != TypeIndex::ERROR)
 	}
 
+	/// Where a loan is made: its borrow expression, or the parameter a
+	/// caller's borrow comes in through.
+	fn loan_span(&self, loan: &Loan) -> TextSpan {
+		match loan.origin {
+			LoanOrigin::Place { site, .. } | LoanOrigin::Static { site } => {
+				self.body.span(site)
+			}
+			LoanOrigin::Parameter(param) => {
+				match self.body.params()[usize::from(param)] {
+					Some(local) => self.body.local(local).name.span,
+					None => self.body.span(self.body.root()),
+				}
+			}
+		}
+	}
+
 	fn span_of(&self, span: TextSpan) -> SourceSpan {
 		SourceSpan::new(self.file_id, span)
 	}
@@ -1078,7 +1120,10 @@ impl OwnershipChecker<'_> {
 	) -> Option<LoanId> {
 		for ancestor in self.graph.loan_chain(loan_id) {
 			let loan = self.graph.loan(ancestor);
-			if self.body.place_root_local(loan.origin) == Some(target)
+			if loan
+				.place()
+				.and_then(|place| self.body.place_root_local(place))
+				== Some(target)
 				&& access.conflicts_with(loan.mode)
 			{
 				return Some(ancestor);
@@ -1197,7 +1242,7 @@ impl OwnershipChecker<'_> {
 			BorrowMode::Exclusive => "exclusive",
 		};
 		let site = self.span_of(at_span);
-		let loan_site = self.span_of(self.body.span(loan.site));
+		let loan_site = self.span_of(self.loan_span(&loan));
 		self.sema.diagnostics.push(
 			Diagnostic::error()
 				.with_code(DiagnosticCode::BorrowConflict.code())
@@ -1223,20 +1268,21 @@ impl OwnershipChecker<'_> {
 		at_span: TextSpan,
 		escape: Escape,
 	) {
+		// Static data may hold static data: both live as long, and both
+		// are read-only.
+		let into_static = matches!(
+			escape,
+			Escape::ArrayElement | Escape::ArrayRepeat | Escape::Static
+		);
 		let mut escaped = None;
 		self.graph.for_each_loan(slot, |loan_id| {
-			if escaped.is_none() {
-				let loan = self.graph.loan(loan_id);
-				// In v1, shared address-of (`.&`) is allowed to escape until
-				// v2 adds return origins for sub-pointers (`subslice`, `first`).
-				if !(loan.is_address && loan.mode == BorrowMode::Shared) {
-					escaped = Some(loan_id);
-				}
+			if !(into_static && self.is_static(loan_id)) {
+				escaped.get_or_insert(loan_id);
 			}
 		});
 		if let Some(loan_id) = escaped {
 			let loan_site =
-				self.span_of(self.body.span(self.graph.loan(loan_id).site));
+				self.span_of(self.loan_span(self.graph.loan(loan_id)));
 			let site = self.span_of(at_span);
 			self.sema.diagnostics.push(
 				Diagnostic::error()
@@ -1255,50 +1301,48 @@ impl OwnershipChecker<'_> {
 		}
 	}
 
-	fn is_place_writable(&mut self, place: PlaceIdx) -> bool {
+	/// Why `place` cannot be written, if it cannot: what its root binding
+	/// is declared, or the first field on the way that is not `mut`. The
+	/// binding is named before the field, as the first thing to fix.
+	fn write_denial(&self, place: PlaceIdx) -> Option<WriteDenial> {
+		let mut field_denial = None;
 		let mut at = place;
-		loop {
-			let data = *self.body.place(at);
-			match data.kind {
-				PlaceKind::Static(_) => return false,
-				PlaceKind::Temp(_) => return true,
+		let root_denial = loop {
+			match self.body.place(at).kind {
+				PlaceKind::Static(_) => break Some(WriteDenial::Static),
+				PlaceKind::Temp(_) => break None,
 				PlaceKind::Local(local) => {
 					// Reported: what it holds is unknown.
 					if self.graph.local_slot(local) == LoanSlot::Error {
-						return true;
+						break None;
 					}
-					let mode = self.graph.local_mode(local);
-					match mode {
+					let data = self.body.local(local);
+					break match data.mode {
 						BindingMode::Borrowed(BorrowMode::Shared) => {
-							return false;
+							Some(WriteDenial::SharedBorrow(local))
 						}
-						// What a name may mutate is said where it is
-						// declared: holding a `&mut` borrow is not enough.
-						BindingMode::Borrowed(BorrowMode::Exclusive) => {
-							return self.body.local(local).mode == mode;
-						}
+						BindingMode::Borrowed(BorrowMode::Exclusive) => None,
 						BindingMode::Owned => {
-							let root_ty = self.body.shallow_resolve_ty(
-								&self.sema.types,
-								self.body.local(local).ty,
-							);
+							let ty = self
+								.body
+								.shallow_resolve_ty(&self.sema.types, data.ty);
 							let is_owned_ptr = matches!(
-								self.sema.types.resolve(root_ty),
+								self.sema.types.resolve(ty),
 								Type::Pointer { .. }
 							);
-							return is_owned_ptr
-								|| self.body.local(local).mut_span.is_some();
+							(!is_owned_ptr && data.mut_span.is_none())
+								.then_some(WriteDenial::ImmutableBinding(local))
 						}
-					}
+					};
 				}
 				PlaceKind::Deref { pointer, .. } => {
-					if let Some(root) = self.body.expr_root_local(pointer)
-						&& self.graph.local_mode(root)
-							== BindingMode::Borrowed(BorrowMode::Shared)
-					{
-						return false;
-					}
-					return true;
+					break self.body.expr_root_local(pointer).and_then(
+						|root| {
+							(self.body.local(root).mode
+								== BindingMode::Borrowed(BorrowMode::Shared))
+							.then_some(WriteDenial::SharedBorrow(root))
+						},
+					);
 				}
 				PlaceKind::Field { object, field, .. } => {
 					let object_ty = self.body.shallow_resolve_ty(
@@ -1314,17 +1358,17 @@ impl OwnershipChecker<'_> {
 						}
 						_ => None,
 					};
-					if let Some(owner) = owner {
-						let fields = owner.fields(&self.sema.decls);
-						if self
+					if let Some(owner) = owner
+						&& field_denial.is_none()
+						&& self
 							.sema
 							.decls
 							.fields
-							.mut_span(fields, field)
+							.mut_span(owner.fields(&self.sema.decls), field)
 							.is_none()
-						{
-							return false;
-						}
+					{
+						field_denial =
+							Some(WriteDenial::ImmutableField { owner, field });
 					}
 					at = object;
 				}
@@ -1332,22 +1376,95 @@ impl OwnershipChecker<'_> {
 					at = object;
 				}
 			}
-		}
+		};
+		root_denial.or(field_denial)
 	}
 
+	/// Reports taking `&mut` of a place that `denial` says cannot be
+	/// written.
+	fn report_write_denial(&mut self, site_expr: ExprIdx, denial: WriteDenial) {
+		let site = self.span_of(self.body.span(site_expr));
+		let diagnostic = match denial {
+			WriteDenial::Static => Diagnostic::error().with_message(
+				"cannot take exclusive borrow `&mut` of static data",
+			),
+			WriteDenial::SharedBorrow(local) => Diagnostic::error()
+				.with_message(format!(
+					"cannot mutably borrow `{}` through a shared borrow",
+					self.local_name(local)
+				)),
+			WriteDenial::ImmutableBinding(local) => {
+				let name = self.local_name(local);
+				Diagnostic::error()
+					.with_message(format!(
+						"cannot take exclusive borrow `&mut` of immutable \
+						 `{name}`"
+					))
+					.with_label(
+						self.span_of(self.body.local(local).name.span)
+							.secondary_label()
+							.with_message(format!("declare it `mut {name}`")),
+					)
+			}
+			WriteDenial::ImmutableField { owner, field } => {
+				let decls = &self.sema.decls;
+				let fields = owner.fields(decls);
+				let name = decls
+					.fields
+					.name(fields, field)
+					.and_then(|name| self.strings.resolve(name))
+					.unwrap_or("_");
+				let owner_name = self
+					.strings
+					.resolve(decls.item(owner.loc(decls)).name.inner)
+					.unwrap_or("_");
+				// A repr is never `mut`: its value is one of the variants.
+				let hint = match owner {
+					FieldOwner::Struct(_) => format!("declare it `mut {name}`"),
+					FieldOwner::Enum(_) => {
+						"a repr cannot be `mut`; assign a variant instead"
+							.to_owned()
+					}
+				};
+				let declared = SourceSpan::new(
+					decls.file_id(owner.loc(decls)),
+					decls.fields.name_span(fields, field),
+				);
+				Diagnostic::error()
+					.with_message(format!(
+						"cannot take exclusive borrow `&mut` of immutable \
+						 field `{name}` of {} `{owner_name}`",
+						owner.noun()
+					))
+					.with_label(declared.secondary_label().with_message(hint))
+			}
+		};
+		self.sema.diagnostics.push(
+			diagnostic
+				.with_code(DiagnosticCode::CannotMutateImmutable.code())
+				.with_label(site.primary_label()),
+		);
+	}
+
+	/// `held` is what the value the place is reached from holds, when no
+	/// local roots it: a temporary or a pointer computed by a call. A
+	/// borrow of such a place reborrows what that value borrows.
 	fn create_borrow(
 		&mut self,
 		site_expr: ExprIdx,
 		origin: PlaceIdx,
+		held: LoanSlot,
 		mode: BorrowMode,
 		is_address: bool,
 		state: &FlowState,
 	) -> LoanId {
-		let mut parent_loan = None;
+		let mut parent_loan = match held {
+			LoanSlot::Loan(loan) => Some(loan),
+			_ => None,
+		};
 
 		if let Some(root) = self.body.place_root_local(origin) {
 			self.check_not_moved(root, site_expr, state);
-			let root_mode = self.graph.local_mode(root);
 
 			// If borrowing a binding that itself holds a loan, chain as a
 			// reborrow in the borrow graph.
@@ -1355,45 +1472,10 @@ impl OwnershipChecker<'_> {
 				parent_loan = Some(existing);
 			}
 
-			// Cannot take `&mut` from a `&` binding.
 			if mode == BorrowMode::Exclusive
-				&& root_mode == BindingMode::Borrowed(BorrowMode::Shared)
+				&& let Some(denial) = self.write_denial(origin)
 			{
-				let name = self.local_name(root).to_owned();
-				let site = self.span_of(self.body.span(site_expr));
-				self.sema.diagnostics.push(
-					Diagnostic::error()
-						.with_code(DiagnosticCode::CannotMutateImmutable.code())
-						.with_message(format!(
-							"cannot mutably borrow `{name}` through a \
-							 shared borrow"
-						))
-						.with_label(site.primary_label()),
-				);
-			} else if mode == BorrowMode::Exclusive
-				&& !self.is_place_writable(origin)
-			{
-				let name = self.local_name(root).to_owned();
-				let site = self.span_of(self.body.span(site_expr));
-				let declared = self.span_of(self.body.local(root).name.span);
-				let hint = match root_mode {
-					BindingMode::Borrowed(BorrowMode::Exclusive) => {
-						format!("declare it `&mut {name}`")
-					}
-					_ => format!("declare it `mut {name}`"),
-				};
-				self.sema.diagnostics.push(
-					Diagnostic::error()
-						.with_code(DiagnosticCode::CannotMutateImmutable.code())
-						.with_message(format!(
-							"cannot take exclusive borrow `&mut` of \
-							 immutable `{name}`"
-						))
-						.with_label(site.primary_label())
-						.with_label(
-							declared.secondary_label().with_message(hint),
-						),
-				);
+				self.report_write_denial(site_expr, denial);
 			}
 
 			self.check_access(
@@ -1405,24 +1487,18 @@ impl OwnershipChecker<'_> {
 				None,
 			);
 		} else if mode == BorrowMode::Exclusive
-			&& !self.is_place_writable(origin)
+			&& let Some(denial) = self.write_denial(origin)
 		{
-			let site = self.span_of(self.body.span(site_expr));
-			self.sema.diagnostics.push(
-				Diagnostic::error()
-					.with_code(DiagnosticCode::CannotMutateImmutable.code())
-					.with_message(
-						"cannot take exclusive borrow `&mut` of static data",
-					)
-					.with_label(site.primary_label()),
-			);
+			self.report_write_denial(site_expr, denial);
 		}
 
 		let loan = self.graph.push_loan(Loan {
 			mode,
-			origin,
+			origin: LoanOrigin::Place {
+				place: origin,
+				site: site_expr,
+			},
 			parent: parent_loan,
-			site: site_expr,
 			is_address,
 		});
 		self.check_in_flight(site_expr, loan);
@@ -1440,28 +1516,36 @@ impl OwnershipChecker<'_> {
 			| ExprKind::Int(_)
 			| ExprKind::Float(_)
 			| ExprKind::Char(_)
-			| ExprKind::String(_)
-			| ExprKind::Const { .. }
 			| ExprKind::AbstractConst { .. }
 			| ExprKind::ConstParam { .. }
 			| ExprKind::NextDiscriminant(_)
 			| ExprKind::Global(_)
-			| ExprKind::Memory(_)
-			| ExprKind::Function { .. } => LoanSlot::Owned,
+			| ExprKind::Memory(_) => LoanSlot::Owned,
+
+			ExprKind::String(_) | ExprKind::Const { .. } => {
+				self.static_data(expr)
+			}
+
+			ExprKind::Function { function, .. } => {
+				self.check_function_value(expr, function);
+				LoanSlot::Owned
+			}
 
 			ExprKind::Local(local) => {
 				self.check_local_use(expr, local, state, use_kind)
 			}
 
 			ExprKind::Borrow { mode, place } => {
-				self.check_place_exprs(place, state);
-				let loan = self.create_borrow(expr, place, mode, false, state);
+				let held = self.check_place_exprs(place, state);
+				let loan =
+					self.create_borrow(expr, place, held, mode, false, state);
 				LoanSlot::Loan(loan)
 			}
 
 			ExprKind::AddressOf { place, mode } => {
-				self.check_place_exprs(place, state);
-				let loan = self.create_borrow(expr, place, mode, true, state);
+				let held = self.check_place_exprs(place, state);
+				let loan =
+					self.create_borrow(expr, place, held, mode, true, state);
 				LoanSlot::Loan(loan)
 			}
 
@@ -1527,7 +1611,7 @@ impl OwnershipChecker<'_> {
 						Escape::ArrayElement,
 					);
 				}
-				LoanSlot::Owned
+				self.static_data(expr)
 			}
 
 			ExprKind::ArrayRepeat { value, count } => {
@@ -1540,7 +1624,7 @@ impl OwnershipChecker<'_> {
 				if let Some(count) = count {
 					self.check_expr(count, state, UseKind::Move);
 				}
-				LoanSlot::Owned
+				self.static_data(expr)
 			}
 
 			ExprKind::Static { value } => {
@@ -1550,7 +1634,7 @@ impl OwnershipChecker<'_> {
 					self.body.span(value),
 					Escape::Static,
 				);
-				LoanSlot::Owned
+				self.static_data(expr)
 			}
 
 			ExprKind::MaterializeSingleton { expr: inner, .. } => {
@@ -1611,10 +1695,7 @@ impl OwnershipChecker<'_> {
 				method: function,
 				args,
 				..
-			} => {
-				self.check_call(expr, function, None, args, state);
-				LoanSlot::Owned
-			}
+			} => self.check_call(expr, function, None, args, state),
 
 			ExprKind::MethodCall {
 				function,
@@ -1627,10 +1708,7 @@ impl OwnershipChecker<'_> {
 				receiver,
 				args,
 				..
-			} => {
-				self.check_call(expr, function, Some(receiver), args, state);
-				LoanSlot::Owned
-			}
+			} => self.check_call(expr, function, Some(receiver), args, state),
 
 			ExprKind::CallRef { callee, args } => {
 				self.check_expr(callee, state, UseKind::Move);
@@ -1880,11 +1958,7 @@ impl OwnershipChecker<'_> {
 			ExprKind::Return { value } => {
 				if let Some(value) = value {
 					let slot = self.check_expr(value, state, UseKind::Move);
-					self.check_no_escape(
-						slot,
-						self.body.span(value),
-						Escape::Return,
-					);
+					self.check_return(slot, self.body.span(value));
 				}
 				state.reachable = false;
 				LoanSlot::Owned
@@ -1913,8 +1987,8 @@ impl OwnershipChecker<'_> {
 					self.body.span(value),
 					Escape::Store,
 				);
-				self.check_place_exprs(place, state);
-				self.check_mem_store_target(expr, place, state);
+				let held = self.check_place_exprs(place, state);
+				self.check_mem_store_target(expr, place, held, state);
 				LoanSlot::Owned
 			}
 
@@ -1930,8 +2004,8 @@ impl OwnershipChecker<'_> {
 			| ExprKind::ConcreteCompoundStore { place, value, .. }
 			| ExprKind::AbstractCompoundStore { place, value, .. } => {
 				self.check_expr(value, state, UseKind::Move);
-				self.check_place_exprs(place, state);
-				self.check_mem_store_target(expr, place, state);
+				let held = self.check_place_exprs(place, state);
+				self.check_mem_store_target(expr, place, held, state);
 				LoanSlot::Owned
 			}
 		}
@@ -1945,19 +2019,49 @@ impl OwnershipChecker<'_> {
 		use_kind: UseKind,
 	) -> LoanSlot {
 		let slot = self.graph.local_slot(local);
-		let mode = self.graph.local_mode(local);
-		let is_copy = self.is_copy(self.body.local(local).ty);
-
+		let mode = self.body.local(local).mode;
 		if !self.check_not_moved(local, expr, state) {
 			// Reported: what it held is unknown, as after a mismatch.
 			return LoanSlot::Error;
 		}
 
+		// A name passes bare only the mode it is declared with, so a `&mut`
+		// one goes to a `&` parameter as `&name`, `Copy` or not: a callee
+		// that starts to mutate shows at the call. (The type checker lends
+		// it to a `&mut` parameter as `&mut name`.)
+		if use_kind == UseKind::BorrowedArgument(BorrowMode::Shared)
+			&& mode == BindingMode::Borrowed(BorrowMode::Exclusive)
+		{
+			let name = self.local_name(local).to_owned();
+			let label = match slot {
+				LoanSlot::Loan(_) => self.expected_found(
+					BindingMode::Borrowed(BorrowMode::Shared),
+					slot,
+				),
+				// A `Copy` parameter holds no loan: its origin is the
+				// caller's, named here by the parameter.
+				_ => format!("expected `&`, found `&mut{{{name}}}`"),
+			};
+			let site = self.span_of(self.body.span(expr));
+			self.sema.diagnostics.push(
+				Diagnostic::error()
+					.with_code(DiagnosticCode::OwnershipMismatch.code())
+					.with_message("mismatched ownership")
+					.with_label(site.primary_label().with_message(label))
+					.with_note(format!("pass it as `&{name}`")),
+			);
+			return LoanSlot::Error;
+		}
+
+		let site = self.body.span(expr);
+		// Read in place (`s.field`), or read as a copy: a `Copy` value, or a
+		// shared borrow of one on the stack, which lowers to a copy. What
+		// it borrows stays borrowed while the binding is live; the value
+		// read holds nothing.
 		if use_kind == UseKind::Place {
-			// Place use (e.g. `s.field` read): only check against active `&mut` loans.
 			self.check_access(
 				expr,
-				self.body.span(expr),
+				site,
 				state,
 				local,
 				Access::Read,
@@ -1965,117 +2069,68 @@ impl OwnershipChecker<'_> {
 			);
 			return slot;
 		}
-
-		// If `local` holds a borrow (or compound tuple of borrows), using it
-		// passes its loan slot along (e.g. `local args = (&a, &mut b); call(args)`).
-		if !matches!(slot, LoanSlot::Owned) {
+		let is_copy = self.is_copy(self.body.local(local).ty);
+		let is_value = match slot {
+			LoanSlot::Owned => true,
+			LoanSlot::Loan(loan) => {
+				let loan = self.graph.loan(loan);
+				loan.mode == BorrowMode::Shared && !loan.is_address
+			}
+			LoanSlot::Compound(_) | LoanSlot::Error => false,
+		};
+		if is_copy && is_value {
 			self.check_access(
 				expr,
-				self.body.span(expr),
+				site,
+				state,
+				local,
+				Access::Read,
+				Some(local),
+			);
+			return LoanSlot::Owned;
+		}
+
+		// A binding holding a borrow, or a tuple of them, passes it on:
+		// whoever it goes to moves it (`hand_over`).
+		if slot != LoanSlot::Owned {
+			self.check_access(
+				expr,
+				site,
 				state,
 				local,
 				Access::Use,
 				Some(local),
 			);
-			match use_kind {
-				// A name passes bare only the mode it is declared with: a
-				// `&mut` borrow lends through a name declared `&mut`, which
-				// the type checker writes as a borrow of it, and to a `&`
-				// parameter only as `&name`.
-				UseKind::BorrowedArgument(expected)
-					if self.holds_exclusive(slot) =>
-				{
-					let name = self.local_name(local).to_owned();
-					let site = self.span_of(self.body.span(expr));
-					let diagnostic = match expected {
-						BorrowMode::Exclusive => Diagnostic::error()
-							.with_message(format!(
-								"`{name}` holds a `&mut` borrow but is not \
-								 declared `&mut`, so it cannot lend it"
-							))
-							.with_label(site.primary_label())
-							.with_label(
-								self.span_of(self.body.local(local).name.span)
-									.secondary_label()
-									.with_message(format!(
-										"declare it `&mut {name}`"
-									)),
-							),
-						BorrowMode::Shared => Diagnostic::error()
-							.with_message(format!(
-								"mismatched argument mode: parameter expects \
-								 {}, found {}",
-								BindingMode::Borrowed(BorrowMode::Shared)
-									.label(),
-								BindingMode::Borrowed(BorrowMode::Exclusive)
-									.label(),
-							))
-							.with_label(
-								site.primary_label()
-									.with_message("pass with `&` here"),
-							),
-					};
+			if let UseKind::BorrowedArgument(expected) = use_kind {
+				// An owned tuple holding a `&mut` borrow is not a borrow.
+				if self.holds_exclusive(slot) {
+					let label = self
+						.expected_found(BindingMode::Borrowed(expected), slot);
 					self.sema.diagnostics.push(
-						diagnostic.with_code(
-							DiagnosticCode::BorrowModeMismatch.code(),
-						),
+						Diagnostic::error()
+							.with_code(DiagnosticCode::OwnershipMismatch.code())
+							.with_message("mismatched ownership")
+							.with_label(
+								self.span_of(site)
+									.primary_label()
+									.with_message(label),
+							),
 					);
 					return LoanSlot::Error;
 				}
-				UseKind::BorrowedArgument(_) => {
-					let mut passed = SmallVec::<[LoanId; 4]>::new();
-					self.graph.for_each_loan(slot, |id| passed.push(id));
-					for loan in passed {
-						self.check_in_flight(expr, loan);
-					}
+				let mut passed = SmallVec::<[LoanId; 4]>::new();
+				self.graph.for_each_loan(slot, |id| passed.push(id));
+				for loan in passed {
+					self.check_in_flight(expr, loan);
 				}
-				// Read here; whoever the borrow goes on to moves it
-				// (`hand_over`).
-				UseKind::Move | UseKind::Place => {}
 			}
 			return slot;
 		}
 
-		// Plain value use: either Copy (read) or Move.
-		if is_copy {
-			self.check_access(
-				expr,
-				self.body.span(expr),
-				state,
-				local,
-				Access::Read,
-				Some(local),
-			);
-			return LoanSlot::Owned;
-		}
-
-		// Non-Copy value in Move position.
-		if !mode.is_owned() {
-			let name = self.local_name(local).to_owned();
-			let site = self.span_of(self.body.span(expr));
-			self.sema.diagnostics.push(
-				Diagnostic::error()
-					.with_code(DiagnosticCode::UseAfterMove.code())
-					.with_message(format!(
-						"cannot move out of borrowed binding `{name}`"
-					))
-					.with_label(
-						site.primary_label()
-							.with_message("move of borrowed value here"),
-					),
-			);
-			return LoanSlot::Owned;
-		}
-
-		self.check_access(
-			expr,
-			self.body.span(expr),
-			state,
-			local,
-			Access::Move,
-			Some(local),
-		);
-
+		// An owned value moves. A binding declared `&` or `&mut` holds a
+		// borrow, or an error once its value did not match.
+		debug_assert!(mode.is_owned(), "a borrowed binding holds a borrow");
+		self.check_access(expr, site, state, local, Access::Move, Some(local));
 		state.moved.insert(local);
 		state.moved_at[usize::from(local)] = Some(expr);
 		LoanSlot::Owned
@@ -2092,7 +2147,7 @@ impl OwnershipChecker<'_> {
 		}
 		match self.body.kind(target) {
 			ExprKind::Local(local) => {
-				if self.graph.local_mode(local)
+				if self.body.local(local).mode
 					== BindingMode::Borrowed(BorrowMode::Shared)
 				{
 					let name = self.local_name(local).to_owned();
@@ -2123,7 +2178,7 @@ impl OwnershipChecker<'_> {
 			_ => {
 				if let Some(root) = self.body.expr_root_local(target) {
 					self.check_not_moved(root, target, state);
-					if self.graph.local_mode(root)
+					if self.body.local(root).mode
 						== BindingMode::Borrowed(BorrowMode::Shared)
 					{
 						let name = self.local_name(root).to_owned();
@@ -2155,13 +2210,12 @@ impl OwnershipChecker<'_> {
 	}
 
 	/// An assignment writes its root local, which must say so where it is
-	/// declared: an owned one `mut`, one holding a `&mut` borrow `&mut`.
-	/// A shared borrow is reported by the caller, as never writable.
+	/// declared: an owned one `mut`, a borrowed one `&mut`. A shared borrow
+	/// is reported by the caller, as never writable.
 	fn check_writable_binding(&mut self, target: ExprIdx, local: LocalIdx) {
 		let data = *self.body.local(local);
-		let held = self.graph.local_mode(local);
 		if data.mut_span.is_some()
-			|| held == BindingMode::Borrowed(BorrowMode::Shared)
+			|| data.mode == BindingMode::Borrowed(BorrowMode::Shared)
 		{
 			return;
 		}
@@ -2176,12 +2230,6 @@ impl OwnershipChecker<'_> {
 			self.check_assignable_borrow(&name, data.ty, site, declared);
 			return;
 		}
-		let hint = match held {
-			BindingMode::Borrowed(BorrowMode::Exclusive) => {
-				format!("declare it `&mut {name}`")
-			}
-			_ => format!("declare it `mut {name}`"),
-		};
 		self.sema.diagnostics.push(
 			Diagnostic::error()
 				.with_code(DiagnosticCode::CannotMutateImmutable.code())
@@ -2189,7 +2237,11 @@ impl OwnershipChecker<'_> {
 					"cannot assign to immutable local `{name}`"
 				))
 				.with_label(site.primary_label())
-				.with_label(declared.secondary_label().with_message(hint)),
+				.with_label(
+					declared
+						.secondary_label()
+						.with_message(format!("declare it `mut {name}`")),
+				),
 		);
 	}
 
@@ -2247,56 +2299,82 @@ impl OwnershipChecker<'_> {
 		);
 	}
 
+	/// `held` is what the pointer written through holds when no local
+	/// roots it: a temporary's shared borrow, such as a literal's, is
+	/// read-only as a shared binding is.
 	fn check_mem_store_target(
 		&mut self,
 		store_expr: ExprIdx,
 		place: PlaceIdx,
+		held: LoanSlot,
 		state: &FlowState,
 	) {
-		if let Some(root) = self.body.place_root_local(place) {
-			self.check_not_moved(root, store_expr, state);
-			if self.graph.local_mode(root)
-				== BindingMode::Borrowed(BorrowMode::Shared)
-			{
-				let name = self.local_name(root).to_owned();
+		let Some(root) = self.body.place_root_local(place) else {
+			let mut shared = false;
+			self.graph.for_each_loan(held, |id| {
+				shared |= self.graph.loan(id).mode == BorrowMode::Shared;
+			});
+			if shared {
 				let site = self.span_of(self.body.span(store_expr));
 				self.sema.diagnostics.push(
 					Diagnostic::error()
 						.with_code(DiagnosticCode::CannotMutateImmutable.code())
-						.with_message(format!(
-							"cannot write through shared borrow `{name}`"
-						))
+						.with_message("cannot write through a shared borrow")
 						.with_label(site.primary_label()),
 				);
 			}
-			self.check_access(
-				store_expr,
-				self.body.span(store_expr),
-				state,
-				root,
-				Access::WriteThrough,
-				None,
+			return;
+		};
+		self.check_not_moved(root, store_expr, state);
+		if self.body.local(root).mode
+			== BindingMode::Borrowed(BorrowMode::Shared)
+		{
+			let name = self.local_name(root).to_owned();
+			let site = self.span_of(self.body.span(store_expr));
+			self.sema.diagnostics.push(
+				Diagnostic::error()
+					.with_code(DiagnosticCode::CannotMutateImmutable.code())
+					.with_message(format!(
+						"cannot write through shared borrow `{name}`"
+					))
+					.with_label(site.primary_label()),
 			);
 		}
+		self.check_access(
+			store_expr,
+			self.body.span(store_expr),
+			state,
+			root,
+			Access::WriteThrough,
+			None,
+		);
 	}
 
 	/// Checks sub-expressions (like array indices, deref pointers, or
 	/// temporaries) inside a [`PlaceIdx`] without moving the place itself.
-	fn check_place_exprs(&mut self, place: PlaceIdx, state: &mut FlowState) {
+	/// Gives what the value the place is reached from holds: a temporary's
+	/// or a pointer's borrows, which a borrow of the place reborrows. A
+	/// local's are its slot's, which the borrow reads itself.
+	fn check_place_exprs(
+		&mut self,
+		place: PlaceIdx,
+		state: &mut FlowState,
+	) -> LoanSlot {
 		match self.body.place(place).kind {
-			PlaceKind::Local(_) => {}
+			PlaceKind::Local(_) => LoanSlot::Owned,
 			PlaceKind::Temp(expr) | PlaceKind::Static(expr) => {
-				self.check_expr(expr, state, UseKind::Move);
+				self.check_expr(expr, state, UseKind::Move)
 			}
 			PlaceKind::Deref { pointer, .. } => {
-				self.check_expr(pointer, state, UseKind::Place);
+				self.check_expr(pointer, state, UseKind::Place)
 			}
 			PlaceKind::Field { object, .. } => {
-				self.check_place_exprs(object, state);
+				self.check_place_exprs(object, state)
 			}
 			PlaceKind::Element { object, index } => {
-				self.check_place_exprs(object, state);
+				let held = self.check_place_exprs(object, state);
 				self.check_expr(index, state, UseKind::Move);
+				held
 			}
 		}
 	}
@@ -2308,23 +2386,40 @@ impl OwnershipChecker<'_> {
 		receiver: Option<ExprIdx>,
 		args: ExprIdx,
 		state: &mut FlowState,
-	) {
+	) -> LoanSlot {
 		let param_count =
 			self.sema.functions[usize::from(callee)].param_types().len();
+		let result_borrow =
+			self.sema.functions[usize::from(callee)].result_borrow();
+		// What the argument for the parameter the result borrows holds.
+		let mut origin_slot = LoanSlot::Owned;
+		let mut keep = |at: usize, slot: LoanSlot| {
+			if let Some(ResultBorrow {
+				origin: ResultOrigin::Parameter(origin),
+				..
+			}) = result_borrow
+				&& usize::from(origin) == at
+			{
+				origin_slot = slot;
+			}
+		};
 		let temp_mark = self.temp_loans.len();
 		let mut param_offset = 0usize;
 
 		if let Some(receiver) = receiver {
 			let mode = self.sema.functions[usize::from(callee)].param_mode(0);
 			let slot = self.check_expr(receiver, state, mode.argument_use());
+			keep(0, slot);
 			self.graph
 				.for_each_loan(slot, |id| self.temp_loans.push(id));
 			self.verify_arg_mode(
 				call_expr,
+				callee,
 				ParamIdx::new(0),
 				mode,
 				slot,
 				self.body.span(receiver),
+				self.body.ty(receiver),
 			);
 			param_offset = 1;
 		}
@@ -2337,14 +2432,17 @@ impl OwnershipChecker<'_> {
 			let mode =
 				self.sema.functions[usize::from(callee)].param_mode(param_idx);
 			let slot = self.check_expr(args, state, mode.argument_use());
+			keep(param_idx, slot);
 			self.graph
 				.for_each_loan(slot, |id| self.temp_loans.push(id));
 			self.verify_arg_mode(
 				call_expr,
+				callee,
 				ParamIdx::new(param_idx as u32),
 				mode,
 				slot,
 				self.body.span(args),
+				self.body.ty(args),
 			);
 		} else {
 			match self.body.kind(args) {
@@ -2362,14 +2460,17 @@ impl OwnershipChecker<'_> {
 							.param_mode(declared);
 						let slot =
 							self.check_expr(elem, state, mode.argument_use());
+						keep(declared, slot);
 						self.graph
 							.for_each_loan(slot, |id| self.temp_loans.push(id));
 						self.verify_arg_mode(
 							call_expr,
+							callee,
 							ParamIdx::new(declared as u32),
 							mode,
 							slot,
 							self.body.span(elem),
+							self.body.ty(elem),
 						);
 					}
 				}
@@ -2391,12 +2492,15 @@ impl OwnershipChecker<'_> {
 							}
 							other => other,
 						};
+						keep(param_idx, elem_slot);
 						self.verify_arg_mode(
 							call_expr,
+							callee,
 							ParamIdx::new(param_idx as u32),
 							mode,
 							elem_slot,
 							self.body.span(args),
+							self.tuple_element_type(args, i),
 						);
 					}
 				}
@@ -2404,15 +2508,337 @@ impl OwnershipChecker<'_> {
 		}
 
 		self.temp_loans.truncate(temp_mark);
+		match result_borrow {
+			Some(borrow) => self.result_loans(call_expr, borrow, origin_slot),
+			None => LoanSlot::Owned,
+		}
+	}
+
+	/// What a call whose result borrows a parameter holds: a reborrow of
+	/// each loan its argument for that parameter holds, made at the call
+	/// in the result's mode. An argument holding nothing (a `Copy` value
+	/// read) gives an owned result, a copy that depends on nothing.
+	fn result_loans(
+		&mut self,
+		call_expr: ExprIdx,
+		borrow: ResultBorrow,
+		argument: LoanSlot,
+	) -> LoanSlot {
+		if borrow.origin == ResultOrigin::Static {
+			return LoanSlot::Loan(self.static_loan(call_expr));
+		}
+		if argument == LoanSlot::Error {
+			return LoanSlot::Error;
+		}
+		let mut from = SmallVec::<[LoanId; 4]>::new();
+		self.graph.for_each_loan(argument, |id| from.push(id));
+		let loans: SmallVec<[LoanSlot; 4]> = from
+			.into_iter()
+			.map(|parent| {
+				let lent = *self.graph.loan(parent);
+				let origin = match lent.origin {
+					LoanOrigin::Place { place, .. } => LoanOrigin::Place {
+						place,
+						site: call_expr,
+					},
+					kept @ (LoanOrigin::Parameter(_)
+					| LoanOrigin::Static { .. }) => kept,
+				};
+				LoanSlot::Loan(self.graph.push_loan(Loan {
+					mode: borrow.mode,
+					origin,
+					parent: Some(parent),
+					// A `&mut` result is an address (checked with its
+					// signature), so it is no name for a stack place.
+					is_address: borrow.mode == BorrowMode::Exclusive
+						|| lent.is_address,
+				}))
+			})
+			.collect();
+		match loans.as_slice() {
+			[] => LoanSlot::Owned,
+			&[loan] => loan,
+			// Several loans in one argument (a tuple of borrows): the
+			// result holds them all.
+			many => self.graph.push_compound_slots(many),
+		}
+	}
+
+	/// A borrowing parameter holds its caller's borrow, a loan of a place
+	/// outside the body, which whatever the body derives from it
+	/// reborrows. A `Copy` value is passed as a copy: what is read from it
+	/// depends on nothing, so it holds none.
+	fn hold_incoming_loans(&mut self) {
+		for (at, &local) in self.body.params().iter().enumerate() {
+			let Some(local) = local else {
+				continue;
+			};
+			let BindingMode::Borrowed(mode) = self.body.local(local).mode
+			else {
+				continue;
+			};
+			if self.is_copy(self.body.local(local).ty) {
+				continue;
+			}
+			let loan = self.graph.push_loan(Loan {
+				mode,
+				origin: LoanOrigin::Parameter(ParamIdx::new(at as u32)),
+				parent: None,
+				is_address: false,
+			});
+			self.graph.set_local_slot(local, LoanSlot::Loan(loan));
+		}
+	}
+
+	/// What a function gives back: an owned value, or borrows its result
+	/// declares, of the parameter it names, in a mode no stronger. An owned
+	/// value may be declared borrowed: its caller only gets more
+	/// restricted.
+	fn check_return(&mut self, slot: LoanSlot, at_span: TextSpan) {
+		let declared =
+			self.sema.functions[usize::from(self.function)].result_borrow();
+		let mut wrong = None;
+		self.graph.for_each_loan(slot, |loan_id| {
+			if wrong.is_none() && !self.is_declared_result(loan_id, declared) {
+				wrong = Some(loan_id);
+			}
+		});
+		let Some(loan_id) = wrong else {
+			return;
+		};
+		let loan = *self.graph.loan(loan_id);
+		let (message, note) = match declared {
+			None => (
+				"cannot return a borrowed value".to_string(),
+				"a result that borrows says what: `-> &{p} T` for a \
+				 parameter, `-> &{static} T` for static data",
+			),
+			Some(declared)
+				if loan.mode == BorrowMode::Shared
+					&& declared.mode == BorrowMode::Exclusive =>
+			{
+				(
+					"a `&mut` result cannot return a shared borrow".to_string(),
+					"a result is never stronger than the borrow it returns",
+				)
+			}
+			Some(ResultBorrow {
+				origin: ResultOrigin::Parameter(at),
+				..
+			}) => (
+				format!(
+					"the result borrows `{}`, but this borrows something else",
+					self.param_name(self.function, at)
+				),
+				"a result returns borrows of the parameter it names, or of \
+				 static data",
+			),
+			Some(ResultBorrow {
+				origin: ResultOrigin::Static,
+				..
+			}) => (
+				"the result borrows static data, but this borrows something \
+				 else"
+					.to_string(),
+				"a static result returns literals and other static data only",
+			),
+		};
+		let site = self.span_of(at_span);
+		let loan_site = self.span_of(self.loan_span(&loan));
+		self.sema.diagnostics.push(
+			Diagnostic::error()
+				.with_code(DiagnosticCode::BorrowEscape.code())
+				.with_message(message)
+				.with_label(site.primary_label().with_message("returned here"))
+				.with_label(
+					loan_site
+						.secondary_label()
+						.with_message("borrow created here"),
+				)
+				.with_note(note),
+		);
+	}
+
+	/// Whether the loan `loan_id` may be returned as the declared result:
+	/// it reborrows the parameter the result names, or borrows a place
+	/// rooted at it, in a mode no stronger.
+	fn is_declared_result(
+		&self,
+		loan_id: LoanId,
+		declared: Option<ResultBorrow>,
+	) -> bool {
+		let Some(declared) = declared else {
+			return false;
+		};
+		if self.graph.loan(loan_id).mode == BorrowMode::Shared
+			&& declared.mode == BorrowMode::Exclusive
+		{
+			return false;
+		}
+		self.graph.loan_chain(loan_id).any(|id| {
+			match (self.graph.loan(id).origin, declared.origin) {
+				(
+					LoanOrigin::Parameter(at),
+					ResultOrigin::Parameter(origin),
+				) => at == origin,
+				(
+					LoanOrigin::Place { place, .. },
+					ResultOrigin::Parameter(origin),
+				) => self
+					.body
+					.params()
+					.get(usize::from(origin))
+					.copied()
+					.flatten()
+					.is_some_and(|param| {
+						self.body.place_root_local(place) == Some(param)
+					}),
+				// Static data outlives every origin, so it may stand for any
+				// shared result.
+				(LoanOrigin::Static { .. }, _) => {
+					declared.mode == BorrowMode::Shared
+				}
+				(
+					LoanOrigin::Parameter(_) | LoanOrigin::Place { .. },
+					ResultOrigin::Static,
+				) => false,
+			}
+		})
+	}
+
+	/// What a value placed in the data segment holds: a static loan when
+	/// the value is reached through a pointer, nothing when it is a value
+	/// on the stack (an array literal of a value type).
+	fn static_data(&mut self, expr: ExprIdx) -> LoanSlot {
+		let ty = self
+			.body
+			.shallow_resolve_ty(&self.sema.types, self.body.ty(expr));
+		if !matches!(self.sema.types.resolve(ty), Type::Pointer { .. }) {
+			return LoanSlot::Owned;
+		}
+		LoanSlot::Loan(self.static_loan(expr))
+	}
+
+	fn static_loan(&mut self, site: ExprIdx) -> LoanId {
+		self.graph.push_loan(Loan {
+			mode: BorrowMode::Shared,
+			origin: LoanOrigin::Static { site },
+			parent: None,
+			is_address: true,
+		})
+	}
+
+	/// Whether a loan borrows static data, itself or through what it
+	/// reborrows.
+	fn is_static(&self, loan_id: LoanId) -> bool {
+		self.graph.loan_chain(loan_id).any(|id| {
+			matches!(self.graph.loan(id).origin, LoanOrigin::Static { .. })
+		})
+	}
+
+	/// The name of `function`'s parameter at `at`, for diagnostics.
+	fn param_name(&self, function: FunctionIdx, at: ParamIdx) -> &str {
+		let params = self.sema.decls.functions[usize::from(function)].params;
+		self.sema
+			.decls
+			.params
+			.names(params)
+			.get(usize::from(at))
+			.copied()
+			.flatten()
+			.and_then(|name| self.strings.resolve(name))
+			.unwrap_or("?")
+	}
+
+	/// A function whose result borrows a parameter cannot be a value yet:
+	/// a call through `Function` or a `funcref` would not track the borrow.
+	fn check_function_value(&mut self, expr: ExprIdx, function: FunctionIdx) {
+		if self.sema.functions[usize::from(function)]
+			.result_borrow()
+			.is_none()
+		{
+			return;
+		}
+		let site = self.span_of(self.body.span(expr));
+		self.sema.diagnostics.push(
+			Diagnostic::error()
+				.with_code(DiagnosticCode::BorrowEscape.code())
+				.with_message(
+					"a function whose result borrows cannot be used as a \
+					 value yet",
+				)
+				.with_label(
+					site.primary_label().with_message("used as a value"),
+				)
+				.with_note(
+					"a call through a function value would not track the \
+					 borrow; call it by name",
+				),
+		);
+	}
+
+	/// "expected an owned value, found `&{static}`": what differs between
+	/// a binding mode and what a value holds. The type is the same on both
+	/// sides, checked before, so it is left out.
+	fn expected_found(&self, expected: BindingMode, found: LoanSlot) -> String {
+		let expected = match expected {
+			BindingMode::Owned => "an owned value".to_owned(),
+			BindingMode::Borrowed(mode) => format!("`{}`", mode.as_str()),
+		};
+		let found = match found {
+			LoanSlot::Loan(loan_id) => format!(
+				"`{}{{{}}}`",
+				self.graph.loan(loan_id).mode.as_str(),
+				self.origin_name(loan_id),
+			),
+			LoanSlot::Owned | LoanSlot::Compound(_) | LoanSlot::Error => {
+				"an owned value".to_owned()
+			}
+		};
+		format!("expected {expected}, found {found}")
+	}
+
+	/// What a loan borrows in the end, as an origin is written: `static`,
+	/// a parameter, or a local; `_` for a temporary.
+	fn origin_name(&self, loan_id: LoanId) -> String {
+		let root = self
+			.graph
+			.loan_chain(loan_id)
+			.last()
+			.expect("a chain holds its own loan");
+		match self.graph.loan(root).origin {
+			LoanOrigin::Static { .. } => "static".to_owned(),
+			LoanOrigin::Parameter(at) => {
+				self.param_name(self.function, at).to_owned()
+			}
+			LoanOrigin::Place { place, .. } => self
+				.body
+				.place_root_local(place)
+				.map_or("_", |local| self.local_name(local))
+				.to_owned(),
+		}
+	}
+
+	/// The type of element `at` of the tuple `expr` evaluates to.
+	fn tuple_element_type(&self, expr: ExprIdx, at: usize) -> TypeIndex {
+		let ty = self
+			.body
+			.shallow_resolve_ty(&self.sema.types, self.body.ty(expr));
+		match self.sema.types.resolve(ty) {
+			Type::Tuple { elements } => self.sema.types.list(*elements)[at],
+			_ => ty,
+		}
 	}
 
 	fn verify_arg_mode(
 		&mut self,
 		call_expr: ExprIdx,
+		callee: FunctionIdx,
 		param: ParamIdx,
 		expected: BindingMode,
 		given: LoanSlot,
 		arg_span: TextSpan,
+		arg_ty: TypeIndex,
 	) {
 		match (expected, given) {
 			(_, LoanSlot::Error) | (BindingMode::Owned, LoanSlot::Owned) => {}
@@ -2420,59 +2846,61 @@ impl OwnershipChecker<'_> {
 				let loan = *self.graph.loan(loan_id);
 				if loan.mode != exp_mode {
 					let site = self.span_of(arg_span);
+					let label = self.expected_found(expected, given);
 					self.sema.diagnostics.push(
 						Diagnostic::error()
-							.with_code(
-								DiagnosticCode::BorrowModeMismatch.code(),
-							)
-							.with_message(format!(
-								"mismatched borrow mode: expected {}, \
-								 found {}",
-								expected.label(),
-								BindingMode::Borrowed(loan.mode).label(),
-							))
-							.with_label(site.primary_label()),
+							.with_code(DiagnosticCode::OwnershipMismatch.code())
+							.with_message("mismatched ownership")
+							.with_label(
+								site.primary_label().with_message(label),
+							),
 					);
-				} else if exp_mode == BorrowMode::Exclusive {
+				} else if exp_mode == BorrowMode::Exclusive
+					&& let Some(target) = loan.place()
+				{
 					// Where the callee's instance gives the value back
 					// (`CopyOut`), lowering writes it here.
 					self.graph.push_write_back(WriteBack {
 						call: call_expr,
 						param,
-						target: loan.origin,
+						target,
 					});
 				}
 			}
 			(BindingMode::Owned, LoanSlot::Loan(loan_id)) => {
-				let found =
-					BindingMode::Borrowed(self.graph.loan(loan_id).mode);
+				let name = self.param_name(callee, param).to_owned();
 				let site = self.span_of(arg_span);
-				self.sema.diagnostics.push(
-					Diagnostic::error()
-						.with_code(DiagnosticCode::BorrowModeMismatch.code())
-						.with_message(format!(
-							"mismatched argument mode: parameter expects \
-							 an owned value, found {}",
-							found.label(),
-						))
-						.with_label(site.primary_label()),
-				);
+				let label = self.expected_found(expected, given);
+				let mut diagnostic = Diagnostic::error()
+					.with_code(DiagnosticCode::OwnershipMismatch.code())
+					.with_message("mismatched ownership")
+					.with_label(site.primary_label().with_message(label));
+				if self.is_static(loan_id) {
+					diagnostic = diagnostic.with_note(
+						"static data is read-only and shared by every \
+						 evaluation, so it cannot be owned",
+					);
+				}
+				self.sema.diagnostics.push(diagnostic.with_note(format!(
+					"declare the parameter `&{name}` to borrow it"
+				)));
 			}
-			(BindingMode::Borrowed(_), LoanSlot::Owned) => {
+			// A `Copy` value is lent to a `&` parameter as it is: a shared
+			// borrow of one lowers to a copy, and the caller keeps it
+			// either way.
+			(BindingMode::Borrowed(BorrowMode::Shared), LoanSlot::Owned)
+				if self.is_copy(arg_ty) => {}
+			(BindingMode::Borrowed(mode), LoanSlot::Owned) => {
 				let site = self.span_of(arg_span);
+				let label = self.expected_found(expected, given);
 				self.sema.diagnostics.push(
 					Diagnostic::error()
-						.with_code(DiagnosticCode::BorrowModeMismatch.code())
-						.with_message(format!(
-							"mismatched argument mode: parameter expects \
-							 {}, found an owned value",
-							expected.label(),
-						))
-						.with_label(site.primary_label().with_message(
-							format!(
-								"pass with `{}` here",
-								expected.borrow_mode().unwrap().as_str()
-							),
+						.with_code(DiagnosticCode::OwnershipMismatch.code())
+						.with_message("mismatched ownership")
+						.with_label(site.primary_label().with_message(label))
+						.with_note(format!(
+							"borrow the argument with `{}`",
+							mode.as_str()
 						)),
 				);
 			}
@@ -2506,63 +2934,60 @@ impl OwnershipChecker<'_> {
 		self.graph.set_local_slot(local, slot);
 		if let LoanSlot::Loan(loan_id) = slot {
 			self.check_named_place(loan_id);
-			let mode = self.graph.loan(loan_id).mode;
-			self.graph
-				.set_local_mode(local, BindingMode::Borrowed(mode));
-			if let Some(mut_span) = self.body.local(local).mut_span {
-				let site = self.span_of(mut_span);
-				let hint = match mode {
-					BorrowMode::Exclusive => "write `&mut` in place of `mut`",
-					BorrowMode::Shared => "remove `mut` here",
-				};
-				self.sema.diagnostics.push(
-					Diagnostic::error()
-						.with_code(DiagnosticCode::CannotMutateImmutable.code())
-						.with_message("a borrowed binding cannot be `mut`")
-						.with_label(site.primary_label().with_message(hint)),
-				);
-			}
 		}
 	}
 
-	/// A mode written on a local (`local &mut q`) is what it expects, held
-	/// to what its value gives as a parameter's is to its argument: the
-	/// value's borrow is the binding's, the mode only checks it. Returns
-	/// what the binding holds: the value's slot, or an error slot when the
-	/// modes differ, so the value is not taken and later uses of the
-	/// binding are not reported again.
+	/// A binding's mode says what its value is, as a parameter's says what
+	/// its argument is: `local &a` for a borrow, `local a` for an owned
+	/// value, which may contain borrows (a tuple). Returns what the binding
+	/// holds: the value's slot, or an error slot when the modes differ, so
+	/// the value is not taken and later uses of the binding are not
+	/// reported again.
 	fn check_declared_mode(
 		&mut self,
 		local: LocalIdx,
 		slot: LoanSlot,
 	) -> LoanSlot {
-		let BindingMode::Borrowed(expected) = self.body.local(local).mode
-		else {
-			return slot;
-		};
-		let matches = match slot {
-			LoanSlot::Error => true,
-			LoanSlot::Loan(loan) => self.graph.loan(loan).mode == expected,
-			LoanSlot::Owned | LoanSlot::Compound(_) => false,
+		let declared = self.body.local(local).mode;
+		let matches = match (declared, slot) {
+			(_, LoanSlot::Error) => true,
+			(BindingMode::Owned, LoanSlot::Owned | LoanSlot::Compound(_)) => {
+				true
+			}
+			(BindingMode::Owned, LoanSlot::Loan(_)) => false,
+			(BindingMode::Borrowed(expected), LoanSlot::Loan(loan)) => {
+				self.graph.loan(loan).mode == expected
+			}
+			// A shared borrow of a `Copy` value is the value itself.
+			(BindingMode::Borrowed(BorrowMode::Shared), LoanSlot::Owned) => {
+				self.is_copy(self.body.local(local).ty)
+			}
+			(
+				BindingMode::Borrowed(_),
+				LoanSlot::Owned | LoanSlot::Compound(_),
+			) => false,
 		};
 		if matches {
 			return slot;
 		}
 		let name = self.local_name(local).to_owned();
 		let site = self.span_of(self.body.local(local).name.span);
-		let expected = BindingMode::Borrowed(expected).label();
+		let label = self.expected_found(declared, slot);
+		let note = match slot {
+			LoanSlot::Loan(loan) => match self.graph.loan(loan).mode {
+				BorrowMode::Shared => format!("declare it `&{name}`"),
+				BorrowMode::Exclusive => format!("declare it `&mut {name}`"),
+			},
+			LoanSlot::Owned | LoanSlot::Compound(_) | LoanSlot::Error => {
+				format!("declare it `{name}`, without a borrow mode")
+			}
+		};
 		self.sema.diagnostics.push(
 			Diagnostic::error()
-				.with_code(DiagnosticCode::BorrowModeMismatch.code())
-				.with_message(format!(
-					"mismatched binding mode: `{name}` expects {expected}, \
-					 its value gives {}",
-					self.describe_slot(slot)
-				))
-				.with_label(
-					site.primary_label()
-						.with_message(format!("declared {expected} here")),
-				),
+				.with_code(DiagnosticCode::OwnershipMismatch.code())
+				.with_message("mismatched ownership")
+				.with_label(site.primary_label().with_message(label))
+				.with_note(note),
 		);
 		LoanSlot::Error
 	}
@@ -2572,16 +2997,19 @@ impl OwnershipChecker<'_> {
 	/// linear memory, whose address is computed.
 	fn check_named_place(&mut self, loan_id: LoanId) {
 		let loan = *self.graph.loan(loan_id);
+		let Some(place) = loan.place() else {
+			return;
+		};
 		if loan.mode != BorrowMode::Exclusive
 			|| loan.is_address
-			|| self.body.place_memory(loan.origin).is_none()
+			|| self.body.place_memory(place).is_none()
 		{
 			return;
 		}
-		let site = self.span_of(self.body.span(loan.site));
+		let site = self.span_of(self.loan_span(&loan));
 		self.sema.diagnostics.push(
 			Diagnostic::error()
-				.with_code(DiagnosticCode::BorrowModeMismatch.code())
+				.with_code(DiagnosticCode::OwnershipMismatch.code())
 				.with_message(
 					"a `&mut` binding cannot borrow a place in linear memory",
 				)
@@ -2695,8 +3123,12 @@ impl OwnershipChecker<'_> {
 		}) else {
 			return;
 		};
-		let origin = self.graph.loan(in_flight).origin;
-		let Some(target) = self.body.place_root_local(origin) else {
+		let Some(target) = self
+			.graph
+			.loan(in_flight)
+			.place()
+			.and_then(|place| self.body.place_root_local(place))
+		else {
 			return;
 		};
 		self.report_borrow_conflict(
@@ -2834,6 +3266,18 @@ impl OwnershipChecker<'_> {
 		else {
 			return;
 		};
+		// A loop's body was checked with its first state's borrows, so a
+		// later state may only fit them.
+		if let Some(merged) = self.merge_borrows(first.slot, slot)
+			&& (!matches!(site, JoinSite::LoopState)
+				|| self.borrow_difference(first.slot, merged).is_none())
+		{
+			*joined = Some(Joined {
+				slot: merged,
+				at: first.at,
+			});
+			return;
+		}
 		*joined = Some(Joined {
 			slot: LoanSlot::Error,
 			at: first.at,
@@ -2849,7 +3293,7 @@ impl OwnershipChecker<'_> {
 		let first_span = self.span_of(self.body.span(first.at));
 		self.sema.diagnostics.push(
 			Diagnostic::error()
-				.with_code(DiagnosticCode::BorrowModeMismatch.code())
+				.with_code(DiagnosticCode::OwnershipMismatch.code())
 				.with_message(site.message())
 				.with_label(site_span.primary_label().with_message(found))
 				.with_label(
@@ -2862,6 +3306,66 @@ impl OwnershipChecker<'_> {
 					 borrowed the same way",
 				),
 		);
+	}
+
+	/// What a value from either of two paths holds, `None` when no slot
+	/// covers both. The same borrows give themselves. A shared borrow
+	/// covers static data, which outlives it, and nothing covers both
+	/// static data and an exclusive borrow, whose holder could write it.
+	/// An owned value depends on nothing, so any borrow but an exclusive
+	/// one of the stack covers it: such a binding names one place on every
+	/// path, the place lowering writes back to.
+	fn merge_borrows(&mut self, a: LoanSlot, b: LoanSlot) -> Option<LoanSlot> {
+		match (a, b) {
+			(LoanSlot::Error, _) | (_, LoanSlot::Error) => Some(a),
+			(LoanSlot::Owned, LoanSlot::Owned) => Some(a),
+			(LoanSlot::Owned, LoanSlot::Loan(id))
+			| (LoanSlot::Loan(id), LoanSlot::Owned) => {
+				let loan = self.graph.loan(id);
+				(loan.mode == BorrowMode::Shared || loan.is_address)
+					.then_some(LoanSlot::Loan(id))
+			}
+			(LoanSlot::Loan(a_id), LoanSlot::Loan(b_id)) => {
+				if self.borrow_difference(a, b).is_none() {
+					return Some(a);
+				}
+				let shared =
+					|id| self.graph.loan(id).mode == BorrowMode::Shared;
+				match (self.is_static(a_id), self.is_static(b_id)) {
+					(true, false) if shared(b_id) => Some(b),
+					(false, true) if shared(a_id) => Some(a),
+					(true, true) => Some(a),
+					_ => None,
+				}
+			}
+			(LoanSlot::Compound(range), LoanSlot::Owned)
+			| (LoanSlot::Owned, LoanSlot::Compound(range)) => {
+				let parts: SmallVec<[LoanSlot; 4]> =
+					self.graph.compound_slots(range).iter().copied().collect();
+				let merged = parts
+					.into_iter()
+					.map(|part| self.merge_borrows(part, LoanSlot::Owned))
+					.collect::<Option<SmallVec<[LoanSlot; 4]>>>()?;
+				Some(self.graph.push_compound_slots(&merged))
+			}
+			(LoanSlot::Compound(a_range), LoanSlot::Compound(b_range))
+				if a_range.len() == b_range.len() =>
+			{
+				let pairs: SmallVec<[(LoanSlot, LoanSlot); 4]> = self
+					.graph
+					.compound_slots(a_range)
+					.iter()
+					.copied()
+					.zip(self.graph.compound_slots(b_range).iter().copied())
+					.collect();
+				let merged = pairs
+					.into_iter()
+					.map(|(a, b)| self.merge_borrows(a, b))
+					.collect::<Option<SmallVec<[LoanSlot; 4]>>>()?;
+				Some(self.graph.push_compound_slots(&merged))
+			}
+			_ => None,
+		}
 	}
 
 	/// The first parts at which two values' borrows differ, `None` when
@@ -2881,7 +3385,7 @@ impl OwnershipChecker<'_> {
 					(self.graph.loan(a_id), self.graph.loan(b_id));
 				let same = a_loan.mode == b_loan.mode
 					&& a_loan.is_address == b_loan.is_address
-					&& self.same_place(a_loan.origin, b_loan.origin);
+					&& self.same_origin(a_loan.origin, b_loan.origin);
 				(!same).then_some((a, b))
 			}
 			(LoanSlot::Compound(a_range), LoanSlot::Compound(b_range))
@@ -2904,6 +3408,20 @@ impl OwnershipChecker<'_> {
 				.iter()
 				.find_map(|&b| self.borrow_difference(LoanSlot::Owned, b)),
 			_ => Some((a, b)),
+		}
+	}
+
+	/// Whether two loans borrow the same thing: the same place, or the same
+	/// parameter's caller.
+	fn same_origin(&self, a: LoanOrigin, b: LoanOrigin) -> bool {
+		match (a, b) {
+			(
+				LoanOrigin::Place { place: a, .. },
+				LoanOrigin::Place { place: b, .. },
+			) => self.same_place(a, b),
+			(LoanOrigin::Parameter(a), LoanOrigin::Parameter(b)) => a == b,
+			(LoanOrigin::Static { .. }, LoanOrigin::Static { .. }) => true,
+			_ => false,
 		}
 	}
 
@@ -2961,6 +3479,9 @@ impl OwnershipChecker<'_> {
 	fn describe_slot(&self, slot: LoanSlot) -> &'static str {
 		match slot {
 			LoanSlot::Owned => "an owned value",
+			LoanSlot::Loan(loan_id) if self.is_static(loan_id) => {
+				"a borrow of static data"
+			}
 			LoanSlot::Loan(loan_id) => match self.graph.loan(loan_id).mode {
 				BorrowMode::Shared => "a shared borrow",
 				BorrowMode::Exclusive => "an exclusive borrow",
@@ -2985,10 +3506,9 @@ impl OwnershipChecker<'_> {
 		let mut escaped = None;
 		self.graph.for_each_loan(slot, |loan_id| {
 			let loan = self.graph.loan(loan_id);
-			// As for `return`, v1 lets a shared address (`.&`) escape.
 			if escaped.is_none()
-				&& !(loan.is_address && loan.mode == BorrowMode::Shared)
-				&& let Some(root) = self.body.place_root_local(loan.origin)
+				&& let Some(root) =
+					loan.place().and_then(|p| self.body.place_root_local(p))
 				&& self.declared_in(root, region)
 			{
 				escaped = Some((loan_id, root));
@@ -2999,8 +3519,7 @@ impl OwnershipChecker<'_> {
 		};
 		let construct = region.construct();
 		let name = self.local_name(root).to_owned();
-		let loan_site =
-			self.span_of(self.body.span(self.graph.loan(loan_id).site));
+		let loan_site = self.span_of(self.loan_span(self.graph.loan(loan_id)));
 		let leave_site = self.span_of(self.body.span(at));
 		let declared = self.span_of(self.body.local(root).name.span);
 		self.sema.diagnostics.push(
@@ -3150,8 +3669,8 @@ mod tests {
 			struct Inner(x: u32);
 			struct Outer(inner: Inner);
 			func f(p: mem::*Outer, o: Outer) -> u32 {
-				local a = &o.inner.x;
-				local b = &p.inner.x;
+				local &a = &o.inner.x;
+				local &b = &p.inner.x;
 				a + b
 			}
 		"#;
@@ -3274,22 +3793,24 @@ mod tests {
 
 		let loan_ab = graph.push_loan(Loan {
 			mode: BorrowMode::Exclusive,
-			origin: place_a,
+			origin: LoanOrigin::Place {
+				place: place_a,
+				site: ExprIdx::new(0),
+			},
 			parent: None,
-			site: ExprIdx::new(0),
 			is_address: false,
 		});
 		let loan_bc = graph.push_loan(Loan {
 			mode: BorrowMode::Exclusive,
-			origin: place_b,
+			origin: LoanOrigin::Place {
+				place: place_b,
+				site: ExprIdx::new(1),
+			},
 			parent: Some(loan_ab),
-			site: ExprIdx::new(1),
 			is_address: false,
 		});
 
-		graph.set_local_mode(b, BindingMode::Borrowed(BorrowMode::Exclusive));
 		graph.set_local_slot(b, LoanSlot::Loan(loan_ab));
-		graph.set_local_mode(c, BindingMode::Borrowed(BorrowMode::Exclusive));
 		graph.set_local_slot(c, LoanSlot::Loan(loan_bc));
 
 		let chain: Vec<_> = graph.loan_chain(loan_bc).collect();
@@ -3320,6 +3841,138 @@ mod tests {
 			})
 			.filter_map(|d| d.code.clone())
 			.collect()
+	}
+
+	/// The primary label of each error: what was expected and found.
+	fn check_labels(source: &str) -> Vec<String> {
+		let mut strings = Keyword::create_interner();
+		let compilation = source_graph(source, &mut strings);
+		let sema = tir::check(&compilation, &mut strings);
+		sema.diagnostics
+			.iter()
+			.filter(|d| {
+				d.severity == codespan_reporting::diagnostic::Severity::Error
+			})
+			.flat_map(|d| d.labels.first())
+			.map(|label| label.message.clone())
+			.collect()
+	}
+
+	#[test]
+	fn a_mut_borrow_of_an_unwritable_place_says_why() {
+		let prefix = "
+			struct S(a: u32, mut b: u32);
+			func inc(&mut x: u32) { x += 1; }
+		";
+		let cases = [
+			(
+				"func f() { local s = S(1, 2); inc(&mut s.b); }",
+				"cannot take exclusive borrow `&mut` of immutable `s`",
+			),
+			// The binding is named before the field, as the first to fix.
+			(
+				"func f() { local s = S(1, 2); inc(&mut s.a); }",
+				"cannot take exclusive borrow `&mut` of immutable `s`",
+			),
+			(
+				"func f() { local mut s = S(1, 2); inc(&mut s.a); }",
+				"cannot take exclusive borrow `&mut` of immutable field `a` \
+				 of struct `S`",
+			),
+			(
+				"func f(&mut s: S) { inc(&mut s.a); }",
+				"cannot take exclusive borrow `&mut` of immutable field `a` \
+				 of struct `S`",
+			),
+			(
+				"func f() {
+					local mut s = S(1, 2);
+					local &r = &s;
+					inc(&mut r.b);
+				}",
+				"cannot mutably borrow `r` through a shared borrow",
+			),
+		];
+		for (body, message) in cases {
+			let mut strings = Keyword::create_interner();
+			let compilation =
+				source_graph(&format!("{prefix}{body}"), &mut strings);
+			let sema = tir::check(&compilation, &mut strings);
+			let messages: Vec<_> = sema
+				.diagnostics
+				.iter()
+				.map(|d| d.message.as_str())
+				.collect();
+			assert_eq!(messages, [message], "{body}");
+		}
+	}
+
+	#[test]
+	fn mismatched_ownership_names_both_modes() {
+		let prefix = "memory mem: u32;
+			func takes(p: mem::*[u8]) {}
+			func reads(&p: mem::*[u8]) {}
+			func pair(&mut t: (u32, u32)) {}
+		";
+		let cases = [
+			(
+				"func f() { takes(\"hi\"); }",
+				"expected an owned value, found `&{static}`",
+			),
+			(
+				"func f(&s: mem::*[u8]) { takes(s.subslice(0, 1)); }",
+				"expected an owned value, found `&{s}`",
+			),
+			(
+				"func f(s: mem::*[u8]) { reads(s); }",
+				"expected `&`, found an owned value",
+			),
+			// A tuple holding borrows is owned.
+			(
+				"func f() {
+					local mut x: u32 = 1;
+					local mut y: u32 = 2;
+					local args = (&mut x, &mut y);
+					pair(args);
+				}",
+				"expected `&mut`, found an owned value",
+			),
+			// A binding's mode says what its value is: an undeclared local
+			// is owned.
+			(
+				"func f() { local a: mem::*[u8] = \"hi\"; }",
+				"expected an owned value, found `&{static}`",
+			),
+			(
+				"func f(&s: mem::*[u8]) { local &mut t = s; }",
+				"expected `&mut`, found `&{s}`",
+			),
+		];
+		// A value containing borrows is owned; a borrow inside it is
+		// declared where destructuring reaches it.
+		let accepted = [
+			"func f() { local &a: mem::*[u8] = \"hi\"; reads(a); }",
+			"func f(&s: mem::*[u8]) {
+				local args = (s.subslice(0, 1), (\"hi\": mem::*[u8]));
+				local (&x, &y) = args;
+				reads(x);
+				reads(y);
+			}",
+		];
+		for body in accepted {
+			assert_eq!(
+				check_labels(&format!("{prefix}{body}")),
+				Vec::<String>::new(),
+				"{body}"
+			);
+		}
+		for (body, label) in cases {
+			assert_eq!(
+				check_labels(&format!("{prefix}{body}")),
+				[label],
+				"{body}"
+			);
+		}
 	}
 
 	#[test]
@@ -3515,8 +4168,8 @@ mod tests {
 			struct Boxed(mut x: u32);
 			func read(&b: Boxed) -> u32 { b.x }
 			func ok(b: Boxed) -> u32 {
-				local r1 = &b;
-				local r2 = &b;
+				local &r1 = &b;
+				local &r2 = &b;
 				read(r1) + read(r2)
 			}
 			"#,
@@ -3529,7 +4182,7 @@ mod tests {
 			struct Boxed(mut x: u32);
 			func read(&b: Boxed) -> u32 { b.x }
 			func bad(mut b: Boxed) -> u32 {
-				local r = &b;
+				local &r = &b;
 				b.x = 2;
 				read(r)
 			}
@@ -3543,7 +4196,7 @@ mod tests {
 			struct Boxed(mut x: u32);
 			func read(&b: Boxed) -> u32 { b.x }
 			func ok(mut b: Boxed) -> u32 {
-				local r = &b;
+				local &r = &b;
 				local v = read(r);
 				b.x = 2;
 				v + b.x
@@ -3613,8 +4266,9 @@ mod tests {
 		// Mode mismatch: owned passed where `&` expected -> E2131.
 		let codes = check_codes(
 			r#"
-			func read(&x: u32) -> u32 { x }
-			func bad(x: u32) -> u32 { read(x) }
+			struct Token(id: u32);
+			func read(&t: Token) -> u32 { t.id }
+			func bad(t: Token) -> u32 { read(t) }
 			"#,
 		);
 		assert_eq!(codes, vec!["E2131"]);
@@ -3669,16 +4323,47 @@ mod tests {
 		);
 		assert!(codes.is_empty(), "expected no errors, got {codes:?}");
 
-		// Places rooted in a local still require explicit `&`.
+		// A `Copy` value is lent as it is: a shared borrow of one is a
+		// copy, and the caller keeps it either way. So is one held by a
+		// shared borrow given where an owned value is expected.
 		let codes = check_codes(
 			r#"
 			struct Pair(a: u32, b: u32);
 			func read_u32(&x: u32) -> u32 { x }
-			func bad_local(a: u32) -> u32 { read_u32(a) }
-			func bad_field(p: Pair) -> u32 { read_u32(p.a) }
+			func take_u32(x: u32) -> u32 { x }
+			func local_value(a: u32) -> u32 { read_u32(a) }
+			func field(p: Pair) -> u32 { read_u32(p.a) }
+			func held() -> u32 {
+				local a: u32 = 1;
+				local &r = &a;
+				local b: u32 = r;
+				take_u32(r) + b
+			}
 			"#,
 		);
-		assert_eq!(codes, vec!["E2131", "E2131"]);
+		assert!(codes.is_empty(), "expected no errors, got {codes:?}");
+
+		// Places of other values, rooted in a local, still require `&`: a
+		// bare name moves them.
+		let codes = check_codes(
+			r#"
+			struct Token(id: u32);
+			func read(&t: Token) -> u32 { t.id }
+			func bad_local(t: Token) -> u32 { read(t) }
+			"#,
+		);
+		assert_eq!(codes, vec!["E2131"]);
+
+		// An address is not copied out of its borrow: that would launder
+		// it.
+		let codes = check_codes(
+			r#"
+			memory mem: u32;
+			func take(p: mem::*[u8]) {}
+			func bad(&s: mem::*[u8]) { take(s); }
+			"#,
+		);
+		assert_eq!(codes, vec!["E2131"]);
 
 		// `&mut` always remains explicit, even on temporaries.
 		let codes = check_codes(
@@ -3712,7 +4397,7 @@ mod tests {
 			struct Pair(mut a: u32, b: u32);
 			func touch(&mut p: mem::*Pair) { p.a += 1; }
 			func bad(mut p: mem::*Pair) -> u32 {
-				local a = p.a.&;
+				local &a = p.a.&;
 				touch(&mut p);
 				a.*
 			}
@@ -3739,19 +4424,26 @@ mod tests {
 			// The same place on both branches: the borrow is kept.
 			"func f(c: Bool) -> u32 {
 				local t = Token{ id = 1 };
-				local b = if (c) { &t } else { &t };
+				local &b = if (c) { &t } else { &t };
 				peek(b)
 			}",
 			// A branch that never finishes gives nothing to join.
 			"func f(c: Bool) -> u32 {
 				local t = Token{ id = 1 };
-				local b = if (c) { &t } else { return 0 };
+				local &b = if (c) { &t } else { return 0 };
 				peek(b)
 			}",
 			"func f(k: u32) -> u32 {
 				local mut x: u32 = 1;
-				local r = match (k) { 0 => &mut x, _ => &mut x };
+				local &mut r = match (k) { 0 => &mut x, _ => &mut x };
 				get(&r)
+			}",
+			// An owned value depends on nothing: the shared borrow covers
+			// both branches.
+			"func f(c: Bool, y: u32) -> u32 {
+				local x: u32 = 1;
+				local &r = if (c) { &x } else { y };
+				get(r)
 			}",
 		];
 		for source in accepted {
@@ -3766,7 +4458,7 @@ mod tests {
 				"func f(c: Bool) -> u32 {
 				local x: u32 = 1;
 				local y: u32 = 2;
-				local r = if (c) { &x } else { &y };
+				local &r = if (c) { &x } else { &y };
 				get(r)
 			}",
 				vec!["E2131"],
@@ -3774,23 +4466,34 @@ mod tests {
 			(
 				"func f(c: Bool) -> u32 {
 				local mut s = S{ a = 1, b = 2 };
-				local r = if (c) { &s.a } else { &s.b };
+				local &r = if (c) { &s.a } else { &s.b };
 				get(r)
 			}",
 				vec!["E2131"],
 			),
+			// The joined value keeps the borrow, so it cannot leave with
+			// `x`.
+			(
+				"func f(c: Bool, y: Token) -> Token {
+				local t = Token{ id = 1 };
+				local &r = if (c) { &t } else { y };
+				r
+			}",
+				vec!["E2132"],
+			),
+			// A `&mut` binding of the stack names one place on every path.
 			(
 				"func f(c: Bool, y: u32) -> u32 {
-				local x: u32 = 1;
-				local r = if (c) { &x } else { y };
-				r
+				local mut x: u32 = 1;
+				local &mut r = if (c) { &mut x } else { y };
+				0
 			}",
 				vec!["E2131"],
 			),
 			(
 				"func f(k: u32) -> u32 {
 				local mut x: u32 = 1;
-				local r = match (k) { 0 => &x, 1 => &mut x, _ => &x };
+				local &r = match (k) { 0 => &x, 1 => &mut x, _ => &x };
 				0
 			}",
 				vec!["E2131"],
@@ -3800,7 +4503,7 @@ mod tests {
 			(
 				"func f(c: Bool) -> u32 {
 				local t = Token{ id = 1 };
-				local b = if (c) { &t } else { &t };
+				local &b = if (c) { &t } else { &t };
 				local k = consume(t);
 				k + peek(b)
 			}",
@@ -3809,7 +4512,7 @@ mod tests {
 			(
 				"func f(c: Bool) -> u32 {
 				local t = Token{ id = 1 };
-				local b = if (c) { &t } else { &t };
+				local &b = if (c) { &t } else { &t };
 				consume(b) + consume(t)
 			}",
 				vec!["E2131"],
@@ -3826,16 +4529,25 @@ mod tests {
 			// A `block`'s `break` and result agree.
 			"func f(c: Bool) -> u32 {
 				local x: u32 = 5;
-				local r = block :out { if (c) { break :out &x }; &x };
+				local &r = block :out { if (c) { break :out &x }; &x };
 				get(r)
 			}",
 			// A loop state carries a borrow; `continue` names its parts in
 			// any order.
 			"func f() -> u32 {
 				local t = Token{ id = 3 };
-				loop (r = &t, n: u32 = 0, acc: u32 = 0) {
+				loop (&r = &t, n: u32 = 0, acc: u32 = 0) {
 					if (n == 3) { break acc };
 					continue { acc = acc + peek(r), r, n = n + 1 };
+				}
+			}",
+			// An owned next state depends on nothing: the first state's
+			// shared borrow covers it, as the body was checked with.
+			"func f() -> u32 {
+				local x: u32 = 1;
+				loop (&r = &x, n: u32 = 0) {
+					if (n == 1) { break get(r) };
+					(n, n + 1)
 				}
 			}",
 		];
@@ -3849,7 +4561,7 @@ mod tests {
 				"func f(c: Bool) -> u32 {
 				local x: u32 = 1;
 				local y: u32 = 2;
-				local r = loop { if (c) { break &x }; break &y; };
+				local &r = loop { if (c) { break &x }; break &y; };
 				get(r)
 			}",
 				vec!["E2131"],
@@ -3857,7 +4569,7 @@ mod tests {
 			(
 				"func f() -> u32 {
 				local t = Token{ id = 1 };
-				local b = loop { break &t; };
+				local &b = loop { break &t; };
 				consume(b) + consume(t)
 			}",
 				vec!["E2131"],
@@ -3868,19 +4580,9 @@ mod tests {
 				"func f() -> u32 {
 				local x: u32 = 1;
 				local y: u32 = 2;
-				loop (r = &x, n: u32 = 0) {
+				loop (&r = &x, n: u32 = 0) {
 					if (n == 1) { break get(r) };
 					continue (&y, n + 1);
-				}
-			}",
-				vec!["E2131"],
-			),
-			(
-				"func f() -> u32 {
-				local x: u32 = 1;
-				loop (r = &x, n: u32 = 0) {
-					if (n == 1) { break get(r) };
-					(n, n + 1)
 				}
 			}",
 				vec!["E2131"],
@@ -3889,7 +4591,7 @@ mod tests {
 			(
 				"func f() -> u32 {
 				local mut x: u32 = 1;
-				loop (r = &x, n: u32 = 0) {
+				loop (&r = &x, n: u32 = 0) {
 					if (n == 1) { break get(r) };
 					x = 5;
 					(r, n + 1)
@@ -3900,7 +4602,7 @@ mod tests {
 			(
 				"func f() -> u32 {
 				local t = Token{ id = 4 };
-				loop (r = &t, n: u32 = 0) {
+				loop (&r = &t, n: u32 = 0) {
 					if (n == 1) { break consume(r) + consume(t) };
 					(r, n + 1)
 				}
@@ -4025,20 +4727,6 @@ mod tests {
 				n + m + a
 			}",
 			"func g(&mut x: u32) -> u32 { look(&x) }",
-			"func f() -> u32 {
-				local mut a: u32 = 1;
-				local r = &mut a;
-				look(&r)
-			}",
-			// Undeclared, it is read, or moved to a binding declared `&mut`.
-			"func f() -> u32 {
-				local mut a: u32 = 0;
-				local r = &mut a;
-				local n = r + 1;
-				local &mut q = r;
-				inc(q);
-				a + n
-			}",
 			// Declared `&mut`: written with `=` and `op=`, fields included.
 			"func f() -> u32 {
 				local mut a: u32 = 0;
@@ -4065,6 +4753,9 @@ mod tests {
 		}
 
 		let rejected = [
+			// A binding's mode says what its value is: a `&mut` borrow
+			// does not go to a binding declared owned, so it neither moves
+			// there nor is taken from `r`.
 			(
 				"func f() -> u32 {
 					local mut a: u32 = 0;
@@ -4073,7 +4764,7 @@ mod tests {
 					inc(r);
 					a
 				}",
-				vec!["E2129"],
+				vec!["E2131"],
 			),
 			(
 				"func f() -> u32 {
@@ -4086,8 +4777,9 @@ mod tests {
 				}",
 				vec!["E2130"],
 			),
-			// What a name may mutate through is said where it is declared:
-			// holding a `&mut` borrow is not enough.
+			// What a name may do is said where it is declared: an
+			// undeclared binding is owned, so it cannot hold a borrow, and
+			// is reported once, not again where it is used.
 			(
 				"func f() -> u32 {
 					local mut a: u32 = 0;
@@ -4097,26 +4789,8 @@ mod tests {
 				}",
 				vec!["E2131"],
 			),
-			(
-				"func f() -> u32 {
-					local mut a: u32 = 0;
-					local r = &mut a;
-					inc(&mut r);
-					a
-				}",
-				vec!["E2001"],
-			),
 			// A `&mut` borrow is not passed bare where `&` is expected,
-			// declared or not, so a callee that starts to mutate shows at
-			// the call.
-			(
-				"func f() -> u32 {
-					local mut a: u32 = 0;
-					local r = &mut a;
-					look(r)
-				}",
-				vec!["E2131"],
-			),
+			// so a callee that starts to mutate shows at the call.
 			(
 				"func f() -> u32 {
 					local mut a: u32 = 0;
@@ -4171,19 +4845,10 @@ mod tests {
 			(
 				"func f() -> u32 {
 					local mut a: u32 = 0;
-					local r = &mut a;
-					r += 1;
-					a
-				}",
-				vec!["E2001"],
-			),
-			(
-				"func f() -> u32 {
-					local mut a: u32 = 0;
 					local mut r = &mut a;
 					a
 				}",
-				vec!["E2001"],
+				vec!["E2131"],
 			),
 			// A declared mode is checked against what the value gives.
 			(
@@ -4243,15 +4908,15 @@ mod tests {
 	fn borrows_cannot_leave_the_construct_declaring_their_origin() {
 		let rejected = [
 			"func f() -> u32 {
-				local r = block { local x: u32 = 4; &x };
+				local &r = block { local x: u32 = 4; &x };
 				get(r)
 			}",
 			"func f(k: u32) -> u32 {
-				local r = match (k) { n => &n };
+				local &r = match (k) { n => &n };
 				get(r)
 			}",
 			"func f() -> u32 {
-				local r = loop (n: u32 = 0) { break &n; };
+				local &r = loop (n: u32 = 0) { break &n; };
 				get(r)
 			}",
 			// The function's own body: `return`'s rule reports it, once.
@@ -4259,6 +4924,171 @@ mod tests {
 		];
 		for source in rejected {
 			assert_eq!(check_with_helpers(source), vec!["E2132"], "{source}");
+		}
+	}
+
+	#[test]
+	fn a_borrowed_result_returns_borrows_of_its_origin_only() {
+		let prefix = "memory mem: u32;
+			func first(&s: mem::*[u32]) -> &{s} mem::*u32 { s[0].& }
+			struct Wrap(p: mem::*[u32]);
+		";
+		let accepted = [
+			"func f(&s: mem::*[u32]) -> &{s} mem::*u32 { s[0].& }",
+			// Passed on to a call whose result borrows it.
+			"func f(&s: mem::*[u32]) -> &{s} mem::*u32 { first(&s) }",
+			// Through a temporary: the chain reaches `s`.
+			"func f(&s: mem::*[u32]) -> &{s} mem::*u32 {
+				s.subslice(1, 1).first()
+			}",
+			"func f(&s: mem::*[u32]) -> &{s} mem::*[u32] { s }",
+			"func f(&s: mem::*[u32]) -> &{s} u32 { 4 }",
+			"func f(&mut s: mem::*[u32]) -> &{s} mem::*u32 { s[0].& }",
+			"func f(&mut s: mem::*[u32]) -> &mut{s} mem::*u32 { s[0].&mut }",
+		];
+		for source in accepted {
+			let codes = check_codes(&format!("{prefix}{source}"));
+			assert!(codes.is_empty(), "{source}: {codes:?}");
+		}
+		let rejected = [
+			// Nothing escapes a result that declares no borrow.
+			"func f(&s: mem::*[u32]) -> mem::*u32 { s[0].& }",
+			"func f(&s: mem::*[u32], &t: mem::*[u32]) -> &{s} mem::*u32 {
+				t[0].&
+			}",
+			"func f(&s: mem::*[u32], a: mem::*[u32]) -> &{s} mem::*u32 {
+				a[0].&
+			}",
+			"func f(&mut s: mem::*[u32]) -> &mut{s} mem::*u32 { s[0].& }",
+			"func f(&s: mem::*[u32]) -> Wrap { Wrap(s) }",
+			"func f(&s: mem::*[u32]) -> &{s} mem::*u32 {
+				return s[0].&;
+			}
+			func g(&s: mem::*[u32]) -> mem::*u32 { return s[0].&; }",
+		];
+		for source in rejected {
+			let codes = check_codes(&format!("{prefix}{source}"));
+			assert_eq!(codes, vec!["E2132"], "{source}");
+		}
+	}
+
+	#[test]
+	fn a_call_s_borrowed_result_borrows_its_argument() {
+		let prefix = "memory mem: u32;
+			func first(&s: mem::*[u32]) -> &{s} mem::*u32 { s[0].& }
+			func clear(&mut s: mem::*[u32]) { s[0] = 0; }
+		";
+		let accepted = [
+			// The argument is free again after the result's last use.
+			"func f(&mut a: mem::*[u32]) -> u32 {
+				local &p = first(&a);
+				local v = p.*;
+				clear(&mut a);
+				v
+			}",
+			// Two shared results of one origin.
+			"func f(a: mem::*[u32]) -> u32 {
+				local &p = first(&a);
+				local &q = first(&a);
+				p.* + q.*
+			}",
+		];
+		for source in accepted {
+			let codes = check_codes(&format!("{prefix}{source}"));
+			assert!(codes.is_empty(), "{source}: {codes:?}");
+		}
+		let conflicts = [
+			"func f(&mut a: mem::*[u32]) -> u32 {
+				local &p = first(&a);
+				clear(&mut a);
+				p.*
+			}",
+			// A temporary's result still borrows the binding under it.
+			"func f(&mut a: mem::*[u32]) -> u32 {
+				local &p = a.subslice(0, 1).first();
+				clear(&mut a);
+				p.*
+			}",
+		];
+		for source in conflicts {
+			let codes = check_codes(&format!("{prefix}{source}"));
+			assert_eq!(codes, vec!["E2130"], "{source}");
+		}
+		let escapes = [
+			// The result borrows a local, which ends with the function.
+			"func f(a: mem::*[u32]) -> mem::*u32 { first(&a) }",
+			// A function value's calls would not track the borrow.
+			"func f() { local g = first; }",
+		];
+		for source in escapes {
+			let codes = check_codes(&format!("{prefix}{source}"));
+			assert_eq!(codes, vec!["E2132"], "{source}");
+		}
+	}
+
+	#[test]
+	fn static_data_is_read_only_and_outlives_every_origin() {
+		let prefix = "memory mem: u32;
+			struct Wrap(p: mem::*[u8]);
+			func greeting() -> &{static} mem::*[u8] { \"hi\" }
+			func owned_bytes(p: mem::*[u8]) {}
+		";
+		let accepted = [
+			"func f() -> &{static} mem::*[u8] { \"abc\" }",
+			"func f(c: Bool) -> &{static} mem::*[u8] {
+				if (c) { \"abc\" } else { \"dce\" }
+			}",
+			"func f() -> &{static} mem::*[u8] { greeting() }",
+			"func f() -> &{static} mem::*u8 { greeting().first() }",
+			"func f() -> &{static} mem::*[mem::*[u8]] { [[1], [2, 3]] }",
+			"func f() -> &{static} mem::*u32 { static::<mem> 42 }",
+			// Static data outlives `s`: it stands for a shared result of
+			// any origin, and joins with a shared borrow of `s`.
+			"func f(&s: mem::*[u8]) -> &{s} mem::*[u8] { \"abc\" }",
+			"func f(c: Bool, &s: mem::*[u8]) -> &{s} mem::*[u8] {
+				if (c) { s.subslice(0, 1) } else { \"\" }
+			}",
+		];
+		for source in accepted {
+			let codes = check_codes(&format!("{prefix}{source}"));
+			assert!(codes.is_empty(), "{source}: {codes:?}");
+		}
+		let rejected = [
+			// Every use of a literal reaches the same bytes: none writes
+			// them, through a name or a temporary.
+			(
+				"func f() -> u8 {
+					local &a: mem::*[u8] = \"abc\";
+					a[0] = 120;
+					a[0]
+				}",
+				"E2001",
+			),
+			("func f() { (\"abc\": mem::*[u8])[0] = 1; }", "E2001"),
+			// A literal is not owned: an owned result, field or argument
+			// could write it.
+			("func f() -> mem::*[u8] { \"abc\" }", "E2132"),
+			("func f() -> Wrap { Wrap(\"abc\") }", "E2132"),
+			("func f() { owned_bytes(\"abc\"); }", "E2131"),
+			// Nothing covers static data and a `&mut` borrow, whose holder
+			// could write either.
+			(
+				"func f(c: Bool, &mut s: mem::*[u8]) -> u8 {
+					local r = if (c) { s[0].&mut } else { greeting().first() };
+					r.*
+				}",
+				"E2131",
+			),
+			(
+				"func f(&mut s: mem::*[u8]) -> &mut{s} mem::*u8 {
+					greeting().first()
+				}",
+				"E2132",
+			),
+		];
+		for (source, code) in rejected {
+			let codes = check_codes(&format!("{prefix}{source}"));
+			assert_eq!(codes, vec![code], "{source}");
 		}
 	}
 }

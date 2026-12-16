@@ -15,6 +15,7 @@ use crate::tir::ItemLoc;
 use crate::tir::clauses::AssumptionEnvIdx;
 use crate::tir::decls::PackageInstanceIdx;
 use crate::tir::format::TypeFormatter;
+use crate::tir::signatures::ResultOrigin;
 use crate::tir::typecheck::InferenceTable;
 use crate::tir::{
 	AliasIdx, Body, BodyOwner, ConstIdx, ConstScalar, DeclKind, Definition,
@@ -441,7 +442,7 @@ impl<'a> DefinitionFormatter<'a> {
 			}
 			self.write_type(f, ty);
 		});
-		self.write_result(f, signature.return_type().as_written());
+		self.write_function_result(f, function);
 		Some(())
 	}
 
@@ -591,6 +592,31 @@ impl<'a> DefinitionFormatter<'a> {
 	fn write_result(&self, f: &mut String, output: TypeIndex) {
 		f.push_str(") -> ");
 		self.write_type(f, output);
+	}
+
+	/// A function's result after its parameters, with the origin it
+	/// borrows, if any: `) -> &{self} M::*T`.
+	fn write_function_result(&self, f: &mut String, function: FunctionIdx) {
+		let sema = self.sema;
+		let signature = &sema.functions[usize::from(function)];
+		f.push_str(") -> ");
+		if let Some(borrow) = signature.result_borrow() {
+			let params = sema.decls.functions[usize::from(function)].params;
+			f.push_str(borrow.mode.as_str());
+			f.push('{');
+			match borrow.origin {
+				ResultOrigin::Parameter(at) => {
+					if let Some(name) =
+						sema.decls.params.names(params)[usize::from(at)]
+					{
+						f.push_str(self.symbol(name));
+					}
+				}
+				ResultOrigin::Static => f.push_str("static"),
+			}
+			f.push_str("} ");
+		}
+		self.write_type(f, signature.return_type().as_written());
 	}
 
 	/// `keyword :label`, with the label of `target`, if it has one.
@@ -754,7 +780,7 @@ impl<'a> DefinitionFormatter<'a> {
 			}
 			self.write_type(f, ty);
 		});
-		self.write_result(f, signature.return_type().as_written());
+		self.write_function_result(f, function);
 	}
 
 	/// A trait's or an impl's header, an impl's read in its own scope.

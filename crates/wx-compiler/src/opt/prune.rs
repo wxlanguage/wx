@@ -1184,7 +1184,7 @@ mod tests {
 				memory mem: u32;
 				const UNUSED_MSG: mem::*[u8] = "dead_static_payload";
 
-				func ignore_slice(s: mem::*[u8], x: i32) -> i32 {
+				func ignore_slice(&s: mem::*[u8], x: i32) -> i32 {
 					x + 1
 				}
 				func run(x: i32) -> i32 {
