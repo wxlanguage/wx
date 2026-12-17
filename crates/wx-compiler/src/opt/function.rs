@@ -44,5 +44,5 @@ pub(super) fn replace_from_graph(
 		&mir.signatures,
 	)
 	.expect("emitted MIR has valid ownership, locals and labels");
-	*mir.functions[usize::from(id)].code_mut().unwrap() = code;
+	*mir.code_mut(id).unwrap() = code;
 }

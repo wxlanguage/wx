@@ -20,14 +20,14 @@ impl BodyContext<'_> {
 	/// Decides what building the body left open, once every constant body is
 	/// built and every declaration is checked, reading values, and reports
 	/// what fails.
-	pub(in crate::tir) fn decide(&mut self, obligations: Obligations) {
+	pub(in crate::tir) fn decide(&mut self, obligations: &Obligations) {
 		for obligation in &obligations.types {
 			let resolved = self.resolve_type_obligation(*obligation);
 			self.sema
 				.check_obligation(self.strings, &resolved)
 				.expect("every signature and every constant body exists");
 		}
-		for check in obligations.exprs {
+		for &check in &obligations.exprs {
 			match check {
 				ExprObligation::Equal { expr, expected } => {
 					let expected =

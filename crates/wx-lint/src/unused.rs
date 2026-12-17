@@ -36,10 +36,9 @@ pub(crate) fn report_unused(
 		// A `&mut` parameter's last value goes back to the caller, which
 		// reads it when the function returns.
 		if let BodyOwner::Function(function) = owner {
-			let signature = &sema.functions[usize::from(function)];
 			for (at, param) in body.params().iter().enumerate() {
 				if let Some(param) = param
-					&& signature.param_mode(at)
+					&& sema.decls.param_mode(function, at)
 						== BindingMode::Borrowed(BorrowMode::Exclusive)
 				{
 					uses_of_locals[usize::from(*param)].named += 1;

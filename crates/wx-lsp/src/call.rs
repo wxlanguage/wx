@@ -86,7 +86,7 @@ impl ResolvedTarget {
 	fn param_mode(self, sema: &Semantics, at: usize) -> BindingMode {
 		match self {
 			Self::Function { function, .. } => {
-				sema.functions[usize::from(function)].param_mode(at)
+				sema.decls.param_mode(function, at)
 			}
 			Self::Constructor(_) => BindingMode::Owned,
 		}

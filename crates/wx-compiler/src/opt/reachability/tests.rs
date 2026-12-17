@@ -3,20 +3,21 @@ use crate::mir::{
 	AddressTarget, Body, Code, ConstInit, Export, ExprId, ExprKind, ExprList,
 	Function, FunctionFlags, Global, GlobalId, Import, ImportIdx, MemoryId,
 	MemoryInfo, MemoryKind, Mutability, Origin, Relocation, Signatures,
-	StaticEntry, StaticEntryId, ValueType,
+	StaticData, StaticEntryId, ValueType,
 };
 use string_interner::{Symbol, symbol::SymbolU32};
 
 fn empty() -> MIR {
 	MIR {
 		functions: vec![],
+		codes: vec![],
 		function_flags: vec![],
 		signatures: Signatures::default(),
 		globals: vec![],
 		exports: vec![],
 		imports: vec![],
 		memories: vec![],
-		static_entries: vec![],
+		static_data: StaticData::default(),
 		start_function: None,
 	}
 }
@@ -58,15 +59,16 @@ fn add_body(mir: &mut MIR, body: Body, root: ExprId) -> FunctionId {
 		vec![]
 	};
 	let signature = mir.signatures.intern(&[], &results);
+	let code_id = mir.push_code(Code {
+		locals: Default::default(),
+		label_count: 0,
+		body,
+		root,
+	});
 	let id = FunctionId::new(mir.functions.len() as u32);
 	mir.functions.push(Function {
 		signature,
-		origin: Origin::Defined(Code {
-			locals: vec![],
-			label_count: 0,
-			body,
-			root,
-		}),
+		origin: Origin::Defined(code_id),
 	});
 	mir.function_flags.push(FunctionFlags::empty());
 	id
@@ -124,21 +126,18 @@ fn add_data(
 	memory: MemoryId,
 	targets: &[AddressTarget],
 ) -> StaticEntryId {
-	let id = StaticEntryId::new(mir.static_entries.len() as u32);
-	mir.static_entries.push(StaticEntry {
+	mir.static_data.push(
 		memory,
-		align: 4,
-		bytes: vec![0; targets.len().max(1) * 4].into(),
-		relocations: targets
+		4,
+		std::iter::repeat_n(0, targets.len().max(1) * 4),
+		targets
 			.iter()
 			.enumerate()
 			.map(|(index, &target)| Relocation {
 				offset: index as u32 * 4,
 				target,
-			})
-			.collect(),
-	});
-	id
+			}),
+	)
 }
 
 fn import(mir: &mut MIR, item: Item) {
@@ -304,7 +303,7 @@ fn backing_data_follows_pointer_and_relocation_edges_without_reverse_memory_edge
 	assert!(reached.is_reachable(data(0)));
 	assert!(!reached.is_reachable(data(2)));
 	assert!(reached.is_reachable(memory(1)));
-	assert_eq!(mir.static_entries.len(), 3);
+	assert_eq!(mir.static_data.len(), 3);
 }
 
 #[test]

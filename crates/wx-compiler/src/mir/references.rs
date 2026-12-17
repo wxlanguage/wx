@@ -5,7 +5,7 @@
 
 use super::{
 	AddressTarget, ConstInit, FunctionId, GlobalId, Item, MIR, MemoryId,
-	StaticEntry, StaticEntryId,
+	StaticData, StaticEntryId,
 };
 
 /// A reachability target. Backing data is not an importable/exportable item.
@@ -65,11 +65,15 @@ impl AddressTarget {
 	}
 }
 
-impl StaticEntry {
+impl StaticData {
 	/// Placement memory first, followed by relocation targets in stored order.
-	pub fn items_mut(&mut self, mut f: impl FnMut(ItemRef<'_>)) {
-		f(ItemRef::Memory(&mut self.memory));
-		for relocation in &mut self.relocations {
+	pub fn items_mut(
+		&mut self,
+		id: StaticEntryId,
+		mut f: impl FnMut(ItemRef<'_>),
+	) {
+		f(ItemRef::Memory(&mut self.entry_mut(id).memory));
+		for relocation in self.relocations_mut(id) {
 			relocation.target.items_mut(&mut f);
 		}
 	}
@@ -96,7 +100,7 @@ impl MIR {
 	pub fn dependencies(&self, node: Reference, mut f: impl FnMut(Reference)) {
 		match node {
 			Reference::Item(Item::Function(id)) => {
-				if let Some(code) = self.function(id).code() {
+				if let Some(code) = self.code_opt(id) {
 					for mut kind in code.body.kinds().iter().copied() {
 						kind.items_mut(|reference| f(reference.target()));
 					}
@@ -111,9 +115,9 @@ impl MIR {
 			}
 			Reference::Item(Item::Memory(_)) => {}
 			Reference::Data(id) => {
-				let entry = &self.static_entries[usize::from(id)];
+				let entry = self.static_data.entry(id);
 				f(Reference::Item(Item::Memory(entry.memory)));
-				for relocation in &entry.relocations {
+				for relocation in self.static_data.relocations(id) {
 					let mut target = relocation.target;
 					target.items_mut(|reference| f(reference.target()));
 				}

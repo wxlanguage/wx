@@ -29,6 +29,8 @@
 //! The module is pure: what a type's constructors are and what a constructor's
 //! fields are is asked of a `Shapes`, which the checker implements.
 
+use smallvec::SmallVec;
+
 use super::types::TypeIndex;
 use crate::index::index_newtype;
 
@@ -302,7 +304,8 @@ impl Matrix {
 		let mut specialised = Matrix::new(self.width - 1 + arity);
 		// Each kept row is assembled here, then pushed (and expanded, if its
 		// new head is an `|`).
-		let mut row_buffer = Vec::with_capacity(specialised.width);
+		let mut row_buffer: SmallVec<[PatId; 4]> =
+			SmallVec::with_capacity(specialised.width);
 		for (row, origin) in self.rows() {
 			let (&head, tail) = row.split_first().unwrap();
 			row_buffer.clear();
@@ -335,8 +338,8 @@ impl Matrix {
 
 	/// The constructors heading the rows that are not `Single` (values and
 	/// opaque constants), each once, in first-seen order.
-	fn head_ctors(&self, pats: &Patterns) -> Vec<Ctor> {
-		let mut present = Vec::new();
+	fn head_ctors(&self, pats: &Patterns) -> SmallVec<[Ctor; 4]> {
+		let mut present = SmallVec::new();
 		for (row, _) in self.rows() {
 			if let Pat::Ctor(ctor @ (Ctor::Value(_) | Ctor::Opaque(_)), _) =
 				pats.pat(row[0])
@@ -367,22 +370,13 @@ pub(super) enum CtorSet {
 }
 
 impl CtorSet {
-	/// What a column is split into when the rows name every constructor
-	/// (`Single`'s one, each value of a listed or counted set), the `present`
-	/// values: those constructors. `None` when some are missing, which the
-	/// default rows then stand for.
-	fn complete(&self, present: &[u64]) -> Option<Vec<Ctor>> {
-		let values = || present.iter().map(|&v| Ctor::Value(v)).collect();
+	/// Whether `present` covers every value constructor of `self`.
+	fn is_complete(&self, present: &[u64]) -> bool {
 		match self {
-			Self::Single => Some(vec![Ctor::Single]),
-			Self::Empty => Some(Vec::new()),
-			Self::Listed(all) if all.iter().all(|c| present.contains(c)) => {
-				Some(values())
-			}
-			Self::Counted { count } if present.len() as u128 == *count => {
-				Some(values())
-			}
-			Self::Listed(_) | Self::Counted { .. } | Self::Unlisted => None,
+			Self::Single | Self::Empty => true,
+			Self::Listed(all) => all.iter().all(|c| present.contains(c)),
+			Self::Counted { count } => present.len() as u128 == *count,
+			Self::Unlisted => false,
 		}
 	}
 
@@ -503,7 +497,7 @@ impl<'a, S: Shapes> Usefulness<'a, S> {
 		let pats = self.pats;
 		let set = self.shapes.ctor_set(ty);
 		let heads = rows.head_ctors(pats);
-		let present: Vec<u64> = heads
+		let present: SmallVec<[u64; 4]> = heads
 			.iter()
 			.filter_map(|ctor| match *ctor {
 				Ctor::Value(value) => Some(value),
@@ -518,15 +512,32 @@ impl<'a, S: Shapes> Usefulness<'a, S> {
 				self.walk_specialised(rows, ctor, ty, tail_types, 0);
 			}
 		}
-		if let Some(ctors) = set.complete(&present) {
-			let mut found = Vec::new();
-			for ctor in ctors {
-				let left = limit - found.len();
-				found.extend(
-					self.walk_specialised(rows, ctor, ty, tail_types, left),
+		match set {
+			CtorSet::Single => {
+				return self.walk_specialised(
+					rows,
+					Ctor::Single,
+					ty,
+					tail_types,
+					limit,
 				);
 			}
-			return found;
+			CtorSet::Empty => return Vec::new(),
+			_ if set.is_complete(&present) => {
+				let mut found = Vec::new();
+				for &value in &present {
+					let left = limit - found.len();
+					found.extend(self.walk_specialised(
+						rows,
+						Ctor::Value(value),
+						ty,
+						tail_types,
+						left,
+					));
+				}
+				return found;
+			}
+			_ => {}
 		}
 		// Some constructors are named and others are not. The named ones
 		// still decide which rows match their values, but their rows include

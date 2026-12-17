@@ -14,53 +14,157 @@
 //! 4. [`apply_plan`]: intern narrowed signatures, rewrite dirty graphs, and
 //!    re-optimize functions that received substituted constants.
 
-use super::function::{optimize_function, replace_from_graph};
+use super::function::replace_from_graph;
 use super::{Effect, EffectId, Function, NodeId, NodeKind, Reachability, Run};
 use crate::mir::references::Reference;
 use crate::mir::{FunctionId, Item, MIR, ValueType};
 use crate::wasm::ScalarType;
 
-enum RoundOutcome {
-	/// No internal signature changed; stop without recomputing reachability.
-	Unchanged,
-	/// Only dead slots were dropped (no constants substituted); recompute
-	/// reachability once and stop, since demand already reached its fixed point.
-	PrunedOnly,
-	/// At least one constant was substituted and locally folded; recompute
-	/// reachability and run another round to cascade newly exposed facts.
-	Substituted,
+pub fn run(mir: &mut MIR, mut reached: Reachability) -> Reachability {
+	let mut cache = GraphCache::new(mir.functions.len());
+	let mut any_changed = false;
+
+	while let Some(module) = ModuleGraph::build(mir, &reached, &mut cache) {
+		let mut plan = Demand::collect(&module);
+		plan.refine_constants(&module);
+		if !plan.pack(&module) {
+			break;
+		}
+		let index = module.into_index();
+		any_changed = true;
+		let any_substituted = apply_plan(mir, &mut cache, &index, &plan);
+		if !any_substituted {
+			break;
+		}
+		reached = Reachability::collect(mir);
+	}
+
+	for (id, graph) in cache.dirty() {
+		replace_from_graph(mir, id, graph);
+	}
+	if any_changed {
+		Reachability::collect(mir)
+	} else {
+		reached
+	}
 }
 
-/// Prune unused scalar parameters/return slots and propagate uniform constant
-/// parameters/returns across reachable internal defined functions until a fixed
-/// point is reached.
-///
-/// Function IDs remain stable; only narrowed signatures and affected function
-/// bodies are rewritten. Returns the up-to-date [`Reachability`] (recomputed
-/// whenever signatures or folded branches change).
-pub fn run(mir: &mut MIR, mut reached: Reachability) -> Reachability {
-	loop {
-		match run_round(mir, &reached) {
-			RoundOutcome::Unchanged => return reached,
-			RoundOutcome::PrunedOnly => return Reachability::collect(mir),
-			RoundOutcome::Substituted => reached = Reachability::collect(mir),
+/// Lifecycle of one function's entry in [`GraphCache`].
+#[derive(Clone, Copy)]
+enum GraphSlot {
+	/// Not built yet, or inactive in the current round.
+	Empty,
+	/// Matches `mir.code(id)` as currently stored; payload indexes
+	/// `GraphCache::graphs`.
+	Clean(u32),
+	/// Rewritten in place (slots pruned); `mir.code(id)` still holds the
+	/// previous body and must be emitted before returning.
+	Dirty(u32),
+}
+
+impl GraphSlot {
+	fn index(self) -> Option<usize> {
+		match self {
+			Self::Empty => None,
+			Self::Clean(index) | Self::Dirty(index) => Some(index as usize),
 		}
 	}
 }
 
-fn run_round(mir: &mut MIR, reached: &Reachability) -> RoundOutcome {
-	let Some(module) = ModuleGraph::build(mir, reached) else {
-		return RoundOutcome::Unchanged;
-	};
-	let mut plan = Demand::collect(&module);
-	plan.refine_constants(&module);
-	if !plan.pack(&module) {
-		return RoundOutcome::Unchanged;
+/// Dense cache of built function graphs paired with a compact per-function
+/// state table, keeping state scans cache-friendly and avoiding `Empty` holes
+/// in the [`Function`] array.
+struct GraphCache {
+	slots: Vec<GraphSlot>,
+	graphs: Vec<Function>,
+}
+
+impl GraphCache {
+	fn new(function_count: usize) -> Self {
+		Self {
+			slots: vec![GraphSlot::Empty; function_count],
+			graphs: Vec::new(),
+		}
 	}
-	if apply_plan(mir, module, &plan) {
-		RoundOutcome::Substituted
-	} else {
-		RoundOutcome::PrunedOnly
+
+	fn contains(&self, id: FunctionId) -> bool {
+		!matches!(self.slots[usize::from(id)], GraphSlot::Empty)
+	}
+
+	fn reserve_exact(&mut self, additional: usize) {
+		self.graphs.reserve_exact(additional);
+	}
+
+	fn get(&self, id: FunctionId) -> Option<&Function> {
+		self.slots[usize::from(id)]
+			.index()
+			.map(|index| &self.graphs[index])
+	}
+
+	fn get_mut(&mut self, id: FunctionId) -> Option<&mut Function> {
+		self.slots[usize::from(id)]
+			.index()
+			.map(|index| &mut self.graphs[index])
+	}
+
+	fn get_or_insert_clean(
+		&mut self,
+		id: FunctionId,
+		build: impl FnOnce() -> Function,
+	) -> &Function {
+		let slot = &mut self.slots[usize::from(id)];
+		let index = match slot.index() {
+			Some(index) => index,
+			None => {
+				let index = self.graphs.len();
+				self.graphs.push(build());
+				*slot = GraphSlot::Clean(u32::try_from(index).unwrap());
+				index
+			}
+		};
+		&self.graphs[index]
+	}
+
+	fn clear(&mut self, id: FunctionId) {
+		self.slots[usize::from(id)] = GraphSlot::Empty;
+	}
+
+	fn replace_clean(&mut self, id: FunctionId, graph: Function) {
+		let slot = &mut self.slots[usize::from(id)];
+		match slot.index() {
+			Some(index) => {
+				self.graphs[index] = graph;
+				*slot = GraphSlot::Clean(index as u32);
+			}
+			None => {
+				let index = self.graphs.len();
+				self.graphs.push(graph);
+				*slot = GraphSlot::Clean(u32::try_from(index).unwrap());
+			}
+		}
+	}
+
+	fn mark_dirty(&mut self, id: FunctionId) {
+		let slot = &mut self.slots[usize::from(id)];
+		if let GraphSlot::Clean(index) = *slot {
+			*slot = GraphSlot::Dirty(index);
+		}
+	}
+
+	fn iter(&self) -> impl Iterator<Item = (FunctionId, &Function)> {
+		self.slots.iter().enumerate().filter_map(|(fn_idx, slot)| {
+			let index = slot.index()?;
+			Some((FunctionId::new(fn_idx as u32), &self.graphs[index]))
+		})
+	}
+
+	fn dirty(&self) -> impl Iterator<Item = (FunctionId, &Function)> {
+		self.slots.iter().enumerate().filter_map(|(fn_idx, slot)| {
+			let GraphSlot::Dirty(index) = *slot else {
+				return None;
+			};
+			Some((FunctionId::new(fn_idx as u32), &self.graphs[index as usize]))
+		})
 	}
 }
 
@@ -123,11 +227,17 @@ impl SlotPlan {
 struct FunctionChanges {
 	params: bool,
 	results: bool,
+	/// At least one callee called by this function changed its signature.
+	calls: bool,
 }
 
 impl FunctionChanges {
-	fn any(self) -> bool {
+	fn signature_changed(self) -> bool {
 		self.params || self.results
+	}
+
+	fn needs_rewrite(self) -> bool {
+		self.params || self.results || self.calls
 	}
 }
 
@@ -154,10 +264,8 @@ impl FunctionMeta {
 	};
 }
 
-/// Immutable structural view of the reachable defined functions for one round,
-/// storing call sites and returns in flat CSR arrays indexed by [`FunctionId`].
-struct ModuleGraph {
-	graphs: Vec<Option<Function>>,
+/// Lightweight per-round CSR index over the active function graphs.
+struct ModuleIndex {
 	meta: Vec<FunctionMeta>,
 	callee_calls: Vec<CallSite>,
 	return_effects: Vec<EffectId>,
@@ -166,15 +274,62 @@ struct ModuleGraph {
 	total_nodes: usize,
 }
 
-impl ModuleGraph {
-	fn build(mir: &MIR, reached: &Reachability) -> Option<Self> {
+impl ModuleIndex {
+	fn function_count(&self) -> usize {
+		self.meta.len()
+	}
+
+	fn meta(&self, id: FunctionId) -> FunctionMeta {
+		self.meta[usize::from(id)]
+	}
+
+	fn is_prunable(&self, id: FunctionId) -> bool {
+		self.meta(id).role == Role::Prunable
+	}
+
+	fn call_sites(&self, callee: FunctionId) -> &[CallSite] {
+		&self.callee_calls[self.meta(callee).calls.range()]
+	}
+
+	fn return_effects(&self, id: FunctionId) -> &[EffectId] {
+		&self.return_effects[self.meta(id).returns.range()]
+	}
+
+	fn active_ids(&self) -> impl Iterator<Item = FunctionId> + '_ {
+		self.meta.iter().enumerate().filter_map(|(index, entry)| {
+			(entry.role != Role::Inactive)
+				.then_some(FunctionId::new(index as u32))
+		})
+	}
+
+	fn prunable_ids(&self) -> impl Iterator<Item = FunctionId> + '_ {
+		self.meta.iter().enumerate().filter_map(|(index, entry)| {
+			(entry.role == Role::Prunable)
+				.then_some(FunctionId::new(index as u32))
+		})
+	}
+}
+
+/// Immutable structural view of the reachable defined functions for one round,
+/// borrowing the cached graphs owned by [`run`] alongside a fresh [`ModuleIndex`].
+struct ModuleGraph<'a> {
+	cache: &'a GraphCache,
+	index: ModuleIndex,
+}
+
+impl<'a> ModuleGraph<'a> {
+	fn build(
+		mir: &MIR,
+		reached: &Reachability,
+		cache: &'a mut GraphCache,
+	) -> Option<Self> {
 		let count = mir.functions.len();
 		let mut meta = vec![FunctionMeta::EMPTY; count];
 
 		for (index, entry) in meta.iter_mut().enumerate() {
 			let id = FunctionId::new(index as u32);
 			if reached.is_reachable(Reference::Item(Item::Function(id)))
-				&& mir.function(id).code().is_some()
+				&& mir.function(id).is_defined()
 			{
 				entry.role = Role::Prunable;
 			}
@@ -194,23 +349,54 @@ impl ModuleGraph {
 		if !meta.iter().any(|entry| entry.role == Role::Prunable) {
 			return None;
 		}
+		// A `Fixed` function that calls no `Prunable` function cannot affect
+		// or be affected by pruning, so skip building its graph.
+		for index in 0..count {
+			if meta[index].role != Role::Fixed {
+				continue;
+			}
+			let id = FunctionId::new(index as u32);
+			let calls_prunable = match cache.get(id) {
+				Some(graph) => graph.effects.iter().any(|effect| {
+					matches!(
+						*effect,
+						Effect::Call { function, .. }
+							if meta[usize::from(function)].role == Role::Prunable
+					)
+				}),
+				None => mir.code(id).callees().any(|callee| {
+					meta[usize::from(callee)].role == Role::Prunable
+				}),
+			};
+			if !calls_prunable {
+				meta[index].role = Role::Inactive;
+			}
+		}
 
-		let mut graphs: Vec<Option<Function>> =
-			(0..count).map(|_| None).collect();
+		let missing = meta
+			.iter()
+			.enumerate()
+			.filter(|&(index, entry)| {
+				entry.role != Role::Inactive
+					&& !cache.contains(FunctionId::new(index as u32))
+			})
+			.count();
+		cache.reserve_exact(missing);
+
 		let mut total_params = 0usize;
 		let mut total_results = 0usize;
 		let mut total_nodes = 0usize;
 
 		for (index, entry) in meta.iter_mut().enumerate() {
+			let id = FunctionId::new(index as u32);
 			if entry.role == Role::Inactive {
+				cache.clear(id);
 				continue;
 			}
-			let id = FunctionId::new(index as u32);
-			let graph = super::build(mir, id);
+			let graph = cache.get_or_insert_clean(id, || super::build(mir, id));
 			let node_end = total_nodes + graph.kinds.len();
 			entry.nodes = Run::of(total_nodes, node_end);
 			total_nodes = node_end;
-			graphs[index] = Some(graph);
 
 			if entry.role == Role::Prunable {
 				let sig = mir.functions[index].signature;
@@ -229,9 +415,9 @@ impl ModuleGraph {
 		// prunable callee in one linear scan.
 		let mut call_counts = vec![0usize; count];
 		let mut return_effects = Vec::new();
-		for (index, graph) in graphs.iter().enumerate() {
+		for index in 0..count {
 			let ret_start = return_effects.len();
-			if let Some(graph) = graph {
+			if let Some(graph) = cache.get(FunctionId::new(index as u32)) {
 				let track_returns = meta[index].role == Role::Prunable;
 				for (effect_idx, effect) in graph.effects.iter().enumerate() {
 					match *effect {
@@ -268,9 +454,7 @@ impl ModuleGraph {
 			};
 			total_calls
 		];
-		for (index, graph) in graphs.iter().enumerate() {
-			let Some(graph) = graph else { continue };
-			let caller = FunctionId::new(index as u32);
+		for (caller, graph) in cache.iter() {
 			for (effect_idx, effect) in graph.effects.iter().enumerate() {
 				if let Effect::Call { function, .. } = *effect
 					&& meta[usize::from(function)].role == Role::Prunable
@@ -287,40 +471,44 @@ impl ModuleGraph {
 		}
 
 		Some(Self {
-			graphs,
-			meta,
-			callee_calls,
-			return_effects,
-			total_params,
-			total_results,
-			total_nodes,
+			cache,
+			index: ModuleIndex {
+				meta,
+				callee_calls,
+				return_effects,
+				total_params,
+				total_results,
+				total_nodes,
+			},
 		})
 	}
 
+	fn into_index(self) -> ModuleIndex {
+		self.index
+	}
+
 	fn function_count(&self) -> usize {
-		self.meta.len()
+		self.index.function_count()
 	}
 
 	fn meta(&self, id: FunctionId) -> FunctionMeta {
-		self.meta[usize::from(id)]
+		self.index.meta(id)
 	}
 
 	fn is_prunable(&self, id: FunctionId) -> bool {
-		self.meta(id).role == Role::Prunable
+		self.index.is_prunable(id)
 	}
 
 	fn graph(&self, id: FunctionId) -> &Function {
-		self.graphs[usize::from(id)]
-			.as_ref()
-			.expect("active function has a graph")
+		self.cache.get(id).expect("active function has a graph")
 	}
 
 	fn call_sites(&self, callee: FunctionId) -> &[CallSite] {
-		&self.callee_calls[self.meta(callee).calls.range()]
+		self.index.call_sites(callee)
 	}
 
 	fn return_effects(&self, id: FunctionId) -> &[EffectId] {
-		&self.return_effects[self.meta(id).returns.range()]
+		self.index.return_effects(id)
 	}
 
 	fn call_arg(&self, site: CallSite, param_idx: usize) -> NodeId {
@@ -348,24 +536,18 @@ impl ModuleGraph {
 	}
 
 	fn active_ids(&self) -> impl Iterator<Item = FunctionId> + '_ {
-		self.meta.iter().enumerate().filter_map(|(index, entry)| {
-			(entry.role != Role::Inactive)
-				.then_some(FunctionId::new(index as u32))
-		})
+		self.index.active_ids()
 	}
 
 	fn prunable_ids(&self) -> impl Iterator<Item = FunctionId> + '_ {
-		self.meta.iter().enumerate().filter_map(|(index, entry)| {
-			(entry.role == Role::Prunable)
-				.then_some(FunctionId::new(index as u32))
-		})
+		self.index.prunable_ids()
 	}
 }
 
 /// Short-lived interprocedural demand pass. Its per-node liveness bitset and
 /// worklist expire as soon as [`Demand::collect`] returns a [`SignaturePlan`].
 struct Demand<'a> {
-	module: &'a ModuleGraph,
+	module: &'a ModuleGraph<'a>,
 	live_nodes: Vec<bool>,
 	worklist: Vec<(FunctionId, NodeId)>,
 	params: Vec<SlotPlan>,
@@ -373,13 +555,13 @@ struct Demand<'a> {
 }
 
 impl<'a> Demand<'a> {
-	fn collect(module: &'a ModuleGraph) -> SignaturePlan {
+	fn collect(module: &'a ModuleGraph<'a>) -> SignaturePlan {
 		let mut demand = Self {
 			module,
-			live_nodes: vec![false; module.total_nodes],
+			live_nodes: vec![false; module.index.total_nodes],
 			worklist: Vec::new(),
-			params: vec![SlotPlan::Dead; module.total_params],
-			results: vec![SlotPlan::Dead; module.total_results],
+			params: vec![SlotPlan::Dead; module.index.total_params],
+			results: vec![SlotPlan::Dead; module.index.total_results],
 		};
 		demand.seed();
 		demand.propagate();
@@ -488,16 +670,12 @@ struct SignaturePlan {
 }
 
 impl SignaturePlan {
-	fn param_plans(&self, module: &ModuleGraph, id: FunctionId) -> &[SlotPlan] {
-		&self.params[module.meta(id).params.range()]
+	fn param_plans(&self, index: &ModuleIndex, id: FunctionId) -> &[SlotPlan] {
+		&self.params[index.meta(id).params.range()]
 	}
 
-	fn result_plans(
-		&self,
-		module: &ModuleGraph,
-		id: FunctionId,
-	) -> &[SlotPlan] {
-		&self.results[module.meta(id).results.range()]
+	fn result_plans(&self, index: &ModuleIndex, id: FunctionId) -> &[SlotPlan] {
+		&self.results[index.meta(id).results.range()]
 	}
 
 	fn changes(&self, id: FunctionId) -> FunctionChanges {
@@ -554,9 +732,15 @@ impl SignaturePlan {
 			let changes = FunctionChanges {
 				params: params_changed,
 				results: results_changed,
+				calls: self.changes[usize::from(id)].calls,
 			};
 			self.changes[usize::from(id)] = changes;
-			any_changed |= changes.any();
+			if changes.signature_changed() {
+				any_changed = true;
+				for &site in module.call_sites(id) {
+					self.changes[usize::from(site.caller)].calls = true;
+				}
+			}
 		}
 		any_changed
 	}
@@ -639,45 +823,49 @@ fn uniform_return_constant(
 }
 
 /// Apply `plan` to `mir`, returning `true` if any constant was substituted.
+///
+/// Functions whose graphs only had slots filtered stay in `cache` as
+/// [`GraphSlot::Dirty`] and are emitted once after the fixpoint finishes.
+/// Functions that received a substituted constant are emitted, rebuilt (to fold
+/// new constants), and re-emitted so the next round's reachability sees folded
+/// branches, while keeping the folded graph cached as [`GraphSlot::Clean`].
 fn apply_plan(
 	mir: &mut MIR,
-	mut module: ModuleGraph,
+	cache: &mut GraphCache,
+	index: &ModuleIndex,
 	plan: &SignaturePlan,
 ) -> bool {
-	update_signatures(mir, &module, plan);
-	let dirty = dirty_functions(&module, plan);
+	update_signatures(mir, index, plan);
 
 	let mut any_substituted = false;
 	let mut filtered = Vec::new();
-	for (index, &is_dirty) in dirty.iter().enumerate() {
-		if !is_dirty {
+	for fn_idx in 0..index.function_count() {
+		let id = FunctionId::new(fn_idx as u32);
+		if !plan.changes(id).needs_rewrite() {
 			continue;
 		}
-		let id = FunctionId::new(index as u32);
-		let mut graph = module.graphs[index].take().unwrap();
+		let graph = cache.get_mut(id).expect("dirty function has a graph");
 		let substituted =
-			rewrite_function(&mut graph, id, &module, plan, &mut filtered);
-		replace_from_graph(mir, id, &graph);
+			rewrite_function(graph, id, index, plan, &mut filtered);
 		if substituted {
 			any_substituted = true;
-			// Fold arithmetic, comparisons, and constant branches enabled by
-			// newly substituted constants.
-			optimize_function(mir, id);
+			replace_from_graph(mir, id, graph);
+			let folded = super::build(mir, id);
+			replace_from_graph(mir, id, &folded);
+			cache.replace_clean(id, folded);
+		} else {
+			cache.mark_dirty(id);
 		}
 	}
 	any_substituted
 }
 
-fn update_signatures(
-	mir: &mut MIR,
-	module: &ModuleGraph,
-	plan: &SignaturePlan,
-) {
+fn update_signatures(mir: &mut MIR, index: &ModuleIndex, plan: &SignaturePlan) {
 	let mut new_params: Vec<ValueType> = Vec::new();
 	let mut new_results: Vec<ValueType> = Vec::new();
 
-	for id in module.prunable_ids() {
-		if !plan.changes(id).any() {
+	for id in index.prunable_ids() {
+		if !plan.changes(id).signature_changed() {
 			continue;
 		}
 		let old_sig = mir.function(id).signature;
@@ -686,7 +874,7 @@ fn update_signatures(
 			.signatures
 			.params(old_sig)
 			.iter()
-			.zip(plan.param_plans(module, id))
+			.zip(plan.param_plans(index, id))
 		{
 			if slot.is_kept() {
 				new_params.push(ty);
@@ -697,7 +885,7 @@ fn update_signatures(
 			.signatures
 			.results(old_sig)
 			.iter()
-			.zip(plan.result_plans(module, id))
+			.zip(plan.result_plans(index, id))
 		{
 			if slot.is_kept() {
 				new_results.push(ty);
@@ -708,25 +896,12 @@ fn update_signatures(
 	}
 }
 
-fn dirty_functions(module: &ModuleGraph, plan: &SignaturePlan) -> Vec<bool> {
-	let mut dirty = vec![false; module.function_count()];
-	for id in module.prunable_ids() {
-		if plan.changes(id).any() {
-			dirty[usize::from(id)] = true;
-			for &site in module.call_sites(id) {
-				dirty[usize::from(site.caller)] = true;
-			}
-		}
-	}
-	dirty
-}
-
 /// Rewrite one dirty function's effects and nodes according to `plan`.
 /// Returns `true` if any constant was substituted into `graph`.
 fn rewrite_function(
 	graph: &mut Function,
 	id: FunctionId,
-	module: &ModuleGraph,
+	index: &ModuleIndex,
 	plan: &SignaturePlan,
 	filtered: &mut Vec<NodeId>,
 ) -> bool {
@@ -738,7 +913,7 @@ fn rewrite_function(
 				let new_values = filter_operands(
 					graph,
 					values,
-					plan.result_plans(module, id),
+					plan.result_plans(index, id),
 					filtered,
 				);
 				graph.effects[effect_idx] =
@@ -750,7 +925,7 @@ fn rewrite_function(
 				let new_args = filter_operands(
 					graph,
 					args,
-					plan.param_plans(module, function),
+					plan.param_plans(index, function),
 					filtered,
 				);
 				graph.effects[effect_idx] = Effect::Call {
@@ -766,7 +941,7 @@ fn rewrite_function(
 	for node_idx in 0..graph.kinds.len() {
 		match graph.kinds[node_idx] {
 			NodeKind::Param(param_idx) if own_changes.params => {
-				let slot = plan.param_plans(module, id)[param_idx as usize];
+				let slot = plan.param_plans(index, id)[param_idx as usize];
 				graph.kinds[node_idx] = match slot {
 					SlotPlan::Keep(new_idx) => {
 						debug_assert_ne!(new_idx, u32::MAX, "unpacked slot");
@@ -792,7 +967,7 @@ fn rewrite_function(
 					&& plan.changes(function).results
 				{
 					let slot =
-						plan.result_plans(module, function)[res_idx as usize];
+						plan.result_plans(index, function)[res_idx as usize];
 					graph.kinds[node_idx] = match slot {
 						SlotPlan::Keep(new_idx) => {
 							debug_assert_ne!(
@@ -926,7 +1101,7 @@ mod tests {
 	) -> Vec<(Vec<ValueType>, Vec<ValueType>)> {
 		mir.functions_with_ids()
 			.filter(|(id, func)| {
-				func.code().is_some()
+				func.is_defined()
 					&& !mir
 						.exports
 						.iter()

@@ -58,7 +58,7 @@ impl WriteSetCache {
 	fn ensure(&mut self, mir: &MIR, id: FunctionId) {
 		let slot = &mut self.entries[usize::from(id)];
 		if slot.is_none() {
-			let code = mir.function(id).code().expect("a defined function");
+			let code = mir.code(id);
 			*slot = Some(WriteSets::compute(
 				&code.body,
 				code.root,
@@ -128,7 +128,7 @@ fn build_inner(
 	inliner: Option<Inliner<'_>>,
 ) -> Function {
 	let function = mir.function(id);
-	let code = function.code().expect("a defined function");
+	let code = mir.code(id);
 	let params = mir.signatures.params(function.signature).len();
 	let root_writes = WriteSets::compute(
 		&code.body,
@@ -156,8 +156,7 @@ fn build_inner(
 		facts: Facts::default(),
 		inliner,
 	};
-	for (index, local) in code.locals.iter().enumerate() {
-		let ty = scalar(local.ty);
+	for (index, &ty) in code.locals.iter().enumerate() {
 		let kind = if index < params {
 			NodeKind::Param(index as u32)
 		} else {
@@ -874,7 +873,7 @@ impl Builder<'_> {
 		ty: ValueType,
 	) -> Result<(), BuildHalt> {
 		let function = self.mir.function(callee);
-		let code = function.code().expect("inlined callee has code");
+		let code = self.mir.code(callee);
 		let params = self.mir.signatures.params(function.signature).len();
 		debug_assert_eq!(args.len(), params);
 
@@ -886,8 +885,7 @@ impl Builder<'_> {
 
 		let mut callee_bindings = Vec::with_capacity(code.locals.len());
 		callee_bindings.extend_from_slice(args);
-		for local in &code.locals[params..] {
-			let ty = scalar(local.ty);
+		for &ty in &code.locals[params..] {
 			let kind = match ty {
 				ScalarType::I32 | ScalarType::I64 => NodeKind::Int(0),
 				ScalarType::F32 | ScalarType::F64 => NodeKind::Float(0),

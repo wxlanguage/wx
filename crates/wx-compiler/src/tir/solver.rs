@@ -1541,7 +1541,8 @@ impl Semantics {
 		depth: NormalizationDepth,
 		facts: RewriteMode,
 	) -> Result<TypeIndex, SolverError> {
-		let mut args = self.types.list(type_args).to_vec();
+		let mut args: SmallVec<[TypeIndex; INLINE_GENERIC_ARGS]> =
+			self.types.list(type_args).into();
 		for item in args.iter_mut() {
 			*item = self.normalize(
 				strings,
@@ -3466,7 +3467,8 @@ impl Semantics {
 		}
 		let impl_frame =
 			self.impl_frame(impl_kind).ok_or(SolverError::Pending)?;
-		let args = self.generic_frames.identity_args(impl_frame).to_vec();
+		let args: SmallVec<[TypeIndex; INLINE_GENERIC_ARGS]> =
+			self.generic_frames.identity_args(impl_frame).into();
 		// Before the judgement starts, as for a member's value.
 		let normalized_env = self.normalize_env(strings, impl_frame);
 		self.solver.verdicts.insert(definition, Verdict::InProgress);

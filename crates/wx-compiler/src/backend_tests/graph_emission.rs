@@ -58,7 +58,10 @@ fn optimizing_one_function_preserves_other_bodies_and_module_identity() {
 			T::I32,
 		)
 	});
-	let helper = scalar_add(name).functions.remove(0);
+	let mut helper_mir = scalar_add(name);
+	let helper_code = mir.push_code(helper_mir.codes.remove(0));
+	let mut helper = helper_mir.functions.remove(0);
+	helper.origin = mir::Origin::Defined(helper_code);
 	mir.functions.push(helper);
 	mir.function_flags.push(mir::FunctionFlags::INLINE);
 	let caller = mir::FunctionId::new(0);
@@ -755,7 +758,7 @@ fn branch_effects_and_unused_traps_preserve_order_and_do_not_run_in_other_arms()
 	let counter_name = interner.get_or_intern("counter");
 	for emitted in [false, true] {
 		let mut mir = unused_traps(name, counter_name);
-		let code = mir.functions[0].code_mut().unwrap();
+		let code = mir.code_mut(mir::FunctionId::new(0)).unwrap();
 		let condition = code.body.push(
 			E::LocalGet {
 				local: mir::LocalIndex::new(0),
@@ -1210,8 +1213,7 @@ fn an_exit_value_crosses_the_end_of_an_inlined_call() {
 	let (strings, mut mir) = lower_source(source);
 	opt::inline::run_and_optimize(&mut mir, opt::inline::Policy::DEFAULT);
 	for index in 0..mir.functions.len() {
-		let Some(code) =
-			mir.function(mir::FunctionId::new(index as u32)).code()
+		let Some(code) = mir.code_opt(mir::FunctionId::new(index as u32))
 		else {
 			continue;
 		};

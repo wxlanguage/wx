@@ -37,7 +37,7 @@ pub(super) use infer::InferVarOrigin;
 pub use infer::InferenceTable;
 pub use patterns::{FieldListShape, positional_pattern_gap};
 
-use calls::{CallTarget, Callee, GivenArgument};
+use calls::{CallTarget, Callee, GivenArgument, GivenArguments};
 use infer::{InferVarInfo, PendingCheck};
 use members::{MemberPath, RootedPath};
 
@@ -49,8 +49,8 @@ use string_interner::symbol::SymbolU32;
 
 use super::body::{
 	Body, BodyOwner, ElementOrder, ExprIdx, ExprKind, ExprObligation,
-	ExprRange, JumpTarget, LocalIdx, Obligations, ScopeIdx, ScopeKind,
-	TargetIdx, TargetKind,
+	ExprRange, LocalIdx, Obligations, ScopeIdx, ScopeKind, TargetIdx,
+	TargetKind,
 };
 use super::clauses::AssumptionEnvIdx;
 use super::decls::{
@@ -108,6 +108,24 @@ pub(super) struct BodyContext<'a> {
 	infer: Option<&'a InferenceTable>,
 }
 
+/// Reusable per-body scratch buffers owned by [`SemanticsBuilder`] and
+/// recycled across every body checked in a compilation.
+#[derive(Default)]
+pub(super) struct BodyScratch {
+	open_targets: Vec<OpenTarget>,
+	lookup: FxHashMap<(ScopeIdx, SymbolU32), LocalIdx>,
+	scope_types: Vec<ScopeType>,
+	pending_checks: Vec<PendingCheck>,
+	obligations: Obligations,
+}
+
+impl BodyScratch {
+	pub(super) fn recycle_obligations(&mut self, mut obligations: Obligations) {
+		obligations.clear();
+		self.obligations = obligations;
+	}
+}
+
 /// Builds the expressions of one definition into a `Body` from its written
 /// syntax. What is valid on the body whatever wrote it is its `BodyContext`'s.
 pub(super) struct BodyBuilder<'a, 'ast> {
@@ -127,9 +145,6 @@ pub(super) struct BodyBuilder<'a, 'ast> {
 	/// The loops and `block`s being checked, innermost last: what a jump
 	/// inside them can name.
 	open_targets: Vec<OpenTarget>,
-	/// The targets left, each with the index it was given when entered; the
-	/// body's, in `TargetIdx` order, once it is finished (`finish`).
-	finished_targets: Vec<(TargetIdx, JumpTarget)>,
 	/// The locals each scope declares, by name. A name is looked up in the
 	/// current scope, then in each enclosing one; a later declaration of the
 	/// same name in one scope replaces the entry, which shadows the earlier.
@@ -442,21 +457,21 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		assumption_env: AssumptionEnvIdx,
 		owner: BodyOwner,
 	) -> Self {
+		let scratch = std::mem::take(&mut builder.body_scratch);
 		Self {
 			sema,
 			builder,
 			body: Body::default(),
-			obligations: Obligations::default(),
+			obligations: scratch.obligations,
 			scope,
 			assumption_env,
 			owner,
 			current: ScopeIdx::ROOT,
-			open_targets: Vec::new(),
-			finished_targets: Vec::new(),
-			lookup: FxHashMap::default(),
-			scope_types: Vec::new(),
+			open_targets: scratch.open_targets,
+			lookup: scratch.lookup,
+			scope_types: scratch.scope_types,
 			infer: InferenceTable::default(),
-			pending_checks: Vec::new(),
+			pending_checks: scratch.pending_checks,
 		}
 	}
 
@@ -641,8 +656,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		ty
 	}
 
-	/// The body, with its jump targets, all of them left by now, in
-	/// `TargetIdx` order.
+	/// Finishes building the body once all jump targets have been left.
 	fn finish(mut self) -> (Body, Obligations) {
 		self.settle_body();
 		debug_assert!(self.open_targets.is_empty());
@@ -650,15 +664,15 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			self.pending_checks.is_empty(),
 			"unfinished pending checks at body end"
 		);
-		self.finished_targets
-			.sort_unstable_by_key(|&(index, _)| u32::from(index));
-		debug_assert!(
-			(self.finished_targets.iter().enumerate())
-				.all(|(at, &(index, _))| usize::from(index) == at)
-		);
-		let targets =
-			self.finished_targets.into_iter().map(|(_, target)| target);
-		self.body.set_targets(targets.collect());
+		self.lookup.clear();
+		self.scope_types.clear();
+		self.builder.body_scratch = BodyScratch {
+			open_targets: self.open_targets,
+			lookup: self.lookup,
+			scope_types: self.scope_types,
+			pending_checks: self.pending_checks,
+			obligations: Obligations::default(),
+		};
 		(self.body, self.obligations)
 	}
 
@@ -1126,8 +1140,10 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 				_ => None,
 			}
 		});
-		let mut values = Vec::with_capacity(elements.len());
-		let mut types = Vec::with_capacity(elements.len());
+		let mut values: SmallVec<[ExprIdx; 4]> =
+			SmallVec::with_capacity(elements.len());
+		let mut types: SmallVec<[TypeIndex; 4]> =
+			SmallVec::with_capacity(elements.len());
 		for (at, &element) in elements.iter().enumerate() {
 			let hint = hints.map(|hints| self.sema.types.list(hints)[at]);
 			// Held to its part here, before the tuple holding it exists; a
@@ -1728,7 +1744,8 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 						constant,
 						type_args,
 					} => {
-						let list = self.sema.types.list(type_args).to_vec();
+						let list: SmallVec<[TypeIndex; INLINE_GENERIC_ARGS]> =
+							self.sema.types.list(type_args).into();
 						let type_args = if list.is_empty() {
 							GenericArgs::EMPTY
 						} else {
@@ -2283,7 +2300,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 				*arg = self.infer.resolve(&mut self.sema.types, *arg);
 			}
 		}
-		let mut given = Vec::new();
+		let mut given = GivenArguments::new();
 		let reported = self.build_arguments(
 			&target,
 			&mut type_args,
@@ -2305,7 +2322,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		for arg in &mut type_args {
 			*arg = self.infer.resolve(&mut self.sema.types, *arg);
 		}
-		self.expect_arguments(&type_args, &mut given);
+		self.expect_arguments(target.generic_frame(), &type_args, &mut given);
 		let args =
 			self.use_args(&target, name_span, segment, &type_args, &given);
 		let pkg_frame = self.sema.generic_frames.package_frame(
@@ -2505,9 +2522,7 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			}
 			given
 				.iter()
-				.find(|argument| {
-					argument.declared.as_written() == identity[slot]
-				})
+				.find(|argument| argument.declared == identity[slot])
 				.map_or(name_span, |argument| body.span(argument.value))
 		};
 		self.sema.generic_args.push(
@@ -3212,10 +3227,8 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 			SelectedMethod::Concrete { function, .. } => function,
 			SelectedMethod::Abstract { method, .. } => method,
 		};
-		let receiver = if let Some(mode) = self.sema.functions
-			[usize::from(callee)]
-		.param_mode(0)
-		.borrow_mode()
+		let receiver = if let Some(mode) =
+			self.sema.decls.param_mode(callee, 0).borrow_mode()
 			&& !matches!(self.body.kind(receiver), ExprKind::Borrow { .. })
 		{
 			let recv_span = self.body.span(receiver);
@@ -3225,9 +3238,8 @@ impl<'a, 'ast> BodyBuilder<'a, 'ast> {
 		};
 		let args = match operand {
 			Some(rhs) => {
-				if let Some(mode) = self.sema.functions[usize::from(callee)]
-					.param_mode(1)
-					.borrow_mode()
+				if let Some(mode) =
+					self.sema.decls.param_mode(callee, 1).borrow_mode()
 				{
 					let rhs_span = self.body.span(rhs);
 					self.wrap_borrow(mode, rhs, rhs_span)

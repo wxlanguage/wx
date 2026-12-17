@@ -15,6 +15,7 @@
 //! phase that follows this pass (`Semantics::check_bodies`).
 
 use codespan_reporting::diagnostic::Diagnostic;
+use smallvec::SmallVec;
 use string_interner::symbol::SymbolU32;
 
 use super::clauses::{AssumptionEnvIdx, PublishedClauses};
@@ -705,7 +706,8 @@ impl Semantics {
 				self.types.intern(Type::Slice { of })
 			}
 			Type::Tuple { elements } => {
-				let mut elements = self.types.list(elements).to_vec();
+				let mut elements: SmallVec<[TypeIndex; 4]> =
+					self.types.list(elements).into();
 				for element in &mut elements {
 					*element = self.typed_example(*element);
 				}

@@ -141,6 +141,11 @@ impl Obligations {
 	pub(super) fn is_empty(&self) -> bool {
 		self.types.is_empty() && self.exprs.is_empty()
 	}
+
+	pub(super) fn clear(&mut self) {
+		self.types.clear();
+		self.exprs.clear();
+	}
 }
 
 /// A run of `Body::extra`: the arguments of a call or a construction, in the
@@ -1215,12 +1220,40 @@ impl Body {
 		index
 	}
 
-	/// Gives the body its jump targets, in `TargetIdx` order. A target is
-	/// complete only once its node is built, after the jumps inside it that
-	/// name it, so the checker gives them all when the body is.
-	pub(super) fn set_targets(&mut self, targets: Vec<JumpTarget>) {
-		debug_assert!(self.targets.is_empty());
-		self.targets = targets;
+	/// Reserves a jump target slot when entering a loop or `block`, before its
+	/// node exists. Its `construct` is filled in by [`Self::finish_target`]
+	/// once the node is built.
+	pub(super) fn push_target(
+		&mut self,
+		label: Option<Spanned<SymbolU32>>,
+		parent: Option<TargetIdx>,
+	) -> TargetIdx {
+		let index = TargetIdx::new(u32::try_from(self.targets.len()).unwrap());
+		self.targets.push(JumpTarget {
+			label,
+			parent,
+			construct: ExprIdx::new(u32::MAX - 1),
+		});
+		index
+	}
+
+	/// Completes a reserved jump target once its construct node is built.
+	pub(super) fn finish_target(
+		&mut self,
+		target: TargetIdx,
+		construct: ExprIdx,
+	) {
+		debug_assert_eq!(
+			self.targets[usize::from(target)].construct,
+			ExprIdx::new(u32::MAX - 1)
+		);
+		self.targets[usize::from(target)].construct = construct;
+	}
+
+	/// Pre-sizes `params` and `locals` for a function with `count` parameters.
+	pub(super) fn reserve_params(&mut self, count: usize) {
+		self.params.reserve_exact(count);
+		self.locals.reserve(count);
 	}
 
 	/// Records the local the next parameter binds, if it has a name.

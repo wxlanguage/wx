@@ -9,7 +9,7 @@
 //! vector value is reported rather than approximated.
 
 use super::{Body, ExprIdx, FunctionState, Lowerer, mir};
-use crate::diagnostics::{SourceSpan, TextSpan};
+use crate::diagnostics::SourceSpan;
 use crate::tir::clauses::AssumptionEnvIdx;
 use crate::tir::decls::ConstIdx;
 use crate::tir::eval::{
@@ -17,7 +17,6 @@ use crate::tir::eval::{
 	const_param_value_scalar,
 };
 use crate::tir::types::{GenericArgs, Type, TypeIndex};
-use crate::vfs::FileId;
 
 impl Lowerer<'_> {
 	pub(super) fn lower_constant(
@@ -33,14 +32,14 @@ impl Lowerer<'_> {
 		let file_id = state.file_id;
 		let written: Vec<TypeIndex> =
 			self.sema.generic_args.types(type_args).to_vec();
-		let args = written
+		let args: Vec<TypeIndex> = written
 			.into_iter()
 			.map(|arg| {
 				let arg = body.resolve_ty(&mut self.sema.types, arg);
 				let arg = self.substitute(arg, state.frame, &state.args);
-				self.normalize_type(arg, file_id, span)
+				self.normalize_type(arg)
 			})
-			.collect::<Result<Vec<TypeIndex>, ()>>()?;
+			.collect();
 		let instance = match self.sema.resolve_constant(
 			self.strings,
 			AssumptionEnvIdx::ROOT,
@@ -55,7 +54,7 @@ impl Lowerer<'_> {
 				return Ok(state.push(mir::ExprKind::Int { value: bits }, ty));
 			}
 			Ok(ResolvedConstant::Length(length)) => {
-				let length = self.normalize_type(length, file_id, span)?;
+				let length = self.normalize_type(length);
 				let Type::IntValue { bits, .. } =
 					*self.sema.types.resolve(length)
 				else {
@@ -73,13 +72,7 @@ impl Lowerer<'_> {
 				return Ok(state.push(mir::ExprKind::DataEnd { memory }, ty));
 			}
 			Ok(ResolvedConstant::Item) => {
-				return self.materialize_constant(
-					state,
-					file_id,
-					span,
-					ty,
-					&[],
-				);
+				return Ok(self.materialize_constant(state, ty, &[]));
 			}
 			Ok(ResolvedConstant::Abstract) => {
 				unreachable!("an instance's arguments are concrete")
@@ -98,19 +91,14 @@ impl Lowerer<'_> {
 		) {
 			Ok(value) => value.clone(),
 			Err(Unevaluable::NoValue) => {
-				self.unsupported(
-					file_id,
-					span,
-					"a constant with no evaluated value",
-				)?;
-				unreachable!()
+				unreachable!("constant has no evaluated value")
 			}
 			// Reported by the instance's first reader.
 			Err(Unevaluable::Silent) => return Err(()),
 		};
 		match evaluated {
 			EvaluatedConst::Scalars(scalars) => {
-				self.materialize_constant(state, file_id, span, ty, &scalars)
+				Ok(self.materialize_constant(state, ty, &scalars))
 			}
 			EvaluatedConst::Int(value) => {
 				let bits = i64::try_from(value)
@@ -133,7 +121,7 @@ impl Lowerer<'_> {
 					mir::ValueType::F32 => ConstScalar::f32(value as f32),
 					_ => ConstScalar::f64(value),
 				};
-				self.materialize_constant(state, file_id, span, ty, &[scalar])
+				Ok(self.materialize_constant(state, ty, &[scalar]))
 			}
 		}
 	}
@@ -149,15 +137,14 @@ impl Lowerer<'_> {
 		param: TypeIndex,
 		ty: mir::ValueType,
 	) -> Result<mir::ExprId, ()> {
-		let span = body.span(expr);
 		let declared = self.expr_ty(body, state, expr);
 		let arg = self.substitute(param, state.frame, &state.args);
-		let arg = self.normalize_type(arg, state.file_id, span)?;
+		let arg = self.normalize_type(arg);
 		let arg_ty = *self.sema.types.resolve(arg);
 		let param_ty = self.sema.types.const_param_type(param);
 		let scalar = const_param_value_scalar(arg_ty, param_ty, declared)
 			.expect("an instance's constant argument is a value");
-		self.materialize_constant(state, state.file_id, span, ty, &[scalar])
+		Ok(self.materialize_constant(state, ty, &[scalar]))
 	}
 
 	/// Write a constant's flat scalars as the MIR value of `ty`, which is the
@@ -165,37 +152,38 @@ impl Lowerer<'_> {
 	pub(super) fn materialize_constant(
 		&mut self,
 		state: &mut FunctionState,
-		file_id: FileId,
-		span: TextSpan,
 		ty: mir::ValueType,
 		scalars: &[ConstScalar],
-	) -> Result<mir::ExprId, ()> {
+	) -> mir::ExprId {
 		match ty {
 			mir::ValueType::Unit => {
-				if !scalars.is_empty() {
-					return self.reject_constant_shape(file_id, span);
-				}
-				Ok(state.push(mir::ExprKind::Noop, ty))
+				assert!(
+					scalars.is_empty(),
+					"constant value does not match its checked type"
+				);
+				state.push(mir::ExprKind::Noop, ty)
 			}
 			mir::ValueType::Aggregate { .. } => {
 				let leaves = self.signatures.scalars(&ty).to_vec();
-				if leaves.len() != scalars.len() {
-					return self.reject_constant_shape(file_id, span);
-				}
+				assert_eq!(
+					leaves.len(),
+					scalars.len(),
+					"constant value does not match its checked type"
+				);
 				let mut values = Vec::with_capacity(scalars.len());
 				for (&leaf, scalar) in leaves.iter().zip(scalars) {
-					values.push(self.constant_scalar(
-						state, file_id, span, leaf, *scalar,
-					)?);
+					values.push(self.constant_scalar(state, leaf, *scalar));
 				}
 				let values = state.list(values);
-				Ok(state.push(mir::ExprKind::Values { values }, ty))
+				state.push(mir::ExprKind::Values { values }, ty)
 			}
 			leaf => {
 				let [scalar] = scalars else {
-					return self.reject_constant_shape(file_id, span);
+					unreachable!(
+						"constant value does not match its checked type"
+					)
 				};
-				self.constant_scalar(state, file_id, span, leaf, *scalar)
+				self.constant_scalar(state, leaf, *scalar)
 			}
 		}
 	}
@@ -205,11 +193,9 @@ impl Lowerer<'_> {
 	pub(super) fn constant_scalar(
 		&mut self,
 		state: &mut FunctionState,
-		file_id: FileId,
-		span: TextSpan,
 		ty: mir::ValueType,
 		scalar: ConstScalar,
-	) -> Result<mir::ExprId, ()> {
+	) -> mir::ExprId {
 		// A constant is its bits: a `Bool` holding 5 (by `transmute`) is 5,
 		// as it would be at run time.
 		let kind = match (ty, scalar.val) {
@@ -238,28 +224,8 @@ impl Lowerer<'_> {
 				entry: self.static_entry(alloc),
 				offset: u32::try_from(offset).unwrap(),
 			},
-			_ => {
-				self.unsupported(
-					file_id,
-					span,
-					"a constant of a function or vector type",
-				)?;
-				unreachable!()
-			}
+			_ => unreachable!("constant of a function or vector type"),
 		};
-		Ok(state.push(kind, ty))
-	}
-
-	fn reject_constant_shape(
-		&mut self,
-		file_id: FileId,
-		span: TextSpan,
-	) -> Result<mir::ExprId, ()> {
-		self.unsupported(
-			file_id,
-			span,
-			"a constant whose value does not match its checked type",
-		)?;
-		unreachable!()
+		state.push(kind, ty)
 	}
 }

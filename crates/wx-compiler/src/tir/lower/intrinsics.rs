@@ -224,7 +224,7 @@ impl Lowerer<'_> {
 					arguments.next().is_none(),
 					"core intrinsic operand count"
 				);
-				return Ok(self.sequence(state, prefix, value));
+				return Ok(state.sequence(prefix, value));
 			}
 			Intrinsic::SimdUnary(op) => mir::ExprKind::SimdUnary {
 				op,
@@ -249,7 +249,8 @@ impl Lowerer<'_> {
 				let lanes: Vec<_> = lanes
 					.locals()
 					.map(|local| {
-						let ty = state.locals[usize::from(local)].ty;
+						let ty =
+							state.locals[usize::from(local)].as_value_type();
 						state.push(mir::ExprKind::LocalGet { local }, ty)
 					})
 					.collect();
@@ -322,7 +323,7 @@ impl Lowerer<'_> {
 					arguments.next().is_none(),
 					"core intrinsic operand count"
 				);
-				return Ok(self.sequence(state, prefix, value));
+				return Ok(state.sequence(prefix, value));
 			}
 			// `memory_size<Mem>(mem)`, `memory_grow<Mem>(mem, delta)`: the
 			// handle `mem` is zero-sized and runs for its effects; `Mem`
@@ -358,7 +359,7 @@ impl Lowerer<'_> {
 		};
 		assert!(arguments.next().is_none(), "core intrinsic operand count");
 		let value = state.push(kind, ty);
-		Ok(self.sequence(state, prefix, value))
+		Ok(state.sequence(prefix, value))
 	}
 
 	/// The lane of the vector type an instance of a vector intrinsic names

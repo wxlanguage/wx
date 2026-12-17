@@ -1120,12 +1120,7 @@ func first_mut(&mut self: M::*[T]) -> &mut{self} M::*T;
   a parameter that should borrow; the rest need 5.2 and 5.3; writes through
   subslices need `&mut` results of core accessors.
 - Known rough edges:
-  - A rejected result borrow (`-> &mut{static}`) is treated as no result
-    borrow, so the body's return is reported again (E2132).
-  - Borrows stored in owned slots (struct fields, memory, owned results)
-    are E2132 "cannot store a borrowed value…"; they fit E2131 and its
-    expected/found label. Join and return messages keep their own wording.
-  - `&x` of a `Copy` value returned directly is E2132, while
+  - `&x` of a `Copy` value returned directly is E2131, while
     `local &r = &x; r` returns a copy.
   - The TEMPORARY `unborrowed` helper in `core/string.wx` and the
     `TODO(borrow-bindings 5.3)` launders in tests.

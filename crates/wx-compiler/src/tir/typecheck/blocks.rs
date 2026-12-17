@@ -7,6 +7,7 @@
 //! is one, else the type the first value settled on (`ScopeType`).
 
 use codespan_reporting::diagnostic::{Diagnostic, Label};
+use smallvec::{SmallVec, smallvec};
 use string_interner::symbol::SymbolU32;
 
 use super::calls::{NamedMatch, NamedOwner};
@@ -18,8 +19,8 @@ use crate::diagnostics::{DiagnosticCode, SourceSpan, TextOffset, TextSpan};
 use crate::symbols::Keyword;
 use crate::tir::body::{
 	self, Body, BodyOwner, ElementOrder, ExprIdx, ExprKind, ExprObligation,
-	JumpTarget, LocalIdx, Obligations, ParamIdx, ScopeIdx, ScopeKind,
-	TargetIdx, TargetKind,
+	LocalIdx, Obligations, ParamIdx, ScopeIdx, ScopeKind, TargetIdx,
+	TargetKind,
 };
 use crate::tir::decls::{FunctionIdx, report_duplicate_parameter};
 use crate::tir::resolutions::{Reference, Site};
@@ -49,7 +50,9 @@ impl BodyBuilder<'_, '_> {
 		let return_type = self.sema.types.collapse_error(return_type);
 		let span = self.ast().block_span(block);
 		self.enter_root(span, return_type);
-		for (at, param) in self.ast().list(header.params).iter().enumerate() {
+		let params = self.ast().list(header.params);
+		self.body.reserve_params(params.len());
+		for (at, param) in params.iter().enumerate() {
 			let ty = self.sema.types.list(param_types)[at];
 			let ty = self.context().normalized(ty);
 			let ty = self.sema.types.collapse_error(ty);
@@ -98,8 +101,8 @@ impl BodyBuilder<'_, '_> {
 		label: Option<Spanned<SymbolU32>>,
 		scope: ScopeIdx,
 	) -> TargetIdx {
-		let count = self.open_targets.len() + self.finished_targets.len();
-		let index = TargetIdx::new(u32::try_from(count).unwrap());
+		let parent = self.open_targets.last().map(|parent| parent.index);
+		let index = self.body.push_target(label, parent);
 		self.open_targets.push(OpenTarget {
 			index,
 			kind,
@@ -111,20 +114,12 @@ impl BodyBuilder<'_, '_> {
 
 	/// Leaves `target`, the innermost one, whose node is `construct`.
 	fn leave_target(&mut self, target: TargetIdx, construct: ExprIdx) {
-		let OpenTarget { index, label, .. } = self
+		let OpenTarget { index, .. } = self
 			.open_targets
 			.pop()
 			.expect("a target is left once entered");
 		debug_assert_eq!(index, target);
-		let parent = self.open_targets.last().map(|parent| parent.index);
-		self.finished_targets.push((
-			index,
-			JumpTarget {
-				label,
-				parent,
-				construct,
-			},
-		));
+		self.body.finish_target(index, construct);
 	}
 
 	/// Declares a local in the current scope. It is visible from here on, and
@@ -231,9 +226,9 @@ impl BodyBuilder<'_, '_> {
 		statements: &[ast::StmtId],
 		result: Option<ast::ExprId>,
 		block_end: TextOffset,
-	) -> (Vec<ExprIdx>, StatementFlow) {
+	) -> (SmallVec<[ExprIdx; 8]>, StatementFlow) {
 		let ast = self.ast();
-		let mut built = Vec::with_capacity(statements.len());
+		let mut built = SmallVec::with_capacity(statements.len());
 		let mut divergent_at = None;
 		let mut unknown = false;
 		for (at, &statement) in statements.iter().enumerate() {
@@ -468,7 +463,8 @@ impl BodyBuilder<'_, '_> {
 			self.report_annotation_required(scrutinee);
 			scrutinee_ty = TypeIndex::ERROR;
 		}
-		let mut built = Vec::with_capacity(arms.len());
+		let mut built: SmallVec<[body::Arm; 4]> =
+			SmallVec::with_capacity(arms.len());
 		let ast = self.ast();
 		for &ast::MatchArm { pattern, body } in arms {
 			// Its bindings are in scope after its pattern.
@@ -493,7 +489,8 @@ impl BodyBuilder<'_, '_> {
 				scope,
 			});
 		}
-		let bodies: Vec<ExprIdx> = built.iter().map(|arm| arm.body).collect();
+		let bodies: SmallVec<[ExprIdx; 4]> =
+			built.iter().map(|arm| arm.body).collect();
 		let ty = self.join_arms(&bodies);
 		let arms = self.body.push_arms(built);
 		let expr =
@@ -711,8 +708,10 @@ impl BodyBuilder<'_, '_> {
 			let params = ast.list(header.params);
 			let initials = ast.list(header.initials);
 			self.current = outer;
-			let mut values = Vec::with_capacity(params.len());
-			let mut types = Vec::with_capacity(params.len());
+			let mut values: SmallVec<[ExprIdx; 4]> =
+				SmallVec::with_capacity(params.len());
+			let mut types: SmallVec<[TypeIndex; 4]> =
+				SmallVec::with_capacity(params.len());
 			for (param, &initial) in params.iter().zip(initials) {
 				let span = param.binding.name.span;
 				let (value, ty) = self.build_initial(param.ty, initial, span);
@@ -816,15 +815,18 @@ impl BodyBuilder<'_, '_> {
 		let ast = self.ast();
 		let labels = ast.list(arguments.labels);
 		let arg_values = ast.list(arguments.values);
-		let params: Vec<LocalIdx> = self.body.scope_locals(target).collect();
-		let names: Vec<Option<SymbolU32>> = (params.iter())
+		let params: SmallVec<[LocalIdx; 4]> =
+			self.body.scope_locals(target).collect();
+		let names: SmallVec<[Option<SymbolU32>; 4]> = (params.iter())
 			.map(|&param| self.body.local(param).name.inner)
 			.map(|name| (name != Keyword::Error.symbol()).then_some(name))
 			.collect();
 		let owner = NamedOwner::Loop(target);
 		let matches = self.match_names(&names, arguments, owner, span);
-		let mut types = vec![TypeIndex::ERROR; params.len()];
-		let mut values = Vec::with_capacity(matches.len());
+		let mut types: SmallVec<[TypeIndex; 4]> =
+			smallvec![TypeIndex::ERROR; params.len()];
+		let mut values: SmallVec<[ExprIdx; 4]> =
+			SmallVec::with_capacity(matches.len());
 		for &NamedMatch { argument, param } in &matches {
 			let at = argument as usize;
 			let local = params[param as usize];

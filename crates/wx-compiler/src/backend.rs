@@ -131,12 +131,7 @@ mod tests {
 				.expect("the MIR encodes")
 				.encode();
 		assert_eq!(mir.functions.len(), 2, "MIR IDs stay stable");
-		assert!(
-			mir.functions
-				.iter()
-				.filter_map(|f| f.code())
-				.all(|code| code.callees().next().is_none())
-		);
+		assert!(mir.codes.iter().all(|code| code.callees().next().is_none()));
 
 		let engine = wasmtime::Engine::default();
 		let module = wasmtime::Module::new(&engine, &bytes).unwrap();

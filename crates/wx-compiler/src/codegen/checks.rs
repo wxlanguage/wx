@@ -309,12 +309,7 @@ fn graph_emission_removes_dead_calls_without_changing_item_ids() {
 			2,
 			"per-function emission does not run module DCE"
 		);
-		assert!(
-			mir.functions
-				.iter()
-				.filter_map(|function| function.code())
-				.all(|code| code.callees().next().is_none())
-		);
+		assert!(mir.codes.iter().all(|code| code.callees().next().is_none()));
 		let module = Builder::build_linearized(&mir, &strings).unwrap();
 		let engine = wasmtime::Engine::default();
 		let module = wasmtime::Module::new(&engine, module.encode()).unwrap();

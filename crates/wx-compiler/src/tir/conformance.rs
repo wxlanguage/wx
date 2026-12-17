@@ -42,7 +42,7 @@ use super::obligations::BoundRequirements;
 use super::resolutions::{Reference, Site};
 use super::satisfaction::bound_type_args;
 use super::signatures::{
-	ResultBorrow, ResultOrigin, Semantics, SemanticsBuilder,
+	ResultOrigin, ResultOwnership, Semantics, SemanticsBuilder,
 };
 use super::solver::{
 	Definition, ImplMember, NormalizationDepth, RewriteMode, SolverError,
@@ -1623,10 +1623,9 @@ impl<'ast> SemanticsBuilder<'ast> {
 					);
 					return Ok(());
 				}
-				let expected_mode = sema.functions[usize::from(declaration)]
-					.param_mode(position);
-				let found_mode =
-					sema.functions[usize::from(function)].param_mode(position);
+				let expected_mode =
+					sema.decls.param_mode(declaration, position);
+				let found_mode = sema.decls.param_mode(function, position);
 				if expected_mode != found_mode {
 					let decl_file = sema.decls.file_id(
 						sema.decls.functions[usize::from(declaration)].loc,
@@ -1758,15 +1757,18 @@ impl<'ast> SemanticsBuilder<'ast> {
 		member: MemberKind,
 		(declaration, function): (FunctionIdx, FunctionIdx),
 	) {
-		let borrow = |function: FunctionIdx| {
-			sema.functions[usize::from(function)].result_borrow()
+		let ownership = |function: FunctionIdx| {
+			sema.functions[usize::from(function)].result_ownership()
 		};
-		let (expected, found) = (borrow(declaration), borrow(function));
-		if expected == found {
+		let (expected, found) = (ownership(declaration), ownership(function));
+		if expected == found
+			|| expected == ResultOwnership::Error
+			|| found == ResultOwnership::Error
+		{
 			return;
 		}
-		let describe = |function: FunctionIdx, borrow: Option<ResultBorrow>| {
-			let Some(borrow) = borrow else {
+		let describe = |function: FunctionIdx, ownership: ResultOwnership| {
+			let ResultOwnership::Borrowed(borrow) = ownership else {
 				return "an owned result".to_string();
 			};
 			let at = match borrow.origin {

@@ -21,7 +21,7 @@
 //! are reported; an aggregate that has one still needs aggregate matching,
 //! which is a later checkpoint. Such values can always be bound instead.
 
-use smallvec::SmallVec;
+use smallvec::{SmallVec, smallvec};
 use std::ops::Range;
 
 use codespan_reporting::diagnostic::{Diagnostic, Label};
@@ -130,11 +130,11 @@ pub(super) struct PatternContext {
 	/// Every name the pattern binds, in the order it binds them. A name
 	/// bound in two alternatives of one `|` is one local, listed once per
 	/// alternative that binds it.
-	bindings: Vec<LocalIdx>,
+	bindings: SmallVec<[LocalIdx; 4]>,
 	/// The frames of the pattern being checked, outermost first: the
 	/// pattern's own product, then the alternatives of a `|`, then the
 	/// alternative being checked.
-	frames: Vec<Frame>,
+	frames: SmallVec<[Frame; 4]>,
 }
 
 /// One level of the pattern at which names are bound.
@@ -179,8 +179,8 @@ impl PatternContext {
 		Self {
 			refutable: false,
 			reported_refutable: false,
-			bindings: Vec::new(),
-			frames: vec![Frame {
+			bindings: SmallVec::new(),
+			frames: smallvec![Frame {
 				kind: FrameKind::Product,
 				start: 0,
 			}],
@@ -192,8 +192,8 @@ impl PatternContext {
 		Self {
 			refutable: true,
 			reported_refutable: false,
-			bindings: Vec::new(),
-			frames: vec![Frame {
+			bindings: SmallVec::new(),
+			frames: smallvec![Frame {
 				kind: FrameKind::Product,
 				start: 0,
 			}],
@@ -798,8 +798,12 @@ impl BodyBuilder<'_, '_> {
 		expected: TypeIndex,
 		context: &mut PatternContext,
 	) -> PatIdx {
-		let types = match *self.sema.types.resolve(expected) {
-			Type::Tuple { elements } => self.sema.types.list(elements).to_vec(),
+		let types: SmallVec<[TypeIndex; 4]> = match *self
+			.sema
+			.types
+			.resolve(expected)
+		{
+			Type::Tuple { elements } => self.sema.types.list(elements).into(),
 			_ => {
 				if expected != TypeIndex::ERROR {
 					self.report_pattern_mismatch(expected, "a tuple", span);
@@ -1295,8 +1299,8 @@ impl BodyBuilder<'_, '_> {
 					);
 					self.sema.diagnostics.push(diagnostic);
 				}
-				let written: Vec<TypeIndex> =
-					self.sema.types.list(type_args).to_vec();
+				let written: SmallVec<[TypeIndex; INLINE_GENERIC_ARGS]> =
+					self.sema.types.list(type_args).into();
 				self.pattern_struct_from_args(
 					struct_index,
 					&written,
@@ -1308,8 +1312,8 @@ impl BodyBuilder<'_, '_> {
 				enum_index,
 				type_args,
 			} => {
-				let pkg_args: Vec<TypeIndex> =
-					self.sema.types.list(type_args).to_vec();
+				let pkg_args: SmallVec<[TypeIndex; INLINE_GENERIC_ARGS]> =
+					self.sema.types.list(type_args).into();
 				self.pattern_enum_from_args(
 					enum_index, &pkg_args, segment, span, expected,
 				)
@@ -1368,12 +1372,13 @@ impl BodyBuilder<'_, '_> {
 			self.sema.diagnostics.push(diagnostic);
 			return None;
 		};
-		let type_args: Vec<TypeIndex> = match *self.sema.types.resolve(ty) {
-			Type::Struct { type_args, .. } => {
-				self.sema.types.list(type_args).to_vec()
-			}
-			_ => vec![TypeIndex::ERROR; written.len()],
-		};
+		let type_args: SmallVec<[TypeIndex; INLINE_GENERIC_ARGS]> =
+			match *self.sema.types.resolve(ty) {
+				Type::Struct { type_args, .. } => {
+					self.sema.types.list(type_args).into()
+				}
+				_ => smallvec![TypeIndex::ERROR; written.len()],
+			};
 		let count = self.sema.structs[usize::from(struct_index)]
 			.field_types()
 			.len();

@@ -14,7 +14,9 @@ use super::body::{
 };
 use super::clauses::AssumptionEnvIdx;
 use super::decls::{FieldIdx, FieldOwner, FunctionIdx};
-use super::signatures::{ResultBorrow, ResultOrigin, Semantics};
+use super::signatures::{
+	ResultBorrow, ResultOrigin, ResultOwnership, Semantics,
+};
 use super::types::{Type, TypeIndex};
 use crate::ast::BinaryOp;
 use crate::diagnostics::{DiagnosticCode, SourceSpan, TextSpan};
@@ -26,7 +28,7 @@ index_newtype!(LoanId);
 
 /// How a borrow accesses its origin.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(any(debug_assertions, test), derive(Debug))]
+#[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
 pub enum BorrowMode {
 	/// Shared borrow (`&` / `.&`): read-only, freezes the origin.
 	Shared,
@@ -54,7 +56,7 @@ impl From<crate::ast::BorrowMode> for BorrowMode {
 
 /// How a binding (parameter or local) holds its value.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
-#[cfg_attr(any(debug_assertions, test), derive(Debug))]
+#[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
 pub enum BindingMode {
 	#[default]
 	Owned,
@@ -390,31 +392,66 @@ impl Iterator for WordIter {
 /// `live_after[expr]` holds the set of locals that may be read on some path
 /// after `expr` finishes evaluating. Used by the ownership pass to know when
 /// loans held by a local end.
+/// Borrowed view of one row in [`Liveness`]'s flat bit-matrix.
+#[derive(Clone, Copy)]
+pub struct LocalBitSetRef<'a> {
+	words: &'a [u64],
+}
+
+impl<'a> LocalBitSetRef<'a> {
+	#[cfg(test)]
+	pub fn contains(self, local: LocalIdx) -> bool {
+		let idx = usize::from(local);
+		(self.words[idx / 64] & (1u64 << (idx % 64))) != 0
+	}
+
+	pub fn iter(self) -> impl Iterator<Item = LocalIdx> + 'a {
+		self.words
+			.iter()
+			.enumerate()
+			.flat_map(|(w_idx, &word)| WordIter {
+				base: (w_idx * 64) as u32,
+				word,
+			})
+	}
+}
+
+/// Live local set after every expression in a body, stored as a flat bit-matrix
+/// (`expr_count * word_count` words).
 pub struct Liveness {
-	live_after: Vec<LocalBitSet>,
+	word_count: usize,
+	words: Vec<u64>,
 	#[cfg(test)]
 	live_at_entry: LocalBitSet,
 }
 
 impl Liveness {
+	#[cfg(test)]
 	pub fn compute(body: &Body) -> Self {
+		let mut target_for_construct = vec![None; body.kinds().len()];
+		for (idx, target) in body.targets().iter().enumerate() {
+			target_for_construct[usize::from(target.construct)] =
+				Some(TargetIdx::new(idx as u32));
+		}
+		Self::compute_with_targets(body, &target_for_construct)
+	}
+
+	fn compute_with_targets(
+		body: &Body,
+		target_for_construct: &[Option<TargetIdx>],
+	) -> Self {
 		let local_count = body.locals().len();
 		let expr_count = body.kinds().len();
 		let target_count = body.targets().len();
-
-		let mut target_for_construct = vec![None; expr_count];
-		for (idx, target) in body.targets().iter().enumerate() {
-			let t = TargetIdx::new(idx as u32);
-			let construct = usize::from(target.construct);
-			target_for_construct[construct] = Some(t);
-		}
+		let word_count = local_count.div_ceil(64);
 
 		let mut state = LivenessBuilder {
 			body,
 			target_for_construct,
+			word_count,
 			break_live: vec![LocalBitSet::empty(local_count); target_count],
 			continue_live: vec![LocalBitSet::empty(local_count); target_count],
-			live_after: vec![LocalBitSet::empty(local_count); expr_count],
+			live_after: vec![0u64; expr_count * word_count],
 		};
 
 		let mut live = LocalBitSet::empty(local_count);
@@ -423,15 +460,19 @@ impl Liveness {
 		}
 
 		Self {
-			live_after: state.live_after,
+			word_count,
+			words: state.live_after,
 			#[cfg(test)]
 			live_at_entry: live,
 		}
 	}
 
 	/// Locals live immediately after `expr` evaluates.
-	pub fn live_after(&self, expr: ExprIdx) -> &LocalBitSet {
-		&self.live_after[usize::from(expr)]
+	pub fn live_after(&self, expr: ExprIdx) -> LocalBitSetRef<'_> {
+		let offset = usize::from(expr) * self.word_count;
+		LocalBitSetRef {
+			words: &self.words[offset..offset + self.word_count],
+		}
 	}
 
 	/// Locals live at entry to the body (parameters read on some path).
@@ -443,17 +484,20 @@ impl Liveness {
 
 struct LivenessBuilder<'a> {
 	body: &'a Body,
-	target_for_construct: Vec<Option<TargetIdx>>,
+	target_for_construct: &'a [Option<TargetIdx>],
+	word_count: usize,
 	break_live: Vec<LocalBitSet>,
 	continue_live: Vec<LocalBitSet>,
-	live_after: Vec<LocalBitSet>,
+	live_after: Vec<u64>,
 }
 
 impl LivenessBuilder<'_> {
 	/// Walks `expr` backwards, transforming `live` from `live_after(expr)` to
 	/// `live_before(expr)` and recording `live_after[expr]`.
 	fn walk_expr(&mut self, expr: ExprIdx, live: &mut LocalBitSet) {
-		self.live_after[usize::from(expr)] = live.clone();
+		let offset = usize::from(expr) * self.word_count;
+		self.live_after[offset..offset + self.word_count]
+			.copy_from_slice(&live.words);
 
 		match self.body.kind(expr) {
 			ExprKind::Error
@@ -752,14 +796,14 @@ pub(super) fn check_body_ownership(
 	let expr_count = body.kinds().len();
 	let target_count = body.targets().len();
 
-	let liveness = Liveness::compute(body);
-	let mut graph = BorrowGraph::new(local_count);
-
 	let mut target_for_construct = vec![None; expr_count];
 	for (idx, target) in body.targets().iter().enumerate() {
 		let t = TargetIdx::new(idx as u32);
 		target_for_construct[usize::from(target.construct)] = Some(t);
 	}
+
+	let liveness = Liveness::compute_with_targets(body, &target_for_construct);
+	let mut graph = BorrowGraph::new(local_count);
 
 	let mut local_scopes = vec![None; local_count];
 	for scope in (0..body.scope_count()).map(|at| ScopeIdx::new(at as u32)) {
@@ -783,6 +827,7 @@ pub(super) fn check_body_ownership(
 		break_joins: vec![None; target_count],
 		continue_joins: vec![None; target_count],
 		local_scopes,
+		moved_at: vec![None; local_count],
 		temp_loans: SmallVec::new(),
 	};
 
@@ -823,8 +868,6 @@ struct FlowState {
 	initialized: LocalBitSet,
 	/// Owned locals that have been moved on at least one path.
 	moved: LocalBitSet,
-	/// Where each local was moved (for diagnostic labels).
-	moved_at: Vec<Option<ExprIdx>>,
 }
 
 impl FlowState {
@@ -833,7 +876,6 @@ impl FlowState {
 			reachable: true,
 			initialized: LocalBitSet::empty(local_count),
 			moved: LocalBitSet::empty(local_count),
-			moved_at: vec![None; local_count],
 		}
 	}
 
@@ -842,7 +884,6 @@ impl FlowState {
 			reachable: false,
 			initialized: LocalBitSet::empty(local_count),
 			moved: LocalBitSet::empty(local_count),
-			moved_at: vec![None; local_count],
 		}
 	}
 
@@ -861,11 +902,6 @@ impl FlowState {
 		}
 		if self.initialized.union_with(&other.initialized) {
 			changed = true;
-		}
-		for (dst, &src) in self.moved_at.iter_mut().zip(other.moved_at.iter()) {
-			if dst.is_none() && src.is_some() {
-				*dst = src;
-			}
 		}
 		changed
 	}
@@ -902,25 +938,19 @@ enum Escape {
 }
 
 impl Escape {
-	fn message(self) -> &'static str {
+	fn note(self) -> &'static str {
 		match self {
-			Self::ArrayElement => {
-				"cannot store a borrowed value in an array literal"
-			}
-			Self::ArrayRepeat => {
-				"cannot store a borrowed value in an array repeat"
-			}
-			Self::Static => "cannot store a borrowed value in static storage",
-			Self::StructField => {
-				"cannot store a borrowed value in a struct field"
-			}
+			Self::ArrayElement => "array literals hold owned values",
+			Self::ArrayRepeat => "array repeats hold owned values",
+			Self::Static => "static storage holds owned or static values",
+			Self::StructField => "struct fields hold owned values",
 			Self::FunctionReference => {
-				"cannot pass a borrowed value through a function reference"
+				"a call through a function reference takes owned values"
 			}
-			Self::Assign => "cannot assign a borrowed value",
-			Self::Store => "cannot store a borrowed value in linear memory",
+			Self::Assign => "assignment replaces an owned value",
+			Self::Store => "linear memory holds owned values",
 			Self::OwnedArgument => {
-				"cannot pass a tuple containing borrows as an owned value"
+				"a tuple containing borrows cannot be passed as an owned value"
 			}
 		}
 	}
@@ -1045,6 +1075,9 @@ struct OwnershipChecker<'a> {
 	continue_joins: Vec<Option<Joined>>,
 	/// The scope declaring each local.
 	local_scopes: Vec<Option<ScopeIdx>>,
+	/// Most recent move site per local, read only for diagnostic labels when
+	/// `FlowState::moved` marks the local moved.
+	moved_at: Vec<Option<ExprIdx>>,
 	/// In-flight loans created by sub-expressions of the current call/tuple.
 	temp_loans: SmallVec<[LoanId; 4]>,
 }
@@ -1215,7 +1248,7 @@ impl OwnershipChecker<'_> {
 				site.primary_label()
 					.with_message("value used here after move"),
 			);
-		if let Some(moved_expr) = state.moved_at[usize::from(local)] {
+		if let Some(moved_expr) = self.moved_at[usize::from(local)] {
 			let moved_site = self.span_of(self.body.span(moved_expr));
 			diag = diag.with_label(
 				moved_site
@@ -1284,20 +1317,22 @@ impl OwnershipChecker<'_> {
 			let loan_site =
 				self.span_of(self.loan_span(self.graph.loan(loan_id)));
 			let site = self.span_of(at_span);
-			self.sema.diagnostics.push(
-				Diagnostic::error()
-					.with_code(DiagnosticCode::BorrowEscape.code())
-					.with_message(escape.message())
-					.with_label(
-						site.primary_label()
-							.with_message("borrowed value escapes here"),
-					)
-					.with_label(
-						loan_site
-							.secondary_label()
-							.with_message("borrow created here"),
-					),
-			);
+			let label = self
+				.expected_found(BindingMode::Owned, LoanSlot::Loan(loan_id));
+			let mut diagnostic = Diagnostic::error()
+				.with_code(DiagnosticCode::OwnershipMismatch.code())
+				.with_message("mismatched ownership")
+				.with_label(site.primary_label().with_message(label));
+			if loan_site != site {
+				diagnostic = diagnostic.with_label(
+					loan_site
+						.secondary_label()
+						.with_message("borrow created here"),
+				);
+			}
+			self.sema
+				.diagnostics
+				.push(diagnostic.with_note(escape.note()));
 		}
 	}
 
@@ -2132,7 +2167,7 @@ impl OwnershipChecker<'_> {
 		debug_assert!(mode.is_owned(), "a borrowed binding holds a borrow");
 		self.check_access(expr, site, state, local, Access::Move, Some(local));
 		state.moved.insert(local);
-		state.moved_at[usize::from(local)] = Some(expr);
+		self.moved_at[usize::from(local)] = Some(expr);
 		LoanSlot::Owned
 	}
 
@@ -2173,7 +2208,6 @@ impl OwnershipChecker<'_> {
 				);
 				// Reassignment restores a previously moved local.
 				state.moved.remove(local);
-				state.moved_at[usize::from(local)] = None;
 			}
 			_ => {
 				if let Some(root) = self.body.expr_root_local(target) {
@@ -2389,15 +2423,15 @@ impl OwnershipChecker<'_> {
 	) -> LoanSlot {
 		let param_count =
 			self.sema.functions[usize::from(callee)].param_types().len();
-		let result_borrow =
-			self.sema.functions[usize::from(callee)].result_borrow();
+		let result_ownership =
+			self.sema.functions[usize::from(callee)].result_ownership();
 		// What the argument for the parameter the result borrows holds.
 		let mut origin_slot = LoanSlot::Owned;
 		let mut keep = |at: usize, slot: LoanSlot| {
-			if let Some(ResultBorrow {
+			if let ResultOwnership::Borrowed(ResultBorrow {
 				origin: ResultOrigin::Parameter(origin),
 				..
-			}) = result_borrow
+			}) = result_ownership
 				&& usize::from(origin) == at
 			{
 				origin_slot = slot;
@@ -2407,7 +2441,7 @@ impl OwnershipChecker<'_> {
 		let mut param_offset = 0usize;
 
 		if let Some(receiver) = receiver {
-			let mode = self.sema.functions[usize::from(callee)].param_mode(0);
+			let mode = self.sema.decls.param_mode(callee, 0);
 			let slot = self.check_expr(receiver, state, mode.argument_use());
 			keep(0, slot);
 			self.graph
@@ -2429,8 +2463,7 @@ impl OwnershipChecker<'_> {
 			self.check_expr(args, state, UseKind::Move);
 		} else if remaining == 1 {
 			let param_idx = param_offset;
-			let mode =
-				self.sema.functions[usize::from(callee)].param_mode(param_idx);
+			let mode = self.sema.decls.param_mode(callee, param_idx);
 			let slot = self.check_expr(args, state, mode.argument_use());
 			keep(param_idx, slot);
 			self.graph
@@ -2456,8 +2489,7 @@ impl OwnershipChecker<'_> {
 									+ param_offset
 							}
 						};
-						let mode = self.sema.functions[usize::from(callee)]
-							.param_mode(declared);
+						let mode = self.sema.decls.param_mode(callee, declared);
 						let slot =
 							self.check_expr(elem, state, mode.argument_use());
 						keep(declared, slot);
@@ -2483,8 +2515,8 @@ impl OwnershipChecker<'_> {
 						.for_each_loan(slot, |id| self.temp_loans.push(id));
 					for i in 0..remaining {
 						let param_idx = param_offset + i;
-						let mode = self.sema.functions[usize::from(callee)]
-							.param_mode(param_idx);
+						let mode =
+							self.sema.decls.param_mode(callee, param_idx);
 						let elem_slot = match slot {
 							LoanSlot::Compound(range) => {
 								let slots = self.graph.compound_slots(range);
@@ -2508,9 +2540,12 @@ impl OwnershipChecker<'_> {
 		}
 
 		self.temp_loans.truncate(temp_mark);
-		match result_borrow {
-			Some(borrow) => self.result_loans(call_expr, borrow, origin_slot),
-			None => LoanSlot::Owned,
+		match result_ownership {
+			ResultOwnership::Borrowed(borrow) => {
+				self.result_loans(call_expr, borrow, origin_slot)
+			}
+			ResultOwnership::Owned => LoanSlot::Owned,
+			ResultOwnership::Error => LoanSlot::Error,
 		}
 	}
 
@@ -2596,7 +2631,10 @@ impl OwnershipChecker<'_> {
 	/// restricted.
 	fn check_return(&mut self, slot: LoanSlot, at_span: TextSpan) {
 		let declared =
-			self.sema.functions[usize::from(self.function)].result_borrow();
+			self.sema.functions[usize::from(self.function)].result_ownership();
+		if declared == ResultOwnership::Error {
+			return;
+		}
 		let mut wrong = None;
 		self.graph.for_each_loan(slot, |loan_id| {
 			if wrong.is_none() && !self.is_declared_result(loan_id, declared) {
@@ -2607,13 +2645,30 @@ impl OwnershipChecker<'_> {
 			return;
 		};
 		let loan = *self.graph.loan(loan_id);
-		let (message, note) = match declared {
-			None => (
-				"cannot return a borrowed value".to_string(),
+		let site = self.span_of(at_span);
+		let loan_site = self.span_of(self.loan_span(&loan));
+		if declared == ResultOwnership::Owned {
+			let label = self
+				.expected_found(BindingMode::Owned, LoanSlot::Loan(loan_id));
+			let mut diagnostic = Diagnostic::error()
+				.with_code(DiagnosticCode::OwnershipMismatch.code())
+				.with_message("mismatched ownership")
+				.with_label(site.primary_label().with_message(label));
+			if loan_site != site {
+				diagnostic = diagnostic.with_label(
+					loan_site
+						.secondary_label()
+						.with_message("borrow created here"),
+				);
+			}
+			self.sema.diagnostics.push(diagnostic.with_note(
 				"a result that borrows says what: `-> &{p} T` for a \
 				 parameter, `-> &{static} T` for static data",
-			),
-			Some(declared)
+			));
+			return;
+		}
+		let (message, note) = match declared {
+			ResultOwnership::Borrowed(declared)
 				if loan.mode == BorrowMode::Shared
 					&& declared.mode == BorrowMode::Exclusive =>
 			{
@@ -2622,7 +2677,7 @@ impl OwnershipChecker<'_> {
 					"a result is never stronger than the borrow it returns",
 				)
 			}
-			Some(ResultBorrow {
+			ResultOwnership::Borrowed(ResultBorrow {
 				origin: ResultOrigin::Parameter(at),
 				..
 			}) => (
@@ -2633,7 +2688,7 @@ impl OwnershipChecker<'_> {
 				"a result returns borrows of the parameter it names, or of \
 				 static data",
 			),
-			Some(ResultBorrow {
+			ResultOwnership::Borrowed(ResultBorrow {
 				origin: ResultOrigin::Static,
 				..
 			}) => (
@@ -2642,9 +2697,8 @@ impl OwnershipChecker<'_> {
 					.to_string(),
 				"a static result returns literals and other static data only",
 			),
+			ResultOwnership::Owned | ResultOwnership::Error => unreachable!(),
 		};
-		let site = self.span_of(at_span);
-		let loan_site = self.span_of(self.loan_span(&loan));
 		self.sema.diagnostics.push(
 			Diagnostic::error()
 				.with_code(DiagnosticCode::BorrowEscape.code())
@@ -2665,9 +2719,9 @@ impl OwnershipChecker<'_> {
 	fn is_declared_result(
 		&self,
 		loan_id: LoanId,
-		declared: Option<ResultBorrow>,
+		declared: ResultOwnership,
 	) -> bool {
-		let Some(declared) = declared else {
+		let ResultOwnership::Borrowed(declared) = declared else {
 			return false;
 		};
 		if self.graph.loan(loan_id).mode == BorrowMode::Shared
@@ -2930,7 +2984,6 @@ impl OwnershipChecker<'_> {
 		self.hand_over(slot, at, state);
 		state.initialized.insert(local);
 		state.moved.remove(local);
-		state.moved_at[usize::from(local)] = None;
 		self.graph.set_local_slot(local, slot);
 		if let LoanSlot::Loan(loan_id) = slot {
 			self.check_named_place(loan_id);
@@ -3096,7 +3149,7 @@ impl OwnershipChecker<'_> {
 				});
 			if holds {
 				state.moved.insert(holder);
-				state.moved_at[usize::from(holder)] = Some(at);
+				self.moved_at[usize::from(holder)] = Some(at);
 			}
 		}
 	}
@@ -3203,7 +3256,7 @@ impl OwnershipChecker<'_> {
 					"`{name}` is moved in the loop and not reassigned before \
 					 the next iteration"
 				));
-			if let Some(moved_at) = repeat.moved_at[usize::from(local)] {
+			if let Some(moved_at) = self.moved_at[usize::from(local)] {
 				let site = self.span_of(self.body.span(moved_at));
 				diag = diag.with_label(
 					site.primary_label()
@@ -4273,22 +4326,22 @@ mod tests {
 		);
 		assert_eq!(codes, vec!["E2131"]);
 
-		// Returning a borrow -> E2132.
+		// Returning a borrow from an owned result -> E2131.
 		let codes = check_codes(
 			r#"
 			func bad(x: u32) -> u32 { &x }
 			"#,
 		);
-		assert_eq!(codes, vec!["E2132"]);
+		assert_eq!(codes, vec!["E2131"]);
 
-		// Storing a borrow in a struct field -> E2132.
+		// Storing a borrow in a struct field -> E2131.
 		let codes = check_codes(
 			r#"
 			struct Holder(v: u32);
 			func bad(x: u32) -> Holder { Holder{ v = &x } }
 			"#,
 		);
-		assert_eq!(codes, vec!["E2132"]);
+		assert_eq!(codes, vec!["E2131"]);
 	}
 
 	#[test]
@@ -4479,7 +4532,7 @@ mod tests {
 				local &r = if (c) { &t } else { y };
 				r
 			}",
-				vec!["E2132"],
+				vec!["E2131"],
 			),
 			// A `&mut` binding of the stack names one place on every path.
 			(
@@ -4907,23 +4960,32 @@ mod tests {
 	#[test]
 	fn borrows_cannot_leave_the_construct_declaring_their_origin() {
 		let rejected = [
-			"func f() -> u32 {
+			(
+				"func f() -> u32 {
 				local &r = block { local x: u32 = 4; &x };
 				get(r)
 			}",
-			"func f(k: u32) -> u32 {
+				"E2132",
+			),
+			(
+				"func f(k: u32) -> u32 {
 				local &r = match (k) { n => &n };
 				get(r)
 			}",
-			"func f() -> u32 {
+				"E2132",
+			),
+			(
+				"func f() -> u32 {
 				local &r = loop (n: u32 = 0) { break &n; };
 				get(r)
 			}",
+				"E2132",
+			),
 			// The function's own body: `return`'s rule reports it, once.
-			"func f() -> u32 { local x: u32 = 1; &x }",
+			("func f() -> u32 { local x: u32 = 1; &x }", "E2131"),
 		];
-		for source in rejected {
-			assert_eq!(check_with_helpers(source), vec!["E2132"], "{source}");
+		for (source, code) in rejected {
+			assert_eq!(check_with_helpers(source), vec![code], "{source}");
 		}
 	}
 
@@ -4952,23 +5014,35 @@ mod tests {
 		}
 		let rejected = [
 			// Nothing escapes a result that declares no borrow.
-			"func f(&s: mem::*[u32]) -> mem::*u32 { s[0].& }",
-			"func f(&s: mem::*[u32], &t: mem::*[u32]) -> &{s} mem::*u32 {
+			("func f(&s: mem::*[u32]) -> mem::*u32 { s[0].& }", "E2131"),
+			(
+				"func f(&s: mem::*[u32], &t: mem::*[u32]) -> &{s} mem::*u32 {
 				t[0].&
 			}",
-			"func f(&s: mem::*[u32], a: mem::*[u32]) -> &{s} mem::*u32 {
+				"E2132",
+			),
+			(
+				"func f(&s: mem::*[u32], a: mem::*[u32]) -> &{s} mem::*u32 {
 				a[0].&
 			}",
-			"func f(&mut s: mem::*[u32]) -> &mut{s} mem::*u32 { s[0].& }",
-			"func f(&s: mem::*[u32]) -> Wrap { Wrap(s) }",
-			"func f(&s: mem::*[u32]) -> &{s} mem::*u32 {
+				"E2132",
+			),
+			(
+				"func f(&mut s: mem::*[u32]) -> &mut{s} mem::*u32 { s[0].& }",
+				"E2132",
+			),
+			("func f(&s: mem::*[u32]) -> Wrap { Wrap(s) }", "E2131"),
+			(
+				"func f(&s: mem::*[u32]) -> &{s} mem::*u32 {
 				return s[0].&;
 			}
 			func g(&s: mem::*[u32]) -> mem::*u32 { return s[0].&; }",
+				"E2131",
+			),
 		];
-		for source in rejected {
+		for (source, code) in rejected {
 			let codes = check_codes(&format!("{prefix}{source}"));
-			assert_eq!(codes, vec!["E2132"], "{source}");
+			assert_eq!(codes, vec![code], "{source}");
 		}
 	}
 
@@ -5016,13 +5090,13 @@ mod tests {
 		}
 		let escapes = [
 			// The result borrows a local, which ends with the function.
-			"func f(a: mem::*[u32]) -> mem::*u32 { first(&a) }",
+			("func f(a: mem::*[u32]) -> mem::*u32 { first(&a) }", "E2131"),
 			// A function value's calls would not track the borrow.
-			"func f() { local g = first; }",
+			("func f() { local g = first; }", "E2132"),
 		];
-		for source in escapes {
+		for (source, code) in escapes {
 			let codes = check_codes(&format!("{prefix}{source}"));
-			assert_eq!(codes, vec!["E2132"], "{source}");
+			assert_eq!(codes, vec![code], "{source}");
 		}
 	}
 
@@ -5067,8 +5141,8 @@ mod tests {
 			("func f() { (\"abc\": mem::*[u8])[0] = 1; }", "E2001"),
 			// A literal is not owned: an owned result, field or argument
 			// could write it.
-			("func f() -> mem::*[u8] { \"abc\" }", "E2132"),
-			("func f() -> Wrap { Wrap(\"abc\") }", "E2132"),
+			("func f() -> mem::*[u8] { \"abc\" }", "E2131"),
+			("func f() -> Wrap { Wrap(\"abc\") }", "E2131"),
 			("func f() { owned_bytes(\"abc\"); }", "E2131"),
 			// Nothing covers static data and a `&mut` borrow, whose holder
 			// could write either.
@@ -5089,6 +5163,41 @@ mod tests {
 		for (source, code) in rejected {
 			let codes = check_codes(&format!("{prefix}{source}"));
 			assert_eq!(codes, vec![code], "{source}");
+		}
+	}
+
+	#[test]
+	fn rejected_result_borrow_is_not_reported_again_in_body_or_caller() {
+		let prefix = "memory mem: u32;";
+		let cases = [
+			"func bad() -> &mut{static} mem::*[u8] { \"hi\" }",
+			"func bad(&s: mem::*[u8]) -> &mut{s} mem::*u8 { s[0].& }",
+			"func bad(s: mem::*[u8]) -> &{s} mem::*u8 { s[0].& }",
+			"func bad() -> &mut{static} mem::*[u8] { \"hi\" }
+			 func caller() { local _ = bad(); }",
+		];
+		for source in cases {
+			let codes = check_codes(&format!("{prefix}{source}"));
+			assert_eq!(codes, vec!["E2131"], "{source}");
+		}
+	}
+
+	#[test]
+	fn owned_slot_mismatches_name_expected_and_found() {
+		let prefix = "memory mem: u32; struct Wrap(p: mem::*[u8]);";
+		let cases = [
+			"func f() -> mem::*[u8] { \"abc\" }",
+			"func f() -> Wrap { Wrap(\"abc\") }",
+			"func f(&mut dst: mem::*mem::*[u8]) { dst.* = \"abc\"; }",
+		];
+		for source in cases {
+			let full = format!("{prefix}{source}");
+			assert_eq!(check_codes(&full), vec!["E2131"], "{source}");
+			assert_eq!(
+				check_labels(&full),
+				["expected an owned value, found `&{static}`"],
+				"{source}"
+			);
 		}
 	}
 }

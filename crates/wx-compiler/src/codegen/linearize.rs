@@ -39,13 +39,7 @@ pub fn uses_br_table(selector: ValueType, cases: &[mir::Case]) -> bool {
 /// Linearize with one work stack. Lists advance one child at a time, so wide
 /// argument/statement lists do not become equally wide pending-task lists.
 pub fn linearize(mir: &MIR, code: &Code) -> wasm::Function {
-	let locals = code
-		.locals
-		.iter()
-		.map(|local| Local {
-			ty: ScalarType::try_from(local.ty).expect("a local is a scalar"),
-		})
-		.collect();
+	let locals = code.locals.iter().map(|&ty| Local { ty }).collect();
 	let mut linearizer = Linearizer {
 		mir,
 		body: &code.body,

@@ -9,14 +9,15 @@ use std::hash::BuildHasher;
 
 use hashbrown::HashTable;
 use rustc_hash::{FxBuildHasher, FxHashMap};
+use smallvec::SmallVec;
 
-use super::{Body, ExprIdx, FunctionState, Lowerer, mir};
+use super::{ExprIdx, FunctionState, Lowerer, mir};
 use crate::tir::eval::{AddressTarget, AllocIdx};
 
 /// The entries lowering has made, indexed by `StaticEntryId`.
 #[derive(Default)]
 pub(super) struct StaticData {
-	entries: Vec<mir::StaticEntry>,
+	data: mir::StaticData,
 	/// Each entry once, by contents.
 	lookup: HashTable<mir::StaticEntryId>,
 	hasher: FxBuildHasher,
@@ -26,27 +27,48 @@ pub(super) struct StaticData {
 
 impl StaticData {
 	/// `entry`'s id: an existing entry's if one has the same contents.
-	fn intern(&mut self, entry: mir::StaticEntry) -> mir::StaticEntryId {
-		let hash = self.hasher.hash_one(&entry);
-		let entries = &self.entries;
-		if let Some(&id) = self
-			.lookup
-			.find(hash, |&id| entries[usize::from(id)] == entry)
-		{
+	fn intern(
+		&mut self,
+		memory: mir::MemoryId,
+		align: u32,
+		bytes: &[u8],
+		relocations: &[mir::Relocation],
+	) -> mir::StaticEntryId {
+		let key = (memory, align, bytes, relocations);
+		let hash = self.hasher.hash_one(key);
+		let data = &self.data;
+		if let Some(&id) = self.lookup.find(hash, |&id| {
+			let existing = data.entry(id);
+			(
+				existing.memory,
+				existing.align,
+				data.bytes(id),
+				data.relocations(id),
+			) == key
+		}) {
 			return id;
 		}
-		let id =
-			mir::StaticEntryId::new(u32::try_from(self.entries.len()).unwrap());
-		self.entries.push(entry);
-		let (entries, hasher) = (&self.entries, &self.hasher);
+		let id = self.data.push(
+			memory,
+			align,
+			bytes.iter().copied(),
+			relocations.iter().copied(),
+		);
+		let (data, hasher) = (&self.data, &self.hasher);
 		self.lookup.insert_unique(hash, id, |&id| {
-			hasher.hash_one(&entries[usize::from(id)])
+			let entry = data.entry(id);
+			hasher.hash_one((
+				entry.memory,
+				entry.align,
+				data.bytes(id),
+				data.relocations(id),
+			))
 		});
 		id
 	}
 
-	pub(super) fn finish(self) -> Vec<mir::StaticEntry> {
-		self.entries
+	pub(super) fn finish(self) -> mir::StaticData {
+		self.data
 	}
 }
 
@@ -56,7 +78,6 @@ impl Lowerer<'_> {
 	/// data. Its evaluation's failure is reported by the query.
 	pub(super) fn lower_static(
 		&mut self,
-		body: &Body,
 		state: &mut FunctionState,
 		expr: ExprIdx,
 		ty: mir::ValueType,
@@ -70,13 +91,7 @@ impl Lowerer<'_> {
 			)
 			.ok_or(())?
 			.to_vec();
-		self.materialize_constant(
-			state,
-			state.file_id,
-			body.span(expr),
-			ty,
-			&value,
-		)
+		Ok(self.materialize_constant(state, ty, &value))
 	}
 
 	/// The static entry `alloc` is, converted with every allocation its
@@ -89,14 +104,15 @@ impl Lowerer<'_> {
 		if let Some(&id) = self.statics.of_allocation.get(&alloc) {
 			return id;
 		}
-		let allocation = &self.sema.solver.allocations[usize::from(alloc)];
-		let (memory, align, bytes, targets) = (
-			allocation.memory,
-			allocation.align,
-			allocation.bytes.clone(),
-			allocation.relocations.clone(),
-		);
-		let relocations = (targets.iter())
+		let (memory, align, targets) = {
+			let allocation = &self.sema.solver.allocations[usize::from(alloc)];
+			(
+				allocation.memory,
+				allocation.align,
+				allocation.relocations.clone(),
+			)
+		};
+		let relocations: SmallVec<[mir::Relocation; 4]> = (targets.iter())
 			.map(|&(offset, target)| mir::Relocation {
 				offset,
 				target: match target {
@@ -109,13 +125,9 @@ impl Lowerer<'_> {
 				},
 			})
 			.collect();
-		let entry = mir::StaticEntry {
-			bytes,
-			align,
-			memory: self.memory(memory),
-			relocations,
-		};
-		let id = self.statics.intern(entry);
+		let memory = self.memory(memory);
+		let bytes = &self.sema.solver.allocations[usize::from(alloc)].bytes;
+		let id = self.statics.intern(memory, align, bytes, &relocations);
 		self.statics.of_allocation.insert(alloc, id);
 		id
 	}

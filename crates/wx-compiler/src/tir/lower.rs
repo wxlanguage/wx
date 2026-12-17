@@ -176,7 +176,7 @@ struct FunctionState {
 	/// MIR locals, each one scalar: the declared parameters' first (an
 	/// unnamed one's too, so the parameters stay positional), then every
 	/// remaining source local's, then temporaries.
-	locals: Vec<mir::Local>,
+	locals: SmallVec<[mir::ScalarType; 16]>,
 	/// The function's MIR nodes.
 	mir_body: mir::Body,
 	/// The label of each of the body's scopes (indexed by `ScopeIdx`) that a
@@ -191,7 +191,7 @@ struct FunctionState {
 	copy_out_runs: SmallVec<[LocalRun; 2]>,
 	/// Spilled addresses of linear-memory places borrowed with `&mut` so
 	/// copy-out write-backs reuse the address evaluated before the call.
-	spilled_mem_places: SmallVec<[(PlaceIdx, places::SpilledMemoryPlace); 2]>,
+	spilled_mem_places: Vec<(PlaceIdx, places::SpilledMemoryPlace)>,
 	/// The full MIR return type (declared result + copy-out parameters).
 	full_result_type: mir::ValueType,
 	/// The body's root, once it is lowered.
@@ -235,6 +235,23 @@ impl FunctionState {
 		})
 	}
 
+	/// Run `prefix` before producing `value`. Returns `value` directly when
+	/// `prefix` is empty.
+	fn sequence(
+		&mut self,
+		statements: impl IntoIterator<Item = mir::ExprId>,
+		result: mir::ExprId,
+	) -> mir::ExprId {
+		let mut statements = statements.into_iter();
+		let Some(first) = statements.next() else {
+			return result;
+		};
+		let ty = self.ty(result);
+		let statements =
+			self.list([first].into_iter().chain(statements).chain([result]));
+		self.push(mir::ExprKind::Sequence { statements }, ty)
+	}
+
 	/// `statements` as a block of `scope`: a `Block` with its label when
 	/// something inside jumps out of it, a `Sequence` otherwise.
 	fn block(
@@ -257,6 +274,7 @@ struct Lowerer<'a> {
 	sema: &'a mut Semantics,
 	strings: &'a StringInterner,
 	functions: Vec<mir::Function>,
+	codes: Vec<mir::Code>,
 	/// Index-aligned with `functions`.
 	function_flags: Vec<mir::FunctionFlags>,
 	/// One entry per imported item lowered, in the order lowering met them.
@@ -301,6 +319,7 @@ pub(super) fn build(
 		sema,
 		strings,
 		functions: Vec::new(),
+		codes: Vec::new(),
 		function_flags: Vec::new(),
 		imports: Vec::new(),
 		globals: Vec::new(),
@@ -362,13 +381,14 @@ impl<'a> Lowerer<'a> {
 
 		let mir = mir::MIR {
 			functions: self.functions,
+			codes: self.codes,
 			function_flags: self.function_flags,
 			signatures: self.signatures,
 			globals: self.globals,
 			exports: mir_exports,
 			imports: self.imports,
 			memories: self.memories,
-			static_entries: self.statics.finish(),
+			static_data: self.statics.finish(),
 			start_function: None,
 		};
 		if cfg!(debug_assertions)
@@ -412,7 +432,6 @@ impl<'a> Lowerer<'a> {
 		state: &FunctionState,
 		function: FunctionIdx,
 		type_args: GenericArgs,
-		span: TextSpan,
 	) -> Result<(FunctionInstance, Dispatch), ()> {
 		// Normalized, so a projection the instance's arguments reduce
 		// (`M::Size`, an operator's `Self`) selects its impl.
@@ -421,7 +440,7 @@ impl<'a> Lowerer<'a> {
 			let arg = self.sema.generic_args.types(type_args)[index];
 			let arg = body.resolve_ty(&mut self.sema.types, arg);
 			let arg = self.substitute(arg, state.frame, &state.args);
-			args.push(self.normalize_type(arg, state.file_id, span)?);
+			args.push(self.normalize_type(arg));
 		}
 		let (function, args, dispatch) =
 			match self.sema.resolve_function(self.strings, function, args) {
@@ -455,7 +474,7 @@ impl<'a> Lowerer<'a> {
 		span: TextSpan,
 	) -> Result<(FunctionInstance, mir::FunctionId), ()> {
 		let (instance, dispatch) =
-			self.resolve_call(body, state, function, type_args, span)?;
+			self.resolve_call(body, state, function, type_args)?;
 		debug_assert!(matches!(dispatch, Dispatch::Direct));
 		let id = self.enqueue_from(state, instance, span)?;
 		Ok((instance, id))
@@ -539,11 +558,6 @@ impl<'a> Lowerer<'a> {
 	fn lower_function(&mut self, instance: FunctionInstance) -> Result<(), ()> {
 		let function = instance.function;
 		let id = self.ids[&instance];
-		let file_id = self
-			.sema
-			.decls
-			.file_id(self.sema.decls.functions[usize::from(function)].loc);
-		let name_span = self.sema.decls.name(function).span;
 		match self.sema.function_implementations[usize::from(function)] {
 			FunctionImplementation::Defined(_) => {}
 			FunctionImplementation::Imported(import) => {
@@ -553,11 +567,9 @@ impl<'a> Lowerer<'a> {
 				return self.lower_intrinsic_function(instance, intrinsic);
 			}
 			FunctionImplementation::Declaration => {
-				self.unsupported(
-					file_id,
-					name_span,
-					"a function declaration without an implementation",
-				)?;
+				unreachable!(
+					"lowering a function declaration without an implementation"
+				)
 			}
 		}
 		let args: SmallVec<[TypeIndex; 4]> =
@@ -592,14 +604,17 @@ impl<'a> Lowerer<'a> {
 		// Instances are lowered in the order their ids were given, so a
 		// function's id is its index.
 		debug_assert_eq!(usize::from(id), self.functions.len());
+		let code_id =
+			mir::CodeId::new(u32::try_from(self.codes.len()).unwrap());
+		self.codes.push(mir::Code {
+			locals: state.locals,
+			label_count: state.label_count,
+			body: state.mir_body,
+			root,
+		});
 		self.functions.push(mir::Function {
 			signature: signature.index,
-			origin: mir::Origin::Defined(mir::Code {
-				locals: state.locals,
-				label_count: state.label_count,
-				body: state.mir_body,
-				root,
-			}),
+			origin: mir::Origin::Defined(code_id),
 		});
 		// Every instance of an `#[inline]` function is inline: the attribute
 		// is on the declaration, and an instance only fills its parameters.
@@ -640,13 +655,13 @@ impl<'a> Lowerer<'a> {
 			args: SmallVec::new(),
 			instance,
 			bindings: Vec::new(),
-			locals: Vec::new(),
+			locals: SmallVec::new(),
 			mir_body: mir::Body::default(),
 			labels: Vec::new(),
 			label_count: 0,
 			body_index: None,
 			copy_out_runs: SmallVec::new(),
-			spilled_mem_places: SmallVec::new(),
+			spilled_mem_places: Vec::new(),
 			full_result_type: result_type,
 			root: None,
 		};
@@ -654,8 +669,7 @@ impl<'a> Lowerer<'a> {
 		// function; each is read once, as its operand.
 		let mut operands = Vec::with_capacity(param_types.len());
 		for &ty in &param_types {
-			let run =
-				self.push_locals(&mut state, ty, mir::Mutability::Immutable);
+			let run = self.push_locals(&mut state, ty);
 			operands.push(self.read_locals(&mut state, run, ty));
 		}
 		let root = self.expand_intrinsic(
@@ -677,14 +691,17 @@ impl<'a> Lowerer<'a> {
 			panic!("lowering broke the MIR arena's invariants: {error:?}");
 		}
 		debug_assert_eq!(usize::from(id), self.functions.len());
+		let code_id =
+			mir::CodeId::new(u32::try_from(self.codes.len()).unwrap());
+		self.codes.push(mir::Code {
+			locals: state.locals,
+			label_count: 0,
+			body: state.mir_body,
+			root,
+		});
 		self.functions.push(mir::Function {
 			signature,
-			origin: mir::Origin::Defined(mir::Code {
-				locals: state.locals,
-				label_count: 0,
-				body: state.mir_body,
-				root,
-			}),
+			origin: mir::Origin::Defined(code_id),
 		});
 		self.function_flags.push(mir::FunctionFlags::empty());
 		Ok(())
@@ -747,7 +764,7 @@ impl<'a> Lowerer<'a> {
 			let args: SmallVec<[TypeIndex; 4]> =
 				self.sema.types.list(global.args).into();
 			let substituted = self.substitute(value_type, pkg_frame, &args);
-			self.normalize_type(substituted, file_id, name.span)?
+			self.normalize_type(substituted)
 		};
 		// The checker proved it one Wasm value: a scalar, which a struct of
 		// one (`Meters(u32)`) is too.
@@ -906,37 +923,53 @@ impl<'a> Lowerer<'a> {
 		})
 	}
 
-	/// Whether parameter `param_index` of `function`, of the concrete type
-	/// `inst_ty`, gives a value back: a `&mut` one whose `CopyOut` is not
-	/// `()`. A type the solver cannot answer is reported as
-	/// `normalize_type` reports one.
-	fn is_copy_out_param(
+	/// Copy-out `&mut` parameters for a resolved concrete `instance`: each
+	/// `&mut` parameter whose `StackValue::CopyOut` is not `()`.
+	fn copy_outs(
 		&mut self,
-		function: FunctionIdx,
-		param_index: usize,
-		inst_ty: TypeIndex,
-		(file_id, span): (FileId, TextSpan),
-	) -> Result<bool, ()> {
-		if self.sema.functions[usize::from(function)].param_mode(param_index)
-			!= BindingMode::Borrowed(BorrowMode::Exclusive)
-		{
-			return Ok(false);
+		instance: FunctionInstance,
+		file_id: FileId,
+		span: TextSpan,
+	) -> Result<SmallVec<[CopyOutParam; 2]>, ()> {
+		let function = instance.function;
+		if !self.sema.decls.has_borrow_params(function) {
+			return Ok(SmallVec::new());
 		}
-		match self.sema.stack_value_copy_out(
-			self.strings,
-			AssumptionEnvIdx::ROOT,
-			inst_ty,
-		) {
-			Ok(copy_out) => Ok(copy_out != TypeIndex::UNIT),
-			Err(_) => {
-				self.unsupported(
-					file_id,
-					span,
-					"a parameter whose copy-out does not normalize",
-				)?;
-				unreachable!()
+		let param_list =
+			self.sema.functions[usize::from(function)].param_types();
+		let args: SmallVec<[TypeIndex; 4]> =
+			self.sema.types.list(instance.args).into();
+		let mut out = SmallVec::new();
+		for at in 0..param_list.len() {
+			if self.sema.decls.param_mode(function, at)
+				!= BindingMode::Borrowed(BorrowMode::Exclusive)
+			{
+				continue;
 			}
+			let param_ty = param_list.get(&self.sema.types, at);
+			let inst_ty = self.instantiate(param_ty, &args);
+			let copy_out = self
+				.sema
+				.stack_value_copy_out(
+					self.strings,
+					AssumptionEnvIdx::ROOT,
+					inst_ty,
+				)
+				.unwrap_or_else(|_| {
+					unreachable!(
+						"checked parameter copy-out failed to normalize"
+					)
+				});
+			if copy_out == TypeIndex::UNIT {
+				continue;
+			}
+			let ty = self.lower_type(inst_ty, file_id, span)?;
+			out.push(CopyOutParam {
+				param: ParamIdx::new(at as u32),
+				ty,
+			});
 		}
+		Ok(out)
 	}
 
 	/// `instance`'s lowered MIR signature, parameter types, and `&mut`
@@ -967,21 +1000,12 @@ impl<'a> Lowerer<'a> {
 		);
 
 		let mut params = Vec::with_capacity(param_list.len());
-		let mut copy_outs = SmallVec::<[CopyOutParam; 2]>::new();
 		for at in 0..param_list.len() {
 			let ty = param_list.get(&self.sema.types, at);
 			let ty = self.instantiate(ty, args);
-			let copy_out =
-				self.is_copy_out_param(function, at, ty, (file_id, name_span))?;
-			let lowered = self.lower_type(ty, file_id, name_span)?;
-			if copy_out {
-				copy_outs.push(CopyOutParam {
-					param: ParamIdx::new(at as u32),
-					ty: lowered,
-				});
-			}
-			params.push(lowered);
+			params.push(self.lower_type(ty, file_id, name_span)?);
 		}
+		let copy_outs = self.copy_outs(instance, file_id, name_span)?;
 		let return_type = self.instantiate(return_type, args);
 		let declared_result =
 			self.lower_type(return_type, file_id, name_span)?;
@@ -1064,8 +1088,7 @@ impl<'a> Lowerer<'a> {
 		if ty == TypeIndex::NEVER {
 			return Ok(None);
 		}
-		let primitive =
-			self.scalar_primitive(ty, state.file_id, body.span(expr))?;
+		let primitive = self.scalar_primitive(ty);
 		assert!(
 			primitive.is_some(),
 			"a primitive operator's operand is a primitive"
@@ -1079,16 +1102,14 @@ impl<'a> Lowerer<'a> {
 	pub(super) fn scalar_primitive(
 		&mut self,
 		ty: TypeIndex,
-		file_id: FileId,
-		span: TextSpan,
-	) -> Result<Option<Primitive>, ()> {
-		let ty = self.normalize_type(ty, file_id, span)?;
+	) -> Option<Primitive> {
+		let ty = self.normalize_type(ty);
 		match *self.sema.types.resolve(ty) {
 			Type::Enum { enum_index, .. } => {
 				let repr = self.sema.enums[usize::from(enum_index)].repr;
-				self.scalar_primitive(repr, file_id, span)
+				self.scalar_primitive(repr)
 			}
-			_ => Ok(Primitive::of(ty)),
+			_ => Primitive::of(ty),
 		}
 	}
 
@@ -1119,13 +1140,11 @@ impl<'a> Lowerer<'a> {
 		let args: SmallVec<[TypeIndex; 4]> =
 			self.sema.types.list(instance.args).into();
 
-		if body.params().len() != signature.params.len() {
-			self.unsupported(
-				file_id,
-				self.sema.decls.name(function).span,
-				"a parameter list that does not match its checked signature",
-			)?;
-		}
+		assert_eq!(
+			body.params().len(),
+			signature.params.len(),
+			"parameter list does not match checked signature"
+		);
 
 		let mut state = FunctionState {
 			file_id,
@@ -1133,13 +1152,13 @@ impl<'a> Lowerer<'a> {
 			args,
 			instance,
 			bindings: vec![LocalRun::EMPTY; body.locals().len()],
-			locals: Vec::new(),
+			locals: SmallVec::new(),
 			mir_body: mir::Body::default(),
 			labels: vec![None; body.scope_count()],
 			label_count: 0,
 			body_index: Some(body_index),
 			copy_out_runs: SmallVec::new(),
-			spilled_mem_places: SmallVec::new(),
+			spilled_mem_places: Vec::new(),
 			full_result_type: signature.result,
 			root: None,
 		};
@@ -1150,22 +1169,7 @@ impl<'a> Lowerer<'a> {
 		// stay positional.
 		let mut param_runs = Vec::with_capacity(body.params().len());
 		for (position, binding) in body.params().iter().enumerate() {
-			let is_mut = binding
-				.is_some_and(|local| body.local(local).mut_span.is_some())
-				|| signature
-					.copy_outs
-					.iter()
-					.any(|out| usize::from(out.param) == position);
-			let mutability = if is_mut {
-				mir::Mutability::Mutable
-			} else {
-				mir::Mutability::Immutable
-			};
-			let run = self.push_locals(
-				&mut state,
-				signature.params[position],
-				mutability,
-			);
+			let run = self.push_locals(&mut state, signature.params[position]);
 			param_runs.push(run);
 			if let Some(local) = binding {
 				state.bindings[usize::from(*local)] = run;
@@ -1188,13 +1192,7 @@ impl<'a> Lowerer<'a> {
 			let ty = body.resolve_ty(&mut self.sema.types, local.ty);
 			let ty = self.substitute(ty, frame, &state.args);
 			let ty = self.lower_type(ty, file_id, local.name.span)?;
-			let mutability = if local.mut_span.is_some() {
-				mir::Mutability::Mutable
-			} else {
-				mir::Mutability::Immutable
-			};
-			state.bindings[tir_index] =
-				self.push_locals(&mut state, ty, mutability);
+			state.bindings[tir_index] = self.push_locals(&mut state, ty);
 		}
 		// A local `&mut` binding is another name for the stack place it
 		// borrows: it reads and writes that place's locals. The checker
@@ -1241,11 +1239,7 @@ impl<'a> Lowerer<'a> {
 			&& root_ty != mir::ValueType::Never
 			&& root_ty != mir::ValueType::Unit
 		{
-			self.unsupported(
-				file_id,
-				body.span(body.root()),
-				"a function body whose type differs from its declared result",
-			)?;
+			unreachable!("function body type differs from its declared result");
 		}
 
 		Ok(state)
@@ -1273,7 +1267,7 @@ impl<'a> Lowerer<'a> {
 		}
 		for idx in 0..state.copy_out_runs.len() {
 			for local in state.copy_out_runs[idx].locals() {
-				let ty = state.locals[usize::from(local)].ty;
+				let ty = state.locals[usize::from(local)].as_value_type();
 				parts.push(state.push(mir::ExprKind::LocalGet { local }, ty));
 			}
 		}
@@ -1288,7 +1282,7 @@ impl<'a> Lowerer<'a> {
 				)
 			}
 		};
-		self.sequence(state, prefix, packed)
+		state.sequence(prefix, packed)
 	}
 
 	fn lower_expr(
@@ -1386,14 +1380,10 @@ impl<'a> Lowerer<'a> {
 					};
 				let lhs = self.lower_expr(body, state, lhs)?;
 				let rhs = self.lower_expr(body, state, rhs)?;
-				let Some(kind) = binary_kind(op, primitive, lhs, rhs) else {
-					self.unsupported(
-						state.file_id,
-						body.span(expr),
-						"an assignment operator in a value position",
-					)?;
-					unreachable!()
-				};
+				let kind =
+					binary_kind(op, primitive, lhs, rhs).unwrap_or_else(|| {
+						unreachable!("assignment operator in a value position")
+					});
 				let compare = matches!(kind, mir::ExprKind::Compare { .. });
 				let value = state.push(kind, ty);
 				if compare {
@@ -1454,7 +1444,7 @@ impl<'a> Lowerer<'a> {
 				)?;
 				let value =
 					self.build_aggregate(body, state, expr, values, ty)?;
-				Ok(self.sequence(state, prefix, value))
+				Ok(state.sequence(prefix, value))
 			}
 			ExprKind::StructConstructor {
 				struct_index: _,
@@ -1470,7 +1460,7 @@ impl<'a> Lowerer<'a> {
 				)?;
 				let value =
 					self.build_aggregate(body, state, expr, values, ty)?;
-				Ok(self.sequence(state, prefix, value))
+				Ok(state.sequence(prefix, value))
 			}
 			ExprKind::FieldAccess { object, field, .. } => {
 				self.lower_field_access(body, state, expr, object, field, ty)
@@ -1562,7 +1552,7 @@ impl<'a> Lowerer<'a> {
 						.as_written(),
 				) =>
 			{
-				self.lower_static(body, state, expr, ty)
+				self.lower_static(state, expr, ty)
 			}
 			ExprKind::Const {
 				constant,
@@ -1579,12 +1569,12 @@ impl<'a> Lowerer<'a> {
 				let inner = self.lower_expr(body, state, inner)?;
 				let materialized =
 					self.lower_const_param(body, state, expr, value, ty)?;
-				Ok(self.sequence(state, vec![inner], materialized))
+				Ok(state.sequence([inner], materialized))
 			}
 			ExprKind::String(_)
 			| ExprKind::Array { .. }
 			| ExprKind::ArrayRepeat { .. }
-			| ExprKind::Static { .. } => self.lower_static(body, state, expr, ty),
+			| ExprKind::Static { .. } => self.lower_static(state, expr, ty),
 			ExprKind::LocalDeclaration { pattern, value } => {
 				self.lower_local_declaration(body, state, value, pattern, ty)
 			}
@@ -1594,12 +1584,7 @@ impl<'a> Lowerer<'a> {
 			}
 			ExprKind::PrimitiveCompoundAssign { op, target, value } => self
 				.lower_primitive_compound_assign(
-					body,
-					state,
-					target,
-					value,
-					op,
-					body.span(expr),
+					body, state, target, value, op,
 				),
 			ExprKind::ConcreteCompoundAssign {
 				method,
@@ -1694,12 +1679,9 @@ impl<'a> Lowerer<'a> {
 			// A call of a function value lowers to `call_ref`, which needs a
 			// function reference type MIR does not have yet.
 			ExprKind::CallRef { .. } => {
-				self.unsupported(
-					state.file_id,
-					body.span(expr),
-					"a call of a function reference (`call_ref`)",
-				)?;
-				unreachable!()
+				unreachable!(
+					"lowering a call of a function reference (`call_ref`) is not supported yet"
+				)
 			}
 			// The checker reported it, and lowering runs only on a program
 			// with no errors.
@@ -1771,7 +1753,7 @@ impl<'a> Lowerer<'a> {
 				prefix.push(set);
 				let rhs = self.lower_expr(body, state, args)?;
 				if state.ty(rhs) == mir::ValueType::Never {
-					return Ok(self.sequence(state, prefix, rhs));
+					return Ok(state.sequence(prefix, rhs));
 				}
 				let (set, rhs) = self.temporary(state, rhs);
 				prefix.push(set);
@@ -1805,7 +1787,7 @@ impl<'a> Lowerer<'a> {
 		};
 		let mut value = None;
 		for (left, right) in lhs.locals().zip(rhs.locals()) {
-			let scalar = state.locals[usize::from(left)].ty;
+			let scalar = state.locals[usize::from(left)].as_value_type();
 			let lhs =
 				state.push(mir::ExprKind::LocalGet { local: left }, scalar);
 			let rhs =
@@ -1838,7 +1820,7 @@ impl<'a> Lowerer<'a> {
 				ty,
 			)
 		});
-		Ok(self.sequence(state, prefix, value))
+		Ok(state.sequence(prefix, value))
 	}
 
 	/// A call of `function` with `type_args`, as `Call`/`AbstractCall` hold
@@ -1857,7 +1839,7 @@ impl<'a> Lowerer<'a> {
 	) -> Result<mir::ExprId, ()> {
 		let span = body.span(expr);
 		let (callee, dispatch) =
-			self.resolve_call(body, state, function, type_args, span)?;
+			self.resolve_call(body, state, function, type_args)?;
 		if matches!(dispatch, Dispatch::Supplied)
 			&& let Some(ne) = self.supplied_equality(callee.function)
 		{
@@ -1872,8 +1854,7 @@ impl<'a> Lowerer<'a> {
 			// A function item is zero-sized: it runs for its effects, before
 			// the arguments, and is no parameter of the item's function.
 			(Some(receiver), Dispatch::Supplied) => {
-				return self
-					.lower_supplied(body, state, expr, callee, receiver, ty);
+				return self.lower_supplied(body, state, callee, receiver, ty);
 			}
 			(Some(receiver), Dispatch::Item) => {
 				let receiver = self.lower_expr(body, state, receiver)?;
@@ -1886,8 +1867,7 @@ impl<'a> Lowerer<'a> {
 			// Named by path (`Slice::len(s)`): its one parameter, `self`, is
 			// the receiver.
 			(None, Dispatch::Supplied) => {
-				return self
-					.lower_supplied(body, state, expr, callee, args, ty);
+				return self.lower_supplied(body, state, callee, args, ty);
 			}
 			(None, _) => None,
 		};
@@ -1898,7 +1878,7 @@ impl<'a> Lowerer<'a> {
 			let call = self.lower_intrinsic(
 				body, state, expr, callee, intrinsic, args, ty,
 			)?;
-			return Ok(self.sequence(state, prefix, call));
+			return Ok(state.sequence(prefix, call));
 		}
 		let callee_id = self.enqueue_from(state, callee, span)?;
 		// The checked signature's count; nothing about the callee is
@@ -1934,12 +1914,12 @@ impl<'a> Lowerer<'a> {
 		let callee_copy_outs = match dispatch {
 			Dispatch::Item => SmallVec::new(),
 			Dispatch::Direct | Dispatch::Supplied => {
-				self.callee_copy_outs(callee, state.file_id, span)?
+				self.copy_outs(callee, state.file_id, span)?
 			}
 		};
 		if callee_copy_outs.is_empty() {
 			let call = self.build_call(state, callee_id, call_arguments, ty);
-			return Ok(self.sequence(state, prefix, call));
+			return Ok(state.sequence(prefix, call));
 		}
 		self.lower_call_with_copy_outs(
 			body,
@@ -1999,7 +1979,7 @@ impl<'a> Lowerer<'a> {
 		}
 
 		let result = self.read_locals(state, declared_run, declared_ty);
-		Ok(self.sequence(state, prefix, result))
+		Ok(state.sequence(prefix, result))
 	}
 
 	/// Reads the value of any unified [`PlaceIdx`] (stack or linear memory).
@@ -2039,7 +2019,7 @@ impl<'a> Lowerer<'a> {
 					self.field_range(object_ty, state, field, data.span)?;
 				let (set, run) = self.temporary(state, object_val);
 				let read = self.read_locals(state, run.slice(range), ty);
-				Ok(self.sequence(state, vec![set], read))
+				Ok(state.sequence([set], read))
 			}
 			PlaceKind::Deref { .. } | PlaceKind::Element { .. } => {
 				unreachable!("memory place handled above")
@@ -2124,42 +2104,6 @@ impl<'a> Lowerer<'a> {
 		}
 	}
 
-	/// Copy-out `&mut` parameters for a resolved concrete `callee` instance.
-	fn callee_copy_outs(
-		&mut self,
-		callee: FunctionInstance,
-		file_id: FileId,
-		span: TextSpan,
-	) -> Result<SmallVec<[CopyOutParam; 2]>, ()> {
-		let function = callee.function;
-		if !self.sema.functions[usize::from(function)].has_borrow_params() {
-			return Ok(SmallVec::new());
-		}
-		let param_list =
-			self.sema.functions[usize::from(function)].param_types();
-		let callee_args: SmallVec<[TypeIndex; 4]> =
-			self.sema.types.list(callee.args).into();
-		let mut out = SmallVec::new();
-		for at in 0..param_list.len() {
-			let param_ty = param_list.get(&self.sema.types, at);
-			let inst_ty = self.instantiate(param_ty, &callee_args);
-			if !self.is_copy_out_param(
-				function,
-				at,
-				inst_ty,
-				(file_id, span),
-			)? {
-				continue;
-			}
-			let ty = self.lower_type(inst_ty, file_id, span)?;
-			out.push(CopyOutParam {
-				param: ParamIdx::new(at as u32),
-				ty,
-			});
-		}
-		Ok(out)
-	}
-
 	/// `value` stored in fresh temporaries: the store, and a read of it.
 	fn spill(
 		&mut self,
@@ -2190,11 +2134,13 @@ impl<'a> Lowerer<'a> {
 		&self,
 		state: &mut FunctionState,
 		ty: mir::ValueType,
-		mutability: mir::Mutability,
 	) -> LocalRun {
 		let start = u32::try_from(state.locals.len()).unwrap();
 		for &ty in self.signatures.scalars(&ty) {
-			state.locals.push(mir::Local { ty, mutability });
+			state.locals.push(
+				mir::ScalarType::try_from(ty)
+					.expect("a signature scalar is a scalar"),
+			);
 		}
 		let len = u32::try_from(state.locals.len()).unwrap() - start;
 		LocalRun { start, len }
@@ -2225,7 +2171,8 @@ impl<'a> Lowerer<'a> {
 				let values: Vec<_> = run
 					.locals()
 					.map(|local| {
-						let ty = state.locals[usize::from(local)].ty;
+						let ty =
+							state.locals[usize::from(local)].as_value_type();
 						state.push(mir::ExprKind::LocalGet { local }, ty)
 					})
 					.collect();
@@ -2348,8 +2295,7 @@ impl<'a> Lowerer<'a> {
 		let ExprKind::Tuple { elements, order } = body.kind(args) else {
 			let value = self.lower_expr(body, state, args)?;
 			let source_ty = self.expr_ty(body, state, args);
-			let source_ty =
-				self.normalize_type(source_ty, state.file_id, body.span(args))?;
+			let source_ty = self.normalize_type(source_ty);
 			if !matches!(self.sema.types.resolve(source_ty), Type::Tuple { .. })
 			{
 				return Ok(vec![value]);
@@ -2358,11 +2304,7 @@ impl<'a> Lowerer<'a> {
 			// may each be a subpack or Unit, not necessarily a single slot.
 			let (set, run) = self.temporary(state, value);
 			prefix.push(set);
-			let field_types = self.aggregate_field_types(
-				source_ty,
-				state.file_id,
-				body.span(args),
-			)?;
+			let field_types = self.aggregate_field_types(source_ty);
 			let mut result = Vec::with_capacity(field_types.len());
 			for (at, field_ty) in field_types.into_iter().enumerate() {
 				let ty =
@@ -2433,9 +2375,7 @@ impl<'a> Lowerer<'a> {
 		prefix: &mut Vec<mir::ExprId>,
 	) -> Result<Vec<mir::ExprId>, ()> {
 		let expr_ty = self.expr_ty(body, state, expr);
-		let expected = self
-			.aggregate_field_types(expr_ty, state.file_id, body.span(expr))?
-			.len();
+		let expected = self.aggregate_field_types(expr_ty).len();
 		match expected {
 			0 => Ok(Vec::new()),
 			1 => Ok(vec![self.lower_expr(body, state, fields)?]),
@@ -2454,22 +2394,18 @@ impl<'a> Lowerer<'a> {
 		ty: mir::ValueType,
 	) -> Result<mir::ExprId, ()> {
 		let expr_ty = self.expr_ty(body, state, expr);
-		let expected = self
-			.aggregate_field_types(expr_ty, state.file_id, body.span(expr))?
-			.len();
-		if values.len() != expected {
-			self.unsupported(
-				state.file_id,
-				body.span(expr),
-				"an aggregate literal whose field count does not match its type",
-			)?;
-		}
+		let expected = self.aggregate_field_types(expr_ty).len();
+		assert_eq!(
+			values.len(),
+			expected,
+			"aggregate literal field count does not match its type"
+		);
 		let mut prefix = Vec::with_capacity(values.len());
 		let mut slots = Vec::with_capacity(self.signatures.scalars(&ty).len());
 		for value in values {
 			let value_ty = state.ty(value);
 			if value_ty == mir::ValueType::Never {
-				return Ok(self.sequence(state, prefix, value));
+				return Ok(state.sequence(prefix, value));
 			}
 			if value_ty == mir::ValueType::Unit {
 				prefix.push(
@@ -2483,7 +2419,7 @@ impl<'a> Lowerer<'a> {
 			let (set, run) = self.temporary(state, value);
 			prefix.push(set);
 			for local in run.locals() {
-				let ty = state.locals[usize::from(local)].ty;
+				let ty = state.locals[usize::from(local)].as_value_type();
 				slots.push(state.push(mir::ExprKind::LocalGet { local }, ty));
 			}
 		}
@@ -2503,7 +2439,7 @@ impl<'a> Lowerer<'a> {
 				state.push(mir::ExprKind::Values { values }, ty)
 			}
 		};
-		Ok(self.sequence(state, prefix, value))
+		Ok(state.sequence(prefix, value))
 	}
 
 	/// `object.field`: the field's locals, read. A value in no local is
@@ -2541,7 +2477,7 @@ impl<'a> Lowerer<'a> {
 			self.field_range(object_ty, state, field, body.span(expr))?;
 		let (set, run) = self.temporary(state, object_value);
 		let get = self.read_locals(state, run.slice(range), ty);
-		Ok(self.sequence(state, vec![set], get))
+		Ok(state.sequence([set], get))
 	}
 
 	/// Fresh mutable locals for a temporary of `ty`.
@@ -2550,7 +2486,7 @@ impl<'a> Lowerer<'a> {
 		state: &mut FunctionState,
 		ty: mir::ValueType,
 	) -> LocalRun {
-		self.push_locals(state, ty, mir::Mutability::Mutable)
+		self.push_locals(state, ty)
 	}
 
 	/// A local field path has no address computation or runtime receiver:
@@ -2574,14 +2510,7 @@ impl<'a> Lowerer<'a> {
 				)?;
 				Ok(parent.slice(child))
 			}
-			_ => {
-				self.unsupported(
-					state.file_id,
-					body.span(target),
-					"a non-local assignment target",
-				)?;
-				unreachable!()
-			}
+			_ => unreachable!("non-local assignment target"),
 		}
 	}
 
@@ -2623,7 +2552,6 @@ impl<'a> Lowerer<'a> {
 		target: ExprIdx,
 		value: ExprIdx,
 		op: BinaryOp,
-		span: TextSpan,
 	) -> Result<mir::ExprId, ()> {
 		let primitive = self
 			.operand_primitive(body, state, target)?
@@ -2637,18 +2565,14 @@ impl<'a> Lowerer<'a> {
 		}
 		let (set, operand) = self.spill(state, value);
 		let read = self.read_target(body, state, target, target_ty)?;
-		let Some(kind) = binary_kind(op, primitive, read, operand) else {
-			self.unsupported(
-				state.file_id,
-				span,
-				"a compound assignment operator in a value position",
-			)?;
-			unreachable!()
-		};
+		let kind =
+			binary_kind(op, primitive, read, operand).unwrap_or_else(|| {
+				unreachable!("compound assignment operator in a value position")
+			});
 		let result = state.push(kind, target_ty);
 		let result = canonical_narrow(state, result, primitive);
 		let store = self.write_target(body, state, target, result)?;
-		Ok(self.sequence(state, vec![set], store))
+		Ok(state.sequence([set], store))
 	}
 
 	/// `target op= value` through an operator trait's method, the impl's
@@ -2681,35 +2605,14 @@ impl<'a> Lowerer<'a> {
 		let param_count = self.sema.functions[usize::from(callee.function)]
 			.param_types()
 			.len();
-		if param_count != 2 {
-			self.unsupported(
-				state.file_id,
-				span,
-				"a compound assignment method that is not a binary operator",
-			)?;
-			unreachable!()
-		}
+		assert_eq!(
+			param_count, 2,
+			"compound assignment method must be a binary operator"
+		);
 		let call =
 			self.build_call(state, callee_id, vec![read, operand], target_ty);
 		let store = self.write_target(body, state, target, call)?;
-		Ok(self.sequence(state, vec![set], store))
-	}
-
-	/// Run all setup expressions before producing `value`. In particular,
-	/// spills must execute even when the final value owns no Wasm slots.
-	fn sequence(
-		&mut self,
-		state: &mut FunctionState,
-		mut prefix: Vec<mir::ExprId>,
-		value: mir::ExprId,
-	) -> mir::ExprId {
-		if prefix.is_empty() {
-			return value;
-		}
-		let ty = state.ty(value);
-		prefix.push(value);
-		let statements = state.list(prefix);
-		state.push(mir::ExprKind::Sequence { statements }, ty)
+		Ok(state.sequence([set], store))
 	}
 
 	/// `&&` and `||` branch on the left operand, so the right one runs only
@@ -2762,7 +2665,7 @@ impl<'a> Lowerer<'a> {
 		file_id: FileId,
 		span: TextSpan,
 	) -> Result<mir::ValueType, ()> {
-		let ty = self.normalize_type(ty, file_id, span)?;
+		let ty = self.normalize_type(ty);
 		if ty == TypeIndex::UNIT {
 			return Ok(mir::ValueType::Unit);
 		}
@@ -2803,12 +2706,9 @@ impl<'a> Lowerer<'a> {
 				self.memories[usize::from(id)].kind.address_type()
 			}
 			Type::Array { .. } | Type::Slice { .. } => {
-				self.unsupported(
-					file_id,
-					span,
-					"an array or a slice (the static-data checkpoint)",
-				)?;
-				unreachable!()
+				unreachable!(
+					"an array or slice has no stack MIR representation"
+				)
 			}
 			// A memory's handle names it in its type; the value is nothing.
 			Type::Memory { .. } => mir::ValueType::Unit,
@@ -2820,17 +2720,11 @@ impl<'a> Lowerer<'a> {
 			// A singleton constant's value is in its type; at runtime it is nothing.
 			Type::Singleton { .. } => mir::ValueType::Unit,
 			Type::Funcref | Type::TypedFuncref { .. } => {
-				self.unsupported(file_id, span, "a function reference type")?;
-				unreachable!()
+				unreachable!(
+					"lowering a function reference type is not supported yet"
+				)
 			}
-			_ => {
-				self.unsupported(
-					file_id,
-					span,
-					"a type with no MIR representation",
-				)?;
-				unreachable!()
-			}
+			_ => unreachable!("type has no MIR representation"),
 		};
 		Ok(lowered)
 	}
@@ -2838,48 +2732,30 @@ impl<'a> Lowerer<'a> {
 	/// `ty`, which has no parameter, with every projection and constant in
 	/// it reduced. A parameter-free type means the same in every scope, so
 	/// this asks the root scope, as the solver itself keys such a request.
-	fn normalize_type(
-		&mut self,
-		ty: TypeIndex,
-		file_id: FileId,
-		span: TextSpan,
-	) -> Result<TypeIndex, ()> {
+	fn normalize_type(&mut self, ty: TypeIndex) -> TypeIndex {
 		debug_assert!(
 			!self.sema.types.has_param(ty),
 			"lowering normalizes concrete types only"
 		);
-		match self.sema.normalize(
-			self.strings,
-			AssumptionEnvIdx::ROOT,
-			ty,
-			NormalizationDepth::Deep,
-			RewriteMode::TypesAndValues,
-		) {
-			Ok(ty) => Ok(ty),
-			Err(_) => {
-				self.unsupported(
-					file_id,
-					span,
-					"a type that does not normalize",
-				)?;
-				unreachable!()
-			}
-		}
+		self.sema
+			.normalize(
+				self.strings,
+				AssumptionEnvIdx::ROOT,
+				ty,
+				NormalizationDepth::Deep,
+				RewriteMode::TypesAndValues,
+			)
+			.unwrap_or_else(|_| {
+				unreachable!("checked concrete type failed to normalize")
+			})
 	}
 
 	/// A tuple's element types, or a struct's field types substituted with
 	/// its type arguments, both in declaration order.
-	fn aggregate_field_types(
-		&mut self,
-		ty: TypeIndex,
-		file_id: FileId,
-		span: TextSpan,
-	) -> Result<Vec<TypeIndex>, ()> {
-		let ty = self.normalize_type(ty, file_id, span)?;
+	fn aggregate_field_types(&mut self, ty: TypeIndex) -> Vec<TypeIndex> {
+		let ty = self.normalize_type(ty);
 		match *self.sema.types.resolve(ty) {
-			Type::Tuple { elements } => {
-				Ok(self.sema.types.list(elements).to_vec())
-			}
+			Type::Tuple { elements } => self.sema.types.list(elements).to_vec(),
 			Type::Struct {
 				struct_index,
 				type_args,
@@ -2904,16 +2780,9 @@ impl<'a> Lowerer<'a> {
 					let field = field_list.get(&self.sema.types, at);
 					fields.push(self.sema.instantiate(field, &args));
 				}
-				Ok(fields)
+				fields
 			}
-			_ => {
-				self.unsupported(
-					file_id,
-					span,
-					"a non-aggregate type in aggregate position",
-				)?;
-				unreachable!()
-			}
+			_ => unreachable!("non-aggregate type in aggregate position"),
 		}
 	}
 
@@ -2937,21 +2806,6 @@ impl<'a> Lowerer<'a> {
 			// Checking reported a failure on this type.
 			Err(_) => Err(()),
 		}
-	}
-
-	fn unsupported(
-		&mut self,
-		file_id: FileId,
-		span: TextSpan,
-		what: &str,
-	) -> Result<(), ()> {
-		self.sema.diagnostics.push(
-			Diagnostic::bug()
-				.with_code(DiagnosticCode::Unsupported.code())
-				.with_message(format!("lowering {what} is not supported yet"))
-				.with_label(Label::primary(file_id, span)),
-		);
-		Err(())
 	}
 }
 
@@ -3089,11 +2943,7 @@ mod tests {
 
 	/// Every direct call in `mir`, across its functions.
 	fn call_count(mir: &mir::MIR) -> usize {
-		mir.functions
-			.iter()
-			.filter_map(|f| f.code())
-			.map(|code| code.callees().count())
-			.sum()
+		mir.codes.iter().map(|code| code.callees().count()).sum()
 	}
 
 	/// Check, lower, inline, encode, and instantiate `source`, returning the
@@ -4503,26 +4353,14 @@ mod tests {
 	}
 
 	#[test]
-	fn unavailable_function_implementations_are_explicit_diagnostics() {
+	#[should_panic(expected = "without an implementation")]
+	fn unavailable_function_implementations_are_unreachable() {
 		let source = r#"func trap() -> !; func run() -> ! { trap() } export { run as "run" }"#;
-		let message = "without an implementation";
 		let mut strings = crate::symbols::Keyword::create_interner();
 		let graph =
 			crate::tir::signatures::tests::source_graph(source, &mut strings);
 		let mut sema = crate::tir::check(&graph, &mut strings);
-		let mir = crate::tir::lower(&mut sema, &strings).ok();
-		let diagnostics = sema.diagnostics();
-		assert!(
-			mir.is_none(),
-			"unsupported implementation must not emit MIR"
-		);
-		assert!(
-			diagnostics.iter().any(|d| d.message.contains(message)
-				&& d.code.as_deref()
-					== Some(DiagnosticCode::Unsupported.code())
-				&& !d.labels.is_empty()),
-			"expected {message:?}, got {diagnostics:#?}"
-		);
+		let _ = crate::tir::lower(&mut sema, &strings);
 	}
 
 	/// Three imports under one Wasm name: two with the same Wasm type, one
@@ -4666,7 +4504,7 @@ mod tests {
 			let mir::Item::Function(id) = import.item else {
 				panic!("only functions are imported")
 			};
-			assert!(mir.function(id).code().is_none());
+			assert!(!mir.function(id).is_defined());
 		}
 		let distinct: std::collections::HashSet<_> = mir
 			.imports
@@ -11301,7 +11139,7 @@ mod tests {
 			&strings,
 		)
 		.expect("static data lowers");
-		assert_eq!(mir.static_entries.len(), 1);
+		assert_eq!(mir.static_data.len(), 1);
 		each_policy(source, |store, instance, _| {
 			let both = instance
 				.get_typed_func::<(), (u32, u32, u32, u32)>(&mut *store, "both")

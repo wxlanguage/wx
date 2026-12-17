@@ -21,7 +21,7 @@ impl Reachability {
 			functions: vec![false; mir.functions.len()],
 			globals: vec![false; mir.globals.len()],
 			memories: vec![false; mir.memories.len()],
-			data: vec![false; mir.static_entries.len()],
+			data: vec![false; mir.static_data.len()],
 		}
 	}
 
@@ -97,7 +97,7 @@ fn discover(
 	mir.roots(|reference| reached.enqueue(reference, &mut pending));
 	while let Some(reference) = pending.pop() {
 		if let Reference::Item(Item::Function(id)) = reference
-			&& mir.function(id).code().is_some()
+			&& mir.function(id).is_defined()
 		{
 			optimize(mir, id);
 		}

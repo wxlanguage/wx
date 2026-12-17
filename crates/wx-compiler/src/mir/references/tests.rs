@@ -1,8 +1,8 @@
 use super::*;
 use crate::mir::{
-	Body, Code, Export, ExprId, ExprKind, ExprList, Function, FunctionFlags,
-	Global, ImportIdx, LoadAccess, MemoryInfo, MemoryKind, Mutability, Origin,
-	Relocation, Signatures, StoreAccess, ValueType,
+	Body, Code, CodeId, Export, ExprId, ExprKind, ExprList, Function,
+	FunctionFlags, Global, ImportIdx, LoadAccess, MemoryInfo, MemoryKind,
+	Mutability, Origin, Relocation, Signatures, StoreAccess, ValueType,
 };
 use string_interner::Symbol;
 
@@ -194,18 +194,19 @@ fn fixture() -> MIR {
 		functions: vec![
 			Function {
 				signature,
-				origin: Origin::Defined(Code {
-					locals: vec![],
-					label_count: 0,
-					body,
-					root,
-				}),
+				origin: Origin::Defined(CodeId::new(0)),
 			},
 			Function {
 				signature,
 				origin: Origin::Imported(ImportIdx::new(0)),
 			},
 		],
+		codes: vec![Code {
+			locals: Default::default(),
+			label_count: 0,
+			body,
+			root,
+		}],
 		function_flags: vec![FunctionFlags::empty(); 2],
 		signatures,
 		globals: vec![
@@ -272,12 +273,13 @@ fn fixture() -> MIR {
 			max_pages: None,
 			origin: Origin::Defined(()),
 		}],
-		static_entries: vec![
-			StaticEntry {
-				bytes: vec![0; 8].into(),
-				align: 4,
-				memory: MemoryId::new(0),
-				relocations: vec![
+		static_data: {
+			let mut static_data = StaticData::default();
+			static_data.push(
+				MemoryId::new(0),
+				4,
+				[0; 8],
+				[
 					Relocation {
 						offset: 0,
 						target: AddressTarget::Entry(StaticEntryId::new(1)),
@@ -286,20 +288,19 @@ fn fixture() -> MIR {
 						offset: 4,
 						target: AddressTarget::DataEnd(MemoryId::new(0)),
 					},
-				]
-				.into(),
-			},
-			StaticEntry {
-				bytes: vec![0; 4].into(),
-				align: 4,
-				memory: MemoryId::new(0),
-				relocations: vec![Relocation {
+				],
+			);
+			static_data.push(
+				MemoryId::new(0),
+				4,
+				[0; 4],
+				[Relocation {
 					offset: 0,
 					target: AddressTarget::Entry(StaticEntryId::new(0)),
-				}]
-				.into(),
-			},
-		],
+				}],
+			);
+			static_data
+		},
 		start_function: Some(FunctionId::new(0)),
 	}
 }
@@ -329,18 +330,20 @@ fn roots_and_dependencies_follow_reference_based_storage_policy() {
 #[test]
 fn metadata_remapping_changes_ids_without_changing_payloads() {
 	let mut mir = fixture();
-	let entry = &mut mir.static_entries[0];
-	entry.items_mut(rewrite);
+	let id = StaticEntryId::new(0);
+	mir.static_data.items_mut(id, rewrite);
+	let entry = mir.static_data.entry(id);
 	assert_eq!(entry.memory, MemoryId::new(10));
+	let relocations = mir.static_data.relocations(id);
 	assert!(
-		matches!(entry.relocations[0].target, AddressTarget::Entry(id) if id == StaticEntryId::new(11))
+		matches!(relocations[0].target, AddressTarget::Entry(id) if id == StaticEntryId::new(11))
 	);
 	assert!(
-		matches!(entry.relocations[1].target, AddressTarget::DataEnd(id) if id == MemoryId::new(10))
+		matches!(relocations[1].target, AddressTarget::DataEnd(id) if id == MemoryId::new(10))
 	);
-	assert_eq!(&*entry.bytes, &[0; 8]);
+	assert_eq!(mir.static_data.bytes(id), &[0; 8]);
 	assert_eq!(entry.align, 4);
-	assert_eq!(entry.relocations[1].offset, 4);
+	assert_eq!(relocations[1].offset, 4);
 	let init = mir.globals[0].origin.defined().copied().unwrap();
 	let mut init = init;
 	init.items_mut(rewrite);

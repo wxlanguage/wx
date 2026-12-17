@@ -20,6 +20,7 @@ use crate::{
 		body::BodyOwner,
 		imports::{ImportResolver, report_unresolved_imports},
 		literals::unescape_string_literal,
+		ownership::BindingMode,
 		resolutions::{NameResolutions, Reference, Route, Site},
 	},
 	vfs::{FileId, Files, Package, PackageId},
@@ -726,6 +727,9 @@ pub struct ParamArena {
 	/// Where each parameter's name is written; an empty span at the
 	/// parameter's start for a missing one, which is never read.
 	name_spans: Vec<TextSpan>,
+	/// Each parameter's binding mode (`Owned`, `&`, or `&mut`), index-aligned
+	/// with [`Self::names`].
+	modes: Vec<BindingMode>,
 }
 
 impl ParamArena {
@@ -743,6 +747,24 @@ impl ParamArena {
 	/// one.
 	pub fn name_span(&self, params: ParamRange, param: usize) -> TextSpan {
 		self.name_spans[params.range()][param]
+	}
+
+	/// Each parameter's binding mode, in declaration order.
+	pub fn modes(&self, params: ParamRange) -> &[BindingMode] {
+		&self.modes[params.range()]
+	}
+
+	/// The binding mode of parameter `param`, or `Owned` if out of range.
+	pub fn mode(&self, params: ParamRange, param: usize) -> BindingMode {
+		self.modes(params)
+			.get(param)
+			.copied()
+			.unwrap_or(BindingMode::Owned)
+	}
+
+	/// Whether any parameter in `params` is borrowed (`&` or `&mut`).
+	pub fn has_borrows(&self, params: ParamRange) -> bool {
+		self.modes(params).iter().any(|mode| !mode.is_owned())
 	}
 }
 
@@ -3378,6 +3400,23 @@ impl Declarations {
 		self.functions[usize::from(function)]
 			.attributes
 			.contains(Attributes::INTRINSIC)
+	}
+
+	/// The binding mode of `function`'s parameter at `index`, or `Owned` if out
+	/// of range.
+	pub fn param_mode(
+		&self,
+		function: FunctionIdx,
+		index: usize,
+	) -> BindingMode {
+		let params = self.functions[usize::from(function)].params;
+		self.params.mode(params, index)
+	}
+
+	/// Whether any parameter of `function` is borrowed (`&` or `&mut`).
+	pub fn has_borrow_params(&self, function: FunctionIdx) -> bool {
+		let params = self.functions[usize::from(function)].params;
+		self.params.has_borrows(params)
 	}
 
 	/// Returns the registry alongside `ast_nodes` — every top-level item in
@@ -6343,6 +6382,9 @@ impl<'ast, 'ctx> DeclarationsBuilder<'ast, 'ctx> {
 					name.span
 				}),
 			);
+			self.params
+				.modes
+				.push(BindingMode::from_ast(param.binding.borrow()));
 		}
 		ParamRange {
 			start,

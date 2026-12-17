@@ -4,40 +4,7 @@
 //! default backend pipeline.
 
 use crate::mir;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
-pub enum ScalarType {
-	I32,
-	I64,
-	F32,
-	F64,
-	V128,
-}
-
-impl ScalarType {
-	pub fn is_float(self) -> bool {
-		matches!(self, Self::F32 | Self::F64)
-	}
-
-	pub fn is_integer(self) -> bool {
-		matches!(self, Self::I32 | Self::I64)
-	}
-}
-
-impl TryFrom<mir::ValueType> for ScalarType {
-	type Error = ();
-	fn try_from(ty: mir::ValueType) -> Result<Self, ()> {
-		Ok(match ty {
-			mir::ValueType::I32 => ScalarType::I32,
-			mir::ValueType::I64 => ScalarType::I64,
-			mir::ValueType::F32 => ScalarType::F32,
-			mir::ValueType::F64 => ScalarType::F64,
-			mir::ValueType::V128 => ScalarType::V128,
-			_ => return Err(()),
-		})
-	}
-}
+pub use crate::mir::ScalarType;
 
 /// The `memarg` immediate carried by every WebAssembly memory instruction.
 #[cfg_attr(test, derive(Debug, PartialEq))]

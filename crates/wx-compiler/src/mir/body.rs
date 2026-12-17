@@ -11,8 +11,10 @@
 //! order visits exactly the tree; nothing promises children come before their
 //! parent, since rewriting a node in place (inlining) breaks that.
 
+use smallvec::SmallVec;
+
 use super::{
-	FunctionId, GlobalId, Local, LocalIndex, MemoryId, SignatureIndex,
+	FunctionId, GlobalId, LocalIndex, MemoryId, ScalarType, SignatureIndex,
 	Signatures, StaticEntryId, ValueType,
 };
 use crate::index::index_newtype;
@@ -1097,36 +1099,33 @@ pub enum VerifyError {
 	/// them: its entry's, its body's, a `Continue`'s; or an entry that never
 	/// arrives.
 	LoopType { expr: ExprId },
-	/// A local that is not one scalar: every local holds one Wasm value.
-	NonScalarLocal { local: LocalIndex },
 	/// An operation whose operand or result type its opcode or access does
 	/// not take (`DivS` of an `F32`, an `I8U` load of an `I64`).
 	OpcodeType { expr: ExprId },
 }
 
-/// Check `body`'s invariants from `root`: every local one scalar, every id in
-/// range, every node in the tree exactly once, every label owned by one
-/// `Block` or `Loop`, every `Break` and `Continue` inside the node owning its
-/// label (a `Continue`'s a `Loop`, after its entry), every value a loop takes
-/// or gives and every local it sets of its parameters' type, and every
-/// operation's types ones its opcode takes.
+/// Check `body`'s invariants from `root`: every id in range, every node in the
+/// tree exactly once, every label owned by one `Block` or `Loop`, every `Break`
+/// and `Continue` inside the node owning its label (a `Continue`'s a `Loop`,
+/// after its entry), every value a loop takes or gives and every local it sets
+/// of its parameters' type, and every operation's types ones its opcode takes.
 pub fn verify(
 	body: &Body,
 	root: ExprId,
-	locals: &[Local],
+	locals: &[ScalarType],
 	label_count: u32,
 	signatures: &Signatures,
 ) -> Result<(), VerifyError> {
-	if let Some(local) = locals.iter().position(|local| !local.ty.is_scalar()) {
-		return Err(VerifyError::NonScalarLocal {
-			local: LocalIndex::new(local as u32),
-		});
-	}
 	#[derive(Clone, Copy, PartialEq)]
 	enum Owner {
 		None,
 		Block,
-		Loop,
+		Loop(SignatureIndex),
+	}
+	#[derive(Clone, Copy)]
+	struct LabelState {
+		owner: Owner,
+		open: bool,
 	}
 	enum Step {
 		Enter(ExprId),
@@ -1134,10 +1133,13 @@ pub fn verify(
 		Leave(LabelId),
 	}
 	let mut seen = vec![false; body.len()];
-	let mut owners = vec![Owner::None; label_count as usize];
-	let mut open = vec![false; label_count as usize];
-	// Each loop's signature, by its label.
-	let mut loops = vec![None; label_count as usize];
+	let mut labels: SmallVec<[LabelState; 8]> = SmallVec::from_elem(
+		LabelState {
+			owner: Owner::None,
+			open: false,
+		},
+		label_count as usize,
+	);
 	// Whether a value of `ty` is the parameters of a loop of `signature`,
 	// which a diverging one never gives.
 	let fits = |ty: ValueType, signature: SignatureIndex| {
@@ -1145,15 +1147,16 @@ pub fn verify(
 			|| signatures.scalars(&ty) == signatures.params(signature)
 	};
 	let mut stack = vec![Step::Enter(root)];
+	let mut children = SmallVec::<[ExprId; 4]>::new();
 	while let Some(step) = stack.pop() {
 		let expr = match step {
 			Step::Enter(expr) => expr,
 			Step::Open(label) => {
-				open[usize::from(label)] = true;
+				labels[usize::from(label)].open = true;
 				continue;
 			}
 			Step::Leave(label) => {
-				open[usize::from(label)] = false;
+				labels[usize::from(label)].open = false;
 				continue;
 			}
 		};
@@ -1166,7 +1169,7 @@ pub fn verify(
 		*visited = true;
 		let mut kind = body.kind(expr);
 		let mut in_range = true;
-		let mut children = Vec::new();
+		children.clear();
 		// A loop's parameter locals are a run, checked with its signature.
 		let is_loop = matches!(kind, ExprKind::Loop { .. });
 		kind.body_ids_mut(|id| match id {
@@ -1213,18 +1216,14 @@ pub fn verify(
 		if !operation_types_fit(body, expr) {
 			return Err(VerifyError::OpcodeType { expr });
 		}
-		let is_open_loop = |label: LabelId| {
-			let index = usize::from(label);
-			open[index] && owners[index] == Owner::Loop
-		};
 		match kind {
 			ExprKind::Block { label, .. } => {
-				let index = usize::from(label);
-				if owners[index] != Owner::None {
+				let state = &mut labels[usize::from(label)];
+				if state.owner != Owner::None {
 					return Err(VerifyError::LabelOwnedTwice { label });
 				}
-				owners[index] = Owner::Block;
-				open[index] = true;
+				state.owner = Owner::Block;
+				state.open = true;
 				stack.push(Step::Leave(label));
 			}
 			// Its entry is outside its label; its body inside.
@@ -1235,11 +1234,10 @@ pub fn verify(
 				entry,
 				body: loop_body,
 			} => {
-				let index = usize::from(label);
-				if owners[index] != Owner::None {
+				let state = &mut labels[usize::from(label)];
+				if state.owner != Owner::None {
 					return Err(VerifyError::LabelOwnedTwice { label });
 				}
-				owners[index] = Owner::Loop;
 				let types = signatures.params(signature);
 				let entry_ty = body.ty(entry);
 				if !signatures.results(signature).is_empty()
@@ -1251,12 +1249,12 @@ pub fn verify(
 						.and_then(|rest| rest.get(..types.len()))
 						.is_some_and(|run| {
 							run.iter()
-								.map(|local| local.ty)
+								.map(|local| local.as_value_type())
 								.eq(types.iter().copied())
 						}) {
 					return Err(VerifyError::LoopType { expr });
 				}
-				loops[index] = Some(signature);
+				state.owner = Owner::Loop(signature);
 				stack.extend([
 					Step::Leave(label),
 					Step::Enter(loop_body),
@@ -1265,15 +1263,21 @@ pub fn verify(
 				]);
 				continue;
 			}
-			ExprKind::Break { label, .. } if !open[usize::from(label)] => {
+			ExprKind::Break { label, .. }
+				if !labels[usize::from(label)].open =>
+			{
 				return Err(VerifyError::BadTarget { expr });
 			}
 			ExprKind::Continue { label, value } => {
-				if !is_open_loop(label) {
+				let state = labels[usize::from(label)];
+				let Owner::Loop(signature) = state.owner else {
+					return Err(VerifyError::BadTarget { expr });
+				};
+				if !state.open {
 					return Err(VerifyError::BadTarget { expr });
 				}
 				let ty = value.map_or(ValueType::Unit, |value| body.ty(value));
-				if !fits(ty, loops[usize::from(label)].unwrap()) {
+				if !fits(ty, signature) {
 					return Err(VerifyError::LoopType { expr });
 				}
 			}
@@ -1281,7 +1285,7 @@ pub fn verify(
 		}
 		// Pushed reversed, so children are entered in evaluation order and a
 		// `Break` inside a child is checked while its owner is still open.
-		stack.extend(children.into_iter().rev().map(Step::Enter));
+		stack.extend(children.iter().rev().copied().map(Step::Enter));
 	}
 	match seen.iter().position(|&visited| !visited) {
 		Some(orphan) => Err(VerifyError::Orphan {
@@ -1338,15 +1342,9 @@ fn operation_types_fit(body: &Body, expr: ExprId) -> bool {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::mir::Mutability;
 
-	fn locals(count: usize) -> Vec<Local> {
-		(0..count)
-			.map(|_| Local {
-				ty: ValueType::I32,
-				mutability: Mutability::Mutable,
-			})
-			.collect()
+	fn locals(count: usize) -> Vec<ScalarType> {
+		vec![ScalarType::I32; count]
 	}
 
 	fn int(body: &mut Body, value: i64) -> ExprId {
@@ -1476,13 +1474,7 @@ mod tests {
 		let signature = signatures.intern(&[ValueType::I64], &[]);
 		let label = LabelId::new(0);
 		for (locals, fits) in [
-			(
-				vec![Local {
-					ty: ValueType::I64,
-					mutability: Mutability::Mutable,
-				}],
-				true,
-			),
+			(vec![ScalarType::I64], true),
 			(locals(1), false),
 			(Vec::new(), false),
 		] {

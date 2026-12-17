@@ -115,10 +115,12 @@ impl Dispatch {
 /// declared for it, written with the target's parameters; its value; and the
 /// type it was built with, if any, which it is held to at the end unless an
 /// unknown part of it needs instantiating again.
+pub(super) type GivenArguments = SmallVec<[GivenArgument; 3]>;
+
 #[derive(Clone, Copy)]
 pub(super) struct GivenArgument {
 	pub(super) param: Option<ParamIdx>,
-	pub(super) declared: FrameType,
+	pub(super) declared: TypeIndex,
 	pub(super) value: ExprIdx,
 	pub(super) expected: Option<TypeIndex>,
 }
@@ -497,7 +499,7 @@ impl BodyBuilder<'_, '_> {
 				*arg = self.infer.resolve(&mut self.sema.types, *arg);
 			}
 		}
-		let mut given = Vec::new();
+		let mut given = GivenArguments::new();
 		if let Some(receiver) = receiver {
 			let declared =
 				target.param_type(&self.sema.types, ParamIdx::new(0));
@@ -506,7 +508,7 @@ impl BodyBuilder<'_, '_> {
 			// held to that type at the end.
 			given.push(GivenArgument {
 				param: Some(ParamIdx::new(0)),
-				declared,
+				declared: declared.as_written(),
 				value: receiver,
 				expected: None,
 			});
@@ -532,7 +534,7 @@ impl BodyBuilder<'_, '_> {
 		for arg in &mut type_args {
 			*arg = self.infer.resolve(&mut self.sema.types, *arg);
 		}
-		self.expect_arguments(&type_args, &mut given);
+		self.expect_arguments(target.generic_frame(), &type_args, &mut given);
 		// Held to its parameter with the rest, which may have shared it.
 		let receiver = receiver.map(|_| given[0].value);
 		// One stored list for the bound checks and the node.
@@ -556,9 +558,8 @@ impl BodyBuilder<'_, '_> {
 		let ty = self.instantiate(return_type, &type_args);
 		let ty = self.sema.types.collapse_error(ty);
 		let receiver = receiver.map(|recv| {
-			if let Some(mode) = self.sema.functions[usize::from(function)]
-				.param_mode(0)
-				.borrow_mode()
+			if let Some(mode) =
+				self.sema.decls.param_mode(function, 0).borrow_mode()
 				&& !matches!(self.body.kind(recv), ExprKind::Borrow { .. })
 			{
 				let recv_span = self.body.span(recv);
@@ -672,8 +673,7 @@ impl BodyBuilder<'_, '_> {
 		let Some(param) = argument.param else {
 			return value;
 		};
-		let mode = self.sema.functions[usize::from(function)]
-			.param_mode(usize::from(param));
+		let mode = self.sema.decls.param_mode(function, usize::from(param));
 		self.implicit_borrow(mode, value)
 	}
 
@@ -747,7 +747,7 @@ impl BodyBuilder<'_, '_> {
 		target: &CallTarget,
 		type_args: &mut [TypeIndex],
 		arguments: Arguments<'_>,
-		given: &mut Vec<GivenArgument>,
+		given: &mut GivenArguments,
 		span: TextSpan,
 	) -> bool {
 		match arguments.kind {
@@ -772,6 +772,7 @@ impl BodyBuilder<'_, '_> {
 	/// are instantiated again.
 	pub(super) fn expect_arguments(
 		&mut self,
+		frame: GenericFrameIdx,
 		type_args: &[TypeIndex],
 		given: &mut [GivenArgument],
 	) {
@@ -780,7 +781,10 @@ impl BodyBuilder<'_, '_> {
 				Some(expected) if !self.sema.types.has_infer_var(expected) => {
 					expected
 				}
-				_ => self.instantiate(argument.declared, type_args),
+				_ => self.instantiate(
+					FrameType::new(frame, argument.declared),
+					type_args,
+				),
 			};
 			argument.value = self.expect(argument.value, ty);
 		}
@@ -830,7 +834,7 @@ impl BodyBuilder<'_, '_> {
 		target: &CallTarget,
 		type_args: &mut [TypeIndex],
 		arguments: &[ast::ExprId],
-		given: &mut Vec<GivenArgument>,
+		given: &mut GivenArguments,
 		span: TextSpan,
 		arguments_span: TextSpan,
 	) -> bool {
@@ -869,7 +873,7 @@ impl BodyBuilder<'_, '_> {
 			self.learn_argument(type_args, declared, value);
 			given.push(GivenArgument {
 				param: Some(param),
-				declared,
+				declared: declared.as_written(),
 				value,
 				expected: Some(hint),
 			});
@@ -886,7 +890,7 @@ impl BodyBuilder<'_, '_> {
 		target: &CallTarget,
 		type_args: &mut [TypeIndex],
 		argument: ast::ExprId,
-		given: &mut Vec<GivenArgument>,
+		given: &mut GivenArguments,
 		span: TextSpan,
 	) -> bool {
 		let skipped = given.len();
@@ -906,7 +910,7 @@ impl BodyBuilder<'_, '_> {
 		self.learn_argument(type_args, declared, value);
 		given.push(GivenArgument {
 			param: None,
-			declared,
+			declared: declared.as_written(),
 			value,
 			expected: Some(hint),
 		});
@@ -921,7 +925,7 @@ impl BodyBuilder<'_, '_> {
 		target: &CallTarget,
 		type_args: &mut [TypeIndex],
 		arguments: &[ast::ExprId],
-		given: &mut Vec<GivenArgument>,
+		given: &mut GivenArguments,
 		span: TextSpan,
 		arguments_span: TextSpan,
 	) -> bool {
@@ -955,7 +959,7 @@ impl BodyBuilder<'_, '_> {
 		self.learn_argument(type_args, declared, value);
 		given.push(GivenArgument {
 			param: Some(param),
-			declared,
+			declared: declared.as_written(),
 			value,
 			expected: Some(hint),
 		});
@@ -969,14 +973,15 @@ impl BodyBuilder<'_, '_> {
 		target: &CallTarget,
 		type_args: &mut [TypeIndex],
 		arguments: ast::NamedList,
-		given: &mut Vec<GivenArgument>,
+		given: &mut GivenArguments,
 		span: TextSpan,
 	) -> bool {
 		let ast = self.ast();
 		let labels = ast.list(arguments.labels);
 		let values = ast.list(arguments.values);
 		let skipped = given.len();
-		let names = target.param_names(&self.sema.decls)[skipped..].to_vec();
+		let names: SmallVec<[Option<SymbolU32>; 4]> =
+			target.param_names(&self.sema.decls)[skipped..].into();
 		let owner = NamedOwner::Call(target.kind);
 		let matches = self.match_names(&names, arguments, owner, span);
 		for NamedMatch { argument, param } in &matches {
@@ -995,7 +1000,7 @@ impl BodyBuilder<'_, '_> {
 			self.learn_argument(type_args, declared, value);
 			given.push(GivenArgument {
 				param: Some(param),
-				declared,
+				declared: declared.as_written(),
 				value,
 				expected: Some(hint),
 			});
@@ -1015,11 +1020,12 @@ impl BodyBuilder<'_, '_> {
 		arguments: ast::NamedList,
 		owner: NamedOwner,
 		span: TextSpan,
-	) -> Vec<NamedMatch> {
+	) -> SmallVec<[NamedMatch; 4]> {
 		let ast = self.ast();
 		let labels = ast.list(arguments.labels);
 		let values = ast.list(arguments.values);
-		let mut matches: Vec<NamedMatch> = Vec::with_capacity(labels.len());
+		let mut matches: SmallVec<[NamedMatch; 4]> =
+			SmallVec::with_capacity(labels.len());
 		for (at, &name) in labels.iter().enumerate() {
 			let param =
 				names.iter().position(|&named| named == Some(name.inner));
@@ -1329,7 +1335,7 @@ impl BodyBuilder<'_, '_> {
 		let target = CallTarget::function_value(self.sema, function);
 		let mut type_args: SmallVec<[TypeIndex; 4]> =
 			self.sema.types.list(type_args).into();
-		let mut given = Vec::new();
+		let mut given = GivenArguments::new();
 		let reported = self.build_arguments(
 			&target,
 			&mut type_args,
@@ -1337,7 +1343,7 @@ impl BodyBuilder<'_, '_> {
 			&mut given,
 			span,
 		);
-		self.expect_arguments(&type_args, &mut given);
+		self.expect_arguments(target.generic_frame(), &type_args, &mut given);
 		let call_result = self.sema.decls.functions[usize::from(function)]
 			.function_impls
 			.result_assoc_type_index;

@@ -87,7 +87,7 @@ impl Lowerer<'_> {
 		field: FieldIdx,
 		span: TextSpan,
 	) -> Result<ScalarRange, ()> {
-		let ty = self.normalize_type(ty, state.file_id, span)?;
+		let ty = self.normalize_type(ty);
 		self.lower_type(ty, state.file_id, span)?;
 		let fields = self.shapes.shapes[&ty].fields;
 		let field = u32::from(field);
@@ -118,7 +118,7 @@ impl Lowerer<'_> {
 				vec![Field::Lowered(address), Field::Type(metadata)]
 			}
 			_ => self
-				.aggregate_field_types(ty, file_id, span)?
+				.aggregate_field_types(ty)
 				.into_iter()
 				.map(Field::Type)
 				.collect(),
@@ -132,13 +132,10 @@ impl Lowerer<'_> {
 				Field::Type(field) => self.lower_type(field, file_id, span)?,
 				Field::Lowered(field) => field,
 			};
-			if field == mir::ValueType::Never {
-				self.unsupported(
-					file_id,
-					span,
-					"an uninhabited aggregate value",
-				)?;
-			}
+			assert!(
+				field != mir::ValueType::Never,
+				"uninhabited aggregate value"
+			);
 			count += self.signatures.scalars(&field).len();
 			// Every field passed this check when it was lowered, so this
 			// stops a doubling chain after one step past the limit.

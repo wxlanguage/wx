@@ -236,9 +236,7 @@ impl StaticLayout {
 /// The memory an address into `target` belongs to.
 fn target_memory(mir: &mir::MIR, target: mir::AddressTarget) -> mir::MemoryId {
 	match target {
-		mir::AddressTarget::Entry(entry) => {
-			mir.static_entries[usize::from(entry)].memory
-		}
+		mir::AddressTarget::Entry(entry) => mir.static_data.entry(entry).memory,
 		mir::AddressTarget::DataEnd(memory) => memory,
 	}
 }
@@ -251,7 +249,7 @@ fn lay_out_static_data(
 ) -> StaticLayout {
 	order.sort_by_key(|&entry| {
 		(
-			std::cmp::Reverse(mir.static_entries[usize::from(entry)].align),
+			std::cmp::Reverse(mir.static_data.entry(entry).align),
 			usize::from(entry),
 		)
 	});
@@ -261,19 +259,19 @@ fn lay_out_static_data(
 		addresses: HashMap::new(),
 	};
 	for &entry in &order {
-		let data = &mir.static_entries[usize::from(entry)];
+		let data = mir.static_data.entry(entry);
 		let bytes = layout.segments.entry(data.memory).or_default();
 		bytes.resize(bytes.len().next_multiple_of(data.align as usize), 0);
 		layout
 			.addresses
 			.insert(entry, u32::try_from(bytes.len()).unwrap());
-		bytes.extend_from_slice(&data.bytes);
+		bytes.extend_from_slice(mir.static_data.bytes(entry));
 	}
 	let mut patches = Vec::new();
 	for &entry in &order {
-		let data = &mir.static_entries[usize::from(entry)];
+		let data = mir.static_data.entry(entry);
 		let base = layout.addresses[&entry] as usize;
-		for relocation in &data.relocations {
+		for relocation in mir.static_data.relocations(entry) {
 			let memory = target_memory(mir, relocation.target);
 			let width = mir.memory(memory).kind.pointer_size() as usize;
 			patches.push((
@@ -368,7 +366,7 @@ impl Builder {
 		schedule: fn(&mir::MIR, mir::FunctionId) -> wasm::Function,
 	) -> Result<WasmModule, ()> {
 		let retains = |item| reached.is_reachable(Reference::Item(item));
-		let data = (0..mir.static_entries.len())
+		let data = (0..mir.static_data.len())
 			.map(|index| mir::StaticEntryId::new(index as u32))
 			.filter(|&id| reached.is_reachable(Reference::Data(id)))
 			.collect();
@@ -455,7 +453,7 @@ impl Builder {
 		}
 		let import_function_count = next_func_idx;
 		for (id, function) in mir.functions_with_ids() {
-			if retains(mir::Item::Function(id)) && function.code().is_some() {
+			if retains(mir::Item::Function(id)) && function.is_defined() {
 				builder.func_wasm_index.insert(id, next_func_idx);
 				next_func_idx += 1;
 			}
@@ -514,7 +512,7 @@ impl Builder {
 		let mut functions =
 			Vec::<FunctionBody>::with_capacity(defined_function_count);
 		for (id, func) in mir.functions_with_ids() {
-			if !retains(mir::Item::Function(id)) || func.code().is_none() {
+			if !retains(mir::Item::Function(id)) || !func.is_defined() {
 				continue;
 			}
 			let signature_index =

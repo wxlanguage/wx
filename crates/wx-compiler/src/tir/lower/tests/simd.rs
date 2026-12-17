@@ -409,7 +409,7 @@ fn as_vectors_splits_without_a_bounds_check() {
 			_ => None,
 		})
 		.unwrap();
-	let code = mir.functions[usize::from(export)].code().unwrap();
+	let code = mir.code(export);
 	assert!(
 		!code
 			.body

@@ -47,7 +47,7 @@ pub fn run_and_optimize(mir: &mut MIR, policy: Policy) {
 	let mut write_sets = super::WriteSetCache::new(mir.functions.len());
 
 	for &caller in &order.order {
-		if mir.functions[usize::from(caller)].code().is_none() {
+		if !mir.function(caller).is_defined() {
 			continue;
 		}
 		let graph = super::build_with_inlining(
@@ -76,8 +76,8 @@ impl CallGraph {
 		let mut callees = Vec::new();
 		for function in &mir.functions {
 			starts.push(callees.len() as u32);
-			if let Some(code) = function.code() {
-				callees.extend(code.callees());
+			if let Some(code_id) = function.code_id() {
+				callees.extend(mir.codes[usize::from(code_id)].callees());
 			}
 		}
 		starts.push(callees.len() as u32);
@@ -125,7 +125,9 @@ impl Columns {
 	fn build(mir: &MIR, graph: &CallGraph) -> Self {
 		let cost = (mir.functions.iter())
 			.map(|function| {
-				function.code().map_or(CALL_COST, |code| code.body.cost())
+				function.code_id().map_or(CALL_COST, |code| {
+					mir.codes[usize::from(code)].body.cost()
+				})
 			})
 			.collect();
 		let mut call_sites = vec![0; graph.len()];
@@ -148,7 +150,7 @@ impl Columns {
 		callee: FunctionId,
 	) -> InlineDecision {
 		let index = usize::from(callee);
-		if mir.function(callee).code().is_none() {
+		if !mir.function(callee).is_defined() {
 			return InlineDecision::Never;
 		}
 		let component = order.component[index];
@@ -368,10 +370,7 @@ mod tests {
 	}
 
 	fn call_count(mir: &MIR) -> usize {
-		(mir.functions.iter())
-			.filter_map(|function| function.code())
-			.map(|code| code.callees().count())
-			.sum()
+		mir.codes.iter().map(|code| code.callees().count()).sum()
 	}
 
 	/// The export `name` of `mir`, encoded and run on `arg`.
@@ -400,13 +399,11 @@ mod tests {
 	/// are beside it: a `FunctionId` is still its index.
 	fn assert_dense(mir: &MIR) {
 		assert_eq!(mir.function_flags.len(), mir.functions.len());
-		for function in &mir.functions {
-			if let Some(code) = function.code() {
-				assert!(
-					code.callees()
-						.all(|id| usize::from(id) < mir.functions.len())
-				);
-			}
+		for code in &mir.codes {
+			assert!(
+				code.callees()
+					.all(|id| usize::from(id) < mir.functions.len())
+			);
 		}
 		for export in &mir.exports {
 			if let Item::Function(id) = export.item {
@@ -606,8 +603,9 @@ mod tests {
 		"#;
 		let render = |mir: &MIR| {
 			(mir.functions.iter())
-				.map(|function| match function.code() {
-					Some(code) => {
+				.map(|function| match function.code_id() {
+					Some(code_id) => {
+						let code = &mir.codes[usize::from(code_id)];
 						format!("{:?} {:?}", code.root, code.body.kinds())
 					}
 					None => "import".to_string(),

@@ -2,6 +2,7 @@
 //! values, each function's expressions stored as an arena (`body.rs`,
 //! `notes/mir-arena.md`).
 
+use smallvec::SmallVec;
 use string_interner::symbol::SymbolU32;
 
 use crate::index::index_newtype;
@@ -39,13 +40,17 @@ index_newtype!(
 	MemoryId
 );
 index_newtype!(
-	/// Index into [`MIR::static_entries`].
+	/// Index into [`MIR::static_data`].
 	StaticEntryId
 );
 index_newtype!(
 	/// Flat, function-wide index into `Function::locals`, distinct from
 	/// `tir::LocalIndex` (which is per-scope).
 	LocalIndex
+);
+index_newtype!(
+	/// Index into [`MIR::codes`].
+	CodeId
 );
 index_newtype!(
 	/// Index into [`MIR::imports`].
@@ -61,6 +66,61 @@ impl SignatureIndex {
 	/// `[] -> []`, every table's first entry: the type of a loop without
 	/// parameters.
 	pub const EMPTY: Self = Self::new(0);
+}
+
+/// One Wasm scalar value type — what a MIR local holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
+pub enum ScalarType {
+	I32,
+	I64,
+	F32,
+	F64,
+	V128,
+}
+
+impl ScalarType {
+	pub fn is_float(self) -> bool {
+		matches!(self, Self::F32 | Self::F64)
+	}
+
+	pub fn is_integer(self) -> bool {
+		matches!(self, Self::I32 | Self::I64)
+	}
+
+	#[inline]
+	pub const fn as_value_type(self) -> ValueType {
+		match self {
+			Self::I32 => ValueType::I32,
+			Self::I64 => ValueType::I64,
+			Self::F32 => ValueType::F32,
+			Self::F64 => ValueType::F64,
+			Self::V128 => ValueType::V128,
+		}
+	}
+}
+
+impl From<ScalarType> for ValueType {
+	#[inline]
+	fn from(scalar: ScalarType) -> Self {
+		scalar.as_value_type()
+	}
+}
+
+impl TryFrom<ValueType> for ScalarType {
+	type Error = ();
+
+	#[inline]
+	fn try_from(ty: ValueType) -> Result<Self, ()> {
+		Ok(match ty {
+			ValueType::I32 => Self::I32,
+			ValueType::I64 => Self::I64,
+			ValueType::F32 => Self::F32,
+			ValueType::F64 => Self::F64,
+			ValueType::V128 => Self::V128,
+			_ => return Err(()),
+		})
+	}
 }
 
 // `Debug` is gated on `debug_assertions` as well as `test`, so that panics in
@@ -154,17 +214,91 @@ pub struct MemoryInfo {
 }
 
 /// Read-only bytes placed in a memory's data segment: a literal's, or data
-/// a constant or a global points into. Codegen lays out the entries
-/// something reaches and gives each its address.
-#[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
-#[derive(PartialEq, Eq, Hash)]
+/// a constant or a global points into. Stored as flat slices inside
+/// [`StaticData`]; codegen lays out the entries something reaches and gives
+/// each its address.
+#[cfg_attr(any(debug_assertions, test), derive(Debug, serde::Serialize))]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct StaticEntry {
-	pub bytes: Box<[u8]>,
 	pub align: u32,
 	/// The memory whose data segment this entry is placed in.
 	pub memory: MemoryId,
-	/// The addresses written in `bytes`, sorted by offset.
-	pub relocations: Box<[Relocation]>,
+	bytes_start: u32,
+	bytes_len: u32,
+	relocs_start: u32,
+	relocs_len: u32,
+}
+
+/// Every static data entry's bytes and relocations, packed into two contiguous
+/// buffers so each entry needs no heap allocation of its own.
+#[derive(Default)]
+#[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
+pub struct StaticData {
+	entries: Vec<StaticEntry>,
+	bytes: Vec<u8>,
+	relocations: Vec<Relocation>,
+}
+
+impl StaticData {
+	pub fn len(&self) -> usize {
+		self.entries.len()
+	}
+
+	pub fn is_empty(&self) -> bool {
+		self.entries.is_empty()
+	}
+
+	pub fn entry(&self, id: StaticEntryId) -> StaticEntry {
+		self.entries[usize::from(id)]
+	}
+
+	pub fn entry_mut(&mut self, id: StaticEntryId) -> &mut StaticEntry {
+		&mut self.entries[usize::from(id)]
+	}
+
+	pub fn bytes(&self, id: StaticEntryId) -> &[u8] {
+		let entry = self.entries[usize::from(id)];
+		let start = entry.bytes_start as usize;
+		&self.bytes[start..start + entry.bytes_len as usize]
+	}
+
+	pub fn relocations(&self, id: StaticEntryId) -> &[Relocation] {
+		let entry = self.entries[usize::from(id)];
+		let start = entry.relocs_start as usize;
+		&self.relocations[start..start + entry.relocs_len as usize]
+	}
+
+	pub fn relocations_mut(&mut self, id: StaticEntryId) -> &mut [Relocation] {
+		let entry = self.entries[usize::from(id)];
+		let start = entry.relocs_start as usize;
+		&mut self.relocations[start..start + entry.relocs_len as usize]
+	}
+
+	pub fn push(
+		&mut self,
+		memory: MemoryId,
+		align: u32,
+		bytes: impl IntoIterator<Item = u8>,
+		relocations: impl IntoIterator<Item = Relocation>,
+	) -> StaticEntryId {
+		let id = StaticEntryId::new(u32::try_from(self.entries.len()).unwrap());
+		let bytes_start = u32::try_from(self.bytes.len()).unwrap();
+		self.bytes.extend(bytes);
+		let bytes_len = u32::try_from(self.bytes.len()).unwrap() - bytes_start;
+		let relocs_start = u32::try_from(self.relocations.len()).unwrap();
+		self.relocations.extend(relocations);
+		let relocs_len =
+			u32::try_from(self.relocations.len()).unwrap() - relocs_start;
+		self.entries.push(StaticEntry {
+			align,
+			memory,
+			bytes_start,
+			bytes_len,
+			relocs_start,
+			relocs_len,
+		});
+		id
+	}
 }
 
 /// An address inside a static entry's bytes. The bytes at `offset`, as
@@ -198,6 +332,9 @@ pub enum AddressTarget {
 pub struct MIR {
 	/// Indexed by [`FunctionId`].
 	pub functions: Vec<Function>,
+	/// Bodies of defined functions, indexed by [`CodeId`]. Kept out of
+	/// [`Function`] so imported functions do not carry empty body headers.
+	pub codes: Vec<Code>,
 	/// What callers and the backend may do with each function, beside its
 	/// body; indexed by [`FunctionId`], as `functions` is.
 	pub function_flags: Vec<FunctionFlags>,
@@ -209,7 +346,7 @@ pub struct MIR {
 	/// [`ImportIdx`].
 	pub imports: Vec<Import>,
 	pub memories: Vec<MemoryInfo>,
-	pub static_entries: Vec<StaticEntry>,
+	pub static_data: StaticData,
 	/// The synthetic start function that assigns all user-defined globals at
 	/// module instantiation time, if any globals are declared.
 	pub start_function: Option<FunctionId>,
@@ -270,7 +407,7 @@ pub struct Export {
 
 /// Whether an item is provided by the host or defined by the module, and what
 /// a definition has that an import does not.
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 #[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
 pub enum Origin<D> {
 	/// Its entry in [`MIR::imports`], which names the item back.
@@ -301,31 +438,22 @@ pub enum Mutability {
 	Immutable,
 }
 
-#[cfg_attr(any(debug_assertions, test), derive(serde::Serialize))]
-#[derive(Clone)]
-pub struct Local {
-	pub ty: ValueType,
-	pub mutability: Mutability,
-}
-
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub struct Function {
 	/// Its parameters' and results' scalars.
 	pub signature: SignatureIndex,
-	pub origin: Origin<Code>,
+	pub origin: Origin<CodeId>,
 }
 
 impl Function {
-	/// The function's code, if the module defines it.
-	pub fn code(&self) -> Option<&Code> {
-		self.origin.defined()
+	/// Whether the module defines this function (as opposed to importing it).
+	pub fn is_defined(&self) -> bool {
+		self.origin.defined().is_some()
 	}
 
-	pub fn code_mut(&mut self) -> Option<&mut Code> {
-		match &mut self.origin {
-			Origin::Defined(code) => Some(code),
-			Origin::Imported(_) => None,
-		}
+	/// The function's code slot in [`MIR::codes`], if the module defines it.
+	pub fn code_id(&self) -> Option<CodeId> {
+		self.origin.defined().copied()
 	}
 }
 
@@ -334,7 +462,7 @@ impl Function {
 pub struct Code {
 	/// Every local the function owns, in one flat, function-wide space, its
 	/// parameters first; temporaries are appended like any other local.
-	pub locals: Vec<Local>,
+	pub locals: SmallVec<[ScalarType; 16]>,
 	/// How many labels the body uses; every [`LabelId`] is below it.
 	pub label_count: u32,
 	pub body: Body,
@@ -391,12 +519,30 @@ impl MIR {
 		&self.functions[usize::from(id)]
 	}
 
+	/// `id`'s code, if the module defines it.
+	pub fn code_opt(&self, id: FunctionId) -> Option<&Code> {
+		self.function(id)
+			.code_id()
+			.map(|code| &self.codes[usize::from(code)])
+	}
+
 	/// `id`'s code. Panics on an imported function: only a pass that already
 	/// knows it reads a definition asks this way.
 	pub fn code(&self, id: FunctionId) -> &Code {
-		self.function(id)
-			.code()
-			.expect("an imported function has no code")
+		self.code_opt(id).expect("an imported function has no code")
+	}
+
+	/// `id`'s code mutably, if the module defines it.
+	pub fn code_mut(&mut self, id: FunctionId) -> Option<&mut Code> {
+		let code = self.function(id).code_id()?;
+		Some(&mut self.codes[usize::from(code)])
+	}
+
+	/// Append `code` to [`Self::codes`] and return its [`CodeId`].
+	pub fn push_code(&mut self, code: Code) -> CodeId {
+		let id = CodeId::new(u32::try_from(self.codes.len()).unwrap());
+		self.codes.push(code);
+		id
 	}
 
 	pub fn global(&self, id: GlobalId) -> &Global {

@@ -17,7 +17,7 @@ mod graph_emission;
 /// A function under construction: its arena, locals and labels.
 struct Fixture {
 	body: mir::Body,
-	locals: Vec<mir::Local>,
+	locals: smallvec::SmallVec<[mir::ScalarType; 16]>,
 	label_count: u32,
 }
 
@@ -27,9 +27,9 @@ impl Fixture {
 			body: mir::Body::default(),
 			locals: locals
 				.iter()
-				.map(|&ty| mir::Local {
-					ty,
-					mutability: mir::Mutability::Mutable,
+				.map(|&ty| {
+					mir::ScalarType::try_from(ty)
+						.expect("fixture local is a scalar")
 				})
 				.collect(),
 			label_count: 0,
@@ -113,7 +113,7 @@ impl Fixture {
 		signature: mir::SignatureIndex,
 		root: mir::ExprId,
 		signatures: &mir::Signatures,
-	) -> mir::Function {
+	) -> (mir::SignatureIndex, mir::Code) {
 		mir::body::verify(
 			&self.body,
 			root,
@@ -122,36 +122,47 @@ impl Fixture {
 			signatures,
 		)
 		.expect("a fixture is a valid MIR arena");
-		mir::Function {
+		(
 			signature,
-			origin: mir::Origin::Defined(mir::Code {
+			mir::Code {
 				locals: self.locals,
 				label_count: self.label_count,
 				body: self.body,
 				root,
-			}),
-		}
+			},
+		)
 	}
 }
 
 /// A module of `functions`, which export `exports` and use `signatures`
 /// and `memories`.
 fn module(
-	functions: Vec<mir::Function>,
+	defs: Vec<(mir::SignatureIndex, mir::Code)>,
 	signatures: mir::Signatures,
 	exports: Vec<mir::Export>,
 	memories: Vec<mir::MemoryInfo>,
 ) -> mir::MIR {
+	let mut functions = Vec::with_capacity(defs.len());
+	let mut codes = Vec::with_capacity(defs.len());
+	for (signature, code) in defs {
+		let code_id = mir::CodeId::new(codes.len() as u32);
+		codes.push(code);
+		functions.push(mir::Function {
+			signature,
+			origin: mir::Origin::Defined(code_id),
+		});
+	}
 	let function_flags = vec![mir::FunctionFlags::empty(); functions.len()];
 	mir::MIR {
 		functions,
+		codes,
 		function_flags,
 		signatures,
 		globals: Vec::new(),
 		exports,
 		imports: Vec::new(),
 		memories,
-		static_entries: Vec::new(),
+		static_data: mir::StaticData::default(),
 		start_function: None,
 	}
 }
@@ -1103,8 +1114,12 @@ fn divergent_argument_stops_the_call_and_later_arguments_but_closes_its_block()
 		.intern(&[mir::ValueType::I32; 3], &[mir::ValueType::I32]);
 	let mut callee = Fixture::new(&[mir::ValueType::I32; 3]);
 	let root = callee.local(0, mir::ValueType::I32);
-	mir.functions
-		.push(callee.finish(signature, root, &mir.signatures));
+	let (signature, code) = callee.finish(signature, root, &mir.signatures);
+	let code_id = mir.push_code(code);
+	mir.functions.push(mir::Function {
+		signature,
+		origin: mir::Origin::Defined(code_id),
+	});
 	mir.function_flags.push(mir::FunctionFlags::empty());
 	let output = crate::codegen::Builder::build_linearized(&mir, &interner)
 		.unwrap()

@@ -98,7 +98,7 @@ impl Lowerer<'_> {
 		let mut bindings = Vec::new();
 		self.collect_bindings(body, state, pattern, subject, &mut bindings)?;
 		let result = self.bindings_value(state, bindings);
-		Ok(self.sequence(state, prefix, result))
+		Ok(state.sequence(prefix, result))
 	}
 
 	/// Lower `match scrutinee { arms }`, whose checked type is `ty`.
@@ -115,8 +115,7 @@ impl Lowerer<'_> {
 			self.lower_type(tir_ty, state.file_id, body.span(scrutinee))?;
 		// A struct of one scalar is that scalar, but a constant of its type
 		// compares by the type's `PartialEq`, which a `Switch` cannot ask.
-		let tir_ty =
-			self.normalize_type(tir_ty, state.file_id, body.span(scrutinee))?;
+		let tir_ty = self.normalize_type(tir_ty);
 		let compares_by_eq = matches!(
 			self.sema.types.resolve(tir_ty),
 			Type::Struct { .. } | Type::Tuple { .. }
@@ -140,8 +139,7 @@ impl Lowerer<'_> {
 			.map_or(arms.len(), |at| at + 1);
 		let arms = &arms[..effective];
 
-		let primitive =
-			self.scalar_primitive(tir_ty, state.file_id, body.span(scrutinee))?;
+		let primitive = self.scalar_primitive(tir_ty);
 		if !compares_by_eq
 			&& let Some(discriminants) =
 				self.switch_discriminants(body, arms, scrutinee_ty, primitive)
@@ -292,7 +290,7 @@ impl Lowerer<'_> {
 						let bind = self.projection_value(state, subject);
 						let run = state.bindings[usize::from(local)];
 						let set = self.write_locals(state, run, bind);
-						self.sequence(state, vec![set], value)
+						state.sequence([set], value)
 					}
 					_ => value,
 				};
@@ -310,7 +308,7 @@ impl Lowerer<'_> {
 			},
 			ty,
 		);
-		Ok(self.sequence(state, prefix, switch))
+		Ok(state.sequence(prefix, switch))
 	}
 
 	/// Lower a match to an ordered `IfElse` tree. The scrutinee is stored in
@@ -349,7 +347,7 @@ impl Lowerer<'_> {
 				&mut bindings,
 			)?;
 			let value = self.lower_expr(body, state, arm.body)?;
-			let value = self.sequence(state, bindings, value);
+			let value = state.sequence(bindings, value);
 			result = Some(match (condition, result) {
 				// An irrefutable arm's body is the tree's base; earlier
 				// arms still wrap it.
@@ -377,7 +375,7 @@ impl Lowerer<'_> {
 		let result = result.unwrap_or_else(|| {
 			state.push(mir::ExprKind::Unreachable, mir::ValueType::Never)
 		});
-		Ok(self.sequence(state, prefix, result))
+		Ok(state.sequence(prefix, result))
 	}
 
 	/// The scrutinee as a projection rooted in a local. A non-local
@@ -460,37 +458,23 @@ impl Lowerer<'_> {
 				self.lower_pattern_condition(body, state, fields, subject)
 			}
 			PatternKind::Int(bits) => {
-				let primitive = self.scalar_primitive(
-					subject.tir_ty,
-					state.file_id,
-					body.pattern_span(pattern),
-				)?;
-				let Some(discriminant) = primitive.and_then(|primitive| {
-					pattern_int_discriminant(bits, primitive)
-				}) else {
-					self.unsupported(
-						state.file_id,
-						body.pattern_span(pattern),
-						"an integer pattern of a non-integer type",
-					)?;
-					unreachable!()
-				};
+				let primitive = self.scalar_primitive(subject.tir_ty);
+				let discriminant = primitive
+					.and_then(|primitive| {
+						pattern_int_discriminant(bits, primitive)
+					})
+					.unwrap_or_else(|| {
+						unreachable!("integer pattern of a non-integer type")
+					});
 				Ok(Some(self.scalar_test(state, subject, discriminant)))
 			}
 			PatternKind::Char(value) => {
 				let span = body.pattern_span(pattern);
-				let field_types = self.aggregate_field_types(
-					subject.tir_ty,
-					state.file_id,
-					span,
-				)?;
+				let field_types = self.aggregate_field_types(subject.tir_ty);
 				let [field_ty] = field_types.as_slice() else {
-					self.unsupported(
-						state.file_id,
-						span,
-						"a character pattern on a type that is not one codepoint",
-					)?;
-					unreachable!()
+					unreachable!(
+						"character pattern on a type that is not one codepoint"
+					)
 				};
 				let field = self.project_field(
 					state,
@@ -499,18 +483,14 @@ impl Lowerer<'_> {
 					*field_ty,
 					span,
 				)?;
-				let primitive =
-					self.scalar_primitive(field.tir_ty, state.file_id, span)?;
-				let Some(codepoint) = primitive.and_then(|primitive| {
-					pattern_int_discriminant(u64::from(value), primitive)
-				}) else {
-					self.unsupported(
-						state.file_id,
-						span,
-						"a character pattern on a non-integer field",
-					)?;
-					unreachable!()
-				};
+				let primitive = self.scalar_primitive(field.tir_ty);
+				let codepoint = primitive
+					.and_then(|primitive| {
+						pattern_int_discriminant(u64::from(value), primitive)
+					})
+					.unwrap_or_else(|| {
+						unreachable!("character pattern on a non-integer field")
+					});
 				Ok(Some(self.scalar_test(state, field, codepoint)))
 			}
 			PatternKind::Constant {
@@ -520,23 +500,11 @@ impl Lowerer<'_> {
 				body, state, pattern, subject, constant, type_args,
 			),
 			PatternKind::AbstractConstant { .. } => {
-				self.unsupported(
-					state.file_id,
-					body.pattern_span(pattern),
-					"an abstract constant pattern (trait dispatch is not implemented)",
-				)?;
-				unreachable!()
+				unreachable!("abstract constant pattern")
 			}
 			PatternKind::Or(alternatives) => {
 				let alternatives = body.patterns(alternatives);
-				if alternatives.is_empty() {
-					self.unsupported(
-						state.file_id,
-						body.pattern_span(pattern),
-						"an empty `|` pattern",
-					)?;
-					unreachable!()
-				}
+				assert!(!alternatives.is_empty(), "empty `|` pattern");
 				// One alternative always matches, so the whole arm does.
 				// Earlier alternatives still matter to the binding selector,
 				// but not to this condition, which is then never built.
@@ -562,14 +530,7 @@ impl Lowerer<'_> {
 				}
 				Ok(condition)
 			}
-			PatternKind::Error => {
-				self.unsupported(
-					state.file_id,
-					body.pattern_span(pattern),
-					"an erroneous pattern",
-				)?;
-				unreachable!()
-			}
+			PatternKind::Error => unreachable!("erroneous pattern in lowering"),
 		}
 	}
 
@@ -588,28 +549,23 @@ impl Lowerer<'_> {
 		let span = body.pattern_span(pattern);
 		let file_id = state.file_id;
 		let value = if type_args.is_empty() {
-			match self.sema.const_value(self.strings, constant) {
-				Ok(value) => value.to_vec(),
-				Err(_) => {
-					self.unsupported(
-						file_id,
-						span,
-						"a constant pattern with no value",
-					)?;
-					unreachable!()
-				}
-			}
+			self.sema
+				.const_value(self.strings, constant)
+				.unwrap_or_else(|_| {
+					unreachable!("constant pattern has no value")
+				})
+				.to_vec()
 		} else {
 			let written: Vec<TypeIndex> =
 				self.sema.generic_args.types(type_args).to_vec();
-			let args = written
+			let args: Vec<TypeIndex> = written
 				.into_iter()
 				.map(|arg| {
 					let arg = body.resolve_ty(&mut self.sema.types, arg);
 					let arg = self.substitute(arg, state.frame, &state.args);
-					self.normalize_type(arg, file_id, span)
+					self.normalize_type(arg)
 				})
-				.collect::<Result<Vec<TypeIndex>, ()>>()?;
+				.collect();
 			let instance = match self.sema.resolve_constant(
 				self.strings,
 				AssumptionEnvIdx::ROOT,
@@ -617,69 +573,42 @@ impl Lowerer<'_> {
 				&args,
 			) {
 				Ok(ResolvedConstant::Instance(instance)) => instance,
-				_ => {
-					self.unsupported(
-						file_id,
-						span,
-						"an associated or generic constant pattern",
-					)?;
-					unreachable!()
-				}
+				_ => unreachable!("associated or generic constant pattern"),
 			};
 			let used_at = SourceSpan::new(file_id, span);
-			match self
-				.sema
+			self.sema
 				.instance_value(self.strings, instance, Some(used_at))
 				.and_then(EvaluatedConst::as_scalars)
-			{
-				Ok(value) => value.to_vec(),
-				Err(_) => {
-					self.unsupported(
-						file_id,
-						span,
-						"a constant pattern with no value",
-					)?;
-					unreachable!()
-				}
-			}
+				.unwrap_or_else(|_| {
+					unreachable!("constant pattern has no value")
+				})
+				.to_vec()
 		};
 		if subject.ty == mir::ValueType::Unit {
-			if value.is_empty() {
-				return Ok(None);
-			}
-			self.unsupported(
-				state.file_id,
-				span,
-				"a constant pattern whose value does not match its type",
-			)?;
-			unreachable!()
+			assert!(
+				value.is_empty(),
+				"constant pattern value does not match its type"
+			);
+			return Ok(None);
 		}
-		if matches!(subject.ty, mir::ValueType::F32 | mir::ValueType::F64) {
-			self.unsupported(
-				state.file_id,
-				span,
-				"a float constant pattern (floats have no total equality)",
-			)?;
-			unreachable!()
-		}
+		assert!(
+			!matches!(subject.ty, mir::ValueType::F32 | mir::ValueType::F64),
+			"float constant pattern"
+		);
 		// The pattern's type is `Eq`, so it is equal to the constant exactly
 		// when every scalar is: a struct's or a tuple's equality is its
 		// structure's, whatever scalars it has.
 		let run = subject.root.slice(subject.range);
-		if value.len() != run.len as usize {
-			self.unsupported(
-				state.file_id,
-				span,
-				"a constant pattern whose value does not match its type",
-			)?;
-			unreachable!()
-		}
-		let file_id = state.file_id;
+		assert_eq!(
+			value.len(),
+			run.len as usize,
+			"constant pattern value does not match its type"
+		);
 		let mut test = None;
 		for (local, &scalar) in run.locals().zip(&value) {
-			let ty = state.locals[usize::from(local)].ty;
+			let ty = state.locals[usize::from(local)].as_value_type();
 			let lhs = state.push(mir::ExprKind::LocalGet { local }, ty);
-			let rhs = self.constant_scalar(state, file_id, span, ty, scalar)?;
+			let rhs = self.constant_scalar(state, ty, scalar);
 			let compare = state.push(
 				mir::ExprKind::Compare {
 					op: mir::CompareOp::Eq,

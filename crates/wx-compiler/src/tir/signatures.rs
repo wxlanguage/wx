@@ -73,7 +73,7 @@ use super::satisfaction::{
 use super::solver::{ImplMember, RewriteMode, Solver, SolverError};
 use super::trait_scopes::TraitScopes;
 use super::typecheck::{
-	BodyBuilder, BodyContext, InferVarOrigin, InferenceTable,
+	BodyBuilder, BodyContext, BodyScratch, InferVarOrigin, InferenceTable,
 };
 use super::types::{
 	FrameType, FrameTypeList, GenericArgArena, GenericFrameArena,
@@ -211,15 +211,22 @@ pub struct FunctionSignature {
 	/// interner's lists, which the function's `Call::Args` tuple is built
 	/// from.
 	param_types: TypeList,
-	/// Per-parameter binding modes (`Owned`, `Shared`, `Exclusive`), aligned
-	/// with `param_types`. Empty when every parameter is `Owned`.
-	param_modes: Box<[BindingMode]>,
 	/// `TypeIndex::UNIT` when the source omits `-> Result`. For a borrowed
 	/// result, `-> &{p} T`, the content type `T`.
 	return_type: TypeIndex,
-	/// `-> &{p} T` or `-> &mut{p} T`: the result borrows the parameter `p`.
-	/// `None` for an owned result, and for a borrowed one that was reported.
-	result_borrow: Option<ResultBorrow>,
+	/// `-> &{p} T` or `-> &mut{p} T`: whether the result is owned, borrows an
+	/// origin, or had an invalid borrow declaration that was already reported.
+	result_ownership: ResultOwnership,
+}
+
+/// Whether a function's result is owned, borrows an origin, or had an invalid
+/// result borrow declaration that was already reported.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(any(debug_assertions, test), derive(Debug))]
+pub enum ResultOwnership {
+	Owned,
+	Borrowed(ResultBorrow),
+	Error,
 }
 
 /// What a function's result borrows: one of its borrowing parameters, in a
@@ -249,23 +256,19 @@ impl FunctionSignature {
 		FrameTypeList::new(self.generic_params, self.param_types)
 	}
 
-	pub fn param_mode(&self, index: usize) -> BindingMode {
-		self.param_modes
-			.get(index)
-			.copied()
-			.unwrap_or(BindingMode::Owned)
-	}
-
-	pub fn has_borrow_params(&self) -> bool {
-		!self.param_modes.is_empty()
-	}
-
 	pub fn return_type(&self) -> FrameType {
 		FrameType::new(self.generic_params, self.return_type)
 	}
 
+	pub fn result_ownership(&self) -> ResultOwnership {
+		self.result_ownership
+	}
+
 	pub fn result_borrow(&self) -> Option<ResultBorrow> {
-		self.result_borrow
+		match self.result_ownership {
+			ResultOwnership::Borrowed(borrow) => Some(borrow),
+			ResultOwnership::Owned | ResultOwnership::Error => None,
+		}
 	}
 }
 
@@ -520,7 +523,7 @@ impl Semantics {
 		let scope = self.owner_scope(BodyOwner::Const(const_index));
 		let env = self.assumption_envs.normalized(scope.generic_frame);
 		BodyContext::new(self, strings, &mut body, scope, env)
-			.decide(obligations);
+			.decide(&obligations);
 		self.bodies[usize::from(index)] = body;
 	}
 
@@ -733,6 +736,8 @@ pub(super) struct SemanticsBuilder<'ast> {
 	obligations: Vec<TypeObligation>,
 	/// Each package's parameter-frame obligations, indexed by `PackageId`.
 	package_obligations: Vec<Range<u32>>,
+	/// Reusable per-body scratch buffers recycled across every body check.
+	pub(super) body_scratch: BodyScratch,
 }
 
 /// Where code is written: the file its spans are in, the namespace its
@@ -1057,9 +1062,8 @@ impl Semantics {
 				.map(|_| FunctionSignature {
 					generic_params: GenericFrameIdx::ROOT,
 					param_types: TypeList::EMPTY,
-					param_modes: Box::new([]),
 					return_type: TypeIndex::ERROR,
-					result_borrow: None,
+					result_ownership: ResultOwnership::Owned,
 				})
 				.collect(),
 			constants: decls
@@ -1267,14 +1271,15 @@ impl Semantics {
 		file_id: FileId,
 		function_index: FunctionIdx,
 		generic_frame: GenericFrameIdx,
-		(param_types, param_modes): (TypeList, &[BindingMode]),
+		param_types: TypeList,
 		return_type: TypeIndex,
 		(args_span, result_span): (Option<TextSpan>, Option<TextSpan>),
 	) {
 		let function_decl = &self.decls.functions[usize::from(function_index)];
 		let function_impls = function_decl.function_impls;
+		let params = function_decl.params;
 		let name_span = self.decls.item(function_decl.loc).name.span;
-		let result = self.call_result(param_types, param_modes, return_type);
+		let result = self.call_result(param_types, params, return_type);
 		// The tuple is interned over the signature's own list, so nothing is
 		// copied; none is the empty tuple, `()`.
 		let args = match *self.types.list(param_types) {
@@ -1342,7 +1347,7 @@ impl Semantics {
 	fn call_result(
 		&mut self,
 		param_types: TypeList,
-		param_modes: &[BindingMode],
+		params: super::decls::ParamRange,
 		return_type: TypeIndex,
 	) -> TypeIndex {
 		let intrinsics = &self.decls.intrinsics;
@@ -1352,8 +1357,9 @@ impl Semantics {
 			return return_type;
 		};
 		let exclusive = BindingMode::Borrowed(BorrowMode::Exclusive);
-		let mut results = vec![return_type];
-		for (at, &mode) in param_modes.iter().enumerate() {
+		let mut results: SmallVec<[TypeIndex; 4]> =
+			SmallVec::from_elem(return_type, 1);
+		for (at, &mode) in self.decls.params.modes(params).iter().enumerate() {
 			if mode == exclusive {
 				let param = self.types.list(param_types)[at];
 				results.push(self.types.intern_projection(copy_out, param));
@@ -2216,6 +2222,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			query_stack: Vec::new(),
 			obligations: Vec::new(),
 			package_obligations: Vec::new(),
+			body_scratch: BodyScratch::default(),
 		}
 	}
 
@@ -3187,7 +3194,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 						BodyBuilder::new(sema, self, scope, env, owner)
 							.check_body(value, ty);
 					BodyContext::new(sema, self.strings, &mut body, scope, env)
-						.decide(obligations);
+						.decide(&obligations);
+					self.body_scratch.recycle_obligations(obligations);
 					sema.global_bodies[usize::from(global_index)] =
 						Some(sema.push_body(body));
 					if !sema.diagnostics[reported..].has_errors()
@@ -3227,8 +3235,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 		)
 		.check_function(function_index, header, block);
 		BodyContext::new(sema, self.strings, &mut body, scope, env)
-			.decide(obligations);
-		let statics = body.statics().to_vec();
+			.decide(&obligations);
+		self.body_scratch.recycle_obligations(obligations);
 		let ownership = if !sema.diagnostics[reported..].has_errors() {
 			Some(super::ownership::check_body_ownership(
 				sema,
@@ -3252,7 +3260,10 @@ impl<'ast> SemanticsBuilder<'ast> {
 		if !sema.diagnostics[reported..].has_errors()
 			&& sema.generic_frames.generic_count(scope.generic_frame) == 0
 		{
-			for expr in statics {
+			let static_count =
+				sema.bodies[usize::from(body_idx)].statics().len();
+			for i in 0..static_count {
+				let expr = sema.bodies[usize::from(body_idx)].statics()[i];
 				let _ =
 					sema.static_value(self.strings, function_index, &[], expr);
 			}
@@ -4148,7 +4159,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			scope,
 		);
 
-		let param_types: Vec<TypeIndex> = self
+		let param_types: SmallVec<[TypeIndex; 4]> = self
 			.ast(file_id)
 			.list(header.params)
 			.iter()
@@ -4189,8 +4200,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 			})
 			.collect();
 
-		let param_modes = Self::collect_param_modes(self.ast(file_id), header);
-		let (return_type, result_borrow) = self.resolve_function_result(
+		let param_types = sema.types.push_list(&param_types);
+		let (return_type, result_ownership) = self.resolve_function_result(
 			sema,
 			obligations,
 			LexicalScope {
@@ -4198,26 +4209,25 @@ impl<'ast> SemanticsBuilder<'ast> {
 				namespace,
 				generic_frame,
 			},
+			function_index,
 			header,
-			(&param_types, &param_modes),
+			param_types,
 		);
 
-		let param_types = sema.types.push_list(&param_types);
 		sema.resolve_function_impls(
 			obligations,
 			file_id,
 			function_index,
 			generic_frame,
-			(param_types, &param_modes),
+			param_types,
 			return_type,
 			self.function_type_spans(file_id, header),
 		);
 		sema.functions[usize::from(function_index)] = FunctionSignature {
 			generic_params: generic_frame,
 			param_types,
-			param_modes,
 			return_type,
-			result_borrow,
+			result_ownership,
 		};
 		SignatureLocation::Function(function_index)
 	}
@@ -4247,7 +4257,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 		);
 
 		// Definition collection diagnoses misplaced receivers.
-		let param_types: Vec<TypeIndex> = self
+		let param_types: SmallVec<[TypeIndex; 4]> = self
 			.ast(file_id)
 			.list(header.params)
 			.iter()
@@ -4281,6 +4291,8 @@ impl<'ast> SemanticsBuilder<'ast> {
 			})
 			.collect();
 
+		let param_types = sema.types.push_list(&param_types);
+
 		if let Some(param) = self.ast(file_id).list(header.params).first()
 			&& param.binding.name.inner == Keyword::SelfLower.symbol()
 			&& let Some(written) = param.ty
@@ -4299,14 +4311,13 @@ impl<'ast> SemanticsBuilder<'ast> {
 			};
 			obligations.push(TypeObligation::ReceiverType {
 				frame,
-				ty: param_types[0],
+				ty: sema.types.list(param_types)[0],
 				self_type,
 				reference: self.type_site(file_id, written),
 			});
 		}
 
-		let param_modes = Self::collect_param_modes(self.ast(file_id), header);
-		let (return_type, result_borrow) = self.resolve_function_result(
+		let (return_type, result_ownership) = self.resolve_function_result(
 			sema,
 			obligations,
 			LexicalScope {
@@ -4314,26 +4325,25 @@ impl<'ast> SemanticsBuilder<'ast> {
 				namespace,
 				generic_frame: frame,
 			},
+			function_index,
 			header,
-			(&param_types, &param_modes),
+			param_types,
 		);
 
-		let param_types = sema.types.push_list(&param_types);
 		sema.resolve_function_impls(
 			obligations,
 			file_id,
 			function_index,
 			frame,
-			(param_types, &param_modes),
+			param_types,
 			return_type,
 			self.function_type_spans(file_id, header),
 		);
 		sema.functions[usize::from(function_index)] = FunctionSignature {
 			generic_params: frame,
 			param_types,
-			param_modes,
 			return_type,
-			result_borrow,
+			result_ownership,
 		};
 		SignatureLocation::Function(function_index)
 	}
@@ -4342,17 +4352,19 @@ impl<'ast> SemanticsBuilder<'ast> {
 	/// A borrowed result's origin is one borrowing parameter, by name, in a
 	/// mode no stronger than the parameter's; a `&mut` result is an address
 	/// (`notes/borrow-bindings.md`, 5.1). Without a written type it is the
-	/// parameter's. A result reported here is owned, of its content type.
+	/// parameter's. A result reported here is `ResultOwnership::Error`, of
+	/// its content type, so the body's return is not reported again.
 	fn resolve_function_result(
 		&mut self,
 		sema: &mut Semantics,
 		obligations: &mut Vec<TypeObligation>,
 		scope: LexicalScope,
+		function_index: FunctionIdx,
 		header: &ast::FunctionHeader,
-		(param_types, param_modes): (&[TypeIndex], &[BindingMode]),
-	) -> (TypeIndex, Option<ResultBorrow>) {
+		param_types: TypeList,
+	) -> (TypeIndex, ResultOwnership) {
 		let Some(result) = header.result else {
-			return (TypeIndex::UNIT, None);
+			return (TypeIndex::UNIT, ResultOwnership::Owned);
 		};
 		let ast = self.ast(scope.file_id);
 		let ast::TypeExpression::Borrow {
@@ -4368,7 +4380,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				result,
 				&mut InferPolicy::Reject,
 			);
-			return (ty, None);
+			return (ty, ResultOwnership::Owned);
 		};
 		let mode = BorrowMode::from(mode);
 		let site = |span| SourceSpan::new(scope.file_id, span);
@@ -4401,8 +4413,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 				root.inner,
 			)),
 			([root], Some(at)) => {
-				let param_mode =
-					param_modes.get(at).copied().unwrap_or(BindingMode::Owned);
+				let param_mode = sema.decls.param_mode(function_index, at);
 				match (param_mode, mode) {
 					(BindingMode::Owned, _) => Err(report_owned_result_origin(
 						self.strings,
@@ -4433,7 +4444,9 @@ impl<'ast> SemanticsBuilder<'ast> {
 				&mut InferPolicy::Reject,
 			),
 			None => match checked {
-				Ok(ResultOrigin::Parameter(at)) => param_types[usize::from(at)],
+				Ok(ResultOrigin::Parameter(at)) => {
+					sema.types.list(param_types)[usize::from(at)]
+				}
 				Ok(ResultOrigin::Static) => {
 					unreachable!("a static result is checked for content")
 				}
@@ -4444,7 +4457,7 @@ impl<'ast> SemanticsBuilder<'ast> {
 			Ok(origin) => origin,
 			Err(diagnostic) => {
 				sema.diagnostics.push(diagnostic);
-				return (content, None);
+				return (content, ResultOwnership::Error);
 			}
 		};
 		// A `&mut` result of a value would need a write-back when its loan
@@ -4456,23 +4469,12 @@ impl<'ast> SemanticsBuilder<'ast> {
 			sema.diagnostics.push(report_exclusive_value_result(site(
 				ast.type_span(result),
 			)));
-			return (content, None);
+			return (content, ResultOwnership::Error);
 		}
-		(content, Some(ResultBorrow { mode, origin }))
-	}
-
-	fn collect_param_modes(
-		ast: &ast::AST,
-		header: &ast::FunctionHeader,
-	) -> Box<[BindingMode]> {
-		let params = ast.list(header.params);
-		if params.iter().all(|p| p.binding.borrow().is_none()) {
-			return Box::new([]);
-		}
-		params
-			.iter()
-			.map(|p| BindingMode::from_ast(p.binding.borrow()))
-			.collect()
+		(
+			content,
+			ResultOwnership::Borrowed(ResultBorrow { mode, origin }),
+		)
 	}
 
 	/// Resolve a constant's required annotation in its declaration scope.
@@ -4582,7 +4584,16 @@ impl<'ast> SemanticsBuilder<'ast> {
 					BodyOwner::Const(const_index),
 				)
 				.check_variant_value(&variant, previous, repr);
-				sema.keep_const_body(const_index, body, obligations);
+				if obligations.is_empty() {
+					self.body_scratch.recycle_obligations(obligations);
+					sema.keep_const_body(
+						const_index,
+						body,
+						Obligations::default(),
+					);
+				} else {
+					sema.keep_const_body(const_index, body, obligations);
+				}
 				return;
 			}
 			_ => unreachable!("a constant's entry is a constant"),
@@ -4596,7 +4607,12 @@ impl<'ast> SemanticsBuilder<'ast> {
 			BodyOwner::Const(const_index),
 		)
 		.check_body(value, ty);
-		sema.keep_const_body(const_index, body, obligations);
+		if obligations.is_empty() {
+			self.body_scratch.recycle_obligations(obligations);
+			sema.keep_const_body(const_index, body, Obligations::default());
+		} else {
+			sema.keep_const_body(const_index, body, obligations);
+		}
 	}
 
 	/// Resolves and validates a `memory` declaration's `Size` and fills in

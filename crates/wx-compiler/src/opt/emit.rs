@@ -25,9 +25,9 @@ pub fn emit(
 		body: mir::Body::default(),
 		locals: params
 			.iter()
-			.map(|&ty| mir::Local {
-				ty,
-				mutability: mir::Mutability::Immutable,
+			.map(|&ty| {
+				mir::ScalarType::try_from(ty)
+					.expect("a signature parameter is a scalar")
 			})
 			.collect(),
 		value_locals: vec![None; graph.kinds.len()],
@@ -238,7 +238,7 @@ pub fn emit(
 pub(crate) fn emit_for_tests(mir: &mut MIR) {
 	for index in 0..mir.functions.len() {
 		let id = FunctionId::new(index as u32);
-		if mir.function(id).code().is_none() {
+		if !mir.function(id).is_defined() {
 			continue;
 		}
 		crate::opt::optimize_function(mir, id);
@@ -261,7 +261,7 @@ struct Emitter<'a> {
 	graph: &'a Function,
 	placement: &'a Placement<'a>,
 	body: mir::Body,
-	locals: Vec<mir::Local>,
+	locals: smallvec::SmallVec<[mir::ScalarType; 16]>,
 	value_locals: Vec<Option<LocalIndex>>,
 	/// Effect ID to a run in `effect_results`, with a trailing end offset.
 	effect_result_offsets: Vec<usize>,
@@ -285,10 +285,7 @@ struct Emitter<'a> {
 impl Emitter<'_> {
 	fn push_local(&mut self, node: NodeId) -> LocalIndex {
 		let local = LocalIndex::new(self.locals.len() as u32);
-		self.locals.push(mir::Local {
-			ty: value_type(self.graph.ty(node)),
-			mutability: mir::Mutability::Mutable,
-		});
+		self.locals.push(self.graph.ty(node));
 		local
 	}
 

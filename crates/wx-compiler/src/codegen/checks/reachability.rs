@@ -14,13 +14,14 @@ impl Program {
 		Self {
 			mir: mir::MIR {
 				functions: vec![],
+				codes: vec![],
 				function_flags: vec![],
 				signatures: mir::Signatures::default(),
 				globals: vec![],
 				exports: vec![],
 				imports: vec![],
 				memories: vec![],
-				static_entries: vec![],
+				static_data: mir::StaticData::default(),
 				start_function: None,
 			},
 			strings: ast::StringInterner::default(),
@@ -38,15 +39,16 @@ impl Program {
 				&[]
 			},
 		);
+		let code_id = self.mir.push_code(Code {
+			locals: Default::default(),
+			label_count: 0,
+			body,
+			root,
+		});
 		let id = FunctionId::new(self.mir.functions.len() as u32);
 		self.mir.functions.push(mir::Function {
 			signature,
-			origin: Origin::Defined(Code {
-				locals: vec![],
-				label_count: 0,
-				body,
-				root,
-			}),
+			origin: Origin::Defined(code_id),
 		});
 		self.mir.function_flags.push(mir::FunctionFlags::empty());
 		id
@@ -80,16 +82,14 @@ impl Program {
 		memory: MemoryId,
 		bytes: &[u8],
 		align: u32,
-		relocations: Vec<mir::Relocation>,
+		relocations: impl IntoIterator<Item = mir::Relocation>,
 	) -> StaticEntryId {
-		let id = StaticEntryId::new(self.mir.static_entries.len() as u32);
-		self.mir.static_entries.push(mir::StaticEntry {
+		self.mir.static_data.push(
 			memory,
-			bytes: bytes.into(),
 			align,
-			relocations: relocations.into(),
-		});
-		id
+			bytes.iter().copied(),
+			relocations,
+		)
 	}
 
 	fn export(&mut self, name: &str, item: Item) {
@@ -259,14 +259,14 @@ fn selected_data_layout_patches_relocations_and_data_end_without_dead_bytes() {
 	let mut p = Program::new();
 	p.memory();
 	let memory = p.memory();
-	p.data(memory, &[255; 64], 16, vec![]); // dead, even in retained memory
-	let target = p.data(memory, &[7, 8, 9, 10], 4, vec![]);
-	p.data(memory, &[255; 64], 16, vec![]);
+	p.data(memory, &[255; 64], 16, []); // dead, even in retained memory
+	let target = p.data(memory, &[7, 8, 9, 10], 4, []);
+	p.data(memory, &[255; 64], 16, []);
 	let pointer = p.data(
 		memory,
 		&[1, 0, 0, 0, 0, 0, 0, 0],
 		8,
-		vec![
+		[
 			mir::Relocation {
 				offset: 0,
 				target: AddressTarget::Entry(target),
@@ -301,9 +301,9 @@ fn selected_data_layout_patches_relocations_and_data_end_without_dead_bytes() {
 	let segment = &module.data.segments[0];
 	assert_eq!(segment.memory_index, 0);
 	assert_eq!(&*segment.bytes, &[9, 0, 0, 0, 16, 0, 0, 0, 7, 8, 9, 10]);
-	assert_eq!(p.mir.static_entries.len(), 4);
+	assert_eq!(p.mir.static_data.len(), 4);
 	assert!(
-		p.mir.static_entries[3].relocations[0].target
+		p.mir.static_data.relocations(StaticEntryId::new(3))[0].target
 			== AddressTarget::Entry(target)
 	);
 
@@ -343,7 +343,7 @@ fn selected_data_layout_patches_relocations_and_data_end_without_dead_bytes() {
 fn exported_memory_and_data_end_do_not_root_backing_data() {
 	let mut p = Program::new();
 	let memory = p.memory();
-	p.data(memory, &[99; 100], 4, vec![]);
+	p.data(memory, &[99; 100], 4, []);
 	p.export("memory", Item::Memory(memory));
 	let end = p.global(ConstInit::DataEnd { memory });
 	p.export("end", Item::Global(end));
@@ -364,7 +364,7 @@ fn start_only_output_uses_retained_indices_and_preserves_initialization() {
 	p.global(ConstInit::Int(999));
 	let global = p.global(ConstInit::Int(0));
 	let start = p.function(ExprKind::Noop, ValueType::Unit);
-	let code = p.mir.functions[usize::from(start)].code_mut().unwrap();
+	let code = p.mir.code_mut(start).unwrap();
 	let value = code.body.push(ExprKind::Int { value: 42 }, ValueType::I32);
 	code.root = code
 		.body
@@ -401,7 +401,7 @@ fn no_roots_emit_no_imports_bodies_or_data() {
 	let f = p.function(ExprKind::Noop, ValueType::Unit);
 	p.import("unused", Item::Function(f));
 	let memory = p.memory();
-	p.data(memory, &[99; 100], 4, vec![]);
+	p.data(memory, &[99; 100], 4, []);
 	p.global(ConstInit::Int(42));
 	let module = p.emit();
 	assert!(module.imports.imports.is_empty());

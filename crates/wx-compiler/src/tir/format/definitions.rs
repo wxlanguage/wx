@@ -380,7 +380,9 @@ impl<'a> DefinitionFormatter<'a> {
 					.names(decl.params)
 					.get(parameter)
 					.copied()??;
-				f.push_str(signature.param_mode(parameter).prefix());
+				f.push_str(
+					sema.decls.params.mode(decl.params, parameter).prefix(),
+				);
 				f.push_str(self.symbol(name));
 				f.push_str(": ");
 				self.write_type(f, ty);
@@ -436,7 +438,7 @@ impl<'a> DefinitionFormatter<'a> {
 			.zip(sema.decls.params.names(decl.params))
 			.enumerate();
 		write_separated(f, params, |f, (index, (&ty, &name))| {
-			f.push_str(signature.param_mode(index).prefix());
+			f.push_str(sema.decls.params.mode(decl.params, index).prefix());
 			if name == Some(Keyword::SelfLower.symbol()) {
 				f.push_str("self: ");
 			}
@@ -773,7 +775,9 @@ impl<'a> DefinitionFormatter<'a> {
 		.zip(self.sema.decls.params.names(decl.params))
 		.enumerate();
 		write_separated(f, params, |f, (index, (&ty, name))| {
-			f.push_str(signature.param_mode(index).prefix());
+			f.push_str(
+				self.sema.decls.params.mode(decl.params, index).prefix(),
+			);
 			if let Some(name) = name {
 				f.push_str(self.symbol(*name));
 				f.push_str(": ");
