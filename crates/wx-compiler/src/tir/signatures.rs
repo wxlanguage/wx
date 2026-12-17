@@ -1929,22 +1929,6 @@ fn report_stronger_result_borrow(
 		)
 }
 
-/// `-> &mut{p} T` with a value `T`: its write-back when the loan ends is
-/// not built yet.
-fn report_exclusive_value_result(at: SourceSpan) -> Diagnostic<FileId> {
-	Diagnostic::error()
-		.with_code(DiagnosticCode::Unsupported.code())
-		.with_message("a `&mut` result must be an address for now")
-		.with_label(
-			at.primary_label()
-				.with_message("a value borrowed exclusively"),
-		)
-		.with_note(
-			"return a pointer into memory, `&mut{p} M::*T`, or a `&` result"
-				.to_string(),
-		)
-}
-
 /// A borrow type, `&{place} T`: parsed, not yet checked anywhere
 /// (`notes/borrow-bindings.md`, step 5).
 fn report_unsupported_borrow_type(at: SourceSpan) -> Diagnostic<FileId> {
@@ -4461,15 +4445,13 @@ impl<'ast> SemanticsBuilder<'ast> {
 			}
 		};
 		// A `&mut` result of a value would need a write-back when its loan
-		// ends; only an address, which writes through, is supported yet.
-		if mode == BorrowMode::Exclusive
-			&& content != TypeIndex::ERROR
-			&& !matches!(sema.types.resolve(content), Type::Pointer { .. })
-		{
-			sema.diagnostics.push(report_exclusive_value_result(site(
-				ast.type_span(result),
-			)));
-			return (content, ResultOwnership::Error);
+		// ends; only addresses, which write through, are supported yet.
+		if mode == BorrowMode::Exclusive && content != TypeIndex::ERROR {
+			obligations.push(TypeObligation::ExclusiveResult {
+				frame: scope.generic_frame,
+				ty: content,
+				reference: site(ast.type_span(result)),
+			});
 		}
 		(
 			content,

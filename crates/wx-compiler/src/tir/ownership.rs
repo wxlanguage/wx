@@ -857,8 +857,31 @@ enum UseKind {
 	/// declared `&mut` (the type checker then writes the argument as a borrow
 	/// of the name). Any other value is used as by `Move`.
 	BorrowedArgument(BorrowMode),
-	/// Read-only / non-moving context (e.g. operand of `&x`, `&mut x`, or `.&`).
-	Place,
+	/// The value a place is reached from: the pointer `s` of `s[0]`, or the
+	/// object of a field. It is not moved; its root is accessed for what the
+	/// operation on the place does.
+	Place(PlaceAccess),
+}
+
+/// What an operation does with a place, the one access its root local gets
+/// where the place's walk names it: a load or a match subject reads it, a
+/// borrow borrows it, a store writes through it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(any(debug_assertions, test), derive(Debug))]
+enum PlaceAccess {
+	Read,
+	Borrow(BorrowMode),
+	WriteThrough,
+}
+
+impl From<PlaceAccess> for Access {
+	fn from(access: PlaceAccess) -> Self {
+		match access {
+			PlaceAccess::Read => Self::Read,
+			PlaceAccess::Borrow(mode) => Self::Borrow(mode),
+			PlaceAccess::WriteThrough => Self::WriteThrough,
+		}
+	}
 }
 
 #[derive(Clone)]
@@ -1491,37 +1514,21 @@ impl OwnershipChecker<'_> {
 		held: LoanSlot,
 		mode: BorrowMode,
 		is_address: bool,
-		state: &FlowState,
 	) -> LoanId {
 		let mut parent_loan = match held {
 			LoanSlot::Loan(loan) => Some(loan),
 			_ => None,
 		};
 
-		if let Some(root) = self.body.place_root_local(origin) {
-			self.check_not_moved(root, site_expr, state);
-
-			// If borrowing a binding that itself holds a loan, chain as a
-			// reborrow in the borrow graph.
-			if let LoanSlot::Loan(existing) = self.graph.local_slot(root) {
-				parent_loan = Some(existing);
-			}
-
-			if mode == BorrowMode::Exclusive
-				&& let Some(denial) = self.write_denial(origin)
-			{
-				self.report_write_denial(site_expr, denial);
-			}
-
-			self.check_access(
-				site_expr,
-				self.body.span(site_expr),
-				state,
-				root,
-				Access::Borrow(mode),
-				None,
-			);
-		} else if mode == BorrowMode::Exclusive
+		// The root's access was the place walk's (`check_place_exprs`).
+		// If borrowing a binding that itself holds a loan, chain as a
+		// reborrow in the borrow graph.
+		if let Some(root) = self.body.place_root_local(origin)
+			&& let LoanSlot::Loan(existing) = self.graph.local_slot(root)
+		{
+			parent_loan = Some(existing);
+		}
+		if mode == BorrowMode::Exclusive
 			&& let Some(denial) = self.write_denial(origin)
 		{
 			self.report_write_denial(site_expr, denial);
@@ -1571,23 +1578,35 @@ impl OwnershipChecker<'_> {
 			}
 
 			ExprKind::Borrow { mode, place } => {
-				let held = self.check_place_exprs(place, state);
-				let loan =
-					self.create_borrow(expr, place, held, mode, false, state);
+				let held = self.check_place_exprs(
+					expr,
+					place,
+					PlaceAccess::Borrow(mode),
+					state,
+				);
+				let loan = self.create_borrow(expr, place, held, mode, false);
 				LoanSlot::Loan(loan)
 			}
 
 			ExprKind::AddressOf { place, mode } => {
-				let held = self.check_place_exprs(place, state);
-				let loan =
-					self.create_borrow(expr, place, held, mode, true, state);
+				let held = self.check_place_exprs(
+					expr,
+					place,
+					PlaceAccess::Borrow(mode),
+					state,
+				);
+				let loan = self.create_borrow(expr, place, held, mode, true);
 				LoanSlot::Loan(loan)
 			}
 
 			ExprKind::FieldAccess { object, .. } => {
-				self.check_expr(object, state, UseKind::Place);
+				let access = match use_kind {
+					UseKind::Place(access) => access,
+					_ => PlaceAccess::Read,
+				};
+				self.check_expr(object, state, UseKind::Place(access));
 				let ty = self.body.ty(expr);
-				if use_kind != UseKind::Place
+				if !matches!(use_kind, UseKind::Place(_))
 					&& !self.is_copy(ty)
 					&& let Some(root) = self.body.expr_root_local(expr)
 				{
@@ -1612,9 +1631,13 @@ impl OwnershipChecker<'_> {
 			}
 
 			ExprKind::Load(place) => {
-				self.check_place_exprs(place, state);
+				let access = match use_kind {
+					UseKind::Place(access) => access,
+					_ => PlaceAccess::Read,
+				};
+				self.check_place_exprs(expr, place, access, state);
 				let ty = self.body.ty(expr);
-				if use_kind != UseKind::Place && !self.is_copy(ty) {
+				if !matches!(use_kind, UseKind::Place(_)) && !self.is_copy(ty) {
 					let site = self.span_of(self.body.span(expr));
 					self.sema.diagnostics.push(
 						Diagnostic::error()
@@ -1817,8 +1840,11 @@ impl OwnershipChecker<'_> {
 					.arms(arms)
 					.iter()
 					.any(|arm| self.body.scope_locals(arm.scope).len() > 0);
-				let scr_use =
-					if binds { UseKind::Move } else { UseKind::Place };
+				let scr_use = if binds {
+					UseKind::Move
+				} else {
+					UseKind::Place(PlaceAccess::Read)
+				};
 				let scr_slot = self.check_expr(scrutinee, state, scr_use);
 				let base = state.clone();
 				let mut joined_state =
@@ -2022,8 +2048,13 @@ impl OwnershipChecker<'_> {
 					self.body.span(value),
 					Escape::Store,
 				);
-				let held = self.check_place_exprs(place, state);
-				self.check_mem_store_target(expr, place, held, state);
+				let held = self.check_place_exprs(
+					expr,
+					place,
+					PlaceAccess::WriteThrough,
+					state,
+				);
+				self.check_mem_store_target(expr, place, held);
 				LoanSlot::Owned
 			}
 
@@ -2039,8 +2070,13 @@ impl OwnershipChecker<'_> {
 			| ExprKind::ConcreteCompoundStore { place, value, .. }
 			| ExprKind::AbstractCompoundStore { place, value, .. } => {
 				self.check_expr(value, state, UseKind::Move);
-				let held = self.check_place_exprs(place, state);
-				self.check_mem_store_target(expr, place, held, state);
+				let held = self.check_place_exprs(
+					expr,
+					place,
+					PlaceAccess::WriteThrough,
+					state,
+				);
+				self.check_mem_store_target(expr, place, held);
 				LoanSlot::Owned
 			}
 		}
@@ -2093,13 +2129,27 @@ impl OwnershipChecker<'_> {
 		// shared borrow of one on the stack, which lowers to a copy. What
 		// it borrows stays borrowed while the binding is live; the value
 		// read holds nothing.
-		if use_kind == UseKind::Place {
+		if let UseKind::Place(access) = use_kind {
+			if access == PlaceAccess::WriteThrough
+				&& mode == BindingMode::Borrowed(BorrowMode::Shared)
+			{
+				let name = self.local_name(local).to_owned();
+				let site = self.span_of(site);
+				self.sema.diagnostics.push(
+					Diagnostic::error()
+						.with_code(DiagnosticCode::CannotMutateImmutable.code())
+						.with_message(format!(
+							"cannot write through shared borrow `{name}`"
+						))
+						.with_label(site.primary_label()),
+				);
+			}
 			self.check_access(
 				expr,
 				site,
 				state,
 				local,
-				Access::Read,
+				access.into(),
 				Some(local),
 			);
 			return slot;
@@ -2333,80 +2383,72 @@ impl OwnershipChecker<'_> {
 		);
 	}
 
-	/// `held` is what the pointer written through holds when no local
-	/// roots it: a temporary's shared borrow, such as a literal's, is
-	/// read-only as a shared binding is.
+	/// A store to a place no local roots (`f().* = v`, a literal's bytes):
+	/// no name is accessed, so what the place is reached from says whether
+	/// it may be written. A rooted place's write was its walk's.
 	fn check_mem_store_target(
 		&mut self,
 		store_expr: ExprIdx,
 		place: PlaceIdx,
 		held: LoanSlot,
-		state: &FlowState,
 	) {
-		let Some(root) = self.body.place_root_local(place) else {
-			let mut shared = false;
-			self.graph.for_each_loan(held, |id| {
-				shared |= self.graph.loan(id).mode == BorrowMode::Shared;
-			});
-			if shared {
-				let site = self.span_of(self.body.span(store_expr));
-				self.sema.diagnostics.push(
-					Diagnostic::error()
-						.with_code(DiagnosticCode::CannotMutateImmutable.code())
-						.with_message("cannot write through a shared borrow")
-						.with_label(site.primary_label()),
-				);
-			}
+		if self.body.place_root_local(place).is_some() {
 			return;
-		};
-		self.check_not_moved(root, store_expr, state);
-		if self.body.local(root).mode
-			== BindingMode::Borrowed(BorrowMode::Shared)
-		{
-			let name = self.local_name(root).to_owned();
+		}
+		let mut shared = false;
+		self.graph.for_each_loan(held, |id| {
+			shared |= self.graph.loan(id).mode == BorrowMode::Shared;
+		});
+		if shared {
 			let site = self.span_of(self.body.span(store_expr));
 			self.sema.diagnostics.push(
 				Diagnostic::error()
 					.with_code(DiagnosticCode::CannotMutateImmutable.code())
-					.with_message(format!(
-						"cannot write through shared borrow `{name}`"
-					))
+					.with_message("cannot write through a shared borrow")
 					.with_label(site.primary_label()),
 			);
 		}
-		self.check_access(
-			store_expr,
-			self.body.span(store_expr),
-			state,
-			root,
-			Access::WriteThrough,
-			None,
-		);
 	}
 
-	/// Checks sub-expressions (like array indices, deref pointers, or
-	/// temporaries) inside a [`PlaceIdx`] without moving the place itself.
-	/// Gives what the value the place is reached from holds: a temporary's
-	/// or a pointer's borrows, which a borrow of the place reborrows. A
-	/// local's are its slot's, which the borrow reads itself.
+	/// Walks a [`PlaceIdx`] for `operation`, which does `access` with it:
+	/// its sub-expressions (indices, the pointer it is reached through, a
+	/// temporary) are checked, and its root local, wherever the walk names
+	/// it, gets `access` once, there. The place itself is not moved. Gives
+	/// what the value the place is reached from holds: a temporary's or a
+	/// pointer's borrows, which a borrow of the place reborrows. A local's
+	/// are its slot's, which the borrow reads itself.
 	fn check_place_exprs(
 		&mut self,
+		operation: ExprIdx,
 		place: PlaceIdx,
+		access: PlaceAccess,
 		state: &mut FlowState,
 	) -> LoanSlot {
 		match self.body.place(place).kind {
-			PlaceKind::Local(_) => LoanSlot::Owned,
+			PlaceKind::Local(local) => {
+				self.check_not_moved(local, operation, state);
+				self.check_access(
+					operation,
+					self.body.span(operation),
+					state,
+					local,
+					access.into(),
+					None,
+				);
+				LoanSlot::Owned
+			}
 			PlaceKind::Temp(expr) | PlaceKind::Static(expr) => {
 				self.check_expr(expr, state, UseKind::Move)
 			}
 			PlaceKind::Deref { pointer, .. } => {
-				self.check_expr(pointer, state, UseKind::Place)
+				self.check_expr(pointer, state, UseKind::Place(access))
 			}
 			PlaceKind::Field { object, .. } => {
-				self.check_place_exprs(object, state)
+				self.check_place_exprs(operation, object, access, state)
 			}
 			PlaceKind::Element { object, index } => {
-				let held = self.check_place_exprs(object, state);
+				let held =
+					self.check_place_exprs(operation, object, access, state);
 				self.check_expr(index, state, UseKind::Move);
 				held
 			}
@@ -2567,9 +2609,38 @@ impl OwnershipChecker<'_> {
 		}
 		let mut from = SmallVec::<[LoanId; 4]>::new();
 		self.graph.for_each_loan(argument, |id| from.push(id));
+		let ty = self.body.ty(call_expr);
+		self.result_part_loans(call_expr, borrow.mode, &from, ty)
+	}
+
+	/// The loans of a borrowed result of type `ty`. Each part of a tuple
+	/// gets its own reborrows, so the parts are separate loans of the one
+	/// argument: handing one `&mut` part on does not move the others, and
+	/// each conflicts with the argument while it is live. Parts that
+	/// overlap could only come from raw pointers, the same trust as
+	/// `ptr::from_raw_parts`; borrows made side by side conflict.
+	fn result_part_loans(
+		&mut self,
+		call_expr: ExprIdx,
+		mode: BorrowMode,
+		from: &[LoanId],
+		ty: TypeIndex,
+	) -> LoanSlot {
+		let ty = self.body.shallow_resolve_ty(&self.sema.types, ty);
+		if let &Type::Tuple { elements } = self.sema.types.resolve(ty)
+			&& !elements.is_empty()
+		{
+			let parts: SmallVec<[LoanSlot; 4]> = (0..elements.len())
+				.map(|at| {
+					let part = self.sema.types.list(elements)[at];
+					self.result_part_loans(call_expr, mode, from, part)
+				})
+				.collect();
+			return self.graph.push_compound_slots(&parts);
+		}
 		let loans: SmallVec<[LoanSlot; 4]> = from
-			.into_iter()
-			.map(|parent| {
+			.iter()
+			.map(|&parent| {
 				let lent = *self.graph.loan(parent);
 				let origin = match lent.origin {
 					LoanOrigin::Place { place, .. } => LoanOrigin::Place {
@@ -2580,12 +2651,12 @@ impl OwnershipChecker<'_> {
 					| LoanOrigin::Static { .. }) => kept,
 				};
 				LoanSlot::Loan(self.graph.push_loan(Loan {
-					mode: borrow.mode,
+					mode,
 					origin,
 					parent: Some(parent),
 					// A `&mut` result is an address (checked with its
 					// signature), so it is no name for a stack place.
-					is_address: borrow.mode == BorrowMode::Exclusive
+					is_address: mode == BorrowMode::Exclusive
 						|| lent.is_address,
 				}))
 			})
@@ -4731,6 +4802,111 @@ mod tests {
 		for source in rejected {
 			let codes = check_with_helpers(source);
 			assert_eq!(codes, vec!["E2129"], "{source}");
+		}
+	}
+
+	/// An operation on a place accesses its root once, where the place's
+	/// walk names it, with what the operation does: a store through a
+	/// pointer is a write through it, not also a read of the pointer, and a
+	/// moved root is reported once.
+	#[test]
+	fn an_operation_on_a_place_accesses_its_root_once() {
+		let helpers = "
+			memory heap: u32;
+			func take(s: heap::*[u32]) {}
+			func lend(&mut s: heap::*[u32]) -> &mut{s} heap::*[u32] { loop {} }
+		";
+		let cases = [
+			// Through a pointer: store, compound store, borrow, address.
+			(
+				"func f(s: heap::*[u32]) -> u32 {
+					local &mut b = lend(&mut s);
+					s[0] = 1;
+					b[0]
+				}",
+				"E2130",
+			),
+			(
+				"func f(s: heap::*[u32]) -> u32 {
+					local &mut b = lend(&mut s);
+					s[0] += 1;
+					b[0]
+				}",
+				"E2130",
+			),
+			(
+				"func f(s: heap::*[u32]) -> u32 {
+					local &mut b = lend(&mut s);
+					local &mut c = s[1].&mut;
+					b[0] + c.*
+				}",
+				"E2130",
+			),
+			("func f(s: heap::*[u32]) { take(s); s[0] = 1; }", "E2129"),
+			("func f(s: heap::*[u32]) -> u32 { take(s); s[0] }", "E2129"),
+			// A local place: the walk names the local itself.
+			(
+				"func f() -> u32 {
+					local mut x = S{ a = 1, b = 2 };
+					local &mut r = &mut x;
+					local &q = &x.a;
+					r.a + q
+				}",
+				"E2130",
+			),
+		];
+		for (source, code) in cases {
+			let codes = check_with_helpers(&format!("{helpers}{source}"));
+			assert_eq!(codes, vec![code], "{source}");
+		}
+	}
+
+	/// Each part of a borrowed tuple result is its own reborrow of the
+	/// argument's loan, as a splitter such as `as_chunks_mut` gives them:
+	/// the `&mut` parts are used side by side, and each keeps the argument
+	/// locked while it is live.
+	#[test]
+	fn borrowed_tuple_result_parts_are_separate_loans() {
+		let helpers = "
+			memory heap: u32;
+			func split(&mut s: heap::*[u32]) -> &mut{s} (heap::*[u32], heap::*[u32]) {
+				loop {}
+			}
+		";
+		let accepted = [
+			"func f(s: heap::*[u32]) -> u32 {
+				local (&mut a, &mut b) = split(&mut s);
+				a[0] = 1;
+				b[0] = 2;
+				a[0] + b[0]
+			}",
+			// Once both parts are done, the argument is free again.
+			"func f(s: heap::*[u32]) -> u32 {
+				local (&mut a, &mut b) = split(&mut s);
+				a[0] = b[0];
+				s[0]
+			}",
+		];
+		for source in accepted {
+			let codes = check_with_helpers(&format!("{helpers}{source}"));
+			assert!(codes.is_empty(), "{source}: {codes:?}");
+		}
+		let rejected = [
+			"func f(s: heap::*[u32]) -> u32 {
+				local (&mut a, &mut b) = split(&mut s);
+				local n = s[0];
+				a[0] = n;
+				b[0]
+			}",
+			"func f(s: heap::*[u32]) -> u32 {
+				local (_, &mut b) = split(&mut s);
+				local n = s[0];
+				b[0] + n
+			}",
+		];
+		for source in rejected {
+			let codes = check_with_helpers(&format!("{helpers}{source}"));
+			assert_eq!(codes, vec!["E2130"], "{source}");
 		}
 	}
 

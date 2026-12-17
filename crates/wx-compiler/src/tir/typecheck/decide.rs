@@ -114,7 +114,8 @@ impl BodyContext<'_> {
 				*subject = self.body.resolve_ty(&mut self.sema.types, *subject);
 			}
 			TypeObligation::WellFormed { ty, .. }
-			| TypeObligation::ValueType { ty, .. } => {
+			| TypeObligation::ValueType { ty, .. }
+			| TypeObligation::ExclusiveResult { ty, .. } => {
 				*ty = self.body.resolve_ty(&mut self.sema.types, *ty);
 			}
 			TypeObligation::LengthFits { length, size, .. } => {

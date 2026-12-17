@@ -11494,8 +11494,7 @@ mod tests {
 			}
 			func overwrite(address: u32, v: u8) {
 				local a: heap::*[u8; 2] = intrinsics::transmute(address);
-				// TODO(borrow-bindings 5.3): a `&mut` result instead.
-				local slice: heap::*[u8] = intrinsics::transmute_copy(&a.as_slice());
+				local &mut slice = a.as_slice_mut();
 				slice[1] = v;
 			}
 			export {
@@ -11569,9 +11568,7 @@ mod tests {
 				idx: u32,
 				v: u32,
 			) {
-				// TODO(borrow-bindings 5.3): a `&mut` result instead.
-				local sub: heap::*[u32] =
-					intrinsics::transmute_copy(&s.subslice(start, len));
+				local &mut sub = s.subslice_mut(start, len);
 				sub[idx] = v;
 			}
 			func arr_sub() -> u16 {
@@ -11581,9 +11578,7 @@ mod tests {
 			}
 			func arr_sub_mut(address: u32, v: u16) {
 				local a: heap::*[u16; 3] = intrinsics::transmute(address);
-				// TODO(borrow-bindings 5.3): a `&mut` result instead.
-				local sub: heap::*[u16] =
-					intrinsics::transmute_copy(&a.subslice(1, 2));
+				local &mut sub = a.subslice_mut(1, 2);
 				sub[1] = v;
 			}
 			export {
@@ -11781,12 +11776,9 @@ mod tests {
 				local flat: heap::*[u16] =
 					ptr::slice_from_parts(intrinsics::transmute::<From = u32, Into = heap::*u16>(64), 12);
 				flat.fill(0);
-				// TODO(borrow-bindings 5.3): `&mut` results instead.
-				local (m, rest): (heap::*[[u16]], heap::*[u16]) =
-					intrinsics::transmute_copy(&flat.as_chunks(chunk));
+				local (&mut m, &mut rest) = flat.as_chunks_mut(chunk);
 				m[1][2] = 100;
-				local flattened: heap::*[u16] =
-					intrinsics::transmute_copy(&m.as_flattened());
+				local &mut flattened = m.as_flattened_mut();
 				flattened[0] = 5;
 				if (rest.len() != 0) { rest[rest.len() - 1] = 7 };
 				(flat[chunk + 2] + flat[0], flat[11])
@@ -11800,9 +11792,7 @@ mod tests {
 				local flat: wide::*[i64] =
 					ptr::slice_from_parts(intrinsics::transmute::<From = u64, Into = wide::*i64>(64), 6);
 				flat.fill(3);
-				// TODO(borrow-bindings 5.3): a `&mut` result instead.
-				local (m, _): (wide::*[[i64]], wide::*[i64]) =
-					intrinsics::transmute_copy(&flat.as_chunks(3));
+				local (&mut m, _) = flat.as_chunks_mut(3);
 				m[1][0] = 10;
 				(m.len(), m[1].&.len(), m.as_flattened()[3])
 			}

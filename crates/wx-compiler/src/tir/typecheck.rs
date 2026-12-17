@@ -8255,6 +8255,47 @@ mod tests {
 		}
 	}
 
+	/// A `&mut` result writes through: every part of its type's
+	/// `StackValue::Flat` has `CopyOut == ()`, so the solver decides, with
+	/// the bounds in scope, and a tuple's parts are asked one by one.
+	#[test]
+	fn exclusive_results_hold_only_parts_that_write_through() {
+		let prelude = "memory heap: u32;";
+		for source in [
+			"func f(&mut s: heap::*[u8]) -> &mut{s} heap::*u8 { loop {} }",
+			"func f(&mut s: heap::*[u8]) -> &mut{s} (heap::*[u8], heap::*[u8]) { loop {} }",
+			"func f(&mut s: heap::*[u8]) -> &mut{s} (heap::*u8, (), (heap::*u8,)) { loop {} }",
+			"type Bytes = heap::*[u8]; func f(&mut s: Bytes) -> &mut{s} Bytes { loop {} }",
+			"func f<P: StackValue::{ CopyOut == () }>(&mut p: P) -> &mut{p} P { loop {} }",
+		] {
+			let case = TestCase::new(&format!("{prelude} {source}"));
+			case.diagnostics().assert_no_errors();
+		}
+		for (source, label) in [
+			(
+				"func f(&mut s: heap::*[u8]) -> &mut{s} (heap::*u8, u32) { loop {} }",
+				"`(heap::*u8, u32)` holds `u32` by value",
+			),
+			(
+				"func f<T: StackValue>(&mut s: heap::*[u8]) -> &mut{s} T { loop {} }",
+				"`T` is a value borrowed exclusively",
+			),
+		] {
+			let case = TestCase::new(&format!("{prelude} {source}"));
+			case.diagnostics()
+				.assert_codes(&[DiagnosticCode::Unsupported]);
+			case.diagnostics().assert_error_saying(
+				"a `&mut` result must be an address for now",
+			);
+			let labels: Vec<_> = case.diagnostics().all()[0]
+				.labels
+				.iter()
+				.map(|label| label.message.clone())
+				.collect();
+			assert!(labels.iter().any(|m| m == label), "{source}: {labels:?}");
+		}
+	}
+
 	/// An impl's result borrows what the trait's does: the same mode of the
 	/// same parameter, or owned in both.
 	#[test]

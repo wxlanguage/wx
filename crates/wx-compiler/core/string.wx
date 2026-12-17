@@ -6,10 +6,9 @@ mod utf8;
 
 pub use utf8::Utf8Char;
 
-/// TEMPORARY until struct place parameters (borrow-bindings 5.2/5.3): what
+/// TEMPORARY until struct place parameters (borrow-bindings 5.2): what
 /// `value` borrows, as an owned copy the borrow checker no longer ties to its
-/// origin. `Chars` and `Builder` keep pointers derived from a borrow, and
-/// writing through a subslice needs a `&mut` result.
+/// origin. `Chars` keeps a pointer derived from a borrow of its string.
 func unborrowed<P: StackValue>(&value: P) -> P {
     transmute_copy(&value)
 }
@@ -334,8 +333,10 @@ impl<M: Memory> Builder<M> {
     #[inline]
     pub func finish(self: Self) -> M::*String {
         local Builder(buffer, len) = self;
-        // SAFETY: the first `len` bytes are valid UTF-8 (see `Builder`).
-        transmute(unborrowed(&buffer.subslice(0, len)))
+        local (address, _) = ptr::into_raw_parts(buffer);
+        // SAFETY: the first `len` bytes of the buffer the builder owned are
+        // valid UTF-8 (see `Builder`); the string now owns them.
+        ptr::from_flat_parts(address, len)
     }
 
     /// `self` with `text` written after its text, its ASCII lowercase
@@ -361,7 +362,7 @@ impl<M: Memory> Builder<M> {
         local Builder(buffer, cur_len) = self;
         local &bytes = text.as_bytes();
         local len = bytes.len();
-        local free = unborrowed(&buffer.subslice(cur_len, len));
+        local &mut free = buffer.subslice_mut(cur_len, len);
         loop (at: M::Size = 0) {
             if (at == len) { break };
             local b = bytes[at];
@@ -381,16 +382,16 @@ impl<M: Memory> Builder<M>: fmt::WriteStr {
     func write_str(self: Self, &text: M::*String) -> Self {
         local Builder(buffer, len) = self;
         local &bytes = text.as_bytes();
-        local dst = unborrowed(&buffer.subslice(len, bytes.len()));
-        dst.copy_from(&bytes);
+        buffer.subslice_mut(len, bytes.len()).copy_from(&bytes);
         Builder{ buffer, len = len + bytes.len() }
     }
 
     /// In UTF-8. Traps if `c` does not fit, without writing partial bytes.
     func write_char(self: Self, c: Char) -> Self {
         local Builder(buffer, len) = self;
-        local rest = unborrowed(&buffer.subslice(len, buffer.len() - len));
-        local written = c.encode_utf8().write_to(&mut rest);
+        local room = buffer.len() - len;
+        local &mut rest = buffer.subslice_mut(len, room);
+        local written = c.encode_utf8().write_to(rest);
         Builder{ buffer, len = len + written }
     }
 }

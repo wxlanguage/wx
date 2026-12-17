@@ -2600,7 +2600,7 @@ impl Semantics {
 	}
 
 	/// `<ty as StackValue>::Flat`, through the normalization cache as `Repr`.
-	fn stack_value_flat(
+	pub(super) fn stack_value_flat(
 		&mut self,
 		strings: &StringInterner,
 		assumption_context: AssumptionEnvIdx,

@@ -153,6 +153,17 @@ pub(super) enum TypeObligation {
 		ty: TypeIndex,
 		reference: SourceSpan,
 	},
+	/// A `&mut` result, `-> &mut{p} T`, writes through: every part of
+	/// `T`'s `StackValue::Flat` has `CopyOut == ()`, as an address does, so
+	/// the loan's end writes nothing back. A part held by value would need
+	/// that write-back (`notes/borrow-bindings.md`, 5.4). The tuple itself
+	/// is no place of `p`, so only its parts are asked, unlike a `&mut`
+	/// parameter of a tuple, whose `CopyOut` is the tuple.
+	ExclusiveResult {
+		frame: GenericFrameIdx,
+		ty: TypeIndex,
+		reference: SourceSpan,
+	},
 	/// `Projection::name` was written, and the projection's declared bounds do
 	/// not name `key`. A member is never selected through the projection's
 	/// value, so the type was lowered to `ERROR`; what its value has depends
@@ -542,6 +553,28 @@ impl Semantics {
 					Err(SolverError::Pending) => Err(()),
 				}
 			}
+			TypeObligation::ExclusiveResult {
+				frame,
+				ty,
+				reference,
+			} => {
+				let env = self.normalize_env(strings, frame);
+				match self.check_exclusive_result(strings, env, ty, reference) {
+					Ok(()) | Err(SolverError::Poisoned) => Ok(()),
+					Err(SolverError::Cycle(cycle)) => {
+						let diagnostic = self
+							.cycle_diagnostic(strings, env, &cycle, reference);
+						self.diagnostics.push(diagnostic);
+						Ok(())
+					}
+					Err(SolverError::Overflow) => {
+						self.diagnostics
+							.push(self.overflow_diagnostic(reference));
+						Ok(())
+					}
+					Err(SolverError::Pending) => Err(()),
+				}
+			}
 			TypeObligation::ProjectionMember {
 				frame,
 				projection,
@@ -631,6 +664,82 @@ impl Semantics {
 		);
 		self.diagnostics.push(diagnostic);
 		Err(SolverError::Poisoned)
+	}
+
+	/// `TypeObligation::ExclusiveResult`: the first flat part of `ty` whose
+	/// `CopyOut` is not `()` is reported. A part the solver cannot answer
+	/// yet (a parameter or projection without a bound saying so) is a value
+	/// for all the signature shows. A type that is no `StackValue` is
+	/// `TypeObligation::ValueType`'s to report.
+	fn check_exclusive_result(
+		&mut self,
+		strings: &StringInterner,
+		env: AssumptionEnvIdx,
+		ty: TypeIndex,
+		reference: SourceSpan,
+	) -> Result<(), SolverError> {
+		let flat = self.stack_value_flat(strings, env, ty)?;
+		// A flat type left symbolic is over the flat tuple of the parts
+		// found: `<(T, u32) as StackValue>::Flat` has the parts `T`, `u32`.
+		let flat = match self.types.projection(flat) {
+			Some(projection)
+				if Some(projection.declaration)
+					== self.decls.intrinsics.stack_value_flat =>
+			{
+				projection.base
+			}
+			_ => flat,
+		};
+		let parts: SmallVec<[TypeIndex; 4]> = match *self.types.resolve(flat) {
+			Type::Tuple { elements } => {
+				self.types.list(elements).iter().copied().collect()
+			}
+			_ => SmallVec::from_slice(&[flat]),
+		};
+		for part in parts {
+			if self.stack_value_copy_out(strings, env, part)? != TypeIndex::UNIT
+			{
+				let diagnostic = self.exclusive_value_result_diagnostic(
+					strings, env, ty, part, reference,
+				);
+				self.diagnostics.push(diagnostic);
+				return Err(SolverError::Poisoned);
+			}
+		}
+		Ok(())
+	}
+
+	/// E2085: a `&mut` result holds `part` by value; its write-back when the
+	/// loan ends is not built yet.
+	fn exclusive_value_result_diagnostic(
+		&mut self,
+		strings: &StringInterner,
+		env: AssumptionEnvIdx,
+		ty: TypeIndex,
+		part: TypeIndex,
+		reference: SourceSpan,
+	) -> Diagnostic<FileId> {
+		let formatter = self.type_formatter_in(strings, env);
+		let label = if part == ty {
+			format!(
+				"`{}` is a value borrowed exclusively",
+				formatter.display_type(ty)
+			)
+		} else {
+			format!(
+				"`{}` holds `{}` by value",
+				formatter.display_type(ty),
+				formatter.display_type(part),
+			)
+		};
+		Diagnostic::error()
+			.with_code(DiagnosticCode::Unsupported.code())
+			.with_message("a `&mut` result must be an address for now")
+			.with_label(reference.primary_label().with_message(label))
+			.with_note(
+				"return a pointer into memory, `&mut{p} M::*T`, or a `&` result"
+					.to_string(),
+			)
 	}
 
 	/// E2046: `ty`, held by value at `reference`, is no `StackValue` because

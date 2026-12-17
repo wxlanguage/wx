@@ -1034,9 +1034,12 @@ func first_mut(&mut self: M::*[T]) -> &mut{self} M::*T;
 
 - Scope: the origin is one borrowing parameter, a bare name: no field paths,
   no `&{_}`, no struct place parameters. `&{p}` for any content (a stack
-  origin gives a frozen copy); `&mut{p}` only where the result's `CopyOut` is
-  `()`, so only addresses: a stack `&mut` result needs a write-back at the end
-  of its loan (5.4).
+  origin gives a frozen copy); `&mut{p}` only where every part of the
+  result's `StackValue::Flat` has `CopyOut == ()`, so only addresses and
+  tuples of them: a stack `&mut` result needs a write-back at the end of its
+  loan (5.4). The tuple is no place of `p`, so its parts are asked, unlike a
+  `&mut` parameter of a tuple, whose `CopyOut` is the tuple. The solver
+  decides it as `TypeObligation::ExclusiveResult`, with the bounds in scope.
 - Data model: a result mode and origin parameter on the function signature,
   beside the parameter modes; nothing in `TypeInterner`, as borrow metadata
   is kept today (`tir/ownership.rs`). Designed so that 5.2 makes it sugar for
@@ -1071,12 +1074,19 @@ func first_mut(&mut self: M::*[T]) -> &mut{self} M::*T;
     gone.
   - A borrow of a temporary or a computed pointer reborrows what that value
     holds (`a.subslice(..).first()` still borrows `a`).
-  - Core's slice and string accessors return `&{self}`. Core keeps pointers
-    derived from borrows only through a TEMPORARY `unborrowed` helper
-    (`core/string.wx`, `transmute_copy`): `Chars`, `Builder`, and writes
-    through a subslice. Tests writing through `subslice`, `as_chunks`,
-    `as_flattened` and `as_vectors` launder the same way, marked
-    `TODO(borrow-bindings 5.3)`.
+  - Core's slice and string accessors return `&{self}`, and their writable
+    twins `&mut{self}` (2026-12-17): `first_mut`, `last_mut`,
+    `subslice_mut`, `as_chunks_mut`, `as_vectors_mut`, `as_flattened_mut`,
+    `Array::as_slice_mut`. The splitters return a tuple of parts.
+  - Each tuple part of a borrowed result is its own reborrow of the
+    argument's loans (`result_part_loans`), so the `&mut` parts of a
+    splitter are used side by side, and each locks the argument while live.
+    Safe code cannot build overlapping parts: the second borrow conflicts
+    with the first. Overlap needs raw parts, the trust of `from_raw_parts`.
+  - `Builder` owns its buffer, so it writes through `subslice_mut` and
+    `finish` narrows it with `ptr::into_raw_parts` / `from_flat_parts`.
+    Only `Chars`, which holds a borrow of its string, keeps the TEMPORARY
+    `unborrowed` helper (`core/string.wx`) until 5.2.
   - `String::from_utf8` and `from_utf8_unchecked` borrow their bytes
     (`-> &{bytes} M::*Self`), as Rust's `str::from_utf8`.
 - Static data (decided and implemented 2026-12-16). Removing `M::&T` in
@@ -1122,8 +1132,9 @@ func first_mut(&mut self: M::*[T]) -> &mut{self} M::*T;
 - Known rough edges:
   - `&x` of a `Copy` value returned directly is E2131, while
     `local &r = &x; r` returns a copy.
-  - The TEMPORARY `unborrowed` helper in `core/string.wx` and the
-    `TODO(borrow-bindings 5.3)` launders in tests.
+  - The TEMPORARY `unborrowed` helper in `core/string.wx`, for `Chars`.
+  - No two-phase borrows: `buf.subslice_mut(at, buf.len() - at)` reads
+    `buf` after its exclusive receiver borrow; compute the length first.
 
 **5.2 Struct place parameters.** `Encoder<&mut{buf}>`, iterators over
 slices, parsers over a buffer. Origins become part of `Type`: place

@@ -268,9 +268,7 @@ fn vectors_are_loaded_and_stored_in_place() {
 				intrinsics::transmute::<From = u64, Into = wide::*f32>(at),
 				len,
 			);
-			// TODO(borrow-bindings 5.3): a `&mut` result instead.
-			local (vectors, tail): (wide::*[f32x4], wide::*[f32]) =
-				intrinsics::transmute_copy(&values.as_vectors());
+			local (&mut vectors, &mut tail) = values.as_vectors_mut();
 			loop (i: u64 = 0) {
 				if (i == vectors.len()) { break };
 				vectors[i] = vectors[i] * f32x4::splat(2.0);
