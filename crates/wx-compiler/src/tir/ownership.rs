@@ -839,7 +839,7 @@ pub(super) fn check_body_ownership(
 		checker.hold_incoming_loans();
 		let root = body.root();
 		let root_slot = checker.check_expr(root, &mut state, UseKind::Move);
-		checker.check_return(root_slot, body.span(root));
+		checker.check_return(root, root_slot);
 	}
 
 	graph
@@ -1318,12 +1318,73 @@ impl OwnershipChecker<'_> {
 		);
 	}
 
+	/// A shared read of a `Copy` value given to an owned slot is copied,
+	/// as if by `Clone::clone(&self) -> Self`, which takes the read itself:
+	/// `&x` written there is the read the copy takes anyway. That is the
+	/// meaning only; lowering uses the value's bits again, with no call.
+	/// The slot holds nothing then, and the read's loan ends at once. Not
+	/// for `&mut`, whose writes would be lost, nor for an address, which
+	/// would launder the borrow (`notes/borrow-bindings.md`, "A shared
+	/// borrow of a `Copy` stack value is the value itself").
+	fn copied(&mut self, slot: LoanSlot, ty: TypeIndex) -> LoanSlot {
+		let LoanSlot::Loan(id) = slot else {
+			return slot;
+		};
+		let loan = *self.graph.loan(id);
+		if loan.mode == BorrowMode::Shared
+			&& !loan.is_address
+			&& self.is_copy(ty)
+		{
+			LoanSlot::Owned
+		} else {
+			slot
+		}
+	}
+
+	/// `copied` for each part of a tuple of values whose parts are owned
+	/// slots of their own: a struct's fields, a call's arguments.
+	fn copied_parts(&mut self, slot: LoanSlot, ty: TypeIndex) -> LoanSlot {
+		let LoanSlot::Compound(range) = slot else {
+			return self.copied(slot, ty);
+		};
+		let ty = self.body.shallow_resolve_ty(&self.sema.types, ty);
+		let &Type::Tuple { elements } = self.sema.types.resolve(ty) else {
+			return slot;
+		};
+		let parts: SmallVec<[LoanSlot; 4]> = self
+			.graph
+			.compound_slots(range)
+			.iter()
+			.copied()
+			.zip(self.sema.types.list(elements).iter().copied())
+			.collect::<SmallVec<[(LoanSlot, TypeIndex); 4]>>()
+			.into_iter()
+			.map(|(part, part_ty)| self.copied(part, part_ty))
+			.collect();
+		self.graph.push_compound_slots(&parts)
+	}
+
 	fn check_no_escape(
 		&mut self,
 		slot: LoanSlot,
+		ty: TypeIndex,
 		at_span: TextSpan,
 		escape: Escape,
 	) {
+		let slot = match escape {
+			// Each part is an owned slot of its own: a field, an argument.
+			Escape::StructField | Escape::FunctionReference => {
+				self.copied_parts(slot, ty)
+			}
+			// A tuple holding borrows keeps them: its elements are no
+			// owned slots.
+			Escape::OwnedArgument => slot,
+			Escape::ArrayElement
+			| Escape::ArrayRepeat
+			| Escape::Static
+			| Escape::Assign
+			| Escape::Store => self.copied(slot, ty),
+		};
 		// Static data may hold static data: both live as long, and both
 		// are read-only.
 		let into_static = matches!(
@@ -1665,6 +1726,7 @@ impl OwnershipChecker<'_> {
 					let slot = self.check_expr(elem, state, UseKind::Move);
 					self.check_no_escape(
 						slot,
+						self.body.ty(elem),
 						self.body.span(elem),
 						Escape::ArrayElement,
 					);
@@ -1676,6 +1738,7 @@ impl OwnershipChecker<'_> {
 				let slot = self.check_expr(value, state, UseKind::Move);
 				self.check_no_escape(
 					slot,
+					self.body.ty(value),
 					self.body.span(value),
 					Escape::ArrayRepeat,
 				);
@@ -1689,6 +1752,7 @@ impl OwnershipChecker<'_> {
 				let slot = self.check_expr(value, state, UseKind::Move);
 				self.check_no_escape(
 					slot,
+					self.body.ty(value),
 					self.body.span(value),
 					Escape::Static,
 				);
@@ -1742,6 +1806,7 @@ impl OwnershipChecker<'_> {
 				let slot = self.check_expr(fields, state, UseKind::Move);
 				self.check_no_escape(
 					slot,
+					self.body.ty(fields),
 					self.body.span(fields),
 					Escape::StructField,
 				);
@@ -1773,6 +1838,7 @@ impl OwnershipChecker<'_> {
 				let slot = self.check_expr(args, state, UseKind::Move);
 				self.check_no_escape(
 					slot,
+					self.body.ty(args),
 					self.body.span(args),
 					Escape::FunctionReference,
 				);
@@ -2019,7 +2085,7 @@ impl OwnershipChecker<'_> {
 			ExprKind::Return { value } => {
 				if let Some(value) = value {
 					let slot = self.check_expr(value, state, UseKind::Move);
-					self.check_return(slot, self.body.span(value));
+					self.check_return(value, slot);
 				}
 				state.reachable = false;
 				LoanSlot::Owned
@@ -2034,6 +2100,7 @@ impl OwnershipChecker<'_> {
 				let val_slot = self.check_expr(value, state, UseKind::Move);
 				self.check_no_escape(
 					val_slot,
+					self.body.ty(value),
 					self.body.span(value),
 					Escape::Assign,
 				);
@@ -2045,6 +2112,7 @@ impl OwnershipChecker<'_> {
 				let val_slot = self.check_expr(value, state, UseKind::Move);
 				self.check_no_escape(
 					val_slot,
+					self.body.ty(value),
 					self.body.span(value),
 					Escape::Store,
 				);
@@ -2700,12 +2768,14 @@ impl OwnershipChecker<'_> {
 	/// declares, of the parameter it names, in a mode no stronger. An owned
 	/// value may be declared borrowed: its caller only gets more
 	/// restricted.
-	fn check_return(&mut self, slot: LoanSlot, at_span: TextSpan) {
+	fn check_return(&mut self, value: ExprIdx, slot: LoanSlot) {
 		let declared =
 			self.sema.functions[usize::from(self.function)].result_ownership();
 		if declared == ResultOwnership::Error {
 			return;
 		}
+		let at_span = self.body.span(value);
+		let slot = self.copied(slot, self.body.ty(value));
 		let mut wrong = None;
 		self.graph.for_each_loan(slot, |loan_id| {
 			if wrong.is_none() && !self.is_declared_result(loan_id, declared) {
@@ -2965,6 +3035,10 @@ impl OwnershipChecker<'_> {
 		arg_span: TextSpan,
 		arg_ty: TypeIndex,
 	) {
+		let given = match expected {
+			BindingMode::Owned => self.copied(given, arg_ty),
+			BindingMode::Borrowed(_) => given,
+		};
 		match (expected, given) {
 			(_, LoanSlot::Error) | (BindingMode::Owned, LoanSlot::Owned) => {}
 			(BindingMode::Borrowed(exp_mode), LoanSlot::Loan(loan_id)) => {
@@ -3035,6 +3109,7 @@ impl OwnershipChecker<'_> {
 				if expected.is_owned() {
 					self.check_no_escape(
 						given,
+						arg_ty,
 						arg_span,
 						Escape::OwnedArgument,
 					);
@@ -3051,6 +3126,10 @@ impl OwnershipChecker<'_> {
 		at: ExprIdx,
 		state: &mut FlowState,
 	) {
+		let slot = match self.body.local(local).mode {
+			BindingMode::Owned => self.copied(slot, self.body.local(local).ty),
+			BindingMode::Borrowed(_) => slot,
+		};
 		let slot = self.check_declared_mode(local, slot);
 		self.hand_over(slot, at, state);
 		state.initialized.insert(local);
@@ -4397,10 +4476,12 @@ mod tests {
 		);
 		assert_eq!(codes, vec!["E2131"]);
 
-		// Returning a borrow from an owned result -> E2131.
+		// Returning a borrow from an owned result -> E2131. (A `Copy`
+		// value would be copied.)
 		let codes = check_codes(
 			r#"
-			func bad(x: u32) -> u32 { &x }
+			struct Token(id: u32);
+			func bad(&t: Token) -> Token { &t }
 			"#,
 		);
 		assert_eq!(codes, vec!["E2131"]);
@@ -4408,8 +4489,9 @@ mod tests {
 		// Storing a borrow in a struct field -> E2131.
 		let codes = check_codes(
 			r#"
-			struct Holder(v: u32);
-			func bad(x: u32) -> Holder { Holder{ v = &x } }
+			struct Token(id: u32);
+			struct Holder(t: Token);
+			func bad(&t: Token) -> Holder { Holder{ t = &t } }
 			"#,
 		);
 		assert_eq!(codes, vec!["E2131"]);
@@ -4805,6 +4887,67 @@ mod tests {
 		}
 	}
 
+	/// An owned slot given a shared read of a `Copy` value copies it, as
+	/// if by `Clone::clone`: a name passed bare and `&x` written are the
+	/// same read, so the result, an owned binding, an
+	/// owned parameter and a field all accept both. `&mut`, a non-`Copy`
+	/// value and a type not known `Copy` stay borrows, and a binding
+	/// declared `&` keeps its loan.
+	#[test]
+	fn an_owned_slot_copies_a_shared_read_of_a_copy_value() {
+		let helpers = "
+			struct P(x: u32);
+			impl P: Copy {}
+			func take(v: P) -> u32 { v.x }
+			func take_u32(v: u32) -> u32 { v }
+		";
+		let accepted = [
+			"func f(&p: P) -> P { &p }",
+			"func f(&p: P) -> P { local &r = &p; r }",
+			"func f() -> u32 { local x: u32 = 1; &x }",
+			"func f() -> u32 { local x: u32 = 1; local y: u32 = &x; y }",
+			"func f(&p: P) -> u32 { take(&p) }",
+			"func f(&p: P) -> u32 { take(p) }",
+			"func f() -> P { local x: u32 = 1; P{ x = &x } }",
+			"func f<T: Copy>(&v: T) -> T { &v }",
+			// The copy owns its value: `x` is not borrowed by `y`.
+			"func f() -> u32 {
+				local mut x: u32 = 1;
+				local y: u32 = &x;
+				x = 2;
+				y
+			}",
+		];
+		for source in accepted {
+			let codes = check_with_helpers(&format!("{helpers}{source}"));
+			assert!(codes.is_empty(), "{source}: {codes:?}");
+		}
+		let rejected = [
+			(
+				"func f() -> u32 { local mut x: u32 = 1; take_u32(&mut x) }",
+				"E2131",
+			),
+			(
+				"func f() -> u32 { local t = Token{ id = 1 }; consume(&t) }",
+				"E2131",
+			),
+			("func f<T: StackValue>(&v: T) -> T { &v }", "E2131"),
+			(
+				"func f() -> u32 {
+					local mut x: u32 = 1;
+					local &y = &x;
+					x = 2;
+					y
+				}",
+				"E2130",
+			),
+		];
+		for (source, code) in rejected {
+			let codes = check_with_helpers(&format!("{helpers}{source}"));
+			assert_eq!(codes, vec![code], "{source}");
+		}
+	}
+
 	/// An operation on a place accesses its root once, where the place's
 	/// walk names it, with what the operation does: a store through a
 	/// pointer is a write through it, not also a read of the pointer, and a
@@ -5158,7 +5301,10 @@ mod tests {
 				"E2132",
 			),
 			// The function's own body: `return`'s rule reports it, once.
-			("func f() -> u32 { local x: u32 = 1; &x }", "E2131"),
+			(
+				"func f() -> Token { local t = Token{ id = 1 }; &t }",
+				"E2131",
+			),
 		];
 		for (source, code) in rejected {
 			assert_eq!(check_with_helpers(source), vec![code], "{source}");

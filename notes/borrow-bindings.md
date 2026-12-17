@@ -120,14 +120,27 @@ binding holds:
   implicitly: `look(1 + 2)`.
 - **A shared borrow of a `Copy` stack value is the value itself** (decided
   and implemented 2026-12-17). It lowers to a copy, and neither side can
-  observe the difference, so the `&` would say nothing: `look(a)` lends an
-  owned `a: u32` to a `&` parameter, and `take(r)` or `local b: u32 = r`
-  copies out of `local &r = &a` (what `r` borrows stays borrowed while `r`
-  is live). Not for `&mut`, which stays marked both ways (`look(x)` with
-  `&mut x` is a mismatch, written `look(&x)`), and not for an address: a
-  `&{s} M::*T` copied into an owned slot would launder the borrow. A callee
-  changing a `Copy` parameter between owned and `&` no longer shows at its
-  calls, which is harmless for the same reason. Method receivers are borrowed by the method's
+  observe the difference, so the `&` would say nothing. The model for a
+  copy is `Clone::clone(&self) -> Self`, which takes a shared read and
+  gives an owned value: wherever an owned slot (a result, an owned binding
+  or parameter, a field, a memory store) gets a shared read of a `Copy`
+  value, it gets a copy, as if `clone` were applied. That is the meaning,
+  not the lowering: no call is made, a `Copy` value's bits are used again
+  (a second `local.get`), as "`Clone` and `Copy`" says. The read may be a
+  name passed bare (`local b: u32 = r` with `local &r = &a`,
+  `take(r)`), an owned name, or `&x` written (`-> u32 { &x }`,
+  `take(&p)`, `local y: u32 = &x`): `&x` there is the read the copy takes
+  anyway, redundant, which the redundant-borrow lint reports. The copy owns
+  its value, so `x` is not borrowed by `y`; a binding declared `&` keeps
+  the loan, and `x` stays frozen while it is live. In the other direction
+  `look(a)` lends an owned `a: u32` to a `&` parameter with no marker: a
+  shared read of a `Copy` value needs none. Not for `&mut`, which stays
+  marked both ways (`look(x)` with `&mut x` is a mismatch, written
+  `look(&x)`), and not for an address: a `&{s} M::*T` copied into an owned
+  slot would launder the borrow. A tuple's elements are no owned slots: a
+  tuple holding `&x` holds the borrow. A callee changing a `Copy` parameter
+  between owned and `&` no longer shows at its calls, which is harmless for
+  the same reason. Method receivers are borrowed by the method's
   declared mode: `c.add(2)`.
 - A borrowed binding cannot also be `mut` ("write `&mut` in place of
   `mut`").
@@ -444,12 +457,19 @@ Linearity itself (exactly-once vs at-most-once, `Drop`) is separate work; see
 
 ### `Clone` and `Copy`
 
-```wx
-pub trait Clone: StackValue {
-    func clone(&self: Self) -> Self;
-}
+> `Copy` is implemented (`pub trait Copy: StackValue {}` in core). `Clone`
+> is designed, not implemented (revised 2026-12-17): a `clone(&self) -> Self`
+> taking no allocator, as Rust's, cannot be written for the types that need
+> it, since WX has no global allocator. It waits for how containers hold
+> their allocator (5.2, `Cell` and arenas); nothing needs it before then.
 
-pub trait Copy: Clone {}
+```wx
+pub trait Copy: StackValue {}
+
+// Designed, not in core:
+pub trait Clone: StackValue {
+    func clone_in<A: Allocator>(&self: Self, &mut alloc: A::Mem::*A) -> Self;
+}
 ```
 
 This is the shape `notes/structural-eq.md` decided for equality, and the
@@ -459,7 +479,7 @@ rules carry over from there:
 |---|---|---|
 | structural, compiler-implemented | `Eq` | `Copy` |
 | guarantees | equal exactly when the fields are | the duplicated bits are a valid second value |
-| written by users, guarantees nothing | `PartialEq` (`eq`) | `Clone` (`clone`) |
+| written by users, guarantees nothing | `PartialEq` (`eq`) | `Clone` (`clone_in`) |
 | the compiler supplies, for a structural type | `PartialEq`, field by field | `Clone`, bitwise |
 | writing the user trait for a structural type | an error | an error |
 
@@ -468,15 +488,46 @@ rules carry over from there:
   acceptable only because it costs nothing and is always valid. A method
   would run user code invisibly at every second use of a variable, and a
   user-written body could not guarantee that duplicating bits is valid.
+  `Clone::clone` is still the model for what a copy means (see "A shared
+  borrow of a `Copy` stack value is the value itself"), never a call.
 - **`Clone` is explicit duplication** with any logic: a `Vec` cannot be
-  `Copy`, since its bits hold an owning pointer, but its `clone` can allocate
-  and copy the elements. The cost shows at the call. `clone(&self) -> Self`
-  is the borrowing form of linear logic's `(self) -> (Self, Self)`.
+  `Copy`, since its bits hold an owning pointer, but its `clone_in` can
+  allocate and copy the elements. The cost shows at the call.
+  `clone_in(&self, …) -> Self` is the borrowing form of linear logic's
+  `(self) -> (Self, Self)`.
+- **The allocator is the call's, and the method is generic over it**, as
+  Rust's `Hash::hash<H: Hasher>` is over its hasher: the caller lends an
+  allocator for the call, one `&mut` loan, and generic code bounds `T:
+  Clone`, not a trait parameter. Allocation stays visible at the call, as
+  in `new_in(&mut allocator)` (`lib/wasi`).
+- **Open: the memory.** What a value owns lives in a memory its type names,
+  so a `Vec<M, T>` can only be cloned by an allocator for `M`. A method
+  generic in the trait accepts every allocator, and an impl cannot narrow
+  its bounds (trait impl conformance, the E0276-style rule), so either:
+  - the trait states the relation: `A: Allocator::{ Mem == Self::Mem }`,
+    with `type Mem: Memory` on `Clone`. One memory per clonable type,
+    awkward for plain data owning nothing and wrong for a type owning
+    parts in two memories; or
+  - the trait takes the allocator as a parameter, `CloneIn<A>`, and the
+    impl picks the allocators that fit: `impl<M, T, A: Allocator::{ Mem ==
+    M }> Vec<M, T>: CloneIn<A>`. Still one impl per trait per type
+    constructor.
+  Decide with the first generic container, which is the case that tests it.
+- **`Copy` is not a subtrait of `Clone`**: a `Copy` type (a primitive, an
+  enum, an item) has no allocator to take. The relation runs the other
+  way: a `Copy` value is duplicable in every context, so **the compiler
+  supplies `clone_in` for every `Copy` type**, ignoring the allocator and
+  using the bits again. A written `impl Clone` for a type with `impl Copy`
+  is an error: one duplication, never two that disagree. Generic code
+  bounded by `T: Clone` accepts every `Copy` type.
+- **A container's own `clone()`**, forwarding an allocator it stores, is
+  convenience over `clone_in`. It needs a stored allocator handle that
+  several values can share: a stored `&mut{arena}` has one holder (5.2),
+  and a clone would be a second. So it waits for shareable allocator
+  handles (`Cell` and arenas); `examples/vec` stores a raw
+  `RawPtr<heap, BumpAllocator>` meanwhile, which the checker does not see.
 - **`Clone` needs `StackValue`**, as `PartialEq` does: it returns `Self` by
   value, and a slice cannot be one.
-- **For a `Copy` type the compiler supplies `clone`**, bitwise. A written
-  `impl Clone` for a type with `impl Copy` is an error: one `clone`, never two
-  that disagree. Generic code bounded by `T: Clone` accepts every `Copy` type.
 
 Who is `Copy`:
 
@@ -1009,7 +1060,8 @@ each step below is either invisible to users or enforceable on its own:
    examples measures what borrow modes must cover.
 4. **Borrow modes**: `.&` / `.&mut` on any place, `&` / `&mut` parameters,
    marked arguments, the checking rule with whole-root origins, `&mut`
-   copy-out lowering, `Copy: Clone`. Moves become errors here.
+   copy-out lowering, `Copy: Clone` (superseded: `Copy` stands alone, see
+   "`Clone` and `Copy`"). Moves become errors here.
 5. **Origins in results and types**, in milestones (below): borrowed
    results, struct place parameters, shared borrows `Copy` and containers,
    path origins, self-relative origins.
@@ -1130,8 +1182,6 @@ func first_mut(&mut self: M::*[T]) -> &mut{self} M::*T;
   a parameter that should borrow; the rest need 5.2 and 5.3; writes through
   subslices need `&mut` results of core accessors.
 - Known rough edges:
-  - `&x` of a `Copy` value returned directly is E2131, while
-    `local &r = &x; r` returns a copy.
   - The TEMPORARY `unborrowed` helper in `core/string.wx`, for `Chars`.
   - No two-phase borrows: `buf.subslice_mut(at, buf.len() - at)` reads
     `buf` after its exclusive receiver borrow; compute the length first.
@@ -1232,7 +1282,9 @@ live across a throwing call, or both.
   only read), like `unnecessary_mutability`. It is not always redundant: `r`
   can be given to a binding declared `&mut`.
 - A lint for a redundant borrow (planned 2026-12-16): `look(&x)` with `x`
-  declared `&` borrows a borrow; `look(x)` passes it as declared. Not
+  declared `&` borrows a borrow; `look(x)` passes it as declared. Likewise
+  `&x` of a `Copy` value given to an owned slot, which copies it: remove the
+  `&`. Not
   redundant when it changes the mode: `look(&r)` with `r` declared `&mut`
   lends a shared borrow, which is the only way to write that. Possible now
   that a binding's declared mode is what it holds (see "The mode describes
