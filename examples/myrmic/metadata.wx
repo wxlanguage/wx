@@ -10,7 +10,7 @@
 // Returning `HandlerResult::Ok` (`0`) commits the handler's transaction;
 // returning `HandlerResult::Err` (`-1`) rolls it back and surfaces any message
 // reported via `report_error`.
-use super::{M, host};
+use super::{M, empty_bytes, host, unborrowed};
 use super::host::{LogLevel, Result, Status};
 use super::postcard::{Decoded, Decoder, Encoder};
 
@@ -58,7 +58,7 @@ impl Sri {
 
     /// Reads 16 big-endian UUID bytes from a fixed 16-byte array.
     pub func from_array(&bytes: M::*[u8; 16]) -> Self {
-        local slice = bytes.subslice(0, 16);
+        local &slice = bytes.subslice(0, 16);
         Self{ hi = read_be_u64(&slice, 0), lo = read_be_u64(&slice, 8) }
     }
 
@@ -113,7 +113,7 @@ impl Sri {
     /// Formats `self` as lowercase hyphenated UUID text (36 ASCII bytes) into `dst`.
     pub func format_uuid(self: Self, &mut dst: M::*[u8]) -> Result<M::*[u8]> {
         if (dst.len() < Self::UUID_STR_LEN) {
-            return Result::err(Status::ENOMEM, "");
+            return Result::err(Status::ENOMEM, empty_bytes());
         }
         // Bytes 0..4 (8 hex chars)
         write_hex_u64(&mut dst, 0, self.hi >> 32, 8);
@@ -129,7 +129,7 @@ impl Sri {
         dst[23] = '-';
         // Bytes 10..16 (12 hex chars)
         write_hex_u64(&mut dst, 24, self.lo & 0xFFFF_FFFF_FFFF, 12);
-        Result::ok(dst.subslice(0, Self::UUID_STR_LEN))
+        Result::ok(unborrowed(&dst.subslice(0, Self::UUID_STR_LEN)))
     }
 }
 

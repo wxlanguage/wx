@@ -40,7 +40,7 @@ import "wasi_snapshot_preview1" as wasi {
     use super::*;
     func fd_write(
         fd: FileDescriptor,
-        io_vecs: heap::*[heap::*[u8]],
+        &io_vecs: heap::*[heap::*[u8]],
         bytes_written: heap::*u32,
     ) -> Errno;
 }
@@ -48,7 +48,7 @@ import "wasi_snapshot_preview1" as wasi {
 func main() {
     // A one-element list of buffers. In memory it is the pair (address,
     // length) that WASI calls an iovec.
-    local io_vecs: heap::*[heap::*[u8]] = ["Hello, world!\n"];
+    local &io_vecs: heap::*[heap::*[u8]] = ["Hello, world!\n"];
     // fd_write reports how many bytes it wrote through a pointer, so it needs
     // a writable u32: the first word after the static data.
     local written = heap::DATA_END;

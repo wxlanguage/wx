@@ -61,7 +61,7 @@ func decide(packet: host::io::*[u8]) -> Verdict {
     local protocol = packet[1];
     local port = be16(&packet, 2);
 
-    local table = RULES;
+    local &table = RULES;
     loop (i: u32 = 0) {
         if (i == table.len()) { break Verdict::Drop };
         if ((table[i] == 0 || table[i] == protocol)

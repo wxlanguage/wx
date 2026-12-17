@@ -1,5 +1,5 @@
 // Socket gateway routing wrappers (`gateway` namespace).
-use super::{M, host};
+use super::{M, host, unborrowed};
 use super::db::Scope;
 use super::host::{Option, Status};
 use super::postcard::Encoder;
@@ -14,8 +14,8 @@ pub enum Fallback(pub value: u32) {
 /// serves its own gateway static assets from.
 pub func asset_scope(sri_str: M::*[u8]) -> Scope {
     Scope::public_in(
-        "gw",
-        Option::some("gateway-assets"),
+        unborrowed(&"gw"),
+        Option::some(unborrowed(&"gateway-assets")),
         Option::some(sri_str),
     )
 }

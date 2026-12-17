@@ -52,7 +52,7 @@ func ascii_upper(res: Response, &text: Input) -> Response {
     }
 }
 
-func quack(index: u32) -> telegram::Text {
+func quack(index: u32) -> &{static} telegram::Text {
     match (index) {
         0 => "Quack.",
         1 => "Quack quack!",
@@ -61,7 +61,7 @@ func quack(index: u32) -> telegram::Text {
 }
 
 func show_repeat(res: Response, &args: Input) -> Response {
-    local (count_word, text) = telegram::split_word(&telegram::trim(&args));
+    local (&count_word, &text) = telegram::split_word(&telegram::trim(&args));
     local count = telegram::parse_u32(&count_word).unwrap_or(0);
     if (count < 1 || count > 20 || text.len() == 0) {
         return res.text("Usage: /repeat <n> <text>, with 1<=n<=20.");
@@ -85,10 +85,10 @@ impl Duck: telegram::Bot {
         res: Response,
         ctx: telegram::Context,
         action: Action,
-        args: Input,
+        &args: Input,
     ) -> Response {
         _ = ctx;
-        local text = telegram::trim(&args);
+        local &text = telegram::trim(&args);
         match (action) {
             Action::Start => start_message(res),
             Action::Help => help_text(res),
@@ -116,7 +116,7 @@ impl Duck: telegram::Bot {
         self: Self,
         res: Response,
         ctx: telegram::Context,
-        text: Input,
+        &text: Input,
     ) -> Response {
         _ = ctx;
         if (text.len() == 0) { return res.text("Quack. Try /help.") };
@@ -128,7 +128,7 @@ impl Duck: telegram::Bot {
         self: Self,
         res: Response,
         ctx: telegram::Context,
-        name: Input,
+        &name: Input,
     ) -> Response {
         _ = (ctx, name);
         res.text("No such command. Try /help.")

@@ -167,7 +167,7 @@ impl Fd {
     ) -> Errno {
         loop (offset: u32 = 0) {
             if (offset == bytes.len()) { return Errno::SUCCESS };
-            local rest = bytes.subslice(offset, bytes.len() - offset);
+            local &rest = bytes.subslice(offset, bytes.len() - offset);
             local result = self.write(&mut scratch, &rest);
             local error = result.error();
             if (error == Errno::INTR) { continue offset };
@@ -395,7 +395,7 @@ impl EnvironScratch {
 /// The value of `name` in one of the `NAME=value` views, as a view into the
 /// same text buffer. Returns an empty slice when the variable is absent; WX has
 /// no payload-carrying optional yet, so an empty value and absence look alike.
-pub func find(&variables: M::*[M::*[u8]], &name: M::*[u8]) -> M::*[u8] {
+pub func find(&variables: M::*[M::*[u8]], &name: M::*[u8]) -> &{variables} M::*[u8] {
     loop (i: u32 = 0) {
         if (i == variables.len()) { break "" };
         if (variables[i].len() > name.len()

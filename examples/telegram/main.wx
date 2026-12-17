@@ -187,17 +187,17 @@ pub func is_space(byte: u8) -> Bool {
     byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r'
 }
 
-pub func tail(&text: Input, at: u32) -> Input {
+pub func tail(&text: Input, at: u32) -> &{text} Input {
     if (at >= text.len()) { return "" };
     text.subslice(at, text.len() - at)
 }
 
-pub func prefix(&text: Input, end: u32) -> Input {
+pub func prefix(&text: Input, end: u32) -> &{text} Input {
     if (end >= text.len()) { return text.subslice(0, text.len()) };
     text.subslice(0, end)
 }
 
-pub func trim_start(&text: Input) -> Input {
+pub func trim_start(&text: Input) -> &{text} Input {
     loop (at: u32 = 0) {
         if (at == text.len()) { break "" };
         if (!is_space(text[at])) { break tail(&text, at) };
@@ -205,7 +205,7 @@ pub func trim_start(&text: Input) -> Input {
     }
 }
 
-pub func trim_end(&text: Input) -> Input {
+pub func trim_end(&text: Input) -> &{text} Input {
     loop (end: u32 = text.len()) {
         if (end == 0) { break "" };
         if (!is_space(text[end - 1])) {
@@ -215,11 +215,11 @@ pub func trim_end(&text: Input) -> Input {
     }
 }
 
-pub func trim(&text: Input) -> Input {
+pub func trim(&text: Input) -> &{text} Input {
     trim_end(trim_start(&text))
 }
 
-pub func split_word(&text: Input) -> (Input, Input) {
+pub func split_word(&text: Input) -> &{text} (Input, Input) {
     loop (at: u32 = 0) {
         if (at == text.len()) { break (text.subslice(0, text.len()), "") };
         if (is_space(text[at])) {
@@ -238,7 +238,7 @@ pub func find_char(&text: Input, needle: u8) -> u32 {
 }
 
 /// `/quiz@SomeBot` names the command `quiz`.
-pub func command_name(&word: Input) -> Input {
+pub func command_name(&word: Input) -> &{word} Input {
     if (word.len() <= 1) { return "" };
     loop (end: u32 = 1) {
         if (end == word.len()) {
@@ -304,7 +304,7 @@ pub trait Bot: StackValue {
         res: Response,
         ctx: Context,
         action: Self::Action,
-        args: Input,
+        &args: Input,
     ) -> Response;
 
     /// Any message that is not a command.
@@ -312,7 +312,7 @@ pub trait Bot: StackValue {
         self: Self,
         res: Response,
         ctx: Context,
-        text: Input,
+        &text: Input,
     ) -> Response;
 
     /// A command name that is not in the table.
@@ -320,7 +320,7 @@ pub trait Bot: StackValue {
         self: Self,
         res: Response,
         ctx: Context,
-        name: Input,
+        &name: Input,
     ) -> Response {
         _ = ctx;
         res.text("Unknown command: /").input(&name)
@@ -380,15 +380,15 @@ pub func serve<B: Bot>(
     output: Output,
 ) -> u32 {
     handled.set(handled.get() + 1);
-    local text = trim(&input);
+    local &text = trim(&input);
     local res = Response::new(output);
     local ctx = Context(chat_id);
 
     if (text.len() == 0) { return bot.message(res, ctx, text).written() };
 
     if (text[0] == '/') {
-        local (word, args) = split_word(&text);
-        local name = command_name(&word);
+        local (&word, &args) = split_word(&text);
+        local &name = command_name(&word);
         local found = find_command(&commands, &name);
         if (found.is_some()) {
             local action = commands[found.unwrap()].action;

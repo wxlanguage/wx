@@ -3,7 +3,7 @@
 memory text: u32;
 
 import "env" as env {
-    func print(message: super::text::*[u8]);
+    func print(&message: super::text::*[u8]);
 }
 
 func main() {

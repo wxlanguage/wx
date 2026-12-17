@@ -66,19 +66,20 @@ impl<T: Integer> Matrix<T> {
     /// `flat` as rows of `cols` values; traps unless they cover it exactly
     /// and `cols` is not zero.
     pub func from_flat<M: Memory>(flat: M::*[T], cols: M::Size) -> M::*Self {
-        local (rows, rest) = flat.as_chunks(cols);
-        if (rest.len() != 0) { trap() };
-        intrinsics::transmute(rows)
+        if (cols == 0 || flat.len() % cols != 0) { trap() };
+        local rows = flat.len() / cols;
+        local (address, _) = ptr::into_raw_parts(flat);
+        ptr::from_flat_parts(address, (rows, cols))
     }
 
     /// Every value, row after row.
-    pub func as_flat<M: Memory>(self: M::*Self) -> M::*[T] {
-        intrinsics::transmute::<Into = M::*[[T]]>(self).as_flattened()
+    pub func as_flat<M: Memory>(&self: M::*Self) -> &{self} M::*[T] {
+        self.cells.&.as_flattened()
     }
 
     /// Every value, row after row, writable.
-    pub func as_flat_mut<M: Memory>(self: M::*Self) -> M::*[T] {
-        intrinsics::transmute::<Into = M::*[[T]]>(self).as_flattened()
+    pub func as_flat_mut<M: Memory>(&mut self: M::*Self) -> &mut{self} M::*[T] {
+        self.cells.&mut.as_flattened_mut()
     }
 
     pub func rows<M: Memory>(&self: M::*Self) -> M::Size {
@@ -109,7 +110,7 @@ impl<T: Integer> Matrix<T> {
     }
 
     /// Row `i` on its own, an ordinary `M::*[T]`.
-    pub func row<M: Memory>(&self: M::*Self, i: M::Size) -> M::*[T] {
+    pub func row<M: Memory>(&self: M::*Self, i: M::Size) -> &{self} M::*[T] {
         self.cells[i].&
     }
 

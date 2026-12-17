@@ -56,3 +56,44 @@ export {
     main,
     heap as "memory",
 }
+
+memory mem: u32;
+
+// A result borrows a parameter, or static data.
+func head(&s: mem::*[u8]) -> &{s} mem::*[u8] {
+    s.subslice(0, 1)
+}
+
+func greeting() -> &{static} mem::*String {
+    "hello"
+}
+
+// Static data fits any shared origin, so it joins with a borrow of `s`.
+func head_or_empty(
+    &s: mem::*[u8],
+    c: Bool,
+) -> &{s} mem::*[u8] {
+    if (c) { head(s) } else { "" }
+}
+
+func count(&s: mem::*[u8], &byte: u8) -> u32 {
+    trap()
+}
+
+func mainn(&text: mem::*[u8]) -> u32 {
+    // A binding says what it holds: these are borrows.
+    local &h = head_or_empty(text, True);
+    local &hi = greeting();
+
+    // local x = greeting();  // E2131: expected an owned value, found `&{static}`
+    // hi[0] = 1;             // E2001: cannot write through shared borrow `hi`
+    // take(greeting());      // E2131: (owned parameter) expected an owned value, found `&{static}`
+
+    // A tuple of borrows is an owned value; destructuring declares them.
+    local pair = (h, hi);
+    local (&a, &b) = pair;
+
+    // A `Copy` value goes to a `&` parameter as it is.
+    local space: u8 = 32;
+    count(a, space) + count(b.as_bytes(), space)
+}

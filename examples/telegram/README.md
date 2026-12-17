@@ -60,7 +60,7 @@ const COMMANDS: telegram::text::&[telegram::Command<Action>] = [
 impl telegram::Bot for App {
     type Action = Action;
 
-    func command(self: Self, res: Response, ctx: telegram::Context, action: Action, args: Input) -> Response {
+    func command(self: Self, res: Response, ctx: telegram::Context, action: Action, &args: Input) -> Response {
         _ = ctx;
         match (action) {
             Action::Start => telegram::help(res.text("Hello!\n\n"), COMMANDS),
@@ -69,7 +69,7 @@ impl telegram::Bot for App {
         }
     }
 
-    func message(self: Self, res: Response, ctx: telegram::Context, text: Input) -> Response {
+    func message(self: Self, res: Response, ctx: telegram::Context, &text: Input) -> Response {
         _ = ctx; _ = text;
         res.text("Send /help.")
     }

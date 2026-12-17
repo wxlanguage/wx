@@ -41,11 +41,11 @@ impl<M: Memory> Reader<M> {
     #[inline]
     pub func take(self: Self, length: M::Size) -> Read<M, M::*[u8]> {
         if (length > self.remaining()) {
-            local value = self.bytes.subslice(0, 0);
+            local &value = self.bytes.subslice(0, 0);
             return Read{ status = Status::Insufficient, next = self, value };
         }
         local Self{ bytes, at } = self;
-        local value = bytes.subslice(at, length);
+        local &value = bytes.subslice(at, length);
         Read{
             status = Status::Ok,
             next = Self{ bytes, at = at + length },

@@ -1,5 +1,5 @@
 // Host runtime metadata (`runtime` namespace): runtime id and effective tags.
-use super::{M, host};
+use super::{M, empty_bytes, host, unborrowed};
 use super::host::Result;
 use super::postcard::{Decoded, Decoder};
 
@@ -19,17 +19,17 @@ pub func tags_len() -> Result<u32> {
 /// the tag count, then `read_str()` for each tag.
 pub func tags_raw(&mut buffer: M::*[u8]) -> Result<M::*[u8]> {
     local status = host::runtime::runtime_tags_host(&mut buffer);
-    if (status.is_err()) { return Result::err(status, "") };
-    Result::ok(buffer.subslice(0, buffer.len()))
+    if (status.is_err()) { return Result::err(status, empty_bytes()) };
+    Result::ok(unborrowed(&buffer.subslice(0, buffer.len())))
 }
 
 /// Fetches the hosting runtime's Zenoh id as a UTF-8 slice borrowing `buffer`.
 /// `buffer` should be at least `RUNTIME_ID_BUFFER_LEN` (64) bytes.
 pub func id(&mut buffer: M::*[u8]) -> Result<M::*[u8]> {
     local status = host::runtime::runtime_id_host(&mut buffer);
-    if (status.is_err()) { return Result::err(status, "") };
+    if (status.is_err()) { return Result::err(status, empty_bytes()) };
     local Decoded{ status as dec_status, next = _, value } =
         Decoder::new(&buffer).read_str();
-    if (dec_status.is_err()) { return Result::err(dec_status, "") };
+    if (dec_status.is_err()) { return Result::err(dec_status, empty_bytes()) };
     Result::ok(value)
 }

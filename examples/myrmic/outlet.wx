@@ -1,5 +1,5 @@
 // Signal Layer outlet discovery and writing (`outlet` namespace).
-use super::{M, host};
+use super::{M, empty_bytes, host, unborrowed};
 use super::host::{Option, OutBuf, Result, Status, TapKind};
 pub use super::host::OutletHandle;
 use super::postcard::Encoder;
@@ -100,7 +100,7 @@ pub func list_entry(
     &mut name_buf: M::*[u8],
     &mut kind_slot: M::*TapKind,
 ) -> Result<Option<ListEntry>> {
-    local empty = ListEntry{ name = "", kind = TapKind::RETAINED };
+    local empty = ListEntry{ name = empty_bytes(), kind = TapKind::RETAINED };
     local res = host::outlet::outlet_list_entry(
         index,
         &mut name_buf,
@@ -113,7 +113,7 @@ pub func list_entry(
     local len = opt.unwrap();
     local clamped = if (len > name_buf.len()) { name_buf.len() } else { len };
     Result::ok(Option::some(ListEntry{
-        name = name_buf.subslice(0, clamped),
+        name = unborrowed(&name_buf.subslice(0, clamped)),
         kind = kind_slot.*,
     }))
 }

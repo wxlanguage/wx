@@ -1,5 +1,5 @@
 // Cell messaging, timers, spawning, supervision, and naming (`cell` namespace).
-use super::{M, host};
+use super::{M, empty_bytes, host, unborrowed};
 use super::host::{Option, Result, Status};
 pub use super::host::TimerHandle;
 use super::metadata::Sri;
@@ -30,7 +30,7 @@ pub func send_command_void(
     &command: M::*[u8],
     &mut scratch: M::*[u8],
 ) -> Status {
-    send_command(target, &command, Option::none(""), &mut scratch)
+    send_command(target, &command, Option::none(empty_bytes()), &mut scratch)
 }
 
 /// Publishes `event` to all subscribed cells with an optional raw payload.
@@ -51,7 +51,7 @@ pub func publish_event(
 
 /// Publishes a payload-less event.
 pub func publish_event_void(&event: M::*[u8], &mut scratch: M::*[u8]) -> Status {
-    publish_event(&event, Option::none(""), &mut scratch)
+    publish_event(&event, Option::none(empty_bytes()), &mut scratch)
 }
 
 // ── Timers ───────────────────────────────────────────────────────────────────
@@ -193,7 +193,7 @@ pub func spawn_by_hash(
     &mut req_scratch: M::*[u8],
     &mut out_sri: M::*[u8; 16],
 ) -> Result<Sri> {
-    local hash_slice = class_hash.subslice(0, 32);
+    local &hash_slice = class_hash.subslice(0, 32);
     local enc = Encoder::new(&mut req_scratch)
         .write_variant(0)
         .write_raw_bytes(&hash_slice)
@@ -221,22 +221,22 @@ pub func name_of(
 ) -> Result<Option<M::*[u8]>> {
     local encoded = target.encode(Encoder::new(&mut sri_scratch)).finish();
     if (encoded.is_err()) {
-        return Result::err(encoded.status(), Option::none(""));
+        return Result::err(encoded.status(), Option::none(empty_bytes()));
     }
     local sri_bytes = encoded.unwrap();
     local res =
         host::cell::cell_name_host(&sri_bytes, &mut out_buf).into_result();
     if (res.is_err()) {
         if (res.status() == Status::ENOENT) {
-            return Result::ok(Option::none(""));
+            return Result::ok(Option::none(empty_bytes()));
         }
-        return Result::err(res.status(), Option::none(""));
+        return Result::err(res.status(), Option::none(empty_bytes()));
     }
     local len = res.unwrap();
     if (len > out_buf.len()) {
-        return Result::err(Status::ENOMEM, Option::none(""));
+        return Result::err(Status::ENOMEM, Option::none(empty_bytes()));
     }
-    Result::ok(Option::some(out_buf.subslice(0, len)))
+    Result::ok(Option::some(unborrowed(&out_buf.subslice(0, len))))
 }
 
 // ── Supervision (`on_cell_lost` payload) ─────────────────────────────────────
@@ -352,7 +352,7 @@ impl CellLost {
     func empty() -> Self {
         Self{
             cell = Sri::NIL,
-            local_name = Option::none(""),
+            local_name = Option::none(empty_bytes()),
             reason = LostReasonKind::Crashed,
             stopped_code = Option::none(0),
         }

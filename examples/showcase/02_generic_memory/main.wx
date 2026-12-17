@@ -10,7 +10,7 @@ memory small: u32;
 #[memory_limits{ min_pages = 1 }]
 memory big: u64;
 
-func sum<M: Memory>(bytes: M::*[u8]) -> u32 {
+func sum<M: Memory>(&bytes: M::*[u8]) -> u32 {
     loop (total: u32 = 0, i: M::Size = 0) {
         if (i == bytes.len()) { break total };
         (total + bytes[i].extend_u32(), i + 1)

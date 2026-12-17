@@ -1,5 +1,5 @@
 // Signal Layer tap discovery and reading (`tap` namespace) plus WireType FNV-1a ids.
-use super::{M, host};
+use super::{M, empty_bytes, host, unborrowed};
 use super::host::{Option, OutBuf, Result, Status};
 pub use super::host::{TapHandle, TapKind};
 use super::postcard::{Decoded, Decoder};
@@ -61,7 +61,7 @@ impl Tap {
         &mut buf: M::*[u8],
         &mut ts_slot: M::*u64,
     ) -> Result<Option<RetainedSample>> {
-        local empty = RetainedSample{ payload = "", timestamp_ms = 0 };
+        local empty = RetainedSample{ payload = empty_bytes(), timestamp_ms = 0 };
         local res = host::tap::tap_read_retained(
             self.handle,
             &mut buf,
@@ -83,7 +83,7 @@ impl Tap {
             return Result::err(Status::GENERIC_ERROR, Option::none(empty));
         }
         Result::ok(Option::some(RetainedSample{
-            payload = buf.subslice(0, len),
+            payload = unborrowed(&buf.subslice(0, len)),
             timestamp_ms = ts_slot.*,
         }))
     }
@@ -125,15 +125,15 @@ impl Tap {
             } else {
                 res.status()
             };
-            return Result::err(status, Option::none(""));
+            return Result::err(status, Option::none(empty_bytes()));
         }
         local opt = res.unwrap();
-        if (opt.is_none()) { return Result::ok(Option::none("")) };
+        if (opt.is_none()) { return Result::ok(Option::none(empty_bytes())) };
         local len = opt.unwrap();
         if (len > buf.len()) {
-            return Result::err(Status::GENERIC_ERROR, Option::none(""));
+            return Result::err(Status::GENERIC_ERROR, Option::none(empty_bytes()));
         }
-        Result::ok(Option::some(buf.subslice(0, len)))
+        Result::ok(Option::some(unborrowed(&buf.subslice(0, len))))
     }
 }
 
@@ -149,7 +149,7 @@ pub func list_entry(
     &mut name_buf: M::*[u8],
     &mut kind_slot: M::*TapKind,
 ) -> Result<Option<ListEntry>> {
-    local empty = ListEntry{ name = "", kind = TapKind::RETAINED };
+    local empty = ListEntry{ name = empty_bytes(), kind = TapKind::RETAINED };
     local res = host::tap::tap_list_entry(
         index,
         &mut name_buf,
@@ -162,7 +162,7 @@ pub func list_entry(
     local len = opt.unwrap();
     local clamped = if (len > name_buf.len()) { name_buf.len() } else { len };
     Result::ok(Option::some(ListEntry{
-        name = name_buf.subslice(0, clamped),
+        name = unborrowed(&name_buf.subslice(0, clamped)),
         kind = kind_slot.*,
     }))
 }

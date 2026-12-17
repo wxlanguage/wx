@@ -1,5 +1,5 @@
 // Datalayer host wrappers (`db` namespace): KV, Table, Blob, Semantic, and Time-Series.
-use super::{M, host};
+use super::{M, empty_bytes, host, unborrowed};
 use super::host::{Option, Result, Status};
 use super::postcard::{Decoded, Decoder, Encoder};
 
@@ -21,17 +21,17 @@ impl Scope {
     pub func private() -> Self {
         Self{
             is_public = False,
-            namespace = "",
-            database = Option::none(""),
-            schema = Option::none(""),
+            namespace = empty_bytes(),
+            database = Option::none(empty_bytes()),
+            schema = Option::none(empty_bytes()),
         }
     }
 
     pub func private_in(schema: M::*[u8]) -> Self {
         Self{
             is_public = False,
-            namespace = "",
-            database = Option::none(""),
+            namespace = empty_bytes(),
+            database = Option::none(empty_bytes()),
             schema = Option::some(schema),
         }
     }
@@ -40,8 +40,8 @@ impl Scope {
         Self{
             is_public = True,
             namespace,
-            database = Option::none(""),
-            schema = Option::none(""),
+            database = Option::none(empty_bytes()),
+            schema = Option::none(empty_bytes()),
         }
     }
 
@@ -131,14 +131,14 @@ pub func kv_get(
 ) -> Result<Option<M::*[u8]>> {
     local enc =
         scope.encode(Encoder::new(&mut req_scratch)).write_str(&key).finish();
-    if (enc.is_err()) { return Result::err(enc.status(), Option::none("")) };
+    if (enc.is_err()) { return Result::err(enc.status(), Option::none(empty_bytes())) };
     local req_bytes = enc.unwrap();
     local status = host::db::key_get(&req_bytes, &mut rsp_scratch);
-    if (status.is_err()) { return Result::err(status, Option::none("")) };
+    if (status.is_err()) { return Result::err(status, Option::none(empty_bytes())) };
     local Decoded{ status as rsp_status, next = _, value } =
         Decoder::new(&rsp_scratch).read_opt_bytes();
     if (rsp_status.is_err()) {
-        return Result::err(rsp_status, Option::none(""));
+        return Result::err(rsp_status, Option::none(empty_bytes()));
     }
     Result::ok(value)
 }
@@ -167,11 +167,11 @@ pub func kv_prefix_raw(
     local enc = scope.encode(Encoder::new(&mut req_scratch))
         .write_str(&prefix)
         .finish();
-    if (enc.is_err()) { return Result::err(enc.status(), "") };
+    if (enc.is_err()) { return Result::err(enc.status(), empty_bytes()) };
     local req_bytes = enc.unwrap();
     local status = host::db::key_prefix(&req_bytes, &mut rsp_scratch);
-    if (status.is_err()) { return Result::err(status, "") };
-    Result::ok(rsp_scratch.subslice(0, rsp_scratch.len()))
+    if (status.is_err()) { return Result::err(status, empty_bytes()) };
+    Result::ok(unborrowed(&rsp_scratch.subslice(0, rsp_scratch.len())))
 }
 
 /// Scoped key-value store handle, mirroring `myrmic_sdk::db::tree::Kv`.
@@ -261,7 +261,7 @@ pub enum TbOrderBy(pub value: u32) {
 }
 
 /// Inserts a row into `table` in `scope`, returning the entity id assigned/used
-/// (borrowing `rsp_scratch`). Pass `Option::none("")` for `eid` to let the host
+/// (borrowing `rsp_scratch`). Pass `Option::none(empty_bytes())` for `eid` to let the host
 /// allocate an id.
 pub func tb_insert(
     scope: Scope,
@@ -276,13 +276,13 @@ pub func tb_insert(
         .write_opt_bytes(eid)
         .write_bytes(&value)
         .finish();
-    if (enc.is_err()) { return Result::err(enc.status(), "") };
+    if (enc.is_err()) { return Result::err(enc.status(), empty_bytes()) };
     local req_bytes = enc.unwrap();
     local status = host::db::tb_insert(&req_bytes, &mut rsp_scratch);
-    if (status.is_err()) { return Result::err(status, "") };
+    if (status.is_err()) { return Result::err(status, empty_bytes()) };
     local Decoded{ status as rsp_status, next = _, value as id } =
         Decoder::new(&rsp_scratch).read_bytes();
-    if (rsp_status.is_err()) { return Result::err(rsp_status, "") };
+    if (rsp_status.is_err()) { return Result::err(rsp_status, empty_bytes()) };
     Result::ok(id)
 }
 
@@ -336,14 +336,14 @@ pub func tb_get(
         .write_str(&table)
         .write_bytes(&eid)
         .finish();
-    if (enc.is_err()) { return Result::err(enc.status(), Option::none("")) };
+    if (enc.is_err()) { return Result::err(enc.status(), Option::none(empty_bytes())) };
     local req_bytes = enc.unwrap();
     local status = host::db::tb_get(&req_bytes, &mut rsp_scratch);
-    if (status.is_err()) { return Result::err(status, Option::none("")) };
+    if (status.is_err()) { return Result::err(status, Option::none(empty_bytes())) };
     local Decoded{ status as rsp_status, next = _, value } =
         Decoder::new(&rsp_scratch).read_opt_bytes();
     if (rsp_status.is_err()) {
-        return Result::err(rsp_status, Option::none(""));
+        return Result::err(rsp_status, Option::none(empty_bytes()));
     }
     Result::ok(value)
 }
@@ -384,11 +384,11 @@ pub func tb_list_raw(
         e1.write_none()
     };
     local enc = e2.finish();
-    if (enc.is_err()) { return Result::err(enc.status(), "") };
+    if (enc.is_err()) { return Result::err(enc.status(), empty_bytes()) };
     local req_bytes = enc.unwrap();
     local status = host::db::tb_list(&req_bytes, &mut rsp_scratch);
-    if (status.is_err()) { return Result::err(status, "") };
-    Result::ok(rsp_scratch.subslice(0, rsp_scratch.len()))
+    if (status.is_err()) { return Result::err(status, empty_bytes()) };
+    Result::ok(unborrowed(&rsp_scratch.subslice(0, rsp_scratch.len())))
 }
 
 // ── Blob API ─────────────────────────────────────────────────────────────────
@@ -408,27 +408,27 @@ pub func blob_store_raw(
     &mut rsp_scratch: M::*[u8],
 ) -> Result<M::*[u8]> {
     local enc = scope.encode(Encoder::new(&mut req_scratch)).finish();
-    if (enc.is_err()) { return Result::err(enc.status(), "") };
+    if (enc.is_err()) { return Result::err(enc.status(), empty_bytes()) };
     local req_bytes = enc.unwrap();
     local status = host::db::blob_store(&req_bytes, &blob, &mut rsp_scratch);
-    if (status.is_err()) { return Result::err(status, "") };
+    if (status.is_err()) { return Result::err(status, empty_bytes()) };
     local after_scope = skip_scope(Decoder::new(&rsp_scratch));
-    if (after_scope.is_err()) { return Result::err(after_scope.status(), "") };
+    if (after_scope.is_err()) { return Result::err(after_scope.status(), empty_bytes()) };
     local Decoded{
         status as tag_status,
         next as after_tag,
         value as tag_val,
     } = after_scope.unwrap().read_variant();
     if (tag_status.is_err() || tag_val != 0) {
-        return Result::err(Status::ERR_SERIALISATION, "");
+        return Result::err(Status::ERR_SERIALISATION, empty_bytes());
     }
     local Decoded{
         status as hash_status,
         next as after_hash,
         value = _,
     } = after_tag.read_raw_bytes(32);
-    if (hash_status.is_err()) { return Result::err(hash_status, "") };
-    Result::ok(rsp_scratch.subslice(0, after_hash.position()))
+    if (hash_status.is_err()) { return Result::err(hash_status, empty_bytes()) };
+    Result::ok(unborrowed(&rsp_scratch.subslice(0, after_hash.position())))
 }
 
 /// Links a pre-encoded `BlobId` (e.g. returned by `blob_store_raw`) to `path`.
@@ -492,11 +492,11 @@ pub func path_resolve_raw(
         e1.write_none()
     };
     local enc = e2.finish();
-    if (enc.is_err()) { return Result::err(enc.status(), "") };
+    if (enc.is_err()) { return Result::err(enc.status(), empty_bytes()) };
     local req_bytes = enc.unwrap();
     local status = host::db::path_resolve(&req_bytes, &mut rsp_scratch);
-    if (status.is_err()) { return Result::err(status, "") };
-    Result::ok(rsp_scratch.subslice(0, rsp_scratch.len()))
+    if (status.is_err()) { return Result::err(status, empty_bytes()) };
+    Result::ok(unborrowed(&rsp_scratch.subslice(0, rsp_scratch.len())))
 }
 
 /// Lists blob paths linked in `scope`, writing the postcard `PathsListResponse`
@@ -510,11 +510,11 @@ pub func paths_list_raw(
     local enc = scope.encode(Encoder::new(&mut req_scratch))
         .write_opt_u32(limit)
         .finish();
-    if (enc.is_err()) { return Result::err(enc.status(), "") };
+    if (enc.is_err()) { return Result::err(enc.status(), empty_bytes()) };
     local req_bytes = enc.unwrap();
     local status = host::db::paths_list(&req_bytes, &mut rsp_scratch);
-    if (status.is_err()) { return Result::err(status, "") };
-    Result::ok(rsp_scratch.subslice(0, rsp_scratch.len()))
+    if (status.is_err()) { return Result::err(status, empty_bytes()) };
+    Result::ok(unborrowed(&rsp_scratch.subslice(0, rsp_scratch.len())))
 }
 
 // ── Semantic Store API ───────────────────────────────────────────────────────
@@ -552,11 +552,11 @@ pub func sem_select_raw(
         .write_opt_u32(limit)
         .write_opt_u32(skip)
         .finish();
-    if (enc.is_err()) { return Result::err(enc.status(), "") };
+    if (enc.is_err()) { return Result::err(enc.status(), empty_bytes()) };
     local req_bytes = enc.unwrap();
     local status = host::db::sem_select(&req_bytes, &mut rsp_scratch);
-    if (status.is_err()) { return Result::err(status, "") };
-    Result::ok(rsp_scratch.subslice(0, rsp_scratch.len()))
+    if (status.is_err()) { return Result::err(status, empty_bytes()) };
+    Result::ok(unborrowed(&rsp_scratch.subslice(0, rsp_scratch.len())))
 }
 
 // ── Time-Series API ──────────────────────────────────────────────────────────
@@ -617,9 +617,9 @@ pub func find_measurement_raw(
         e1.write_none()
     };
     local enc = e2.finish();
-    if (enc.is_err()) { return Result::err(enc.status(), "") };
+    if (enc.is_err()) { return Result::err(enc.status(), empty_bytes()) };
     local req_bytes = enc.unwrap();
     local status = host::db::find_measurement(&req_bytes, &mut rsp_scratch);
-    if (status.is_err()) { return Result::err(status, "") };
-    Result::ok(rsp_scratch.subslice(0, rsp_scratch.len()))
+    if (status.is_err()) { return Result::err(status, empty_bytes()) };
+    Result::ok(unborrowed(&rsp_scratch.subslice(0, rsp_scratch.len())))
 }

@@ -23,7 +23,7 @@ func checksum(data: host::io::*[u8]) -> u32 {
 
 // Encrypts the host's buffer in place with the private key.
 func scramble(data: host::io::*[u8]) {
-    local key = KEY;
+    local &key = KEY;
     loop (i: u32 = 0) {
         if (i == data.len()) { break };
         data[i] = data[i] ^ key[i % key.len()];

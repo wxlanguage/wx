@@ -92,7 +92,7 @@ pub func now(&mut scratch: M::*[u8]) -> Result<Duration> {
     if (len > scratch.len()) {
         return Result::err(Status::GENERIC_ERROR, Duration::ZERO);
     }
-    local slice = scratch.subslice(0, len);
+    local &slice = scratch.subslice(0, len);
     Duration::decode(&slice)
 }
 
@@ -108,6 +108,6 @@ pub func uptime(&mut scratch: M::*[u8]) -> Result<Duration> {
     if (len > scratch.len()) {
         return Result::err(Status::GENERIC_ERROR, Duration::ZERO);
     }
-    local slice = scratch.subslice(0, len);
+    local &slice = scratch.subslice(0, len);
     Duration::decode(&slice)
 }

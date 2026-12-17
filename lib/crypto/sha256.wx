@@ -210,7 +210,8 @@ impl Sha256 {
         // Every full chunk can be hashed in place, without a copy.
         loop {
             if (len - pos < 64) { break };
-            self.compress(data.subslice(pos, 64));
+            Self::schedule(data.subslice(pos, 64));
+            self.compress();
             pos += 64;
         }
 
@@ -286,15 +287,14 @@ impl Sha256 {
 
     #[inline]
     func compress_chunk<Buf: Memory::{ Size: SizeExt }>(&mut self: Buf::*Self) {
-        local chunk = self.chunk.&.as_slice();
-        self.compress(&chunk);
+        Self::schedule(self.chunk.&.as_slice());
+        self.compress();
     }
 
+    /// Builds the 64-word message schedule of one 64-byte chunk in scratch
+    /// memory, for `compress` to mix into the state.
     #[inline]
-    func compress<Buf: Memory::{ Size: SizeExt }, M: Memory::{ Size: SizeExt }>(
-        &mut self: Buf::*Self,
-        &chunk: M::*[u8],
-    ) {
+    func schedule<M: Memory::{ Size: SizeExt }>(&chunk: M::*[u8]) {
         local w = at_u32(W_OFFSET, 64);
         loop (i: u32 = 0) {
             if (i == 16) { break };
@@ -314,6 +314,12 @@ impl Sha256 {
             w[i] = w[i - 16] + s0 + w[i - 7] + s1;
             continue i + 1;
         }
+    }
+
+    /// Mixes the message schedule `schedule` built into the state words.
+    #[inline]
+    func compress<Buf: Memory::{ Size: SizeExt }>(&mut self: Buf::*Self) {
+        local w = at_u32(W_OFFSET, 64);
 
         // The eight working words are the loop's state, so no mutable locals
         // and no assignment sequence are needed.

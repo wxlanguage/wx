@@ -11,7 +11,7 @@
 // - fixed `[u8; N]`: N raw bytes without length prefix
 // - enums: varint discriminant + variant fields
 // - structs / tuples: fields in declaration order with no framing
-use super::M;
+use super::{M, empty_bytes, unborrowed};
 use super::host::{Option, Result, Status};
 
 /// Stateful cursor encoding Postcard wire bytes into caller-owned `buffer`.
@@ -23,7 +23,7 @@ pub struct Encoder(buffer: M::*[u8], pos: u32, status: Status);
 impl Encoder {
     pub func new(&mut buffer: M::*[u8]) -> Self {
         Self{
-            buffer = buffer.subslice(0, buffer.len()),
+            buffer = unborrowed(&buffer.subslice(0, buffer.len())),
             pos = 0,
             status = Status::SUCCESS,
         }
@@ -44,8 +44,8 @@ impl Encoder {
     /// Returns the encoded prefix if every preceding write succeeded.
     pub func finish(self: Self) -> Result<M::*[u8]> {
         local Self{ buffer, pos, status } = self;
-        if (status.is_err()) { return Result::err(status, "") };
-        Result::ok(buffer.subslice(0, pos))
+        if (status.is_err()) { return Result::err(status, empty_bytes()) };
+        Result::ok(unborrowed(&buffer.subslice(0, pos)))
     }
 
     func fail(self: Self, status: Status) -> Self {
@@ -136,7 +136,7 @@ impl Encoder {
         }
         local Self{ buffer, pos, status = _ } = self;
         if (bytes.len() > 0) {
-            local mut dst = buffer.subslice(pos, bytes.len());
+            local mut dst = unborrowed(&buffer.subslice(pos, bytes.len()));
             dst.copy_from(&bytes);
         }
         Self{ buffer, pos = pos + bytes.len(), status = Status::SUCCESS }
@@ -243,7 +243,7 @@ pub struct Decoder(bytes: M::*[u8], pos: u32);
 
 impl Decoder {
     pub func new(&bytes: M::*[u8]) -> Self {
-        Self{ bytes = bytes.subslice(0, bytes.len()), pos = 0 }
+        Self{ bytes = unborrowed(&bytes.subslice(0, bytes.len())), pos = 0 }
     }
 
     pub func position(&self: Self) -> u32 {
@@ -409,11 +409,11 @@ impl Decoder {
             return Decoded{
                 status = Status::ERR_SERIALISATION,
                 next = self,
-                value = "",
+                value = empty_bytes(),
             };
         }
         local Self{ bytes, pos } = self;
-        local value = bytes.subslice(pos, length);
+        local value = unborrowed(&bytes.subslice(pos, length));
         Decoded{
             status = Status::SUCCESS,
             next = Self{ bytes, pos = pos + length },
@@ -433,7 +433,7 @@ impl Decoder {
             return Decoded{
                 status = len_status,
                 next = after_len.rewind(start),
-                value = "",
+                value = empty_bytes(),
             };
         }
         local Decoded{ status as data_status, next as after_data, value } =
@@ -442,7 +442,7 @@ impl Decoder {
             return Decoded{
                 status = data_status,
                 next = after_data.rewind(start),
-                value = "",
+                value = empty_bytes(),
             };
         }
         Decoded{ status = data_status, next = after_data, value }
@@ -465,14 +465,14 @@ impl Decoder {
             return Decoded{
                 status = tag_status,
                 next = after_tag.rewind(start),
-                value = Option::none(""),
+                value = Option::none(empty_bytes()),
             };
         }
         if (!has_value) {
             return Decoded{
                 status = Status::SUCCESS,
                 next = after_tag,
-                value = Option::none(""),
+                value = Option::none(empty_bytes()),
             };
         }
         local Decoded{ status as bytes_status, next as after_bytes, value } =
@@ -481,7 +481,7 @@ impl Decoder {
             return Decoded{
                 status = bytes_status,
                 next = after_bytes.rewind(start),
-                value = Option::none(""),
+                value = Option::none(empty_bytes()),
             };
         }
         Decoded{
