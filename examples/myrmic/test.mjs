@@ -81,8 +81,8 @@ use package("alloc") as alloc;
 memory heap: u32;
 
 func scratch(len: u32) -> heap::*[u8] {
-    local arena = alloc::BumpAllocator::<heap>::bootstrap(heap);
-    arena.allocate_slice_uninit::<u8>(len)
+    local arena = alloc::BumpAllocator::bootstrap(heap);
+    arena.allocate_slice_uninit::<T = u8>(len)
 }
 
 func init(meta: myrmic::Metadata, arg_size: u32) -> myrmic::HandlerResult {
@@ -92,14 +92,14 @@ func init(meta: myrmic::Metadata, arg_size: u32) -> myrmic::HandlerResult {
     if (myrmic::expect_void_args(arg_size).is_err()) {
         return myrmic::fail("init takes no arguments")
     }
-    local kv = myrmic::Kv::private();
     local req = scratch(128);
     local rsp = scratch(64);
-    local existing = kv.get_i32("count", req, rsp);
+    local existing = myrmic::Kv::private().get_i32("count", &mut req, &mut rsp);
     if (existing.is_err()) { return myrmic::fail("kv get failed") };
     if (existing.unwrap().is_none()) {
         local val_buf = scratch(16);
-        local put_res = kv.put_i32("count", 0, val_buf, req);
+        local put_res = myrmic::Kv::private()
+            .put_i32("count", 0, &mut val_buf, &mut req);
         if (put_res.is_err()) { return myrmic::fail("kv put failed") };
     }
     _ = myrmic::info("counter initialized");
@@ -117,31 +117,35 @@ func increment(meta: myrmic::Metadata, arg_size: u32) -> myrmic::HandlerResult {
         return myrmic::fail("invalid increment arg size")
     }
     local arg_buf = scratch(16);
-    local raw_args = myrmic::get_arguments(arg_buf);
+    local raw_args = myrmic::get_arguments(&mut arg_buf);
     if (raw_args.is_err()) { return myrmic::fail("failed to read args") };
-    local by_dec = myrmic::postcard::Decoder::new(raw_args.unwrap()).read_i32();
+    local args = raw_args.unwrap();
+    local by_dec = myrmic::postcard::Decoder::new(&args).read_i32();
     if (by_dec.is_err()) { return myrmic::fail("bad increment payload") };
 
-    local kv = myrmic::Kv::private();
     local req = scratch(128);
     local rsp = scratch(64);
-    local cur = kv.get_i32("count", req, rsp);
+    local cur = myrmic::Kv::private().get_i32("count", &mut req, &mut rsp);
     if (cur.is_err()) { return myrmic::fail("kv get failed") };
     local next_val = cur.unwrap().unwrap_or(0) + by_dec.value;
 
     local val_buf = scratch(16);
-    if (kv.put_i32("count", next_val, val_buf, req).is_err()) {
+    if (
+        myrmic::Kv::private()
+            .put_i32("count", next_val, &mut val_buf, &mut req)
+            .is_err()
+    ) {
         return myrmic::fail("kv put failed")
     }
 
-    local evt_payload = myrmic::postcard::Encoder::new(val_buf)
+    local evt_payload = myrmic::postcard::Encoder::new(&mut val_buf)
         .write_i32(next_val)
         .finish();
     if (evt_payload.is_err()) { return myrmic::fail("encode event failed") };
     local pub_res = myrmic::publish_event(
         "count_changed",
         myrmic::Option::some(evt_payload.unwrap()),
-        req,
+        &mut req,
     );
     if (pub_res.is_err()) { return myrmic::fail("publish failed") };
     myrmic::HandlerResult::Ok
@@ -158,14 +162,17 @@ export {
 const fullSdkSource = `
 use package("myrmic")::<M = heap> as myrmic;
 use package("alloc") as alloc;
+use myrmic::postcard::Decoded;
 
 #[memory_limits{ min_pages = 1 }]
 memory heap: u32;
 
 func buf(n: u32) -> heap::*[u8] {
-    local arena = alloc::BumpAllocator::<heap>::bootstrap(heap);
-    arena.allocate_slice_uninit::<u8>(n)
+    local arena = alloc::BumpAllocator::bootstrap(heap);
+    arena.allocate_slice_uninit::<T = u8>(n)
 }
+
+func scope() -> myrmic::Scope { myrmic::Scope::private() }
 
 func test_logging() -> i32 {
     if (myrmic::trace("t").is_err()) { return -1 };
@@ -178,34 +185,37 @@ func test_logging() -> i32 {
 
 func test_time() -> i64 {
     local s = buf(32);
-    if (myrmic::wait(myrmic::Duration::from_millis(1250), s).is_err()) {
+    if (myrmic::wait(myrmic::Duration::from_millis(1250), &mut s).is_err()) {
         return -1
     }
-    local n = myrmic::now(s);
+    local n = myrmic::now(&mut s);
     if (n.is_err()) { return -2 };
-    local u = myrmic::uptime(s);
+    local u = myrmic::uptime(&mut s);
     if (u.is_err()) { return -3 };
     local nd = n.unwrap();
     local ud = u.unwrap();
-    transmute::<u64, i64>(nd.as_millis() + ud.as_millis())
+    intrinsics::transmute::<From = u64, Into = i64>(nd.as_millis() + ud.as_millis())
 }
 
 func test_runtime() -> i32 {
     local id_buf = buf(64);
-    local id = myrmic::runtime::id(id_buf);
+    local id = myrmic::runtime::id(&mut id_buf);
     if (id.is_err()) { return -1 };
-    local tlen = myrmic::runtime::tags_len();
-    if (tlen.is_err()) { return -2 };
-    local tbuf = buf(tlen.unwrap());
-    local tags = myrmic::runtime::tags_raw(tbuf);
+    local tlen_res = myrmic::runtime::tags_len();
+    if (tlen_res.is_err()) { return -2 };
+    local tlen = tlen_res.unwrap();
+    local tbuf = buf(tlen);
+    local tags = myrmic::runtime::tags_raw(&mut tbuf);
     if (tags.is_err()) { return -3 };
-    transmute::<u32, i32>(id.unwrap().len() * 100 + tlen.unwrap())
+    intrinsics::transmute::<From = u32, Into = i32>(id.unwrap().len() * 100 + tlen)
 }
 
 func test_gpio() -> i32 {
     local maybe_pin = myrmic::Pin::try_get(4);
-    if (maybe_pin.is_err() || maybe_pin.unwrap().is_none()) { return -1 };
-    local pin = maybe_pin.unwrap().unwrap();
+    if (maybe_pin.is_err()) { return -1 };
+    local pin_opt = maybe_pin.unwrap();
+    if (pin_opt.is_none()) { return -1 };
+    local pin = pin_opt.unwrap();
     if (pin.set_high().is_err()) { return -2 };
     local hi = pin.is_high();
     if (hi.is_err() || !hi.unwrap()) { return -3 };
@@ -216,132 +226,154 @@ func test_gpio() -> i32 {
 }
 
 func test_tap_and_outlet() -> i32 {
-    local arena = alloc::BumpAllocator::<heap>::bootstrap(heap);
-    local id_slot = arena.allocate_value::<u32>(0);
+    local arena = alloc::BumpAllocator::bootstrap(heap);
+    local id_slot = arena.allocate_value::<T = u32>(0);
     local val_buf = buf(16);
-    local ts_slot = arena.allocate_value::<u64>(0);
-    local kind_slot = arena.allocate_value::<myrmic::TapKind>(myrmic::TapKind::RETAINED);
+    local ts_slot = arena.allocate_value::<T = u64>(0);
+    local kind_slot = arena.allocate_value::<T = myrmic::TapKind>(myrmic::TapKind::RETAINED);
     local name_buf = buf(32);
 
-    local maybe_tap = myrmic::Tap::resolve("temp", id_slot);
-    if (maybe_tap.is_err() || maybe_tap.unwrap().is_none()) { return -1 };
-    local t = maybe_tap.unwrap().unwrap();
+    local maybe_tap = myrmic::Tap::resolve(&"temp", &mut id_slot);
+    if (maybe_tap.is_err()) { return -1 };
+    local tap_opt = maybe_tap.unwrap();
+    if (tap_opt.is_none()) { return -1 };
+    local t = tap_opt.unwrap();
     if (t.wire_type_id() != myrmic::fnv1a_32("f32")) { return -2 };
-    local reading = t.read_f32(val_buf, ts_slot);
-    if (reading.is_err() || reading.unwrap().is_none()) { return -3 };
-    if (reading.unwrap().unwrap() != 22.5) { return -4 };
-    local evt = t.take_event(val_buf);
-    if (evt.is_err() || evt.unwrap().is_none()) { return -5 };
+    local reading = t.read_f32(&mut val_buf, &mut ts_slot);
+    if (reading.is_err()) { return -3 };
+    local reading_opt = reading.unwrap();
+    if (reading_opt.is_none()) { return -3 };
+    if (reading_opt.unwrap() != 22.5) { return -4 };
+    local evt = t.take_event(&mut val_buf);
+    if (evt.is_err()) { return -5 };
+    if (evt.unwrap().is_none()) { return -5 };
 
     // Mismatched type_id on a u32 tap must fail before crossing boundary.
-    local bad_tap = myrmic::Tap::resolve("counter_u32", id_slot).unwrap().unwrap();
-    if (bad_tap.read_f32(val_buf, ts_slot).status() != myrmic::Status::TYPE_MISMATCH) {
+    local bad_tap = myrmic::Tap::resolve(&"counter_u32", &mut id_slot).unwrap().unwrap();
+    if (bad_tap.read_f32(&mut val_buf, &mut ts_slot).status() != myrmic::Status::TYPE_MISMATCH) {
         return -6
     }
 
-    local maybe_out = myrmic::Outlet::resolve("fan_pwm", id_slot);
-    if (maybe_out.is_err() || maybe_out.unwrap().is_none()) { return -7 };
-    local o = maybe_out.unwrap().unwrap();
-    if (o.write_f32(0.75, val_buf).is_err()) { return -8 };
-    if (o.write_bool(True, val_buf) != myrmic::Status::TYPE_MISMATCH) { return -9 };
+    local maybe_out = myrmic::Outlet::resolve(&"fan_pwm", &mut id_slot);
+    if (maybe_out.is_err()) { return -7 };
+    local out_opt = maybe_out.unwrap();
+    if (out_opt.is_none()) { return -7 };
+    local o = out_opt.unwrap();
+    if (o.write_f32(0.75, &mut val_buf).is_err()) { return -8 };
+    if (o.write_bool(True, &mut val_buf) != myrmic::Status::TYPE_MISMATCH) { return -9 };
 
     local tcount = myrmic::tap::list_len().unwrap();
     local ocount = myrmic::outlet::list_len().unwrap();
-    local te = myrmic::tap::list_entry(0, name_buf, kind_slot).unwrap().unwrap();
-    local oe = myrmic::outlet::list_entry(0, name_buf, kind_slot).unwrap().unwrap();
+    local te = myrmic::tap::list_entry(0, &mut name_buf, &mut kind_slot).unwrap().unwrap();
+    local oe = myrmic::outlet::list_entry(0, &mut name_buf, &mut kind_slot).unwrap().unwrap();
     if (te.kind != myrmic::TapKind::RETAINED || oe.kind != myrmic::TapKind::RETAINED) {
         return -10
     }
-    transmute::<u32, i32>(tcount * 10 + ocount)
+    intrinsics::transmute::<From = u32, Into = i32>(tcount * 10 + ocount)
 }
 
 func test_cell_ops() -> i32 {
-    local arena = alloc::BumpAllocator::<heap>::bootstrap(heap);
+    local arena = alloc::BumpAllocator::bootstrap(heap);
     local req = buf(256);
     local out = buf(64);
-    local out_sri: heap::*[u8; 16] = transmute(arena.allocate(Layout::of::<[u8; 16]>()));
+    local out_sri: heap::*[u8; 16] = intrinsics::transmute(arena.allocate(Layout::of::<T = [u8; 16]>()));
     local target = myrmic::Sri{
-        hi: 0x2dc8_5832_4752_5fcc,
-        lo: 0x87fb_50df_0d63_6319,
+        hi = 0x2dc8_5832_4752_5fcc,
+        lo = 0x87fb_50df_0d63_6319,
     };
 
-    if (myrmic::send_command(target, "ping", myrmic::Option::some("hi"), req).is_err()) {
+    if (myrmic::send_command(target, &"ping", myrmic::Option::some(myrmic::unborrowed(&"hi")), &mut req).is_err()) {
         return -1
     }
     local timer = myrmic::create_interval(
-        "tick",
+        &"tick",
         100,
         500,
         myrmic::Option::some(3),
         True,
-        req,
+        &mut req,
     );
     if (timer.is_err()) { return -2 };
     if (timer.unwrap().cancel().is_err()) { return -3 };
-    if (myrmic::terminate_cell(target, out).is_err()) { return -4 };
+    if (myrmic::terminate_cell(target, &mut out).is_err()) { return -4 };
     if (myrmic::stop_self(myrmic::Option::some(7)).is_err()) { return -5 };
 
     local child = myrmic::spawn_by_name(
-        "worker",
-        myrmic::Option::some("w1"),
-        myrmic::Option::<heap::*[u8]>::none(""),
+        &"worker",
+        myrmic::Option::some(myrmic::unborrowed(&"w1")),
+        myrmic::Option::none(myrmic::empty_bytes()),
         False,
-        req,
-        out_sri,
+        &mut req,
+        &mut out_sri,
     );
     if (child.is_err()) { return -6 };
     local sri_scratch = buf(32);
-    local looked = myrmic::name_of(child.unwrap(), sri_scratch, out);
-    if (looked.is_err() || looked.unwrap().is_none()) { return -7 };
-    transmute::<u32, i32>(looked.unwrap().unwrap().len())
+    local looked = myrmic::name_of(child.unwrap(), &mut sri_scratch, &mut out);
+    if (looked.is_err()) { return -7 };
+    local name = looked.unwrap();
+    if (name.is_none()) { return -7 };
+    intrinsics::transmute::<From = u32, Into = i32>(name.unwrap().len())
 }
 
 func test_db_gateway_ble() -> i32 {
     local req = buf(256);
     local rsp = buf(256);
-    local scope = myrmic::Scope::private();
 
     local eid = myrmic::db::tb_insert(
-        scope,
-        "items",
-        myrmic::Option::<heap::*[u8]>::none(""),
-        "row1",
-        req,
-        rsp,
+        scope(),
+        &"items",
+        myrmic::Option::none(myrmic::empty_bytes()),
+        &"row1",
+        &mut req,
+        &mut rsp,
     );
     if (eid.is_err()) { return -1 };
-    if (myrmic::db::tb_count(scope, "items", req, rsp).unwrap() != 1) { return -2 };
-    if (myrmic::db::tb_append(scope, "items", myrmic::Option::some("k2"), "row2", req).is_err()) {
+    if (myrmic::db::tb_count(scope(), &"items", &mut req, &mut rsp).unwrap() != 1) { return -2 };
+    if (myrmic::db::tb_append(
+        scope(),
+        &"items",
+        myrmic::Option::some(myrmic::unborrowed(&"k2")),
+        &"row2",
+        &mut req,
+    ).is_err()) {
         return -3
     }
-    if (myrmic::db::tb_delete(scope, "items", "k2", req).is_err()) { return -4 };
+    if (myrmic::db::tb_delete(scope(), &"items", &"k2", &mut req).is_err()) { return -4 };
 
-    local blob_id = myrmic::db::blob_store_raw(scope, "hello blob", req, rsp);
+    local blob_id = myrmic::db::blob_store_raw(scope(), &"hello blob", &mut req, &mut rsp);
     if (blob_id.is_err()) { return -5 };
-    if (myrmic::db::blob_link_raw(blob_id.unwrap(), "/index.html", req).is_err()) {
+    local blob = blob_id.unwrap();
+    if (myrmic::db::blob_link_raw(&blob, &"/index.html", &mut req).is_err()) {
         return -6
     }
-    if (myrmic::db::blob_move(scope, "/index.html", "/app.html", req).is_err()) {
+    if (myrmic::db::blob_move(scope(), &"/index.html", &"/app.html", &mut req).is_err()) {
         return -7
     }
-    if (myrmic::db::blob_unlink(scope, "/app.html", req).is_err()) { return -8 };
-    if (myrmic::db::sem_update(scope, "INSERT DATA {}", myrmic::Option::<heap::*[u8]>::none(""), req).is_err()) {
+    if (myrmic::db::blob_unlink(scope(), &"/app.html", &mut req).is_err()) { return -8 };
+    if (
+        myrmic::db::sem_update(
+            scope(),
+            &"INSERT DATA {}",
+            myrmic::Option::none(myrmic::empty_bytes()),
+            &mut req,
+        ).is_err()
+    ) {
         return -9
     }
-    if (myrmic::db::publish_f64(scope, "temp", "c", 23.5, req).is_err()) {
+    if (myrmic::db::publish_f64(scope(), &"temp", &"c", 23.5, &mut req).is_err()) {
         return -10
     }
     if (myrmic::gateway::mount_with_assets(
-        "/app",
-        myrmic::Option::some("/api"),
-        myrmic::Option::<heap::*[u8]>::none(""),
-        myrmic::Option::some("/index.html"),
+        &"/app",
+        myrmic::Option::some(myrmic::unborrowed(&"/api")),
+        myrmic::Option::none(myrmic::empty_bytes()),
+        myrmic::Option::some(myrmic::unborrowed(&"/index.html")),
         myrmic::gateway::Fallback::Spa,
-        req,
+        &mut req,
     ).is_err()) { return -11 };
-    if (myrmic::gateway::unmount("/app", req).is_err()) { return -12 };
+    if (myrmic::gateway::unmount(&"/app", &mut req).is_err()) { return -12 };
 
-    if (myrmic::ble::scan_all("on_adv", myrmic::ble::ScanMode::Active, req).is_err()) {
+    if (myrmic::ble::scan_all(&"on_adv", myrmic::ble::ScanMode::Active, &mut req).is_err()) {
         return -13
     }
     if (myrmic::ble::stop_scan().is_err()) { return -14 };
@@ -356,34 +388,39 @@ func test_db_gateway_ble() -> i32 {
 func test_postcard_roundtrip() -> i32 {
     local b = buf(128);
     local sri = myrmic::Sri{ hi = 0x0123_4567_89ab_cdef, lo = 0xfedc_ba98_7654_3210 };
-    local enc_res = myrmic::postcard::Encoder::new(b)
+    local enc_res = myrmic::postcard::Encoder::new(&mut b)
         .write_bool(True)
         .write_i32(-42)
         .write_i64(-1000000000000)
         .write_f32(3.5)
         .write_f64(-12.25)
-        .write_str("myrmic")
+        .write_str(&"myrmic")
         .finish();
     if (enc_res.is_err()) { return -1 };
 
-    local d0 = myrmic::postcard::Decoder::new(enc_res.unwrap()).read_bool();
-    if (d0.is_err() || !d0.value) { return -2 };
-    local d1 = d0.next.read_i32();
-    if (d1.is_err() || d1.value != -42) { return -3 };
-    local d2 = d1.next.read_i64();
-    if (d2.is_err() || d2.value != -1000000000000) { return -4 };
-    local d3 = d2.next.read_f32();
-    if (d3.is_err() || d3.value != 3.5) { return -5 };
-    local d4 = d3.next.read_f64();
-    if (d4.is_err() || d4.value != -12.25) { return -6 };
-    local d5 = d4.next.read_str();
-    if (d5.is_err() || d5.value.len() != 6 || !d5.next.is_eof()) { return -7 };
+    local encoded = enc_res.unwrap();
+    local Decoded{ status, next, value } =
+        myrmic::postcard::Decoder::new(&encoded).read_bool();
+    if (status.is_err() || !value) { return -2 };
+    local Decoded{ status, next, value } = next.read_i32();
+    if (status.is_err() || value != -42) { return -3 };
+    local Decoded{ status, next, value } = next.read_i64();
+    if (status.is_err() || value != -1000000000000) { return -4 };
+    local Decoded{ status, next, value } = next.read_f32();
+    if (status.is_err() || value != 3.5) { return -5 };
+    local Decoded{ status, next, value } = next.read_f64();
+    if (status.is_err() || value != -12.25) { return -6 };
+    local Decoded{ status, next, value } = next.read_str();
+    if (status.is_err() || value.len() != 6 || !next.is_eof()) { return -7 };
 
     // Sri encode/decode roundtrip + CellLost decode
-    local sri_bytes = sri.encode(myrmic::postcard::Encoder::new(b)).finish();
-    if (sri_bytes.is_err() || sri_bytes.unwrap().len() != 17) { return -8 };
-    local sri_dec = myrmic::Sri::decode(myrmic::postcard::Decoder::new(sri_bytes.unwrap()));
-    if (sri_dec.is_err() || sri_dec.value != sri) { return -9 };
+    local sri_res = sri.encode(myrmic::postcard::Encoder::new(&mut b)).finish();
+    if (sri_res.is_err()) { return -8 };
+    local sri_bytes = sri_res.unwrap();
+    if (sri_bytes.len() != 17) { return -8 };
+    local Decoded{ status, next = _, value } =
+        myrmic::Sri::decode(myrmic::postcard::Decoder::new(&sri_bytes));
+    if (status.is_err() || value != sri) { return -9 };
     0
 }
 
@@ -420,15 +457,15 @@ func touch_all(
     local tap = myrmic::TapHandle(0);
     local out = myrmic::OutletHandle(0);
     local pk = myrmic::ble::Passkey::new(0).unwrap();
-    acc = acc + myrmic::host::arguments::get_arguments(w).raw_code();
-    acc = acc + myrmic::host::error::report_error(r).code;
-    acc = acc + myrmic::host::logging::log_host(r, myrmic::LogLevel::Info).code;
-    acc = acc + myrmic::host::time::wait_host(r).code;
-    acc = acc + myrmic::host::time::now_host(w).raw_code();
-    acc = acc + myrmic::host::time::uptime_host(w).raw_code();
+    acc = acc + myrmic::host::arguments::get_arguments(&mut w).raw_code();
+    acc = acc + myrmic::host::error::report_error(&r).code;
+    acc = acc + myrmic::host::logging::log_host(&r, myrmic::LogLevel::Info).code;
+    acc = acc + myrmic::host::time::wait_host(&r).code;
+    acc = acc + myrmic::host::time::now_host(&mut w).raw_code();
+    acc = acc + myrmic::host::time::uptime_host(&mut w).raw_code();
     acc = acc + myrmic::host::runtime::runtime_tags_len_host().raw_code();
-    acc = acc + myrmic::host::runtime::runtime_tags_host(w).code;
-    acc = acc + myrmic::host::runtime::runtime_id_host(w).code;
+    acc = acc + myrmic::host::runtime::runtime_tags_host(&mut w).code;
+    acc = acc + myrmic::host::runtime::runtime_id_host(&mut w).code;
     acc = acc + myrmic::host::gpio::is_pin_supported(0).raw_code();
     acc = acc + myrmic::host::gpio::set(pin, myrmic::gpio::Level::High).code;
     acc = acc + myrmic::host::gpio::read(pin).raw_code();
@@ -436,79 +473,79 @@ func touch_all(
         myrmic::host::gpio::wait_for_level(pin, myrmic::gpio::Level::High).code;
     acc = acc +
         myrmic::host::gpio::wait_for_edge(pin, myrmic::gpio::Edge::Any).code;
-    acc = acc + myrmic::host::tap::tap_resolve(r).raw_code();
+    acc = acc + myrmic::host::tap::tap_resolve(&r).raw_code();
     acc = acc +
         myrmic::host::tap::tap_read_retained(
             tap,
-            w,
-            myrmic::host::OutBuf::new(ts),
+            &mut w,
+            myrmic::host::OutBuf::new(&mut ts),
         ).raw_code();
-    acc = acc + myrmic::host::tap::tap_take_event(tap, w).raw_code();
+    acc = acc + myrmic::host::tap::tap_take_event(tap, &mut w).raw_code();
     acc = acc + myrmic::host::tap::tap_list_len().raw_code();
     acc = acc +
         myrmic::host::tap::tap_list_entry(
             0,
-            w,
-            myrmic::host::OutBuf::new(kind),
+            &mut w,
+            myrmic::host::OutBuf::new(&mut kind),
         ).raw_code();
     acc = acc +
-        myrmic::host::tap::tap_type_id(tap, myrmic::host::OutBuf::new(id)).code;
-    acc = acc + myrmic::host::outlet::outlet_resolve(r).raw_code();
-    acc = acc + myrmic::host::outlet::outlet_write_retained(out, r).code;
+        myrmic::host::tap::tap_type_id(tap, myrmic::host::OutBuf::new(&mut id)).code;
+    acc = acc + myrmic::host::outlet::outlet_resolve(&r).raw_code();
+    acc = acc + myrmic::host::outlet::outlet_write_retained(out, &r).code;
     acc = acc + myrmic::host::outlet::outlet_list_len().raw_code();
     acc = acc +
         myrmic::host::outlet::outlet_list_entry(
             0,
-            w,
-            myrmic::host::OutBuf::new(kind),
+            &mut w,
+            myrmic::host::OutBuf::new(&mut kind),
         ).raw_code();
     acc = acc +
         myrmic::host::outlet::outlet_type_id(
             out,
-            myrmic::host::OutBuf::new(id),
+            myrmic::host::OutBuf::new(&mut id),
         ).code;
-    acc = acc + myrmic::host::cell::send_command(r).code;
-    acc = acc + myrmic::host::cell::publish_event(r).code;
-    acc = acc + myrmic::host::cell::spawn_cell_host(r, sri).code;
-    acc = acc + myrmic::host::cell::terminate_cell_host(r).code;
+    acc = acc + myrmic::host::cell::send_command(&r).code;
+    acc = acc + myrmic::host::cell::publish_event(&r).code;
+    acc = acc + myrmic::host::cell::spawn_cell_host(&r, &mut sri).code;
+    acc = acc + myrmic::host::cell::terminate_cell_host(&r).code;
     acc = acc +
-        myrmic::host::cell::stop_self_host(myrmic::Option::<u32>::none(0)).code;
-    acc = acc + myrmic::host::cell::create_timer(r).raw_code();
+        myrmic::host::cell::stop_self_host(myrmic::Option::<T = u32>::none(0)).code;
+    acc = acc + myrmic::host::cell::create_timer(&r).raw_code();
     acc = acc + myrmic::host::cell::cancel_timer(myrmic::TimerHandle(0)).code;
-    acc = acc + myrmic::host::cell::cell_name_host(r, w).raw_code();
-    acc = acc + myrmic::host::gateway::gateway_mount(r).code;
-    acc = acc + myrmic::host::gateway::gateway_unmount(r).code;
-    acc = acc + myrmic::host::db::key_put(r).code;
-    acc = acc + myrmic::host::db::key_get(r, w).code;
-    acc = acc + myrmic::host::db::key_delete(r).code;
-    acc = acc + myrmic::host::db::key_prefix(r, w).code;
-    acc = acc + myrmic::host::db::tb_insert(r, w).code;
-    acc = acc + myrmic::host::db::tb_count(r, w).code;
-    acc = acc + myrmic::host::db::tb_get(r, w).code;
-    acc = acc + myrmic::host::db::tb_list(r, w).code;
-    acc = acc + myrmic::host::db::tb_delete(r).code;
-    acc = acc + myrmic::host::db::tb_append(r).code;
-    acc = acc + myrmic::host::db::blob_store(r, r, w).code;
-    acc = acc + myrmic::host::db::blob_link(r).code;
-    acc = acc + myrmic::host::db::blob_unlink(r).code;
-    acc = acc + myrmic::host::db::blob_move(r).code;
-    acc = acc + myrmic::host::db::blob_resolve(r, w).code;
-    acc = acc + myrmic::host::db::path_resolve(r, w).code;
-    acc = acc + myrmic::host::db::paths_list(r, w).code;
-    acc = acc + myrmic::host::db::sem_update(r).code;
-    acc = acc + myrmic::host::db::sem_select(r, w).code;
-    acc = acc + myrmic::host::db::publish_measurement(r).code;
-    acc = acc + myrmic::host::db::find_measurement(r, w).code;
-    acc = acc + myrmic::host::ble::ble_scan(r).code;
+    acc = acc + myrmic::host::cell::cell_name_host(&r, &mut w).raw_code();
+    acc = acc + myrmic::host::gateway::gateway_mount(&r).code;
+    acc = acc + myrmic::host::gateway::gateway_unmount(&r).code;
+    acc = acc + myrmic::host::db::key_put(&r).code;
+    acc = acc + myrmic::host::db::key_get(&r, &mut w).code;
+    acc = acc + myrmic::host::db::key_delete(&r).code;
+    acc = acc + myrmic::host::db::key_prefix(&r, &mut w).code;
+    acc = acc + myrmic::host::db::tb_insert(&r, &mut w).code;
+    acc = acc + myrmic::host::db::tb_count(&r, &mut w).code;
+    acc = acc + myrmic::host::db::tb_get(&r, &mut w).code;
+    acc = acc + myrmic::host::db::tb_list(&r, &mut w).code;
+    acc = acc + myrmic::host::db::tb_delete(&r).code;
+    acc = acc + myrmic::host::db::tb_append(&r).code;
+    acc = acc + myrmic::host::db::blob_store(&r, &r, &mut w).code;
+    acc = acc + myrmic::host::db::blob_link(&r).code;
+    acc = acc + myrmic::host::db::blob_unlink(&r).code;
+    acc = acc + myrmic::host::db::blob_move(&r).code;
+    acc = acc + myrmic::host::db::blob_resolve(&r, &mut w).code;
+    acc = acc + myrmic::host::db::path_resolve(&r, &mut w).code;
+    acc = acc + myrmic::host::db::paths_list(&r, &mut w).code;
+    acc = acc + myrmic::host::db::sem_update(&r).code;
+    acc = acc + myrmic::host::db::sem_select(&r, &mut w).code;
+    acc = acc + myrmic::host::db::publish_measurement(&r).code;
+    acc = acc + myrmic::host::db::find_measurement(&r, &mut w).code;
+    acc = acc + myrmic::host::ble::ble_scan(&r).code;
     acc = acc + myrmic::host::ble::ble_stop_scan().code;
-    acc = acc + myrmic::host::ble::ble_connect(r).code;
+    acc = acc + myrmic::host::ble::ble_connect(&r).code;
     acc = acc +
         myrmic::host::ble::ble_disconnect(myrmic::ble::ConnectionId(0)).code;
-    acc = acc + myrmic::host::ble::ble_subscribe(r).raw_code();
+    acc = acc + myrmic::host::ble::ble_subscribe(&r).raw_code();
     acc = acc +
         myrmic::host::ble::ble_unsubscribe(myrmic::ble::SubscriptionId(0)).code;
-    acc = acc + myrmic::host::ble::ble_read(r).code;
-    acc = acc + myrmic::host::ble::ble_write(r).code;
+    acc = acc + myrmic::host::ble::ble_read(&r).code;
+    acc = acc + myrmic::host::ble::ble_write(&r).code;
     acc = acc + myrmic::host::ble::ble_set_pair_passkey(pk).code;
     acc
 }

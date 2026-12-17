@@ -103,7 +103,7 @@ async function load(name, imports = {}) {
 // 08: four lanes at once.
 {
     const m = await load("08_simd");
-    assert.deepEqual(m.demo(), [110, 220, 330, 440]);
+    assert.equal(m.demo(), 48400); // lanes 1 and 4 of (110, 220, 330, 440)
     assert.deepEqual(m.ints(), [4, 11, 20, 31]);
 }
 
