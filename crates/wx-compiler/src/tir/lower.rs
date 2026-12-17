@@ -11754,6 +11754,48 @@ mod tests {
 		});
 	}
 
+	/// The call rule: a call's arguments are evaluated in order, each to a
+	/// value, then passed together. A later argument reads what an earlier
+	/// one lends: the receiver's length in its own arguments, and a
+	/// copied-out value, whose argument is its value before the call.
+	#[test]
+	fn arguments_read_what_an_earlier_argument_lends() {
+		let source = r#"
+			#[memory_limits{ min_pages = 1 }]
+			memory heap: u32;
+			func at(address: u32, len: u32) -> heap::*[u8] {
+				ptr::slice_from_parts(intrinsics::transmute(address), len)
+			}
+			func clear_tail(at_index: u32) {
+				local b = at(64, 8);
+				b.fill(7);
+				b.subslice_mut(at_index, b.len() - at_index).fill(0);
+			}
+			func add(&mut x: u32, by: u32) { x += by; }
+			func double(x: u32) -> u32 {
+				local mut y = x;
+				add(&mut y, y);
+				y
+			}
+			export { clear_tail as "clear_tail", double as "double", heap as "heap" }
+		"#;
+		each_policy(source, |store, instance, memory| {
+			instance
+				.get_typed_func::<u32, ()>(&mut *store, "clear_tail")
+				.unwrap()
+				.call(&mut *store, 3)
+				.unwrap();
+			assert_eq!(
+				read_bytes(store, memory, 64, 8),
+				[7, 7, 7, 0, 0, 0, 0, 0]
+			);
+			let double = instance
+				.get_typed_func::<u32, u32>(&mut *store, "double")
+				.unwrap();
+			assert_eq!(double.call(&mut *store, 21).unwrap(), 42);
+		});
+	}
+
 	/// `as_chunks` views a slice as chunks over the same bytes, with the
 	/// values left over after them, and traps on a zero length;
 	/// `as_flattened` gives the chunks back as one slice, from a slice of

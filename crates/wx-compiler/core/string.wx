@@ -389,8 +389,7 @@ impl<M: Memory> Builder<M>: fmt::WriteStr {
     /// In UTF-8. Traps if `c` does not fit, without writing partial bytes.
     func write_char(self: Self, c: Char) -> Self {
         local Builder(buffer, len) = self;
-        local room = buffer.len() - len;
-        local &mut rest = buffer.subslice_mut(len, room);
+        local &mut rest = buffer.subslice_mut(len, buffer.len() - len);
         local written = c.encode_utf8().write_to(rest);
         Builder{ buffer, len = len + written }
     }

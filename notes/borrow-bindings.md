@@ -340,8 +340,6 @@ Safe code that is wrongly accepted:
 Correct programs that are rejected:
 
 - Disjoint places: `swap(&mut s.a, &mut s.b)` (whole-root origins).
-- Two-phase receivers: `c.add(c.val())`; the receiver is borrowed before the
-  arguments are evaluated (the design below expected this to be accepted).
 - Modes in field patterns: `local Pair{ &mut a, b } = &mut s` does not parse.
 
 Rough edges: a move inside nested loops is reported once per loop; E2001 for
@@ -882,8 +880,71 @@ Whether a parameter is copied out depends on its declared type only: a
 pointer itself is rejected), any other type is, whole. Internal functions get
 unused results pruned by the optimizer; exports keep the full shape. The
 copy-in happens at the call, after the arguments are evaluated, so
-`v.push(v.len())` is accepted without a two-phase rule. (Not yet: the checker
-borrows the receiver first, so this is rejected today.)
+`v.push(v.len())` is accepted without a two-phase rule (see "The call
+rule").
+
+**The call rule** (decided and implemented 2026-12-17). A call evaluates
+its arguments left to right, each to a value, then passes them all at once:
+the receiver is argument 0, and the order is the written one. A call's
+arguments are a tuple, so the rule is the tuple's: `(&mut x, x.len())`
+follows it as `f(&mut x, x.len())` does. Two terms:
+
+- A **reserved loan** is one made by an element of a tuple being
+  evaluated: it forbids what a shared loan forbids.
+- A tuple is **formed** when its last element is evaluated; for a call,
+  that is where the call begins. Its elements' loans are held together
+  from then on, in their own modes. This is what
+lowering already does (`lower_element_list` evaluates named arguments in
+written order into locals) and what Wasm does: the operands are pushed,
+and `call` takes them together.
+
+```wat
+;; buf.subslice_mut(at, buf.len() - at)
+local.get $buf.addr  local.get $buf.len   ;; argument 0: buf's bits
+local.get $at                             ;; argument 1
+local.get $buf.len  local.get $at  i32.sub ;; argument 2 reads buf again
+call $subslice_mut                        ;; the exclusive loan begins here
+```
+
+Before `call` a borrowed argument is a snapshot of its place's bits, which
+nothing can use, so its loan is reserved, not in use. Two parts:
+
+1. **While the tuple is evaluated, a borrowed element freezes its place:
+   later elements may only read it.** A loan is reserved when its element
+   is evaluated, whatever its mode. A later read, or a shared borrow ended
+   before the call (`buf.len()`), is accepted; a write or a `&mut` borrow
+   of the place is rejected, even one that ends before the call
+   (`buf.push(make(&mut buf))`, `buf.absorb(&mut buf)`).
+2. **When the tuple is formed, its loans must be compatible**, as two live
+   bindings' must: at most one exclusive loan of a place, never beside a
+   shared one. What part 1 leaves is a later shared loan beside an earlier
+   exclusive one: `f(&mut x, &x)` is rejected, `buf.compare(&buf)` accepted.
+   Where two loans meet (one loan, or loans of a place of one local), a
+   chain holds the place exclusively only if every loan down to there is
+   exclusive: `s.subslice(1, 4).copy_from(&s.subslice(0, 4))` holds `s`
+   shared twice, and is accepted.
+
+So `buf.subslice_mut(at, buf.len() - at)` and `f(&mut v, v.len())` are
+accepted, receivers and explicit arguments alike (Rust's two-phase borrows
+cover only autoref receivers and compound assignment). Rejected:
+`inc(&mut x, set(&mut x, 5))` (the copy-out would overwrite the 5),
+`f(&x, set(&mut x, 5))` (a stale value), `f(&mut x, &x)` (aliasing at the
+call). Both parts report under E2130: "cannot mutably borrow `x` while an
+earlier element lends it", and "`x` is held twice by one tuple, once as
+`&mut`", each labelling both elements. In `tir/ownership.rs` the reserved
+loans are `reserved_loans`, part 1 is the reserved access check and
+`check_reserved_borrow`, part 2 `check_formed_tuple`.
+
+Part 1 is conservative. What is actually wrong is a later argument changing
+the bits an earlier one captured: with a pointer local, `buf.push(make(&mut
+buf))` writes through `buf`, not its bits, and is sound; `x.add(bump(&mut
+x))` with a copied-out value loses `bump`'s write; `buf.items.fill_from(
+regrow(&mut buf))` captured a pointer read from `buf`'s memory, which
+`regrow` replaces. A later relaxation could reject only writes to what was
+captured (`PlaceAccess` already tells a local's write from a write through
+it): it accepts more and breaks nothing. Kept conservative because
+mutating the receiver inside its own call's arguments is rare and reads
+badly even when sound (`local b = make(&mut buf); buf.push(b);`).
 
 **Fields and results.** A `&mut` borrow of stack data held in a field or
 returned is stored inline and written back to the place its type names when
@@ -1183,8 +1244,6 @@ func first_mut(&mut self: M::*[T]) -> &mut{self} M::*T;
   subslices need `&mut` results of core accessors.
 - Known rough edges:
   - The TEMPORARY `unborrowed` helper in `core/string.wx`, for `Chars`.
-  - No two-phase borrows: `buf.subslice_mut(at, buf.len() - at)` reads
-    `buf` after its exclusive receiver borrow; compute the length first.
 
 **5.2 Struct place parameters.** `Encoder<&mut{buf}>`, iterators over
 slices, parsers over a buffer. Origins become part of `Type`: place

@@ -828,7 +828,7 @@ pub(super) fn check_body_ownership(
 		continue_joins: vec![None; target_count],
 		local_scopes,
 		moved_at: vec![None; local_count],
-		temp_loans: SmallVec::new(),
+		reserved_loans: SmallVec::new(),
 	};
 
 	if expr_count > 0 {
@@ -1101,8 +1101,23 @@ struct OwnershipChecker<'a> {
 	/// Most recent move site per local, read only for diagnostic labels when
 	/// `FlowState::moved` marks the local moved.
 	moved_at: Vec<Option<ExprIdx>>,
-	/// In-flight loans created by sub-expressions of the current call/tuple.
-	temp_loans: SmallVec<[LoanId; 4]>,
+	/// The reserved loans: those made by the elements evaluated so far of
+	/// the tuples being evaluated (a call's arguments are one), each with
+	/// its element. They are
+	/// reserved: checked as shared until the list is complete, when
+	/// `check_formed_tuple` checks them against each other
+	/// (`notes/borrow-bindings.md`, "The call rule").
+	reserved_loans: SmallVec<[ElementLoan; 4]>,
+}
+
+/// A loan made by `element` of a tuple being evaluated. A call's arguments
+/// are a tuple, its receiver the first element. Until the tuple is formed
+/// the loan is reserved: it forbids what a shared loan forbids
+/// (`notes/borrow-bindings.md`, "The call rule").
+#[derive(Clone, Copy)]
+struct ElementLoan {
+	loan: LoanId,
+	element: ExprIdx,
 }
 
 impl OwnershipChecker<'_> {
@@ -1176,16 +1191,19 @@ impl OwnershipChecker<'_> {
 	) -> Option<LoanId> {
 		for ancestor in self.graph.loan_chain(loan_id) {
 			let loan = self.graph.loan(ancestor);
-			if loan
-				.place()
-				.and_then(|place| self.body.place_root_local(place))
-				== Some(target)
+			if self.loan_root(loan) == Some(target)
 				&& access.conflicts_with(loan.mode)
 			{
 				return Some(ancestor);
 			}
 		}
 		None
+	}
+
+	/// The local whose place `loan` borrows, if it borrows one of this body.
+	fn loan_root(&self, loan: &Loan) -> Option<LocalIdx> {
+		loan.place()
+			.and_then(|place| self.body.place_root_local(place))
 	}
 
 	/// Reports `access` to `target` at `at_expr` if an active loan forbids
@@ -1212,7 +1230,7 @@ impl OwnershipChecker<'_> {
 	}
 
 	/// An active loan forbidding `access` to `target` at `at_expr`: an
-	/// in-flight one, or one a live local holds.
+	/// reserved one, or one a live local holds.
 	fn find_conflicting_loan(
 		&self,
 		at_expr: ExprIdx,
@@ -1221,12 +1239,18 @@ impl OwnershipChecker<'_> {
 		access: Access,
 		ignore_holding_local: Option<LocalIdx>,
 	) -> Option<LoanId> {
-		// 1. In-flight temporary loans (e.g. sibling call arguments).
-		for &loan_id in &self.temp_loans {
-			if let Some(conflict) =
-				self.check_loan_conflict(loan_id, target, access)
-			{
-				return Some(conflict);
+		// 1. Reserved loans, of the tuples being evaluated: they forbid what
+		// a shared loan forbids. A later element may read what an earlier
+		// one borrowed, which has not reached its holder yet, but not
+		// change it.
+		if access.conflicts_with(BorrowMode::Shared) {
+			for reserved in &self.reserved_loans {
+				if let Some(conflict) =
+					self.graph.loan_chain(reserved.loan).find(|&id| {
+						self.loan_root(self.graph.loan(id)) == Some(target)
+					}) {
+					return Some(conflict);
+				}
 			}
 		}
 
@@ -1292,6 +1316,40 @@ impl OwnershipChecker<'_> {
 	) {
 		let action = access.verb();
 		let name = self.local_name(target).to_owned();
+		// A reserved loan: an earlier element of the tuple being evaluated
+		// (a call's arguments are one) lends `target`.
+		if let Some(reserved) =
+			self.reserved_loans.iter().copied().find(|reserved| {
+				self.graph.loan_chain(reserved.loan).any(|id| id == loan_id)
+			}) {
+			self.sema.diagnostics.push(
+				Diagnostic::error()
+					.with_code(DiagnosticCode::BorrowConflict.code())
+					.with_message(format!(
+						"cannot {action} `{name}` while an earlier element \
+						 lends it"
+					))
+					.with_label(
+						self.span_of(at_span)
+							.primary_label()
+							.with_message(format!("{action} occurs here")),
+					)
+					.with_label(
+						self.span_of(self.body.span(reserved.element))
+							.secondary_label()
+							.with_message(
+								"lent here until the tuple is formed",
+							),
+					)
+					.with_note(format!(
+						"a tuple's elements, like a call's arguments, are \
+						 evaluated in order and then held together: a later \
+						 one may read `{name}`, but not change what an \
+						 earlier one took"
+					)),
+			);
+			return;
+		}
 		let loan = *self.graph.loan(loan_id);
 		let kind_str = match loan.mode {
 			BorrowMode::Shared => "shared",
@@ -1604,7 +1662,8 @@ impl OwnershipChecker<'_> {
 			parent: parent_loan,
 			is_address,
 		});
-		self.check_in_flight(site_expr, loan);
+		let named = self.body.place_root_local(origin);
+		self.check_reserved_borrow(site_expr, named, loan);
 		loan
 	}
 
@@ -1786,15 +1845,15 @@ impl OwnershipChecker<'_> {
 				let elems = self.body.args(elements);
 				let mut slots: SmallVec<[LoanSlot; 4]> =
 					SmallVec::from_elem(LoanSlot::Owned, elems.len());
-				let temp_mark = self.temp_loans.len();
+				let reserved_mark = self.reserved_loans.len();
 				for (at, &elem) in elems.iter().enumerate() {
 					let slot = self.check_expr(elem, state, UseKind::Move);
-					self.graph
-						.for_each_loan(slot, |id| self.temp_loans.push(id));
+					self.reserve_loans(slot, elem);
 					slots[usize::from(self.body.declared_index(order, at))] =
 						slot;
 				}
-				self.temp_loans.truncate(temp_mark);
+				self.check_formed_tuple(reserved_mark);
+				self.reserved_loans.truncate(reserved_mark);
 				if slots.iter().all(|slot| matches!(slot, LoanSlot::Owned)) {
 					LoanSlot::Owned
 				} else {
@@ -2274,7 +2333,7 @@ impl OwnershipChecker<'_> {
 				let mut passed = SmallVec::<[LoanId; 4]>::new();
 				self.graph.for_each_loan(slot, |id| passed.push(id));
 				for loan in passed {
-					self.check_in_flight(expr, loan);
+					self.check_reserved_borrow(expr, Some(local), loan);
 				}
 			}
 			return slot;
@@ -2547,15 +2606,14 @@ impl OwnershipChecker<'_> {
 				origin_slot = slot;
 			}
 		};
-		let temp_mark = self.temp_loans.len();
+		let reserved_mark = self.reserved_loans.len();
 		let mut param_offset = 0usize;
 
 		if let Some(receiver) = receiver {
 			let mode = self.sema.decls.param_mode(callee, 0);
 			let slot = self.check_expr(receiver, state, mode.argument_use());
 			keep(0, slot);
-			self.graph
-				.for_each_loan(slot, |id| self.temp_loans.push(id));
+			self.reserve_loans(slot, receiver);
 			self.verify_arg_mode(
 				call_expr,
 				callee,
@@ -2576,8 +2634,7 @@ impl OwnershipChecker<'_> {
 			let mode = self.sema.decls.param_mode(callee, param_idx);
 			let slot = self.check_expr(args, state, mode.argument_use());
 			keep(param_idx, slot);
-			self.graph
-				.for_each_loan(slot, |id| self.temp_loans.push(id));
+			self.reserve_loans(slot, args);
 			self.verify_arg_mode(
 				call_expr,
 				callee,
@@ -2603,8 +2660,7 @@ impl OwnershipChecker<'_> {
 						let slot =
 							self.check_expr(elem, state, mode.argument_use());
 						keep(declared, slot);
-						self.graph
-							.for_each_loan(slot, |id| self.temp_loans.push(id));
+						self.reserve_loans(slot, elem);
 						self.verify_arg_mode(
 							call_expr,
 							callee,
@@ -2621,8 +2677,7 @@ impl OwnershipChecker<'_> {
 					// `local args = (&a, &mut b, c); call(args)`.
 					let slot = self.check_expr(args, state, UseKind::Move);
 					self.hand_over(slot, args, state);
-					self.graph
-						.for_each_loan(slot, |id| self.temp_loans.push(id));
+					self.reserve_loans(slot, args);
 					for i in 0..remaining {
 						let param_idx = param_offset + i;
 						let mode =
@@ -2649,7 +2704,8 @@ impl OwnershipChecker<'_> {
 			}
 		}
 
-		self.temp_loans.truncate(temp_mark);
+		self.check_formed_tuple(reserved_mark);
+		self.reserved_loans.truncate(reserved_mark);
 		match result_ownership {
 			ResultOwnership::Borrowed(borrow) => {
 				self.result_loans(call_expr, borrow, origin_slot)
@@ -3313,33 +3369,144 @@ impl OwnershipChecker<'_> {
 		exclusive
 	}
 
-	/// A loan joining the ones in flight in one call or tuple, by a new
-	/// borrow or by a binding lending its own, must not be one of them or
-	/// reborrow one, if either is `&mut`: the callee would get two names
-	/// for one place.
-	fn check_in_flight(&mut self, at_expr: ExprIdx, loan_id: LoanId) {
-		let mode = self.graph.loan(loan_id).mode;
-		let Some(in_flight) = self.graph.loan_chain(loan_id).find(|id| {
-			self.temp_loans.contains(id)
-				&& (mode == BorrowMode::Exclusive
-					|| self.graph.loan(*id).mode == BorrowMode::Exclusive)
+	/// An exclusive loan made by an element, by a new borrow or by a
+	/// binding lending its own, must not be a reserved loan or reborrow
+	/// one: a reserved loan forbids what a shared one forbids, and a `&mut`
+	/// borrow changes what it lends. A shared loan of what an earlier
+	/// element lends exclusively is checked when the tuple is formed
+	/// (`check_formed_tuple`).
+	fn check_reserved_borrow(
+		&mut self,
+		at_expr: ExprIdx,
+		named: Option<LocalIdx>,
+		loan_id: LoanId,
+	) {
+		if self.graph.loan(loan_id).mode != BorrowMode::Exclusive {
+			return;
+		}
+		let Some(reserved) = self.graph.loan_chain(loan_id).find(|id| {
+			self.reserved_loans
+				.iter()
+				.any(|reserved| reserved.loan == *id)
 		}) else {
 			return;
 		};
-		let Some(target) = self
-			.graph
-			.loan(in_flight)
-			.place()
-			.and_then(|place| self.body.place_root_local(place))
-		else {
+		// Named as the borrow names it (`&mut r`, or `r` lending its own
+		// loan), else by what the reserved loan lends.
+		let Some(target) = named.or_else(|| self.lent_local(reserved)) else {
 			return;
 		};
 		self.report_borrow_conflict(
 			self.body.span(at_expr),
-			Access::Borrow(mode),
+			Access::Borrow(BorrowMode::Exclusive),
 			target,
-			in_flight,
+			reserved,
 		);
+	}
+
+	/// The local a loan lends: the root of the place it borrows, or the
+	/// parameter a caller's borrow comes in through, which has no place in
+	/// the body. Static data lends none.
+	fn lent_local(&self, loan: LoanId) -> Option<LocalIdx> {
+		match self.graph.loan(loan).origin {
+			LoanOrigin::Place { place, .. } => {
+				self.body.place_root_local(place)
+			}
+			LoanOrigin::Parameter(param) => {
+				self.body.params()[usize::from(param)]
+			}
+			LoanOrigin::Static { .. } => None,
+		}
+	}
+
+	/// Reserves the loans `slot` holds, made by `element` of a tuple being
+	/// evaluated.
+	fn reserve_loans(&mut self, slot: LoanSlot, element: ExprIdx) {
+		let mut loans = SmallVec::<[LoanId; 4]>::new();
+		self.graph.for_each_loan(slot, |loan| loans.push(loan));
+		self.reserved_loans.extend(
+			loans.into_iter().map(|loan| ElementLoan { loan, element }),
+		);
+	}
+
+	/// A tuple is formed when its last element is evaluated (a call's
+	/// arguments are one, so a call begins there). The loans reserved since
+	/// `mark`, its elements', are held together from then on, so they must
+	/// be compatible, as two live bindings' loans must: an exclusive loan of
+	/// a place beside any other loan of it would be two names for it, one
+	/// writing. While they were reserved, an exclusive loan of what an
+	/// earlier element lends was rejected (`check_reserved_borrow`, the
+	/// reserved access check); what is left is a later element's shared
+	/// loan of what an earlier element lends exclusively (`f(&mut x, &x)`).
+	///
+	/// Where two chains meet (one loan, or loans of a place of one local),
+	/// a chain holds it exclusively only if every loan down to there is
+	/// exclusive: an exclusive reborrow of a shared loan of `s` holds `s`
+	/// shared (`s.subslice(1, 4).copy_from(&s.subslice(0, 4))`).
+	fn check_formed_tuple(&mut self, mark: usize) {
+		for later_at in mark..self.reserved_loans.len() {
+			let later = self.reserved_loans[later_at];
+			if self.graph.loan(later.loan).mode != BorrowMode::Shared {
+				continue;
+			}
+			// A shared loan holds nothing in its chain exclusively, so it
+			// conflicts where an earlier element's chain, as far as it
+			// holds exclusively, meets it.
+			let meets_later = |id: LoanId| {
+				let root = self.loan_root(self.graph.loan(id));
+				self.graph.loan_chain(later.loan).any(|b| {
+					id == b
+						|| (root.is_some()
+							&& root == self.loan_root(self.graph.loan(b)))
+				})
+			};
+			let Some((earlier, meeting)) = self.reserved_loans[mark..later_at]
+				.iter()
+				.filter(|earlier| earlier.element != later.element)
+				.find_map(|earlier| {
+					self.graph
+						.loan_chain(earlier.loan)
+						.take_while(|&id| {
+							self.graph.loan(id).mode == BorrowMode::Exclusive
+						})
+						.find(|&id| meets_later(id))
+						.map(|meeting| (*earlier, meeting))
+				})
+			else {
+				continue;
+			};
+			// Named as the later element names it (`&r`), else by what the
+			// loans meet on.
+			let lent = self
+				.lent_local(later.loan)
+				.or_else(|| self.lent_local(meeting));
+			let name = match lent {
+				Some(local) => format!("`{}`", self.local_name(local)),
+				None => "a place".to_owned(),
+			};
+			self.sema.diagnostics.push(
+				Diagnostic::error()
+					.with_code(DiagnosticCode::BorrowConflict.code())
+					.with_message(format!(
+						"{name} is held twice by one tuple, once as `&mut`"
+					))
+					.with_label(
+						self.span_of(self.body.span(later.element))
+							.primary_label()
+							.with_message("held again here"),
+					)
+					.with_label(
+						self.span_of(self.body.span(earlier.element))
+							.secondary_label()
+							.with_message("lent as `&mut` here"),
+					)
+					.with_note(
+						"a tuple's elements, like a call's arguments, are \
+						 held together, so it would hold a second name for \
+						 what the `&mut` one may change",
+					),
+			);
+		}
 	}
 
 	/// The part of a loop state holding `slot` that parameter `at` of
@@ -4027,6 +4194,24 @@ mod tests {
 		let mut collected = Vec::new();
 		graph.for_each_loan(tuple_slot, |id| collected.push(id));
 		assert_eq!(collected, vec![loan_ab, loan_bc]);
+	}
+
+	/// The errors of `source`, each as its code and message.
+	fn check_errors(source: &str) -> Vec<(String, String)> {
+		let mut strings = Keyword::create_interner();
+		let compilation = source_graph(source, &mut strings);
+		assert!(
+			!compilation.collect_diagnostics().has_errors(),
+			"unexpected parse errors"
+		);
+		let sema = tir::check(&compilation, &mut strings);
+		sema.diagnostics
+			.iter()
+			.filter(|d| {
+				d.severity == codespan_reporting::diagnostic::Severity::Error
+			})
+			.map(|d| (d.code.clone().unwrap_or_default(), d.message.clone()))
+			.collect()
 	}
 
 	fn check_codes(source: &str) -> Vec<String> {
@@ -4952,6 +5137,149 @@ mod tests {
 	/// walk names it, with what the operation does: a store through a
 	/// pointer is a write through it, not also a read of the pointer, and a
 	/// moved root is reported once.
+	/// The call rule: a tuple's elements, like a call's arguments, are
+	/// evaluated in order and then held together. An element's loan is
+	/// reserved until the tuple is formed, so a later element may read
+	/// what it lends but not change it; when the tuple is formed its
+	/// loans must be compatible. Each rejected form reports once.
+	#[test]
+	fn a_tuple_reserves_its_element_loans_until_it_is_formed() {
+		let helpers = "
+			memory heap: u32;
+			struct Buf(bytes: heap::*[u8]);
+			func both(&mut a: Token, &b: Token) {}
+			func take_len(&mut b: heap::*[u8], n: u32) {}
+			func inc(&mut x: u32, by: u32) { x += by; }
+			func set(&mut x: u32, v: u32) -> u32 { x = v; 1 }
+			func look(&x: u32, n: u32) {}
+			func poke(&mut b: heap::*[u8]) -> u32 { b[0] = 1; 1 }
+			func first(&mut s: heap::*[u8]) -> &mut{s} heap::*[u8] { s }
+			func pair(&mut a: heap::*[u8], &mut b: heap::*[u8]) {}
+			func split(&mut s: heap::*[u8]) -> &mut{s} (heap::*[u8], heap::*[u8]) {
+				(s, s)
+			}
+			impl Buf {
+				func absorb(&mut self: heap::*Self, &mut other: heap::*Self) {}
+				func peek_into(&self: heap::*Self, &mut other: heap::*Self) {}
+				func compare(&self: heap::*Self, &other: heap::*Self) {}
+			}
+		";
+		let accepted = [
+			// A later element reads what an earlier one lends exclusively:
+			// a receiver, an explicit argument, a copied-out value.
+			"func f(&mut b: heap::*[u8], at: u32) {
+				b.subslice_mut(at, b.len() - at).fill(0);
+			}",
+			"func f(&mut b: heap::*[u8]) { take_len(&mut b, b.len()) }",
+			"func f(x: u32) -> u32 { local mut y = x; inc(&mut y, y); y }",
+			// Shared loans together; an exclusive reborrow of a shared loan
+			// holds what it reborrows shared.
+			"func f(&b: heap::*Buf) { b.compare(&b) }",
+			"func f(s: heap::*[u32]) {
+				s.subslice(1, 2).copy_from(&s.subslice(0, 2));
+			}",
+			"func f(&mut t: Token) -> u32 { local (&a, &b) = (&t, &t); peek(a) }",
+		];
+		for source in accepted {
+			let codes = check_with_helpers(&format!("{helpers}{source}"));
+			assert!(codes.is_empty(), "{source}: {codes:?}");
+		}
+		let lends = |name: &str| {
+			format!(
+				"cannot mutably borrow `{name}` while an earlier element lends it"
+			)
+		};
+		let held_twice = |name: &str| {
+			format!("`{name}` is held twice by one tuple, once as `&mut`")
+		};
+		let rejected = [
+			// A later element changes what an earlier one took: the write
+			// would be lost by the copy-out, or the value seen stale.
+			(
+				"func f(x: u32) { local mut y = x; inc(&mut y, set(&mut y, 5)); }",
+				lends("y"),
+			),
+			(
+				"func f(x: u32) { local mut y = x; look(&y, set(&mut y, 5)); }",
+				lends("y"),
+			),
+			(
+				"func f(&mut b: heap::*[u8]) { b.subslice_mut(0, poke(&mut b)).fill(0); }",
+				lends("b"),
+			),
+			// Two exclusive loans, or a shared one beside an exclusive one,
+			// held together by a call or a tuple.
+			(
+				"func f(&mut b: heap::*Buf) { b.absorb(&mut b) }",
+				lends("b"),
+			),
+			(
+				"func f(&mut b: heap::*Buf) { b.peek_into(&mut b) }",
+				lends("b"),
+			),
+			(
+				"func f(&mut t: Token) { both(&mut t, &t) }",
+				held_twice("t"),
+			),
+			(
+				"func f(&mut t: Token) { local (&mut a, &b) = (&mut t, &t); }",
+				held_twice("t"),
+			),
+			// A tuple element moves a binding in, so the tuple holds the
+			// binding's own loan, a loan of what the binding borrows: a later
+			// borrow of the binding reborrows it. Only the loan chain shows
+			// that (the reserved loan is rooted at `s`, the borrow names `r`).
+			(
+				"func f(&mut s: heap::*[u8]) {
+					local &mut r = first(&mut s);
+					local (&mut a, &mut b) = (r, &mut r);
+				}",
+				lends("r"),
+			),
+			(
+				"func f(&mut s: heap::*[u8]) {
+					local &mut r = first(&mut s);
+					local (&mut a, &b) = (r, &r);
+				}",
+				held_twice("r"),
+			),
+			(
+				"func f(&mut s: heap::*[u8]) {
+					local &mut r = first(&mut s);
+					local n: u32 = 1;
+					local ((&mut a, b), &mut c) = ((r, n), &mut r);
+				}",
+				lends("r"),
+			),
+			(
+				"func f(&mut s: heap::*[u8]) {
+					local (&mut a, &mut b) = split(&mut s);
+					local (&mut c, &mut d) = (a, &mut a);
+				}",
+				lends("a"),
+			),
+			// A parameter's loan comes from the caller and has no place in
+			// the body: it is named by the parameter.
+			(
+				"func f(&mut s: heap::*[u8]) { local (&mut a, &mut b) = (s, &mut s); }",
+				lends("s"),
+			),
+			(
+				"func f(&mut s: heap::*[u8]) { local (&mut a, &b) = (s, &s); }",
+				held_twice("s"),
+			),
+			(
+				"func f(&mut s: heap::*[u8]) { pair(s, &mut s) }",
+				lends("s"),
+			),
+		];
+		for (source, message) in rejected {
+			let errors =
+				check_errors(&format!("{BORROW_HELPERS}{helpers}{source}"));
+			assert_eq!(errors, vec![("E2130".to_owned(), message)], "{source}");
+		}
+	}
+
 	#[test]
 	fn an_operation_on_a_place_accesses_its_root_once() {
 		let helpers = "
