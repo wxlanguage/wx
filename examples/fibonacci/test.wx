@@ -1,0 +1,116 @@
+// Structs that hold borrows: proposed syntax (5.2), NOT checkable today.
+// Each case names the question it raises. Syntax follows notes/borrow-bindings.md:
+// a place parameter is declared like a borrowing parameter (`&b: M::*[u8]`),
+// given as an origin in braces (`Reader<M, &{bytes}>`).
+
+memory heap: u32;
+
+// ---------------------------------------------------------------------------
+// A. Static tables (telegram_bot): 85% of today's remaining errors.
+
+struct Question(prompt: &{static} Text, one: &{static} Text, answer: u8);
+
+// Q-A1: is `&{static}` a field type of its own, or just one argument of a
+// place parameter? With a parameter, the same struct holds runtime text too:
+struct Question2<&t: Text>(prompt: &{t}, one: &{t}, answer: u8);
+const QUIZ: [Question2<&{static}>; 1] = [Question2{ prompt = "Memories?", one = "1", answer = 1 }];
+
+// ---------------------------------------------------------------------------
+// B. A shared cursor (lib/binary Reader, core Chars): the iterator case.
+
+struct Reader<M: Memory, &b: M::*[u8]>(bytes: &{b}, at: M::Size);
+
+impl<M: Memory, &b> Reader<M, &{b}> {
+    func new(&bytes: M::*[u8]) -> Reader<M, &{bytes}> { Self{ bytes, at = 0 } }
+
+    // The taken bytes borrow the buffer, not the reader: the reader is a
+    // copy (Q-B1: a struct holding only shared borrows is Copy?).
+    func take(self: Self, n: M::Size) -> (Self, &{b} M::*[u8]) {
+        local Self{ bytes, at } = self;
+        (Self{ bytes, at = at + n }, bytes.subslice(at, n))
+        // Q-B2: `bytes.subslice(..)` borrows the local `bytes`. Today the
+        // result names `bytes`, not `b`: it must be presented as `&{b}`,
+        // since `bytes` is itself a shared `&{b}` (shared flattening).
+    }
+}
+
+struct Chars<M: Memory, &s: M::*[u8]>(mut rest: &{s});
+
+impl<M: Memory, &s> Chars<M, &{s}> {
+    func skip(&mut self: Self, width: M::Size) {
+        // Q-B3: assigning a field a narrower borrow of its own old value.
+        // Fine only if the new value names `s`, not `self.rest` (the same
+        // flattening as Q-B2). Today's loop version of this is rejected:
+        // "the loop's next state gives different borrows" (probe 2).
+        self.rest = self.rest.subslice(width, self.rest.len() - width);
+    }
+}
+
+// Q-B4: the binding of a struct value that holds a borrow: owned or `&`?
+// By "a tuple holding borrows is owned", owned, with the origin in its type:
+func count(&text: heap::*[u8]) -> u32 {
+    local mut chars = Chars{ rest = text.subslice(0, text.len()) }; // : Chars<heap, &{text}>
+    // text is lent shared while `chars` is live: reading ok, writing E2130.
+    0
+}
+
+// ---------------------------------------------------------------------------
+// C. An exclusive writer (myrmic postcard Encoder).
+
+struct Encoder<&mut b: heap::*[u8]>(buffer: &mut{b}, pos: u32);
+
+impl<&mut b> Encoder<&mut{b}> {
+    func new(&mut buffer: heap::*[u8]) -> Encoder<&mut{buffer}> { Self{ buffer, pos = 0 } }
+    func push(&mut self: Self, byte: u8) { self.buffer[self.pos] = byte; self.pos = self.pos + 1; }
+
+    // Q-C1: through `&self`, an exclusive field can only be reborrowed as
+    // the container: `&{self}`, never `&{b}` (two exclusive accesses).
+    func written(&self: Self) -> &{self} heap::*[u8] { self.buffer.subslice(0, self.pos) }
+
+    // Q-C2: consuming the encoder hands the loan back: `&mut{b}`.
+    func finish(self: Self) -> &mut{b} heap::*[u8] {
+        local Self{ buffer, pos } = self;
+        buffer.subslice_mut(0, pos)
+    }
+}
+// Q-C3: an `Encoder` is not Copy (it holds `&mut`): `local e2 = e;` moves it.
+// Q-C4: `&mut b` over stack data (`Counter<&mut c: u32>`) needs a write-back
+// when the loan ends: rejected, as `&mut{p}` results of value content are.
+
+// ---------------------------------------------------------------------------
+// D. Borrows inside generic types (5.3): the origin travels inside `T`.
+
+func pair(&s: heap::*[u8]) -> (&{s} heap::*[u8], &{s} heap::*[u8]) {
+    (s.subslice(0, 1), s.subslice(1, 1))   // today: E2131, a tuple result cannot say
+}
+// Q-D1: `-> &{s} T` (5.1) and `-> (&{s} T, &{s} T)`: is the first a binding
+// mode and the second a type, or are both types? If `&{s} X` is a type, what
+// mode does `local x = v.pop()` get when `v: Vec<&{s} X>`: owned, or must
+// it be written `local &x = ...`?
+
+// Q-D2: mixed origins in one struct.
+struct Span<&a: heap::*[u8], &b: heap::*[u8]>(left: &{a}, right: &{b});
+// `Span{ left = s.first(), right = s.last() }` : Span<&{s}, &{s}>: fine, shared.
+// With `&mut a, &mut b` from one place: only through a splitter's parts.
+
+// ---------------------------------------------------------------------------
+// E. Functions over any origin.
+
+func remaining(&r: Reader<heap, &{_}>) -> u32 { r.bytes.len() - r.at }
+// Q-E1: is `&{_}` an anonymous place parameter of the function, the same as
+// `func remaining<&b>(&r: Reader<heap, &{b}>)`? When must it be named?
+// (When the result mentions it: `-> &{b} heap::*[u8]`.)
+
+// ---------------------------------------------------------------------------
+// F. Escapes and moves.
+
+func bad() -> Reader<heap, &{_}> {
+    local buf: heap::*[u8] = alloc(16);
+    Reader::new(&buf)       // E2132-like: the result names a local
+}
+
+func moved(bytes: heap::*[u8]) {
+    local r = Reader::new(&bytes);
+    consume(bytes);         // E2130: `bytes` is lent while `r` is live
+    r.at;
+}

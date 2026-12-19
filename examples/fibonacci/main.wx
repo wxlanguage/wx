@@ -97,3 +97,22 @@ func mainn(&text: mem::*[u8]) -> u32 {
     local space: u8 = 32;
     count(a, space) + count(b.as_bytes(), space)
 }
+
+// 1. Rejected today (E2130)
+func clear_tail_rejected(&mut buf: heap::*[u8], at: u32) {
+    buf.subslice_mut(at, buf.len() - at).fill(0);
+}
+
+// 2. The workaround, as in core's Builder::write_char
+func clear_tail(&mut buf: heap::*[u8], at: u32) {
+    local room = buf.len() - at;
+    buf.subslice_mut(at, room).fill(0);
+}
+
+// 3. Must stay rejected under any design (E2130)
+func write_in_argument(&mut buf: heap::*[u8]) {
+    buf.subslice_mut(0, poke(&mut buf))
+        .fill(0); // poke writes buf[0]
+}
+
+mod test;

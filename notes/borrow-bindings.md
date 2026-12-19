@@ -1092,6 +1092,238 @@ Prior art: Hylo (mutable value semantics, second-class references), Swift
 dependencies), Mojo (argument conventions and origins), Scala (path-dependent
 types, capture checking), the Component Model (`own` / `borrow` handles).
 
+## Proposal: borrows as qualified types (2026-12-17)
+
+> Proposed 2026-12-17, not implemented. Decided within it: the invariant, a
+> borrow type is `T` with fewer permissions, and the write-back rule for
+> stack `&mut`. The rest is open for review. It answers the question 5.2
+> raises (how origins enter types) and changes what a binding mode is.
+
+### Why
+
+5.1 put origins in result types, and 5.2 puts them in field types
+(`struct Chars<&s>(mut rest: &{s} M::*[u8])`). Then a borrow is written two
+ways: as a mode on a binding (`local &x`) and as a type where there is no
+name. A `mut` field of type `&{s}` reads as a contradiction under the mode
+reading, since a borrowed binding is never re-pointed. And for a value taken
+out of a generic container (`local &w = words.pop()` with
+`words: Vec<&{text} M::*[u8]>`) the mode only repeats the type.
+
+Three ways to resolve it:
+
+- **A (current):** modes on every binding, types only where there is no
+  name (results, fields, generic arguments).
+- **B (this proposal):** borrow values have types everywhere; `&mut` of a
+  stack value stays a passing convention.
+- **C:** Rust-style reference types for everything, stack `&mut` included.
+  Rejected: a stack `&mut` value would need an address or a write-back at
+  run time, and Wasm locals have no address.
+
+### The invariant
+
+Borrows, origins and modes are compile-time only. They are erased in
+lowering and left out of monomorphization keys (`Reader<&{a}>` and
+`Reader<&{b}>` share one instance). Code a borrow generates runs only at a
+site the program marks as a borrow (a `&mut` argument), and writes only to
+places known statically. A program that would need a borrow to exist at run
+time is rejected, or written out explicitly.
+
+### Rules
+
+1. **Types carry dependencies on places.** `&{s} T`, `&mut{p} M::*T`,
+   `Chars<&{s}>`. Functions and structs declare place parameters
+   (`<&b: M::*[u8]>`) as they declare type parameters: Rust's lifetime
+   parameters, except that each names a concrete place of the caller.
+   Written at interfaces, inferred in bodies.
+2. **A borrow is a value of a borrow type**, with `T`'s runtime form (an
+   address, or a copy of a stack value). It goes wherever a `T` goes: locals,
+   fields, tuples, generic arguments, results. A shared borrow is `Copy`; an
+   exclusive one moves. Exception: rule 4.
+3. **`local &x` is a type annotation with the origin elided**, `x: &{_} T`,
+   kept so that a borrow shows where it is declared. A parameter `&x: T` is
+   the existing sugar `func f<&x: T>(x: &{x})`, so a function's place
+   parameter and a struct's are one mechanism.
+4. **`&mut` of a stack value is a convention, not a value** (see "Stack
+   `&mut`" below).
+5. **`mut` means "may be replaced"**, on a local or a field. For an address
+   borrow the stored value is the address, so `=` re-points it; memory is
+   written through `.*`, `[i]` and fields, as E2001 already says.
+
+### A borrow type is `T` with fewer permissions
+
+`&{s} T` has `T`'s layout and `T`'s operations, minus what the permission
+forbids. It is a qualifier, like C's `const`, not a type constructor. It
+still belongs to type identity: `Vec<&{s} X>` keeps `s` lent and `Vec<X>`
+is owned.
+
+| Operation | owned `T` | `&{s} T` |
+|---|---|---|
+| reads, field access, indexing | yes | yes; a projection keeps the qualifier: `&{s} Struct` gives `&{s} Field` |
+| methods taking `&self` | `x.m()` borrows | yes, passed as is |
+| methods taking `&mut self`, assignment through it | with `mut` | no |
+| used as an owned `T` (owned parameter, `self` method, owned field, result, memory) | yes | no, unless `T` is a `Copy` stack value |
+
+The last row is why the qualifier matters for addresses: owning an address
+is responsibility for its memory, so a `&{static} M::*[u8]` cannot be passed
+where an owned `M::*[u8]` is expected, though the bits are the same.
+
+`&mut{p} M::*T` is an address with write permission through it. It is not
+owned (it cannot be freed or stored as owned), and it is re-pointed only
+through a `mut` holder.
+
+Consequences:
+
+- **No nesting.** A qualifier holds one origin: borrowing through a value of
+  type `&{b} T` gives `&{b} T`. This is the flattening `Chars` needs
+  (`self.rest.subslice(…)` is `&{s}`, so it fits the field) and that a loop
+  state needs (today `loop (&rest = s.subslice(..)) { continue
+  (rest.subslice(1, ..)) }` is rejected as "a different place"). Through
+  `&mut{p}` a reborrow names the holder, since it is exclusive.
+- **`&{p} T` normalizes to `T` where `T` is known to be a `Copy` stack
+  value:** the qualifier takes nothing away from a copy, and nothing needs
+  to stay lent. This is today's "a shared borrow of a `Copy` stack value is
+  the value itself". In a generic body `&{p} T` stays qualified.
+- `&{static}` is one more place argument (`Question<&{static}>`), and can be
+  written directly where a struct needs no parameter.
+- Results need no rule of their own: `-> &{p} T`, `-> Option<&{p} T>`,
+  `-> (&{s} X, &{s} X)` are types.
+
+### Stack `&mut`
+
+A `&mut` of a stack value is lowered as copy in and copy out: Wasm locals
+have no address. A value holding one is possible only if the compiler knows
+statically where to write it back. **A stack `&mut` is allowed only where the
+write target is known statically** (decided 2026-12-17):
+
+| Holder | Where to write is decided by | |
+|---|---|---|
+| a binding (parameter, local alias, loop state) | the type | allowed |
+| struct field, tuple element, at any depth | the type | allowed |
+| variant payload (`Option`, `OneOf`) | the tag, at run time | rejected |
+| array or slice element | the index, at run time | rejected |
+| memory, a global, passed by value, returned | nothing: no point where it ends | rejected until linearity |
+
+The rule: *a stack `&mut` stays in the body that owns its place, only in
+struct fields and tuple elements, and its holder crosses a call only as a
+`&` or `&mut` argument.*
+
+- **Inside the body** each borrow is lowered as the place it names
+  (`acc.count` is `n`), as `local &mut r = &mut a` is `a` today: nothing is
+  copied and nothing is written back.
+- **At a call** the holder is copied in and out like a flat list of `&mut`
+  parameters, and the copy-out writes the places its type names. A call's
+  argument tuple is such a holder; `inc(&mut a)` is the one-element case.
+
+```wx
+struct Totals<&mut c: u32, &mut s: u32>(count: &mut{c}, sum: &mut{s});
+
+local mut n: u32 = 0;
+local mut t: u32 = 0;
+local mut acc = Totals{ count = &mut n, sum = &mut t };  // acc.count is n
+add(&mut acc, 5);                                        // copy in n, t; out n, t
+print(n);
+```
+
+- **By value is rejected** because the callee could drop the holder and lose
+  the writes. It also keeps holders out of generic containers without a new
+  trait: a container gets a `T` by value (`push(v: T)`, `some(v: T)`).
+  Array literals, memory stores and variant cases are checked directly.
+- **A struct or tuple holder cannot lose a borrow:** the only `&mut{c}` value
+  is the one already in the field, so replacing the field or the holder puts
+  the same borrows back. A variant could switch to a case without the borrow
+  and discard the writes (`o = Option::none()` in a callee), one more reason
+  it is rejected.
+- **For everything rejected, move and assign back:**
+
+  ```wx
+  local mut o = Some(a);              // a is moved (or copied, if Copy)
+  bump_if_some(&mut o);
+  match o { Some(x) => { a = x; }, None => {} }
+  ```
+
+  `Some(&mut a)` is rejected with that suggestion, or "put it in memory".
+  For a `Copy` value, `Some(a)` copies and `a` keeps its old value: copying,
+  visible as such.
+
+This withdraws 5.4's stack `&mut{p.a}` results (`func a_mut(&mut p: Pair) ->
+&mut{p.a} u32`): their write-back would happen where the loan ends, a point
+the program does not mark. The field is accessed directly (`p.a += 1`),
+passed to a `&mut` parameter (`inc(&mut p.a)`), or kept in memory.
+
+### `mut` and re-pointing
+
+| Declaration | Content | `x = v` |
+|---|---|---|
+| `local &x` | any | rejected (not `mut`) |
+| `local mut &x` | address | re-points `x`; `v` has `x`'s origin |
+| `local mut &x` | stack | as `local mut x` after normalization, or replaces a frozen copy |
+| `local &mut x` | stack | writes the place (the alias) |
+| `local &mut x` | address | rejected (E2001) |
+| `local mut &mut x` | address | re-points `x`, by the assignment rule below |
+| `local mut &mut x` | stack | rejected: an alias has one place |
+
+A `mut` field of a borrow type behaves as the `mut` local with the same
+content.
+
+- **The origin is fixed when `x` is declared**: it is part of its type.
+  `rest = rest.subslice(1, …)` is `&{s}` again; `rest = t.subslice(…)` is a
+  type mismatch. Rust accepts `let mut best = &a; if c { best = &b }`; here
+  it is rejected, as `if c { &a } else { &b }` is.
+- It covers conditional narrowing, which shadowing cannot:
+
+  ```wx
+  local mut &rest = s.subslice(0, s.len());
+  if (rest.len() > 0 && rest[0] == '-') { rest = rest.subslice(1, rest.len() - 1); }
+  ```
+
+- **The assignment rule (needs a soundness argument):** assigning to `x`
+  ends what was derived from its old value, so an exclusive reborrow of `x`
+  stored back into `x` takes `x`'s origin: `rest = rest.subslice_mut(1, …)`
+  is `&mut{s}`. An address borrow depends on the memory, not on the bits of
+  the pointer holding it, and a second derived exclusive borrow would have
+  conflicted when it was made. Rust's NLL accepts this for locals
+  (`r = &mut r[1..]`) but not through `&mut self` (`self.buf = &mut
+  self.buf[n..]`), where the reborrow cannot outlive `self`'s lifetime. In
+  WX a `&mut self` of a stack struct is the caller's storage, so the rule
+  would also cover `self.buffer = self.buffer.subslice_mut(…)`.
+- `local mut &x` and `local &mut x` differ only in order, as Rust's
+  `let mut r: &T` and `let r: &mut T` do. The syntax can come after fields,
+  which need the same rules.
+
+### Compared with Rust
+
+The guarantees and the checking mechanism (loans, liveness, conflicts,
+reborrow chains, escapes) are Rust's. What differs:
+
+- **Places instead of regions.** An origin names a place and matches
+  exactly; there is no region inference, outlives constraint, variance or
+  elision. Errors name what was written. The cost is everything that relies
+  on subtyping (`longest`, `unwrap_or(&default)`, mixed-origin `Vec`s).
+- **A stack borrow is not an address.** Stack `&mut` is copy in, copy out
+  (Swift's `inout`, Hylo's second-class references), so it is restricted as
+  above; a shared borrow of a `Copy` stack value is the value.
+- **Accepted where rustc rejects:** lending iterators by origin
+  (`&{self}` vs `&{s}`, no GATs), NLL problem case #3, the call rule for
+  every tuple, and possibly field narrowing through `&mut self` (the
+  assignment rule).
+
+Closest relatives: Mojo (argument conventions, origins in types), Swift
+(lifetime dependencies naming a parameter), Polonius (origins as sets of
+loans).
+
+### Open
+
+- The `Type` form: one qualifier on any type (`mode`, `origin`, `inner`),
+  with `origin` a place parameter, `static`, or a body place (function-scoped,
+  as `Type::InferVar` is, never in a signature).
+- Normalizing `&{p} T` needs `T: Copy`, a trait question, not an interning
+  one: where it happens.
+- What a generic `&mut x: T` means when `T` is a borrow type: re-pointing
+  the slot (`T::CopyOut == T`).
+- The soundness argument for the assignment rule.
+- Migration: with `local &x` kept as the annotation, examples keep their
+  spelling; what changes is its meaning.
+
 ## Implementation order (proposed)
 
 Moves and borrows depend on each other: a borrow means nothing without move
@@ -1251,12 +1483,14 @@ arguments, substitution at field access and construction, place parameters
 inferred at construction and excluded from monomorphization keys. This is
 the architectural decision of step 5: whether origins enter `TypeInterner`
 (needed for `Vec<&{src} T>`) or stay in side tables.
+See "Proposal: borrows as qualified types" for an answer under review.
 
 **5.3 Shared borrows `Copy`, containers of borrows.** `Vec<&{src} M::*T>`,
 the tokenizer; small once 5.2 exists.
 
 **5.4 Path origins.** `&{self.items}`, disjoint fields across calls, stack
-`&mut{p.a}` results with their write-back at the end of the loan.
+`&mut{p.a}` results with their write-back at the end of the loan (withdrawn
+by "Proposal: borrows as qualified types" if it is adopted).
 
 **5.5 Self-relative origins.** `self` paths in field types, rebasing at
 construction and destructuring, the pointer-type condition.
